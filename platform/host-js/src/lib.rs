@@ -17,26 +17,44 @@
  * under the License.
  */
 
-//! Scoped JavaScript execution for the Host runtime. Original Host contexts
-//! retain all authorization and custody; the adapter exposes only their ABI.
+//! First-class JavaScript Host execution adapter: supports instance-level
+//! background lifecycle, streaming Host subscriptions/mutations, and
+//! Host-managed HTTP/WebSocket/process I/O with deterministic teardown.
+
+mod io;
+
 use futures_util::future::BoxFuture;
-use maka_host_runtime::application::{
-    Context, Handler, HandlerError, HandlerResult, HandlerValue, Result,
-    abi::{HostActivation, HostObservation, HostRequest},
-    backend,
+use io::IoState;
+use maka_host_runtime::{
+    application::{
+        Attachments, Context, Handler, HandlerError, HandlerResult, HandlerValue, Mutation,
+        NativeRequest, NativeServices, Result, Subscription,
+        abi::{HostActivation, HostObservation, HostRequest},
+        backend::{self, HostInstanceContext},
+        operations::receipt_value,
+    },
+    storage::{StateChange, Storage},
 };
-use maka_host_runtime::storage::StateChange;
-use maka_js_runtime::plugin::{Captured, Limits, Vm};
-use maka_plugin_core::{contract::Interface, package::EntryDeclaration, runtime::Published};
-use serde_json::Value;
+use maka_js_runtime::plugin::{Captured, ContextOwner, Limits, Vm};
+use maka_plugin_core::{
+    contract::Interface, package::EntryDeclaration, runtime::Published, storage::Store as _,
+};
+use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, HashMap},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio_util::sync::CancellationToken;
 
 pub fn factory(limits: Limits) -> Arc<dyn backend::Factory> {
     Arc::new(Factory(limits))
 }
+
 struct Factory(Limits);
 impl backend::Factory for Factory {
     fn create(&self) -> Result<Arc<dyn backend::Realm>> {
@@ -45,12 +63,19 @@ impl backend::Factory for Factory {
             .map_err(message)
     }
 }
+
 struct Realm(Vm);
 impl backend::Realm for Realm {
     fn load(&self, name: String, source: String) -> Result<Arc<dyn backend::Module>> {
         self.0
             .load(name, source)
-            .map(|module| Arc::new(Module(module)) as Arc<dyn backend::Module>)
+            .map(|module| {
+                Arc::new(Module {
+                    module,
+                    runtime: Arc::new(Mutex::new(None)),
+                    owner: Arc::new(Mutex::new(None)),
+                }) as Arc<dyn backend::Module>
+            })
             .map_err(message)
     }
     fn is_terminated(&self) -> bool {
@@ -65,54 +90,860 @@ impl backend::Realm for Realm {
         Box::pin(async move { vm.shutdown().await })
     }
 }
-struct Module(maka_js_runtime::plugin::Module);
+
+struct SubscriptionSlot {
+    subscription: Subscription,
+    owned_request: Option<NativeRequest>,
+}
+
+struct ActiveSubscription {
+    close_requested: CancellationToken,
+    producer_stop: CancellationToken,
+    slot: AsyncMutex<Option<SubscriptionSlot>>,
+}
+
+struct MutationSlot {
+    mutation: Mutation,
+    owned_request: Option<NativeRequest>,
+}
+
+struct ActiveMutation {
+    cancel: CancellationToken,
+    slot: AsyncMutex<Option<MutationSlot>>,
+}
+
+struct InflightGuard {
+    runtime: Arc<ActivationRuntime>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.runtime.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.runtime.inflight_zero.notify_waiters();
+        }
+    }
+}
+
+#[derive(Default)]
+struct RequestStreamsState {
+    closed: bool,
+    subscriptions: Vec<u64>,
+    mutations: Vec<u64>,
+}
+
+#[derive(Default)]
+struct RequestStreams(Mutex<RequestStreamsState>);
+
+impl RequestStreams {
+    fn record_subscription(&self, id: u64) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.closed {
+            return false;
+        }
+        state.subscriptions.push(id);
+        true
+    }
+
+    fn record_mutation(&self, id: u64) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.closed {
+            return false;
+        }
+        state.mutations.push(id);
+        true
+    }
+
+    fn close_and_take(&self) -> (Vec<u64>, Vec<u64>) {
+        let mut state = self.0.lock().unwrap();
+        state.closed = true;
+        (
+            std::mem::take(&mut state.subscriptions),
+            std::mem::take(&mut state.mutations),
+        )
+    }
+}
+
+struct ActivationRuntime {
+    services: NativeServices,
+    state: Result<Storage>,
+    shutdown: CancellationToken,
+    next_id: AtomicU64,
+    inflight: AtomicUsize,
+    inflight_zero: Notify,
+    subscriptions: Mutex<HashMap<u64, Arc<ActiveSubscription>>>,
+    mutations: Mutex<HashMap<u64, Arc<ActiveMutation>>>,
+    io: IoState,
+}
+
+impl ActivationRuntime {
+    fn new(instance: HostInstanceContext) -> Arc<Self> {
+        let shutdown = CancellationToken::new();
+        Arc::new(Self {
+            services: instance.services,
+            state: instance.state,
+            io: IoState::new(shutdown.clone()),
+            shutdown,
+            next_id: AtomicU64::new(1),
+            inflight: AtomicUsize::new(0),
+            inflight_zero: Notify::new(),
+            subscriptions: Mutex::new(HashMap::new()),
+            mutations: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn track_inflight(self: &Arc<Self>) -> Result<InflightGuard> {
+        self.inflight.fetch_add(1, Ordering::AcqRel);
+        let guard = InflightGuard {
+            runtime: self.clone(),
+        };
+        if self.shutdown.is_cancelled() {
+            drop(guard);
+            return Err("plugin activation is closing".into());
+        }
+        Ok(guard)
+    }
+
+    fn new_instance_request(
+        self: &Arc<Self>,
+    ) -> Result<(NativeRequest, CancellationToken, InflightGuard)> {
+        let guard = self.track_inflight()?;
+        let cancel = self.shutdown.child_token();
+        let request = self
+            .services
+            .request(maka_capabilities::call::Identity::Native, cancel.clone())?;
+        Ok((request, cancel, guard))
+    }
+
+    async fn finish_subscription_entry(entry: Arc<ActiveSubscription>) -> Result<Value> {
+        entry.close_requested.cancel();
+        entry.producer_stop.cancel();
+        let mut guard = entry.slot.lock().await;
+        if let Some(mut slot) = guard.take() {
+            slot.subscription.cancel();
+            let completion = slot.subscription.completion().await;
+            if let Some(req) = slot.owned_request {
+                let _ = req.finish().await;
+            }
+            // Active cancellation commonly makes upstream emit() return an error;
+            // only cleanup failure is an error on explicit close.
+            completion.cleanup?;
+        }
+        Ok(Value::Null)
+    }
+
+    async fn finish_mutation_entry(entry: Arc<ActiveMutation>) -> Result<Value> {
+        entry.cancel.cancel();
+        let mut guard = entry.slot.lock().await;
+        if let Some(slot) = guard.take() {
+            let completion = slot.mutation.completion().await;
+            if let Some(req) = slot.owned_request {
+                let _ = req.finish().await;
+            }
+            completion.cleanup?;
+            return receipt_value(completion.reply);
+        }
+        Ok(Value::Null)
+    }
+
+    async fn cleanup_request_streams(&self, streams: &RequestStreams) {
+        let (sub_ids, mut_ids) = streams.close_and_take();
+        for id in sub_ids {
+            let entry = self.subscriptions.lock().unwrap().remove(&id);
+            if let Some(entry) = entry {
+                let _ = Self::finish_subscription_entry(entry).await;
+            }
+        }
+        for id in mut_ids {
+            let entry = self.mutations.lock().unwrap().remove(&id);
+            if let Some(entry) = entry {
+                let _ = Self::finish_mutation_entry(entry).await;
+            }
+        }
+    }
+
+    fn handle_shared_operation(
+        self: &Arc<Self>,
+        operation: HostRequest,
+        request_context: Option<(&Context, &Arc<RequestStreams>)>,
+    ) -> Result<BoxFuture<'static, Result<Value>>> {
+        let cancel = request_context
+            .map(|(ctx, _)| ctx.scope().cancellation.clone())
+            .unwrap_or_else(|| self.shutdown.clone());
+
+        match operation {
+            HostRequest::Subscribe {
+                import,
+                provider,
+                method,
+                input,
+                attachments,
+            } => {
+                let runtime = self.clone();
+                let req_streams = request_context.map(|(_, s)| s.clone());
+                let (sub_future, owned_request, inflight) = if let Some((ctx, _)) = request_context
+                {
+                    let forwarded = ctx.forward_attachments(attachments)?;
+                    let fut = ctx.subscribe(&import, provider, method, input, forwarded)?;
+                    (fut, None, None)
+                } else {
+                    if !attachments.is_empty() {
+                        return Err("instance host calls do not have request attachments".into());
+                    }
+                    let (req, _, guard) = self.new_instance_request()?;
+                    let fut =
+                        req.subscribe(&import, provider, method, input, Attachments::default())?;
+                    (fut, Some(req), Some(guard))
+                };
+                Ok(Box::pin(async move {
+                    let _inflight = inflight;
+                    let subscription = match sub_future.await {
+                        Ok(sub) => sub,
+                        Err(error) => {
+                            if let Some(req) = owned_request {
+                                let _ = req.finish().await;
+                            }
+                            return Err(error);
+                        }
+                    };
+                    let producer_stop = subscription.stop_token();
+                    let entry = Arc::new(ActiveSubscription {
+                        close_requested: CancellationToken::new(),
+                        producer_stop,
+                        slot: AsyncMutex::new(Some(SubscriptionSlot {
+                            subscription,
+                            owned_request,
+                        })),
+                    });
+                    let id = runtime.next_id.fetch_add(1, Ordering::Relaxed);
+                    let inserted = {
+                        let mut map = runtime.subscriptions.lock().unwrap();
+                        if runtime.shutdown.is_cancelled() || cancel.is_cancelled() {
+                            false
+                        } else {
+                            map.insert(id, entry.clone());
+                            true
+                        }
+                    };
+                    if !inserted {
+                        let _ = Self::finish_subscription_entry(entry).await;
+                        return Err("plugin activation is closing".into());
+                    }
+                    if let Some(streams) = req_streams
+                        && !streams.record_subscription(id)
+                    {
+                        let removed = runtime.subscriptions.lock().unwrap().remove(&id);
+                        if let Some(entry) = removed {
+                            let _ = Self::finish_subscription_entry(entry).await;
+                        }
+                        return Err("Host request already completed".into());
+                    }
+                    Ok(json!({ "subscriptionId": id }))
+                }))
+            }
+            HostRequest::SubscriptionNext { subscription_id } => {
+                let entry = self
+                    .subscriptions
+                    .lock()
+                    .unwrap()
+                    .get(&subscription_id)
+                    .cloned()
+                    .ok_or("unknown or closed subscription")?;
+                let runtime = self.clone();
+                Ok(Box::pin(async move {
+                    let mut guard = tokio::select! {
+                        _ = entry.close_requested.cancelled() => {
+                            return Ok(json!({ "done": true }));
+                        }
+                        _ = runtime.shutdown.cancelled() => {
+                            return Ok(json!({ "done": true }));
+                        }
+                        _ = cancel.cancelled() => {
+                            return Err("Host request was revoked".into());
+                        }
+                        guard = entry.slot.lock() => guard,
+                    };
+                    let Some(active) = guard.as_mut() else {
+                        return Ok(json!({ "done": true }));
+                    };
+                    let cancelled =
+                        entry.close_requested.is_cancelled() || runtime.shutdown.is_cancelled();
+                    let next = if cancelled {
+                        None
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = entry.close_requested.cancelled() => None,
+                            _ = runtime.shutdown.cancelled() => None,
+                            _ = cancel.cancelled() => {
+                                return Err("Host request was revoked".into());
+                            }
+                            item = active.subscription.recv() => item,
+                        }
+                    };
+                    match next {
+                        Some(value) => Ok(json!({ "done": false, "value": value })),
+                        None => {
+                            let Some(slot) = guard.take() else {
+                                return Ok(json!({ "done": true }));
+                            };
+                            runtime
+                                .subscriptions
+                                .lock()
+                                .unwrap()
+                                .remove(&subscription_id);
+                            let completion = slot.subscription.completion().await;
+                            if let Some(req) = slot.owned_request {
+                                let _ = req.finish().await;
+                            }
+                            if !entry.close_requested.is_cancelled()
+                                && !runtime.shutdown.is_cancelled()
+                            {
+                                completion.cleanup?;
+                                completion.result?;
+                            }
+                            Ok(json!({ "done": true }))
+                        }
+                    }
+                }))
+            }
+            HostRequest::SubscriptionClose { subscription_id } => {
+                let entry = self.subscriptions.lock().unwrap().remove(&subscription_id);
+                Ok(Box::pin(async move {
+                    if let Some(entry) = entry {
+                        Self::finish_subscription_entry(entry).await?;
+                    }
+                    Ok(Value::Null)
+                }))
+            }
+            HostRequest::BeginMutation {
+                import,
+                provider,
+                method,
+                input,
+                operation_id,
+                recovery,
+                attachments,
+            } => {
+                let runtime = self.clone();
+                let req_streams = request_context.map(|(_, s)| s.clone());
+                let (mut_future, owned_request, mut_cancel, inflight) = if let Some((ctx, _)) =
+                    request_context
+                {
+                    let forwarded = ctx.forward_attachments(attachments)?;
+                    let (mut_cancel, fut) = ctx.begin_mutation_with_cancel(
+                        &import,
+                        provider,
+                        method,
+                        input,
+                        operation_id,
+                        recovery,
+                        forwarded,
+                    )?;
+                    (fut, None, mut_cancel, None)
+                } else {
+                    if !attachments.is_empty() {
+                        return Err("instance host calls do not have request attachments".into());
+                    }
+                    let (req, mut_cancel, guard) = self.new_instance_request()?;
+                    let fut = req.begin_mutation(
+                        &import,
+                        provider,
+                        method,
+                        input,
+                        operation_id,
+                        recovery,
+                        Attachments::default(),
+                    )?;
+                    (fut, Some(req), mut_cancel, Some(guard))
+                };
+                Ok(Box::pin(async move {
+                    let _inflight = inflight;
+                    let mutation = match mut_future.await {
+                        Ok(mutation) => mutation,
+                        Err(error) => {
+                            if let Some(req) = owned_request {
+                                let _ = req.finish().await;
+                            }
+                            return Err(error);
+                        }
+                    };
+                    let entry = Arc::new(ActiveMutation {
+                        cancel: mut_cancel,
+                        slot: AsyncMutex::new(Some(MutationSlot {
+                            mutation,
+                            owned_request,
+                        })),
+                    });
+                    let id = runtime.next_id.fetch_add(1, Ordering::Relaxed);
+                    let inserted = {
+                        let mut map = runtime.mutations.lock().unwrap();
+                        if runtime.shutdown.is_cancelled() || cancel.is_cancelled() {
+                            false
+                        } else {
+                            map.insert(id, entry.clone());
+                            true
+                        }
+                    };
+                    if !inserted {
+                        let _ = Self::finish_mutation_entry(entry).await;
+                        return Err("plugin activation is closing".into());
+                    }
+                    if let Some(streams) = req_streams
+                        && !streams.record_mutation(id)
+                    {
+                        let removed = runtime.mutations.lock().unwrap().remove(&id);
+                        if let Some(entry) = removed {
+                            let _ = Self::finish_mutation_entry(entry).await;
+                        }
+                        return Err("Host request already completed".into());
+                    }
+                    Ok(json!({ "mutationId": id }))
+                }))
+            }
+            HostRequest::MutationNext { mutation_id } => {
+                let entry = self
+                    .mutations
+                    .lock()
+                    .unwrap()
+                    .get(&mutation_id)
+                    .cloned()
+                    .ok_or("unknown or finished mutation")?;
+                let runtime = self.clone();
+                Ok(Box::pin(async move {
+                    let mut guard = tokio::select! {
+                        _ = entry.cancel.cancelled() => {
+                            return Err("mutation was cancelled".into());
+                        }
+                        _ = runtime.shutdown.cancelled() => {
+                            return Err("plugin activation is closing".into());
+                        }
+                        _ = cancel.cancelled() => {
+                            return Err("Host request was revoked".into());
+                        }
+                        guard = entry.slot.lock() => guard,
+                    };
+                    let Some(active) = guard.as_mut() else {
+                        return Err("mutation already settled".into());
+                    };
+                    let next = tokio::select! {
+                        biased;
+                        _ = entry.cancel.cancelled() => None,
+                        _ = runtime.shutdown.cancelled() => None,
+                        _ = cancel.cancelled() => {
+                            return Err("Host request was revoked".into());
+                        }
+                        item = active.mutation.recv() => item,
+                    };
+                    match next {
+                        Some(value) => Ok(json!({ "kind": "progress", "value": value })),
+                        None => {
+                            let Some(slot) = guard.take() else {
+                                return Err("mutation already settled".into());
+                            };
+                            drop(guard);
+                            let completion = slot.mutation.completion().await;
+                            runtime.mutations.lock().unwrap().remove(&mutation_id);
+                            if let Some(req) = slot.owned_request {
+                                let _ = req.finish().await;
+                            }
+                            completion.cleanup?;
+                            let reply = receipt_value(completion.reply)?;
+                            Ok(json!({ "kind": "finished", "reply": reply }))
+                        }
+                    }
+                }))
+            }
+            HostRequest::MutationCancel { mutation_id } => {
+                let entry = self.mutations.lock().unwrap().remove(&mutation_id);
+                Ok(Box::pin(async move {
+                    if let Some(entry) = entry {
+                        let _ = Self::finish_mutation_entry(entry).await;
+                    }
+                    Ok(Value::Null)
+                }))
+            }
+            HostRequest::Fetch {
+                url,
+                method,
+                headers,
+                body,
+                timeout_ms,
+            } => {
+                let runtime = self.clone();
+                Ok(Box::pin(async move {
+                    runtime
+                        .io
+                        .fetch(url, method, headers, body, timeout_ms, cancel)
+                        .await
+                }))
+            }
+            HostRequest::WebSocketConnect {
+                url,
+                headers,
+                protocols,
+            } => {
+                let runtime = self.clone();
+                Ok(Box::pin(async move {
+                    runtime.io.ws_connect(url, headers, protocols, cancel).await
+                }))
+            }
+            HostRequest::WebSocketSend {
+                socket_id,
+                data,
+                binary,
+            } => {
+                let runtime = self.clone();
+                Ok(Box::pin(async move {
+                    runtime.io.ws_send(socket_id, data, binary, cancel).await
+                }))
+            }
+            HostRequest::WebSocketRecv { socket_id } => {
+                let runtime = self.clone();
+                Ok(Box::pin(async move {
+                    runtime.io.ws_recv(socket_id, cancel).await
+                }))
+            }
+            HostRequest::WebSocketClose {
+                socket_id,
+                code,
+                reason,
+            } => {
+                let runtime = self.clone();
+                Ok(Box::pin(async move {
+                    runtime.io.ws_close(socket_id, code, reason).await
+                }))
+            }
+            HostRequest::ProcessSpawn {
+                command,
+                args,
+                cwd,
+                env,
+                clear_env,
+            } => {
+                let runtime = self.clone();
+                Ok(Box::pin(async move {
+                    runtime
+                        .io
+                        .process_spawn(command, args, cwd, env, clear_env)
+                        .await
+                }))
+            }
+            HostRequest::ProcessWrite {
+                process_id,
+                data,
+                binary,
+                close,
+            } => {
+                let runtime = self.clone();
+                Ok(Box::pin(async move {
+                    runtime
+                        .io
+                        .process_write(process_id, data, binary, close, cancel)
+                        .await
+                }))
+            }
+            HostRequest::ProcessRead { process_id } => {
+                let runtime = self.clone();
+                Ok(Box::pin(async move {
+                    runtime.io.process_read(process_id, cancel).await
+                }))
+            }
+            HostRequest::ProcessKill { process_id } => {
+                let runtime = self.clone();
+                Ok(Box::pin(async move {
+                    runtime.io.process_kill(process_id).await
+                }))
+            }
+            other => {
+                if let Some((ctx, _)) = request_context {
+                    Ok(ctx.request(other))
+                } else {
+                    self.handle_instance_only_operation(other)
+                }
+            }
+        }
+    }
+
+    fn handle_instance_only_operation(
+        self: &Arc<Self>,
+        operation: HostRequest,
+    ) -> Result<BoxFuture<'static, Result<Value>>> {
+        match operation {
+            HostRequest::StateRead { key } => {
+                let store = self.state.clone()?;
+                let guard = self.track_inflight()?;
+                Ok(Box::pin(async move {
+                    let _guard = guard;
+                    let record = store.read(key).await.map_err(|e| e.to_string())?;
+                    serde_json::to_value(record).map_err(|e| e.to_string())
+                }))
+            }
+            HostRequest::StateScan { query } => {
+                let store = self.state.clone()?;
+                let guard = self.track_inflight()?;
+                Ok(Box::pin(async move {
+                    let _guard = guard;
+                    let page = store.scan(query).await.map_err(|e| e.to_string())?;
+                    serde_json::to_value(page).map_err(|e| e.to_string())
+                }))
+            }
+            HostRequest::StateWrite { mutations } => {
+                let store = self.state.clone()?;
+                let guard = self.track_inflight()?;
+                Ok(Box::pin(async move {
+                    let _guard = guard;
+                    let records = store.batch(mutations).await.map_err(|e| e.to_string())?;
+                    serde_json::to_value(records).map_err(|e| e.to_string())
+                }))
+            }
+            HostRequest::Call {
+                import,
+                provider,
+                method,
+                input,
+                attachments,
+            } => {
+                if !attachments.is_empty() {
+                    return Err("instance host calls do not have request attachments".into());
+                }
+                let (req, _, guard) = self.new_instance_request()?;
+                let fut = req.call(&import, provider, method, input, Attachments::default())?;
+                Ok(Box::pin(async move {
+                    let _guard = guard;
+                    let res = fut.await;
+                    let _ = req.finish().await;
+                    res
+                }))
+            }
+            HostRequest::Mutate {
+                import,
+                provider,
+                method,
+                input,
+                operation_id,
+                recovery,
+                attachments,
+            } => {
+                if !attachments.is_empty() {
+                    return Err("instance host calls do not have request attachments".into());
+                }
+                let (req, _, guard) = self.new_instance_request()?;
+                let fut = req.mutate(
+                    &import,
+                    provider,
+                    method,
+                    input,
+                    operation_id,
+                    recovery,
+                    Attachments::default(),
+                )?;
+                Ok(Box::pin(async move {
+                    let _guard = guard;
+                    let reply = fut.await;
+                    let _ = req.finish().await;
+                    receipt_value(reply?)
+                }))
+            }
+            HostRequest::LookupIntent { operation_id } => {
+                let (req, _, guard) = self.new_instance_request()?;
+                let fut = req.lookup_intent(operation_id)?;
+                Ok(Box::pin(async move {
+                    let _guard = guard;
+                    let res = fut.await;
+                    let _ = req.finish().await;
+                    serde_json::to_value(res?).map_err(|e| e.to_string())
+                }))
+            }
+            HostRequest::Recover { reference } => {
+                let (req, _, guard) = self.new_instance_request()?;
+                let fut = req.recover(reference.clone())?;
+                Ok(Box::pin(async move {
+                    let _guard = guard;
+                    let res = fut.await;
+                    let _ = req.finish().await;
+                    let reply =
+                        maka_host_runtime::application::operations::receipt_reply(reference, res);
+                    receipt_value(reply)
+                }))
+            }
+            HostRequest::CompleteState { .. } => {
+                Err("completeState is only available inside a durable mutation handler".into())
+            }
+            HostRequest::Emit { .. } => {
+                Err("emit is only available inside a subscription or mutation handler".into())
+            }
+            HostRequest::Metadata { .. } | HostRequest::Read { .. } => {
+                Err("resource metadata/read is only available inside a request handler".into())
+            }
+            _ => Err("unsupported instance host operation".into()),
+        }
+    }
+
+    async fn close(&self) {
+        self.shutdown.cancel();
+
+        let subs: Vec<_> = self
+            .subscriptions
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, s)| s)
+            .collect();
+        for entry in subs {
+            let _ = Self::finish_subscription_entry(entry).await;
+        }
+
+        let muts: Vec<_> = self
+            .mutations
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, m)| m)
+            .collect();
+        for entry in muts {
+            let _ = Self::finish_mutation_entry(entry).await;
+        }
+
+        self.io.close_all().await;
+
+        while self.inflight.load(Ordering::Acquire) > 0 {
+            let notified = self.inflight_zero.notified();
+            if self.inflight.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct InstanceBridge(Arc<ActivationRuntime>);
+impl maka_js_runtime::plugin::RequestBridge for InstanceBridge {
+    fn invoke(
+        &self,
+        input: Value,
+    ) -> BoxFuture<'static, std::result::Result<Value, maka_js_runtime::plugin::Error>> {
+        let request = (|| {
+            let operation: HostRequest = serde_json::from_value(input).map_err(message)?;
+            self.0.handle_shared_operation(operation, None)
+        })();
+        Box::pin(async move {
+            request
+                .map_err(|diagnostic| maka_js_runtime::plugin::Error::Rejected { diagnostic })?
+                .await
+                .map_err(|diagnostic| maka_js_runtime::plugin::Error::Rejected { diagnostic })
+        })
+    }
+}
+
+struct Module {
+    module: maka_js_runtime::plugin::Module,
+    runtime: Arc<Mutex<Option<Arc<ActivationRuntime>>>>,
+    owner: Arc<Mutex<Option<ContextOwner>>>,
+}
 impl backend::Module for Module {
     fn activate(
         &self,
         entry: Arc<EntryDeclaration>,
         configuration: Value,
+        instance: HostInstanceContext,
     ) -> BoxFuture<'static, Result<backend::Exports>> {
-        let module = self.0.clone();
+        let module = self.module.clone();
+        let runtime = ActivationRuntime::new(instance);
+        *self.runtime.lock().unwrap() = Some(runtime.clone());
+        let owner_slot = self.owner.clone();
         Box::pin(async move {
-            let actual: BTreeMap<String, HostActivation> = serde_json::from_value(
-                module
-                    .call(vec!["activate".into()], vec![configuration])
-                    .await
-                    .map_err(message)?,
-            )
-            .map_err(message)?;
-            entry
-                .check_exports(&actual, |actual| &actual.contract)
+            let owner = ContextOwner::new(Arc::new(InstanceBridge(runtime.clone())));
+            let activated = async {
+                let actual: BTreeMap<String, HostActivation> = serde_json::from_value(
+                    module
+                        .call_with_context(vec!["activate".into()], vec![configuration], &owner)
+                        .await
+                        .map_err(message)?,
+                )
                 .map_err(message)?;
-            let mut exports = BTreeMap::new();
-            for (name, actual) in actual {
-                let Interface::Service { methods } = &actual.contract.interface else {
-                    return Err("Host export must declare a service".into());
-                };
-                if actual.service.is_empty() {
-                    return Err("service namespace is missing".into());
-                }
-                let callbacks = module
-                    .capture(actual.service, methods.keys().cloned().collect())
-                    .await
+                entry
+                    .check_exports(&actual, |actual| &actual.contract)
                     .map_err(message)?;
-                exports.insert(
-                    name,
-                    Published {
-                        contract: actual.contract,
-                        value: Arc::new(Service(callbacks)) as Arc<dyn Handler>,
-                    },
-                );
+                let mut exports = BTreeMap::new();
+                for (name, actual) in actual {
+                    let Interface::Service { methods } = &actual.contract.interface else {
+                        return Err("Host export must declare a service".into());
+                    };
+                    if actual.service.is_empty() {
+                        return Err("service namespace is missing".into());
+                    }
+                    let callbacks = module
+                        .capture(actual.service, methods.keys().cloned().collect())
+                        .await
+                        .map_err(message)?;
+                    exports.insert(
+                        name,
+                        Published {
+                            contract: actual.contract,
+                            value: Arc::new(Service {
+                                callbacks,
+                                runtime: runtime.clone(),
+                            }) as Arc<dyn Handler>,
+                        },
+                    );
+                }
+                Ok(exports)
             }
-            Ok(exports)
+            .await;
+            match activated {
+                Ok(exports) => {
+                    if runtime.shutdown.is_cancelled() {
+                        drop(owner);
+                        runtime.close().await;
+                        return Err("plugin activation was cancelled".into());
+                    }
+                    *owner_slot.lock().unwrap() = Some(owner);
+                    Ok(exports)
+                }
+                Err(error) => {
+                    drop(owner);
+                    runtime.close().await;
+                    Err(error)
+                }
+            }
         })
     }
     fn close(&self) -> BoxFuture<'static, Result<()>> {
-        let module = self.0.clone();
-        Box::pin(async move { module.close().await.map_err(message) })
+        let module = self.module.clone();
+        let runtime = self.runtime.lock().unwrap().take();
+        let owner = self.owner.lock().unwrap().take();
+        Box::pin(async move {
+            let mut hook_error: Option<String> = None;
+            if let Some(runtime) = runtime {
+                if let Err(error) = module
+                    .call_optional_with_timeout(
+                        vec!["close".into()],
+                        vec![],
+                        Duration::from_secs(5),
+                    )
+                    .await
+                {
+                    hook_error = Some(error.to_string());
+                }
+                drop(owner);
+                runtime.close().await;
+            } else {
+                drop(owner);
+            }
+            let close_res = module.close().await.map_err(message);
+            match (close_res, hook_error) {
+                (Err(err), _) => Err(err),
+                (Ok(()), Some(err)) => Err(err),
+                (Ok(()), None) => Ok(()),
+            }
+        })
     }
 }
-struct Service(Captured);
+
+struct Service {
+    callbacks: Captured,
+    runtime: Arc<ActivationRuntime>,
+}
 impl Handler for Service {
     fn call(
         &self,
@@ -120,7 +951,8 @@ impl Handler for Service {
         input: Value,
         context: Context,
     ) -> BoxFuture<'static, HandlerResult> {
-        let callbacks = self.0.clone();
+        let callbacks = self.callbacks.clone();
+        let runtime = self.runtime.clone();
         Box::pin(async move {
             let observation = serde_json::to_value(HostObservation {
                 source: context.scope().identity.clone(),
@@ -129,21 +961,25 @@ impl Handler for Service {
             .map_err(|error| HandlerError::Unknown {
                 diagnostic: error.to_string(),
             })?;
+            let streams = Arc::new(RequestStreams::default());
             let request = Arc::new(Request {
                 context,
+                runtime: runtime.clone(),
+                streams: streams.clone(),
                 completion: Mutex::new(None),
             });
-            let value = callbacks
+            let result = callbacks
                 .call_with_context(&method, vec![input, observation], request.clone())
-                .await
-                .map_err(|error| match error {
-                    maka_js_runtime::plugin::Error::Rejected { diagnostic } => {
-                        HandlerError::Returned { diagnostic }
-                    }
-                    maka_js_runtime::plugin::Error::Unavailable { diagnostic } => {
-                        HandlerError::Unknown { diagnostic }
-                    }
-                })?;
+                .await;
+            runtime.cleanup_request_streams(&streams).await;
+            let value = result.map_err(|error| match error {
+                maka_js_runtime::plugin::Error::Rejected { diagnostic } => {
+                    HandlerError::Returned { diagnostic }
+                }
+                maka_js_runtime::plugin::Error::Unavailable { diagnostic } => {
+                    HandlerError::Unknown { diagnostic }
+                }
+            })?;
             let completion = request
                 .completion
                 .lock()
@@ -161,8 +997,11 @@ impl Handler for Service {
         })
     }
 }
+
 struct Request {
     context: Context,
+    runtime: Arc<ActivationRuntime>,
+    streams: Arc<RequestStreams>,
     completion: Mutex<Option<(Value, StateChange)>>,
 }
 impl maka_js_runtime::plugin::RequestBridge for Request {
@@ -172,8 +1011,6 @@ impl maka_js_runtime::plugin::RequestBridge for Request {
     ) -> BoxFuture<'static, std::result::Result<Value, maka_js_runtime::plugin::Error>> {
         let request = (|| {
             let operation: HostRequest = serde_json::from_value(input).map_err(message)?;
-            // Serialize the last descriptor with admission, not asynchronous work.
-            // Previously accepted requests retain their own original Scope tickets.
             let mut completion = self
                 .completion
                 .lock()
@@ -187,19 +1024,20 @@ impl maka_js_runtime::plugin::RequestBridge for Request {
                     *completion = Some((value.clone(), state));
                     Ok(Box::pin(async move { Ok(value) }) as BoxFuture<'static, Result<Value>>)
                 }
-                operation => Ok(self.context.request(operation)),
+                operation => self
+                    .runtime
+                    .handle_shared_operation(operation, Some((&self.context, &self.streams))),
             }
         })();
         Box::pin(async move {
             request
-                .map_err(|error| maka_js_runtime::plugin::Error::Rejected {
-                    diagnostic: error.to_string(),
-                })?
+                .map_err(|diagnostic| maka_js_runtime::plugin::Error::Rejected { diagnostic })?
                 .await
                 .map_err(|diagnostic| maka_js_runtime::plugin::Error::Rejected { diagnostic })
         })
     }
 }
-fn message(error: impl ToString) -> String {
+
+fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
 }

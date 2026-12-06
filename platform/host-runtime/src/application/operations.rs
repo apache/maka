@@ -93,7 +93,7 @@ pub(super) fn provide(native: &mut NativeRegistry) -> Result<()> {
     )
 }
 
-pub(super) fn receipt_reply(
+pub fn receipt_reply(
     reference: RecoveryRef,
     observation: Result<Option<OperationObservation>>,
 ) -> OperationReply {
@@ -111,7 +111,7 @@ pub(super) fn receipt_reply(
 }
 
 // Delivery failure must never replace the original journal's durable outcome.
-pub(super) fn receipt_value(mut reply: OperationReply) -> Result<Value> {
+pub fn receipt_value(mut reply: OperationReply) -> Result<Value> {
     let value = serde_json::to_value(&reply).map_err(|e| e.to_string())?;
     if maka_plugin_core::json::exact_numbers(&value).is_ok() {
         return Ok(value);

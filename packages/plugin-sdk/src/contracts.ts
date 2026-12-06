@@ -33,6 +33,12 @@ export const contracts: {
     transport: 'remote';
     interface: Extract<Contract['interface'], { kind: 'service' }>;
   };
+  toolProvider: Contract & {
+    name: 'maka.agent.ToolProvider';
+    version: 1;
+    transport: 'remote';
+    interface: Extract<Contract['interface'], { kind: 'service' }>;
+  };
   questions: Contract & {
     name: 'maka.interactions.Questions';
     version: 1;
@@ -71905,6 +71911,103 @@ export const contracts: {
       },
     },
   },
+  toolProvider: {
+    name: 'maka.agent.ToolProvider',
+    version: 1,
+    transport: 'remote',
+    interface: {
+      kind: 'service',
+      methods: {
+        callTool: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentToolProviderCallInput',
+            type: 'object',
+            properties: {
+              name: {
+                type: 'string',
+                minLength: 1,
+              },
+              arguments: true,
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              workspacePath: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['name', 'arguments', 'sessionId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentToolProviderCallOutput',
+            type: 'object',
+            properties: {
+              content: true,
+              isError: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            additionalProperties: false,
+            required: ['content'],
+          },
+          resources: {},
+        },
+        listTools: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentToolProviderListInput',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentToolProviderListOutput',
+            type: 'object',
+            properties: {
+              tools: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentToolProviderTool',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['tools'],
+            $defs: {
+              AgentToolProviderTool: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  description: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  inputSchema: true,
+                  nestable: {
+                    type: 'boolean',
+                    default: true,
+                  },
+                },
+                additionalProperties: false,
+                required: ['name', 'description', 'inputSchema'],
+              },
+            },
+          },
+          resources: {},
+        },
+      },
+    },
+  },
   questions: {
     name: 'maka.interactions.Questions',
     version: 1,
@@ -90065,6 +90168,17 @@ export const contracts: {
                       package: {
                         $ref: '#/$defs/PackageRef',
                       },
+                      usePackage: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/PackageUse',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        default: null,
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'package'],
@@ -90083,6 +90197,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'revision'],
+              },
+              PackageUse: {
+                type: 'string',
+                enum: ['host', 'ui', 'composition'],
               },
             },
           },
@@ -91297,6 +91415,14 @@ export const contracts: {
                   package: {
                     $ref: '#/$defs/PackageRef',
                   },
+                  entries: {
+                    $ref: '#/$defs/PackageEntries',
+                    default: {
+                      host: false,
+                      ui: false,
+                      composition: false,
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: ['source', 'package'],
@@ -91332,6 +91458,24 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'revision'],
+              },
+              PackageEntries: {
+                type: 'object',
+                properties: {
+                  host: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  ui: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  composition: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               ManagementRejection: {
                 type: 'string',
@@ -91445,6 +91589,14 @@ export const contracts: {
                   package: {
                     $ref: '#/$defs/PackageRef',
                   },
+                  entries: {
+                    $ref: '#/$defs/PackageEntries',
+                    default: {
+                      host: false,
+                      ui: false,
+                      composition: false,
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: ['source', 'package'],
@@ -91480,6 +91632,24 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'revision'],
+              },
+              PackageEntries: {
+                type: 'object',
+                properties: {
+                  host: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  ui: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  composition: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               ManagementRejection: {
                 type: 'string',
@@ -91586,6 +91756,14 @@ export const contracts: {
                   package: {
                     $ref: '#/$defs/PackageRef',
                   },
+                  entries: {
+                    $ref: '#/$defs/PackageEntries',
+                    default: {
+                      host: false,
+                      ui: false,
+                      composition: false,
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: ['source', 'package'],
@@ -91621,6 +91799,24 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'revision'],
+              },
+              PackageEntries: {
+                type: 'object',
+                properties: {
+                  host: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  ui: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  composition: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               ManagementRejection: {
                 type: 'string',
@@ -92053,6 +92249,13 @@ export const contracts: {
                   $ref: '#/$defs/ManagedImport',
                 },
               },
+              exports: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/ManagedExport',
+                },
+                default: [],
+              },
             },
             additionalProperties: false,
             required: ['source', 'package', 'path', 'fields', 'imports'],
@@ -92216,12 +92419,17 @@ export const contracts: {
                   contract: {
                     type: 'string',
                   },
+                  version: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                   cardinality: {
                     $ref: '#/$defs/Cardinality',
                   },
                 },
                 additionalProperties: false,
-                required: ['name', 'contract', 'cardinality'],
+                required: ['name', 'contract', 'version', 'cardinality'],
               },
               Cardinality: {
                 oneOf: [
@@ -92269,6 +92477,24 @@ export const contracts: {
                     required: ['kind', 'min', 'max'],
                   },
                 ],
+              },
+              ManagedExport: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  contract: {
+                    type: 'string',
+                  },
+                  version: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['name', 'contract', 'version'],
               },
             },
           },
@@ -94504,6 +94730,13 @@ export const contracts: {
               },
               enabled: {
                 type: 'boolean',
+              },
+              related: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/InstanceId',
+                },
+                default: [],
               },
             },
             additionalProperties: false,

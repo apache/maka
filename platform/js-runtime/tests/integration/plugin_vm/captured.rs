@@ -310,22 +310,30 @@ async fn pure_worker_has_no_ambient_host_ops() {
 }
 
 #[tokio::test]
-async fn pure_and_scoped_workers_decode_binary_base64_without_ambient_host_capabilities() {
+async fn pure_and_scoped_workers_expose_codecs_and_scoped_ergonomics() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        for vm in [
-            Vm::pure(Limits::default()).unwrap(),
-            Vm::scoped(Limits::default()).unwrap(),
+        for (scoped, vm) in [
+            (false, Vm::pure(Limits::default()).unwrap()),
+            (true, Vm::scoped(Limits::default()).unwrap()),
         ] {
             let module = vm.load("codec.mjs".into(), r#"
                 export function decode() {
                     const bytes = Uint8Array.from(atob('AP8b5Lit5paH8J+Zgg=='), c => c.charCodeAt(0));
                     let invalid;
                     try { atob('invalid!'); } catch (error) { invalid = error.name; }
-                    return {bytes: Array.from(bytes), text: new TextDecoder().decode(bytes.subarray(3)),
+                    return {
+                        bytes: Array.from(bytes),
+                        text: new TextDecoder().decode(bytes.subarray(3)),
                         encoded: Array.from(new TextEncoder().encode('A')),
+                        roundtrip: btoa('maka'),
                         query: new URL('https://example.test/?value=embedded').searchParams.get('value'),
-                        invalid, deno: typeof Deno, buffer: typeof Buffer,
-                        fetch: typeof fetch, console: typeof console};
+                        invalid,
+                        deno: typeof Deno,
+                        buffer: typeof Buffer,
+                        console: typeof console,
+                        timer: typeof setTimeout,
+                        uuidLen: typeof crypto === 'object' ? crypto.randomUUID().length : 0,
+                    };
                 }
             "#.into()).unwrap();
             let result = module.call(vec!["decode".into()], vec![]).await;
@@ -333,23 +341,31 @@ async fn pure_and_scoped_workers_decode_binary_base64_without_ambient_host_capab
             vm.shutdown().await;
             assert_eq!(result.unwrap(), json!({
                 "bytes": [0, 255, 27, 228, 184, 173, 230, 150, 135, 240, 159, 153, 130],
-                "text": "中文🙂", "encoded": [65], "query": "embedded",
-                "invalid": "InvalidCharacterError", "deno": "undefined", "buffer": "undefined",
-                "fetch": "undefined", "console": "undefined"
+                "text": "中文🙂",
+                "encoded": [65],
+                "roundtrip": "bWFrYQ==",
+                "query": "embedded",
+                "invalid": "InvalidCharacterError",
+                "deno": "undefined",
+                "buffer": "undefined",
+                "console": if scoped { "object" } else { "undefined" },
+                "timer": if scoped { "function" } else { "undefined" },
+                "uuidLen": if scoped { 36 } else { 0 },
             }));
         }
     }).await.unwrap();
 }
 
 #[tokio::test]
-async fn pure_and_scoped_plugins_enforce_off_heap_budget_and_disable_wasm() {
+async fn pure_and_scoped_plugins_enforce_off_heap_budget_and_allow_scoped_wasm() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let limits = Limits {
             heap_bytes: 16 * 1024 * 1024,
             ..Limits::default()
         };
-        let factories: [fn(Limits) -> Result<Vm, Error>; 2] = [Vm::pure, Vm::scoped];
-        for make_vm in factories {
+        let factories: [(bool, fn(Limits) -> Result<Vm, Error>); 2] =
+            [(false, Vm::pure), (true, Vm::scoped)];
+        for (scoped, make_vm) in factories {
             let vm = make_vm(limits.clone()).unwrap();
             let module = vm
                 .load(
@@ -384,7 +400,7 @@ async fn pure_and_scoped_plugins_enforce_off_heap_budget_and_disable_wasm() {
             assert_eq!(
                 ok,
                 json!({
-                    "wasm": "undefined",
+                    "wasm": if scoped { "object" } else { "undefined" },
                     "sab": "undefined",
                     "atomics": "undefined",
                     "resizableError": "RangeError",

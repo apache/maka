@@ -24,6 +24,7 @@ pub mod executor;
 pub mod external;
 pub mod role;
 pub mod session;
+pub mod tool_provider;
 pub use contract::{Configuration, ModelSelection, configuration_schema, contract};
 pub const IMPLEMENTATION: &str = "maka.agent.api";
 pub const EXPORT: &str = "agent";

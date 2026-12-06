@@ -28,7 +28,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
     task::Poll,
 };
-use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 struct Loaded {
     code: engine::Module,
@@ -39,7 +39,6 @@ struct Loaded {
 struct Request {
     module: Module,
     reply: oneshot::Sender<Result<serde_json::Value>>,
-    _bytes: OwnedSemaphorePermit,
     context: Option<Arc<super::request::Owner>>,
 }
 type Pending = FuturesUnordered<LocalBoxFuture<'static, (u64, Result<v8::Global<v8::Value>>)>>;
@@ -91,9 +90,12 @@ pub(super) async fn run(
                             name,
                             source,
                             state,
-                            bytes,
                         } => {
-                            match engine::load(&mut runtime, &name, &source) {
+                            super::request::register_module(&mut runtime, id);
+                            let prev_mod = super::request::set_current_module(&mut runtime, id);
+                            let loaded = engine::load(&mut runtime, &name, &source);
+                            super::request::set_current_module(&mut runtime, prev_mod);
+                            match loaded {
                                 Ok(code) => {
                                     modules.insert(
                                         id,
@@ -108,18 +110,18 @@ pub(super) async fn run(
                                     states.insert(id, state);
                                 }
                                 Err(error) => {
+                                    super::request::close_module(&mut runtime, id);
                                     state.send_replace(State::Closed(Some(error)));
                                 }
                             }
-                            drop(bytes);
                         }
                         Command::Call {
                             module,
                             target,
                             args,
                             context,
+                            timeout,
                             reply,
-                            bytes,
                         } => {
                             let Some(loaded) =
                                 modules.get_mut(&module.0.id).filter(|loaded| !loaded.closing)
@@ -128,20 +130,35 @@ pub(super) async fn run(
                                 let _ = reply.send(Err(failed("module is retired")));
                                 continue;
                             };
+                            let prev_mod =
+                                super::request::set_current_module(&mut runtime, module.0.id);
                             let call = match target {
-                                Target::Path(path) => {
-                                    engine::call(&mut runtime, &loaded.code, &path, &args)
-                                }
+                                Target::Path { path, optional } => engine::call(
+                                    &mut runtime,
+                                    &loaded.code,
+                                    &path,
+                                    &args,
+                                    context.as_ref(),
+                                    optional,
+                                ),
                                 Target::Captured { callback, method } => loaded
                                     .callbacks
                                     .get(&callback)
                                     .ok_or_else(|| failed("callback registration released"))
                                     .and_then(|callbacks| {
-                                        engine::call_bound(&mut runtime, callbacks, &method, &args, context.as_ref())
+                                        engine::call_bound(
+                                            &mut runtime,
+                                            callbacks,
+                                            &method,
+                                            &args,
+                                            context.as_ref(),
+                                        )
+                                        .map(Some)
                                     }),
                             };
+                            super::request::set_current_module(&mut runtime, prev_mod);
                             match call {
-                                Ok(call) => {
+                                Ok(Some(call)) => {
                                     next_call = next_call
                                         .checked_add(1)
                                         .ok_or_else(|| failed("call identity exhausted"))?;
@@ -152,11 +169,29 @@ pub(super) async fn run(
                                         Request {
                                             module,
                                             reply,
-                                            _bytes: bytes,
                                             context,
                                         },
                                     );
-                                    pending.push(Box::pin(async move { (id, call.await) }));
+                                    match timeout {
+                                        Some(limit) => {
+                                            pending.push(Box::pin(async move {
+                                                match tokio::time::timeout(limit, call).await {
+                                                    Ok(result) => (id, result),
+                                                    Err(_) => (
+                                                        id,
+                                                        Err(failed("plugin call timed out")),
+                                                    ),
+                                                }
+                                            }));
+                                        }
+                                        None => {
+                                            pending.push(Box::pin(async move { (id, call.await) }));
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    drop(context);
+                                    let _ = reply.send(Ok(serde_json::Value::Null));
                                 }
                                 Err(error) => {
                                     drop(context);
@@ -165,7 +200,7 @@ pub(super) async fn run(
                             }
                         }
                         Command::Capture {
-                            module, namespace, methods, reply, bytes: _bytes,
+                            module, namespace, methods, reply,
                         } => {
                             if reply.is_closed() {
                                 continue;
@@ -205,7 +240,7 @@ pub(super) async fn run(
                             if let Some(module) = modules.get_mut(&id) {
                                 module.closing = true;
                                 if module.calls == 0 {
-                                    close(&mut modules, &mut states, id);
+                                    close(&mut runtime, &mut modules, &mut states, id);
                                 }
                             }
                         }
@@ -239,7 +274,7 @@ pub(super) async fn run(
                         if let Some(module) = modules.get_mut(&request.module.0.id) {
                             module.calls -= 1;
                             if module.closing && module.calls == 0 {
-                                close(&mut modules, &mut states, request.module.0.id);
+                                close(&mut runtime, &mut modules, &mut states, request.module.0.id);
                             }
                         }
                     }
@@ -300,10 +335,12 @@ pub(super) async fn run(
 }
 
 fn close(
+    runtime: &mut deno_core::JsRuntime,
     modules: &mut BTreeMap<u64, Loaded>,
     states: &mut BTreeMap<u64, watch::Sender<State>>,
     id: u64,
 ) {
+    super::request::close_module(runtime, id);
     modules.remove(&id);
     if let Some(state) = states.remove(&id) {
         state.send_replace(State::Closed(None));

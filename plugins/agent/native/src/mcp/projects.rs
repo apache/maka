@@ -158,10 +158,13 @@ impl Catalog {
         let mut bindings = BTreeMap::new();
         self.collect_bindings(&mut bindings);
         names.into_iter().find(|name| {
-            self.bindings.contains_key(*name)
-                && !bindings
-                    .get(*name)
-                    .is_some_and(|binding| binding.available())
+            self.bindings.get(*name).is_some_and(|generation| {
+                generation
+                    .as_deref()
+                    .is_none_or(|id| id.starts_with("mcp:"))
+            }) && !bindings
+                .get(*name)
+                .is_some_and(|binding| binding.available())
         })
     }
     pub(crate) fn for_run(

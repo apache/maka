@@ -42,6 +42,10 @@
         "version": 81,
         "sha384": "692829384d74fa87580bfd7792303868fdd6fefe026dd510811ffd86b6a97fdb536ac752b80875024abe008e53c69993"
       },
+      "platform/event-log/migrations/0082_remove_native_grants.sql": {
+        "version": 82,
+        "sha384": "c816a816acd4576e12af4ac9887e168fa9e11aad5634edf96c1763e3a98a89d78e8eb4a7e5e5ac2d7ffcae0e39fec295"
+      },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
         "sha384": "cc1d058e9b871d3ecdb844b7cd525dfa695cadbf0a70c2133def97d2f527089a198d3d433b0daa78bf214cf682a7f0c2"

@@ -37,8 +37,31 @@ impl Context {
                     serde_json::to_value(result.await?).map_err(|error| error.to_string())
                 }) as BoxFuture<'static, Result<Value>>)
             }
+            HostRequest::StateWrite { mutations } => {
+                let result = self.state_write(mutations)?;
+                Ok(Box::pin(async move {
+                    serde_json::to_value(result.await?).map_err(|error| error.to_string())
+                }) as BoxFuture<'static, Result<Value>>)
+            }
             HostRequest::CompleteState { .. } => {
                 Err("pure state completion is only available through the callback bridge".into())
+            }
+            HostRequest::Subscribe { .. }
+            | HostRequest::SubscriptionNext { .. }
+            | HostRequest::SubscriptionClose { .. }
+            | HostRequest::BeginMutation { .. }
+            | HostRequest::MutationNext { .. }
+            | HostRequest::MutationCancel { .. }
+            | HostRequest::Fetch { .. }
+            | HostRequest::WebSocketConnect { .. }
+            | HostRequest::WebSocketSend { .. }
+            | HostRequest::WebSocketRecv { .. }
+            | HostRequest::WebSocketClose { .. }
+            | HostRequest::ProcessSpawn { .. }
+            | HostRequest::ProcessWrite { .. }
+            | HostRequest::ProcessRead { .. }
+            | HostRequest::ProcessKill { .. } => {
+                Err("operation is handled by the script activation bridge".into())
             }
             HostRequest::Emit { value } => {
                 let emitted = self.emit(value);
@@ -105,6 +128,12 @@ impl Context {
     }
 }
 impl Context {
+    pub fn forward_attachments(
+        &self,
+        attachments: BTreeMap<String, String>,
+    ) -> Result<Attachments> {
+        self.forward(attachments)
+    }
     fn forward(&self, attachments: BTreeMap<String, String>) -> Result<Attachments> {
         attachments
             .into_iter()
@@ -123,16 +152,7 @@ impl Context {
         }
         let slot = match &operation {
             HostRequest::Metadata { slot } | HostRequest::Read { slot, .. } => slot,
-            HostRequest::Emit { .. }
-            | HostRequest::Call { .. }
-            | HostRequest::Mutate { .. }
-            | HostRequest::Recover { .. }
-            | HostRequest::LookupIntent { .. }
-            | HostRequest::StateRead { .. }
-            | HostRequest::StateScan { .. }
-            | HostRequest::CompleteState { .. } => {
-                unreachable!()
-            }
+            _ => unreachable!(),
         };
         let resource = self
             .attachments
@@ -160,16 +180,7 @@ impl Context {
                 }
                 Ok(serde_json::json!(bytes))
             }
-            HostRequest::Emit { .. }
-            | HostRequest::Call { .. }
-            | HostRequest::Mutate { .. }
-            | HostRequest::Recover { .. }
-            | HostRequest::LookupIntent { .. }
-            | HostRequest::StateRead { .. }
-            | HostRequest::StateScan { .. }
-            | HostRequest::CompleteState { .. } => {
-                unreachable!()
-            }
+            _ => unreachable!(),
         }));
         match result {
             Ok(result) => {

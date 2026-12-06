@@ -50,6 +50,10 @@ export default localizePackage({
           contract: sdk.contracts.workspaceProcesses,
           cardinality: { kind: 'optional' },
         },
+        toolProviders: {
+          contract: sdk.contracts.toolProvider,
+          cardinality: { kind: 'many', min: 0, max: 32 },
+        },
       },
     },
   },
