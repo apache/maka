@@ -76,6 +76,7 @@ export interface DraftVault {
 export function createDraftVault(): DraftVault {
   let versionCounter = 0;
   const drafts = new Map<string, SavedNoteDraft>();
+  const migratedTo = new Map<string, { targetKey: string; editVersion: number }>();
   const liveReaders = new Map<symbol, () => string | null>();
   let mergedTarget: DraftVault | null = null;
   const discardedThrough = new Map<string, number>();
@@ -131,6 +132,21 @@ export function createDraftVault(): DraftVault {
     if (existing && (upToVersion === undefined || existing.editVersion <= upToVersion)) {
       drafts.delete(docKey);
     }
+    // Forward versioned save-completion clears if the draft moved before the reply landed.
+    if (upToVersion !== undefined) {
+      let curKey = docKey;
+      const visited = new Set<string>([curKey]);
+      while (true) {
+        const hop = migratedTo.get(curKey);
+        if (!hop || hop.editVersion > upToVersion || visited.has(hop.targetKey)) break;
+        visited.add(hop.targetKey);
+        curKey = hop.targetKey;
+        const moved = drafts.get(curKey);
+        if (moved && moved.editVersion <= upToVersion) {
+          drafts.delete(curKey);
+        }
+      }
+    }
   };
 
   const getTab = (tabKey: string): RememberedTabEntry | undefined => rememberedTabs.get(tabKey);
@@ -159,6 +175,7 @@ export function createDraftVault(): DraftVault {
       if (prevNewFloor >= existing.editVersion) {
         discardedThrough.delete(newKey);
       }
+      migratedTo.set(oldKey, { targetKey: newKey, editVersion: existing.editVersion });
       drafts.set(newKey, existing);
     }
     for (const [tabKey, entry] of rememberedTabs) {
