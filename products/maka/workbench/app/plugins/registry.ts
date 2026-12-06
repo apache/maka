@@ -140,7 +140,6 @@ export function createPlugins(application = nativeHost) {
   let stageHandler:
     | ((contribution: UiContributionRef, options?: StageOpenOptions) => void)
     | undefined;
-  let panelHandler: ((contribution: UiContributionRef, input?: unknown) => void) | undefined;
   const statusHandles = new Map<string, { api: UiStatusItems; dispose(): void }>();
   const hasShell = () =>
     Boolean(shell && typeof shell.available === 'function' && shell.available());

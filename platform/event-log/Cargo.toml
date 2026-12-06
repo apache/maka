@@ -39,6 +39,7 @@ schemars.workspace = true
 uuid.workspace = true
 rusqlite = { workspace = true, features = ["functions", "blob", "hooks"] }
 async-channel = "2.5.0"
+base64 = "0.23.1"
 url = "2"
 futures-util.workspace = true
 serde_json.workspace = true
