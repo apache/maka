@@ -22,6 +22,7 @@ import { DiffView } from 'nsh/base';
 import type { UiToolProps } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../products/maka/workbench/app/locale';
+import { activityFailure } from '../../../../products/maka/workbench/app/toolActivityPresentation';
 import {
   Button,
   bodyTextStyle,
@@ -39,7 +40,7 @@ import {
 } from '../../../../products/maka/workbench/app/ui';
 import { formatNoteUri } from './store';
 
-export type NotesToolMethod = 'list' | 'read' | 'write' | 'create' | 'edit' | 'patch' | 'moveNote';
+export type NotesToolMethod = 'list' | 'read' | 'write';
 
 export interface NotesToolCardProps extends UiToolProps {
   readonly method: NotesToolMethod;
@@ -110,19 +111,10 @@ function unwrapEnvelope(
   isError: boolean,
 ): { kind: 'failed'; message: string } | { kind: 'completed'; value: unknown } | { kind: 'raw' } {
   const obj = record(value);
-  if (obj?.kind === 'failed' && typeof obj.message === 'string') {
-    return { kind: 'failed', message: obj.message };
-  }
-  if (isError) {
-    const message =
-      typeof value === 'string'
-        ? value
-        : typeof obj?.message === 'string'
-          ? obj.message
-          : typeof obj?.text === 'string'
-            ? obj.text
-            : '';
-    if (message.trim()) return { kind: 'failed', message };
+  if (isError || obj?.kind === 'failed') {
+    const failure = activityFailure(value);
+    if (failure?.kind === 'failure') return { kind: 'failed', message: failure.message };
+    if (isError) return { kind: 'raw' };
   }
   if (obj?.kind === 'completed' && 'value' in obj) {
     return { kind: 'completed', value: obj.value };
@@ -588,15 +580,15 @@ function NotesToolArguments(props: NotesToolCardProps) {
     );
   }
 
-  const effectiveMethod = (): NotesToolMethod => {
-    if (props.method !== 'write') return props.method;
+  const writeAction = (): 'write' | 'patch' | 'move' => {
     const action = record(props.value)?.action;
     if (action === 'patch') return 'patch';
-    if (action === 'move') return 'moveNote';
+    if (action === 'move') return 'move';
     return 'write';
   };
 
-  if (props.method === 'write') {
+  // props.method === 'write'
+  {
     const parsedWrite = () => {
       const args = record(props.value);
       if (!args) return null;
@@ -628,10 +620,10 @@ function NotesToolArguments(props: NotesToolCardProps) {
     };
     return (
       <If
-        when={effectiveMethod() === 'patch'}
+        when={writeAction() === 'patch'}
         else={
           <If
-            when={effectiveMethod() === 'moveNote'}
+            when={writeAction() === 'move'}
             else={
               <If when={!hasSuccessfulResult()}>
                 <If
@@ -713,135 +705,6 @@ function NotesToolArguments(props: NotesToolCardProps) {
       </If>
     );
   }
-
-  if (props.method === 'create') {
-    const parsed = () => {
-      const args = record(props.value);
-      if (!args) return null;
-      const title =
-        typeof args.title === 'string' && args.title.trim()
-          ? args.title.trim()
-          : typeof args.id === 'string' && args.id.trim()
-            ? args.id.trim()
-            : '';
-      const id = typeof args.id === 'string' && args.id.trim() ? args.id.trim() : undefined;
-      const content = typeof args.content === 'string' ? args.content : '';
-      return { title: title || tr('Create note'), id, content };
-    };
-    return (
-      <If when={!hasSuccessfulResult()}>
-        <If
-          when={parsed() !== null}
-          else={<LiteralFallback field="arguments" value={props.value} />}
-        >
-          <View style={{ gap: 8, minWidth: 0 }}>
-            <NoteHeaderCard title={parsed()!.title} id={parsed()!.id} />
-            <If when={parsed()!.content.length > 0}>
-              <ContentPreview content={parsed()!.content} />
-            </If>
-          </View>
-        </If>
-      </If>
-    );
-  }
-
-  if (props.method === 'edit') {
-    const parsed = () => {
-      const args = record(props.value);
-      if (!args || typeof args.id !== 'string' || !args.id.trim()) return null;
-      return {
-        id: args.id.trim(),
-        content: typeof args.content === 'string' ? args.content : '',
-      };
-    };
-    return (
-      <If when={!hasSuccessfulResult()}>
-        <If
-          when={parsed() !== null}
-          else={<LiteralFallback field="arguments" value={props.value} />}
-        >
-          <View style={{ gap: 8, minWidth: 0 }}>
-            <NoteHeaderCard title={parsed()!.id} onOpen={() => open(parsed()!.id)} />
-            <ContentPreview content={parsed()!.content} />
-          </View>
-        </If>
-      </If>
-    );
-  }
-
-  if (props.method === 'patch') {
-    const parsed = () => {
-      const args = record(props.value);
-      if (
-        !args ||
-        typeof args.id !== 'string' ||
-        typeof args.oldString !== 'string' ||
-        typeof args.newString !== 'string'
-      )
-        return null;
-      return {
-        id: args.id.trim(),
-        oldString: args.oldString,
-        newString: args.newString,
-        replaceAll: args.replaceAll === true,
-      };
-    };
-    return (
-      <If when={parsed() !== null} else={<LiteralFallback field="arguments" value={props.value} />}>
-        <View style={{ gap: 8, minWidth: 0 }}>
-          <If when={!hasSuccessfulResult() || parsed()!.replaceAll}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, minWidth: 0 }}>
-              <If when={!hasSuccessfulResult() && parsed()!.id.length > 0}>
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <NoteHeaderCard title={parsed()!.id} onOpen={() => open(parsed()!.id)} />
-                </View>
-              </If>
-              <If when={parsed()!.replaceAll}>
-                <Badge label={tr('Replace all')} tone="muted" />
-              </If>
-            </View>
-          </If>
-          <PatchDiffBlock
-            oldString={parsed()!.oldString}
-            newString={parsed()!.newString}
-            userScroll={props.userScroll}
-          />
-        </View>
-      </If>
-    );
-  }
-
-  // moveNote
-  const moveArgs = () => {
-    const args = record(props.value);
-    if (!args || typeof args.id !== 'string' || typeof args.targetId !== 'string') return null;
-    return { id: args.id.trim(), targetId: args.targetId.trim() };
-  };
-  return (
-    <If when={moveArgs() !== null} else={<LiteralFallback field="arguments" value={props.value} />}>
-      <View
-        style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: 6,
-          paddingHorizontal: 10,
-          paddingVertical: 7,
-          borderRadius: radius(8),
-          backgroundColor: C.background,
-          minWidth: 0,
-        }}
-      >
-        <Text style={[{ ...codeTextStyle, color: C.secondary }, { userSelect: 'text' }]}>
-          {moveArgs()!.id}
-        </Text>
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>→</Text>
-        <Text style={[{ ...codeTextStyle, color: C.text }, { userSelect: 'text' }]}>
-          {moveArgs()!.targetId}
-        </Text>
-      </View>
-    </If>
-  );
 }
 
 function NotesToolResult(props: NotesToolCardProps) {
@@ -944,84 +807,7 @@ function NotesToolResult(props: NotesToolCardProps) {
       return <LiteralFallback field="result" value={props.value} />;
     }
 
-    if (props.method === 'create') {
-      const doc = parseNoteDoc(obj?.note);
-      if (!doc) return <LiteralFallback field="result" value={props.value} />;
-      const lines = countLines(doc.content);
-      return (
-        <View style={{ gap: 8, minWidth: 0 }}>
-          <NoteHeaderCard
-            title={doc.title}
-            id={doc.id}
-            uri={doc.uri}
-            badge={tr('Note created')}
-            badgeTone="success"
-            meta={lines > 0 ? tr('tool.code_lines_count', { count: lines }) : undefined}
-            onOpen={() => open(doc.uri)}
-          />
-          <If when={doc.content.length > 0}>
-            <ContentPreview content={doc.content} />
-          </If>
-        </View>
-      );
-    }
-
-    if (props.method === 'edit' || props.method === 'patch') {
-      if (obj?.kind === 'updated') {
-        const doc = parseNoteDoc(obj.note);
-        if (!doc) return <LiteralFallback field="result" value={props.value} />;
-        const lines = countLines(doc.content);
-        return (
-          <View style={{ gap: 8, minWidth: 0 }}>
-            <NoteHeaderCard
-              title={doc.title}
-              id={doc.id}
-              uri={doc.uri}
-              badge={tr('Note updated')}
-              badgeTone="success"
-              meta={lines > 0 ? tr('tool.code_lines_count', { count: lines }) : undefined}
-              onOpen={() => open(doc.uri)}
-            />
-            <If when={props.method === 'edit'}>
-              <ContentPreview content={doc.content} />
-            </If>
-          </View>
-        );
-      }
-      if (obj?.kind === 'conflict') {
-        const current = parseNoteDoc(obj.current);
-        return current ? (
-          <NoteHeaderCard
-            title={current.title}
-            id={current.id}
-            uri={current.uri}
-            badge={tr('Note revision conflict')}
-            badgeTone="warning"
-            onOpen={() => open(current.uri)}
-          />
-        ) : (
-          <WarningNotice text={tr('Note revision conflict')} />
-        );
-      }
-      if (obj?.kind === 'not_found') {
-        return <WarningNotice text={tr('Note not found')} />;
-      }
-      return <LiteralFallback field="result" value={props.value} />;
-    }
-
-    // moveNote
-    const doc = parseNoteDoc(obj?.note);
-    if (!doc) return <LiteralFallback field="result" value={props.value} />;
-    return (
-      <NoteHeaderCard
-        title={doc.title}
-        id={doc.id}
-        uri={doc.uri}
-        badge={tr('Note moved')}
-        badgeTone="success"
-        onOpen={() => open(doc.uri)}
-      />
-    );
+    return <LiteralFallback field="result" value={props.value} />;
   };
 
   return (

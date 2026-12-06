@@ -170,8 +170,6 @@
     "read_skill": "Read skill",
     "search_notes": "Search notes",
     "read_note": "Read note",
-    "create_note": "Create note",
-    "edit_note": "Edit note",
     "patch_note": "Patch note",
     "move_note": "Move note",
     "write_note": "Write note"

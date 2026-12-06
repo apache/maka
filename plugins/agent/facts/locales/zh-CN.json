@@ -170,8 +170,6 @@
     "read_skill": "读取技能",
     "search_notes": "搜索笔记",
     "read_note": "读取笔记",
-    "create_note": "创建笔记",
-    "edit_note": "编辑笔记",
     "patch_note": "修改笔记",
     "move_note": "移动笔记",
     "write_note": "写入笔记"

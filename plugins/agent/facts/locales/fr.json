@@ -170,8 +170,6 @@
     "read_skill": "Lire la compétence",
     "search_notes": "Rechercher des notes",
     "read_note": "Lire la note",
-    "create_note": "Créer une note",
-    "edit_note": "Modifier la note",
     "patch_note": "Appliquer un correctif à la note",
     "move_note": "Déplacer la note",
     "write_note": "Écrire la note"

@@ -212,7 +212,7 @@ export function installation(
     'notes',
     'write',
     'NoteWrite',
-    'Create, overwrite, patch, or move a Host-managed personal Note in Markdown (supports YAML frontmatter and fenced live blocks). Use action="write" (default) with content to create a new note or overwrite an existing note (including empty notes), action="patch" with oldString/newString for targeted edits without rewriting the whole note, or action="move" with id and targetId to rename/move into a folder path (e.g. "specs/overview"). Pass expectedRevision from NoteRead/NoteList for optimistic concurrency.',
+    'Create, overwrite, patch, or move a Host-managed personal Note in Markdown (supports YAML frontmatter and fenced live blocks). Use action="write" (default) with content to create a new note or overwrite an existing note (including empty notes), action="patch" with oldString/newString for targeted edits without rewriting the whole note, or action="move" with id and targetId to rename/move into a folder path (e.g. "specs/overview"). Pass expectedRevision from NoteRead/NoteList for optimistic concurrency on action="write" overwrites and action="patch" (action="move" only accepts id and targetId).',
   );
   for (const [method, name, description] of [
     [

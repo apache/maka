@@ -123,10 +123,6 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
             ['note-list', 'list'],
             ['note-read', 'read'],
             ['note-write', 'write'],
-            ['note-create', 'create'],
-            ['note-edit', 'edit'],
-            ['note-patch', 'patch'],
-            ['note-move', 'moveNote'],
           ] as const
         ).map(([id, method]: readonly [string, NotesToolMethod]) => [
           id,

@@ -170,8 +170,6 @@
     "read_skill": "스킬 읽기",
     "search_notes": "노트 검색",
     "read_note": "노트 읽기",
-    "create_note": "노트 만들기",
-    "edit_note": "노트 편집",
     "patch_note": "노트 수정",
     "move_note": "노트 이동",
     "write_note": "노트 작성"

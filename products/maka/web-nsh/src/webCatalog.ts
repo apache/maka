@@ -331,10 +331,6 @@ export function buildWebUiCatalog() {
           'note-list': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/list' },
           'note-read': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/read' },
           'note-write': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/write' },
-          'note-create': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/create' },
-          'note-edit': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/edit' },
-          'note-patch': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/patch' },
-          'note-move': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/moveNote' },
         },
       },
       {

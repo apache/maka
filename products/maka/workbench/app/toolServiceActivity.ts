@@ -307,45 +307,6 @@ export const serviceToolPresentations: Record<string, ActivityPresentation> = {
     arguments: noteWriteArguments,
     result: noteWriteResult,
   },
-  'maka.notes.Notes@1/create': {
-    title: () => tr('Create note'),
-    icon: 'note',
-    arguments: (value, { returned }) => {
-      if (returned) return [];
-      const input = record(value);
-      return [
-        ...section('Note', input?.title ?? input?.id),
-        ...section('Notes', input?.content, 'code'),
-      ];
-    },
-    result: (value) => noteDocResult(record(value)?.note, 'Note created', true),
-  },
-  'maka.notes.Notes@1/edit': {
-    title: () => tr('Edit note'),
-    icon: 'note',
-    arguments: (value, { returned }) => {
-      if (returned) return [];
-      const input = record(value);
-      return [...section('Note', input?.id, 'code'), ...section('Notes', input?.content, 'code')];
-    },
-    result: (value) => noteEditResult(value, true),
-  },
-  'maka.notes.Notes@1/patch': {
-    title: () => tr('Patch note'),
-    icon: 'note',
-    arguments: notePatchArguments,
-    result: (value) => noteEditResult(value, false),
-  },
-  'maka.notes.Notes@1/moveNote': {
-    title: () => tr('Move note'),
-    icon: 'note',
-    arguments: (value) => {
-      const input = record(value);
-      if (typeof input?.id !== 'string' || typeof input?.targetId !== 'string') return null;
-      return [{ label: tr('Move note'), text: `${input.id} → ${input.targetId}`, style: 'code' }];
-    },
-    result: (value) => noteDocResult(record(value)?.note, 'Note moved', false),
-  },
 };
 
 function noteLabel(doc: Record<string, unknown>): string {

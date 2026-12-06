@@ -584,10 +584,6 @@ pub(crate) fn catalog(
                     "list" => Some(Kind::ListNotes),
                     "read" => Some(Kind::ReadNote),
                     "write" => Some(Kind::WriteNote),
-                    "create" => Some(Kind::CreateNote),
-                    "edit" => Some(Kind::EditNote),
-                    "patch" => Some(Kind::PatchNote),
-                    "moveNote" => Some(Kind::MoveNote),
                     _ => None,
                 };
                 (kind, Group::Other, None)
