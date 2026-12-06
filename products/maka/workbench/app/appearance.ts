@@ -24,11 +24,13 @@ import { ownTitleBar } from './chrome';
 import { parseHex, presetRecipes, type PaletteRecipe } from './colorPalette';
 import {
   lookFromRecipe,
+  lookTokens,
   presetLooks,
   readLook,
   sameLook,
   unchanged,
   type Look,
+  type LookColors,
   type LookId,
 } from './look';
 
@@ -159,19 +161,58 @@ function createAppearanceOwner() {
     void applyFontWeight(weight - defaultFontWeight);
     persist(FONT_WEIGHT, String(weight));
   };
-  const applyFont = (value: Look | null) => {
-    const font = value?.cssVars.theme['font-sans'];
-    try {
-      setTheme(font ? { cssVars: { theme: { 'font-sans': font } } } : null);
-    } catch {
+  const themeVars = (colors: LookColors) => {
+    const t = lookTokens(colors);
+    return {
+      background: t.background,
+      foreground: t.text,
+      card: t.surface,
+      'card-foreground': t.text,
+      popover: t.surface,
+      'popover-foreground': t.text,
+      primary: t.accent,
+      'primary-foreground': t.onAccent,
+      secondary: t.raised,
+      'secondary-foreground': t.secondary,
+      muted: t.raised,
+      'muted-foreground': t.muted,
+      accent: t.pressed,
+      'accent-foreground': t.text,
+      border: t.line,
+      input: t.line,
+      ring: t.accent,
+    };
+  };
+  const applyTheme = (value: Look | null) => {
+    if (!value) {
       setTheme(null);
+      return;
+    }
+    const colors = {
+      light: themeVars(value.cssVars.light),
+      dark: themeVars(value.cssVars.dark),
+    };
+    const font = value.cssVars.theme['font-sans'];
+    try {
+      setTheme({
+        cssVars: {
+          ...colors,
+          ...(font ? { theme: { 'font-sans': font } } : {}),
+        },
+      });
+    } catch {
+      try {
+        setTheme({ cssVars: colors });
+      } catch {
+        setTheme(null);
+      }
     }
   };
   const showLook = (value: Look | null) => {
     const shown = value && value.base === 'default' && unchanged(value) ? null : value;
-    const font = look()?.cssVars.theme['font-sans'];
+    const prev = look();
     look.set(shown);
-    if (shown?.cssVars.theme['font-sans'] !== font) applyFont(shown);
+    if (!sameLook(prev, shown)) applyTheme(shown);
   };
   const saveLook = () => persist(LOOK, JSON.stringify(look()));
   /** Shows `next`; `save` once the change ends (a picker let go), which can be undone. */

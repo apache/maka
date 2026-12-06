@@ -952,7 +952,17 @@ export function PullRequestTab(props: {
                   {/* PR Markdown Description */}
                   <If when={Boolean(detail()!.body.trim())}>
                     <View style={{ gap: 8 }}>
-                      <TextView selectable markdown={detail()!.body} />
+                      <TextView
+                        selectable
+                        markdown={detail()!.body}
+                        styles={{
+                          root: { ...bodyTextStyle, color: C.text },
+                          paragraph: bodyTextStyle,
+                          blockquote: { borderLeftColor: C.line, color: C.secondary },
+                          link: { color: C.accentText },
+                          code: { color: C.text, backgroundColor: C.card, borderRadius: radius(4) },
+                        }}
+                      />
                     </View>
                   </If>
 
@@ -1006,7 +1016,21 @@ export function PullRequestTab(props: {
                                   {formatShortDate(entry.createdAt)}
                                 </Text>
                               </View>
-                              <TextView selectable markdown={entry.body} />
+                              <TextView
+                                selectable
+                                markdown={entry.body}
+                                styles={{
+                                  root: { ...bodyTextStyle, color: C.text },
+                                  paragraph: bodyTextStyle,
+                                  blockquote: { borderLeftColor: C.line, color: C.secondary },
+                                  link: { color: C.accentText },
+                                  code: {
+                                    color: C.text,
+                                    backgroundColor: C.card,
+                                    borderRadius: radius(4),
+                                  },
+                                }}
+                              />
                             </View>
                           );
                         }

@@ -1555,7 +1555,15 @@ function SourceEditorView(props: {
             }}
           >
             <Scroll style={{ maxHeight: 180 }}>
-              <TextView markdown={hoverCard()!.markdown} />
+              <TextView
+                markdown={hoverCard()!.markdown}
+                styles={{
+                  root: { ...captionTextStyle, color: C.text },
+                  paragraph: captionTextStyle,
+                  link: { color: C.accentText },
+                  code: { color: C.text, backgroundColor: C.raised, borderRadius: radius(4) },
+                }}
+              />
             </Scroll>
             <View
               style={{

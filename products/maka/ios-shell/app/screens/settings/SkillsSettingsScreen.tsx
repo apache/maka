@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { effect, signal, untracked, View } from 'nsh';
+import { effect, signal, token, untracked, View } from 'nsh';
 import { TextView } from 'nsh/base';
 import type {
   AgentWorkspace,
@@ -28,6 +28,7 @@ import { tr } from '../../locale';
 import { LocalizedSettingsError, settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { manageSkill, readSkill, readSkills } from '../../state/settings/skills';
 import { credentialFreeUrl } from '../../state/settings/sourceUrl';
+import { type } from '../../theme/tokens';
 import { GroupRow, InsetGroup } from '../../ui';
 import {
   confirmSettingAction,
@@ -283,7 +284,18 @@ export function SkillDetailScreen(props: SettingsPageProps & { target: SkillTarg
     >
       <InsetGroup footer={document()?.entry.bundled ? tr('Read-only') : document()?.entry.source}>
         <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
-          <TextView markdown={document()!.text} selectable />
+          <TextView
+            markdown={document()!.text}
+            selectable
+            styles={{
+              root: { color: token('foreground') },
+              paragraph: {
+                color: token('foreground'),
+                fontSize: type.body.fontSize,
+                lineHeight: 24,
+              },
+            }}
+          />
         </View>
       </InsetGroup>
       <If when={document()?.preferencesWritable && !document()?.entry.bundled}>

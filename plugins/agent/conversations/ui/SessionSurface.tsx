@@ -3039,7 +3039,15 @@ export function createConversationUi(
                         </View>
                       ) : (
                         <View style={{ paddingHorizontal: 4 }}>
-                          <TextView selectable markdown={item().text} />
+                          <TextView
+                            selectable
+                            markdown={item().text}
+                            styles={{
+                              root: { ...bodyTextStyle, color: C.text },
+                              paragraph: bodyTextStyle,
+                              link: { color: C.accentText },
+                            }}
+                          />
                         </View>
                       )
                     }
