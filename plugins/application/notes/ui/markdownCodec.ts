@@ -967,10 +967,11 @@ export interface TextMatchRange {
 export function findTextRangesInDoc(doc: RichDocNode, query: string): TextMatchRange[] {
   const trimmed = query.trim();
   if (!trimmed) return [];
-  // Fold query with the exact same per-codepoint transform as document runs so
-  // context-dependent mappings (e.g. Greek final sigma in "ΚΟΣΜΟΣ") always match.
+  // Fold query and document runs identically, normalizing Greek final sigma (ς -> σ)
+  // so mixed-case searches (e.g. "ΚΌΣΜΟΣ" vs "κόσμος") match while preserving offsets.
+  const foldChar = (ch: string): string => ch.toLowerCase().replace(/ς/g, 'σ');
   let needle = '';
-  for (const ch of trimmed) needle += ch.toLowerCase();
+  for (const ch of trimmed) needle += foldChar(ch);
   const matches: TextMatchRange[] = [];
 
   const flushRun = (folded: string, starts: number[], ends: number[]) => {
@@ -998,7 +999,7 @@ export function findTextRangesInDoc(doc: RichDocNode, query: string): TextMatchR
         let offset = cursor;
         for (const ch of text) {
           const origLen = ch.length;
-          const lower = ch.toLowerCase();
+          const lower = foldChar(ch);
           folded += lower;
           for (let k = 0; k < lower.length; k += 1) {
             starts.push(offset);
