@@ -19061,6 +19061,21 @@ mod components {
         }
         let b2 = c.commit().unwrap();
         assert_eq!(frame_of(&b2, 2).map(|f| f.size.height), Some(px(80.0)));
+        let text_id = b2
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Text { id, text, .. } if text.text == "Editor Body" => Some(*id),
+                _ => None,
+            })
+            .or_else(|| {
+                b1.items.iter().find_map(|i| match i {
+                    MountItem::Text { id, text, .. } if text.text == "Editor Body" => Some(*id),
+                    _ => None,
+                })
+            })
+            .expect("Editor Body text node");
+        assert_eq!(frame_of(&b2, text_id).map(|f| f.origin.x), Some(px(20.0)));
 
         // App updates its own style prop (e.g. fullscreen paddingHorizontal change):
         // must merge over the latest bound root inline_style (display: flex), NOT stale mount-time display: none.
@@ -19073,6 +19088,11 @@ mod components {
             frame_of(&b3, 2).is_none_or(|f| f.size.height == px(80.0)),
             "Op::SetStyle resurrected stale display:none! frame={:?}",
             frame_of(&b3, 2)
+        );
+        assert_eq!(
+            frame_of(&b3, text_id).map(|f| f.origin.x),
+            Some(px(48.0)),
+            "updated app paddingLeft did not take effect on child text"
         );
     }
 
