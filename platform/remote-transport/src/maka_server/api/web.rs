@@ -380,14 +380,13 @@ pub(super) fn router(
         )
         .layer(middleware::from_fn_with_state(gateway, cors));
     match assets {
-        Some(assets) => {
-            router.fallback(move |request: Request| async move { serve_asset(assets, request) })
-        }
+        Some(assets) => router
+            .fallback(move |request: Request| async move { serve_asset(assets, request).await }),
         None => router,
     }
 }
 
-fn serve_asset(assets: &'static [WebAsset], request: Request) -> Response {
+async fn serve_asset(assets: &'static [WebAsset], request: Request) -> Response {
     if request.method() != Method::GET && request.method() != Method::HEAD {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -408,70 +407,37 @@ fn serve_asset(assets: &'static [WebAsset], request: Request) -> Response {
     let Some(asset) = asset else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let accept = request
-        .headers()
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let encoding_weight = |enc: &str| -> f32 {
-        let mut best: Option<f32> = None;
-        for part in accept.split(',') {
-            let mut segs = part.trim().split(';');
-            let token = segs.next().unwrap_or("").trim();
-            if !token.eq_ignore_ascii_case(enc) {
-                continue;
-            }
-            let mut q = 1.0_f32;
-            let mut valid = true;
-            for param in segs {
-                let Some((k, v)) = param.trim().split_once('=') else {
-                    continue;
-                };
-                if k.trim().eq_ignore_ascii_case("q") {
-                    match v.trim().parse::<f32>() {
-                        Ok(val) if val.is_finite() && (0.0..=1.0).contains(&val) => q = val,
-                        _ => valid = false,
-                    }
-                }
-            }
-            if valid {
-                best = Some(best.map_or(q, |prev| prev.max(q)));
-            }
-        }
-        best.unwrap_or(0.0)
-    };
-    let br_path = format!("{}.br", asset.path);
-    let gz_path = format!("{}.gz", asset.path);
-    let br_asset = assets.iter().find(|item| item.path == br_path);
-    let gz_asset = assets.iter().find(|item| item.path == gz_path);
-    let negotiable = br_asset.is_some() || gz_asset.is_some();
-    let br_q = if br_asset.is_some() {
-        encoding_weight("br")
-    } else {
-        0.0
-    };
-    let gz_q = if gz_asset.is_some() {
-        encoding_weight("gzip")
-    } else {
-        0.0
-    };
-    let (served_bytes, encoding): (&'static [u8], Option<&'static str>) =
-        if br_q > 0.0 && br_q >= gz_q {
-            (br_asset.unwrap().bytes, Some("br"))
-        } else if gz_q > 0.0 {
-            (gz_asset.unwrap().bytes, Some("gzip"))
-        } else {
-            (asset.bytes, None)
-        };
+    let accepts_gzip = asset.gzipped
+        && request
+            .headers()
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|accept| accepts_encoding(accept, "gzip"));
     let cache = if asset.immutable {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"
     };
-    let body = if request.method() == Method::HEAD {
-        Body::empty()
+    let (body, encoding) = if request.method() == Method::HEAD {
+        (Body::empty(), accepts_gzip.then_some("gzip"))
+    } else if !asset.gzipped {
+        (Body::from(asset.bytes), None)
+    } else if accepts_gzip {
+        (Body::from(asset.bytes), Some("gzip"))
     } else {
-        Body::from(served_bytes)
+        let compressed = asset.bytes;
+        let Ok(Ok(decompressed)) = tokio::task::spawn_blocking(move || {
+            use std::io::Read as _;
+            let mut decoder = flate2::read::GzDecoder::new(compressed);
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out)?;
+            Ok::<_, std::io::Error>(out)
+        })
+        .await
+        else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        (Body::from(decompressed), None)
     };
     let mut response = (
         StatusCode::OK,
@@ -485,7 +451,7 @@ fn serve_asset(assets: &'static [WebAsset], request: Request) -> Response {
         body,
     )
         .into_response();
-    if negotiable {
+    if asset.gzipped {
         response
             .headers_mut()
             .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
@@ -496,6 +462,34 @@ fn serve_asset(assets: &'static [WebAsset], request: Request) -> Response {
             .insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
     }
     response
+}
+
+fn accepts_encoding(accept: &str, encoding: &str) -> bool {
+    let mut best: Option<f32> = None;
+    for part in accept.split(',') {
+        let mut segs = part.trim().split(';');
+        let token = segs.next().unwrap_or("").trim();
+        if !token.eq_ignore_ascii_case(encoding) {
+            continue;
+        }
+        let mut q = 1.0_f32;
+        let mut valid = true;
+        for param in segs {
+            let Some((k, v)) = param.trim().split_once('=') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case("q") {
+                match v.trim().parse::<f32>() {
+                    Ok(val) if val.is_finite() && (0.0..=1.0).contains(&val) => q = val,
+                    _ => valid = false,
+                }
+            }
+        }
+        if valid {
+            best = Some(best.map_or(q, |prev| prev.max(q)));
+        }
+    }
+    best.unwrap_or(0.0) > 0.0
 }
 
 async fn cors(State(gateway): State<Arc<Gateway>>, request: Request, next: Next) -> Response {
@@ -826,59 +820,90 @@ mod tests {
     use maka_remote_pairing::DeviceIdentity;
     use std::num::NonZeroUsize;
 
-    const TEST_WEB_UI: &[WebAsset] = &[
-        WebAsset {
-            path: "/index.html",
-            content_type: "text/html; charset=utf-8",
-            bytes: b"<!doctype html><html></html>",
-            immutable: false,
-        },
-        WebAsset {
-            path: "/nsh.test.wasm",
-            content_type: "application/wasm",
-            bytes: b"raw-wasm",
-            immutable: true,
-        },
-        WebAsset {
-            path: "/nsh.test.wasm.br",
-            content_type: "application/octet-stream",
-            bytes: b"br-wasm",
-            immutable: true,
-        },
-        WebAsset {
-            path: "/nsh.test.wasm.gz",
-            content_type: "application/octet-stream",
-            bytes: b"gz-wasm",
-            immutable: true,
-        },
-    ];
+    fn test_web_ui() -> (&'static [WebAsset], &'static [u8]) {
+        static FIXTURE: std::sync::OnceLock<(Vec<WebAsset>, &'static [u8])> =
+            std::sync::OnceLock::new();
+        let (assets, wasm_gz) = FIXTURE.get_or_init(|| {
+            use std::io::Write as _;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(b"raw-wasm").unwrap();
+            let wasm_gz: &'static [u8] = Box::leak(encoder.finish().unwrap().into_boxed_slice());
+            let assets = vec![
+                WebAsset {
+                    path: "/index.html",
+                    content_type: "text/html; charset=utf-8",
+                    bytes: b"<!doctype html><html></html>",
+                    gzipped: false,
+                    immutable: false,
+                },
+                WebAsset {
+                    path: "/nsh.test.wasm",
+                    content_type: "application/wasm",
+                    bytes: wasm_gz,
+                    gzipped: true,
+                    immutable: true,
+                },
+            ];
+            (assets, wasm_gz)
+        });
+        (assets.as_slice(), wasm_gz)
+    }
 
-    #[test]
-    fn serve_asset_negotiates_precompressed_br_and_gzip_with_wasm_csp() {
-        let req = |path: &str, accept: Option<&str>| {
-            let mut builder = Request::builder().method(Method::GET).uri(path);
+    #[tokio::test]
+    async fn serve_asset_serves_gzip_zero_copy_and_decompresses_for_identity_clients() {
+        let (assets, wasm_gz) = test_web_ui();
+        let req = |method: Method, path: &'static str, accept: Option<&'static str>| async move {
+            let mut builder = Request::builder().method(method).uri(path);
             if let Some(value) = accept {
                 builder = builder.header(header::ACCEPT_ENCODING, value);
             }
-            serve_asset(TEST_WEB_UI, builder.body(Body::empty()).unwrap())
+            serve_asset(assets, builder.body(Body::empty()).unwrap()).await
         };
 
-        let br = req("/nsh.test.wasm", Some("gzip, deflate, br"));
-        assert_eq!(br.status(), StatusCode::OK);
-        assert_eq!(br.headers()[header::CONTENT_TYPE], "application/wasm");
-        assert_eq!(br.headers()[header::CONTENT_ENCODING], "br");
+        let gz = req(Method::GET, "/nsh.test.wasm", Some("gzip, deflate, br")).await;
+        assert_eq!(gz.status(), StatusCode::OK);
+        assert_eq!(gz.headers()[header::CONTENT_TYPE], "application/wasm");
+        assert_eq!(gz.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(gz.headers()[header::VARY], "Accept-Encoding");
         assert!(
-            br.headers()[header::CONTENT_SECURITY_POLICY]
+            gz.headers()[header::CONTENT_SECURITY_POLICY]
                 .to_str()
                 .unwrap()
                 .contains("'wasm-unsafe-eval'")
         );
+        let gz_bytes = axum::body::to_bytes(gz.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(gz_bytes.as_ref(), wasm_gz);
 
-        let gz = req("/nsh.test.wasm", Some("gzip, br;q=0"));
-        assert_eq!(gz.headers()[header::CONTENT_ENCODING], "gzip");
-
-        let raw = req("/nsh.test.wasm", None);
+        let raw = req(Method::GET, "/nsh.test.wasm", None).await;
+        assert_eq!(raw.status(), StatusCode::OK);
         assert!(raw.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(raw.headers()[header::VARY], "Accept-Encoding");
+        let raw_bytes = axum::body::to_bytes(raw.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(raw_bytes.as_ref(), b"raw-wasm");
+
+        let rejected = req(Method::GET, "/nsh.test.wasm", Some("gzip;q=0")).await;
+        assert_eq!(rejected.status(), StatusCode::OK);
+        assert!(rejected.headers().get(header::CONTENT_ENCODING).is_none());
+        let rejected_bytes = axum::body::to_bytes(rejected.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(rejected_bytes.as_ref(), b"raw-wasm");
+
+        let index = req(Method::GET, "/index.html", Some("gzip")).await;
+        assert!(index.headers().get(header::CONTENT_ENCODING).is_none());
+        assert!(index.headers().get(header::VARY).is_none());
+
+        let head = req(Method::HEAD, "/nsh.test.wasm", Some("gzip")).await;
+        assert_eq!(head.headers()[header::CONTENT_ENCODING], "gzip");
+        let head_bytes = axum::body::to_bytes(head.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(head_bytes.is_empty());
     }
 
     #[test]
@@ -936,7 +961,7 @@ mod tests {
                 handshakes: NonZeroUsize::new(1).unwrap(),
                 ..Default::default()
             },
-            web_ui: Some(TEST_WEB_UI),
+            web_ui: Some(test_web_ui().0),
             allow_insecure_http: false,
         })
         .await

@@ -966,6 +966,7 @@ pub(crate) fn embedded_web_assets() -> &'static [WebAsset] {
                 path: asset.path,
                 content_type: asset.content_type,
                 bytes: asset.bytes,
+                gzipped: asset.gzipped,
                 immutable: asset.immutable,
             })
             .collect()

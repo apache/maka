@@ -24,7 +24,37 @@ pub struct StaticAsset {
     pub path: &'static str,
     pub content_type: &'static str,
     pub bytes: &'static [u8],
+    pub gzipped: bool,
     pub immutable: bool,
 }
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
+
+#[cfg(test)]
+mod tests {
+    use super::ASSETS;
+
+    #[test]
+    fn embedded_assets_store_single_canonical_representation() {
+        assert!(
+            ASSETS
+                .iter()
+                .any(|asset| asset.path == "/index.html" && !asset.immutable),
+            "expected mutable /index.html entry"
+        );
+        for asset in ASSETS {
+            assert!(
+                !asset.path.ends_with(".br") && !asset.path.ends_with(".gz"),
+                "precompressed sidecar leaked into ASSETS: {}",
+                asset.path
+            );
+            if asset.gzipped {
+                assert!(
+                    asset.bytes.starts_with(&[0x1f, 0x8b]),
+                    "gzipped asset missing gzip header: {}",
+                    asset.path
+                );
+            }
+        }
+    }
+}
