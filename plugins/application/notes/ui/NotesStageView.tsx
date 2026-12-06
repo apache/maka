@@ -292,6 +292,10 @@ export function NotesStageView(props: {
 
   const editorConfig = buildNotesEditorConfig({
     video: {
+      resolveAssetSrc: async (assetUri: string) => {
+        if (!assetUri.startsWith('note-asset://')) return assetUri;
+        return store.resolveAssetPlaybackUrl(assetUri);
+      },
       quoteVideo: ({ src, time, duration, markers, frame }) => {
         const canonicalSrc =
           runtimeUrlToAssetUri.get(src) ?? (src.startsWith('data:') ? 'embedded-video' : src);
@@ -410,39 +414,12 @@ export function NotesStageView(props: {
     for (const blobUrl of urls) URL.revokeObjectURL(blobUrl);
   };
 
-  const resolveWebVideoBlobUrl = async (assetUri: string): Promise<string | null> => {
-    if (
-      platform.os !== 'web' ||
-      typeof URL === 'undefined' ||
-      typeof URL.createObjectURL !== 'function' ||
-      typeof Blob === 'undefined' ||
-      typeof atob !== 'function'
-    ) {
-      return null;
-    }
-    const id = assetUri.slice('note-asset://'.length);
-    try {
-      const meta = await host.query('notes', 'resolveAsset', { id });
-      const info = meta?.asset;
-      if (!info || info.byteLength > 20 * 1024 * 1024) return null;
-      const res = await host.query('notes', 'readAsset', { id });
-      const asset = res?.asset;
-      if (!asset?.dataBase64) return null;
-      const binary = atob(asset.dataBase64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-      return URL.createObjectURL(new Blob([bytes], { type: asset.mimeType }));
-    } catch {
-      return null;
-    }
-  };
-
   /**
    * Resolve note-asset://<id> links for runtime display without mutating persisted Markdown:
-   * - On local desktop, videos resolve to local streaming file:// URLs (zero base64 in JS RAM).
-   * - On Web, videos <= 20 MiB resolve to doc-owned Blob URLs (revoked on doc switch / cleanup).
-   * - On remote desktop, Host-local file:// paths are not reachable so video stays unresolved.
-   * - Images resolve to data: URIs for cross-platform <Image> rendering.
+   * - Local desktop: videos stream directly via Host-local file:// URLs.
+   * - Remote desktop: videos and large images stream into content-addressed local cache (file://).
+   * - Web: videos and large images stream via readAssetChunk into doc-owned Blob URLs.
+   * - Regular images resolve to data: URIs for cross-platform <Image> rendering.
    */
   const hydrateNoteAssets = async (
     markdown: string,
@@ -456,10 +433,11 @@ export function NotesStageView(props: {
     await Promise.all(
       [...uniqueUris].map(async (assetUri) => {
         const isVideo = VIDEO_ASSET_EXT_RE.test(assetUri);
+        // On Web, keep note-asset:// videos unhydrated during open so large videos
+        // load on demand inside VideoBlockView rather than blocking note open and RAM.
+        if (isVideo && platform.os === 'web') return;
         const resolved = isVideo
-          ? host.localFolderPicker
-            ? await store.resolveAssetPlaybackUrl(assetUri)
-            : await resolveWebVideoBlobUrl(assetUri)
+          ? await store.resolveAssetPlaybackUrl(assetUri)
           : await store.resolveAssetDataUri(assetUri);
         if (resolved) {
           if (resolved.startsWith('blob:')) blobUrls.push(resolved);
@@ -759,16 +737,11 @@ export function NotesStageView(props: {
         if (VIDEO_ASSET_EXT_RE.test(uri)) {
           let src = uri;
           if (isLocal) {
-            if (!host.localFolderPicker) {
-              docSession.setError(
-                tr('Local file drops are only supported when connected to a local Host.'),
-              );
-              continue;
-            }
             try {
-              const imported = await store.importAsset(uri);
+              const imported = await store.importLocalAsset(uri);
               if (!docSession.isCurrent(targetDoc)) return;
-              const playable = imported.playbackUrl ?? uri;
+              // Local Host returns a direct file:// playbackUrl; remote Host drops already exist on this machine at `uri`.
+              const playable = host.localFolderPicker ? (imported.playbackUrl ?? uri) : uri;
               runtimeUrlToAssetUri.set(playable, imported.uri);
               src = playable;
             } catch (reason) {
@@ -795,17 +768,12 @@ export function NotesStageView(props: {
           );
         } else if (IMAGE_EXT_RE.test(uri)) {
           if (isLocal) {
-            if (!host.localFolderPicker) {
-              docSession.setError(
-                tr('Local file drops are only supported when connected to a local Host.'),
-              );
-              continue;
-            }
             try {
-              const imported = await store.importAsset(uri);
+              const imported = await store.importLocalAsset(uri);
               const displayUri = await store.resolveAssetDataUri(imported.uri);
               if (!docSession.isCurrent(targetDoc)) return;
               if (displayUri) {
+                if (displayUri.startsWith('blob:')) ownedBlobUrls.add(displayUri);
                 runtimeUrlToAssetUri.set(displayUri, imported.uri);
                 editor.run(
                   command('setImage', {
@@ -831,15 +799,6 @@ export function NotesStageView(props: {
     })();
   };
 
-  const bytesToBase64 = (bytes: Uint8Array): string => {
-    let binary = '';
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-    }
-    return btoa(binary);
-  };
-
   const handlePastedFiles = async (
     files: readonly { mime?: string; data?: Uint8Array | string; name?: string }[],
     targetDoc = docSession.current,
@@ -849,11 +808,18 @@ export function NotesStageView(props: {
       if (!file.mime || !file.data) continue;
       if (file.mime.startsWith('image/')) {
         try {
-          const dataBase64 = typeof file.data === 'string' ? file.data : bytesToBase64(file.data);
           // Persist content-addressed binary to Host managed assets — never dump base64 into .md!
-          const stored = await store.storeAsset(file.mime, dataBase64, file.name);
+          const stored =
+            typeof file.data === 'string'
+              ? await store.storeAsset(file.mime, file.data, file.name)
+              : await store.storeAssetBytes(file.mime, file.data, file.name);
           if (!docSession.isCurrent(targetDoc)) return;
-          const displayUri = `data:${stored.mimeType};base64,${dataBase64}`;
+          const displayUri =
+            typeof file.data === 'string'
+              ? `data:${stored.mimeType};base64,${file.data}`
+              : await store.resolveAssetDataUri(stored.uri);
+          if (!docSession.isCurrent(targetDoc) || !displayUri) continue;
+          if (displayUri.startsWith('blob:')) ownedBlobUrls.add(displayUri);
           runtimeUrlToAssetUri.set(displayUri, stored.uri);
           editor.run(command('setImage', { src: displayUri, alt: file.name ?? 'image' }));
         } catch (reason) {
@@ -865,10 +831,12 @@ export function NotesStageView(props: {
         }
       } else if (file.mime.startsWith('video/')) {
         try {
-          const dataBase64 = typeof file.data === 'string' ? file.data : bytesToBase64(file.data);
-          const stored = await store.storeAsset(file.mime, dataBase64, file.name);
+          const stored =
+            typeof file.data === 'string'
+              ? await store.storeAsset(file.mime, file.data, file.name)
+              : await store.storeAssetBytes(file.mime, file.data, file.name);
           if (!docSession.isCurrent(targetDoc)) return;
-          let playable = host.localFolderPicker ? (stored.playbackUrl ?? stored.uri) : stored.uri;
+          let playable: string | null = null;
           if (
             platform.os === 'web' &&
             typeof URL !== 'undefined' &&
@@ -881,13 +849,17 @@ export function NotesStageView(props: {
             const blobUrl = URL.createObjectURL(new Blob([blobBytes], { type: file.mime }));
             ownedBlobUrls.add(blobUrl);
             playable = blobUrl;
+          } else {
+            playable = await store.resolveAssetPlaybackUrl(stored.uri);
+            if (!docSession.isCurrent(targetDoc)) return;
           }
-          if (playable !== stored.uri) runtimeUrlToAssetUri.set(playable, stored.uri);
+          const finalSrc = playable ?? stored.uri;
+          if (finalSrc !== stored.uri) runtimeUrlToAssetUri.set(finalSrc, stored.uri);
           editor.run(
             insertContent({
               type: 'makaVideo',
               attrs: {
-                src: playable,
+                src: finalSrc,
                 title: file.name ?? 'Video',
                 poster: '',
                 markersJson: '[]',

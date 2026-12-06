@@ -31,28 +31,39 @@ use maka_host_runtime::application::{
     NativeOwner, NativeRegistry,
 };
 use maka_notes_api::{
-    Configuration, CreateInput, CreateOutput, DeleteAssetsInput, DeleteAssetsOutput, DeleteInput,
-    DeleteOutput, EXPORT, EditInput, EditOutput, IMPLEMENTATION, ImportAssetInput, ListAssetsInput,
+    AbortAssetUploadInput, AbortAssetUploadOutput, AppendAssetChunkInput, AppendAssetChunkOutput,
+    BeginAssetUploadInput, BeginAssetUploadOutput, Configuration, CreateInput, CreateOutput,
+    DeleteAssetsInput, DeleteAssetsOutput, DeleteInput, DeleteOutput, EXPORT, EditInput,
+    EditOutput, FinishAssetUploadInput, IMPLEMENTATION, ImportAssetInput, ListAssetsInput,
     ListAssetsOutput, ListInput, ListOutput, NoteAsset, NoteAssetInfo, NoteAssetRef, NoteDocument,
-    NoteSummary, ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput, ResolveAssetInput,
-    ResolveAssetOutput, ResolvedAsset, StoreAssetInput, StoreAssetOutput, WatchEvent, WatchInput,
-    contract,
+    NoteSummary, ReadAssetChunkInput, ReadAssetChunkOutput, ReadAssetInput, ReadAssetOutput,
+    ReadInput, ReadOutput, ResolveAssetInput, ResolveAssetOutput, ResolvedAsset, StoreAssetInput,
+    StoreAssetOutput, WatchEvent, WatchInput, contract,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write as _,
+    io::{Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
-const MAX_ASSET_BYTES: usize = 20 * 1024 * 1024;
-const MAX_IMPORT_VIDEO_BYTES: u64 = 100 * 1024 * 1024;
+/// Bounded per-chunk ceiling so each RPC call stays well under the 16 MiB
+/// control frame limit and 64 MiB out-of-band resource window, while total
+/// streamed asset size is unbounded.
+const MAX_UPLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_READ_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const MAX_READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Guard on single-shot readAsset so base64 JSON stays below the 16 MiB RPC
+/// frame limit; larger assets stream through readAssetChunk.
+const MAX_INLINE_READ_ASSET_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_ACTIVE_UPLOADS: usize = 64;
+const STALE_TEMP_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn provide(registry: &mut NativeRegistry) -> Result<(), String> {
@@ -84,7 +95,9 @@ async fn activate(context: NativeContext, input: Value) -> NativeActivation {
         let dir_for_init = notes_dir.clone();
         tokio::task::spawn_blocking(move || {
             migrate_legacy_dir_once(&legacy_dir, &dir_for_init)?;
-            ensure_dirs(&dir_for_init)
+            ensure_dirs(&dir_for_init)?;
+            sweep_stale_temp_assets(&dir_for_init);
+            Ok::<_, String>(())
         })
         .await
         .map_err(|_| "notes_init_join_failed".to_owned())??;
@@ -94,6 +107,7 @@ async fn activate(context: NativeContext, input: Value) -> NativeActivation {
             notes_dir,
             write_lock: Mutex::new(()),
             summary_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            active_uploads: std::sync::Mutex::new(BTreeMap::new()),
             events,
             stopping: CancellationToken::new(),
         }))
@@ -131,11 +145,63 @@ struct CachedSummary {
 
 type SummaryCache = Arc<std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>>;
 
+const UPLOAD_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+struct ActiveUpload {
+    tmp_path: PathBuf,
+    file: Option<fs::File>,
+    mime: String,
+    ext: String,
+    hasher: Sha256,
+    bytes_written: u64,
+    last_activity: Instant,
+    committed: bool,
+}
+
+fn drop_uploads_off_thread(uploads: Vec<Arc<Mutex<ActiveUpload>>>) {
+    if uploads.is_empty() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || drop(uploads));
+    } else {
+        drop(uploads);
+    }
+}
+
+impl Drop for ActiveUpload {
+    fn drop(&mut self) {
+        let file = self.file.take();
+        let unlink_path = (!self.committed).then(|| std::mem::take(&mut self.tmp_path));
+        if file.is_none() && unlink_path.is_none() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                drop(file);
+                if let Some(path) = unlink_path
+                    && !path.as_os_str().is_empty()
+                {
+                    let _ = fs::remove_file(path);
+                }
+            });
+        } else {
+            drop(file);
+            if let Some(path) = unlink_path
+                && !path.as_os_str().is_empty()
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
 struct NotesStore {
     root_id: String,
     notes_dir: PathBuf,
     write_lock: Mutex<()>,
     summary_cache: SummaryCache,
+    active_uploads: std::sync::Mutex<BTreeMap<String, Arc<Mutex<ActiveUpload>>>>,
     events: broadcast::Sender<WatchEvent>,
     stopping: CancellationToken,
 }
@@ -149,6 +215,13 @@ impl NativeOwner for Service {
 
     fn close(&self) -> BoxFuture<'static, Result<(), String>> {
         self.0.stopping.cancel();
+        let drained: Vec<Arc<Mutex<ActiveUpload>>> = self
+            .0
+            .active_uploads
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard).into_values().collect())
+            .unwrap_or_default();
+        drop_uploads_off_thread(drained);
         Box::pin(async { Ok(()) })
     }
 }
@@ -188,6 +261,17 @@ impl Handler for Service {
                         .map_err(HandlerError::from)?;
                     encode(output)
                 }
+                "readAssetChunk" => {
+                    let input: ReadAssetChunkInput =
+                        serde_json::from_value(input).map_err(|e| {
+                            HandlerError::from(format!("notes_read_asset_chunk_invalid: {e}"))
+                        })?;
+                    let output = store
+                        .read_asset_chunk(input)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
                 "create" => {
                     let input: CreateInput = serde_json::from_value(input)
                         .map_err(|e| HandlerError::from(format!("notes_create_invalid: {e}")))?;
@@ -219,6 +303,65 @@ impl Handler for Service {
                     })?;
                     let output = store
                         .import_asset(input)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "beginAssetUpload" => {
+                    let input: BeginAssetUploadInput =
+                        serde_json::from_value(input).map_err(|e| {
+                            HandlerError::from(format!("notes_begin_upload_invalid: {e}"))
+                        })?;
+                    let output = store
+                        .begin_asset_upload(input)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "appendAssetChunk" => {
+                    let input: AppendAssetChunkInput =
+                        serde_json::from_value(input).map_err(|e| {
+                            HandlerError::from(format!("notes_append_chunk_invalid: {e}"))
+                        })?;
+                    let resource_bytes = match context.attachments().get("chunk") {
+                        Some(resource) => {
+                            let len = resource.bytes();
+                            if len == 0 {
+                                return Err(HandlerError::from("notes_asset_chunk_empty"));
+                            }
+                            if len > MAX_UPLOAD_CHUNK_BYTES {
+                                return Err(HandlerError::from("notes_asset_chunk_too_large"));
+                            }
+                            Some(resource.read(0..len).map_err(|e| {
+                                HandlerError::from(format!("notes_asset_chunk_read_failed: {e}"))
+                            })?)
+                        }
+                        None => None,
+                    };
+                    let output = store
+                        .append_asset_chunk(input, resource_bytes)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "finishAssetUpload" => {
+                    let input: FinishAssetUploadInput =
+                        serde_json::from_value(input).map_err(|e| {
+                            HandlerError::from(format!("notes_finish_upload_invalid: {e}"))
+                        })?;
+                    let output = store
+                        .finish_asset_upload(&input.upload_id)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "abortAssetUpload" => {
+                    let input: AbortAssetUploadInput =
+                        serde_json::from_value(input).map_err(|e| {
+                            HandlerError::from(format!("notes_abort_upload_invalid: {e}"))
+                        })?;
+                    let output = store
+                        .abort_asset_upload(&input.upload_id)
                         .await
                         .map_err(HandlerError::from)?;
                     encode(output)
@@ -404,9 +547,6 @@ impl NotesStore {
         if bytes.is_empty() {
             return Err("notes_asset_empty".into());
         }
-        if bytes.len() > MAX_ASSET_BYTES {
-            return Err("notes_asset_too_large".into());
-        }
         let ext = extension_for_mime(&mime, input.filename.as_deref());
         let hash = hex::encode(Sha256::digest(&bytes));
         let asset_id = format!("{hash}.{ext}");
@@ -437,6 +577,248 @@ impl NotesStore {
             .map_err(|_| "notes_import_asset_join_failed".to_owned())?
     }
 
+    async fn begin_asset_upload(
+        &self,
+        input: BeginAssetUploadInput,
+    ) -> Result<BeginAssetUploadOutput, String> {
+        let mime = normalize_mime(&input.mime_type)?;
+        let ext = extension_for_mime(&mime, input.filename.as_deref());
+        let upload_id = uuid::Uuid::now_v7().simple().to_string();
+        let dir = self.notes_dir.clone();
+        let tmp_name = format!(".upload-{upload_id}.tmp");
+        let (tmp_path, file) = tokio::task::spawn_blocking(move || {
+            let assets_dir = dir.join("assets");
+            fs::create_dir_all(&assets_dir)
+                .map_err(|e| format!("notes_assets_mkdir_failed: {e}"))?;
+            let tmp_path = assets_dir.join(&tmp_name);
+            let file = fs::File::create(&tmp_path)
+                .map_err(|e| format!("notes_upload_create_failed: {e}"))?;
+            Ok::<_, String>((tmp_path, file))
+        })
+        .await
+        .map_err(|_| "notes_begin_upload_join_failed".to_owned())??;
+
+        let now = Instant::now();
+        let upload = Arc::new(Mutex::new(ActiveUpload {
+            tmp_path,
+            file: Some(file),
+            mime,
+            ext,
+            hasher: Sha256::new(),
+            bytes_written: 0,
+            last_activity: now,
+            committed: false,
+        }));
+        let mut evicted = Vec::new();
+        let insert_res: Result<(), (String, Arc<Mutex<ActiveUpload>>)> = {
+            let mut guard = self
+                .active_uploads
+                .lock()
+                .map_err(|_| "notes_uploads_lock_poisoned".to_owned())?;
+            let expired_ids: Vec<String> = guard
+                .iter()
+                .filter_map(|(id, entry)| {
+                    entry
+                        .try_lock()
+                        .ok()
+                        .filter(|u| {
+                            now.saturating_duration_since(u.last_activity) >= UPLOAD_IDLE_TTL
+                        })
+                        .map(|_| id.clone())
+                })
+                .collect();
+            for id in expired_ids {
+                if let Some(stale) = guard.remove(&id) {
+                    evicted.push(stale);
+                }
+            }
+            if guard.len() >= MAX_ACTIVE_UPLOADS {
+                Err(("notes_too_many_active_uploads".into(), upload))
+            } else {
+                guard.insert(upload_id.clone(), upload);
+                Ok(())
+            }
+        };
+        drop_uploads_off_thread(evicted);
+        if let Err((err, rejected)) = insert_res {
+            drop_uploads_off_thread(vec![rejected]);
+            return Err(err);
+        }
+        Ok(BeginAssetUploadOutput {
+            upload_id,
+            max_chunk_bytes: MAX_UPLOAD_CHUNK_BYTES as u64,
+        })
+    }
+
+    async fn append_asset_chunk(
+        &self,
+        input: AppendAssetChunkInput,
+        resource_bytes: Option<Vec<u8>>,
+    ) -> Result<AppendAssetChunkOutput, String> {
+        let bytes = match (resource_bytes, input.data_base64) {
+            (Some(raw), None) => raw,
+            (None, Some(b64)) => base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|_| "notes_asset_invalid_base64".to_owned())?,
+            (Some(_), Some(_)) => return Err("notes_asset_chunk_ambiguous_source".into()),
+            (None, None) => return Err("notes_asset_chunk_missing_payload".into()),
+        };
+        if bytes.is_empty() {
+            return Err("notes_asset_chunk_empty".into());
+        }
+        if bytes.len() > MAX_UPLOAD_CHUNK_BYTES {
+            return Err("notes_asset_chunk_too_large".into());
+        }
+        let upload = {
+            let guard = self
+                .active_uploads
+                .lock()
+                .map_err(|_| "notes_uploads_lock_poisoned".to_owned())?;
+            guard
+                .get(&input.upload_id)
+                .cloned()
+                .ok_or_else(|| format!("notes_upload_not_found: {}", input.upload_id))?
+        };
+        let mut guard = upload.lock().await;
+        if input.offset != guard.bytes_written {
+            return Err(format!(
+                "notes_upload_offset_mismatch: expected {}, got {}",
+                guard.bytes_written, input.offset
+            ));
+        }
+        let mut file = guard
+            .file
+            .take()
+            .ok_or_else(|| "notes_upload_closed".to_owned())?;
+        let chunk_len = bytes.len() as u64;
+        let (file, write_res) = tokio::task::spawn_blocking(move || {
+            let res = file
+                .write_all(&bytes)
+                .map_err(|e| format!("notes_upload_write_failed: {e}"));
+            (file, res, bytes)
+        })
+        .await
+        .map_err(|_| "notes_append_chunk_join_failed".to_owned())
+        .map(|(f, r, b)| {
+            if r.is_ok() {
+                guard.hasher.update(&b);
+            }
+            (f, r)
+        })?;
+        if let Err(err) = write_res {
+            // Invalidate the upload so a partial write can never be appended to or committed.
+            let removed = self
+                .active_uploads
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&input.upload_id));
+            drop(guard);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    drop(file);
+                    drop(removed);
+                });
+            }
+            return Err(err);
+        }
+        guard.file = Some(file);
+        guard.bytes_written = guard.bytes_written.saturating_add(chunk_len);
+        guard.last_activity = Instant::now();
+        Ok(AppendAssetChunkOutput {
+            upload_id: input.upload_id,
+            received_bytes: guard.bytes_written,
+        })
+    }
+
+    async fn finish_asset_upload(&self, upload_id: &str) -> Result<StoreAssetOutput, String> {
+        let upload = {
+            let mut guard = self
+                .active_uploads
+                .lock()
+                .map_err(|_| "notes_uploads_lock_poisoned".to_owned())?;
+            guard
+                .remove(upload_id)
+                .ok_or_else(|| format!("notes_upload_not_found: {upload_id}"))?
+        };
+        let mut guard = upload.lock().await;
+        if guard.bytes_written == 0 {
+            return Err("notes_asset_empty".into());
+        }
+        let file = guard
+            .file
+            .take()
+            .ok_or_else(|| "notes_upload_closed".to_owned())?;
+        let tmp_path = guard.tmp_path.clone();
+        let mime = guard.mime.clone();
+        let ext = guard.ext.clone();
+        let byte_length = guard.bytes_written;
+        let hash = hex::encode(std::mem::take(&mut guard.hasher).finalize());
+        let asset_id = format!("{hash}.{ext}");
+        let dir = self.notes_dir.clone();
+        let id_clone = asset_id.clone();
+        let mime_clone = mime.clone();
+        let final_path = tokio::task::spawn_blocking(move || {
+            file.sync_all()
+                .map_err(|e| format!("notes_upload_sync_failed: {e}"))?;
+            drop(file);
+            let assets_dir = dir.join("assets");
+            let final_path = assets_dir.join(&id_clone);
+            if final_path.exists() {
+                let _ = fs::remove_file(&tmp_path);
+            } else {
+                fs::rename(&tmp_path, &final_path).map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    format!("notes_upload_rename_failed: {e}")
+                })?;
+            }
+            let mime_path = assets_dir.join(format!("{id_clone}.mime"));
+            if !mime_path.exists() {
+                write_atomic(&mime_path, mime_clone.as_bytes())?;
+            }
+            Ok::<_, String>(final_path)
+        })
+        .await
+        .map_err(|_| "notes_finish_upload_join_failed".to_owned())??;
+        guard.committed = true;
+        Ok(StoreAssetOutput {
+            uri: format!("note-asset://{asset_id}"),
+            id: asset_id,
+            mime_type: mime,
+            byte_length,
+            playback_url: Some(file_url_for_path(&final_path)),
+        })
+    }
+
+    async fn abort_asset_upload(&self, upload_id: &str) -> Result<AbortAssetUploadOutput, String> {
+        let removed = {
+            let mut guard = self
+                .active_uploads
+                .lock()
+                .map_err(|_| "notes_uploads_lock_poisoned".to_owned())?;
+            guard.remove(upload_id)
+        };
+        let Some(entry) = removed else {
+            return Ok(AbortAssetUploadOutput { aborted: false });
+        };
+        let (file, unlink_path) = {
+            let mut guard = entry.lock().await;
+            let file = guard.file.take();
+            let path = (!guard.committed).then(|| std::mem::take(&mut guard.tmp_path));
+            guard.committed = true;
+            (file, path)
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(file);
+            if let Some(path) = unlink_path
+                && !path.as_os_str().is_empty()
+            {
+                let _ = fs::remove_file(path);
+            }
+        })
+        .await;
+        Ok(AbortAssetUploadOutput { aborted: true })
+    }
+
     async fn read_asset(&self, id: &str) -> Result<ReadAssetOutput, String> {
         validate_asset_id(id)?;
         let dir = self.notes_dir.clone();
@@ -444,6 +826,29 @@ impl NotesStore {
         tokio::task::spawn_blocking(move || read_asset_sync(&dir, &id_owned))
             .await
             .map_err(|_| "notes_read_asset_join_failed".to_owned())?
+    }
+
+    async fn read_asset_chunk(
+        &self,
+        input: ReadAssetChunkInput,
+    ) -> Result<ReadAssetChunkOutput, String> {
+        let clean = input
+            .id
+            .trim()
+            .strip_prefix("note-asset://")
+            .unwrap_or(input.id.trim());
+        validate_asset_id(clean)?;
+        let dir = self.notes_dir.clone();
+        let id_owned = clean.to_owned();
+        let offset = input.offset;
+        let length = input
+            .length
+            .map(|l| usize::try_from(l).unwrap_or(MAX_READ_CHUNK_BYTES))
+            .unwrap_or(DEFAULT_READ_CHUNK_BYTES)
+            .clamp(1, MAX_READ_CHUNK_BYTES);
+        tokio::task::spawn_blocking(move || read_asset_chunk_sync(&dir, &id_owned, offset, length))
+            .await
+            .map_err(|_| "notes_read_asset_chunk_join_failed".to_owned())?
     }
 
     async fn resolve_asset(&self, id: &str) -> Result<ResolveAssetOutput, String> {
@@ -1084,17 +1489,9 @@ fn import_asset_sync(notes_dir: &Path, raw_path: &str) -> Result<StoreAssetOutpu
         .ok_or_else(|| "notes_import_asset_unsupported_type".to_owned())?;
     let mime = import_mime_for_extension(&ext)
         .ok_or_else(|| "notes_import_asset_unsupported_type".to_owned())?;
-    let max_bytes = if mime.starts_with("video/") {
-        MAX_IMPORT_VIDEO_BYTES
-    } else {
-        MAX_ASSET_BYTES as u64
-    };
     let byte_length = meta.len();
     if byte_length == 0 {
         return Err("notes_asset_empty".into());
-    }
-    if byte_length > max_bytes {
-        return Err("notes_asset_too_large".into());
     }
     let assets_dir = notes_dir.join("assets");
     fs::create_dir_all(&assets_dir).map_err(|e| format!("notes_assets_mkdir_failed: {e}"))?;
@@ -1215,8 +1612,59 @@ fn resolve_asset_sync(notes_dir: &Path, asset_id: &str) -> Result<ResolveAssetOu
     })
 }
 
+fn sweep_stale_temp_assets(notes_dir: &Path) {
+    let assets_dir = notes_dir.join("assets");
+    let Ok(entries) = fs::read_dir(&assets_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(name.starts_with(".upload-") || name.starts_with(".import-"))
+            || !name.ends_with(".tmp")
+        {
+            continue;
+        }
+        let stale = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > STALE_TEMP_TTL);
+        if stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn read_asset_mime(notes_dir: &Path, asset_id: &str) -> String {
+    let mime_path = notes_dir.join("assets").join(format!("{asset_id}.mime"));
+    let ext = asset_id.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    fs::read_to_string(&mime_path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| mime_for_extension(ext).to_owned())
+}
+
 fn read_asset_sync(notes_dir: &Path, asset_id: &str) -> Result<ReadAssetOutput, String> {
     let asset_path = notes_dir.join("assets").join(asset_id);
+    let meta = match fs::metadata(&asset_path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Ok(ReadAssetOutput { asset: None }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReadAssetOutput { asset: None });
+        }
+        Err(err) => return Err(format!("notes_read_asset_stat_failed: {err}")),
+    };
+    if meta.len() > MAX_INLINE_READ_ASSET_BYTES {
+        return Err("notes_asset_use_chunked_read".into());
+    }
     let bytes = match fs::read(&asset_path) {
         Ok(b) => b,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1224,13 +1672,7 @@ fn read_asset_sync(notes_dir: &Path, asset_id: &str) -> Result<ReadAssetOutput, 
         }
         Err(err) => return Err(format!("notes_read_asset_failed: {err}")),
     };
-    let mime_path = notes_dir.join("assets").join(format!("{asset_id}.mime"));
-    let ext = asset_id.split_once('.').map(|(_, e)| e).unwrap_or("");
-    let mime_type = fs::read_to_string(&mime_path)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| mime_for_extension(ext).to_owned());
+    let mime_type = read_asset_mime(notes_dir, asset_id);
     let byte_length = bytes.len() as u64;
     let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(ReadAssetOutput {
@@ -1241,6 +1683,52 @@ fn read_asset_sync(notes_dir: &Path, asset_id: &str) -> Result<ReadAssetOutput, 
             data_base64,
             byte_length,
         }),
+    })
+}
+
+fn read_asset_chunk_sync(
+    notes_dir: &Path,
+    asset_id: &str,
+    offset: u64,
+    length: usize,
+) -> Result<ReadAssetChunkOutput, String> {
+    let asset_path = notes_dir.join("assets").join(asset_id);
+    let mut file = fs::File::open(&asset_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("notes_asset_not_found: {asset_id}")
+        } else {
+            format!("notes_read_asset_open_failed: {err}")
+        }
+    })?;
+    let total_bytes = file
+        .metadata()
+        .map_err(|e| format!("notes_read_asset_stat_failed: {e}"))?
+        .len();
+    let mime_type = read_asset_mime(notes_dir, asset_id);
+    if offset >= total_bytes {
+        return Ok(ReadAssetChunkOutput {
+            id: asset_id.to_owned(),
+            mime_type,
+            total_bytes,
+            offset,
+            data_base64: String::new(),
+            eof: true,
+        });
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("notes_read_asset_seek_failed: {e}"))?;
+    let remaining = (total_bytes - offset).min(length as u64) as usize;
+    let mut buf = vec![0u8; remaining];
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("notes_read_asset_read_failed: {e}"))?;
+    let next_offset = offset.saturating_add(buf.len() as u64);
+    Ok(ReadAssetChunkOutput {
+        id: asset_id.to_owned(),
+        mime_type,
+        total_bytes,
+        offset,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&buf),
+        eof: next_offset >= total_bytes,
     })
 }
 

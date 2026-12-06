@@ -254,6 +254,25 @@ export function createPersonalNotesStore(host: Host) {
     notes.set(notes().filter((n) => n.id !== id));
   };
 
+  const SINGLE_SHOT_UPLOAD_LIMIT = 4 * 1024 * 1024;
+  const STREAM_UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
+
+  const bytesToBase64 = (bytes: Uint8Array): string => {
+    let binary = '';
+    const slice = 0x8000;
+    for (let i = 0; i < bytes.length; i += slice) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + slice));
+    }
+    return btoa(binary);
+  };
+
+  const base64ToBytes = (b64: string): Uint8Array => {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  };
+
   const storeAsset = async (
     mimeType: string,
     dataBase64: string,
@@ -269,20 +288,125 @@ export function createPersonalNotesStore(host: Host) {
     if (!VIDEO_ASSET_EXT_RE.test(out.uri)) {
       assetDataUriCache.set(out.uri, `data:${out.mimeType};base64,${dataBase64}`);
     }
-    if (out.playbackUrl) {
+    if (host.localFolderPicker && out.playbackUrl) {
       assetPlaybackUrlCache.set(out.uri, out.playbackUrl);
     }
     return out;
+  };
+
+  /**
+   * Persist binary media to the connected Host (local or remote).
+   * Small payloads use a single RPC; anything > 4 MiB streams in bounded 2 MiB chunks
+   * with no artificial file-size ceiling.
+   */
+  const storeAssetBytes = async (
+    mimeType: string,
+    bytes: Uint8Array,
+    filename?: string,
+  ): Promise<NotesStoreAssetOutput> => {
+    if (bytes.byteLength <= SINGLE_SHOT_UPLOAD_LIMIT) {
+      return storeAsset(mimeType, bytesToBase64(bytes), filename);
+    }
+    const began = unwrapMutationReply<ServiceMethods['notes']['beginAssetUpload']['output']>(
+      await host.settingsMutation('notes', 'beginAssetUpload', {
+        mimeType,
+        ...(filename ? { filename } : {}),
+      }),
+    );
+    if (!began?.uploadId) throw new Error('Unable to start streaming note asset upload.');
+    const chunkBytes = Math.max(
+      64 * 1024,
+      Math.min(STREAM_UPLOAD_CHUNK_BYTES, began.maxChunkBytes || STREAM_UPLOAD_CHUNK_BYTES),
+    );
+    try {
+      let offset = 0;
+      while (offset < bytes.byteLength) {
+        const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + chunkBytes));
+        unwrapMutationReply(
+          await host.settingsMutation('notes', 'appendAssetChunk', {
+            uploadId: began.uploadId,
+            offset,
+            dataBase64: bytesToBase64(slice),
+          }),
+        );
+        offset += slice.byteLength;
+      }
+      const out = unwrapMutationReply<NotesStoreAssetOutput>(
+        await host.settingsMutation('notes', 'finishAssetUpload', {
+          uploadId: began.uploadId,
+        }),
+      );
+      if (!out?.uri) throw new Error('Unable to finish note asset upload.');
+      if (host.localFolderPicker && out.playbackUrl) {
+        assetPlaybackUrlCache.set(out.uri, out.playbackUrl);
+      }
+      return out;
+    } catch (reason) {
+      void host
+        .settingsMutation('notes', 'abortAssetUpload', { uploadId: began.uploadId })
+        .catch(() => undefined);
+      throw reason;
+    }
   };
 
   const importAsset = async (path: string): Promise<NotesStoreAssetOutput> => {
     const attempt = await host.settingsMutation('notes', 'importAsset', { path });
     const out = unwrapMutationReply<NotesStoreAssetOutput>(attempt);
     if (!out?.uri) throw new Error('Unable to import dropped media asset into Host.');
-    if (out.playbackUrl) {
+    if (host.localFolderPicker && out.playbackUrl) {
       assetPlaybackUrlCache.set(out.uri, out.playbackUrl);
     }
     return out;
+  };
+
+  /**
+   * Import a local filesystem path/URI on both local and remote Hosts:
+   * - Local Host: zero-copy Host-local streaming via `importAsset`.
+   * - Remote Desktop Host: streams raw binary chunks out-of-band from the client machine.
+   */
+  const importLocalAsset = async (path: string): Promise<NotesStoreAssetOutput> => {
+    if (host.localFolderPicker) {
+      return importAsset(path);
+    }
+    if (host.uploadLocalNoteAsset) {
+      return host.uploadLocalNoteAsset(path);
+    }
+    throw new Error('Local file drops are not supported in this environment.');
+  };
+
+  const downloadAssetBlobUrl = async (id: string): Promise<string | null> => {
+    if (
+      typeof URL === 'undefined' ||
+      typeof URL.createObjectURL !== 'function' ||
+      typeof Blob === 'undefined' ||
+      typeof atob !== 'function'
+    ) {
+      return null;
+    }
+    try {
+      const parts: ArrayBuffer[] = [];
+      let mimeType = 'application/octet-stream';
+      let offset = 0;
+      while (true) {
+        const chunk = await host.query('notes', 'readAssetChunk', {
+          id,
+          offset,
+          length: STREAM_UPLOAD_CHUNK_BYTES,
+        });
+        mimeType = chunk.mimeType || mimeType;
+        if (chunk.dataBase64) {
+          const bytes = base64ToBytes(chunk.dataBase64);
+          const copy = new ArrayBuffer(bytes.byteLength);
+          new Uint8Array(copy).set(bytes);
+          parts.push(copy);
+          offset += bytes.byteLength;
+        }
+        if (chunk.eof || !chunk.dataBase64) break;
+      }
+      return URL.createObjectURL(new Blob(parts, { type: mimeType }));
+    } catch {
+      return null;
+    }
   };
 
   const resolveAssetPlaybackUrl = async (uri: string): Promise<string | null> => {
@@ -291,11 +415,22 @@ export function createPersonalNotesStore(host: Host) {
     if (cached) return cached;
     const id = uri.slice('note-asset://'.length);
     try {
-      const res = await host.query('notes', 'resolveAsset', { id });
-      const url = res?.asset?.playbackUrl;
-      if (!url) return null;
-      assetPlaybackUrlCache.set(uri, url);
-      return url;
+      if (host.localFolderPicker) {
+        const res = await host.query('notes', 'resolveAsset', { id });
+        const url = res?.asset?.playbackUrl;
+        if (url) {
+          assetPlaybackUrlCache.set(uri, url);
+          return url;
+        }
+      }
+      if (host.materializeNoteAsset) {
+        const url = await host.materializeNoteAsset(id);
+        if (url) {
+          assetPlaybackUrlCache.set(uri, url);
+          return url;
+        }
+      }
+      return await downloadAssetBlobUrl(id);
     } catch {
       return null;
     }
@@ -332,12 +467,26 @@ export function createPersonalNotesStore(host: Host) {
     try {
       const res = await host.query('notes', 'readAsset', { id });
       const asset = res?.asset;
-      if (!asset) return null;
-      const dataUri = `data:${asset.mimeType};base64,${asset.dataBase64}`;
-      assetDataUriCache.set(uri, dataUri);
-      return dataUri;
-    } catch {
+      if (asset) {
+        const dataUri = `data:${asset.mimeType};base64,${asset.dataBase64}`;
+        assetDataUriCache.set(uri, dataUri);
+        return dataUri;
+      }
       return null;
+    } catch {
+      // Large images (> 10 MiB) stream cleanly via native cache or chunked Blob URL.
+      if (host.materializeNoteAsset) {
+        try {
+          const url = await host.materializeNoteAsset(id);
+          if (url) {
+            assetDataUriCache.set(uri, url);
+            return url;
+          }
+        } catch {
+          return null;
+        }
+      }
+      return downloadAssetBlobUrl(id);
     }
   };
 
@@ -365,7 +514,9 @@ export function createPersonalNotesStore(host: Host) {
     editNote,
     deleteNote,
     storeAsset,
+    storeAssetBytes,
     importAsset,
+    importLocalAsset,
     listAssets,
     deleteAssets,
     resolveAssetPlaybackUrl,

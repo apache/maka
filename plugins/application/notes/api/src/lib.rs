@@ -21,7 +21,7 @@
 
 use maka_plugin_core::{
     Schema,
-    contract::{Contract, Interface, Method, MethodMode, Transport},
+    contract::{Contract, Interface, Method, MethodMode, Transport, binary_resource_type},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -219,6 +219,63 @@ pub struct ResolveAssetOutput {
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesBeginAssetUploadInput")]
+pub struct BeginAssetUploadInput {
+    pub mime_type: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesBeginAssetUploadOutput")]
+pub struct BeginAssetUploadOutput {
+    pub upload_id: String,
+    pub max_chunk_bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesAppendAssetChunkInput")]
+pub struct AppendAssetChunkInput {
+    pub upload_id: String,
+    pub offset: u64,
+    /// Optional base64 payload for JS/Web callers; native clients attach raw bytes in the `chunk` resource.
+    #[serde(default)]
+    pub data_base64: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesAppendAssetChunkOutput")]
+pub struct AppendAssetChunkOutput {
+    pub upload_id: String,
+    pub received_bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesFinishAssetUploadInput")]
+pub struct FinishAssetUploadInput {
+    pub upload_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesAbortAssetUploadInput")]
+pub struct AbortAssetUploadInput {
+    pub upload_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesAbortAssetUploadOutput")]
+pub struct AbortAssetUploadOutput {
+    pub aborted: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "NotesReadAssetInput")]
 pub struct ReadAssetInput {
     pub id: String,
@@ -229,6 +286,28 @@ pub struct ReadAssetInput {
 #[schemars(rename = "NotesReadAssetOutput")]
 pub struct ReadAssetOutput {
     pub asset: Option<NoteAsset>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesReadAssetChunkInput")]
+pub struct ReadAssetChunkInput {
+    pub id: String,
+    pub offset: u64,
+    #[serde(default)]
+    pub length: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesReadAssetChunkOutput")]
+pub struct ReadAssetChunkOutput {
+    pub id: String,
+    pub mime_type: String,
+    pub total_bytes: u64,
+    pub offset: u64,
+    pub data_base64: String,
+    pub eof: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
@@ -326,6 +405,10 @@ pub fn contract() -> Contract {
             method::<ReadAssetInput, ReadAssetOutput>(MethodMode::Query),
         ),
         (
+            "readAssetChunk".into(),
+            method::<ReadAssetChunkInput, ReadAssetChunkOutput>(MethodMode::Query),
+        ),
+        (
             "resolveAsset".into(),
             method::<ResolveAssetInput, ResolveAssetOutput>(MethodMode::Query),
         ),
@@ -356,6 +439,25 @@ pub fn contract() -> Contract {
         (
             "importAsset".into(),
             method::<ImportAssetInput, StoreAssetOutput>(MethodMode::Mutation),
+        ),
+        (
+            "beginAssetUpload".into(),
+            method::<BeginAssetUploadInput, BeginAssetUploadOutput>(MethodMode::Mutation),
+        ),
+        (
+            "appendAssetChunk".into(),
+            Method {
+                resources: BTreeMap::from([("chunk".into(), binary_resource_type().optional())]),
+                ..method::<AppendAssetChunkInput, AppendAssetChunkOutput>(MethodMode::Mutation)
+            },
+        ),
+        (
+            "finishAssetUpload".into(),
+            method::<FinishAssetUploadInput, StoreAssetOutput>(MethodMode::Mutation),
+        ),
+        (
+            "abortAssetUpload".into(),
+            method::<AbortAssetUploadInput, AbortAssetUploadOutput>(MethodMode::Mutation),
         ),
         (
             "watch".into(),

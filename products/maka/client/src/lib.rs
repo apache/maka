@@ -165,7 +165,16 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
         || (endpoint == "notes"
             && matches!(
                 method,
-                "create" | "edit" | "delete" | "storeAsset" | "importAsset" | "deleteAssets"
+                "create"
+                    | "edit"
+                    | "delete"
+                    | "storeAsset"
+                    | "importAsset"
+                    | "beginAssetUpload"
+                    | "appendAssetChunk"
+                    | "finishAssetUpload"
+                    | "abortAssetUpload"
+                    | "deleteAssets"
             ))
 }
 fn settings_owner(operation: &Operation, owner: &ServiceOwner) -> bool {
@@ -766,6 +775,18 @@ impl Client {
                     return Err("settings mutation does not accept resources".into());
                 }
                 _ => return Err("settings network credential action is invalid".into()),
+            }
+        } else if endpoint == "notes" && method == "appendAssetChunk" {
+            if !resources.is_empty()
+                && (resources.len() != 1
+                    || !resources.get("chunk").is_some_and(|chunk| {
+                        chunk.encoding() == ResourceEncoding::Bytes && chunk.bytes() > 0
+                    }))
+            {
+                return Err(
+                    "notes appendAssetChunk requires a single nonempty binary chunk resource"
+                        .into(),
+                );
             }
         } else if !resources.is_empty() {
             return Err("settings mutation does not accept resources".into());
