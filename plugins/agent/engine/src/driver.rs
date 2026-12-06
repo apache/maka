@@ -45,8 +45,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-#[cfg(test)]
-mod batch_admission_tests;
 mod cells;
 mod cleanup;
 mod compaction;

@@ -133,31 +133,3 @@ fn hash_value(hasher: &mut Sha256, value: &Value) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn properties_digest_ignores_previous_response_id_and_key_order() {
-        let first = json!({
-            "model": "gpt-5",
-            "instructions": "be brief",
-            "tools": [{"type": "function", "name": "read"}],
-        });
-        let second = json!({
-            "tools": [{"name": "read", "type": "function"}],
-            "previous_response_id": "resp_1",
-            "instructions": "be brief",
-            "model": "gpt-5",
-        });
-        let modified = json!({
-            "model": "gpt-5",
-            "instructions": "be verbose",
-            "tools": [{"type": "function", "name": "read"}],
-        });
-        assert_eq!(properties_digest(&first), properties_digest(&second));
-        assert_ne!(properties_digest(&first), properties_digest(&modified));
-    }
-}

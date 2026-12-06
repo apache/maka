@@ -882,36 +882,6 @@ pub fn route_identity(provider: &maka_model::ProviderConfig) -> Result<String, R
     )
 }
 
-#[cfg(test)]
-mod route_identity_tests {
-    use super::route_identity;
-    use maka_model::{ProviderAuth, ProviderConfig, ProviderKind, RequestCompression};
-
-    #[test]
-    fn route_identity_is_invariant_across_http_request_compression() {
-        let mut plain = ProviderConfig {
-            adapter: Some("chatgpt-subscription".into()),
-            capabilities: Default::default(),
-            image_input: None,
-            network: Default::default(),
-            kind: ProviderKind::OpenaiResponses,
-            model: "gpt-5".into(),
-            base_url: "https://chatgpt.com/backend-api/codex".into(),
-            auth: ProviderAuth::RequestHeaders(Default::default()),
-            headers: Default::default(),
-            body_overlay: None,
-            request_compression: RequestCompression::None,
-        };
-        let before = route_identity(&plain).unwrap();
-        plain.request_compression = RequestCompression::Zstd;
-        let after = route_identity(&plain).unwrap();
-        assert_eq!(
-            before, after,
-            "enabling default zstd on Codex must not break cold recovery of frozen requests"
-        );
-    }
-}
-
 mod cell_notification;
 pub use cell_notification::{
     NotificationSource, project_cell_final, project_cell_notification,

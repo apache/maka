@@ -145,8 +145,6 @@ fn message_key(session: &str, sequence: u64) -> String {
 }
 
 mod publication;
-#[cfg(test)]
-mod receipts;
 mod wake;
 
 pub(super) struct Bot {

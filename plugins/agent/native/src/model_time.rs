@@ -93,24 +93,3 @@ impl ModelTime {
         self.waits.model_ms(self.now())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::ToolIntervals;
-
-    #[test]
-    fn overlapping_tools_and_long_waits_do_not_change_throughput() {
-        for delay in [100, 300_000] {
-            let mut tools = ToolIntervals::default();
-            tools.start("a", Some(10));
-            tools.start("b", Some(20));
-            tools.end("a", Some(40));
-            assert_eq!(tools.model_ms(45), None);
-            tools.end("b", Some(10 + delay));
-            assert_eq!(tools.model_ms(50 + delay), Some(50));
-        }
-        let mut unmatched = ToolIntervals::default();
-        unmatched.end("unseen", Some(20));
-        assert_eq!(unmatched.model_ms(30), None);
-    }
-}

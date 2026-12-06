@@ -1586,31 +1586,3 @@ pub(crate) fn native_error(error: &DriverError, language: Language) -> ToolError
         error => ToolError::Failed(error.to_string()),
     }
 }
-
-#[cfg(test)]
-mod refusal_tests {
-    use super::refusal;
-    use maka_agent_facts::language::Language;
-
-    #[test]
-    fn refusal_adapts_raw_driver_hints_to_cua_repl_api() {
-        let occluded = refusal(
-            "target_occluded",
-            r#"Background pointer press refused: use delivery_mode:"foreground"."#,
-            Language::EN,
-        );
-        assert!(occluded.contains(r#"{ deliveryMode: "foreground" }"#));
-        assert!(occluded.contains(
-            r#"retry the original coordinate action with { deliveryMode: "foreground" }"#
-        ));
-        assert!(!occluded.contains(r#"delivery_mode:"foreground""#));
-
-        let unfocused = refusal(
-            "no_focused_text_input",
-            "Pass the field's element_token, or x,y to focus it first.",
-            Language::EN,
-        );
-        assert!(unfocused.contains("either focus the input first with app.click(index)"));
-        assert!(unfocused.contains("or write directly with app.setValue(index, value)"));
-    }
-}

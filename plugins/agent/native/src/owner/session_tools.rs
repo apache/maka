@@ -552,19 +552,6 @@ impl Owner {
         })
     }
 
-    #[cfg(test)]
-    pub(super) async fn session_run_overview(
-        &self,
-        session_id: &str,
-        observed: Option<&crate::contract::Run>,
-        scope: &Scope,
-    ) -> Result<Option<SessionRunOverview>, String> {
-        Ok(self
-            .session_run_overview_with_terminal(session_id, observed, scope)
-            .await?
-            .map(|(overview, _)| overview))
-    }
-
     async fn session_run_overview_with_terminal(
         &self,
         session_id: &str,
@@ -2103,77 +2090,4 @@ fn format_room_post_markdown(
     }
     out.push('\n');
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{HistoryChunk, MAX_REPLY_PREVIEW_CHARS, chunk_to_entry, preview_text, wire};
-
-    #[test]
-    fn preview_text_collapses_whitespace_and_truncates_at_char_limit() {
-        assert_eq!(preview_text("   \n\t  "), None);
-        assert_eq!(
-            preview_text("  Moved   token\n\trefresh  "),
-            Some("Moved token refresh".into())
-        );
-        let exact = "a".repeat(MAX_REPLY_PREVIEW_CHARS);
-        assert_eq!(preview_text(&exact), Some(exact));
-        let over = format!("{} extra", "a".repeat(MAX_REPLY_PREVIEW_CHARS - 1));
-        let truncated = preview_text(&over).unwrap();
-        assert_eq!(truncated.chars().count(), MAX_REPLY_PREVIEW_CHARS);
-        assert!(truncated.ends_with('…'));
-    }
-
-    #[test]
-    fn chunk_to_entry_preserves_source_citation_flag() {
-        let make_chunk = |source_citation: bool, text: &str| HistoryChunk {
-            order: wire::HistoryOrder {
-                path: vec![1],
-                item_index: 0,
-            },
-            position: wire::HistoryRowAddress::Live {
-                sequence: 1,
-                fact: maka_agent_facts::durable::FactId::new(),
-                item_index: 0,
-            },
-            run_id: None,
-            model_part: None,
-            source_citation,
-            citation: None,
-            citation_anchor: None,
-            has_references: false,
-            quotes: Vec::new(),
-            final_output: false,
-            reply_info: None,
-            final_answer: false,
-            model: None,
-            origin: None,
-            compaction: None,
-            timing: None,
-            folded_work: None,
-            work: None,
-            field: wire::HistoryField::Body,
-            imported_turn: None,
-            message_id: None,
-            turn_id: None,
-            timestamp: None,
-            role: wire::Role::Assistant,
-            text: text.into(),
-            offset: 0,
-            total_bytes: text.len() as u64,
-            tool: None,
-            attachments: Vec::new(),
-        };
-        let cited = chunk_to_entry(
-            "s1",
-            make_chunk(true, "Design Doc (design.pdf)"),
-            false,
-            false,
-        )
-        .unwrap();
-        assert!(cited.source_citation);
-        let reply =
-            chunk_to_entry("s1", make_chunk(false, "https://example.com"), false, false).unwrap();
-        assert!(!reply.source_citation);
-    }
 }

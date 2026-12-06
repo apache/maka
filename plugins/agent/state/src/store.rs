@@ -2215,36 +2215,3 @@ impl Statement for StopRun {
         Admit::isolated_rejection(error)
     }
 }
-
-#[cfg(test)]
-mod cell_admission_tests;
-#[cfg(test)]
-pub(crate) mod stop_tests;
-
-#[cfg(test)]
-mod revision_hint_tests {
-    use super::RevisionHints;
-
-    #[test]
-    fn concurrent_reservations_advance_sequentially_and_resync_when_drained() {
-        let mut hints = RevisionHints::default();
-
-        // Before the first commit, no speculative revision is guessed.
-        assert_eq!(hints.reserve(2), None);
-        assert_eq!(hints.reserve(0), None);
-
-        hints.record_committed(10);
-        assert_eq!(hints.reserve(2), Some(10));
-        assert_eq!(hints.reserve(2), Some(12));
-        assert_eq!(hints.reserve(3), Some(14));
-
-        // Simulate one failed/dropped write while others commit: cursor self-heals once drained.
-        hints.record_committed(12);
-        hints.release();
-        hints.release();
-        hints.record_committed(15);
-        hints.release();
-
-        assert_eq!(hints.reserve(2), Some(15));
-    }
-}

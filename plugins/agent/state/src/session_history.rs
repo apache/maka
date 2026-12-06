@@ -40,14 +40,10 @@ mod sql;
 pub mod tool_result_source;
 pub use continuation::ContinuationSource;
 pub(crate) use continuation::admit_continuation;
-#[cfg(test)]
-pub(crate) use sql::index_legacy_owner_session;
 pub(crate) use sql::{HistoryBatchCursor, index_new_fact, index_queue, index_retained_known};
 pub(crate) use sql::{
     capture_at, captured_tool_call, check_bytes, source_content_at, sources_at, validate_cut,
 };
-#[cfg(test)]
-pub(crate) use sql::{index, index_retained};
 
 pub use maka_agent_facts::history_snapshot::HistoryCut;
 pub use metrics::{

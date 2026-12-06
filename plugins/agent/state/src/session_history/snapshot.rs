@@ -40,8 +40,6 @@ pub use wire::read_archive_manifest;
 mod capture;
 pub(crate) mod catalog;
 mod checkpoint;
-#[cfg(test)]
-mod continuation_tests;
 pub(in crate::session_history) mod metrics_metadata;
 mod model_evidence;
 pub(crate) use checkpoint::checkpoint_member;

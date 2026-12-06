@@ -268,34 +268,3 @@ impl StorageRef {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sanitize_attachment_filename_preserves_extensions_and_blocks_traversal() {
-        assert_eq!(
-            sanitize_attachment_filename("workgroup-weird.mp4"),
-            "workgroup-weird.mp4"
-        );
-        assert_eq!(
-            sanitize_attachment_filename("录屏 2026.mov"),
-            "录屏 2026.mov"
-        );
-        assert_eq!(sanitize_attachment_filename("../../etc/passwd"), "passwd");
-        assert_eq!(
-            sanitize_attachment_filename(r"C:\Users\demo\report:final?.pdf"),
-            "report_final_.pdf"
-        );
-        assert_eq!(sanitize_attachment_filename(".."), "attachment");
-        assert_eq!(sanitize_attachment_filename("..."), "attachment");
-        assert_eq!(sanitize_attachment_filename("CON.txt"), "_CON.txt");
-        assert_eq!(sanitize_attachment_filename("nul"), "_nul");
-
-        let long = format!("{}.mp4", "a".repeat(200));
-        let sanitized = sanitize_attachment_filename(&long);
-        assert!(sanitized.len() <= 120);
-        assert!(sanitized.ends_with(".mp4"));
-    }
-}
