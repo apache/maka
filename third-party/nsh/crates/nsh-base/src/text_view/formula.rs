@@ -38,7 +38,13 @@ pub(super) fn ready(_loaded: Signal<bool>) -> bool {
 type Engine = fn(&str, bool, f32) -> Option<AnyElement>;
 
 #[cfg(all(feature = "math", target_arch = "wasm32"))]
+type SvgEngine = fn(&str, bool, f32) -> Option<String>;
+
+#[cfg(all(feature = "math", target_arch = "wasm32"))]
 static ENGINE: std::sync::OnceLock<Engine> = std::sync::OnceLock::new();
+
+#[cfg(all(feature = "math", target_arch = "wasm32"))]
+static SVG_ENGINE: std::sync::OnceLock<SvgEngine> = std::sync::OnceLock::new();
 
 #[cfg(all(feature = "math", target_arch = "wasm32"))]
 static FONTS: std::sync::OnceLock<std::sync::Arc<[u8]>> = std::sync::OnceLock::new();
@@ -47,6 +53,7 @@ static FONTS: std::sync::OnceLock<std::sync::Arc<[u8]>> = std::sync::OnceLock::n
 #[cfg(all(feature = "math", target_arch = "wasm32"))]
 pub fn install() {
     let _ = ENGINE.set(super::math::formula);
+    let _ = SVG_ENGINE.set(super::math::render_svg);
 }
 
 /// The KaTeX fonts' pack the page handed over.
@@ -69,6 +76,46 @@ pub(super) fn formula(tex: &str, display: bool, size: f32) -> Option<AnyElement>
         WARNED.call_once(|| {
             log::warn!("formulas show as TeX: nsh-base was built without the feature `math`")
         });
+        None
+    }
+}
+
+/// Awaits math typesetter and font readiness (on Web WASM loads the `math`
+/// runtime data pack; on native returns immediately).
+pub(super) async fn ensure_ready() -> bool {
+    #[cfg(all(feature = "math", target_arch = "wasm32"))]
+    {
+        if FONTS.get().is_none()
+            && let Some(fonts) = nsh_core::runtime_data::load("math").await
+        {
+            let _ = FONTS.set(std::sync::Arc::clone(&fonts));
+        }
+        return SVG_ENGINE.get().is_some() && !fonts().is_empty();
+    }
+    #[cfg(all(feature = "math", not(target_arch = "wasm32")))]
+    {
+        true
+    }
+    #[cfg(not(feature = "math"))]
+    {
+        false
+    }
+}
+
+/// `tex` typeset into a standalone SVG at `size` points per em.
+pub(super) fn render_svg(tex: &str, display: bool, size: f32) -> Option<String> {
+    #[cfg(all(feature = "math", target_arch = "wasm32"))]
+    {
+        if fonts().is_empty() {
+            return None;
+        }
+        return SVG_ENGINE.get()?(tex, display, size);
+    }
+    #[cfg(all(feature = "math", not(target_arch = "wasm32")))]
+    return super::math::render_svg(tex, display, size);
+    #[cfg(not(feature = "math"))]
+    {
+        let _ = (tex, display, size);
         None
     }
 }

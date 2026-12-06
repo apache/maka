@@ -26,7 +26,7 @@ import type { DiagramPalette, diagramSvg as DiagramSvgFn } from './mermaid';
 const MERMAID_CHUNK_ID = 'maka-mermaid.js';
 let mermaidModule: Promise<{ diagramSvg: typeof DiagramSvgFn }> | null = null;
 
-function loadDiagramSvg() {
+export function loadDiagramSvg() {
   if (!mermaidModule) {
     const hostLoader = (
       host as unknown as {

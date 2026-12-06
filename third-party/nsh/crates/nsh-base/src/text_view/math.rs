@@ -353,6 +353,230 @@ pub(super) fn formula(tex: &str, display: bool, size: f32) -> Option<AnyElement>
     Some(render(&typeset(tex, display)?, size, display))
 }
 
+struct SvgOutline {
+    d: String,
+    x: f32,
+    y: f32,
+    scale: f32,
+}
+
+impl SvgOutline {
+    fn push_xy(&mut self, x: f32, y: f32) {
+        use std::fmt::Write as _;
+        let _ = write!(
+            self.d,
+            "{:.2} {:.2}",
+            self.x + x * self.scale,
+            self.y - y * self.scale
+        );
+    }
+}
+
+impl OutlinePen for SvgOutline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.d.push('M');
+        self.push_xy(x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.d.push('L');
+        self.push_xy(x, y);
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.d.push('Q');
+        self.push_xy(x1, y1);
+        self.d.push(' ');
+        self.push_xy(x, y);
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.d.push('C');
+        self.push_xy(x1, y1);
+        self.d.push(' ');
+        self.push_xy(x2, y2);
+        self.d.push(' ');
+        self.push_xy(x, y);
+    }
+
+    fn close(&mut self) {
+        self.d.push('Z');
+    }
+}
+
+fn svg_paint(color: &TexColor) -> String {
+    if *color == TexColor::BLACK {
+        return "currentColor".to_owned();
+    }
+    let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (color.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if color.a >= 0.999 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("rgba({r},{g},{b},{:.3})", color.a.clamp(0.0, 1.0))
+    }
+}
+
+/// `tex` typeset into a self-contained SVG with vector glyph outlines at `size` points per em.
+pub(super) fn render_svg(tex: &str, display: bool, size: f32) -> Option<String> {
+    use std::fmt::Write as _;
+    let size = if size.is_finite() && size > 0.0 {
+        size.clamp(6.0, 128.0)
+    } else {
+        18.0
+    };
+    let formula = typeset(tex, display)?;
+    let list = &formula.list;
+    let (above, below) = if display {
+        (list.height + OVERSHOOT, list.depth + OVERSHOOT)
+    } else {
+        let half = (list.height - AXIS).max(list.depth + AXIS) + OVERSHOOT;
+        (half + AXIS, half - AXIS)
+    };
+    let top = ((above - list.height) as f32) * size;
+    let width = (list.width as f32 * size).max(1.0);
+    let height = ((above + below) as f32 * size).max(1.0);
+    let pt = |v: f64| v as f32 * size;
+
+    let mut body = String::with_capacity(list.items.len() * 64);
+    for item in &list.items {
+        match item {
+            DisplayItem::GlyphPath {
+                x,
+                y,
+                scale,
+                font,
+                char_code,
+                color,
+            } => {
+                let Some(f) = face(font) else {
+                    continue;
+                };
+                let id = FontId::parse(font).unwrap_or(FontId::MainRegular);
+                let ch = ratex_font::katex_ttf_glyph_char(id, *char_code);
+                let Some(glyph) = f.glyph_index(ch) else {
+                    continue;
+                };
+                let units = f32::from(f.units_per_em());
+                let mut outline = SvgOutline {
+                    d: String::new(),
+                    x: pt(*x),
+                    y: top + pt(*y),
+                    scale: size * *scale as f32 / units,
+                };
+                f.outline_glyph(glyph, &mut outline);
+                if !outline.d.is_empty() {
+                    let fill = svg_paint(color);
+                    let _ = write!(body, "<path d=\"{}\" fill=\"{fill}\"/>", outline.d);
+                }
+            }
+            DisplayItem::Line {
+                x,
+                y,
+                width,
+                thickness,
+                color,
+                ..
+            } => {
+                let t = pt(*thickness).max(1.0);
+                let fill = svg_paint(color);
+                let _ = write!(
+                    body,
+                    "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{fill}\"/>",
+                    pt(*x),
+                    top + pt(*y) - t / 2.0,
+                    pt(*width).max(0.0),
+                    t
+                );
+            }
+            DisplayItem::Rect {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } => {
+                let fill = svg_paint(color);
+                let _ = write!(
+                    body,
+                    "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{fill}\"/>",
+                    pt(*x),
+                    top + pt(*y),
+                    pt(*width).max(0.0),
+                    pt(*height).max(0.0)
+                );
+            }
+            DisplayItem::Path {
+                x,
+                y,
+                commands,
+                fill,
+                color,
+            } => {
+                let (ox, oy) = (pt(*x), top + pt(*y));
+                let mut d = String::new();
+                for c in commands {
+                    match *c {
+                        PathCommand::MoveTo { x, y } => {
+                            let _ = write!(d, "M{:.2} {:.2}", ox + pt(x), oy + pt(y));
+                        }
+                        PathCommand::LineTo { x, y } => {
+                            let _ = write!(d, "L{:.2} {:.2}", ox + pt(x), oy + pt(y));
+                        }
+                        PathCommand::QuadTo { x1, y1, x, y } => {
+                            let _ = write!(
+                                d,
+                                "Q{:.2} {:.2} {:.2} {:.2}",
+                                ox + pt(x1),
+                                oy + pt(y1),
+                                ox + pt(x),
+                                oy + pt(y)
+                            );
+                        }
+                        PathCommand::CubicTo {
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                            x,
+                            y,
+                        } => {
+                            let _ = write!(
+                                d,
+                                "C{:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
+                                ox + pt(x1),
+                                oy + pt(y1),
+                                ox + pt(x2),
+                                oy + pt(y2),
+                                ox + pt(x),
+                                oy + pt(y)
+                            );
+                        }
+                        PathCommand::Close => d.push('Z'),
+                    }
+                }
+                if !d.is_empty() {
+                    let paint_color = svg_paint(color);
+                    if *fill {
+                        let _ = write!(body, "<path d=\"{d}\" fill=\"{paint_color}\"/>");
+                    } else {
+                        let sw = (size * 0.04).max(1.0);
+                        let _ = write!(
+                            body,
+                            "<path d=\"{d}\" fill=\"none\" stroke=\"{paint_color}\" stroke-width=\"{sw:.2}\"/>"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Some(format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.2}\" height=\"{height:.2}\" viewBox=\"0 0 {width:.2} {height:.2}\" role=\"img\">{body}</svg>"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

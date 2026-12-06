@@ -36,6 +36,8 @@ import { tr, type MessageKey } from '../../../../products/maka/workbench/app/loc
 import { CalloutBlockView } from './blocks/CalloutBlockView';
 import { CanvasBlockView } from './blocks/CanvasBlockView';
 import { createCodeRefBlockView, type CodeRefCallbacks } from './blocks/CodeRefBlockView';
+import { createMathBlockView, type MathBlockCallbacks } from './blocks/MathBlockView';
+import { createMermaidBlockView, type MermaidBlockCallbacks } from './blocks/MermaidBlockView';
 import { SpecBlockView } from './blocks/SpecBlockView';
 import { createVideoBlockView, type VideoBlockCallbacks } from './blocks/VideoBlockView';
 import { WebEmbedBlockView } from './blocks/WebEmbedBlockView';
@@ -224,6 +226,34 @@ export const SLASH_ITEMS: readonly SlashItem[] = [
       ),
   },
   {
+    id: 'mermaid',
+    label: 'Mermaid Diagram',
+    detail: 'Flowchart, sequence or architecture diagram',
+    icon: 'children',
+    keywords: 'mermaid diagram flowchart sequence architecture graph',
+    run: (e) =>
+      e.run(
+        insertContent({
+          type: 'makaMermaid',
+          attrs: { source: 'flowchart LR\n  A[Idea] --> B[Design]\n  B --> C[Ship]' },
+        }),
+      ),
+  },
+  {
+    id: 'math',
+    label: 'Math Formula',
+    detail: 'LaTeX display equation block',
+    icon: 'calculator',
+    keywords: 'math latex formula equation tex katex',
+    run: (e) =>
+      e.run(
+        insertContent({
+          type: 'makaMath',
+          attrs: { source: 'E = mc^2' },
+        }),
+      ),
+  },
+  {
     id: 'web',
     label: 'Web Embed',
     detail: 'Click-to-activate native WebView card',
@@ -242,12 +272,16 @@ export const SLASH_ITEMS: readonly SlashItem[] = [
 export function buildNotesEditorConfig(callbacks: {
   video: VideoBlockCallbacks;
   codeRef: CodeRefCallbacks;
+  mermaid?: MermaidBlockCallbacks;
+  math?: MathBlockCallbacks;
 }): {
   extensions: (RichExtension | RichExtensionClass)[];
   plugins: (RichPluginSpec | RichEditorPlugin)[];
 } {
   const VideoNodeView = createVideoBlockView(callbacks.video);
   const CodeRefNodeView = createCodeRefBlockView(callbacks.codeRef);
+  const MermaidNodeView = createMermaidBlockView(callbacks.mermaid);
+  const MathNodeView = createMathBlockView(callbacks.math);
 
   const MakaVideoExtension = defineExtension({
     name: 'makaVideo',
@@ -336,6 +370,33 @@ export function buildNotesEditorConfig(callbacks: {
     addNodeView: () => WebEmbedBlockView,
   });
 
+  const MakaMermaidExtension = defineExtension({
+    name: 'makaMermaid',
+    node: {
+      group: 'block',
+      atom: true,
+      selectable: true,
+      attrs: {
+        source: { default: '' },
+      },
+    },
+    addNodeView: () => MermaidNodeView,
+  });
+
+  const MakaMathExtension = defineExtension({
+    name: 'makaMath',
+    node: {
+      group: 'block',
+      atom: true,
+      selectable: true,
+      attrs: {
+        source: { default: '' },
+        delimiter: { default: 'dollar' },
+      },
+    },
+    addNodeView: () => MathNodeView,
+  });
+
   // Priority 1000 ranks suggestion key handling above StarterKit's keymap so Enter selects items
   // instead of splitting the paragraph.
   const NotesSuggestionsExtension = defineExtension({
@@ -372,6 +433,8 @@ export function buildNotesEditorConfig(callbacks: {
       MakaCodeRefExtension,
       MakaCanvasExtension,
       MakaWebExtension,
+      MakaMermaidExtension,
+      MakaMathExtension,
     ],
     plugins: [markdown(), agentReviewPlugin],
   };
