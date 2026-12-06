@@ -20,6 +20,7 @@
 import { openUrl, platform, signal, Text, View, WebView } from 'nsh';
 import { Input, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
+import { tr } from '../../../../../products/maka/workbench/app/locale';
 import {
   Button,
   C,
@@ -64,11 +65,11 @@ export function WebEmbedBlockView(props: RichNodeViewProps) {
               value={draft()}
               onChange={({ value }) => draft.set(value)}
               onSubmit={commitUrl}
-              placeholder="https://… (Figma, docs, live prototype)"
+              placeholder={tr('https://… (Figma, Loom, Docs, Linear, any URL)')}
               style={{ ...captionTextStyle, flex: 1, minWidth: 0, color: C.text }}
             />
             <Button
-              accessibilityLabel="Embed URL"
+              accessibilityLabel={tr('Embed URL')}
               onPress={commitUrl}
               style={{
                 height: 28,
@@ -83,7 +84,7 @@ export function WebEmbedBlockView(props: RichNodeViewProps) {
               </Text>
             </Button>
             <Button
-              accessibilityLabel="Remove web embed"
+              accessibilityLabel={tr('Remove web embed')}
               onPress={() => props.deleteNode()}
               style={{
                 width: 28,
@@ -121,7 +122,9 @@ export function WebEmbedBlockView(props: RichNodeViewProps) {
             </Text>
             <If when={platform.idiom !== 'terminal'}>
               <Button
-                accessibilityLabel={live() ? 'Collapse live embed' : 'Load live web preview'}
+                accessibilityLabel={
+                  live() ? tr('Collapse live embed') : tr('Load live web preview')
+                }
                 onPress={() => live.set(!live())}
                 style={{
                   height: 24,
@@ -132,12 +135,12 @@ export function WebEmbedBlockView(props: RichNodeViewProps) {
                 }}
               >
                 <Text style={{ ...captionTextStyle, color: C.text }}>
-                  {live() ? 'Collapse' : 'Preview'}
+                  {live() ? tr('Collapse') : tr('Preview')}
                 </Text>
               </Button>
             </If>
             <Button
-              accessibilityLabel="Open in browser"
+              accessibilityLabel={tr('Open in browser')}
               onPress={() => void openUrl(url())}
               style={{
                 width: 24,
@@ -150,7 +153,7 @@ export function WebEmbedBlockView(props: RichNodeViewProps) {
               <Icon name="link" size={13} color={C.secondary} />
             </Button>
             <Button
-              accessibilityLabel="Remove web embed"
+              accessibilityLabel={tr('Remove web embed')}
               onPress={() => props.deleteNode()}
               style={{
                 width: 24,

@@ -20,6 +20,7 @@
 import { View } from 'nsh';
 import { Input, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
+import { tr } from '../../../../../products/maka/workbench/app/locale';
 import {
   Button,
   bodyTextStyle,
@@ -82,7 +83,7 @@ export function CalloutBlockView(props: RichNodeViewProps) {
       }}
     >
       <Button
-        accessibilityLabel="Change callout tone"
+        accessibilityLabel={tr('Change callout tone')}
         onPress={cycleTone}
         style={{
           width: 24,
@@ -98,7 +99,7 @@ export function CalloutBlockView(props: RichNodeViewProps) {
         multiline
         value={text()}
         onChange={({ value }) => props.updateAttributes({ text: value })}
-        placeholder="Callout…"
+        placeholder={tr('Callout…')}
         style={{
           ...bodyTextStyle,
           flex: 1,
@@ -107,7 +108,7 @@ export function CalloutBlockView(props: RichNodeViewProps) {
         }}
       />
       <Button
-        accessibilityLabel="Remove callout"
+        accessibilityLabel={tr('Remove callout')}
         onPress={() => props.deleteNode()}
         style={{
           width: 24,

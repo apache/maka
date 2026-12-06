@@ -21,6 +21,7 @@ import { cleanup, effect, signal, Text, View } from 'nsh';
 import { Input, type RichNodeViewProps } from 'nsh/base';
 import type { Host } from '../../../../../products/maka/workbench/app/host';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
+import { tr } from '../../../../../products/maka/workbench/app/locale';
 import {
   Button,
   C,
@@ -140,11 +141,11 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
                 value={pathDraft()}
                 onChange={({ value }) => pathDraft.set(value)}
                 onSubmit={commitPath}
-                placeholder="Workspace path (e.g. src/main.rs:1-30)…"
+                placeholder={tr('Workspace path (e.g. src/main.rs:1-30)…')}
                 style={{ ...captionTextStyle, flex: 1, minWidth: 0, color: C.text }}
               />
               <Button
-                accessibilityLabel="Link code snippet"
+                accessibilityLabel={tr('Link code snippet')}
                 onPress={commitPath}
                 style={{
                   height: 28,
@@ -157,11 +158,11 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
                 <Text
                   style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
                 >
-                  Link
+                  {tr('Link')}
                 </Text>
               </Button>
               <Button
-                accessibilityLabel="Remove code ref"
+                accessibilityLabel={tr('Remove code ref')}
                 onPress={() => props.deleteNode()}
                 style={{
                   width: 28,
@@ -191,8 +192,8 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
             >
               <Icon name="code" size={13} color={C.accentText} />
               <Button
-                accessibilityLabel={`Open ${filePath()}`}
-                tooltip={textTooltip(() => 'Open in Files tab')}
+                accessibilityLabel={tr('Open {path}', { path: filePath() })}
+                tooltip={textTooltip(() => tr('Open in Files tab'))}
                 onPress={() => callbacks.openCodeLink(`${filePath()}:${startLine()}-${endLine()}`)}
                 style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 6 }}
               >
@@ -210,8 +211,8 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
               </Button>
               <If when={snippet() !== null}>
                 <Button
-                  accessibilityLabel="Quote code snippet to Agent"
-                  tooltip={textTooltip(() => 'Quote snippet to Session')}
+                  accessibilityLabel={tr('Quote snippet to Session')}
+                  tooltip={textTooltip(() => tr('Quote snippet to Session'))}
                   onPress={() =>
                     callbacks.quoteCode({
                       path: filePath(),
@@ -232,7 +233,7 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
                 </Button>
               </If>
               <Button
-                accessibilityLabel="Remove code ref"
+                accessibilityLabel={tr('Remove code ref')}
                 onPress={() => props.deleteNode()}
                 style={{
                   width: 24,
@@ -251,8 +252,8 @@ export function createCodeRefBlockView(callbacks: CodeRefCallbacks) {
                 else={
                   <Text style={{ ...captionTextStyle, color: C.muted }}>
                     {loadState() === 'loading'
-                      ? 'Loading source…'
-                      : 'Source unavailable in this workspace.'}
+                      ? tr('Loading source…')
+                      : tr('Source unavailable in this workspace.')}
                   </Text>
                 }
               >

@@ -27,6 +27,7 @@ import type {
   UiHost,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
+import { tr } from '../../../../products/maka/workbench/app/locale';
 import { NotesStageView, type NotesRouteParams } from './NotesStageView';
 import { createPersonalNotesStore, listWorkspaceMarkdownFiles } from './store';
 
@@ -59,7 +60,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
             .map((note) => ({
               id: `note:${note.id}`,
               title: note.title,
-              detail: 'Personal note',
+              detail: tr('Personal note'),
               icon: 'note',
               route: {
                 target: stageTarget,

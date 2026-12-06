@@ -35,7 +35,6 @@ import {
   extractDocumentTitle,
   extractWikiLinks,
   parseFrontmatterMeta,
-  updateFrontmatterStatus,
   type NoteFrontmatterMeta,
   type NoteStatus,
 } from './markdownCodec';
@@ -263,13 +262,6 @@ export function createPersonalNotesStore(host: Host) {
     return out;
   };
 
-  const setNoteStatus = async (id: string, status: NoteStatus): Promise<void> => {
-    const doc = await readNote(id);
-    if (!doc) return;
-    const next = updateFrontmatterStatus(doc.content, status);
-    await editNote(id, next, doc.revision);
-  };
-
   const deleteNote = async (id: string): Promise<void> => {
     const attempt = await host.settingsMutation('notes', 'delete', { id });
     const out = unwrapMutationReply<{ deleted?: boolean }>(attempt);
@@ -365,7 +357,6 @@ export function createPersonalNotesStore(host: Host) {
     readNote,
     createNote,
     editNote,
-    setNoteStatus,
     deleteNote,
     storeAsset,
     importAsset,

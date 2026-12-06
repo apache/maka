@@ -28,6 +28,7 @@ import {
 } from 'nsh';
 import type { RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
+import { tr } from '../../../../../products/maka/workbench/app/locale';
 import {
   Button,
   C,
@@ -135,12 +136,12 @@ export function CanvasBlockView(props: RichNodeViewProps) {
         }}
       >
         <Icon name="pen" size={13} color={C.secondary} />
-        <Text style={{ ...captionTextStyle, color: C.secondary }}>Sketch</Text>
+        <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Sketch')}</Text>
         <View style={{ flex: 1 }} />
         <Each of={[...PALETTE]} key={(hex) => hex}>
           {(hex, idx) => (
             <Button
-              accessibilityLabel={`Ink color ${hex()}`}
+              accessibilityLabel={tr('Ink color {color}', { color: hex() })}
               onPress={() => colorIdx.set(idx())}
               style={{
                 width: 18,
@@ -157,7 +158,7 @@ export function CanvasBlockView(props: RichNodeViewProps) {
           )}
         </Each>
         <Button
-          accessibilityLabel="Undo stroke"
+          accessibilityLabel={tr('Undo stroke')}
           onPress={undoStroke}
           style={{
             width: 24,
@@ -170,7 +171,7 @@ export function CanvasBlockView(props: RichNodeViewProps) {
           <Icon name="undo" size={13} color={C.muted} />
         </Button>
         <Button
-          accessibilityLabel="Clear canvas"
+          accessibilityLabel={tr('Clear canvas')}
           onPress={clearCanvas}
           style={{
             width: 24,
@@ -183,7 +184,7 @@ export function CanvasBlockView(props: RichNodeViewProps) {
           <Icon name="refresh" size={13} color={C.muted} />
         </Button>
         <Button
-          accessibilityLabel="Remove sketch"
+          accessibilityLabel={tr('Remove sketch')}
           onPress={() => props.deleteNode()}
           style={{
             width: 24,

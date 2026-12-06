@@ -20,6 +20,7 @@
 import { signal, Text, View } from 'nsh';
 import { Input, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
+import { tr } from '../../../../../products/maka/workbench/app/locale';
 import { SpecView } from '../../../../../products/maka/workbench/app/SpecView';
 import {
   Button,
@@ -69,8 +70,8 @@ export function SpecBlockView(props: RichNodeViewProps) {
               }}
             >
               <Button
-                accessibilityLabel="Edit spec JSON"
-                tooltip={textTooltip(() => 'Edit Spec JSON')}
+                accessibilityLabel={tr('Edit spec JSON')}
+                tooltip={textTooltip(() => tr('Edit spec JSON'))}
                 onPress={toggleEdit}
                 style={{
                   width: 22,
@@ -83,7 +84,7 @@ export function SpecBlockView(props: RichNodeViewProps) {
                 <Icon name="edit" size={12} color={C.muted} />
               </Button>
               <Button
-                accessibilityLabel="Remove spec block"
+                accessibilityLabel={tr('Remove spec block')}
                 onPress={() => props.deleteNode()}
                 style={{
                   width: 22,
@@ -112,7 +113,7 @@ export function SpecBlockView(props: RichNodeViewProps) {
         >
           <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 6 }}>
             <Button
-              accessibilityLabel="Apply spec JSON"
+              accessibilityLabel={tr('Apply spec JSON')}
               onPress={toggleEdit}
               style={{
                 height: 26,
@@ -125,10 +126,10 @@ export function SpecBlockView(props: RichNodeViewProps) {
               }}
             >
               <Icon name="check" size={13} color={C.accentText} />
-              <Text style={{ ...captionTextStyle, color: C.text }}>Apply</Text>
+              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Apply')}</Text>
             </Button>
             <Button
-              accessibilityLabel="Cancel spec edit"
+              accessibilityLabel={tr('Cancel spec edit')}
               onPress={() => editing.set(false)}
               style={{
                 height: 26,
@@ -137,7 +138,7 @@ export function SpecBlockView(props: RichNodeViewProps) {
                 justifyContent: 'center',
               }}
             >
-              <Text style={{ ...captionTextStyle, color: C.muted }}>Cancel</Text>
+              <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Cancel')}</Text>
             </Button>
           </View>
           <Input
