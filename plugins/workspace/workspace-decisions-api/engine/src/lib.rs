@@ -17,6 +17,6 @@
  * under the License.
  */
 
-//! Configurable JEV and OpenAI structured decisions through scoped plugin calls.
+//! Configurable JEV, OpenAI, and Gemini structured decisions through scoped plugin calls.
 pub mod decision;
 pub mod settings;

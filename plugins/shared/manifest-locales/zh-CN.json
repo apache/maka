@@ -29,7 +29,7 @@
   "pkg.maka.agent.skills.displayName": "技能存储",
   "pkg.maka.agent.workspace-computer.description": "经会话授权后观察和操作桌面及可用的浏览器。",
   "pkg.maka.agent.workspace-computer.displayName": "电脑操作",
-  "pkg.maka.agent.workspace-decisions-api.description": "使用 JEV 或 OpenAI Decisions 评估结构化问题。",
+  "pkg.maka.agent.workspace-decisions-api.description": "使用 JEV、OpenAI 或 Gemini Decisions 评估结构化问题。",
   "pkg.maka.agent.workspace-decisions-api.displayName": "决策 API",
   "pkg.maka.agent.workspace-files.description": "在获准的工作区范围内读取和修改文件。",
   "pkg.maka.agent.workspace-files.displayName": "工作区文件",

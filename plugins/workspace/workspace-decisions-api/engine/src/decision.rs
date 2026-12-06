@@ -24,6 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+mod gemini;
 mod jev;
 mod openai;
 
@@ -215,13 +216,20 @@ fn encode(protocol: Protocol, model: &str, input: &Evaluation) -> Result<Vec<u8>
     let value = match protocol {
         Protocol::Jev => jev::encode(model, input)?,
         Protocol::OpenAiDecisions => openai::encode(model, input)?,
+        Protocol::GeminiDecisions => gemini::encode(model, input)?,
     };
     serde_json::to_vec(&value).map_err(|_| Error::Input)
 }
-fn decode(protocol: Protocol, bytes: &[u8], input: &Evaluation) -> Result<EvaluationResult, Error> {
+fn decode(
+    protocol: Protocol,
+    model: &str,
+    bytes: &[u8],
+    input: &Evaluation,
+) -> Result<EvaluationResult, Error> {
     let result = match protocol {
         Protocol::Jev => jev::decode(bytes, input)?,
         Protocol::OpenAiDecisions => openai::decode(bytes, input)?,
+        Protocol::GeminiDecisions => gemini::decode(model, bytes, input)?,
     };
     validate_result(&result, input)?;
     Ok(result)
@@ -373,7 +381,9 @@ impl DecisionsApi {
                 http::Request {
                     url: settings.url.clone(),
                     method: maka_plugin_core::http::Method::Post,
-                    headers: secrets.request_headers().map_err(|_| Error::Input)?,
+                    headers: secrets
+                        .request_headers(settings.protocol)
+                        .map_err(|_| Error::Input)?,
                     body: encode(settings.protocol, &settings.model, input)?.into(),
                 },
             )
@@ -387,7 +397,7 @@ impl DecisionsApi {
             while let Some(chunk) = response.body.next().await.map_err(network)? {
                 bytes.extend_from_slice(&chunk);
             }
-            decode(settings.protocol, &bytes, input)
+            decode(settings.protocol, &settings.model, &bytes, input)
         }
         .await;
         // A redirect is a response, never permission to forward this endpoint's key.

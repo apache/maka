@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! Endpoint-bound decisions over explicit JEV and OpenAI protocols.
+//! Endpoint-bound decisions over explicit JEV, OpenAI, and Gemini protocols.
 use maka_workspace_api::decisions_api as contract;
 mod network;
 use contract::*;

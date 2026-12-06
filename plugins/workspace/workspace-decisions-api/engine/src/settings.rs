@@ -34,6 +34,16 @@ pub enum Protocol {
     Jev,
     #[serde(rename = "openai_decisions")]
     OpenAiDecisions,
+    #[serde(rename = "gemini_decisions")]
+    GeminiDecisions,
+}
+impl Protocol {
+    fn api_key_header(self, key: &str) -> (&'static str, String) {
+        match self {
+            Self::Jev | Self::OpenAiDecisions => ("Authorization", format!("Bearer {key}")),
+            Self::GeminiDecisions => ("x-goog-api-key", key.to_string()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
@@ -190,14 +200,16 @@ impl Secrets {
                         | "content-type"
                         | "proxy-authorization"
                 )
-                || (lower == "authorization" && self.api_key.is_some())
             {
                 return Err(invalid_headers());
             }
         }
         Ok(())
     }
-    pub fn request_headers(&self) -> Result<Vec<(String, String)>, storage::StoreError> {
+    pub fn request_headers(
+        &self,
+        protocol: Protocol,
+    ) -> Result<Vec<(String, String)>, storage::StoreError> {
         self.validate()?;
         let mut headers: Vec<_> = self
             .headers
@@ -206,7 +218,15 @@ impl Secrets {
             .collect();
         headers.push(("Content-Type".into(), "application/json".into()));
         if let Some(key) = &self.api_key {
-            headers.push(("Authorization".into(), format!("Bearer {key}")));
+            let (name, value) = protocol.api_key_header(key);
+            if self
+                .headers
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                return Err(invalid_headers());
+            }
+            headers.push((name.into(), value));
         }
         Ok(headers)
     }
