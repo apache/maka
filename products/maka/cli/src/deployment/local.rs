@@ -58,7 +58,7 @@ impl UpdateAttempt {
 /// The UI calls this only after terminal validation, in a cancellable background job.
 pub async fn connect(path: PathBuf) -> Result<Connection, HostError> {
     let launcher = std::env::current_exe()?;
-    crate::operation::without_progress(connect_inner(path, None, &launcher)).await
+    crate::operation::without_progress(Box::pin(connect_inner(path, None, &launcher))).await
 }
 
 /// Acquires the per-path launch lock that serializes first-time Root
@@ -83,11 +83,11 @@ pub async fn connect_application(
 ) -> Result<Connection, HostError> {
     request.validate()?;
     let launcher = std::env::current_exe()?;
-    crate::operation::without_progress(connect_inner(
+    crate::operation::without_progress(Box::pin(connect_inner(
         request.root.clone(),
         Some(request),
         &launcher,
-    ))
+    )))
     .await
 }
 
@@ -166,13 +166,17 @@ async fn connect_inner(
                         }
                         recovered_pending = true;
                         drop(lease);
-                        super::update::recover_pending(&super::RootId(root_id.clone())).await?;
+                        Box::pin(super::update::recover_pending(&super::RootId(
+                            root_id.clone(),
+                        )))
+                        .await?;
                         continue;
                     }
                     prepare_application(&path, &root_id, selection, &mut update_attempt).await?;
                     loop {
                         let (probe, _) =
-                            activation::connect_or_launch(&deployment, lease.clone()).await?;
+                            Box::pin(activation::connect_or_launch(&deployment, lease.clone()))
+                                .await?;
                         // Reuse this launcher's residency session for admission, so
                         // it cannot block its own idle retirement as another client.
                         let anchor = probe.anchor().await?;
@@ -364,7 +368,8 @@ async fn observe_live(
     update_attempt: &mut UpdateAttempt,
     anchor: Option<Connection>,
 ) -> Result<Live, HostError> {
-    // A candidate has not published discovery until database initialization is
+    Box::pin(async move {
+        // A candidate has not published discovery until database initialization is
     // complete. Do not inspect its transient SQLite startup files as a live root.
     if !RootNamespaces::for_current_account()?
         .control
@@ -653,6 +658,8 @@ async fn observe_live(
             Err(error) => return Err(error.into()),
         }
     }
+    })
+    .await
 }
 
 /// Checks whether a Host that failed mid-handshake has already retired or been replaced.
@@ -701,4 +708,40 @@ fn absent(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_futures_stay_within_stack_budget() {
+        let path = PathBuf::new();
+        let request = maka_host_runtime::application::host::startup::Request {
+            root: PathBuf::new(),
+            state_domain: None,
+            deployment: uuid::Uuid::nil(),
+            endpoints: std::collections::BTreeMap::new(),
+        };
+        // Unoptimized debug builds multiply nested async future sizes ~3-4x per
+        // wrapper frame; before boxing, Ensure::run -> connect_inner exceeded
+        // Windows' 1 MiB default main-thread stack (~1,036 KiB). Bounding both
+        // connect_inner (catching unboxed heavy callees like observe_live and
+        // recover_pending) and the outer entry futures keeps callers small.
+        let inner_size = std::mem::size_of_val(&connect_inner(PathBuf::new(), None, &path));
+        let local_size = std::mem::size_of_val(&connect(PathBuf::new()));
+        let app_size = std::mem::size_of_val(&connect_application(&request));
+        assert!(
+            inner_size <= 8192,
+            "deployment::local::connect_inner future grew to {inner_size} bytes (limit 8192)"
+        );
+        assert!(
+            local_size <= 1024,
+            "deployment::local::connect future grew to {local_size} bytes (limit 1024)"
+        );
+        assert!(
+            app_size <= 1024,
+            "deployment::local::connect_application future grew to {app_size} bytes (limit 1024)"
+        );
+    }
 }

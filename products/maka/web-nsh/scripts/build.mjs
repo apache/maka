@@ -61,14 +61,16 @@ function rustupLlvmBinDir() {
 }
 
 const env = { ...process.env };
-// Strip outer Cargo host-target flags when invoked from a Cargo build.rs so
-// nsh's nested wasm32-unknown-unknown runtime build does not inherit macOS/Linux rustflags.
+// Strip outer Cargo host-target flags and build-dir overrides when invoked from
+// a Cargo build.rs so nsh's nested builds do not inherit macOS/Linux rustflags
+// or deadlock on the outer workspace's Cargo build lock.
 for (const key of [
   'CARGO_ENCODED_RUSTFLAGS',
   'RUSTFLAGS',
   'CARGO_MAKEFLAGS',
   'CARGO_BUILD_TARGET',
   'CARGO_TARGET_DIR',
+  'CARGO_BUILD_BUILD_DIR',
 ]) {
   delete env[key];
 }
