@@ -940,7 +940,7 @@ export function RoomComposer(props: {
                           backgroundColor:
                             index() === choice() ? stateLayer('hover') : 'transparent',
                         }}
-                        focusStyle={controlFocusStyle()}
+                        focusVisibleStyle={controlFocusStyle()}
                       >
                         <If
                           when={entry().kind === 'all'}
@@ -1197,7 +1197,7 @@ export function RoomComposer(props: {
                     }}
                     surface="filled"
                     fill={C.surface}
-                    focusStyle={controlFocusStyle()}
+                    focusVisibleStyle={controlFocusStyle()}
                   >
                     <View
                       style={{
@@ -1262,7 +1262,7 @@ export function RoomComposer(props: {
               }
               disabled={!ready() || busy() || pending() !== null}
               style={controlStyle()}
-              focusStyle={controlFocusStyle()}
+              focusVisibleStyle={controlFocusStyle()}
             >
               <Icon name="plus" color={C.secondary} />
             </Button>
@@ -1271,7 +1271,7 @@ export function RoomComposer(props: {
               onPress={openPicker}
               disabled={!ready() || busy() || pending() !== null}
               style={controlStyle()}
-              focusStyle={controlFocusStyle()}
+              focusVisibleStyle={controlFocusStyle()}
             >
               <Text style={{ ...bodyTextStyle, color: choosing() ? C.accentText : C.secondary }}>
                 @
@@ -1297,7 +1297,7 @@ export function RoomComposer(props: {
                 }}
                 surface={delivery() === 'queue' ? 'filled' : 'quiet'}
                 fill={C.surface}
-                focusStyle={controlFocusStyle()}
+                focusVisibleStyle={controlFocusStyle()}
               >
                 <Icon
                   name={delivery() === 'queue' ? 'queue' : 'activity'}
@@ -1337,7 +1337,7 @@ export function RoomComposer(props: {
                 backgroundColor: actionPressColor(),
                 ...(motionEnabled() ? { transform: [{ scale: 0.92 }] } : {}),
               }}
-              focusStyle={actionFocusStyle()}
+              focusVisibleStyle={actionFocusStyle()}
             >
               <If
                 when={busy()}

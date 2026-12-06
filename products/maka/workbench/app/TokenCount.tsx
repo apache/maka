@@ -20,15 +20,7 @@
 import { signal, Text } from 'nsh';
 import { tr } from './locale';
 import { formatCompactCount, formatCount } from './numberFormat';
-import {
-  Button,
-  bodyTextStyle,
-  C,
-  quietFocusStyle,
-  quietHoverStyle,
-  radius,
-  textTooltip,
-} from './ui';
+import { Button, bodyTextStyle, C, quietHoverStyle, radius, textTooltip } from './ui';
 
 export function TokenCount(props: {
   value: number;
@@ -57,7 +49,6 @@ export function TokenCount(props: {
         tooltip={textTooltip(action)}
         onPress={() => exact.set(!exact())}
         style={{ borderRadius: radius(4), cursor: 'pointer' }}
-        focusStyle={quietFocusStyle()}
       >
         <Text style={textStyle()}>{text()}</Text>
       </Button>

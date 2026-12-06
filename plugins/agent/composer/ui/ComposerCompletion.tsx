@@ -1139,7 +1139,7 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                     height: ROW,
                     backgroundColor: state.index() === index() ? stateLayer('hover') : undefined,
                   }}
-                  focusStyle={menuRowHoverStyle()}
+                  focusVisibleStyle={menuRowHoverStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Icon name={row().icon} color={C.secondary} />

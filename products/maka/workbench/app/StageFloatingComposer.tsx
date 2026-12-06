@@ -27,7 +27,6 @@ import { tr } from './locale';
 import { toast } from './toastStore';
 import {
   Button,
-  actionFocusStyle,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -36,7 +35,6 @@ import {
   lineWidth,
   PILL,
   quietActiveStyle,
-  quietFocusStyle,
   quietHoverStyle,
   radius,
   stateLayer,
@@ -134,7 +132,6 @@ export function StageFloatingComposer(props: {
             paddingVertical: 0,
             alignItems: 'center',
           }}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name={minimized() ? 'up' : 'minus'} size={14} color={C.muted} />
         </Button>
@@ -159,7 +156,6 @@ export function StageFloatingComposer(props: {
           }}
           hoverStyle={quietHoverStyle()}
           activeStyle={quietActiveStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon
             name={running() ? 'statusRecorded' : 'conversation'}
@@ -196,7 +192,6 @@ export function StageFloatingComposer(props: {
             paddingVertical: 0,
             alignItems: 'center',
           }}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="minimize" size={14} color={C.muted} />
         </Button>
@@ -254,7 +249,6 @@ export function StageFloatingComposer(props: {
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            focusStyle={quietFocusStyle()}
           >
             <Icon name="plus" size={15} color={C.muted} />
           </Button>
@@ -308,7 +302,6 @@ export function StageFloatingComposer(props: {
               backgroundColor: running() || canSend() ? C.action : stateLayer('hover'),
             }}
             surface={running() || canSend() ? 'action' : 'quiet'}
-            focusStyle={actionFocusStyle()}
           >
             <Icon
               name={running() ? 'stop' : 'send'}
