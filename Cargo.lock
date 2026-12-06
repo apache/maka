@@ -9432,6 +9432,7 @@ name = "maka-event-log"
 version = "0.3.0"
 dependencies = [
  "async-channel",
+ "base64 0.23.1",
  "cap-fs-ext",
  "cap-std",
  "flate2",

@@ -79,6 +79,13 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    crate::migration::Migration {
+        version: 79,
+        description: "ui contribution panel to stage",
+        sql: include_str!("../migrations/0079_ui_contribution_panel_to_stage.sql"),
+        configure: Some(crate::content::register_sql_functions),
+        data: Some(crate::applications::migrate_v79::migrate_ui_contribution_panel_to_stage),
+    },
 ];
 
 pub(crate) fn initialize_connection(
