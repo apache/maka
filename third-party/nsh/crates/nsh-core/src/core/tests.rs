@@ -18994,6 +18994,108 @@ mod components {
         );
     }
 
+    thread_local! {
+        static REACTIVE_ROOT_HIDDEN: std::cell::Cell<Option<Signal<bool>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct ReactiveRootStyleProps {}
+
+    #[component]
+    fn ReactiveRootStyle(_props: ReactiveRootStyleProps) -> impl IntoElement {
+        let hidden = signal(true);
+        REACTIVE_ROOT_HIDDEN.with(|slot| slot.set(Some(hidden)));
+        view()
+            .inline_style(move || {
+                let display = if hidden.get() {
+                    taffy::Display::None
+                } else {
+                    taffy::Display::Flex
+                };
+                crate::element::Style::from_decls([
+                    crate::StyleDecl::Set(
+                        crate::StyleKey::Display,
+                        crate::PropertyValue::Display(display),
+                    ),
+                    crate::StyleDecl::Set(
+                        crate::StyleKey::Height,
+                        crate::PropertyValue::Dimension(taffy::Dimension::length(80.0)),
+                    ),
+                ])
+            })
+            .child(text("Editor Body"))
+    }
+
+    #[test]
+    fn app_style_update_preserves_reactive_root_inline_style() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<ReactiveRootStyle>();
+        c.set_components(registry);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<ReactiveRootStyle>().into()),
+                },
+                style_op(2, &[("paddingLeft", StyleValue::Number(20.0))]),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let b1 = c.commit().unwrap();
+        assert_eq!(frame_of(&b1, 2).map(|f| f.size.height), Some(px(0.0)));
+
+        // Reactive binding flips root inline_style from display: none -> display: flex.
+        {
+            let _entered = c.components.runtime.enter();
+            REACTIVE_ROOT_HIDDEN.with(|slot| slot.get().unwrap().set(false));
+        }
+        let b2 = c.commit().unwrap();
+        assert_eq!(frame_of(&b2, 2).map(|f| f.size.height), Some(px(80.0)));
+        let text_id = b2
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Text { id, text, .. } if text.text == "Editor Body" => Some(*id),
+                _ => None,
+            })
+            .or_else(|| {
+                b1.items.iter().find_map(|i| match i {
+                    MountItem::Text { id, text, .. } if text.text == "Editor Body" => Some(*id),
+                    _ => None,
+                })
+            })
+            .expect("Editor Body text node");
+        assert_eq!(frame_of(&b2, text_id).map(|f| f.origin.x), Some(px(20.0)));
+
+        // App updates its own style prop (e.g. fullscreen paddingHorizontal change):
+        // must merge over the latest bound root inline_style (display: flex), NOT stale mount-time display: none.
+        apply(
+            &mut c,
+            vec![style_op(2, &[("paddingLeft", StyleValue::Number(48.0))])],
+        );
+        let b3 = c.commit().unwrap();
+        assert!(
+            frame_of(&b3, 2).is_none_or(|f| f.size.height == px(80.0)),
+            "Op::SetStyle resurrected stale display:none! frame={:?}",
+            frame_of(&b3, 2)
+        );
+        assert_eq!(
+            frame_of(&b3, text_id).map(|f| f.origin.x),
+            Some(px(48.0)),
+            "updated app paddingLeft did not take effect on child text"
+        );
+    }
+
     #[test]
     fn the_host_theme_wins_over_the_apps_until_cleared() {
         let mut c = core();

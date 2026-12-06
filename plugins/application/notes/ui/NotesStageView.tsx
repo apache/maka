@@ -2513,9 +2513,6 @@ export function NotesStageView(props: {
             }}
             styles={{
               root: {
-                display: sessionState().doc === null || sourceMode() ? 'none' : 'flex',
-                flex: 1,
-                minHeight: 0,
                 color: C.text,
                 ...bodyTextStyle,
               },
@@ -2545,6 +2542,7 @@ export function NotesStageView(props: {
               },
             }}
             style={{
+              display: sessionState().doc === null || sourceMode() ? 'none' : 'flex',
               flex: 1,
               minHeight: 0,
               backgroundColor: C.panel,
