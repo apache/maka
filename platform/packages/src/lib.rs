@@ -70,18 +70,16 @@ impl Package {
             .map_err(|error| Error::Invalid(format!("manifest: {error}")))?;
         maka_plugin_core::with_validation_cache(|| manifest.validate())?;
         for application in manifest.application.iter() {
-            let host_module =
-                application
-                    .host
-                    .as_ref()
-                    .and_then(|entry| match &entry.implementation {
-                        maka_plugin_core::package::Implementation::JavaScript {
-                            module, ..
-                        } => Some(module),
-                        maka_plugin_core::package::Implementation::Native { .. } => None,
-                    });
+            let host_modules = application
+                .all_host_entries()
+                .filter_map(|(_, entry)| match &entry.implementation {
+                    maka_plugin_core::package::Implementation::JavaScript { module, .. } => {
+                        Some(module)
+                    }
+                    maka_plugin_core::package::Implementation::Native { .. } => None,
+                });
             let ui_module = application.ui.as_ref().map(|entry| &entry.module);
-            for module in host_module.into_iter().chain(ui_module) {
+            for module in host_modules.chain(ui_module) {
                 if !files.contains_key(module) {
                     return Err(Error::Invalid(format!(
                         "package entry is missing: {module}"

@@ -90,6 +90,7 @@ impl InstallUrl {
                     let d = decl.declaration();
                     maka_plugin_core::deployment::management::PackageEntries {
                         host: d.host.is_some(),
+                        hosts: d.hosts.keys().cloned().collect(),
                         ui: d.ui.is_some(),
                         composition: d.composition.is_some(),
                     }

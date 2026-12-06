@@ -967,31 +967,39 @@ impl Handler for Agent {
                     }
                 }
             }),
-            "askQuickQuestion" => json_rpc(&mut args, |owner, input, context| async move {
+            "sample" => json_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
-                let (progress, mut updates) = tokio::sync::watch::channel(String::new());
-                let generation = owner.ask_quick_question(
+                let dispatch = context
+                    .operation_scope()
+                    .ok_or("agent_mutation_required")?
+                    .clone();
+                let deltas = Arc::new(crate::owner::sample::DeltaBuffer::default());
+                let generation = owner.sample(
                     decode(input)?,
                     context.scope(),
                     operation,
-                    context
-                        .operation_scope()
-                        .ok_or("agent_mutation_required")?
-                        .clone(),
-                    progress,
+                    dispatch,
+                    deltas.clone(),
                 );
                 tokio::pin!(generation);
+                let mut emit_open = true;
                 loop {
                     tokio::select! {
                         result = &mut generation => {
-                            let info = result?;
-                            let answer = updates.borrow().clone();
-                            context.emit(encode(answer)?).await?;
-                            return encode(info);
+                            let output = result?;
+                            if emit_open
+                                && let Some(text) = deltas.take()
+                            {
+                                let _ = context.emit(encode(SampleDelta { text })?).await;
+                            }
+                            return encode(output);
                         }
-                        Ok(()) = updates.changed() => {
-                            let answer = updates.borrow_and_update().clone();
-                            context.emit(encode(answer)?).await?;
+                        _ = deltas.notified(), if emit_open => {
+                            if let Some(text) = deltas.take()
+                                && context.emit(encode(SampleDelta { text })?).await.is_err()
+                            {
+                                emit_open = false;
+                            }
                         }
                     }
                 }

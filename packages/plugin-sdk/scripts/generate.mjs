@@ -65,8 +65,10 @@ function declarationSchema(value) {
       ),
     )
   ) {
-    const { $ref, ...annotations } = result;
-    return { ...annotations, allOf: [{ $ref }] };
+    // json-schema-to-typescript infers a primitive type from a scalar default sibling,
+    // intersecting mixed string/object $ref unions down to string.
+    const { $ref, default: _default, ...annotations } = result;
+    return Object.keys(annotations).length === 0 ? { $ref } : { ...annotations, allOf: [{ $ref }] };
   }
   return result;
 }
