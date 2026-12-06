@@ -290,7 +290,6 @@ export function SkillDetailScreen(props: SettingsPageProps & { target: SkillTarg
             styles={{
               root: { color: token('foreground') },
               paragraph: {
-                color: token('foreground'),
                 fontSize: type.body.fontSize,
                 lineHeight: 24,
               },

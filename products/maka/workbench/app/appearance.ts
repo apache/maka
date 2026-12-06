@@ -23,6 +23,7 @@ import { host as shell, platform, setColorScheme, setTheme, signal, Storage } fr
 import { ownTitleBar } from './chrome';
 import { parseHex, presetRecipes, type PaletteRecipe } from './colorPalette';
 import {
+  contrast,
   lookFromRecipe,
   lookTokens,
   presetLooks,
@@ -163,6 +164,9 @@ function createAppearanceOwner() {
   };
   const themeVars = (colors: LookColors) => {
     const t = lookTokens(colors);
+    const primary = t.accentText;
+    const primaryForeground =
+      contrast('#ffffff', primary) >= contrast('#111111', primary) ? '#ffffff' : '#111111';
     return {
       background: t.background,
       foreground: t.text,
@@ -170,8 +174,8 @@ function createAppearanceOwner() {
       'card-foreground': t.text,
       popover: t.surface,
       'popover-foreground': t.text,
-      primary: t.accent,
-      'primary-foreground': t.onAccent,
+      primary,
+      'primary-foreground': primaryForeground,
       secondary: t.raised,
       'secondary-foreground': t.secondary,
       muted: t.raised,
@@ -180,7 +184,7 @@ function createAppearanceOwner() {
       'accent-foreground': t.text,
       border: t.line,
       input: t.line,
-      ring: t.accent,
+      ring: primary,
     };
   };
   const applyTheme = (value: Look | null) => {

@@ -117,7 +117,7 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
               <Text
                 style={{
                   ...captionTextStyle,
-                  color: editing() ? C.surface : C.text,
+                  color: editing() ? C.onAccent : C.text,
                   fontWeight: fontWeights.medium,
                 }}
               >

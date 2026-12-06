@@ -1354,6 +1354,7 @@ function SourceEditorView(props: {
                     styles={{
                       root: { ...bodyTextStyle, color: C.text },
                       paragraph: bodyTextStyle,
+                      link: { color: C.accentText },
                     }}
                   />
                 </View>

@@ -470,11 +470,11 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                         gap: 6,
                       }}
                     >
-                      <Icon name="play" size={14} color={C.surface} />
+                      <Icon name="play" size={14} color={C.onAccent} />
                       <Text
                         style={{
                           ...captionTextStyle,
-                          color: C.surface,
+                          color: C.onAccent,
                           fontWeight: fontWeights.semibold,
                         }}
                       >
