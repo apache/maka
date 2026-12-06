@@ -262,16 +262,26 @@ impl Owner {
                     return Err("agent_sample_cancelled".into());
                 }
                 let (execution, accounting_session) = match input.session_id.as_deref() {
-                    Some(session_id) => match owner.auxiliary_lease(&scope, session_id).await {
-                        Ok(lease) => (
-                            auxiliary::Execution::Prepared(auxiliary::IdleLease(Some(lease))),
-                            session_id.to_owned(),
-                        ),
-                        Err(error) => {
-                            ticket.complete(Ok(()));
-                            return Err(maka_agent_facts::tools::ToolError::from(error).to_string());
+                    Some(session_id) => {
+                        let lease_result = tokio::select! {
+                            biased;
+                            _ = scope.cancellation.cancelled() => Err("agent_sample_cancelled".into()),
+                            _ = owner.stop.cancelled() => Err("agent_sample_cancelled".into()),
+                            lease = owner.auxiliary_lease(&scope, session_id) => lease
+                                .map(|lease| auxiliary::IdleLease(Some(lease)))
+                                .map_err(|error| maka_agent_facts::tools::ToolError::from(error).to_string()),
+                        };
+                        match lease_result {
+                            Ok(lease) => (
+                                auxiliary::Execution::Prepared(lease),
+                                session_id.to_owned(),
+                            ),
+                            Err(error) => {
+                                ticket.complete(Ok(()));
+                                return Err(error);
+                            }
                         }
-                    },
+                    }
                     None => (
                         auxiliary::Execution::RootOnly,
                         STATELESS_USAGE_SCOPE.to_owned(),
@@ -762,7 +772,7 @@ mod tests {
                         "consumer": [gateway_key],
                         "import": "agent",
                         "grant": {
-                            "methods": ["sample"],
+                            "methods": ["create", "sample"],
                             "recovery": false
                         }
                     }
@@ -925,6 +935,101 @@ mod tests {
                 .unwrap();
             assert_eq!(usage_after_cancel.summary.models.calls, 3);
             assert_eq!(usage_after_cancel.summary.models.aborted, 1);
+
+            // 5. Cancelling a session-scoped sample while waiting on the session work fence
+            // returns promptly BEFORE the fence is released and makes zero provider calls.
+            let mut create_call = client
+                .call(
+                    "agent",
+                    "create".into(),
+                    json!({
+                        "title": "Sample Fence Test",
+                        "backend": null,
+                        "labels": [],
+                        "workspace": {"kind": "directory", "path": ws_dir.to_string_lossy()}
+                    }),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            create_call.start().await.unwrap();
+            assert!(matches!(
+                create_call.receive().await.unwrap(),
+                Reply::Prepared { .. }
+            ));
+            let session_id = match create_call.confirm(Value::Null).await.unwrap() {
+                Reply::Mutation { reply, cleanup } => {
+                    cleanup.unwrap();
+                    match reply.receipt {
+                        Receipt::Recorded {
+                            outcome:
+                                OperationOutcome::Returned {
+                                    result: OperationResult::Success { value },
+                                },
+                            ..
+                        } => value["session"]["id"].as_str().unwrap().to_owned(),
+                        other => panic!("unexpected create receipt: {other:?}"),
+                    }
+                }
+                other => panic!("unexpected create reply: {other:?}"),
+            };
+
+            let fence = store
+                .try_session_work_fence(&session_id)
+                .await
+                .unwrap()
+                .expect("acquire exclusive session work fence");
+            let calls_before_fence = calls.load(Ordering::SeqCst);
+            let mut fenced_call = client
+                .call(
+                    "agent",
+                    "sample".into(),
+                    json!({
+                        "sessionId": session_id,
+                        "messages": [{"role": "user", "content": "Blocked on work fence"}]
+                    }),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            fenced_call.start().await.unwrap();
+            assert!(matches!(
+                fenced_call.receive().await.unwrap(),
+                Reply::Prepared { .. }
+            ));
+            let mut confirm_fut = Box::pin(fenced_call.confirm(Value::Null));
+            tokio::select! {
+                reply = &mut confirm_fut => panic!("expected fenced sample to wait on fence, got {reply:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+            }
+            drop(confirm_fut);
+            let fenced_cancel_start = Instant::now();
+            let fenced_reply = fenced_call.cancel().await.unwrap();
+            assert!(
+                fenced_cancel_start.elapsed() < Duration::from_secs(2),
+                "fenced sample cancel hung while fence still held: {:?}",
+                fenced_cancel_start.elapsed()
+            );
+            match fenced_reply {
+                Reply::Mutation { reply, cleanup } => {
+                    cleanup.expect("fenced cancel cleanup confirmed");
+                    assert!(matches!(
+                        reply.receipt,
+                        Receipt::Recorded {
+                            outcome: OperationOutcome::Returned {
+                                result: OperationResult::Failure { .. }
+                            },
+                            ..
+                        }
+                    ));
+                }
+                Reply::Aborted { cleanup, .. } => {
+                    cleanup.expect("fenced cancel cleanup confirmed");
+                }
+                other => panic!("unexpected fenced cancel reply: {other:?}"),
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), calls_before_fence);
+            drop(fence);
 
             drop(client);
             stop.cancel();

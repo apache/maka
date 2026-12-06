@@ -102,6 +102,7 @@ export function createPluginSettings(
   const editor = signal<Editor | null>(restored?.editor ?? null);
   const query = signal(restored?.query ?? '');
   const installingCommunity = signal<string | null>(null);
+  const installedCommunityIds = signal<Record<string, string>>({});
   const communityQuery = signal(restored?.communityQuery ?? '');
   const loading = signal(false);
   const view = signal(0);
@@ -297,13 +298,9 @@ export function createPluginSettings(
           : tr('Installed plugins'),
     installingCommunity,
     communityInstance(repo: string, packageId?: string | null) {
-      if (packageId) return inventory()?.instances.find((item) => item.package.id === packageId);
-      const baseName = 'community-' + repo.toLowerCase().replace('/', '--');
-      const instances = inventory()?.instances;
-      return (
-        instances?.find((item) => item.path.length === 1 && item.path[0] === baseName) ??
-        instances?.find((item) => item.path.length === 1 && item.path[0].startsWith(baseName + '-'))
-      );
+      const resolvedId = packageId || installedCommunityIds()[repo];
+      if (resolvedId) return inventory()?.instances.find((item) => item.package.id === resolvedId);
+      return undefined;
     },
     installCommunity(repo: string) {
       const current = inventory();
@@ -401,6 +398,10 @@ export function createPluginSettings(
               throw new Error(
                 downloaded.diagnostic ?? downloaded.reason ?? tr('Refresh and try again.'),
               );
+            installedCommunityIds.set({
+              ...installedCommunityIds(),
+              [repo]: downloaded.value.package.id,
+            });
             if (
               !current.instances.some((item) => item.package.id === downloaded.value.package.id)
             ) {
