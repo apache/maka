@@ -36,7 +36,6 @@ pub(super) fn project(
         operation,
         reply,
     } = event
-        && maka_agent_facts::operation::result_reference(reply).is_some()
     {
         Field::CellChildReceipt {
             cell: *cell,

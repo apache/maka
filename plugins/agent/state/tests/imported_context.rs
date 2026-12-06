@@ -97,6 +97,26 @@ async fn assert_context(snapshot: &Snapshot, _root: &RootStore, _owner: &RunOwne
     assert!(
         matches!(part, ImportedPart::Input {content} if content.text == "Work already completed; continue the outstanding task.")
     );
+    let tree = maka_agent_state::session_history::source_tree::SourceTree::snapshot(snapshot)
+        .await
+        .unwrap();
+    let found = tree
+        .find_page(
+            maka_agent_state::session_history::navigation::SourceFind {
+                after: None,
+                query: "Continue".into(),
+                case_sensitive: false,
+                whole_word: false,
+                include_internal: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !found.matches.is_empty(),
+        "imported snapshot search must succeed on Context role"
+    );
 }
 
 #[tokio::test]
@@ -259,6 +279,107 @@ async fn imported_context_boundary_keeps_history_and_survives_export() {
         invalid.is_err(),
         "a user message cannot silently become the context boundary"
     );
+    // Also verify SourceTree::find_page handles System/Tool/Context imported AuthorRoles.
+    let mut role_tape = tempfile::tempfile().unwrap();
+    role_tape.write_all(IMPORT_TAPE_MAGIC).unwrap();
+    let mut role_originals = Vec::new();
+    for (i, (role, text)) in [
+        (HistoricalRole::System, "system_role_needle"),
+        (HistoricalRole::Tool, "tool_role_needle"),
+        (HistoricalRole::Context, "context_role_needle"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let orig = content(&mut role_tape, json!({"id": i, "text": text}));
+        role_originals.push(orig.clone());
+        let part = content(
+            &mut role_tape,
+            json!({"kind": "input", "content": {"text": text}}),
+        );
+        let msg = content(
+            &mut role_tape,
+            ImportedMessage {
+                reply_info: None,
+                turn_ordinal: ImportedTurnOrdinal(i as u64),
+                original_ordinal: i as u64,
+                media: vec![],
+                source_message_id: Some(format!("r{i}")),
+                source_turn_id: Some(format!("rt{i}")),
+                timestamp: Some(i as u64),
+                role,
+                artifact_scope: ImportedArtifactScope {
+                    owner: owner.clone(),
+                    session: "conversation".into(),
+                },
+                parts: vec![part],
+                provider_metadata: None,
+                original: orig,
+            },
+        );
+        entry(
+            &mut role_tape,
+            &Entry::Imported {
+                ordinal: i as u64,
+                message: msg,
+            },
+        );
+    }
+    let recs = content(
+        &mut role_tape,
+        OriginalRecordsPage {
+            previous: None,
+            records: role_originals,
+        },
+    );
+    let fp = content(
+        &mut role_tape,
+        OriginalSource {
+            version: 1,
+            fingerprint: "roles".into(),
+            records: Some(recs),
+        },
+    );
+    let role_snap = history
+        .capture_imported(
+            ImportedCaptureRequest {
+                id: SnapshotId::new(),
+                source: maka_agent_facts::import::Source {
+                    adapter: "fixture".into(),
+                    session_id: "roles".into(),
+                },
+                fingerprint: fp,
+                model_start: None,
+            },
+            role_tape,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let role_tree =
+        maka_agent_state::session_history::source_tree::SourceTree::snapshot(&role_snap)
+            .await
+            .unwrap();
+    for needle in [
+        "system_role_needle",
+        "tool_role_needle",
+        "context_role_needle",
+    ] {
+        let found = role_tree
+            .find_page(
+                maka_agent_state::session_history::navigation::SourceFind {
+                    after: None,
+                    query: needle.into(),
+                    case_sensitive: false,
+                    whole_word: false,
+                    include_internal: true,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.matches.len(), 1, "imported search must find {needle}");
+    }
     other_root.shutdown().await.unwrap();
     root.shutdown().await.unwrap();
 }

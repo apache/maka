@@ -384,6 +384,31 @@ impl Snapshot {
             .query(read::EventExists(self.clone(), sequence))
             .await
     }
+    pub async fn items(
+        &self,
+        sequences: Vec<u64>,
+    ) -> Result<std::collections::BTreeMap<u64, HistoryItem>, StoreError> {
+        self.data.query(read::Items(self.clone(), sequences)).await
+    }
+    pub(super) async fn tool_positions_batch(
+        &self,
+        tool_use_ids: Vec<String>,
+        min_admission: u64,
+    ) -> Result<
+        std::collections::BTreeMap<
+            String,
+            Vec<maka_agent_facts::history_snapshot::SnapshotPosition>,
+        >,
+        StoreError,
+    > {
+        self.data
+            .query(read::ToolPositionsBatch(
+                self.clone(),
+                tool_use_ids,
+                min_admission,
+            ))
+            .await
+    }
     pub(super) async fn tool_positions(
         &self,
         tool_use_id: &str,
