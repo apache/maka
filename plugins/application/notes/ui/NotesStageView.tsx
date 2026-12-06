@@ -443,9 +443,8 @@ export function NotesStageView(props: {
           from: m.from,
           to: m.to,
           kind: 'inline' as const,
-          style: {
-            backgroundColor: i === activeIdx ? C.accent : stateLayer('selected'),
-            color: i === activeIdx ? C.onAccent : C.text,
+          attrs: {
+            class: i === activeIdx ? 'bg-amber-500/40 rounded-sm' : 'bg-amber-500/20 rounded-sm',
           },
         })),
       );
@@ -476,7 +475,7 @@ export function NotesStageView(props: {
     findIndex.set(nextIdx);
     paintFindDecorations(matches, nextIdx);
     const hit = matches[nextIdx]!;
-    editor.run(command('setTextSelection', { from: hit.from, to: hit.to }));
+    editor.run(command('setTextSelection', { position: hit }));
     editor.run(command('scrollIntoView'));
   };
 
@@ -492,13 +491,16 @@ export function NotesStageView(props: {
   const toggleSourceMode = () => {
     if (!sessionState().doc) return;
     if (sourceMode()) {
-      const nextMd = sourceDraft();
-      sourceMode.set(false);
-      docSession.applyFrontmatterMarkdown(nextMd);
-      editor.focus();
+      void docSession.exitRawMarkdown().then(() => {
+        if (!alive) return;
+        sourceMode.set(false);
+        editor.focus();
+      });
     } else {
       closeFind();
-      sourceDraft.set(docSession.serializeCurrentMarkdown());
+      const initial = docSession.serializeCurrentMarkdown();
+      sourceDraft.set(initial);
+      docSession.setRawMarkdown(initial);
       sourceMode.set(true);
     }
   };
@@ -759,6 +761,16 @@ export function NotesStageView(props: {
           sourceMode.set(false);
           outline.set(extractOutline(settledDoc));
           docStats.set(countDocumentStats(settledDoc));
+          if (findOpen() && findQuery().trim()) {
+            const nextMatches = findTextRangesInDoc(settledDoc, findQuery());
+            findMatches.set(nextMatches);
+            findIndex.set(0);
+            paintFindDecorations(nextMatches, 0);
+          } else {
+            findMatches.set([]);
+            findIndex.set(0);
+            paintFindDecorations([], 0);
+          }
           editorTick.set(editorTick() + 1);
         } finally {
           suppressChange = false;
@@ -2406,7 +2418,10 @@ export function NotesStageView(props: {
               <Input
                 multiline
                 value={sourceDraft()}
-                onChange={({ value }) => sourceDraft.set(value)}
+                onChange={({ value }) => {
+                  sourceDraft.set(value);
+                  docSession.setRawMarkdown(value);
+                }}
                 style={{
                   flex: 1,
                   minHeight: 240,

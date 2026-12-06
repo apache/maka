@@ -1221,6 +1221,7 @@
   "Enter a valid date and time": "Enter a valid date and time.",
   "Enter a valid date and time, including seconds and a timezone.": "Enter a valid date and time, including seconds and a timezone.",
   "Enter a valid date: YYYY-MM-DD.": "Enter a valid date: YYYY-MM-DD.",
+  "Enter a valid http:// or https:// URL": "Enter a valid http:// or https:// URL",
   "Enter a valid search API key.": "Enter a valid search API key.",
   "Enter a valid time": "Enter a valid time (HH:mm).",
   "Enter a valid time zone": "Choose a valid time zone.",

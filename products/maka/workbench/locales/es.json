@@ -1221,6 +1221,7 @@
   "Enter a valid date and time": "Introduce una fecha y hora válidas.",
   "Enter a valid date and time, including seconds and a timezone.": "Introduce una fecha y hora válidas, incluyendo segundos y zona horaria.",
   "Enter a valid date: YYYY-MM-DD.": "Introduce una fecha válida: AAAA-MM-DD.",
+  "Enter a valid http:// or https:// URL": "Introduce una URL http:// o https:// válida",
   "Enter a valid search API key.": "Introduce una clave API de búsqueda válida.",
   "Enter a valid time": "Introduce una hora válida (HH:mm).",
   "Enter a valid time zone": "Elige una zona horaria válida.",

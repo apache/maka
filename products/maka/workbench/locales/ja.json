@@ -1221,6 +1221,7 @@
   "Enter a valid date and time": "有効な日時を入力してください。",
   "Enter a valid date and time, including seconds and a timezone.": "秒とタイムゾーンを含む有効な日時を入力してください。",
   "Enter a valid date: YYYY-MM-DD.": "有効な日付を YYYY-MM-DD 形式で入力してください。",
+  "Enter a valid http:// or https:// URL": "有効な http:// または https:// URL を入力してください",
   "Enter a valid search API key.": "有効な検索 API キーを入力してください。",
   "Enter a valid time": "有効な時刻を入力してください（HH:mm）。",
   "Enter a valid time zone": "有効なタイムゾーンを選択してください。",

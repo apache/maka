@@ -85,10 +85,33 @@ function shapePoints(
   return [start, end];
 }
 
+function distToSegment(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return Math.hypot(px - x1, py - y1);
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
 function pointNearStroke(pt: [number, number], stroke: CanvasStroke, threshold = 14): boolean {
   const [px, py] = pt;
-  for (const [sx, sy] of stroke.points) {
-    if (Math.hypot(px - sx, py - sy) <= threshold) return true;
+  const pts = stroke.points;
+  if (pts.length === 0) return false;
+  if (pts.length === 1) {
+    return Math.hypot(px - pts[0]![0], py - pts[0]![1]) <= threshold;
+  }
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const [x1, y1] = pts[i]!;
+    const [x2, y2] = pts[i + 1]!;
+    if (distToSegment(px, py, x1, y1, x2, y2) <= threshold) return true;
   }
   return false;
 }
@@ -121,7 +144,10 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
     const editingTitle = signal(false);
     const titleDraft = signal('');
     const activePoints = signal<[number, number][]>([]);
+    const undoStack = signal<CanvasStroke[][]>([]);
     const redoStack = signal<CanvasStroke[][]>([]);
+    let preEraseSnapshot: CanvasStroke[] | null = null;
+    let erasedInGesture = false;
 
     const title = () =>
       typeof props.node.attrs.title === 'string' && props.node.attrs.title.trim()
@@ -144,41 +170,58 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
       }
     };
 
-    const setStrokes = (next: CanvasStroke[], keepRedo = false) => {
-      if (!keepRedo) redoStack.set([]);
+    const writeStrokes = (next: CanvasStroke[]) => {
       props.updateAttributes({ strokesJson: JSON.stringify(next) });
+    };
+
+    const pushHistory = (snapshot: CanvasStroke[]) => {
+      undoStack.set([...undoStack().slice(-49), snapshot]);
+      redoStack.set([]);
     };
 
     const eraseAt = (pt: [number, number]) => {
       const current = strokes();
       const filtered = current.filter((s) => !pointNearStroke(pt, s));
       if (filtered.length !== current.length) {
-        setStrokes(filtered);
+        erasedInGesture = true;
+        writeStrokes(filtered);
       }
     };
 
     const commitActive = () => {
       const pts = activePoints();
       activePoints.set([]);
-      if (tool() === 'eraser' || pts.length < 2) return;
+      if (tool() === 'eraser') {
+        if (erasedInGesture && preEraseSnapshot) {
+          pushHistory(preEraseSnapshot);
+        }
+        preEraseSnapshot = null;
+        erasedInGesture = false;
+        return;
+      }
+      if (pts.length < 2) return;
       const finalPts = tool() === 'pen' ? pts : shapePoints(tool(), pts[0]!, pts[pts.length - 1]!);
       if (finalPts.length < 2) return;
+      const prev = strokes();
       const next: CanvasStroke[] = [
-        ...strokes(),
+        ...prev,
         {
           color: PALETTE[colorIdx()]!,
           width: WIDTHS[widthIdx()]!,
           points: finalPts,
         },
       ];
-      setStrokes(next);
+      pushHistory(prev);
+      writeStrokes(next);
     };
 
     const undoStroke = () => {
-      const current = strokes();
-      if (current.length === 0) return;
-      redoStack.set([...redoStack(), current]);
-      setStrokes(current.slice(0, -1), true);
+      const stack = undoStack();
+      if (stack.length === 0) return;
+      const prev = stack[stack.length - 1]!;
+      undoStack.set(stack.slice(0, -1));
+      redoStack.set([...redoStack().slice(-49), strokes()]);
+      writeStrokes(prev);
     };
 
     const redoStroke = () => {
@@ -186,14 +229,15 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
       if (stack.length === 0) return;
       const next = stack[stack.length - 1]!;
       redoStack.set(stack.slice(0, -1));
-      setStrokes(next, true);
+      undoStack.set([...undoStack().slice(-49), strokes()]);
+      writeStrokes(next);
     };
 
     const clearCanvas = () => {
       const current = strokes();
       if (current.length === 0) return;
-      redoStack.set([...redoStack(), current]);
-      setStrokes([], true);
+      pushHistory(current);
+      writeStrokes([]);
     };
 
     const commitTitle = () => {
@@ -387,7 +431,7 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
 
           <Button
             accessibilityLabel={tr('Undo stroke')}
-            disabled={strokes().length === 0}
+            disabled={undoStack().length === 0}
             onPress={undoStroke}
             style={{
               width: 24,
@@ -395,7 +439,7 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
               borderRadius: radius(6),
               alignItems: 'center',
               justifyContent: 'center',
-              opacity: strokes().length === 0 ? 0.35 : 1,
+              opacity: undoStack().length === 0 ? 0.35 : 1,
             }}
           >
             <Icon name="undo" size={12} color={C.secondary} />
@@ -470,7 +514,11 @@ export function createCanvasBlockView(callbacks?: CanvasBlockCallbacks) {
           onStartShouldSetResponder={() => true}
           onResponderGrant={(e) => {
             const pt = pointOf(e);
-            if (tool() === 'eraser') eraseAt(pt);
+            if (tool() === 'eraser') {
+              preEraseSnapshot = strokes();
+              erasedInGesture = false;
+              eraseAt(pt);
+            }
             activePoints.set([pt]);
             return true;
           }}

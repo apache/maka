@@ -1221,6 +1221,7 @@
   "Enter a valid date and time": "Введите корректные дату и время.",
   "Enter a valid date and time, including seconds and a timezone.": "Введите корректные дату и время, включая секунды и часовой пояс.",
   "Enter a valid date: YYYY-MM-DD.": "Введите корректную дату: YYYY-MM-DD.",
+  "Enter a valid http:// or https:// URL": "Введите корректный URL http:// или https://",
   "Enter a valid search API key.": "Введите корректный API-ключ поиска.",
   "Enter a valid time": "Введите корректное время (ЧЧ:мм).",
   "Enter a valid time zone": "Выберите корректный часовой пояс.",

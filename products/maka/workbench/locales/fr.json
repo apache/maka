@@ -1221,6 +1221,7 @@
   "Enter a valid date and time": "Saisissez une date et une heure valides.",
   "Enter a valid date and time, including seconds and a timezone.": "Saisissez une date et une heure valides, secondes et fuseau horaire inclus.",
   "Enter a valid date: YYYY-MM-DD.": "Saisissez une date valide : YYYY-MM-DD.",
+  "Enter a valid http:// or https:// URL": "Saisissez une URL http:// ou https:// valide",
   "Enter a valid search API key.": "Saisissez une clé API de recherche valide.",
   "Enter a valid time": "Saisissez une heure valide (HH:mm).",
   "Enter a valid time zone": "Choisissez un fuseau horaire valide.",

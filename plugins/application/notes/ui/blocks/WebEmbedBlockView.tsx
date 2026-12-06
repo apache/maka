@@ -53,6 +53,7 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
     const urlDraft = signal('');
     const titleDraft = signal('');
     const copied = signal(false);
+    const urlError = signal('');
 
     const url = () => (typeof props.node.attrs.url === 'string' ? props.node.attrs.url : '');
     const title = () =>
@@ -60,16 +61,34 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
         ? props.node.attrs.title.trim()
         : hostFromUrl(url());
 
+    const parseValidHttpUrl = (raw: string): string | null => {
+      const clean = raw.trim();
+      if (!clean || /\s/.test(clean)) return null;
+      const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(clean) ? clean : `https://${clean}`;
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+        if (!parsed.hostname || /\s/.test(parsed.hostname)) return null;
+        return parsed.toString();
+      } catch {
+        return null;
+      }
+    };
+
     const openEdit = () => {
       urlDraft.set(url());
       titleDraft.set(typeof props.node.attrs.title === 'string' ? props.node.attrs.title : '');
+      urlError.set('');
       editing.set(true);
     };
 
     const commitUrl = () => {
-      const clean = urlDraft().trim();
-      if (!clean) return;
-      const normalized = /^https?:\/\//i.test(clean) ? clean : `https://${clean}`;
+      const normalized = parseValidHttpUrl(urlDraft());
+      if (!normalized) {
+        urlError.set(tr('Enter a valid http:// or https:// URL'));
+        return;
+      }
+      urlError.set('');
       const cleanTitle = titleDraft().trim();
       props.updateAttributes({ url: normalized, title: cleanTitle });
       editing.set(false);
@@ -245,7 +264,10 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
               <Icon name="globe" size={14} color={C.muted} />
               <Input
                 value={urlDraft()}
-                onChange={({ value }) => urlDraft.set(value)}
+                onChange={({ value }) => {
+                  urlDraft.set(value);
+                  if (urlError()) urlError.set('');
+                }}
                 onSubmit={commitUrl}
                 placeholder="https://example.com"
                 autoFocus
@@ -260,6 +282,9 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                 }}
               />
             </View>
+            <If when={urlError().length > 0}>
+              <Text style={{ ...captionTextStyle, color: C.danger }}>{urlError()}</Text>
+            </If>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
               <Input
                 value={titleDraft()}

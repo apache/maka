@@ -784,4 +784,25 @@ test('findTextRangesInDoc locates exact ProseMirror offsets and countDocumentSta
   const stats = countDocumentStats(doc);
   assert.equal(stats.words, 8);
   assert.ok(stats.chars > 25);
+
+  // Cross-mark span (note + bold book) and Unicode case-folding expansion (İstanbul)
+  const richDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: 'note' },
+          { type: 'text', text: 'book', marks: [{ type: 'bold' }] },
+        ],
+      },
+      {
+        type: 'paragraph',
+        content: [{ type: 'text', text: 'İstanbul' }],
+      },
+    ],
+  };
+  assert.deepEqual(findTextRangesInDoc(richDoc, 'notebook'), [{ from: 1, to: 9 }]);
+  // Paragraph 2 starts at offset 1 + 8 + 1 = 10 -> text starts at 11: İ(11) s(12) t(13) a(14) n(15)
+  assert.deepEqual(findTextRangesInDoc(richDoc, 'stan'), [{ from: 12, to: 16 }]);
 });

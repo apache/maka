@@ -1221,6 +1221,7 @@
   "Enter a valid date and time": "올바른 날짜와 시간을 입력하세요.",
   "Enter a valid date and time, including seconds and a timezone.": "초와 시간대를 포함한 올바른 날짜와 시간을 입력하세요.",
   "Enter a valid date: YYYY-MM-DD.": "올바른 날짜를 입력하세요: YYYY-MM-DD.",
+  "Enter a valid http:// or https:// URL": "유효한 http:// 또는 https:// URL을 입력하세요",
   "Enter a valid search API key.": "올바른 검색 API 키를 입력하세요.",
   "Enter a valid time": "유효한 시각을 입력하세요 (HH:mm).",
   "Enter a valid time zone": "유효한 시간대를 선택하세요.",

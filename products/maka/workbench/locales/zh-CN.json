@@ -1221,6 +1221,7 @@
   "Enter a valid date and time": "请输入有效的日期和时间。",
   "Enter a valid date and time, including seconds and a timezone.": "请输入有效的日期和时间，包括秒和时区。",
   "Enter a valid date: YYYY-MM-DD.": "请输入有效日期：YYYY-MM-DD。",
+  "Enter a valid http:// or https:// URL": "请输入有效的 http:// 或 https:// 网址",
   "Enter a valid search API key.": "请输入有效的搜索 API 密钥。",
   "Enter a valid time": "请输入有效时间（HH:mm）。",
   "Enter a valid time zone": "请选择有效的时区。",
