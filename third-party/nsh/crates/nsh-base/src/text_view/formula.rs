@@ -80,6 +80,28 @@ pub(super) fn formula(tex: &str, display: bool, size: f32) -> Option<AnyElement>
     }
 }
 
+/// Awaits math typesetter and font readiness (on Web WASM loads the `math`
+/// runtime data pack; on native returns immediately).
+pub(super) async fn ensure_ready() -> bool {
+    #[cfg(all(feature = "math", target_arch = "wasm32"))]
+    {
+        if FONTS.get().is_none()
+            && let Some(fonts) = nsh_core::runtime_data::load("math").await
+        {
+            let _ = FONTS.set(std::sync::Arc::clone(&fonts));
+        }
+        return SVG_ENGINE.get().is_some() && !fonts().is_empty();
+    }
+    #[cfg(all(feature = "math", not(target_arch = "wasm32")))]
+    {
+        true
+    }
+    #[cfg(not(feature = "math"))]
+    {
+        false
+    }
+}
+
 /// `tex` typeset into a standalone SVG at `size` points per em.
 pub(super) fn render_svg(tex: &str, display: bool, size: f32) -> Option<String> {
     #[cfg(all(feature = "math", target_arch = "wasm32"))]

@@ -20,7 +20,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildNoteExportHtml } from './ui/noteExport.ts';
+import { buildNoteExportHtml, extractExportImageAssetUris } from './ui/noteExport.ts';
 import {
   computeIncomingDiffHighlights,
   dehydrateLiveBlocks,
@@ -407,7 +407,11 @@ test('preprocessDisplayMathMarkdown and hydrateLiveBlocks preserve inline code a
   const raw = [
     '`$$inline_code$$`',
     '',
-    '- $$list_item$$',
+    '- First:',
+    '',
+    '  $$indented_in_list$$',
+    '',
+    '  Still in list.',
     '',
     '$$',
     '\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}',
@@ -419,7 +423,8 @@ test('preprocessDisplayMathMarkdown and hydrateLiveBlocks preserve inline code a
   ].join('\n');
   const pre = preprocessDisplayMathMarkdown(raw);
   assert.ok(pre.includes('`$$inline_code$$`'), pre);
-  assert.ok(pre.includes('- $$list_item$$'), pre);
+  assert.ok(pre.includes('  $$indented_in_list$$'), pre);
+  assert.ok(!pre.includes('```maka-math-dollar\nindented_in_list'), pre);
   assert.ok(
     pre.includes('```maka-math-dollar\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n```'),
     pre,
@@ -512,6 +517,44 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
   assert.ok(!html.includes('&amp;amp;'), html);
   assert.ok(!html.includes('javascript:'), html);
   assert.ok(html.includes('$$ unclosed formula line'), html);
+
+  // Code fence note-asset:// examples must not be collected for export asset fetching
+  const withCodeAsset = [
+    '```md',
+    '![example](note-asset://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png)',
+    '```',
+    '![real](note-asset://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png)',
+  ].join('\n');
+  assert.deepEqual(extractExportImageAssetUris(withCodeAsset), [
+    'note-asset://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png',
+  ]);
+
+  // Inline math survives serializeDocToMarkdown -> buildNoteExportHtml without backslash/underscore escaping
+  const inlineMathDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: 'Formula ' },
+          { type: 'text', text: '$\\alpha_i$ and ' },
+          { type: 'text', text: 'italics', marks: [{ type: 'italic' }] },
+        ],
+      },
+    ],
+  };
+  const serializedInline = serializeDocToMarkdown(inlineMathDoc);
+  assert.ok(serializedInline.includes('$\\alpha_i$'), serializedInline);
+  const seenTex = [];
+  const inlineHtml = buildNoteExportHtml({
+    markdown: serializedInline,
+    renderMathSvg: (tex) => {
+      seenTex.push(tex);
+      return '<svg class="inline-ok"></svg>';
+    },
+  });
+  assert.deepEqual(seenTex, ['\\alpha_i']);
+  assert.ok(inlineHtml.includes('<em>italics</em>'), inlineHtml);
 
   assert.ok(html.includes('<h1>Technical Spec</h1>'));
   assert.ok(html.includes('class="inline-math"'));

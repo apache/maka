@@ -378,8 +378,8 @@ export function preprocessDisplayMathMarkdown(markdown: string): string {
       continue;
     }
 
-    // Only top-level (0-3 spaces indent) standalone $$ blocks — never inside lists or indented code.
-    if (/^ {0,3}\$\$/.test(line)) {
+    // Only column-0 standalone $$ blocks — indented $$ inside list items stays inside its container.
+    if (line.startsWith('$$')) {
       const single = trimmed.match(/^\$\$(.+?)\$\$$/);
       if (single && single[1]!.trim().length > 0 && !single[1]!.includes('$$')) {
         out.push('```maka-math-dollar');
@@ -684,7 +684,9 @@ function normalizeSpanMarks(
   return { isCode, spans };
 }
 
-const WIKILINK_TOKEN_RE = /\[\[[^\[\]\r\n]+\]\]/g;
+// Preserve [[WikiLinks]] and $inline math$ verbatim so TeX backslashes/subscripts are not mangled.
+const WIKILINK_TOKEN_RE =
+  /\[\[[^\[\]\r\n]+\]\]|(?<!\\)\$(?!\$)[^\s$\r\n](?:[^$\r\n]*?[^\s$\r\n])?\$/g;
 
 /**
  * Escapes literal Markdown syntax characters matching nsh-base's markdown writer

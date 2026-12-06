@@ -85,7 +85,43 @@ function formatTextEmphases(raw: string): string {
   out = out.replace(/__(.+?)__/g, '<strong>$1</strong>');
   out = out.replace(/~~(.+?)~~/g, '<del>$1</del>');
   out = out.replace(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g, '<em>$1</em>');
+  out = out.replace(/(?<![\w\\])_(?!_)(.+?)(?<!_)_(?!\w)/g, '<em>$1</em>');
   return out;
+}
+
+/**
+ * Extract only real embedded `![alt](note-asset://...)` image URIs outside fenced code
+ * blocks and inline code spans so code examples containing literal URIs never fail export.
+ */
+export function extractExportImageAssetUris(markdown: string): string[] {
+  const { body } = splitFrontmatter(markdown);
+  const lines = body.replace(/\r\n/g, '\n').split('\n');
+  const uris = new Set<string>();
+  let inFence: { ch: string; len: number } | null = null;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (inFence) {
+      const closeRe = new RegExp(`^${inFence.ch}{${inFence.len},}\\s*$`);
+      if (closeRe.test(trimmed)) inFence = null;
+      continue;
+    }
+    const fence = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fence) {
+      const marker = fence[1]!;
+      inFence = { ch: marker[0]!, len: marker.length };
+      continue;
+    }
+    // Strip inline code spans before scanning image links.
+    const withoutCode = line.replace(/`[^`]+`/g, '');
+    const imgRe = /!\[[^\]]*\]\((note-asset:\/\/[a-f0-9]{64}\.[a-z0-9]+)\)/gi;
+    let m: RegExpExecArray | null = imgRe.exec(withoutCode);
+    while (m !== null) {
+      if (m[1]) uris.add(m[1]);
+      m = imgRe.exec(withoutCode);
+    }
+  }
+  return [...uris];
 }
 
 /**

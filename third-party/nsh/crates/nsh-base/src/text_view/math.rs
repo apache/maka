@@ -363,7 +363,12 @@ struct SvgOutline {
 impl SvgOutline {
     fn push_xy(&mut self, x: f32, y: f32) {
         use std::fmt::Write as _;
-        let _ = write!(self.d, "{:.2} {:.2}", self.x + x * self.scale, self.y - y * self.scale);
+        let _ = write!(
+            self.d,
+            "{:.2} {:.2}",
+            self.x + x * self.scale,
+            self.y - y * self.scale
+        );
     }
 }
 

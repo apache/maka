@@ -85,7 +85,7 @@ import {
 } from './markdownCodec';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { loadDiagramSvg } from '../../../../products/maka/workbench/app/MermaidView';
-import { buildNoteExportHtml } from './noteExport';
+import { buildNoteExportHtml, extractExportImageAssetUris } from './noteExport';
 import { NotesDocList, NotesFullscreenSidebar } from './NotesSidebar';
 import {
   createNotesDocSession,
@@ -762,10 +762,9 @@ export function NotesStageView(props: {
       const markdown = docSession.serializeCurrentMarkdown();
       const title = currentTitle();
       const assetDataUris = new Map<string, string>();
-      const matches = [...markdown.matchAll(NOTE_ASSET_URI_RE)];
-      const uniqueUris = new Set(matches.map((m) => m[0]));
+      const uniqueUris = extractExportImageAssetUris(markdown);
       await Promise.all(
-        [...uniqueUris].map(async (assetUri) => {
+        uniqueUris.map(async (assetUri) => {
           if (VIDEO_ASSET_EXT_RE.test(assetUri)) return;
           const dataUri = await store.readAssetAsDataUri(assetUri);
           assetDataUris.set(assetUri, dataUri);
@@ -803,6 +802,12 @@ export function NotesStageView(props: {
         }
       }
 
+      if (
+        typeof TextView.prepareMath === 'function' &&
+        /\$\$|(?<!\\)\$(?!\$)[^\s$]|^(`{3,}|~{3,})\s*(math|latex|tex)\b/im.test(markdown)
+      ) {
+        await TextView.prepareMath();
+      }
       const renderMathSvg =
         typeof TextView.renderMathSvg === 'function'
           ? (tex: string, display: boolean) =>

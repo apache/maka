@@ -3685,6 +3685,11 @@ impl TextView {
         extract_headings(&doc)
     }
 
+    /// Ensures the math engine and KaTeX font pack are loaded (async on Web WASM, immediate on native).
+    pub async fn prepare_math() -> bool {
+        super::formula::ensure_ready().await
+    }
+
     /// Typesets a TeX formula into a self-contained SVG with vector glyph outlines.
     pub fn render_math_svg(
         tex: String,
