@@ -2169,8 +2169,14 @@ impl<M: TextEngine> Core<M> {
                 } else {
                     self.components.instances[&base].app_style.clone()
                 };
-                let (inline, animated) = match &self.components.instances[&base].root {
-                    Some(root) => (root.attrs.inline.clone(), root.attrs.animated().to_vec()),
+                let base_inst = &self.components.instances[&base];
+                let attrs = base_inst
+                    .bound
+                    .get(&base)
+                    .map(|node| &node.attrs)
+                    .or_else(|| base_inst.root.as_ref().map(|root| &root.attrs));
+                let (inline, animated) = match attrs {
+                    Some(attrs) => (attrs.inline.clone(), attrs.animated().to_vec()),
                     None => (None, Vec::new()),
                 };
                 Ok(Some(inline_style(
