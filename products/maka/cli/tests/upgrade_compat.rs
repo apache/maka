@@ -962,6 +962,35 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     }
                 }
             }
+            if versions.contains(&79) {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT f.id, f.revision, maka_content_bytes(c.payload, c.encoding)
+                         FROM application_package_files f
+                         JOIN contents c ON c.id = f.content_id
+                         WHERE f.path = 'maka.extension.json'",
+                    )
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let pkg_id: String = row.get(0).unwrap();
+                    let pkg_rev: String = row.get(1).unwrap();
+                    let bytes: Vec<u8> = row.get(2).unwrap();
+                    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    if let Some(contributions) = parsed
+                        .pointer("/application/ui/contributions")
+                        .and_then(|v| v.as_object())
+                    {
+                        for (contrib_id, contrib) in contributions {
+                            assert_ne!(
+                                contrib.get("kind").and_then(|v| v.as_str()),
+                                Some("panel"),
+                                "migration 79 left legacy panel contribution {contrib_id} in {pkg_id}@{pkg_rev} on {rel}"
+                            );
+                        }
+                    }
+                }
+            }
             if has_runs > 0 && versions.contains(&57) {
                 let body_text = if has_encoding {
                     "maka_content_text(b.payload, b.encoding)"
