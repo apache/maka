@@ -456,7 +456,8 @@ export function createPluginSettings(
                   path: [],
                   changes: [],
                 });
-                if (agentSettings.imports.some((imp) => imp.name === 'toolProviders')) {
+                const tpImport = agentSettings.imports.find((imp) => imp.name === 'toolProviders');
+                if (tpImport) {
                   let currentTargets: Target[] | null = null;
                   const matchedTargets: Target[] = [];
                   let after: string | undefined;
@@ -485,18 +486,25 @@ export function createPluginSettings(
                     after = page.next;
                   }
                   if (matchedTargets.length > 0 && currentTargets !== null) {
+                    const maxTargets =
+                      tpImport.cardinality.kind === 'many' && tpImport.cardinality.max != null
+                        ? tpImport.cardinality.max
+                        : null;
                     const nextTargets: Target[] = [...currentTargets];
                     for (const target of matchedTargets) {
+                      if (maxTargets !== null && nextTargets.length >= maxTargets) break;
                       if (!nextTargets.some((existing) => same(existing, target))) {
                         nextTargets.push(target);
                       }
                     }
-                    edits.push({
-                      kind: 'update',
-                      name: 'agent',
-                      configuration: {},
-                      bindings: { toolProviders: nextTargets },
-                    });
+                    if (nextTargets.length > currentTargets.length) {
+                      edits.push({
+                        kind: 'update',
+                        name: 'agent',
+                        configuration: {},
+                        bindings: { toolProviders: nextTargets },
+                      });
+                    }
                   }
                 }
               }

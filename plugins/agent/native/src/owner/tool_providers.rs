@@ -27,7 +27,7 @@ use maka_agent_api::tool_provider::{
 use maka_agent_authority::permissions::Access;
 use maka_agent_facts::{
     tool_call::ToolRejection,
-    tool_output::ToolSuccess,
+    tool_output::{DurableToolProjection, ToolOutput, ToolSuccess},
     tools::{
         PreparationFuture, PreparedEffect, ToolCallContext, ToolDefinition, ToolError, ToolHandler,
         ToolNesting, ToolPreparer, ToolRegistration, ToolSemantics,
@@ -261,27 +261,52 @@ fn decode_reply(reply: OperationReply) -> Result<ToolSuccess, ToolError> {
             ..
         } => match result {
             OperationResult::Success { value } => {
-                let out: CallToolOutput = serde_json::from_value(value.clone())
-                    .map_err(|e| ToolError::Failed(e.to_string()))?;
-                if out.is_error {
-                    let message = out
-                        .content
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| out.content.to_string());
-                    Err(ToolError::Failed(message))
-                } else {
-                    Ok(ToolSuccess::from(out.content))
+                let parsed: Result<CallToolOutput, _> = serde_json::from_value(value.clone());
+                let raw = ToolOutput::Operation(Box::new(reply));
+                match parsed {
+                    Ok(out) if out.is_error => {
+                        let text = out
+                            .content
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| out.content.to_string());
+                        Ok(
+                            ToolSuccess::projected(raw, DurableToolProjection::Text { text })
+                                .reporting_error(true),
+                        )
+                    }
+                    Ok(out) => Ok(ToolSuccess::projected(
+                        raw,
+                        DurableToolProjection::Json { value: out.content },
+                    )),
+                    Err(error) => Ok(ToolSuccess::projected(
+                        raw,
+                        DurableToolProjection::Text {
+                            text: format!("invalid plugin tool output: {error}"),
+                        },
+                    )
+                    .reporting_error(true)),
                 }
             }
-            OperationResult::Failure { diagnostic } => Err(ToolError::Failed(diagnostic.clone())),
+            OperationResult::Failure { diagnostic } => {
+                let text = diagnostic.clone();
+                Ok(ToolSuccess::projected(
+                    ToolOutput::Operation(Box::new(reply)),
+                    DurableToolProjection::Text { text },
+                )
+                .reporting_error(true))
+            }
         },
         Receipt::Recorded {
             outcome: OperationOutcome::NotExecuted { .. },
             ..
-        } => Err(ToolError::Failed(
-            "plugin tool call was not executed".into(),
-        )),
+        } => Ok(ToolSuccess::projected(
+            ToolOutput::Operation(Box::new(reply)),
+            DurableToolProjection::Text {
+                text: "plugin tool call was not executed".into(),
+            },
+        )
+        .reporting_error(true)),
         Receipt::Recorded {
             outcome: OperationOutcome::Unresolved,
             ..
@@ -1002,6 +1027,35 @@ mod tests {
             .unwrap()
             .with_sandbox_floor(&Sandbox::Disabled)
             .unwrap();
+        // Healthy ToolProvider bindings stored in mcp::Catalog.bindings must NOT be
+        // misclassified as disconnected MCP connections, while disconnected MCP bindings still fail.
+        let mut mixed_bindings = frozen_bindings.clone();
+        mixed_bindings.insert(
+            "mcp__demo__ping".into(),
+            Some("mcp:demo:00000000-0000-0000-0000-000000000001".into()),
+        );
+        let mcp_catalog = crate::mcp::Catalog {
+            revision: None,
+            client_mcp: None,
+            live_bindings: Vec::new(),
+            live_servers: Arc::new(BTreeMap::new()),
+            _parent: None,
+            _layer_owner: None,
+            tools: catalog.clone(),
+            definitions: Arc::new(defs.clone()),
+            bindings: Arc::new(mixed_bindings),
+        };
+        assert_eq!(
+            mcp_catalog.unavailable_selected_binding(["ArtifactCreate"]),
+            None,
+            "ToolProvider frozen binding must not trigger MCP unavailability"
+        );
+        assert_eq!(
+            mcp_catalog.unavailable_selected_binding(["ArtifactCreate", "mcp__demo__ping"]),
+            Some("mcp__demo__ping"),
+            "disconnected MCP binding must still be detected as unavailable"
+        );
+
         let ok_out = dispatch_call(
             req,
             registry.bindings[0].provider_index,
@@ -1014,28 +1068,38 @@ mod tests {
             op,
         )
         .await
+        .unwrap()
+        .into_durable("call-1", std::time::SystemTime::now(), &execution)
         .unwrap();
+        assert!(!ok_out.is_error);
+        assert!(matches!(
+            ok_out.output,
+            ToolOutput::Operation(ref reply) if reply.reference.operation == op
+        ));
         assert_eq!(
-            ok_out.into_json().unwrap(),
-            json!({
-                "tool": "ArtifactCreate",
-                "session": "session-42",
-                "workspace": "/tmp/ws",
-                "args": {"title": "demo"},
-                "sandbox": "Disabled",
-            })
+            ok_out.projection,
+            DurableToolProjection::Json {
+                value: json!({
+                    "tool": "ArtifactCreate",
+                    "session": "session-42",
+                    "workspace": "/tmp/ws",
+                    "args": {"title": "demo"},
+                    "sandbox": "Disabled",
+                }),
+            }
         );
 
+        let err_op = Uuid::new_v4();
         let err_req = services
             .request(
                 maka_capabilities::call::Identity::Agent {
-                    execution,
+                    execution: execution.clone(),
                     operation_id: Some("op-2".into()),
                 },
                 CancellationToken::new(),
             )
             .unwrap();
-        let err = dispatch_call(
+        let err_out = dispatch_call(
             err_req,
             registry.bindings[0].provider_index,
             CallToolInput {
@@ -1044,10 +1108,22 @@ mod tests {
                 session_id: "session-42".into(),
                 workspace_path: None,
             },
-            Uuid::new_v4(),
+            err_op,
         )
         .await
-        .unwrap_err();
-        assert!(matches!(err, ToolError::Failed(msg) if msg == "artifact rejected"));
+        .unwrap()
+        .into_durable("call-2", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert!(err_out.is_error);
+        assert!(matches!(
+            err_out.output,
+            ToolOutput::Operation(ref reply) if reply.reference.operation == err_op
+        ));
+        assert_eq!(
+            err_out.projection,
+            DurableToolProjection::Text {
+                text: "artifact rejected".into(),
+            }
+        );
     }
 }

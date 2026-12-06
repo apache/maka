@@ -1998,19 +1998,21 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
         .await;
         assert_eq!(kill_res["killed"], json!(true));
 
-        // 2b. Normal child exit filling >64 chunks must deliver all output and exit code 0 intact.
+        // 2b. Normal child exit writing >600 KiB (>64 x 8 KiB chunks) must deliver all
+        // output and exit code 0 intact without truncation or lost Exit status.
         #[cfg(unix)]
         let (exit_cmd, exit_args) = (
             "sh",
             vec![
                 "-c",
-                "i=0; while [ $i -lt 150 ]; do echo row-$i; i=$((i+1)); done",
+                r#"pad=$(printf '%0512d' 0); i=0; while [ $i -lt 1300 ]; do printf 'row-%d-%s
+' $i "$pad"; i=$((i+1)); done"#,
             ],
         );
         #[cfg(windows)]
         let (exit_cmd, exit_args) = (
             "cmd",
-            vec!["/C", "for /L %i in (1,1,150) do @echo row-%i"],
+            vec!["/C", "for /L %i in (1,1,1300) do @echo row-%i"],
         );
         let exit_res = call_query(
             &client,
@@ -2019,7 +2021,7 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
             json!({ "cmd": exit_cmd, "args": exit_args }),
         )
         .await;
-        assert_eq!(exit_res["lineCount"], json!(150));
+        assert_eq!(exit_res["lineCount"], json!(1300));
         assert_eq!(exit_res["exit"]["code"], json!(0));
         assert_eq!(exit_res["exit"]["success"], json!(true));
 

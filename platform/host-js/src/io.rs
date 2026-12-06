@@ -494,8 +494,6 @@ impl IoState {
 
         let task_stop = stop.clone();
         tokio::spawn(async move {
-            let mut out_task = out_task;
-            let mut err_task = err_task;
             let status = tokio::select! {
                 _ = task_stop.cancelled() => {
                     let _ = child.terminate().await;
@@ -514,19 +512,11 @@ impl IoState {
                 }
                 res = child.wait() => res.ok(),
             };
-            let drain = async {
-                let _ = (&mut out_task).await;
-                let _ = (&mut err_task).await;
-            };
-            tokio::select! {
-                _ = task_stop.cancelled() => {
-                    out_task.abort();
-                    err_task.abort();
-                    let _ = out_task.await;
-                    let _ = err_task.await;
-                }
-                _ = drain => {}
-            }
+            // Both pumps select on task_stop on every read and send, so awaiting
+            // each JoinHandle once drains completely on normal exit and returns
+            // immediately on kill/close without double-polling a completed handle.
+            let _ = out_task.await;
+            let _ = err_task.await;
             let exit = ProcessEvent::Exit {
                 code: status.and_then(|s| s.code()),
                 success: status.is_some_and(|s| s.success()),
