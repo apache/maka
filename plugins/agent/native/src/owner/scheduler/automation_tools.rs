@@ -22,6 +22,7 @@
 use super::*;
 use crate::contract::{SessionListInput, SessionReadInput, SessionToolScope};
 use crate::mcp::LiveBinding;
+use crate::tools::AutomationOperation;
 use futures_util::future::BoxFuture;
 use maka_agent_facts::tools::{ToolError, ToolExecutor, ToolFuture};
 use maka_capabilities::call::Attachments;
@@ -51,6 +52,12 @@ const RECALL_NAME: &str = "Recall";
 const RECALL_MORE_NAME: &str = "RecallMore";
 const MAX_SHELL_TIMEOUT_MS: u64 = 30_000;
 
+#[derive(Clone)]
+struct WebFetchBinding {
+    target: maka_host_runtime::application::ServiceTarget,
+    basis: maka_web_api::contract::Basis,
+}
+
 pub(super) struct AutomationTools {
     owner: Arc<Owner>,
     session_id: String,
@@ -62,7 +69,7 @@ pub(super) struct AutomationTools {
     allow_write: bool,
     allow_edit: bool,
     allow_apply_patch: bool,
-    allow_web_fetch: bool,
+    web_fetch: Option<WebFetchBinding>,
     allow_session_list: bool,
     allow_session_read: bool,
     allow_recall: bool,
@@ -109,14 +116,14 @@ impl AutomationTools {
                 .as_deref()
                 .is_none_or(|tools| tools.iter().any(|allowed| allowed == name))
         };
-        let service_preapproved = |name: &str, method: &str| {
+        let service_preapproved = |name: &str, operation: AutomationOperation| {
             if !in_admitted(name) {
                 return None;
             }
             owner
                 .tool_basis
                 .iter()
-                .find(|tool| tool.matches_preapproved(name, method))
+                .find(|tool| tool.matches_automation(name, operation))
         };
         let builtin_allowed = |name: &str| in_admitted(name) && owner.tools.contains(name);
 
@@ -134,7 +141,7 @@ impl AutomationTools {
 
         let mut metadata = Vec::new();
 
-        let read = if service_preapproved(READ_NAME, "read").is_some() {
+        let read = if service_preapproved(READ_NAME, AutomationOperation::Read).is_some() {
             let cwd = path.clone();
             let executor = if let Some(policy) = fs_policy.clone() {
                 let dir = directory.try_clone().map_err(failed)?;
@@ -159,10 +166,12 @@ impl AutomationTools {
         };
 
         let can_write = config.permissions.access != WorkspaceAccess::ReadOnly;
-        let allow_write = can_write && service_preapproved(WRITE_NAME, "write").is_some();
-        let allow_edit = can_write && service_preapproved(EDIT_NAME, "edit").is_some();
-        let allow_apply_patch =
-            can_write && service_preapproved(APPLY_PATCH_NAME, "applyPatch").is_some();
+        let allow_write =
+            can_write && service_preapproved(WRITE_NAME, AutomationOperation::Write).is_some();
+        let allow_edit =
+            can_write && service_preapproved(EDIT_NAME, AutomationOperation::Edit).is_some();
+        let allow_apply_patch = can_write
+            && service_preapproved(APPLY_PATCH_NAME, AutomationOperation::ApplyPatch).is_some();
         let mutation = if allow_write || allow_edit || allow_apply_patch {
             let cwd = path.clone();
             let executor = if let Some(policy) = fs_policy.clone() {
@@ -213,7 +222,7 @@ impl AutomationTools {
             None
         };
 
-        let shell = if service_preapproved(SHELL_NAME, "execute").is_some() {
+        let shell = if service_preapproved(SHELL_NAME, AutomationOperation::Shell).is_some() {
             let shell_policy = owner
                 .configuration
                 .runtime_policy()
@@ -265,19 +274,26 @@ impl AutomationTools {
             None
         };
 
-        let allow_web_fetch = if let Some(web_tool) = service_preapproved(WEB_FETCH_NAME, "fetch") {
-            web_fetch_enabled(owner, web_tool.target(), cancellation).await
+        let web_fetch = if let Some(web_tool) =
+            service_preapproved(WEB_FETCH_NAME, AutomationOperation::WebFetch)
+        {
+            let capture = web_capture(owner, web_tool.target(), cancellation).await?;
+            capture.available.then(|| WebFetchBinding {
+                target: web_tool.target().clone(),
+                basis: capture.basis,
+            })
         } else {
-            false
+            None
         };
-        if allow_web_fetch {
+        if web_fetch.is_some() {
             metadata.push(ToolMetadata {
                 name: WEB_FETCH_NAME.into(),
                 description: "Read a web page under the conversation network sandbox.".into(),
             });
         }
 
-        let allow_session_list = service_preapproved(SESSION_LIST_NAME, "sessionList").is_some();
+        let allow_session_list =
+            service_preapproved(SESSION_LIST_NAME, AutomationOperation::SessionList).is_some();
         if allow_session_list {
             metadata.push(ToolMetadata {
                 name: SESSION_LIST_NAME.into(),
@@ -285,7 +301,8 @@ impl AutomationTools {
             });
         }
 
-        let allow_session_read = service_preapproved(SESSION_READ_NAME, "sessionRead").is_some();
+        let allow_session_read =
+            service_preapproved(SESSION_READ_NAME, AutomationOperation::SessionRead).is_some();
         if allow_session_read {
             metadata.push(ToolMetadata {
                 name: SESSION_READ_NAME.into(),
@@ -325,14 +342,9 @@ impl AutomationTools {
                 _ = cancellation.cancelled() => return Err(failed("Script check cancelled")),
                 result = owner.mcp_projects.available(&config.workspace, &sandbox) => result,
             };
-            if let Ok(base_catalog) = fetched {
-                let effective = match owner
-                    .mcp_projects
-                    .with_client(session_id, base_catalog.clone())
-                {
-                    Ok(composed) => composed,
-                    Err(_) => base_catalog,
-                };
+            if let Ok(base_catalog) = fetched
+                && let Ok(effective) = owner.mcp_projects.with_client(session_id, base_catalog)
+            {
                 for binding in effective.effective_background_bindings() {
                     let name = binding.name();
                     if binding.available()
@@ -362,7 +374,7 @@ impl AutomationTools {
                 allow_write,
                 allow_edit,
                 allow_apply_patch,
-                allow_web_fetch,
+                web_fetch,
                 allow_session_list,
                 allow_session_read,
                 allow_recall,
@@ -440,6 +452,7 @@ impl AutomationTools {
     fn invoke_web_fetch(
         owner: Arc<Owner>,
         sandbox: Sandbox,
+        web: WebFetchBinding,
         input: Value,
         cancellation: CancellationToken,
     ) -> ToolFuture {
@@ -456,6 +469,7 @@ impl AutomationTools {
             let authority = Arc::new(AutomationHttpAuthority {
                 owner: owner.clone(),
                 sandbox,
+                web,
             });
             let client = Arc::new(Http::new(authority));
             let fetched = maka_web::fetch::Fetcher::new(client)
@@ -543,14 +557,15 @@ impl ToolExecutor for AutomationTools {
                 Self::invoke_shell(executor, self.cwd.clone(), input, cancellation)
             }
             WEB_FETCH_NAME => {
-                if !self.allow_web_fetch {
+                let Some(web) = self.web_fetch.clone() else {
                     return Box::pin(async {
                         Err(failed("WebFetch is not allowed in this session"))
                     });
-                }
+                };
                 Self::invoke_web_fetch(
                     self.owner.clone(),
                     self.sandbox.clone(),
+                    web,
                     input,
                     cancellation,
                 )
@@ -700,6 +715,7 @@ fn sandbox_allows_destination(sandbox: &Sandbox, destination: &Destination) -> b
 struct AutomationHttpAuthority {
     owner: Arc<Owner>,
     sandbox: Sandbox,
+    web: WebFetchBinding,
 }
 
 impl Authority for AutomationHttpAuthority {
@@ -746,6 +762,15 @@ impl Authority for AutomationHttpAuthority {
             if !sandbox_allows_destination(&effective, destination) {
                 return Err(HttpError::Denied);
             }
+            let capture = web_capture(&self.owner, &self.web.target, &call.cancellation)
+                .await
+                .map_err(|error| match error {
+                    ToolError::CleanupUnconfirmed(_) => HttpError::CleanupUnconfirmed,
+                    other => HttpError::Failed(other.to_string()),
+                })?;
+            if !capture.available || capture.basis.revision != self.web.basis.revision {
+                return Err(HttpError::Denied);
+            }
             Ok(())
         })
     }
@@ -769,17 +794,18 @@ impl Authority for AutomationHttpAuthority {
     }
 }
 
-async fn web_fetch_enabled(
+async fn web_capture(
     owner: &Arc<Owner>,
     target: &maka_host_runtime::application::ServiceTarget,
     cancellation: &CancellationToken,
-) -> bool {
-    let Ok(services) = owner.services.select_method(target, "capture") else {
-        return false;
-    };
-    let Ok(request) = services.request(Identity::Native, cancellation.child_token()) else {
-        return false;
-    };
+) -> Result<maka_web_api::contract::Capture, ToolError> {
+    let services = owner
+        .services
+        .select_method(target, "capture")
+        .map_err(failed)?;
+    let request = services
+        .request(Identity::Native, cancellation.child_token())
+        .map_err(failed)?;
     let captured = match request.call_target(
         target,
         "capture".into(),
@@ -787,18 +813,20 @@ async fn web_fetch_enabled(
         Attachments::default(),
     ) {
         Ok(call) => call.await,
-        Err(_) => {
-            let _ = request.finish().await;
-            return false;
+        Err(error) => {
+            request
+                .finish()
+                .await
+                .map_err(ToolError::CleanupUnconfirmed)?;
+            return Err(failed(error));
         }
     };
-    if request.finish().await.is_err() {
-        return false;
-    }
-    captured
-        .ok()
-        .and_then(|value| serde_json::from_value::<maka_web_api::contract::Capture>(value).ok())
-        .is_some_and(|capture| capture.available)
+    request
+        .finish()
+        .await
+        .map_err(ToolError::CleanupUnconfirmed)?;
+    let value = captured.map_err(failed)?;
+    serde_json::from_value::<maka_web_api::contract::Capture>(value).map_err(failed)
 }
 
 fn failed(error: impl std::fmt::Display) -> ToolError {
