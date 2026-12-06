@@ -49,7 +49,6 @@ import {
 } from './reviewState';
 import {
   Button,
-  actionFocusStyle,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -60,7 +59,6 @@ import {
   layered,
   lineWidth,
   quietActiveStyle,
-  quietFocusStyle,
   quietHoverStyle,
   radius,
   selectedRowStyle,
@@ -101,7 +99,6 @@ export function AddLineNoteButton(props: { onPress(): void }) {
         backgroundColor: C.action,
       }}
       surface="action"
-      focusStyle={actionFocusStyle()}
     >
       <Icon name="plus" size={12} color={C.onAction} />
     </Button>
@@ -182,7 +179,6 @@ export function InlineReviewComposer(props: {
             paddingHorizontal: 4,
             alignItems: 'center',
           }}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="close" size={14} color={C.muted} />
         </Button>
@@ -250,7 +246,6 @@ export function InlineReviewComposer(props: {
             }}
             surface="filled"
             fill={C.card}
-            focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Save note')}</Text>
@@ -271,7 +266,6 @@ export function InlineReviewComposer(props: {
               }}
               surface="filled"
               fill={C.card}
-              focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Add to prompt')}</Text>
@@ -293,7 +287,6 @@ export function InlineReviewComposer(props: {
                 backgroundColor: props.onAddPrComment ? C.cardRaised : C.action,
               }}
               surface={props.onAddPrComment ? 'filled' : 'action'}
-              focusStyle={props.onAddPrComment ? quietFocusStyle() : actionFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Icon name="send" size={12} color={props.onAddPrComment ? C.text : C.onAction} />
@@ -327,7 +320,6 @@ export function InlineReviewComposer(props: {
               backgroundColor: C.action,
             }}
             surface="action"
-            focusStyle={actionFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
             <Icon name="plus" size={12} color={C.onAction} />
@@ -399,7 +391,6 @@ export function InlineReviewNoteCard(props: {
               paddingHorizontal: 6,
               alignItems: 'center',
             }}
-            focusStyle={quietFocusStyle()}
           >
             <Icon name="send" size={12} color={C.accentText} />
           </Button>
@@ -415,7 +406,6 @@ export function InlineReviewNoteCard(props: {
             paddingHorizontal: 6,
             alignItems: 'center',
           }}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="edit" size={12} color={C.secondary} />
         </Button>
@@ -430,7 +420,6 @@ export function InlineReviewNoteCard(props: {
             paddingHorizontal: 6,
             alignItems: 'center',
           }}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="trash" size={12} color={C.muted} />
         </Button>
@@ -480,7 +469,6 @@ export function PendingPrCommentCard(props: {
             paddingHorizontal: 6,
             alignItems: 'center',
           }}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="edit" size={12} color={C.secondary} />
         </Button>
@@ -495,7 +483,6 @@ export function PendingPrCommentCard(props: {
             paddingHorizontal: 6,
             alignItems: 'center',
           }}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="trash" size={12} color={C.muted} />
         </Button>
@@ -620,7 +607,6 @@ export function GitHubThreadCard(props: {
               }}
               surface="filled"
               fill={C.card}
-              focusStyle={quietFocusStyle()}
             >
               <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Reply')}</Text>
             </Button>
@@ -640,7 +626,6 @@ export function GitHubThreadCard(props: {
                 }}
                 surface="filled"
                 fill={C.card}
-                focusStyle={quietFocusStyle()}
               >
                 <Icon name="snippet" size={12} color={C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Ask Agent')}</Text>
@@ -687,7 +672,6 @@ export function GitHubThreadCard(props: {
                 height: 28,
                 paddingHorizontal: 8,
               }}
-              focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Cancel')}</Text>
@@ -704,7 +688,6 @@ export function GitHubThreadCard(props: {
                 backgroundColor: C.action,
               }}
               surface="action"
-              focusStyle={actionFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text
@@ -772,7 +755,6 @@ export function ReviewBatchBar(props: {
                     <Button
                       onPress={inputAction(props.onJumpToNote, note())}
                       style={{ flex: 1, minWidth: 0, alignItems: 'flex-start' }}
-                      focusStyle={quietFocusStyle()}
                     >
                       <Text
                         style={[
@@ -806,7 +788,6 @@ export function ReviewBatchBar(props: {
                         paddingHorizontal: 4,
                         alignItems: 'center',
                       }}
-                      focusStyle={quietFocusStyle()}
                     >
                       <Icon name="close" size={12} color={C.muted} />
                     </Button>
@@ -837,7 +818,6 @@ export function ReviewBatchBar(props: {
             }}
             hoverStyle={quietHoverStyle()}
             activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
           >
             <Icon name={expanded() ? 'down' : 'up'} size={14} color={C.secondary} />
             <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
@@ -857,7 +837,6 @@ export function ReviewBatchBar(props: {
               height: 28,
               paddingHorizontal: 8,
             }}
-            focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Clear notes')}</Text>
           </Button>
@@ -873,7 +852,6 @@ export function ReviewBatchBar(props: {
                 backgroundColor: C.cardRaised,
               }}
               surface="filled"
-              focusStyle={quietFocusStyle()}
             >
               <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Add to prompt')}</Text>
             </Button>
@@ -891,7 +869,6 @@ export function ReviewBatchBar(props: {
                 backgroundColor: C.action,
               }}
               surface="action"
-              focusStyle={actionFocusStyle()}
             >
               <Icon name="send" size={12} color={C.onAction} />
               <Text
@@ -963,7 +940,6 @@ export function SymbolLocationsDrawer(props: {
             paddingHorizontal: 4,
             alignItems: 'center',
           }}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="close" size={14} color={C.muted} />
         </Button>
@@ -996,7 +972,6 @@ export function SymbolLocationsDrawer(props: {
                 ? selectedRowStyle()
                 : { backgroundColor: 'transparent' }),
             }}
-            focusStyle={quietFocusStyle()}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               <Text

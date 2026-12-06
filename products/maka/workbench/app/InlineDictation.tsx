@@ -25,11 +25,9 @@ import { LoadingIndicator } from './Loading';
 import { tr, type MessageKey } from './locale';
 import {
   Button,
-  actionFocusStyle,
   C,
   composerIconSlot,
   layered,
-  quietFocusStyle,
   quietHoverStyle,
   textTooltip,
   fontSizes,
@@ -390,7 +388,6 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
       }}
       surface={name === 'send' ? 'action' : name === 'close' ? 'quiet' : 'filled'}
       fill={C.pressed}
-      focusStyle={name === 'send' ? actionFocusStyle() : quietFocusStyle()}
     >
       <Icon name={name} color={name === 'send' ? C.onAction : C.secondary} size={15} />
     </Button>

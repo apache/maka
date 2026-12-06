@@ -27,7 +27,7 @@ import type { ComposerAttachments } from '../../../../packages/plugin-sdk/src/co
 
 import { ImageThumbnail, type ImagePreview } from './ImageThumbnail';
 import { ImageViewer } from './ImageViewer';
-import { C, captionTextStyle, controlStyle, layered, quietFocusStyle, stateLayer } from './ui';
+import { C, captionTextStyle, controlStyle, layered, stateLayer } from './ui';
 import { Icon } from './Icon';
 import { useHost } from './host';
 import { immutableAsset } from './immutableAsset';
@@ -130,7 +130,7 @@ export function StagedAttachments(props: {
                       }}
                       hoverStyle={{ borderColor: C.secondary }}
                       activeStyle={{ borderColor: C.text, opacity: 0.9 }}
-                      focusStyle={{ borderColor: C.accent }}
+                      focusVisibleStyle={{ borderColor: C.accent }}
                     >
                       <Image
                         src={original.imageUri!}
@@ -159,7 +159,7 @@ export function StagedAttachments(props: {
                     }}
                     surface="filled"
                     fill={C.raised}
-                    focusStyle={{ borderColor: C.accent }}
+                    focusVisibleStyle={{ borderColor: C.accent }}
                   >
                     <Icon name="close" color={C.secondary} />
                   </Button>
@@ -187,7 +187,6 @@ export function DraftAttachments(props: {
             accessibilityLabel={tr('Close attachment picker')}
             onPress={inputAction(owner.open, { owner: owner.sessionId, value: false })}
             style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-            focusStyle={quietFocusStyle()}
           >
             <Icon name="close" color={C.secondary} />
             <Text style={{ color: C.secondary }}>{tr('Close picker')}</Text>
@@ -243,7 +242,7 @@ export function DraftAttachments(props: {
                       }}
                       surface="filled"
                       fill={C.raised}
-                      focusStyle={{ borderColor: C.accent }}
+                      focusVisibleStyle={{ borderColor: C.accent }}
                     >
                       <Icon name="close" color={C.secondary} />
                     </Button>
@@ -288,7 +287,6 @@ export function DraftAttachments(props: {
                     id: row().id,
                   })}
                   style={controlStyle()}
-                  focusStyle={quietFocusStyle()}
                 >
                   <Text style={{ color: C.muted }}>{tr('Remove')}</Text>
                 </Button>
