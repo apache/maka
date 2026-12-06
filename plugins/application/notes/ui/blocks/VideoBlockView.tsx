@@ -52,6 +52,7 @@ export interface CapturedVideoFrame {
 }
 
 export interface VideoBlockCallbacks {
+  resolveAssetSrc?(uri: string): Promise<string | null>;
   quoteVideo(info: {
     src: string;
     time: number;
@@ -132,8 +133,74 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
     const capturing = signal(false);
     const captureError = signal<string | null>(null);
     const capturedFrame = signal<CapturedVideoFrame | null>(null);
+    const resolvedAsset = signal<{ uri: string; url: string } | null>(null);
+    const resolvingAsset = signal(false);
+    let ownedLazyBlobUrl: string | null = null;
+    let alive = true;
+    const revokeBlob = (url: string | null) => {
+      if (
+        url &&
+        url.startsWith('blob:') &&
+        typeof URL !== 'undefined' &&
+        typeof URL.revokeObjectURL === 'function'
+      ) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Non-fatal if browser already revoked the URL.
+        }
+      }
+    };
+    cleanup(() => {
+      alive = false;
+      revokeBlob(ownedLazyBlobUrl);
+      ownedLazyBlobUrl = null;
+    });
 
     const src = () => (typeof props.node.attrs.src === 'string' ? props.node.attrs.src : '');
+    const needsOnDemandLoad = () => {
+      const current = src();
+      if (!current.startsWith('note-asset://')) return false;
+      return resolvedAsset()?.uri !== current;
+    };
+    const playbackSrc = () => {
+      const current = src();
+      if (!current.startsWith('note-asset://')) return current;
+      const hit = resolvedAsset();
+      return hit && hit.uri === current ? hit.url : '';
+    };
+    const loadAssetOnDemand = () => {
+      const targetUri = src();
+      if (!targetUri.startsWith('note-asset://') || resolvingAsset()) return;
+      if (!callbacks.resolveAssetSrc) {
+        loadError.set(tr('Unable to load video'));
+        return;
+      }
+      resolvingAsset.set(true);
+      loadError.set(null);
+      void callbacks
+        .resolveAssetSrc(targetUri)
+        .then((url) => {
+          if (!alive || src() !== targetUri) {
+            revokeBlob(url);
+            return;
+          }
+          if (url) {
+            if (ownedLazyBlobUrl && ownedLazyBlobUrl !== url) revokeBlob(ownedLazyBlobUrl);
+            ownedLazyBlobUrl = url.startsWith('blob:') ? url : null;
+            resolvedAsset.set({ uri: targetUri, url });
+            paused.set(false);
+          } else {
+            loadError.set(tr('Unable to load video'));
+          }
+        })
+        .catch(() => {
+          if (alive && src() === targetUri) loadError.set(tr('Unable to load video'));
+        })
+        .finally(() => {
+          if (alive) resolvingAsset.set(false);
+        });
+    };
     const title = () => (typeof props.node.attrs.title === 'string' ? props.node.attrs.title : '');
     const markers = (): VideoMarker[] => {
       const raw = props.node.attrs.markersJson;
@@ -368,32 +435,84 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 </View>
               }
             >
-              <Video
-                ref={(node) => {
-                  videoRef = node;
-                }}
-                src={src()}
-                paused={paused()}
-                muted={muted()}
-                rate={RATES[rateIdx()]}
-                controls={false}
-                style={{ width: '100%', height: 260, backgroundColor: '#000000' }}
-                onLoad={(e) => {
-                  loadError.set(null);
-                  if (typeof e.duration === 'number') duration.set(e.duration);
-                }}
-                onProgress={(e) => {
-                  if (typeof e.currentTime === 'number') currentTime.set(e.currentTime);
-                }}
-                onFrameCapture={handleFrameCapture}
-                onEnd={() => paused.set(true)}
-                onError={(e) => {
-                  const msg = (e as { message?: string } | undefined)?.message;
-                  loadError.set(
-                    typeof msg === 'string' && msg.trim() ? msg.trim() : tr('Unable to load video'),
-                  );
-                }}
-              />
+              <If
+                when={!needsOnDemandLoad()}
+                else={
+                  <View
+                    style={{
+                      height: 160,
+                      backgroundColor: '#000000',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 10,
+                      padding: 16,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        ...captionTextStyle,
+                        color: '#ffffff',
+                        fontWeight: fontWeights.medium,
+                      }}
+                    >
+                      {title() || tr('Video')}
+                    </Text>
+                    <Button
+                      accessibilityLabel={tr('Load video')}
+                      onPress={loadAssetOnDemand}
+                      style={{
+                        height: 32,
+                        paddingHorizontal: 14,
+                        borderRadius: radius(8),
+                        backgroundColor: C.accent,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                      }}
+                    >
+                      <Icon name="play" size={14} color={C.surface} />
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          color: C.surface,
+                          fontWeight: fontWeights.semibold,
+                        }}
+                      >
+                        {resolvingAsset() ? tr('Loading video…') : tr('Load video')}
+                      </Text>
+                    </Button>
+                  </View>
+                }
+              >
+                <Video
+                  ref={(node) => {
+                    videoRef = node;
+                  }}
+                  src={playbackSrc()}
+                  paused={paused()}
+                  muted={muted()}
+                  rate={RATES[rateIdx()]}
+                  controls={false}
+                  style={{ width: '100%', height: 260, backgroundColor: '#000000' }}
+                  onLoad={(e) => {
+                    loadError.set(null);
+                    if (typeof e.duration === 'number') duration.set(e.duration);
+                  }}
+                  onProgress={(e) => {
+                    if (typeof e.currentTime === 'number') currentTime.set(e.currentTime);
+                  }}
+                  onFrameCapture={handleFrameCapture}
+                  onEnd={() => paused.set(true)}
+                  onError={(e) => {
+                    const msg = (e as { message?: string } | undefined)?.message;
+                    loadError.set(
+                      typeof msg === 'string' && msg.trim()
+                        ? msg.trim()
+                        : tr('Unable to load video'),
+                    );
+                  }}
+                />
+              </If>
             </If>
 
             {/* Interactive Draggable Timeline Scrubber (20px hit area, 4px visual track) */}
@@ -443,7 +562,13 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
             >
               <Button
                 accessibilityLabel={paused() ? tr('Play') : tr('Pause')}
-                onPress={() => paused.set(!paused())}
+                onPress={() => {
+                  if (needsOnDemandLoad()) {
+                    loadAssetOnDemand();
+                    return;
+                  }
+                  paused.set(!paused());
+                }}
                 style={{
                   width: 26,
                   height: 26,

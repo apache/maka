@@ -28,6 +28,7 @@ mod file_search;
 mod files;
 mod links;
 mod mutation;
+mod note_assets;
 mod permission_settings;
 mod permission_window;
 mod plugins;
@@ -2038,6 +2039,34 @@ impl ApplicationHost {
         })
         .await?;
         Ok(Instance::new(original))
+    }
+
+    /// Stream a local file into the connected Host's Notes asset store (local or remote).
+    pub async fn upload_local_note_asset(
+        this: Instance<Self>,
+        path: String,
+    ) -> Result<JsonValue, String> {
+        let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
+        drop(this);
+        execute(owner.clone(), async move {
+            let client = source.resolve(&owner).await?;
+            note_assets::upload_local_note_asset(&client, path).await
+        })
+        .await
+    }
+
+    /// Stream a content-addressed Note asset into local cache and return a native file:// URL.
+    pub async fn materialize_note_asset(
+        this: Instance<Self>,
+        asset_id: String,
+    ) -> Result<String, String> {
+        let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
+        drop(this);
+        execute(owner.clone(), async move {
+            let client = source.resolve(&owner).await?;
+            note_assets::materialize_note_asset(&client, asset_id).await
+        })
+        .await
     }
 
     /// Confirm one Settings mutation with an optional request-local secret resource.
