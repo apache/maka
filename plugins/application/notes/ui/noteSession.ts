@@ -149,10 +149,17 @@ export function createDraftVault(): DraftVault {
     const existing = drafts.get(oldKey);
     if (existing) {
       drafts.delete(oldKey);
-      // Mint a fresh version without raising discardedThrough[oldKey], so moving A -> B -> A
-      // never tombstones the migrated draft.
-      const v = nextVersion();
-      drafts.set(newKey, { ...existing, editVersion: v });
+      // Keep original editVersion so newer live edits still win over vault snapshots,
+      // while flooring oldKey at existing.editVersion so late pre-move save replies cannot resurrect A.
+      const prevOldFloor = discardedThrough.get(oldKey) ?? 0;
+      if (existing.editVersion > prevOldFloor) {
+        discardedThrough.set(oldKey, existing.editVersion);
+      }
+      const prevNewFloor = discardedThrough.get(newKey) ?? 0;
+      if (prevNewFloor >= existing.editVersion) {
+        discardedThrough.delete(newKey);
+      }
+      drafts.set(newKey, existing);
     }
     for (const [tabKey, entry] of rememberedTabs) {
       if (entry.target.kind === 'personal' && entry.target.id === fromId) {
