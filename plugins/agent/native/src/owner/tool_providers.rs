@@ -1071,22 +1071,31 @@ mod tests {
         .unwrap()
         .into_durable("call-1", std::time::SystemTime::now(), &execution)
         .unwrap();
+        let expected_ok_content = json!({
+            "tool": "ArtifactCreate",
+            "session": "session-42",
+            "workspace": "/tmp/ws",
+            "args": {"title": "demo"},
+            "sandbox": "Disabled",
+        });
         assert!(!ok_out.is_error);
-        assert!(matches!(
-            ok_out.output,
-            ToolOutput::Operation(ref reply) if reply.reference.operation == op
-        ));
+        let ToolOutput::Operation(ok_reply) = ok_out.output else {
+            panic!("expected Operation output");
+        };
+        assert_eq!(ok_reply.reference.operation, op);
         assert_eq!(
             ok_out.projection,
             DurableToolProjection::Json {
-                value: json!({
-                    "tool": "ArtifactCreate",
-                    "session": "session-42",
-                    "workspace": "/tmp/ws",
-                    "args": {"title": "demo"},
-                    "sandbox": "Disabled",
-                }),
+                value: expected_ok_content.clone(),
             }
+        );
+        // Code Mode live & replay delivery unwraps content directly (never {content, isError}).
+        assert_eq!(
+            super::super::driver_cells::operation_output(*ok_reply)
+                .unwrap()
+                .into_code_value()
+                .unwrap(),
+            expected_ok_content
         );
 
         let err_op = Uuid::new_v4();
@@ -1115,15 +1124,20 @@ mod tests {
         .into_durable("call-2", std::time::SystemTime::now(), &execution)
         .unwrap();
         assert!(err_out.is_error);
-        assert!(matches!(
-            err_out.output,
-            ToolOutput::Operation(ref reply) if reply.reference.operation == err_op
-        ));
+        let ToolOutput::Operation(err_reply) = err_out.output else {
+            panic!("expected Operation output");
+        };
+        assert_eq!(err_reply.reference.operation, err_op);
         assert_eq!(
             err_out.projection,
             DurableToolProjection::Text {
                 text: "artifact rejected".into(),
             }
         );
+        // Code Mode live & replay delivery rejects into catch when provider sets isError: true.
+        assert!(matches!(
+            super::super::driver_cells::operation_output(*err_reply),
+            Err(ToolError::Failed(msg)) if msg == "artifact rejected"
+        ));
     }
 }

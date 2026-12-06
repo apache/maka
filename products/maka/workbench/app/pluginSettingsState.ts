@@ -487,9 +487,7 @@ export function createPluginSettings(
                   }
                   if (matchedTargets.length > 0 && currentTargets !== null) {
                     const maxTargets =
-                      tpImport.cardinality.kind === 'many' && tpImport.cardinality.max != null
-                        ? tpImport.cardinality.max
-                        : null;
+                      tpImport.cardinality.kind === 'many' ? (tpImport.cardinality.max ?? null) : 1;
                     const nextTargets: Target[] = [...currentTargets];
                     for (const target of matchedTargets) {
                       if (maxTargets !== null && nextTargets.length >= maxTargets) break;
