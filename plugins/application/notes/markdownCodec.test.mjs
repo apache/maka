@@ -805,4 +805,11 @@ test('findTextRangesInDoc locates exact ProseMirror offsets and countDocumentSta
   assert.deepEqual(findTextRangesInDoc(richDoc, 'notebook'), [{ from: 1, to: 9 }]);
   // Paragraph 2 starts at offset 1 + 8 + 1 = 10 -> text starts at 11: İ(11) s(12) t(13) a(14) n(15)
   assert.deepEqual(findTextRangesInDoc(richDoc, 'stan'), [{ from: 12, to: 16 }]);
+
+  // Context-dependent Unicode folding (Greek final sigma) matches identically
+  const greekDoc = {
+    type: 'doc',
+    content: [{ type: 'paragraph', content: [{ type: 'text', text: 'ΚΟΣΜΟΣ' }] }],
+  };
+  assert.deepEqual(findTextRangesInDoc(greekDoc, 'ΚΟΣΜΟΣ'), [{ from: 1, to: 7 }]);
 });

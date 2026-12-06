@@ -491,16 +491,15 @@ export function NotesStageView(props: {
   const toggleSourceMode = () => {
     if (!sessionState().doc) return;
     if (sourceMode()) {
-      void docSession.exitRawMarkdown().then(() => {
-        if (!alive) return;
+      void docSession.exitRawMarkdown().then((switched) => {
+        if (!alive || !switched) return;
         sourceMode.set(false);
         editor.focus();
       });
     } else {
       closeFind();
-      const initial = docSession.serializeCurrentMarkdown();
+      const initial = docSession.enterRawMarkdown();
       sourceDraft.set(initial);
-      docSession.setRawMarkdown(initial);
       sourceMode.set(true);
     }
   };
@@ -2417,7 +2416,7 @@ export function NotesStageView(props: {
             <View style={{ flex: 1, minHeight: 0, padding: 14 }}>
               <Input
                 multiline
-                value={sourceDraft()}
+                value={sessionState().doc?.rawDraft ?? sourceDraft()}
                 onChange={({ value }) => {
                   sourceDraft.set(value);
                   docSession.setRawMarkdown(value);

@@ -965,8 +965,12 @@ export interface TextMatchRange {
  * and never bridging across separate paragraphs or inline atom nodes.
  */
 export function findTextRangesInDoc(doc: RichDocNode, query: string): TextMatchRange[] {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return [];
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  // Fold query with the exact same per-codepoint transform as document runs so
+  // context-dependent mappings (e.g. Greek final sigma in "ΚΟΣΜΟΣ") always match.
+  let needle = '';
+  for (const ch of trimmed) needle += ch.toLowerCase();
   const matches: TextMatchRange[] = [];
 
   const flushRun = (folded: string, starts: number[], ends: number[]) => {
