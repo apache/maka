@@ -99,7 +99,7 @@ export function PluginIcon(props: {
         else={
           <If
             when={name() === 'maka'}
-            else={<Icon name={name() as Exclude<Mark, 'maka'>} size={16} color={C.muted} />}
+            else={<Icon name={name() as Exclude<Mark, 'maka'>} size={16} color={C.secondary} />}
           >
             <MakaMark />
           </If>

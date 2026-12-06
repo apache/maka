@@ -505,7 +505,7 @@ function WorktreeMenu(props: {
                       <Icon
                         name="gitBranch"
                         size={14}
-                        color={selected() ? C.accentText : C.muted}
+                        color={selected() ? C.accentText : C.secondary}
                       />
                       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                         <View

@@ -892,7 +892,7 @@ export function createRoomWorkspace(options: {
               focusStyle={{ borderColor: C.accent }}
             />
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Icon name="folder" size={14} color={C.muted} />
+              <Icon name="folder" size={14} color={C.secondary} />
               <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
                 {createWorkspaceLabel() || tr('Choose workspace')}
               </Text>

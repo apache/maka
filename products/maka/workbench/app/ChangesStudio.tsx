@@ -1486,7 +1486,7 @@ export function ChangesStudio(props: {
                               : 'gitCommit'
                         }
                         size={14}
-                        color={sourceTab() === tab() ? C.accentText : C.muted}
+                        color={sourceTab() === tab() ? C.accentText : C.secondary}
                       />
                       <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
                         {sourceTabLabel(tab())}
@@ -1637,7 +1637,9 @@ export function ChangesStudio(props: {
                               <Icon
                                 name="gitBranch"
                                 size={14}
-                                color={selectedBaseBranch() === b().name ? C.accentText : C.muted}
+                                color={
+                                  selectedBaseBranch() === b().name ? C.accentText : C.secondary
+                                }
                               />
                               <Text
                                 style={[
@@ -1929,7 +1931,7 @@ export function ChangesStudio(props: {
                 style={menuRowStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="compaction" size={14} color={C.muted} />
+                <Icon name="compaction" size={14} color={C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.text }}>
                   {tr('Collapse all files')}
                 </Text>
@@ -1943,7 +1945,7 @@ export function ChangesStudio(props: {
                 style={menuRowStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="expand" size={14} color={C.muted} />
+                <Icon name="expand" size={14} color={C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Expand all files')}</Text>
               </Button>
               <View style={menuSeparatorStyle()} />
@@ -1956,7 +1958,11 @@ export function ChangesStudio(props: {
                 style={menuRowStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="wrap" size={14} color={studio().softWrap ? C.accentText : C.muted} />
+                <Icon
+                  name="wrap"
+                  size={14}
+                  color={studio().softWrap ? C.accentText : C.secondary}
+                />
                 <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
                   {tr('Wrap lines')}
                 </Text>
@@ -1973,7 +1979,7 @@ export function ChangesStudio(props: {
                 style={menuRowStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="file" size={14} color={singleFileMode() ? C.accentText : C.muted} />
+                <Icon name="file" size={14} color={singleFileMode() ? C.accentText : C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
                   {tr('Previous file').replace(/\s.*$/, '') ? '1 / N' : '1 / N'}
                 </Text>

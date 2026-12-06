@@ -511,7 +511,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
           flexWrap: 'wrap',
         }}
       >
-        <Icon name="code" size={14} color={C.muted} />
+        <Icon name="code" size={14} color={C.secondary} />
         <Text
           tooltip={textTooltip(() => model.target.title)}
           style={[
@@ -639,7 +639,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
             fill={isViewed() ? C.added : C.card}
             focusStyle={quietFocusStyle()}
           >
-            <Icon name="check" size={12} color={isViewed() ? C.success : C.muted} />
+            <Icon name="check" size={12} color={isViewed() ? C.success : C.secondary} />
             <Text
               style={{
                 ...menuDetailTextStyle,
@@ -904,7 +904,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
             }}
             focusStyle={quietFocusStyle()}
           >
-            <Icon name={showOutdated() ? 'down' : 'right'} size={13} color={C.muted} />
+            <Icon name={showOutdated() ? 'down' : 'right'} size={13} color={C.secondary} />
             <Text
               style={{
                 ...captionTextStyle,

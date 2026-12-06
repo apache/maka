@@ -12,11 +12,8 @@ import sys
 import hashlib
 import subprocess
 
-# Only the Lucide shapes without a Material Symbols counterpart remain:
-# book is stroked by the composer skill chip (src/composer_input.rs) and
-# git-branch has no Material Symbols equivalent.
+# Only Lucide shapes without a Material Symbols counterpart remain.
 ICONS = [
-    'book',
     'git-branch',
 ]
 
