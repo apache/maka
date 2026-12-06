@@ -20,7 +20,8 @@
 <h1 align="center"><img src="assets/logo.png" alt="Maka" width="72" align="absmiddle" /> Apache Maka (Incubating)</h1>
 
 <p align="center">
-  <a href="https://github.com/apache/maka/releases/tag/nightly"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fapache%2Fmaka%2Freleases%2Fdownload%2Fnightly%2Flatest.json&amp;query=%24.version&amp;label=nightly&amp;color=orange" alt="Nightly build (unofficial preview)" /></a>
+  <a href="https://maka.apache.org/en/downloads/"><img src="https://img.shields.io/badge/Apache%20Release-0.2.2%20(incubating)-blue" alt="Apache Release 0.2.2 (incubating)" /></a>
+  <a href="https://github.com/apache/maka/releases/tag/nightly"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fapache%2Fmaka%2Freleases%2Fdownload%2Fnightly%2Flatest.json&amp;query=%24.version&amp;label=nightly%20(test%20only)&amp;color=orange" alt="Nightly build (test only)" /></a>
 </p>
 
 [简体中文](README.zh-CN.md)
