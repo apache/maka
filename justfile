@@ -113,6 +113,16 @@ migrations:
 i18n:
     node scripts/ci.mjs check i18n
 
+# Run zero-compile fast PR governance checks (format, headers, migrations, i18n, oracles, comments).
+[group('Checks')]
+pr-check:
+    node scripts/ci.mjs check pr
+
+# Run fast, zero-V8 Layer-1 pure-core proptest invariant suites locally.
+[group('Checks')]
+invariants:
+    node scripts/ci.mjs check invariants
+
 # Create a reviewed ASF source archive.
 [group('Release')]
 source version revision="HEAD": setup
