@@ -308,7 +308,7 @@ async fn usage_retreat_is_exact_once_and_shared_only_with_executor_clones() {
         let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
         assert!(collect(&executor, &url).await.is_err());
         assert!(collect(&executor.clone(), &url).await.is_ok());
-        let other = format!("{url}/other");
+        let other = url.trim_end_matches("/v1").to_owned();
         assert!(collect(&executor, &other).await.is_err());
         assert!(collect(&executor, &other).await.is_err());
         let fresh = ModelExecutor::new(Duration::from_secs(10)).unwrap();

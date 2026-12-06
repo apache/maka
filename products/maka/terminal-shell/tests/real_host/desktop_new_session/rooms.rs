@@ -45,9 +45,18 @@ async fn room_messages(desktop: &Desktop, room: &str, count: usize) -> Vec<Value
 }
 
 async fn focus_room(desktop: &Desktop) {
-    let mention = desktop.control("Mention a session").await;
-    desktop.press_at(point(mention.center().x, mention.top() - px(32.)));
-    desktop.target_after(None).await;
+    desktop.control("Mention a session").await;
+    desktop
+        .retry(
+            "the requested editor was not ready for text input",
+            || desktop.platform.text_input_target().is_some(),
+            || {
+                if let [mention] = desktop.controls("Mention a session").as_slice() {
+                    desktop.press_at(point(mention.center().x, mention.top() - px(32.)));
+                }
+            },
+        )
+        .await;
 }
 
 async fn reply_at(desktop: &Desktop, position: nsh_terminal::Point<nsh_terminal::Pixels>) {

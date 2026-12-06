@@ -361,7 +361,7 @@ export const interactiveTransition = () =>
     : {
         transitionProperty: 'background-color, border-color, opacity',
         transitionDuration: durations.fast,
-        transitionTimingFunction: 'ease-out',
+        transitionTimingFunction: 'ease-out' as const,
       };
 
 // Cells have a fixed 16-point row; native pixels retain the prose leading.

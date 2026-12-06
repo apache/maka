@@ -363,6 +363,7 @@ impl process::Processes for Processes {
         })
     }
 }
+#[allow(clippy::too_many_arguments)]
 async fn pump(
     calls: &calls::Calls,
     request: &NativeRequest,

@@ -765,7 +765,7 @@ impl Owner {
             skills::Input::Ready {
                 message,
                 required_tools,
-            } => (message, required_tools),
+            } => (*message, required_tools),
             skills::Input::Rejected { reason, skills } => {
                 return Ok(PreparedSend::Returned(SendResult::Rejected {
                     session_id: id,

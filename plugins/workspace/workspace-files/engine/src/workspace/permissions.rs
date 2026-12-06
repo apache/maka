@@ -21,7 +21,7 @@ use maka_sandbox::{
     Error, Mode, Network, Sandbox,
     filesystem::{Access, Policy, Rule},
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Resolve a workspace preset and its immutable metadata ceiling. Embeddings
 /// must intersect both with their own private-state protections before use.
@@ -35,7 +35,7 @@ pub fn resolve(mode: Mode, cwd: &Path) -> Result<(Sandbox, Sandbox), Error> {
         let temporary = [
             std::env::temp_dir(),
             #[cfg(unix)]
-            PathBuf::from("/tmp"),
+            std::path::PathBuf::from("/tmp"),
         ];
         for path in temporary {
             let path = path.canonicalize()?;

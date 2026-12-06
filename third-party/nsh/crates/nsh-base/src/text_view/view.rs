@@ -831,7 +831,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             let count = computed(move || {
                 visible.with(Vec::len) + document.with(|d| usize::from(!d.footnotes.is_empty()))
             });
-            virtual_list(count, move |at| {
+            list(count, move |at| {
                 let rows = computed(move || {
                     let slot = at.index();
                     let indices = visible.get();
@@ -1560,6 +1560,78 @@ impl Cx {
                     .child(column)
                     .into_element();
             }
+            Block::Table(_) => {
+                let table_shape = computed(move || block.with(regular_table_shape));
+                let cx = self.clone();
+                let key = key.clone();
+                return dynamic(move || {
+                    let current = Cx::read(
+                        &cx.props,
+                        cx.scope,
+                        cx.plugins.clone(),
+                        cx.source,
+                        cx.choices.clone(),
+                        cx.math_loaded,
+                    );
+                    if !is_terminal()
+                        && cx.props.options.get().streaming
+                        && current.caret.is_none()
+                        && current.render_table_actions.is_none()
+                        && let Some((columns, align)) = table_shape.get()
+                    {
+                        return current.streaming_grid(block, &key, columns, align);
+                    }
+                    let mut current = current;
+                    current.list_depth = std::cell::Cell::new(cx.list_depth.get());
+                    current.line = std::cell::Cell::new(cx.line.get());
+                    let el = current.leaf(&block.get(), &key, tail.get(), before.get());
+                    if tail.get() && current.caret.is_some() && !current.caret_placed.get() {
+                        view()
+                            .flex_col()
+                            .__pass_position(true)
+                            .child(el)
+                            .child(current.caret_after(current.chrome(text("")), true))
+                            .into_element()
+                    } else {
+                        el
+                    }
+                })
+                .into_element();
+            }
+            Block::List { .. } if self.list_depth.get() == 0 => {
+                let shown = ShownRuns::default();
+                let cx = self.clone();
+                let props = cx.props;
+                let typed_empty = cx.typed.is_empty();
+                let should_defer = computed(move || {
+                    !props.options.get().streaming
+                        && !is_terminal()
+                        && props.streaming_caret.get().is_none()
+                        && typed_empty
+                        && props.classes.get() == TextViewClasses::default()
+                        && !props.styles.with(TextViewStyles::changes_copy)
+                        && block.with(|b| {
+                            matches!(b, Block::List { items, .. } if items.len() >= 6 * DEFERRED_RUN)
+                        })
+                });
+                return dynamic(move || {
+                    if should_defer.get() {
+                        let current = Cx::read(
+                            &cx.props,
+                            cx.scope,
+                            cx.plugins.clone(),
+                            cx.source,
+                            cx.choices.clone(),
+                            cx.math_loaded,
+                        );
+                        if let Some(list) = current.deferred_list(block, &key, tail.get(), &shown) {
+                            return list;
+                        }
+                    }
+                    cx.list(block, key.clone(), tail)
+                })
+                .into_element();
+            }
             Block::List { .. } => return self.list(block, key, tail),
             Block::Details { open, .. } => {
                 let shown = self.choices.signal(&key, open);
@@ -1829,6 +1901,222 @@ impl Cx {
                     .child(el)
             },
         ))
+    }
+
+    fn list_column(&self, ordered: bool) -> View {
+        let kind = if ordered {
+            Part::OrderedList
+        } else {
+            Part::UnorderedList
+        };
+        self.parts(view().flex_col().gap(px(ITEM_GAP)), &[Part::List, kind])
+    }
+
+    fn list_static_rows(
+        &self,
+        (ordered, start, loose): (bool, u32, bool),
+        items: &[ListItem],
+        key: &str,
+        tail: bool,
+        range: std::ops::Range<usize>,
+    ) -> Vec<View> {
+        let total = items.len();
+        let depth = self.list_depth.get();
+        let mut child_cx = self.clone();
+        child_cx.list_depth = std::cell::Cell::new(depth.saturating_add(1));
+        range
+            .map(|i| {
+                let item = &items[i];
+                let item_key = format!("{key}.{i}");
+                let task = item.checked.is_some();
+                let done = item.checked == Some(true);
+                let last = tail && i + 1 == total;
+                let address = task.then(|| self.choices.address(&item_key));
+                let marker =
+                    self.list_marker(ordered, start, total, i, item, address.as_ref(), depth);
+                let (before, inside) = if task {
+                    (Some(marker), None)
+                } else {
+                    (None, Some(marker))
+                };
+                let container = view()
+                    .flex_col()
+                    .flex_1()
+                    .gap(px(if loose { BLOCK_GAP } else { ITEM_GAP }))
+                    .when(done, |v| {
+                        v.text_color(move || theme().muted_foreground)
+                            .line_through()
+                            .text_decoration_color(move || theme().muted_foreground.opacity(0.6))
+                    })
+                    .child(inside);
+                let content = match &item.children[..] {
+                    [only @ Block::Paragraph { .. }] => container.child(child_cx.leaf(
+                        only,
+                        &format!("{item_key}.0"),
+                        last,
+                        Before::Nothing,
+                    )),
+                    _ => {
+                        let children = item.children.clone();
+                        let children_memo = computed(move || children.clone());
+                        let last_memo = computed(move || last);
+                        child_cx.blocks(container, children_memo, item_key, last_memo)
+                    }
+                };
+                let row = view().flex_row().map(|v| {
+                    if task {
+                        v.gap(px(8.0)).ps(px(1.5))
+                    } else {
+                        v.ps(px(LIST_INDENT))
+                    }
+                });
+                self.part(row, Part::ListItem)
+                    .child(before)
+                    .child(self.part(content, Part::ListItemContent))
+            })
+            .collect()
+    }
+
+    /// A long static list whose middle runs wait until scrolled near them.
+    fn deferred_list(
+        &self,
+        block_memo: Memo<Block>,
+        key: &str,
+        tail: bool,
+        shown: &ShownRuns,
+    ) -> Option<AnyElement> {
+        const RUN: usize = DEFERRED_RUN;
+        let block = Rc::new(block_memo.get());
+        let Block::List {
+            ordered,
+            start,
+            loose,
+            items,
+        } = &*block
+        else {
+            return None;
+        };
+        if items.len() < 6 * RUN
+            || is_terminal()
+            || self.caret.is_some()
+            || !self.typed.is_empty()
+            || self.props.classes.get() != TextViewClasses::default()
+            || self.props.styles.with(TextViewStyles::changes_copy)
+        {
+            return None;
+        }
+        let shape = (*ordered, *start, *loose);
+        let count = items.len();
+        let key = Rc::<str>::from(key);
+        let context = Rc::new(self.clone());
+        let mut column = self.list_column(*ordered);
+        column = column.children(self.list_static_rows(shape, items, &key, false, 0..1));
+        for from in (1..count - 1).step_by(RUN) {
+            let end = (from + RUN).min(count - 1);
+            let mut copy = String::new();
+            let plain = items[from..end].iter().enumerate().all(|(i, item)| {
+                let [Block::Paragraph { content, align }] = &item.children[..] else {
+                    return false;
+                };
+                if item.checked.is_some()
+                    || *align != ColumnAlign::None
+                    || !copyable_inlines(content)
+                {
+                    return false;
+                }
+                if i != 0 {
+                    copy.push('\n');
+                }
+                let line_start = copy.len();
+                let marker = if *ordered {
+                    std::borrow::Cow::Owned(format!("{}.", *start as usize + from + i))
+                } else {
+                    std::borrow::Cow::Borrowed(bullet(0))
+                };
+                if marker.chars().count() <= 4 {
+                    copy.push_str(&marker);
+                    copy.push(' ');
+                }
+                let text_start = copy.len();
+                super::document::inline_text(content, &mut copy);
+                if copy.len() == text_start {
+                    copy.truncate(line_start);
+                }
+                true
+            });
+            if !plain {
+                column =
+                    column.children(self.list_static_rows(shape, items, &key, false, from..end));
+                continue;
+            }
+            let copy: SharedString = copy.into();
+            let revealed = shown.run(from);
+            let block = block.clone();
+            let cx = context.clone();
+            let key = key.clone();
+            let lines = end - from;
+            let shown = shown.clone();
+            column = column.child(dynamic(move || {
+                if revealed.get() {
+                    let Block::List { items, .. } = &*block else {
+                        unreachable!()
+                    };
+                    return cx
+                        .list_static_rows(shape, items, &key, false, from..end)
+                        .into_iter()
+                        .map(IntoElement::into_element)
+                        .collect();
+                }
+                let asked = std::cell::Cell::new(false);
+                let shown = shown.clone();
+                let probe = list(1, move |_| {
+                    if !asked.replace(true) {
+                        shown.show(from);
+                    }
+                    view()
+                })
+                .viewport(ListViewport::Parent)
+                .estimated_item_size(px(
+                    lines as f32 * (BODY_SIZE * BODY_LINE + ITEM_GAP) - ITEM_GAP
+                ))
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::None);
+                let Block::List { items, .. } = &*block else {
+                    unreachable!()
+                };
+                let rows = items[from..end]
+                    .iter()
+                    .zip(copy.split('\n'))
+                    .enumerate()
+                    .map(|(i, (item, line))| {
+                        let [Block::Paragraph { content, .. }] = item.children.as_slice() else {
+                            unreachable!()
+                        };
+                        let mut plain = String::new();
+                        super::document::inline_text(content, &mut plain);
+                        let marker = line.strip_suffix(plain.as_str()).unwrap_or_default();
+                        text("")
+                            .when(!marker.is_empty(), |t| t.child(text(marker.to_owned())))
+                            .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
+                            .when(cx.selectable, |t| t.select_text())
+                    });
+                vec![
+                    view()
+                        .flex_col()
+                        .gap(px(ITEM_GAP))
+                        .ps(px(LIST_INDENT))
+                        .children(rows)
+                        .child(probe)
+                        .into_element(),
+                ]
+            }));
+        }
+        Some(
+            column
+                .children(self.list_static_rows(shape, items, &key, tail, count - 1..count))
+                .into_element(),
+        )
     }
 
     fn list(&self, block: Memo<Block>, key: String, tail: Memo<bool>) -> AnyElement {
@@ -2812,6 +3100,69 @@ impl Cx {
         )
     }
 
+    fn streaming_grid(
+        &self,
+        block: Memo<Block>,
+        key: &str,
+        columns: usize,
+        align: Vec<ColumnAlign>,
+    ) -> AnyElement {
+        let cache = std::cell::RefCell::new(GridRowCache::default());
+        let projection = computed(move || {
+            block.with(|b| {
+                let Block::Table(table) = b else {
+                    return Vec::new();
+                };
+                cache.borrow_mut().update(table, columns)
+            })
+        });
+        let floors = computed(move || {
+            projection.with(|rows| rows.last().map(|r| r.floors.clone()).unwrap_or_default())
+        });
+        let key = key.to_owned();
+        let cx = self.clone();
+        cx.line.set(TABLE_SIZE * TABLE_LINE);
+        let rows = each(
+            projection,
+            |r| r.index,
+            move |item, _| {
+                let r = item.with_untracked(|r| r.index);
+                let line = i16::try_from(r + 1).unwrap_or(i16::MAX);
+                let mut cells = Vec::with_capacity(columns + 1);
+                cells.push(cx.grid_row_background(r, line));
+                for c in 0..columns {
+                    let cx = cx.clone();
+                    let text_key = format!("{key}.{r}.{c}");
+                    let alignment = align.get(c).copied().unwrap_or_default();
+                    let cell = cx.grid_cell(r, line, c, 1);
+                    cells.push(
+                        cell.child(dynamic(move || {
+                            item.with(|record| {
+                                cx.grid_content(
+                                    record
+                                        .cells
+                                        .get(c)
+                                        .map_or(&[], |cell| cell.content.as_slice()),
+                                    &text_key,
+                                    false,
+                                    alignment,
+                                )
+                            })
+                        }))
+                        .into_element(),
+                    );
+                }
+                cells
+            },
+        );
+        self.grid_frame(
+            move || floors.with(|f| grid_tracks(f)),
+            move || Length::from(rems(floors.with(|f| f.iter().sum()))),
+            None,
+            vec![rows],
+        )
+    }
+
     fn grid_row_background(&self, r: usize, line: i16) -> AnyElement {
         let head = r == 0;
         let parts: &[Part] = if head {
@@ -3206,8 +3557,8 @@ impl Cx {
     /// Images that stand alone (a paragraph or a cell with no text), one
     /// under another.
     fn image_column(&self, images: &[ImageOnly<'_>], key: &str) -> View {
+        let width = signal(px(0.0));
         if is_terminal() {
-            let width = signal(px(0.0));
             return view()
                 .flex_col()
                 .items_start()
@@ -3226,6 +3577,7 @@ impl Cx {
             .flex_col()
             .w_full()
             .items_start()
+            .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width))
             .children(images.iter().enumerate().map(|(i, (image, link, source))| {
                 let link = link.map(|(url, title)| {
                     (
@@ -3233,16 +3585,18 @@ impl Cx {
                         title.map(|t| SharedString::from(t.to_owned())),
                     )
                 });
-                let width = signal(px(0.0));
                 let image = self.image(image, link, ImageFlow::Block(width), &format!("{key}.{i}"));
-                self.source(
-                    text("")
-                        .w_full()
-                        .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width))
-                        .when(self.selectable, |t| t.select_text())
-                        .child(image),
-                    source.unwrap_or_default().to_vec(),
-                )
+                match source {
+                    Some(segments) => self
+                        .source(
+                            text("")
+                                .when(self.selectable, |t| t.select_text())
+                                .child(image),
+                            segments.to_vec(),
+                        )
+                        .into_element(),
+                    None => image,
+                }
             }))
     }
 
@@ -3958,6 +4312,70 @@ const MARKER_BOX: f32 = BODY_SIZE * 3.0;
 const TASK_BOX: f32 = 15.0;
 /// The size of an alert's icon.
 const ALERT_ICON: f32 = 16.0;
+
+const DEFERRED_RUN: usize = 20;
+
+fn regular_table_shape(block: &Block) -> Option<(usize, Vec<ColumnAlign>)> {
+    let Block::Table(table) = block else {
+        return None;
+    };
+    let n = table.head.len();
+    (n > 0
+        && table.align.len() <= n
+        && std::iter::once(&table.head)
+            .chain(&table.rows)
+            .all(|row| row.len() == n && row.iter().all(|c| c.span() == 1)))
+    .then(|| (n, table.align.clone()))
+}
+
+fn copyable_inlines(inlines: &[Inline]) -> bool {
+    inlines.iter().all(|inline| match inline {
+        Inline::Text { .. } | Inline::Code { .. } | Inline::Keyboard { .. } | Inline::Break => true,
+        Inline::Source { content, .. }
+        | Inline::Strong { content }
+        | Inline::Emphasis { content }
+        | Inline::Strikethrough { content }
+        | Inline::Underline { content }
+        | Inline::Highlight { content, .. }
+        | Inline::TextStyle { content, .. }
+        | Inline::Superscript { content }
+        | Inline::Subscript { content }
+        | Inline::Small { content } => copyable_inlines(content),
+        _ => false,
+    })
+}
+
+#[derive(Clone)]
+struct ShownRuns {
+    owner: Owner,
+    runs: Rc<std::cell::RefCell<std::collections::HashMap<usize, Signal<bool>>>>,
+}
+
+impl Default for ShownRuns {
+    fn default() -> Self {
+        Self {
+            owner: Owner::current(),
+            runs: Rc::default(),
+        }
+    }
+}
+
+impl ShownRuns {
+    fn run(&self, from: usize) -> Signal<bool> {
+        *self
+            .runs
+            .borrow_mut()
+            .entry(from)
+            .or_insert_with(|| self.owner.run(|| signal(false)))
+    }
+
+    fn show(&self, from: usize) {
+        let run = self.run(from);
+        self.owner.run(|| {
+            request_animation_frame(move |_| run.set(true));
+        });
+    }
+}
 
 fn grid_tracks(floors: &[f32]) -> SharedString {
     floors

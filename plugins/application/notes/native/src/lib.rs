@@ -216,6 +216,18 @@ impl NativeOwner for Service {
         serde_json::to_value(&self.0.root_id).ok()
     }
 
+    fn prepare_retirement(
+        &self,
+    ) -> Option<Box<dyn maka_host_runtime::application::NativeRetirement>> {
+        let now = Instant::now();
+        let has_live_upload = self.0.active_uploads.lock().ok()?.values().any(|entry| {
+            entry.try_lock().map_or(true, |guard| {
+                now.duration_since(guard.last_activity) < UPLOAD_IDLE_TTL
+            })
+        });
+        (!has_live_upload).then(|| Box::new(()) as _)
+    }
+
     fn close(&self) -> BoxFuture<'static, Result<(), String>> {
         self.0.stopping.cancel();
         let drained: Vec<Arc<Mutex<ActiveUpload>>> = self

@@ -23,7 +23,7 @@ use std::{
     process::{Child, Command, Output, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -34,6 +34,8 @@ use maka_mock_ai::{
     NormalizedRequest, NormalizedRole, TurnContext, TurnPlan, Usage,
 };
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 use tokio::io::AsyncWriteExt;
 #[cfg(unix)]
 use tokio::{

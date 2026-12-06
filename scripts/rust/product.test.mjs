@@ -51,3 +51,11 @@ test('product tests are explicit sorted modules rather than ambient Node discove
     join('products/maka/bundle/tests', 'z.test.mjs'),
   ]);
 });
+
+test('missing bundle tests directory still discovers explicit plugin pure-core tests', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'maka-product-plugins-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'plugins/application/notes'), { recursive: true });
+  await writeFile(join(root, 'plugins/application/notes/codec.test.mjs'), '');
+  assert.deepEqual(await productTests(root), ['plugins/application/notes/codec.test.mjs']);
+});

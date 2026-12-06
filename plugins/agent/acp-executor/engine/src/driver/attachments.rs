@@ -464,6 +464,7 @@ fn clear_readonly_tree(path: &Path) {
         } else if let Ok(metadata) = std::fs::metadata(&child) {
             let mut permissions = metadata.permissions();
             if permissions.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
                 permissions.set_readonly(false);
                 let _ = std::fs::set_permissions(&child, permissions);
             }

@@ -433,7 +433,7 @@ async fn real_host_parameterized_chaos_soak() {
                     *entry
                 };
                 let usage = Usage::new(req.estimated_input_tokens.max(64), 32);
-                if step == 1 && (seed.wrapping_add(req.sequence) % 7 == 0) {
+                if step == 1 && seed.wrapping_add(req.sequence).is_multiple_of(7) {
                     faults_ctr.fetch_add(1, Ordering::Relaxed);
                     return TurnPlan::http_error(HttpErrorSpec::rate_limit(
                         None,
