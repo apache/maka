@@ -2210,7 +2210,7 @@ fn view_through(
     }
     Ok(view)
 }
-fn tool_locator(record: &RecordedFact) -> Option<(String, bool)> {
+pub(super) fn tool_locator(record: &RecordedFact) -> Option<(String, bool)> {
     use maka_agent_facts::{
         cells::CellEvent, external_effects::ExternalEffectEvent, model::ModelPart,
     };

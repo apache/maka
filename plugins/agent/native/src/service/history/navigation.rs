@@ -49,6 +49,7 @@ pub(crate) async fn search(
                 &tree,
                 &found.position,
                 found.order,
+                found.field,
                 &mut cache,
                 &scope.cancellation,
             )
