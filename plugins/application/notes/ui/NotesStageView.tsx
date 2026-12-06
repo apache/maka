@@ -830,7 +830,7 @@ export function NotesStageView(props: {
 
       if (
         typeof TextView.prepareMath === 'function' &&
-        /\$\$|(?<!\\)\$(?!\$)[^\s$]|^(`{3,}|~{3,})\s*(math|latex|tex)\b/im.test(markdown)
+        /\$\$|(?<!\\)\$(?!\$)[^\s$]|^[ \t>]*(`{3,}|~{3,})\s*(math|latex|tex)\b/im.test(markdown)
       ) {
         await TextView.prepareMath();
       }
