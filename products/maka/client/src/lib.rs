@@ -167,6 +167,10 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
                 method,
                 "create"
                     | "edit"
+                    | "patch"
+                    | "move"
+                    | "createFolder"
+                    | "deleteFolder"
                     | "delete"
                     | "storeAsset"
                     | "importAsset"

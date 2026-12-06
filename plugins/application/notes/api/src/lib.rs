@@ -430,8 +430,19 @@ pub struct WatchInput {}
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "NotesWatchEvent")]
 pub enum WatchEvent {
-    Changed { id: String, revision: String },
-    Deleted { id: String },
+    Changed {
+        id: String,
+        revision: String,
+    },
+    Deleted {
+        id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Moved {
+        from_id: String,
+        to_id: String,
+        revision: String,
+    },
 }
 
 fn schema<T: JsonSchema>() -> Schema {

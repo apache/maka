@@ -34,7 +34,12 @@ type NotesDeleteAssetsOutput = ServiceMethods['notes']['deleteAssets']['output']
 type NotesWatchEvent = ServiceMethods['notes']['watch']['output'];
 import type { Host } from '../../../../products/maka/workbench/app/host';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
-import { extractWikiLinks, parseFrontmatterMeta, type NoteFrontmatterMeta } from './markdownCodec';
+import {
+  extractDocumentTitle,
+  extractWikiLinks,
+  parseFrontmatterMeta,
+  type NoteFrontmatterMeta,
+} from './markdownCodec';
 import { createDraftVault, type DraftVault } from './noteSession.ts';
 
 export interface PersonalNote {
@@ -96,6 +101,20 @@ function unwrapMutationReply<T>(attempt: { reply: unknown }): T {
  * NoteList/NoteRead/NoteCreate/NoteEdit and synced live via `watch`.
  */
 export const VIDEO_ASSET_EXT_RE = /\.(mp4|m4v|mov|webm|mkv|ogv)(\?.*)?$/i;
+
+export function formatNoteUri(id: string): string {
+  return `note://${id.replace(/%/g, '%25').replace(/#/g, '%23').replace(/\?/g, '%3F')}`;
+}
+
+export function parseNoteUri(uri: string): string {
+  if (!uri.startsWith('note://')) return '';
+  const body = uri.slice('note://'.length).split('#')[0]?.split('?')[0] ?? '';
+  try {
+    return decodeURIComponent(body);
+  } catch {
+    return body;
+  }
+}
 
 // Keyed by authoritative Host rootId so drafts & remembered tabs survive Root switches
 // on Web while remaining strictly isolated across distinct Roots.
@@ -161,6 +180,14 @@ export function createPersonalNotesStore(host: Host) {
           if (!event) break;
           if (event.kind === 'deleted') {
             contentCache.delete(event.id);
+          } else if (event.kind === 'moved') {
+            const prev = contentCache.get(event.fromId);
+            contentCache.delete(event.fromId);
+            if (prev && prev.revision === event.revision) {
+              contentCache.set(event.toId, prev);
+            } else {
+              contentCache.delete(event.toId);
+            }
           } else if (event.kind === 'changed') {
             const cached = contentCache.get(event.id);
             if (cached && cached.revision !== event.revision) {
@@ -611,46 +638,106 @@ function titleFromMarkdownPath(label: string): string {
  * directory depth or file count). Titles derive instantaneously from filenames
  * so large monorepos index in milliseconds without opening every file.
  */
-async function scanWorkspaceMarkdownFiles(
+const SKIPPED_WORKSPACE_DIRS = new Set(['.git', 'node_modules', 'target', 'dist', 'build']);
+const WORKSPACE_WALK_CONCURRENCY = 6;
+const WORKSPACE_META_CONCURRENCY = 8;
+
+async function listDirectoryAll(
   host: Host,
   sessionId: string,
-): Promise<WorkspaceMarkdownFile[]> {
-  const seen = new Map<string, WorkspacePath>();
-  let sub: Awaited<ReturnType<typeof host.subscribe>> | null = null;
+  directory: WorkspacePath | null,
+): Promise<AgentFileEntry[]> {
+  const out: AgentFileEntry[] = [];
+  const sub = await host.subscribe('agent', 'fileCandidates', {
+    target: { kind: 'session', sessionId },
+    directory,
+    query: '',
+  });
   try {
-    sub = await host.subscribe('agent', 'fileCandidates', {
-      target: { kind: 'session', sessionId },
-      directory: null,
-      query: '',
-    });
     while (true) {
       const batch = await sub.next();
       if (!batch) break;
       const entries = (batch.entries ?? []) as AgentFileEntry[];
+      for (const entry of entries) out.push(entry);
+    }
+  } finally {
+    void sub.close().catch(() => undefined);
+  }
+  return out;
+}
+
+function shouldDescendWorkspaceDir(label: string): boolean {
+  const leaf = label.split(/[\\/]/).at(-1) ?? label;
+  if (!leaf) return false;
+  if (SKIPPED_WORKSPACE_DIRS.has(leaf)) return false;
+  if (leaf.startsWith('.') && leaf !== '.maka') return false;
+  return true;
+}
+
+async function scanWorkspaceMarkdownFiles(
+  host: Host,
+  sessionId: string,
+): Promise<WorkspaceMarkdownFile[]> {
+  const seenFiles = new Map<string, WorkspacePath>();
+  const visitedDirs = new Set<string>(['']);
+  const queue: (WorkspacePath | null)[] = [null];
+  let queueIdx = 0;
+
+  while (queueIdx < queue.length) {
+    const wave = queue.slice(queueIdx, queueIdx + WORKSPACE_WALK_CONCURRENCY);
+    queueIdx += wave.length;
+    const batches = await Promise.all(wave.map((dir) => listDirectoryAll(host, sessionId, dir)));
+    for (const entries of batches) {
       for (const entry of entries) {
-        if (entry.kind !== 'file') continue;
         const label = host.pathLabel(entry.path);
-        if (MD_EXT_RE.test(label) && !seen.has(label)) {
-          seen.set(label, entry.path);
+        if (entry.kind === 'file') {
+          if (MD_EXT_RE.test(label) && !seenFiles.has(label)) {
+            seenFiles.set(label, entry.path);
+          }
+        } else if (
+          entry.kind === 'directory' &&
+          !visitedDirs.has(label) &&
+          shouldDescendWorkspaceDir(label)
+        ) {
+          visitedDirs.add(label);
+          queue.push(entry.path);
         }
       }
     }
-  } catch {
-    // Return any files collected before stream error.
-  } finally {
-    void sub?.close().catch(() => undefined);
   }
 
-  const results: WorkspaceMarkdownFile[] = [];
-  for (const [label, path] of seen.entries()) {
-    results.push({
-      path,
-      label,
-      title: titleFromMarkdownPath(label),
-      meta: { status: 'todo', tags: [] },
-      links: [],
-    });
-  }
+  const fileList = [...seenFiles.entries()];
+  const results: WorkspaceMarkdownFile[] = new Array(fileList.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < fileList.length) {
+      const i = cursor++;
+      const [label, path] = fileList[i]!;
+      let title = titleFromMarkdownPath(label);
+      let meta: NoteFrontmatterMeta = { status: 'todo', tags: [] };
+      let links: string[] = [];
+      try {
+        const sub = await host.readFile({ sessionId, path });
+        try {
+          const view = await sub.readFile();
+          if (view.kind === 'text') {
+            const raw = view.rows.originalText();
+            title = extractDocumentTitle(raw, title);
+            meta = parseFrontmatterMeta(raw);
+            links = extractWikiLinks(raw);
+          }
+        } finally {
+          await sub.close().catch(() => undefined);
+        }
+      } catch {
+        // Keep filename fallback if an individual file is unreadable.
+      }
+      results[i] = { path, label, title, meta, links };
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(WORKSPACE_META_CONCURRENCY, fileList.length) }, () => worker()),
+  );
   return results.sort((a, b) => a.label.localeCompare(b.label));
 }
 

@@ -186,8 +186,8 @@ export type SaveState =
 
 export interface LoadedDoc {
   readonly token: symbol;
-  readonly target: DocTarget;
-  readonly docKey: string;
+  target: DocTarget;
+  docKey: string;
   version: string;
   diskText: string;
   frontmatter: string;
@@ -435,6 +435,7 @@ export function createNotesDocSession(options: {
       });
     };
 
+    const savingDocKey = doc.docKey;
     try {
       const result =
         doc.target.kind === 'personal'
@@ -480,6 +481,12 @@ export function createNotesDocSession(options: {
         return false;
       }
 
+      if (doc.docKey !== savingDocKey) {
+        if (alive && current === doc && doc.save.kind === 'dirty') {
+          scheduleSave();
+        }
+        return false;
+      }
       const msg = t('Note no longer exists on Host.');
       recordFailedDraft(false, msg);
       if (alive && current === doc) {
@@ -762,6 +769,35 @@ export function createNotesDocSession(options: {
     });
   };
 
+  const handlePersonalWatchMoved = (fromId: string, toId: string, revision: string) => {
+    if (fromId === toId) return;
+    const oldKey = docKeyOf({ kind: 'personal', id: fromId });
+    const newTarget: DocTarget = { kind: 'personal', id: toId };
+    const newKey = docKeyOf(newTarget);
+    const vault = backend.vault();
+    const existingDraft = vault.get(oldKey);
+    if (existingDraft) {
+      vault.save(newKey, existingDraft);
+      vault.clear(oldKey);
+    }
+    if (!alive) return;
+    let changed = false;
+    if (opening?.target?.kind === 'personal' && opening.target.id === fromId) {
+      opening = { ...opening, target: newTarget };
+      changed = true;
+    }
+    const doc = current;
+    if (doc && doc.target.kind === 'personal' && doc.target.id === fromId) {
+      doc.target = newTarget;
+      doc.docKey = newKey;
+      if (doc.save.kind === 'clean' || revision === doc.version) {
+        doc.version = revision;
+      }
+      changed = true;
+    }
+    if (changed) emit();
+  };
+
   const handlePersonalWatchDeleted = (id: string) => {
     backend.vault().clear(docKeyOf({ kind: 'personal', id }));
     if (!alive) return;
@@ -931,6 +967,7 @@ export function createNotesDocSession(options: {
     createPersonal,
     deleteCurrentPersonal,
     handlePersonalWatchChanged,
+    handlePersonalWatchMoved,
     handlePersonalWatchDeleted,
     resolveConflict,
     markEditorUpdated,

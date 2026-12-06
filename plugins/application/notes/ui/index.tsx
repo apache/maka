@@ -32,7 +32,7 @@ import { createHost, HostProvider } from '../../../../products/maka/workbench/ap
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { NotesStageView, type NotesRouteParams } from './NotesStageView';
 import { NotesStorageView } from './NotesStorageView';
-import { createPersonalNotesStore, listWorkspaceMarkdownFiles } from './store';
+import { createPersonalNotesStore, formatNoteUri, listWorkspaceMarkdownFiles } from './store';
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
   const host = createHost(context.host);
@@ -67,8 +67,8 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
               icon: 'note',
               route: {
                 target: stageTarget,
-                tabKey: `note://${note.id}`,
-                params: { uri: `note://${note.id}` },
+                tabKey: formatNoteUri(note.id),
+                params: { uri: formatNoteUri(note.id) },
               },
             }));
           if (ctx.sessionId) {

@@ -88,8 +88,10 @@ import {
   type WorkspaceMarkdownFileTarget,
 } from './noteSession.ts';
 import {
+  formatNoteUri,
   invalidateWorkspaceMarkdownCache,
   listWorkspaceMarkdownFiles,
+  parseNoteUri,
   VIDEO_ASSET_EXT_RE,
   type CollectionDocSummary,
   type PersonalNotesStore,
@@ -467,7 +469,7 @@ export function NotesStageView(props: {
           ? `file://${workspaceTarget()!.title}`
           : undefined
         : activePersonalId()
-          ? `note://${activePersonalId()!}`
+          ? formatNoteUri(activePersonalId()!)
           : undefined;
     stageProps.stage.publishActiveContext({
       kind: 'note',
@@ -986,6 +988,8 @@ export function NotesStageView(props: {
   const stopHostWatch = store.onWatch((event) => {
     if (event.kind === 'changed') {
       docSession.handlePersonalWatchChanged(event.id, event.revision);
+    } else if (event.kind === 'moved') {
+      docSession.handlePersonalWatchMoved(event.fromId, event.toId, event.revision);
     } else if (event.kind === 'deleted') {
       docSession.handlePersonalWatchDeleted(event.id);
     }
@@ -1009,7 +1013,7 @@ export function NotesStageView(props: {
       if (params && 'kind' in params && params.kind === 'file') {
         void loadWorkspaceFile(params.fileTarget as WorkspaceMarkdownFileTarget);
       } else if (params && 'uri' in params && params.uri.startsWith('note://')) {
-        const id = params.uri.slice('note://'.length).split('#')[0];
+        const id = parseNoteUri(params.uri);
         void openPersonalNote(id || undefined);
       } else if (params && 'kind' in params && params.kind === 'personal') {
         void openPersonalNote(params.noteId);

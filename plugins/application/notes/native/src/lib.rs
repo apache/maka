@@ -573,23 +573,45 @@ impl NotesStore {
             {
                 return Ok(EditOutput::Conflict { current });
             }
-            let count = current.content.matches(&old_str).count();
-            if count == 0 {
+            let Some(first_pos) = current.content.find(&old_str) else {
                 return Err("notes_patch_not_found: oldString not found in note".into());
+            };
+            let next_start = first_pos
+                + current.content[first_pos..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+            if !replace_all && current.content[next_start..].contains(&old_str) {
+                return Err(
+                    "notes_patch_ambiguous: oldString matched multiple times; provide more surrounding context or set replaceAll=true"
+                        .into(),
+                );
             }
-            if count > 1 && !replace_all {
-                return Err(format!(
-                    "notes_patch_ambiguous: oldString matched {count} times; provide more surrounding context or set replaceAll=true"
-                ));
+            let replace_count = if replace_all {
+                current.content.matches(&old_str).count()
+            } else {
+                1
+            };
+            let removed = replace_count
+                .checked_mul(old_str.len())
+                .ok_or_else(|| "notes_content_too_large".to_owned())?;
+            let added = replace_count
+                .checked_mul(new_str.len())
+                .ok_or_else(|| "notes_content_too_large".to_owned())?;
+            let next_len = current
+                .content
+                .len()
+                .checked_sub(removed)
+                .and_then(|base| base.checked_add(added))
+                .ok_or_else(|| "notes_content_too_large".to_owned())?;
+            if next_len > MAX_NOTE_BYTES {
+                return Err("notes_content_too_large".into());
             }
             let next_content = if replace_all {
                 current.content.replace(&old_str, &new_str)
             } else {
                 current.content.replacen(&old_str, &new_str, 1)
             };
-            if next_content.len() > MAX_NOTE_BYTES {
-                return Err("notes_content_too_large".into());
-            }
             let updated = write_note_sync(&dir, &id, &next_content)?;
             Ok(EditOutput::Updated { note: updated })
         })
@@ -624,6 +646,9 @@ impl NotesStore {
                     .note
                     .ok_or_else(|| format!("notes_not_found: {src_clone}"));
             }
+            let content = fs::read_to_string(&src_path)
+                .map_err(|e| format!("notes_read_failed: {e}"))?;
+            let meta = fs::metadata(&src_path).map_err(|e| format!("notes_stat_failed: {e}"))?;
             let dst_path = note_path(&dir, &dst_clone);
             if dst_path.exists() {
                 return Err(format!(
@@ -634,18 +659,24 @@ impl NotesStore {
                 fs::create_dir_all(parent).map_err(|e| format!("notes_mkdir_failed: {e}"))?;
             }
             fs::rename(&src_path, &dst_path).map_err(|e| format!("notes_move_failed: {e}"))?;
-            read_sync(&dir, &dst_clone)?
-                .note
-                .ok_or_else(|| "notes_move_read_failed".to_owned())
+            let title = extract_title(&content, "Untitled");
+            Ok::<_, String>(NoteDocument {
+                id: dst_clone.clone(),
+                title,
+                uri: note_uri(&dst_clone),
+                revision: revision_of(&content),
+                content,
+                updated_at: mtime_ms(&meta),
+            })
         })
         .await
         .map_err(|_| "notes_move_join_failed".to_owned())??;
         if src_id != dst_id {
             self.invalidate_summary(&src_id);
             self.invalidate_summary(&dst_id);
-            let _ = self.events.send(WatchEvent::Deleted { id: src_id });
-            let _ = self.events.send(WatchEvent::Changed {
-                id: note.id.clone(),
+            let _ = self.events.send(WatchEvent::Moved {
+                from_id: src_id,
+                to_id: note.id.clone(),
                 revision: note.revision.clone(),
             });
         }
@@ -1088,14 +1119,40 @@ fn validate_segment(seg: &str) -> Result<(), String> {
         || seg == "."
         || seg == ".."
         || seg.starts_with('.')
+        || seg.ends_with('.')
         || seg.trim() != seg
-        || seg
-            .chars()
-            .any(|c| c == '/' || c == '\\' || c == '\0' || c.is_control())
+        || seg.chars().any(|c| {
+            matches!(
+                c,
+                '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*' | '\0'
+            ) || c.is_control()
+        })
     {
         return Err(format!("notes_invalid_path_segment: {seg}"));
     }
+    // Enforce single plain path component across platforms (blocks Windows drive prefixes).
+    let mut comps = Path::new(seg).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return Err(format!("notes_invalid_path_segment: {seg}"));
+    }
     Ok(())
+}
+
+fn note_uri(id: &str) -> String {
+    let mut out = String::with_capacity(7 + id.len());
+    out.push_str("note://");
+    for ch in id.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn validate_id(id: &str) -> Result<(), String> {
@@ -1106,7 +1163,8 @@ fn validate_id(id: &str) -> Result<(), String> {
     if segments.is_empty() || segments.len() > 8 {
         return Err(format!("notes_invalid_id: {id}"));
     }
-    if segments[0].eq_ignore_ascii_case("assets") {
+    // Root directory `assets/` holds managed media; single-segment `assets` (`assets.md`) remains valid.
+    if segments.len() > 1 && segments[0].eq_ignore_ascii_case("assets") {
         return Err(format!("notes_invalid_id: reserved prefix in {id}"));
     }
     for seg in segments {
@@ -1263,7 +1321,7 @@ fn write_note_sync(notes_dir: &Path, id: &str, content: &str) -> Result<NoteDocu
     Ok(NoteDocument {
         id: id.to_owned(),
         title,
-        uri: format!("note://{id}"),
+        uri: note_uri(id),
         content: content.to_owned(),
         revision: revision_of(content),
         updated_at: mtime_ms(&meta),
@@ -1285,7 +1343,7 @@ fn read_sync(notes_dir: &Path, id: &str) -> Result<ReadOutput, String> {
         note: Some(NoteDocument {
             id: id.to_owned(),
             title,
-            uri: format!("note://{id}"),
+            uri: note_uri(id),
             revision: revision_of(&content),
             content,
             updated_at: mtime_ms(&meta),
@@ -1376,7 +1434,7 @@ fn scan_dir_recursive(
                     summary: NoteSummary {
                         id: id.clone(),
                         title,
-                        uri: format!("note://{id}"),
+                        uri: note_uri(&id),
                         status: parsed.status,
                         tags: parsed.tags,
                         priority: parsed.priority,
@@ -1548,14 +1606,41 @@ fn list_assets_sync(
 /// Strict reference scan used before destructive unreferenced-only deletion.
 /// Unlike `scan_summaries_sync`, any unreadable directory entry or `.md` file
 /// aborts with an error rather than treating unreadable notes as zero references.
-fn collect_referenced_asset_ids_strict(notes_dir: &Path) -> Result<BTreeSet<String>, String> {
-    ensure_dirs(notes_dir)?;
-    let entries = fs::read_dir(notes_dir).map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
-    let mut referenced = BTreeSet::new();
+fn collect_referenced_asset_ids_strict_dir(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    referenced: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if depth > 7 {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
     for entry_res in entries {
         let entry = entry_res.map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
         let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
         let meta = fs::metadata(&path).map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
+        if meta.is_dir() {
+            if depth == 0 && name.eq_ignore_ascii_case("assets") {
+                continue;
+            }
+            if validate_segment(name).is_err() {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            collect_referenced_asset_ids_strict_dir(&path, &rel, depth + 1, referenced)?;
+            continue;
+        }
         if !meta.is_file() {
             continue;
         }
@@ -1565,10 +1650,15 @@ fn collect_referenced_asset_ids_strict(notes_dir: &Path) -> Result<BTreeSet<Stri
         if ext != "md" {
             continue;
         }
-        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if validate_id(id).is_err() {
+        let id = if prefix.is_empty() {
+            stem.to_owned()
+        } else {
+            format!("{prefix}/{stem}")
+        };
+        if validate_id(&id).is_err() {
             continue;
         }
         let content =
@@ -1577,6 +1667,13 @@ fn collect_referenced_asset_ids_strict(notes_dir: &Path) -> Result<BTreeSet<Stri
             referenced.insert(asset_id);
         }
     }
+    Ok(())
+}
+
+fn collect_referenced_asset_ids_strict(notes_dir: &Path) -> Result<BTreeSet<String>, String> {
+    ensure_dirs(notes_dir)?;
+    let mut referenced = BTreeSet::new();
+    collect_referenced_asset_ids_strict_dir(notes_dir, "", 0, &mut referenced)?;
     Ok(referenced)
 }
 

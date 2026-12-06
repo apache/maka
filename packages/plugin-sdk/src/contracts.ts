@@ -96278,6 +96278,26 @@ export const contracts: {
                 },
                 required: ['kind', 'id'],
               },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'moved',
+                  },
+                  fromId: {
+                    type: 'string',
+                  },
+                  toId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'fromId', 'toId', 'revision'],
+              },
             ],
             title: 'NotesWatchEvent',
             $schema: 'https://json-schema.org/draft/2020-12/schema',

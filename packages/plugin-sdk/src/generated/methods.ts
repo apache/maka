@@ -7445,6 +7445,12 @@ export interface ServiceMethods {
         | {
             kind: 'deleted';
             id: string;
+          }
+        | {
+            kind: 'moved';
+            fromId: string;
+            toId: string;
+            revision: string;
           };
     };
   };
