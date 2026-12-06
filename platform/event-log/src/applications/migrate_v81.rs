@@ -91,19 +91,35 @@ pub(crate) fn migrate_publish_notes_endpoint(c: &Connection) -> Result<(), Store
         return Ok(());
     };
 
-    // Respect explicit baseline overrides that remove notes or gateway.
+    // Respect explicit baseline overrides that remove, disable, replace, or
+    // rebind/unbind notes or gateway so backfilling never violates refresh_from_plan.
     if let Some(overrides) = base.get("overrides").and_then(Value::as_array) {
-        let removed = overrides.iter().any(|patch| {
-            patch.get("remove").and_then(Value::as_bool) == Some(true)
+        let customized = overrides.iter().any(|patch| {
+            let Some(slot) = patch
+                .get("path")
+                .and_then(Value::as_array)
+                .filter(|path| path.len() == 1)
+                .and_then(|path| path[0].as_str())
+            else {
+                return false;
+            };
+            if !matches!(slot, NOTES_ENDPOINT | "gateway") {
+                return false;
+            }
+            if patch.get("remove").and_then(Value::as_bool) == Some(true)
+                || patch.get("disabled").and_then(Value::as_bool) == Some(true)
+                || patch.get("package").is_some_and(|v| !v.is_null())
+                || patch.get("usePackage").is_some_and(|v| !v.is_null())
+            {
+                return true;
+            }
+            slot == "gateway"
                 && patch
-                    .get("path")
-                    .and_then(Value::as_array)
-                    .is_some_and(|path| {
-                        path.len() == 1
-                            && matches!(path[0].as_str(), Some(NOTES_ENDPOINT | "gateway"))
-                    })
+                    .get("bindings")
+                    .and_then(Value::as_object)
+                    .is_some_and(|bindings| bindings.contains_key(NOTES_ENDPOINT))
         });
-        if removed {
+        if customized {
             return Ok(());
         }
     }
@@ -347,5 +363,61 @@ mod tests {
         let launch2 = store2.application_launch().await.unwrap().unwrap();
         assert!(launch2.configuration["endpoints"].get("notes").is_none());
         store2.close().await.unwrap();
+
+        // 3. Product Host with gateway.bindings.notes unbound stays untouched.
+        let (_dir3, ns3, root3) = setup_pre_v81_root(
+            json!({
+                "kind": "public_host",
+                "endpoints": {},
+                "productMethods": ["agent"],
+                "native": []
+            }),
+            json!({
+                "base": {
+                    "package": { "id": BASELINE_ID, "revision": &base_rev },
+                    "parameters": {},
+                    "overrides": [{ "path": ["gateway"], "bindings": { "notes": [] } }]
+                },
+                "instances": {}
+            }),
+            &base_rev,
+            json!({ "endpoints": { "notes": notes_ep } }),
+        )
+        .await;
+        let owner3 = Arc::new(RootOwner::open(&root3, &ns3).unwrap());
+        let store3 = RootStore::open(owner3, crate::schema::ROOT_MIGRATIONS)
+            .await
+            .unwrap();
+        let launch3 = store3.application_launch().await.unwrap().unwrap();
+        assert!(launch3.configuration["endpoints"].get("notes").is_none());
+        store3.close().await.unwrap();
+
+        // 4. Product Host with notes disabled stays untouched.
+        let (_dir4, ns4, root4) = setup_pre_v81_root(
+            json!({
+                "kind": "public_host",
+                "endpoints": {},
+                "productMethods": ["agent"],
+                "native": []
+            }),
+            json!({
+                "base": {
+                    "package": { "id": BASELINE_ID, "revision": &base_rev },
+                    "parameters": {},
+                    "overrides": [{ "path": ["notes"], "disabled": true }]
+                },
+                "instances": {}
+            }),
+            &base_rev,
+            json!({ "endpoints": { "notes": notes_ep } }),
+        )
+        .await;
+        let owner4 = Arc::new(RootOwner::open(&root4, &ns4).unwrap());
+        let store4 = RootStore::open(owner4, crate::schema::ROOT_MIGRATIONS)
+            .await
+            .unwrap();
+        let launch4 = store4.application_launch().await.unwrap().unwrap();
+        assert!(launch4.configuration["endpoints"].get("notes").is_none());
+        store4.close().await.unwrap();
     }
 }
