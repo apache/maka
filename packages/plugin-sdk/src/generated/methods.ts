@@ -4146,8 +4146,8 @@ export interface ServiceMethods {
         description?: string;
         instruction?: string;
         backend?: AgentAgentRoleInput_RoleBackend | null;
-        permissions?: AgentAgentRoleInput_RolePermissions & string;
-        workspaceMode?: AgentAgentRoleInput_RoleWorkspace & string;
+        permissions?: AgentAgentRoleInput_RolePermissions;
+        workspaceMode?: AgentAgentRoleInput_RoleWorkspace;
         skills?: string[];
         enabled?: boolean;
       };
@@ -4780,7 +4780,7 @@ export interface ServiceMethods {
       input: {
         sessionId: string;
         repo?: AgentGithubPullRequestsInput_AgentGitHubRepoRef | null;
-        state?: AgentGithubPullRequestsInput_AgentGitHubPullStateFilter & string;
+        state?: AgentGithubPullRequestsInput_AgentGitHubPullStateFilter;
         headBranch?: string | null;
       };
       output:
@@ -4998,7 +4998,7 @@ export interface ServiceMethods {
          */
         rootId?: string | null;
         kind?: AgentListRootSessionsInput_AgentSessionKind | null;
-        scope?: AgentListRootSessionsInput_AgentSessionToolScope & string;
+        scope?: AgentListRootSessionsInput_AgentSessionToolScope;
         /**
          * Optional parent Session ID when scope is "children"; defaults to your own Session.
          */
@@ -5091,7 +5091,7 @@ export interface ServiceMethods {
         sessionId: string;
         position: AgentLoadedHistoryCheckpointHistoryInput_HistoryPosition;
         includeThinking?: boolean;
-        view?: AgentLoadedHistoryCheckpointHistoryInput_HistoryView & string;
+        view?: AgentLoadedHistoryCheckpointHistoryInput_HistoryView;
       };
       output: Runtime.AgentHistoryPage;
     };
@@ -5531,8 +5531,8 @@ export interface ServiceMethods {
        * The Host derives the instruction, model and source range from the calling Run.
        */
       input: {
-        scope?: AgentRememberConversationInput_ConversationMemoryScope & string;
-        mode?: AgentRememberConversationInput_ConversationMemoryMode & string;
+        scope?: AgentRememberConversationInput_ConversationMemoryScope;
+        mode?: AgentRememberConversationInput_ConversationMemoryMode;
       };
       output:
         | {
@@ -5765,8 +5765,8 @@ export interface ServiceMethods {
         description?: string;
         instruction?: string;
         backend?: AgentSaveRoleInput_RoleBackend | null;
-        permissions?: AgentSaveRoleInput_RolePermissions & string;
-        workspaceMode?: AgentSaveRoleInput_RoleWorkspace & string;
+        permissions?: AgentSaveRoleInput_RolePermissions;
+        workspaceMode?: AgentSaveRoleInput_RoleWorkspace;
         skills?: string[];
         enabled?: boolean;
       };
@@ -5910,7 +5910,7 @@ export interface ServiceMethods {
          */
         rootId?: string | null;
         kind?: AgentSessionListInput_AgentSessionKind | null;
-        scope?: AgentSessionListInput_AgentSessionToolScope & string;
+        scope?: AgentSessionListInput_AgentSessionToolScope;
         /**
          * Optional parent Session ID when scope is "children"; defaults to your own Session.
          */
@@ -5995,7 +5995,7 @@ export interface ServiceMethods {
          * Target Session or Room ID. Omit to inspect your own Session.
          */
         sessionId?: string | null;
-        view?: AgentSessionReadInput_AgentSessionTranscriptView & string;
+        view?: AgentSessionReadInput_AgentSessionTranscriptView;
         position?: AgentSessionReadInput_AgentSessionWindowPosition | null;
         /**
          * Opaque pagination token (beforeCursor or afterCursor) from a previous SessionRead.
@@ -7494,7 +7494,7 @@ export interface ServiceMethods {
     write: {
       mode: 'mutation';
       input: {
-        action?: NotesWriteInput_NotesWriteAction & string;
+        action?: NotesWriteInput_NotesWriteAction;
         id?: string | null;
         title?: string | null;
         content?: string | null;
@@ -8604,7 +8604,7 @@ export interface AgentLoadedHistoryCheckpointHistoryInput_AgentCheckpointInspect
  * Byte offset in one message field's UTF-8 text, not a bearer capability.
  */
 export interface AgentLoadedHistoryCheckpointHistoryInput_Cursor {
-  field?: AgentLoadedHistoryCheckpointHistoryInput_HistoryField & string;
+  field?: AgentLoadedHistoryCheckpointHistoryInput_HistoryField;
   position: AgentLoadedHistoryCheckpointHistoryInput_HistoryRowAddress;
   offset: number;
 }
@@ -9433,7 +9433,7 @@ export interface AgentSessionManageOutput_AgentRoomReaction {
 export interface AgentSessionReadInput_AgentSessionRowLookup {
   through?: number | null;
   position: AgentSessionReadInput_HistoryRowAddress;
-  field?: AgentSessionReadInput_HistoryField & string;
+  field?: AgentSessionReadInput_HistoryField;
 }
 export interface AgentSessionReadOutput_AgentSessionSummary {
   id: string;
@@ -9538,7 +9538,7 @@ export interface AgentSessionReadOutput_PermissionRequest {
    * before sources were recorded decode as Web, the only source that could
    * be granted network access then.
    */
-  source?: AgentSessionReadOutput_PermissionSource & string;
+  source?: AgentSessionReadOutput_PermissionSource;
 }
 export interface AgentSessionReadOutput_PermissionCommand {
   command: string;
