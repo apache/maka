@@ -167,6 +167,11 @@
     "with_target_continued": "{action} · {target} · продолжение",
     "search_skills": "Поиск навыков",
     "read_skill_resource": "Прочитать ресурс навыка",
-    "read_skill": "Прочитать навык"
+    "read_skill": "Прочитать навык",
+    "search_notes": "Поиск заметок",
+    "read_note": "Прочитать заметку",
+    "patch_note": "Изменить заметку",
+    "move_note": "Переместить заметку",
+    "write_note": "Записать заметку"
   }
 }

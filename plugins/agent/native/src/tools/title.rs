@@ -37,6 +37,11 @@ pub(crate) enum Kind {
     CreateSession,
     ForkSession,
     SendSession,
+    ListNotes,
+    ReadNote,
+    WriteNote,
+    PatchNote,
+    MoveNote,
 }
 
 impl Kind {
@@ -59,7 +64,24 @@ impl Kind {
             Self::Fetch => input["url"].as_str(),
             Self::CreateSession | Self::ForkSession => input["title"].as_str(),
             Self::SendSession => input["message"].as_str(),
-            Self::Search => input["query"].as_str(),
+            Self::Search | Self::ListNotes => input["query"].as_str(),
+            Self::ReadNote | Self::PatchNote => input["id"].as_str(),
+            Self::WriteNote => match input["action"].as_str() {
+                Some("patch") => return Self::PatchNote.render(input),
+                Some("move") => return Self::MoveNote.render(input),
+                _ => input["title"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| input["id"].as_str()),
+            },
+            Self::MoveNote => {
+                let id = input["id"].as_str()?.trim();
+                let target_id = input["targetId"].as_str()?.trim();
+                if id.is_empty() || target_id.is_empty() {
+                    return None;
+                }
+                return self.render_target(&format!("{id} → {target_id}"), false);
+            }
         };
         let continuation = match self {
             Self::Read => ReadInput::deserialize(input)
@@ -114,6 +136,11 @@ impl Kind {
                 Self::SendSession => {
                     maka_agent_facts::i18n::tool_title::send_message_to_agent(locale)
                 }
+                Self::ListNotes => maka_agent_facts::i18n::tool_title::search_notes(locale),
+                Self::ReadNote => maka_agent_facts::i18n::tool_title::read_note(locale),
+                Self::WriteNote => maka_agent_facts::i18n::tool_title::write_note(locale),
+                Self::PatchNote => maka_agent_facts::i18n::tool_title::patch_note(locale),
+                Self::MoveNote => maka_agent_facts::i18n::tool_title::move_note(locale),
             };
             if continuation {
                 maka_agent_facts::i18n::tool_title::with_target_continued(locale, action, &target)
@@ -121,5 +148,53 @@ impl Kind {
                 maka_agent_facts::i18n::tool_title::with_target(locale, action, &target)
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Kind;
+    use serde_json::json;
+
+    #[test]
+    fn notes_tool_titles_format_targets_and_skip_blank_queries() {
+        assert_eq!(Kind::ListNotes.render(&json!({})), None);
+        assert_eq!(Kind::ListNotes.render(&json!({ "query": "   " })), None);
+        assert_eq!(
+            Kind::ListNotes
+                .render(&json!({ "query": "jemalloc" }))
+                .map(|t| t.fallback),
+            Some("Search notes · jemalloc".to_owned()),
+        );
+        assert_eq!(
+            Kind::ReadNote
+                .render(&json!({ "id": "specs/overview" }))
+                .map(|t| t.fallback),
+            Some("Read note · specs/overview".to_owned()),
+        );
+        assert_eq!(
+            Kind::WriteNote
+                .render(&json!({ "title": "Spec", "content": "# Spec" }))
+                .map(|t| t.fallback),
+            Some("Write note · Spec".to_owned()),
+        );
+        assert_eq!(
+            Kind::WriteNote
+                .render(&json!({ "title": "  ", "id": "specs/bench" }))
+                .map(|t| t.fallback),
+            Some("Write note · specs/bench".to_owned()),
+        );
+        assert_eq!(
+            Kind::WriteNote
+                .render(&json!({ "action": "patch", "id": "specs/a", "oldString": "x", "newString": "y" }))
+                .map(|t| t.fallback),
+            Some("Patch note · specs/a".to_owned()),
+        );
+        assert_eq!(
+            Kind::WriteNote
+                .render(&json!({ "action": "move", "id": "drafts/a", "targetId": "specs/a" }))
+                .map(|t| t.fallback),
+            Some("Move note · drafts/a → specs/a".to_owned()),
+        );
     }
 }

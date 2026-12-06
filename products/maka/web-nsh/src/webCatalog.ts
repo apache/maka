@@ -328,6 +328,9 @@ export function buildWebUiCatalog() {
             kind: 'view',
             contract: 'maka.storage.plugin',
           },
+          'note-list': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/list' },
+          'note-read': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/read' },
+          'note-write': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/write' },
         },
       },
       {

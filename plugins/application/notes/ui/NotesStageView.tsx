@@ -1288,7 +1288,7 @@ export function NotesStageView(props: {
     docSession.markEditorUpdated(JSON.stringify(currentDoc));
   });
 
-  // Live sync Personal Notes edited by Agent tools (NoteEdit / NoteCreate) via Host watch stream
+  // Live sync Personal Notes edited by Agent tools (NoteWrite) via Host watch stream
   const stopHostWatch = store.onWatch((event) => {
     if (event.kind === 'changed') {
       docSession.handlePersonalWatchChanged(event.id, event.revision);
