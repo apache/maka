@@ -94,9 +94,10 @@ pub struct Node {
     pub overrides: Vec<Override>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PackageUse {
+    #[default]
     Host,
     #[serde(rename = "hostEntry")]
     HostEntry(String),

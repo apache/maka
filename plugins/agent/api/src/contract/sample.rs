@@ -88,7 +88,7 @@ pub struct SampleInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<SampleThinking>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u32>,
+    pub max_tokens: Option<std::num::NonZeroU32>,
 }
 
 /// Incremental text chunk emitted as mutation progress while sampling.

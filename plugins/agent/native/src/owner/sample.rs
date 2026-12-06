@@ -184,7 +184,7 @@ impl Owner {
         dispatch: OperationDispatchScope,
         deltas: Arc<DeltaBuffer>,
     ) -> Result<SampleOutput, String> {
-        if input.messages.is_empty() || input.max_tokens == Some(0) {
+        if input.messages.is_empty() {
             return Err("agent_sample_input_invalid".into());
         }
         match input.session_id.as_deref() {
@@ -207,7 +207,7 @@ impl Owner {
                     return Err("agent_sample_cancelled".into());
                 }
 
-                let prepared_result = async {
+                let prepare = async {
                     let (selection, thinking_level, use_least_thinking, session_key) =
                         owner.resolve_sample_model(&scope, &input).await?;
                     let source = crate::model::Source::select(
@@ -242,45 +242,41 @@ impl Owner {
                         .quote(&prepared)
                         .await
                         .map_err(|error| error.to_string())?;
-                    let (execution, accounting_session) = match input.session_id.as_deref() {
-                        Some(session_id) => {
-                            let lease = auxiliary::IdleLease(Some(
-                                owner.auxiliary_lease(&scope, session_id).await.map_err(
-                                    |error| {
-                                        maka_agent_facts::tools::ToolError::from(error).to_string()
-                                    },
-                                )?,
-                            ));
-                            (auxiliary::Execution::Prepared(lease), session_id.to_owned())
-                        }
-                        None => (
-                            auxiliary::Execution::RootOnly,
-                            STATELESS_USAGE_SCOPE.to_owned(),
-                        ),
-                    };
-                    Ok::<_, String>((
-                        source.accepted.binding,
-                        prepared,
-                        language,
-                        quote,
-                        execution,
-                        accounting_session,
-                    ))
-                }
-                .await;
-
-                let (binding, prepared, language, quote, execution, accounting_session) =
-                    match prepared_result {
-                        Ok(value) => value,
-                        Err(error) => {
-                            ticket.complete(Ok(()));
-                            return Err(error);
-                        }
-                    };
+                    Ok::<_, String>((source.accepted.binding, prepared, language, quote))
+                };
+                let prepared_result = tokio::select! {
+                    biased;
+                    _ = scope.cancellation.cancelled() => Err("agent_sample_cancelled".into()),
+                    _ = owner.stop.cancelled() => Err("agent_sample_cancelled".into()),
+                    result = prepare => result,
+                };
+                let (binding, prepared, language, quote) = match prepared_result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        ticket.complete(Ok(()));
+                        return Err(error);
+                    }
+                };
                 if scope.cancellation.is_cancelled() || owner.stop.is_cancelled() {
                     ticket.complete(Ok(()));
                     return Err("agent_sample_cancelled".into());
                 }
+                let (execution, accounting_session) = match input.session_id.as_deref() {
+                    Some(session_id) => match owner.auxiliary_lease(&scope, session_id).await {
+                        Ok(lease) => (
+                            auxiliary::Execution::Prepared(auxiliary::IdleLease(Some(lease))),
+                            session_id.to_owned(),
+                        ),
+                        Err(error) => {
+                            ticket.complete(Ok(()));
+                            return Err(maka_agent_facts::tools::ToolError::from(error).to_string());
+                        }
+                    },
+                    None => (
+                        auxiliary::Execution::RootOnly,
+                        STATELESS_USAGE_SCOPE.to_owned(),
+                    ),
+                };
 
                 let mut prompt =
                     Vec::with_capacity(input.messages.len() + usize::from(input.system.is_some()));
@@ -302,12 +298,14 @@ impl Owner {
                         }),
                     }
                 }
-                let max_output_tokens =
-                    match (input.max_tokens.map(u64::from), prepared.main_output_limit) {
-                        (Some(requested), Some(limit)) => Some(requested.min(limit)),
-                        (Some(requested), None) => Some(requested),
-                        (None, limit) => limit,
-                    };
+                let max_output_tokens = match (
+                    input.max_tokens.map(|n| u64::from(n.get())),
+                    prepared.main_output_limit,
+                ) {
+                    (Some(requested), Some(limit)) => Some(requested.min(limit)),
+                    (Some(requested), None) => Some(requested),
+                    (None, limit) => limit,
+                };
 
                 let cancellation = scope.cancellation.child_token();
                 let _cancel_guard = cancellation.clone().drop_guard();

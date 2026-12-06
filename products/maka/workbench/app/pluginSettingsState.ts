@@ -298,10 +298,11 @@ export function createPluginSettings(
     installingCommunity,
     communityInstance(repo: string, packageId?: string | null) {
       if (packageId) return inventory()?.instances.find((item) => item.package.id === packageId);
-      return inventory()?.instances.find(
-        (item) =>
-          item.path.length === 1 &&
-          item.path[0] === 'community-' + repo.toLowerCase().replace('/', '--'),
+      const baseName = 'community-' + repo.toLowerCase().replace('/', '--');
+      const instances = inventory()?.instances;
+      return (
+        instances?.find((item) => item.path.length === 1 && item.path[0] === baseName) ??
+        instances?.find((item) => item.path.length === 1 && item.path[0].startsWith(baseName + '-'))
       );
     },
     installCommunity(repo: string) {
@@ -404,6 +405,20 @@ export function createPluginSettings(
               !current.instances.some((item) => item.package.id === downloaded.value.package.id)
             ) {
               const baseName = 'community-' + repo.toLowerCase().replace('/', '--');
+              const taken = new Set(
+                current.instances
+                  .filter((item) => item.path.length === 1)
+                  .map((item) => item.path[0]),
+              );
+              const allocateName = (preferred: string) => {
+                let candidate = preferred;
+                let suffix = 2;
+                while (taken.has(candidate)) {
+                  candidate = preferred + '-' + String(suffix++);
+                }
+                taken.add(candidate);
+                return candidate;
+              };
               const source = downloaded.value.source;
               const pkg = downloaded.value.package;
               const entries = downloaded.value.entries;
@@ -418,7 +433,7 @@ export function createPluginSettings(
                 const bindings = await resolveEntryBindings(source, pkg, 'composition');
                 edits.push({
                   kind: 'insert',
-                  name: baseName,
+                  name: allocateName(baseName),
                   package: pkg,
                   usePackage: 'composition',
                   settings: [],
@@ -433,14 +448,14 @@ export function createPluginSettings(
                 if (hasHost) {
                   hostSpecs.push({
                     entryKey: null,
-                    instanceName: baseName,
+                    instanceName: allocateName(baseName),
                     usePackage: 'host',
                   });
                 }
                 for (const entryName of namedHosts) {
                   hostSpecs.push({
                     entryKey: entryName,
-                    instanceName: baseName + '-' + entryName,
+                    instanceName: allocateName(baseName + '-' + entryName),
                     usePackage: { hostEntry: entryName },
                   });
                 }
@@ -465,7 +480,7 @@ export function createPluginSettings(
                   });
                 }
                 if (hasUi) {
-                  const uiName = localHosts.size > 0 ? baseName + '-ui' : baseName;
+                  const uiName = allocateName(localHosts.size > 0 ? baseName + '-ui' : baseName);
                   const bindings = await resolveEntryBindings(
                     source,
                     pkg,
@@ -493,7 +508,7 @@ export function createPluginSettings(
                 const agentSettings = await host.query('management', 'packageSettings', {
                   source,
                   package: agentInstance.package,
-                  usePackage: 'host',
+                  usePackage: agentInstance.usePackage ?? 'host',
                   path: [],
                   changes: [],
                 });
@@ -737,23 +752,50 @@ export function createPluginSettings(
         const all = inventory()?.instances ?? [];
         let related: InstanceId[] | undefined;
         if (instance.path.length === 1) {
-          const isUi = instance.entryKind === 'ui';
-          const siblings = all.filter(
-            (item) =>
-              item.path.length === 1 &&
-              item.package.id === instance.package.id &&
-              !same(item.instance, instance.instance),
-          );
-          const linked = !next
-            ? isUi
-              ? []
-              : siblings.filter((item) => !item.disabled).map((item) => item.instance)
-            : isUi
-              ? siblings
-                  .filter((item) => item.disabled && item.entryKind !== 'ui')
-                  .map((item) => item.instance)
-              : siblings.filter((item) => item.disabled).map((item) => item.instance);
-          if (linked.length > 0) related = linked;
+          const name = instance.path[0];
+          const isUi = instance.usePackage === 'ui';
+          if (name.startsWith('community-')) {
+            const siblings = all.filter(
+              (item) =>
+                item.path.length === 1 &&
+                item.path[0].startsWith('community-') &&
+                item.package.id === instance.package.id &&
+                !same(item.instance, instance.instance),
+            );
+            const linked = !next
+              ? isUi
+                ? []
+                : siblings.filter((item) => !item.disabled).map((item) => item.instance)
+              : isUi
+                ? siblings
+                    .filter((item) => item.disabled && item.usePackage !== 'ui')
+                    .map((item) => item.instance)
+                : siblings.filter((item) => item.disabled).map((item) => item.instance);
+            if (linked.length > 0) related = linked;
+          } else {
+            const pair = !next
+              ? !isUi
+                ? all.find(
+                    (item) =>
+                      item.path.length === 1 &&
+                      item.path[0] === name + '-ui' &&
+                      item.usePackage === 'ui' &&
+                      item.package.id === instance.package.id &&
+                      !item.disabled,
+                  )
+                : undefined
+              : isUi && name.endsWith('-ui')
+                ? all.find(
+                    (item) =>
+                      item.path.length === 1 &&
+                      item.path[0] === name.slice(0, -3) &&
+                      item.usePackage !== 'ui' &&
+                      item.package.id === instance.package.id &&
+                      item.disabled,
+                  )
+                : undefined;
+            if (pair) related = [pair.instance];
+          }
         }
         await settle(
           await operations.mutate('management', 'setEnabled', {

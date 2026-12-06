@@ -24,10 +24,9 @@ use maka_event_log::{StoreError, applications::validate_application};
 use maka_plugin_core::contract::binary_resource_type;
 use maka_plugin_core::deployment::management::{
     DeploymentDocument, DeploymentDocumentChunk, DeploymentDocumentRead, DeploymentInstances,
-    DeploymentRead, DeploymentReplace, InstanceEntryKind, InstanceSetEnabled, ManagedInstance,
-    ManagedInstancesPage, ManagementRejection, ManagementResult, PackageBundleExport,
-    PackageBundleRead, PackageEntries, PackageInstall, PackageInstalled,
-    deployment_manager_contract,
+    DeploymentRead, DeploymentReplace, InstanceSetEnabled, ManagedInstance, ManagedInstancesPage,
+    ManagementRejection, ManagementResult, PackageBundleExport, PackageBundleRead, PackageEntries,
+    PackageInstall, PackageInstalled, deployment_manager_contract,
 };
 use serde::Deserialize;
 
@@ -118,11 +117,7 @@ impl Manager {
                     .find(|package| package.application_ref() == instance.package)
                     .map(|package| package.manifest().presentation())
                     .unwrap_or_default(),
-                entry_kind: match &instance.entry {
-                    Some(maka_plugin_core::plan::InstanceEntry::Host(_)) => InstanceEntryKind::Host,
-                    Some(maka_plugin_core::plan::InstanceEntry::Ui(_)) => InstanceEntryKind::Ui,
-                    None => InstanceEntryKind::Composition,
-                },
+                use_package: instance.use_package.clone(),
                 structural: instance.entry.is_none(),
                 disabled: instance.disabled,
                 parent_disabled: instance

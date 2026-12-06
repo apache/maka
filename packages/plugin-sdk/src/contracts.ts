@@ -48797,7 +48797,7 @@ export const contracts: {
               maxTokens: {
                 type: ['integer', 'null'],
                 format: 'uint32',
-                minimum: 0,
+                minimum: 1,
               },
             },
             additionalProperties: false,
@@ -92040,8 +92040,8 @@ export const contracts: {
                       localizations: {},
                     },
                   },
-                  entryKind: {
-                    $ref: '#/$defs/InstanceEntryKind',
+                  usePackage: {
+                    $ref: '#/$defs/PackageUse',
                     default: 'host',
                   },
                   structural: {
@@ -92121,9 +92121,23 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['displayName', 'description'],
               },
-              InstanceEntryKind: {
-                type: 'string',
-                enum: ['host', 'ui', 'composition'],
+              PackageUse: {
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: ['host', 'ui', 'composition'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      hostEntry: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['hostEntry'],
+                    additionalProperties: false,
+                  },
+                ],
               },
             },
           },

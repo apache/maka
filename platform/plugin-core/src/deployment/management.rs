@@ -19,7 +19,7 @@
 
 //! Same-Root deployment management contracts; metadata never grants access.
 use crate::{
-    composition::{Input, InstanceId},
+    composition::{Input, InstanceId, PackageUse},
     contract::{Contract, Interface, Method, MethodMode, Transport, binary_resource_type},
     deployment::{Deployment, DeploymentRef, RemoteObservation},
     package::PackageRef,
@@ -170,15 +170,6 @@ pub enum DeploymentInstances {
         after: Option<InstanceId>,
     },
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum InstanceEntryKind {
-    #[default]
-    Host,
-    Ui,
-    Composition,
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedInstance {
@@ -188,7 +179,7 @@ pub struct ManagedInstance {
     #[serde(default)]
     pub presentation: crate::package::PackagePresentation,
     #[serde(default)]
-    pub entry_kind: InstanceEntryKind,
+    pub use_package: PackageUse,
     pub structural: bool,
     pub disabled: bool,
     pub parent_disabled: bool,

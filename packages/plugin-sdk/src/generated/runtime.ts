@@ -537,7 +537,6 @@ export type DeploymentInstances =
       source: DeploymentRef;
       after?: InstanceId | null;
     };
-export type InstanceEntryKind = 'host' | 'ui' | 'composition';
 export type SettingKind =
   | 'text'
   | 'number'
@@ -5894,7 +5893,7 @@ export interface ManagedInstance {
   path: string[];
   package: PackageRef;
   presentation?: PackagePresentation;
-  entryKind?: InstanceEntryKind & string;
+  usePackage?: PackageUse & string;
   structural: boolean;
   disabled: boolean;
   parentDisabled: boolean;

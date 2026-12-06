@@ -2879,16 +2879,22 @@ async fn multi_host_package_install_wires_acyclic_dag_and_toggles_atomically() {
                 .unwrap()["instance"]
                 .clone()
         };
-        let find_entry_kind = |name: &str| {
+        let find_use_package = |name: &str| {
             all_instances
                 .iter()
                 .find(|item| item["path"] == json!([name]))
-                .unwrap()["entryKind"]
+                .unwrap()["usePackage"]
                 .clone()
         };
-        assert_eq!(find_entry_kind("community-oa-tools"), json!("host"));
-        assert_eq!(find_entry_kind("community-oa-bridge"), json!("host"));
-        assert_eq!(find_entry_kind("community-oa-ui"), json!("ui"));
+        assert_eq!(
+            find_use_package("community-oa-tools"),
+            json!({"hostEntry": "tools"})
+        );
+        assert_eq!(
+            find_use_package("community-oa-bridge"),
+            json!({"hostEntry": "bridge"})
+        );
+        assert_eq!(find_use_package("community-oa-ui"), json!("ui"));
         let tools_id = find_id("community-oa-tools");
         let bridge_id = find_id("community-oa-bridge");
         let ui_id = find_id("community-oa-ui");
