@@ -129,11 +129,10 @@ pub trait Policy: Send + Sync + 'static {
 #[derive(Clone, Copy)]
 pub struct Invocation<'a> {
     pub scope: &'a Scope,
-    /// Host-verified original native activation, if this call belongs to native
-    /// domain work. This observation does not grant any imported method.
+    /// True only for dispatches originating from an active instance's own
+    /// captured composition bindings inside this deployment.
+    pub internal_caller: bool,
     pub native_origin: Option<&'a Activation>,
-    /// Host-verified capability for this exact captured native method. It has
-    /// no wire representation or public constructor.
     pub selected_native_method: Option<&'a SelectedNativeMethod>,
     pub consumer: &'a Activation,
     pub provider: &'a Activation,
@@ -145,9 +144,9 @@ pub struct Invocation<'a> {
 }
 
 /// The Host derives this caller namespace from the captured active consumer.
-/// A lookup grants no dispatch authority; a found reference requires recovery policy too.
 pub struct IntentLookupInvocation<'a> {
     pub scope: &'a Scope,
+    pub internal_caller: bool,
     pub native_origin: Option<&'a Activation>,
     pub selected_native_method: Option<&'a SelectedNativeMethod>,
     pub consumer: &'a Activation,
@@ -157,9 +156,8 @@ pub struct IntentLookupInvocation<'a> {
 
 pub struct RecoveryInvocation<'a> {
     pub scope: &'a Scope,
+    pub internal_caller: bool,
     pub native_origin: Option<&'a Activation>,
-    /// Host-verified capability for this exact captured native method. It has
-    /// no wire representation or public constructor.
     pub selected_native_method: Option<&'a SelectedNativeMethod>,
     pub consumer: &'a Activation,
     pub reference: &'a RecoveryRef,
@@ -387,6 +385,7 @@ pub struct PreparedMutation {
     invocation: Option<PreparedInvocation>,
 }
 struct PreparedInvocation {
+    internal_caller: bool,
     binding: Binding,
     method: String,
     input: Value,
@@ -560,6 +559,7 @@ pub(super) enum Command {
     },
     Call(Box<Call>),
     LookupIntent {
+        internal_caller: bool,
         consumer: Activation,
         operation: Uuid,
         scope: Scope,
@@ -568,6 +568,7 @@ pub(super) enum Command {
         _bytes: OwnedSemaphorePermit,
     },
     Recover {
+        internal_caller: bool,
         consumer: Activation,
         reference: Box<RecoveryRef>,
         scope: Scope,
@@ -577,6 +578,7 @@ pub(super) enum Command {
     },
 }
 pub(super) struct Call {
+    internal_caller: bool,
     kind: CallKind,
     binding: Binding,
     method: String,
@@ -1193,6 +1195,7 @@ impl Client {
         attachments.check_scope(&scope)?;
         let (reply, result) = oneshot::channel();
         self.dispatch.enqueue(
+            false,
             binding,
             method,
             input,
@@ -1220,6 +1223,7 @@ impl Client {
         let guard = scope.cancellation.clone().drop_guard();
         let (reply, result) = oneshot::channel();
         self.dispatch.enqueue(
+            false,
             binding,
             method,
             input,
@@ -1256,6 +1260,7 @@ impl Client {
             };
             let (reply, result) = oneshot::channel();
             self.dispatch.enqueue(
+                false,
                 binding,
                 method,
                 input,
@@ -1325,6 +1330,7 @@ impl Client {
         }
         let reference = prepared.reference.clone();
         let PreparedInvocation {
+            internal_caller,
             binding,
             method,
             input,
@@ -1367,6 +1373,7 @@ impl Client {
         self.dispatch
             .commands
             .send(Command::Call(Box::new(Call {
+                internal_caller,
                 parent,
                 kind,
                 binding,
@@ -1392,7 +1399,7 @@ impl Client {
         scope: Scope,
     ) -> Result<Option<OperationObservation>> {
         self.dispatch
-            .recover(consumer, reference, scope, None)?
+            .recover(false, consumer, reference, scope, None)?
             .await
             .map_err(|_| "Host deployment is closed".to_string())?
     }
@@ -1448,6 +1455,7 @@ impl Dispatch {
     #[allow(clippy::too_many_arguments)]
     fn enqueue(
         &self,
+        internal_caller: bool,
         binding: Binding,
         method: String,
         input: Value,
@@ -1473,6 +1481,7 @@ impl Dispatch {
         let capture = (kind.operation().is_some() && !attachments.is_empty()).then(Uuid::new_v4);
         self.commands
             .send(Command::Call(Box::new(Call {
+                internal_caller,
                 parent,
                 kind,
                 binding,
@@ -1490,6 +1499,7 @@ impl Dispatch {
     }
     fn lookup_intent(
         &self,
+        internal_caller: bool,
         consumer: Activation,
         operation: Uuid,
         scope: Scope,
@@ -1509,6 +1519,7 @@ impl Dispatch {
         let (reply, result) = oneshot::channel();
         self.commands
             .send(Command::LookupIntent {
+                internal_caller,
                 consumer,
                 operation,
                 scope,
@@ -1521,6 +1532,7 @@ impl Dispatch {
     }
     fn recover(
         &self,
+        internal_caller: bool,
         consumer: Activation,
         reference: RecoveryRef,
         scope: Scope,
@@ -1538,6 +1550,7 @@ impl Dispatch {
         let (reply, result) = oneshot::channel();
         self.commands
             .send(Command::Recover {
+                internal_caller,
                 consumer,
                 reference: Box::new(reference),
                 scope,

@@ -47,7 +47,6 @@ pub(super) struct Metadata {
     pub identities: BTreeMap<String, Uuid>,
     // Observations of the product's publication defaults, never authority grants.
     pub endpoints: BTreeMap<String, maka_host_runtime::application::transport::HostEndpoint>,
-    pub native: Vec<maka_host_runtime::application::transport::NativeGrant>,
 }
 
 /// This CLI's real file, so launching it through a symlink keeps the same baseline.
@@ -142,7 +141,6 @@ pub(super) async fn generate(
                 environment,
                 identities: serde_json::from_value(authored["keys"].clone())?,
                 endpoints: sources.endpoints.clone(),
-                native: sources.native.clone(),
             })?,
         ),
     ]))?;

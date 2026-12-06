@@ -270,6 +270,10 @@ impl Owner {
         let live_tools = mcp
             .for_run(access.clone(), live)
             .map_err(RunError::InvalidInput)?;
+        let live_tools = self
+            .tool_providers
+            .for_run(access.clone(), &self.tools, live_tools)
+            .map_err(RunError::InvalidInput)?;
         let owner = access.owner().map_err(RunError::InvalidInput)?;
         let can_mark_memory = access.spec().automatic_memory_epoch.is_some();
         let live_tools = super::mcp::tools::bind_for_run(owner, access, &self.tools, live_tools)

@@ -155,6 +155,7 @@ const object = (properties) => ({
 const services = Object.fromEntries(
   [
     'agent',
+    'toolProvider',
     'settings',
     'settingsAuthentication',
     'settingsSetup',

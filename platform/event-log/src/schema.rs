@@ -93,6 +93,13 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
         configure: Some(crate::content::register_sql_functions),
         data: Some(crate::applications::migrate_v81::migrate_publish_notes_endpoint),
     },
+    crate::migration::Migration {
+        version: 82,
+        description: "remove retired native grants from persisted launch and baseline",
+        sql: include_str!("../migrations/0082_remove_native_grants.sql"),
+        configure: Some(crate::content::register_sql_functions),
+        data: Some(crate::applications::migrate_v82::migrate_remove_native_grants),
+    },
 ];
 
 pub(crate) fn initialize_connection(

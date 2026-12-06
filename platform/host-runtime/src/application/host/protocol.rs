@@ -18,19 +18,18 @@
  */
 
 use super::super::Result;
-use super::super::transport::{Catalogue, HostEndpoint, NativeGrant};
+use super::super::transport::{Catalogue, HostEndpoint};
 use maka_plugin_core::{composition::InstanceId, deployment::DeploymentRef};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// Persisted trusted-local Host publication and native invocation authority.
+/// Persisted trusted-local Host publication authority.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Configuration {
     PublicHost {
         endpoints: BTreeMap<String, HostEndpoint>,
-        native: Vec<NativeGrant>,
         /// Endpoint names whose method sets follow the product's service contracts.
         /// An absent/empty set leaves every endpoint explicitly caller-owned.
         #[serde(
@@ -45,7 +44,6 @@ impl Configuration {
     pub fn validate(&self) -> Result<()> {
         let Self::PublicHost {
             endpoints,
-            native,
             product_methods,
         } = self;
         if endpoints.is_empty() || endpoints.keys().any(|name| name.is_empty()) {
@@ -59,9 +57,6 @@ impl Configuration {
         }
         for endpoint in endpoints.values() {
             endpoint.validate()?;
-        }
-        for grant in native {
-            grant.validate()?;
         }
         Ok(())
     }

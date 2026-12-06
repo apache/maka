@@ -2356,8 +2356,8 @@ fn output(output: ToolOutput, is_error: bool) -> Result<ToolOutput, ToolError> {
     }
     Ok(output)
 }
-fn operation_output(reply: OperationReply) -> Result<ToolOutput, ToolError> {
-    use maka_plugin_core::operation::OperationOutcome;
+pub(super) fn operation_output(reply: OperationReply) -> Result<ToolOutput, ToolError> {
+    use maka_plugin_core::operation::{OperationOutcome, OperationResult};
     if !matches!(
         &reply.receipt,
         Receipt::Recorded {
@@ -2381,6 +2381,49 @@ fn operation_output(reply: OperationReply) -> Result<ToolOutput, ToolError> {
             message: "Original Cell child cleanup is not confirmed".into(),
             observation: Box::new(reply),
         });
+    }
+    if reply.reference.contract.name == maka_agent_api::tool_provider::CONTRACT_NAME
+        && reply.reference.contract.version == 1
+        && reply.reference.method == "callTool"
+    {
+        return match reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                ..
+            } => {
+                let out: maka_agent_api::tool_provider::CallToolOutput =
+                    serde_json::from_value(value).map_err(|error| {
+                        ToolError::Failed(format!("invalid plugin tool output: {error}"))
+                    })?;
+                if out.is_error {
+                    let message = out
+                        .content
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| out.content.to_string());
+                    Err(ToolError::Failed(message))
+                } else {
+                    Ok(ToolOutput::Json(out.content))
+                }
+            }
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Failure { diagnostic },
+                    },
+                ..
+            } => Err(ToolError::Failed(diagnostic)),
+            Receipt::Recorded {
+                outcome: OperationOutcome::NotExecuted { .. },
+                ..
+            } => Err(ToolError::Failed(
+                "plugin tool call was not executed".into(),
+            )),
+            _ => unreachable!("outcome verified above"),
+        };
     }
     Ok(ToolOutput::Operation(Box::new(reply)))
 }

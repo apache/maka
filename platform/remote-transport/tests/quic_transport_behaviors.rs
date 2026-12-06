@@ -106,7 +106,6 @@ async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
         endpoints: serde_json::from_value(json!({
             "hostLogs":{"consumer":[consumer],"import":"hostLogs","grant":{"methods":["read","watch"],"recovery":false}}
         })).unwrap(),
-        native: Default::default(),
         product_methods: Default::default(),
     };
     store

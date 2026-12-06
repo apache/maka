@@ -260,11 +260,7 @@ impl Host {
                 execution.check().await.map_err(|e| e.to_string())?;
             }
             configuration.validate()?;
-            let Configuration::PublicHost {
-                endpoints,
-                native: grants,
-                ..
-            } = &configuration;
+            let Configuration::PublicHost { endpoints, .. } = &configuration;
             let root = store.owned_root().map_err(|error| error.to_string())?;
             let source = loaded.source().reference.clone();
             let access_grant = publication_grant(&source, &configuration)?;
@@ -298,7 +294,7 @@ impl Host {
                 .root_router
                 .as_ref()
                 .and_then(|router| router.ingress_grant());
-            let policy = Arc::new(PeerPolicy::with_native_grants(grants.clone())?);
+            let policy = Arc::new(PeerPolicy::default());
             application_owner = Some(Application::start_loaded(
                 store.clone(),
                 loaded,
@@ -460,8 +456,6 @@ impl Host {
                 return Err(error.to_string());
             }
         }
-        let Configuration::PublicHost { native, .. } = &configuration;
-        self.policy.replace_native_grants(native.clone());
         *self.configuration.lock().unwrap() = configuration;
         *self.access_grant.lock().unwrap() = access_grant;
         Ok(())

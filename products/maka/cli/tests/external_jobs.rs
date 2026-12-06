@@ -1345,9 +1345,7 @@ async fn composed_acp_setup_checks_a_provider_without_exposing_state_root()
         .args(["application", "serve", "--root"])
         .arg(&sandbox.root)
         .args(["--deployment", &deployment, "--endpoints"])
-        .arg(source.join("endpoints.json"))
-        .arg("--native")
-        .arg(source.join("native-grants.json"));
+        .arg(source.join("endpoints.json"));
     let mut host = Host::spawn_service(serve)?;
     let result = phase("composed ACP setup", async {
         let (mut anchor, address) = host.ready().await?;

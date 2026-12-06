@@ -92,6 +92,7 @@ mod symbols;
 mod system_permission;
 mod title;
 mod todo;
+mod tool_providers;
 mod work;
 pub(crate) mod worker_progress;
 mod workspace_change;
@@ -295,6 +296,7 @@ pub(crate) struct Owner {
     >,
     mcp: crate::mcp::Servers,
     mcp_projects: Arc<crate::mcp::Projects>,
+    tool_providers: tool_providers::Registry,
     tool_basis: Arc<Vec<crate::tools::SelectedTool>>,
     editing_tools: Vec<(String, maka_agent_facts::execution::EditingTools)>,
     skills: Option<skills::Library>,
@@ -624,7 +626,7 @@ impl Owner {
         };
         let mcp_registrations = std::mem::take(&mut mcp.registrations);
         internal_bindings.append(&mut mcp.bindings);
-        let internal_tools: Vec<_> = additional
+        let mut internal_tools: Vec<_> = additional
             .iter()
             .chain(mcp_registrations.iter())
             .map(|tool| tool.definition.clone())
@@ -653,7 +655,7 @@ impl Owner {
             Ok(catalog)
         });
         let crate::tools::Catalog {
-            tools,
+            mut tools,
             prepared: tool_catalog,
             basis: tool_basis,
             editing: editing_tools,
@@ -689,6 +691,10 @@ impl Owner {
                 stop.clone(),
             )),
         };
+        let (tool_providers, plugin_tool_definitions, mut plugin_tool_bindings) =
+            tool_providers::load(&context.services(), &mut tools).await;
+        internal_tools.extend(plugin_tool_definitions);
+        internal_bindings.append(&mut plugin_tool_bindings);
         let mcp_projects = Arc::new(crate::mcp::Projects::new(
             crate::mcp::Catalog {
                 revision: None,
@@ -775,6 +781,7 @@ impl Owner {
             selection_cache: std::sync::Mutex::new(Vec::new()),
             mcp,
             mcp_projects,
+            tool_providers,
             tool_basis: Arc::new(tool_basis),
             editing_tools,
             skills,

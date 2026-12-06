@@ -24,7 +24,7 @@ use maka_host_runtime::{
     application::{
         NativeRegistry,
         host::{Configuration, Host, LifecycleMode, Options},
-        transport::{HostEndpoint, NativeGrant},
+        transport::HostEndpoint,
     },
 };
 use serde_json::json;
@@ -41,9 +41,6 @@ pub(crate) struct Serve {
     /// Public endpoint selections and their explicit method grants in JSON.
     #[arg(long, value_name = "FILE")]
     endpoints: PathBuf,
-    /// Explicit grants for native background calls in JSON.
-    #[arg(long, value_name = "FILE")]
-    native: Option<PathBuf>,
 }
 pub(super) fn native(
     catalog: Arc<maka_product_native::catalog::Catalog>,
@@ -72,12 +69,6 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
     eprintln!("Host diagnostics: {}", logs.path().display());
     crate::logging::capture(logs.open_capture()?)?;
     let endpoints: BTreeMap<String, HostEndpoint> = super::read_json(&args.endpoints)?;
-    let grants: Vec<NativeGrant> = args
-        .native
-        .as_deref()
-        .map(super::read_json)
-        .transpose()?
-        .unwrap_or_default();
     let store = Arc::new(
         maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
             .await?,
@@ -111,7 +102,6 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
                 Some(maka_host_js::factory(Default::default())),
                 Configuration::PublicHost {
                     endpoints,
-                    native: grants,
                     product_methods: Default::default(),
                 },
                 Options {
