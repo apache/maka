@@ -17,16 +17,22 @@
  * under the License.
  */
 
+//! Unified single-binary black-box harness for `maka-cli`.
+//!
+//! Consolidates the CLI integration, reopen, external-job, and seeded micro-chaos suites
+//! into one Cargo test target so post-merge CI links the heavy workspace graph once instead
+//! of six separate times.
+
 use std::path::PathBuf;
 
 // Nextest remaps these paths when replaying an archived build.
-fn maka_executable() -> PathBuf {
+pub(crate) fn maka_executable() -> PathBuf {
     std::env::var_os("CARGO_BIN_EXE_maka")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_maka")))
 }
 
-fn executable_tempdir() -> tempfile::TempDir {
+pub(crate) fn executable_tempdir() -> tempfile::TempDir {
     let executable = maka_executable();
     tempfile::tempdir_in(
         executable
@@ -36,12 +42,13 @@ fn executable_tempdir() -> tempfile::TempDir {
     .expect("create fixture on the same filesystem as the actual Maka executable")
 }
 
-mod candidate;
-
-#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "../support/host.rs"]
-mod host_support;
+pub(crate) mod host_support;
+
+#[cfg(unix)]
+mod activation;
+mod candidate;
 mod initialize;
 #[cfg(target_os = "linux")]
 mod network_sandbox;
@@ -49,10 +56,22 @@ mod network_sandbox;
 mod peer_access;
 #[cfg(unix)]
 mod remote_transport;
-
-#[cfg(unix)]
-mod activation;
 mod run;
 mod sandbox;
 mod startup;
 mod terminal_shell;
+
+#[cfg(unix)]
+#[path = "../codemode_reopen.rs"]
+mod codemode_reopen;
+#[path = "../external_jobs.rs"]
+mod external_jobs;
+#[cfg(unix)]
+#[path = "../journal_recovery.rs"]
+mod journal_recovery;
+#[cfg(unix)]
+#[path = "../mainline_reopen.rs"]
+mod mainline_reopen;
+#[cfg(unix)]
+#[path = "../producer_reopen.rs"]
+mod producer_reopen;
