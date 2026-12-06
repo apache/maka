@@ -395,6 +395,13 @@ export function executor(
       await node(['scripts/asf-license-headers.mjs', 'check']);
       await check('migrations');
       await check('i18n');
+      await check('oracles');
+      await check('comments');
+      await node([
+        '--test',
+        'scripts/ci.test.mjs',
+        ...globSync(['scripts/ci/*.test.mjs'], { cwd: root }).sort(),
+      ]);
     } else if (id === 'tooling-tests') {
       await node([
         '--test',
@@ -418,6 +425,10 @@ export function executor(
       await node(['scripts/rust/migration-lock.mjs', 'check']);
     } else if (id === 'i18n') {
       await node(['scripts/i18n/check.mjs']);
+    } else if (id === 'oracles') {
+      await node(['scripts/ci/oracle-guard.mjs', 'check']);
+    } else if (id === 'comments') {
+      await node(['scripts/ci/comment-hygiene.mjs', 'check']);
     } else {
       throw new Error(`Unknown check: ${id}`);
     }
@@ -577,7 +588,15 @@ export function executor(
 
   async function verify(id, filter, extra = []) {
     if (id === 'tooling') {
-      for (const name of ['format', 'tooling-tests', 'licenses', 'migrations', 'i18n'])
+      for (const name of [
+        'format',
+        'tooling-tests',
+        'licenses',
+        'migrations',
+        'i18n',
+        'oracles',
+        'comments',
+      ])
         await check(name);
     } else if (id === 'windows-ci') {
       await node(['--test', 'scripts/ci.test.mjs']);

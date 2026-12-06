@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "overrideEnv": "MAKA_ALLOW_ORACLE_CHANGE",
+  "overrideLabel": "oracle-change",
+  "protectedPaths": [
+    "oracles/manifest.json",
+    "scripts/rust/migrations.lock.json",
+    "scripts/ci.mjs",
+    "scripts/ci/oracle-guard.mjs",
+    "scripts/ci/comment-hygiene.mjs",
+    "scripts/ci/run.mjs",
+    "scripts/ci/suites.mjs",
+    ".asf.yaml",
+    ".github/workflows/pr.yml",
+    ".github/workflows/ci.yml",
+    "tools/mock-ai/src/watchdog.rs",
+    "tools/mock-ai/src/proxy.rs",
+    "products/maka/cli/Cargo.toml",
+    "products/maka/cli/tests/upgrade_compat.rs",
+    "products/maka/cli/tests/mainline_reopen.rs"
+  ]
+}
