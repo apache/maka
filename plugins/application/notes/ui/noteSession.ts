@@ -132,13 +132,15 @@ export function createDraftVault(): DraftVault {
     if (existing && (upToVersion === undefined || existing.editVersion <= upToVersion)) {
       drafts.delete(docKey);
     }
-    // Forward versioned save-completion clears if the draft moved before the reply landed.
+    // Forward only the exact pre-move editVersion across a migration hop so reusing
+    // an old note ID with a newer editVersion never clears the archived note's draft.
     if (upToVersion !== undefined) {
       let curKey = docKey;
       const visited = new Set<string>([curKey]);
       while (true) {
         const hop = migratedTo.get(curKey);
-        if (!hop || hop.editVersion > upToVersion || visited.has(hop.targetKey)) break;
+        if (!hop || hop.editVersion !== upToVersion || visited.has(hop.targetKey)) break;
+        migratedTo.delete(curKey);
         visited.add(hop.targetKey);
         curKey = hop.targetKey;
         const moved = drafts.get(curKey);

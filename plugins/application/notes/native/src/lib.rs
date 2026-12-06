@@ -646,8 +646,8 @@ impl NotesStore {
                     .note
                     .ok_or_else(|| format!("notes_not_found: {src_clone}"));
             }
-            let content = fs::read_to_string(&src_path)
-                .map_err(|e| format!("notes_read_failed: {e}"))?;
+            let content =
+                fs::read_to_string(&src_path).map_err(|e| format!("notes_read_failed: {e}"))?;
             let meta = fs::metadata(&src_path).map_err(|e| format!("notes_stat_failed: {e}"))?;
             let dst_path = note_path(&dir, &dst_clone);
             if dst_path.exists() {
