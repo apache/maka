@@ -323,6 +323,61 @@ pub(super) async fn agent_call(
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_publishes_a_final_reply_and_finishes_in_one_step() -> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let base = rig.directory.path().to_path_buf();
+    let mut provider = MockAiBuilder::new().interactive(1).start().await?;
+    let boot = bootstrap_with(&base, provider.base_url(), |config| {
+        config["bot"] = json!(true);
+        config["scheduledTasks"] = json!(true);
+        config["toolDiscovery"] = json!(true);
+    })
+    .await?;
+    let mut observed = provider.take_interactive_rx().unwrap();
+    let result: Result<TestResult<()>, _> = tokio::time::timeout(Duration::from_secs(60), async {
+        attach(&mut rig, &boot).await?;
+        let client = rig.client.as_ref().unwrap();
+        let catalog = call(client, "settings", "connections", json!({"kind":"start"})).await?;
+        let connection = call(client, "settings", "create", json!({
+            "expectedCatalogRevision":catalog["revision"],
+            "connection":{"slug":"bot-reply","name":"Bot reply fixture",
+                "provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"ollama"},
+                "configuration":{"baseUrl":boot.base_url},"enabled":true,"enabledModelIds":["llama3.2"],
+                "modelOverrides":{"llama3.2":{"codeMode":false,"apiProtocol":"openai-chat-completions"}}}
+        })).await?;
+        assert_eq!(connection["kind"], "committed", "{connection}");
+        let backend = json!({"kind":"model","connectionId":connection["connection"]["connectionId"],"modelId":"llama3.2"});
+        let bot = call(client, "agent", "openBot", json!({})).await?;
+        let bot_id = bot["sessionId"].as_str().ok_or("Bot Session missing")?;
+        let sent = call(client, "agent", "send", json!({
+            "sessionId":bot_id,"message":"Reply with hello and finish.","backend":backend
+        })).await?;
+        assert_eq!(sent["kind"], "queued", "{sent}");
+        let respond = observed.recv().await.ok_or("Bot request missing")?;
+        assert!(has_tool(respond.body(), "sleep"));
+        respond.send_plan(tool_response("sleep", json!({
+            "reply":{"messageId":"final","messages":[{"text":"Hello."}]}
+        })));
+        quiescent_message(client, bot_id, &sent["messageId"]).await?;
+        assert!(
+            observed.try_recv().is_err(),
+            "sleep with a reply should finish without another model request"
+        );
+
+        let outbox = call(client, "agent", "botOutbox", json!({"sessionId":bot_id})).await?;
+        assert_eq!(outbox["through"], 1, "{outbox}");
+        assert_eq!(outbox["messages"][0]["text"], "Hello.", "{outbox}");
+        Ok(())
+    })
+    .await;
+    provider.shutdown().await;
+    let errors = tokio::time::timeout(Duration::from_secs(30), rig.finish()).await?;
+    result??;
+    assert!(errors.is_empty(), "cleanup: {errors:?}");
+    Ok(())
+}
+
 pub(super) fn has_tool(request: &Value, name: &str) -> bool {
     request["tools"]
         .as_array()
