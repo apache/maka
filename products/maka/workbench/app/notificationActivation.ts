@@ -53,9 +53,23 @@ export function isKnownBotSession(
   botHead?: { readonly sessionId?: string | null; readonly isBot?: boolean } | null,
 ): boolean {
   return (
-    sessionId === botSessionId ||
+    Boolean(botSessionId && sessionId === botSessionId) ||
     Boolean(botHead?.isBot && botHead.sessionId && botHead.sessionId === sessionId)
   );
+}
+
+/** Resolves a session's display title from local metadata, prioritizing Bot over untitled fallback. */
+export function resolveKnownSessionTitle(
+  sessionId: string,
+  sources: Omit<KnownSessionSources, 'openSessionId'>,
+  labels: { readonly botTitle: string; readonly untitledTitle: string },
+): string | null {
+  const known = findKnownSession(sessionId, sources.catalogs);
+  if (known?.title) return known.title;
+  if (isKnownBotSession(sessionId, sources.botSessionId, sources.botHead)) {
+    return labels.botTitle;
+  }
+  return known ? labels.untitledTitle : null;
 }
 
 /** Resolves a session's kind from local metadata when available, avoiding an observe RPC. */
@@ -132,6 +146,11 @@ export function createNotificationPressCoordinator(options: {
         return Promise.resolve();
       }
 
+      if (disposed || generation !== current) {
+        void opening.catch(() => {});
+        return Promise.resolve();
+      }
+
       if (timeoutMs > 0) {
         activeTimer = setTimeout(focusOnce, timeoutMs);
       }
@@ -173,54 +192,67 @@ export function createNotificationOpenController<Surface>(options: {
   let generation = 0;
   let pending: PendingRequest | null = null;
 
-  const clearPending = () => {
+  const clearPending = (notify = true) => {
     if (!pending) return;
     const stale = pending;
     pending = null;
-    options.onPendingChange?.(false);
+    if (notify) options.onPendingChange?.(false);
     stale.resolve(false);
   };
 
   const execute = (id: string, surface: Surface, request: number): Promise<boolean> => {
     let opening: Promise<boolean> | null = null;
-    const immediate = options.withLeaveGuard(() => {
-      if (!options.isAlive() || request !== generation) return;
-      let promise: Promise<boolean>;
-      try {
-        promise = options.openSession(surface, id);
-      } catch (reason) {
-        if (options.isAlive() && request === generation) options.onError(reason);
-        opening = Promise.resolve(false);
-        return;
-      }
-      opening = promise
-        .then((opened) => {
-          if (opened && options.isAlive() && request === generation) {
-            options.onOpened(id);
-            return true;
-          }
-          return false;
-        })
-        .catch((reason) => {
-          if (options.isAlive() && request === generation) {
-            options.onError(reason);
-          }
-          return false;
-        });
-    });
+    let immediate = false;
+    try {
+      immediate = options.withLeaveGuard(() => {
+        if (!options.isAlive() || request !== generation) return;
+        let promise: Promise<boolean>;
+        try {
+          promise = options.openSession(surface, id);
+        } catch (reason) {
+          if (options.isAlive() && request === generation) options.onError(reason);
+          opening = Promise.resolve(false);
+          return;
+        }
+        opening = promise
+          .then((opened) => {
+            if (opened && options.isAlive() && request === generation) {
+              options.onOpened(id);
+              return true;
+            }
+            return false;
+          })
+          .catch((reason) => {
+            if (options.isAlive() && request === generation) {
+              options.onError(reason);
+            }
+            return false;
+          });
+      });
+    } catch (reason) {
+      if (options.isAlive() && request === generation) options.onError(reason);
+      return Promise.resolve(false);
+    }
     return immediate && opening ? opening : Promise.resolve(false);
   };
 
   return {
     open(id: string): Promise<boolean> {
       const request = ++generation;
-      clearPending();
-      if (!options.isAlive()) return Promise.resolve(false);
+      if (!options.isAlive()) {
+        clearPending(true);
+        return Promise.resolve(false);
+      }
       const surface = options.readySurface();
-      if (surface !== null) return execute(id, surface, request);
+      if (surface !== null) {
+        clearPending(true);
+        return execute(id, surface, request);
+      }
+      const hadPending = pending !== null;
+      clearPending(false);
       return new Promise<boolean>((resolve) => {
         pending = { id, request, resolve };
-        options.onPendingChange?.(true);
+        if (!hadPending) options.onPendingChange?.(true);
       });
     },
     flush(): void {

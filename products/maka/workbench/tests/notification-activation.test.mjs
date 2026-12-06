@@ -23,7 +23,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   createNotificationOpenController,
   createNotificationPressCoordinator,
+  isKnownBotSession,
   resolveKnownSessionKind,
+  resolveKnownSessionTitle,
   resolveSessionWindowTitle,
 } from '../app/notificationActivation.ts';
 
@@ -106,6 +108,48 @@ test('notification press focuses via bounded timeout when open hangs and never d
   coordinator.dispose();
 });
 
+test('re-entrant dispose or press inside options.open leaves no orphan timer or duplicate focus', async () => {
+  let focusAfterDispose = 0;
+  let coordinatorA;
+  coordinatorA = createNotificationPressCoordinator({
+    open() {
+      coordinatorA.dispose();
+      return Promise.reject(new Error('ignored after dispose'));
+    },
+    focus() {
+      focusAfterDispose += 1;
+    },
+    timeoutMs: 20,
+  });
+  await coordinatorA.press('a');
+  await delay(40);
+  assert.equal(focusAfterDispose, 0);
+
+  let focusEvents = 0;
+  const openB = deferred();
+  let coordinatorB;
+  coordinatorB = createNotificationPressCoordinator({
+    open(id) {
+      if (id === 'a') {
+        void coordinatorB.press('b');
+        return Promise.reject(new Error('superseded'));
+      }
+      return openB.promise;
+    },
+    focus() {
+      focusEvents += 1;
+    },
+    timeoutMs: 25,
+  });
+  await coordinatorB.press('a');
+  assert.equal(focusEvents, 0);
+  openB.resolve(true);
+  await Promise.resolve();
+  await delay(45);
+  assert.equal(focusEvents, 1);
+  coordinatorB.dispose();
+});
+
 test('rapid notification clicks suppress stale focus and stale open completion', async () => {
   const events = [];
   const openA = deferred();
@@ -158,11 +202,11 @@ test('rapid notification clicks suppress stale focus and stale open completion',
   controller.dispose();
 });
 
-test('queued notification during reload keeps only latest click and focuses after flush', async () => {
+test('queued notification during reload keeps only latest click without pending jitter and focuses after flush', async () => {
   let ready = false;
   const opened = [];
   const focused = [];
-  let pendingFlag = false;
+  const pendingTransitions = [];
 
   const controller = createNotificationOpenController({
     isAlive: () => true,
@@ -178,7 +222,7 @@ test('queued notification during reload keeps only latest click and focuses afte
     onOpened() {},
     onError() {},
     onPendingChange: (pending) => {
-      pendingFlag = pending;
+      pendingTransitions.push(pending);
     },
   });
 
@@ -189,19 +233,45 @@ test('queued notification during reload keeps only latest click and focuses afte
   });
 
   const p1 = coordinator.press('old');
-  assert.equal(pendingFlag, true);
+  assert.deepEqual(pendingTransitions, [true]);
   const p2 = coordinator.press('new');
   await p1;
+  // Replacing pending request during reload must not jitter false -> true.
+  assert.deepEqual(pendingTransitions, [true]);
   assert.deepEqual(focused, []);
 
   ready = true;
   controller.flush();
   await p2;
-  assert.equal(pendingFlag, false);
+  assert.deepEqual(pendingTransitions, [true, false]);
   assert.deepEqual(opened, ['new']);
   assert.deepEqual(focused, ['focus']);
 
   coordinator.dispose();
+  controller.dispose();
+});
+
+test('synchronous throw in withLeaveGuard during flush is caught, reported, and resolves pending open', async () => {
+  let ready = false;
+  const errors = [];
+  const controller = createNotificationOpenController({
+    isAlive: () => true,
+    readySurface: () => (ready ? 'surface' : null),
+    withLeaveGuard() {
+      throw new Error('guard boom');
+    },
+    openSession: async () => true,
+    onOpened() {},
+    onError(reason) {
+      errors.push(reason instanceof Error ? reason.message : String(reason));
+    },
+  });
+
+  const opening = controller.open('s1');
+  ready = true;
+  assert.doesNotThrow(() => controller.flush());
+  assert.equal(await opening, false);
+  assert.deepEqual(errors, ['guard boom']);
   controller.dispose();
 });
 
@@ -286,6 +356,28 @@ test('resolveKnownSessionKind hits local catalogs, bot metadata, and open sessio
   assert.equal(resolveKnownSessionKind('bot-head-2', sources), 'agent');
   assert.equal(resolveKnownSessionKind('open-3', sources), 'agent');
   assert.equal(resolveKnownSessionKind('unknown-id', sources), null);
+  assert.equal(isKnownBotSession('', '', null), false);
+});
+
+test('resolveKnownSessionTitle prioritizes non-empty title, then Bot fallback, then untitled fallback', () => {
+  const labels = { botTitle: 'Maka Bot', untitledTitle: 'Untitled conversation' };
+  const sources = {
+    catalogs: [
+      [
+        { id: 'bot-named', kind: 'agent', title: 'Custom Bot' },
+        { id: 'bot-empty', kind: 'agent', title: '' },
+        { id: 'chat-empty', kind: 'agent', title: '' },
+      ],
+    ],
+    botSessionId: 'bot-empty',
+    botHead: { sessionId: 'bot-unlisted', isBot: true },
+  };
+
+  assert.equal(resolveKnownSessionTitle('bot-named', sources, labels), 'Custom Bot');
+  assert.equal(resolveKnownSessionTitle('bot-empty', sources, labels), 'Maka Bot');
+  assert.equal(resolveKnownSessionTitle('bot-unlisted', sources, labels), 'Maka Bot');
+  assert.equal(resolveKnownSessionTitle('chat-empty', sources, labels), 'Untitled conversation');
+  assert.equal(resolveKnownSessionTitle('unknown', sources, labels), null);
 });
 
 test('resolveSessionWindowTitle preserves known title during conversation switch without affecting empty state', () => {

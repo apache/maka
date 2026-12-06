@@ -19,7 +19,13 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createUsageLimitsSubscription, invalidateUsageLimits } from '../app/usageLimitsReading.ts';
+import { setImmediate } from 'node:timers/promises';
+import {
+  createUsageLimitsSubscription,
+  invalidateExternalUsageLimits,
+  invalidateUsageLimits,
+  watchUsageLimits,
+} from '../app/usageLimitsReading.ts';
 
 function deferred() {
   let resolve;
@@ -47,15 +53,21 @@ function makeConnectionTarget(connectionId, revision = 1, sourceName = connectio
   };
 }
 
-test('same target background -> active keeps last observation snapshot and updates when fresh data arrives', async () => {
+test('same target background -> active after natural expiry and cache eviction retains snapshot until fresh data arrives', async (t) => {
+  let now = 1_000_000;
+  t.mock.method(Date, 'now', () => now);
+
   const firstFetch = deferred();
   const secondFetch = deferred();
-  let calls = 0;
+  const otherFetch = deferred();
+  let connACalls = 0;
   const host = {
-    query(_endpoint, method) {
+    query(_endpoint, method, input) {
+      if (method === 'externalUsageLimits') return otherFetch.promise;
       assert.equal(method, 'connectionUsageLimits');
-      calls += 1;
-      return calls === 1 ? firstFetch.promise : secondFetch.promise;
+      assert.equal(input.connectionId, 'conn-a');
+      connACalls += 1;
+      return connACalls === 1 ? firstFetch.promise : secondFetch.promise;
     },
   };
 
@@ -70,21 +82,19 @@ test('same target background -> active keeps last observation snapshot and updat
   await firstFetch.promise;
   await Promise.resolve();
   assert.equal(published.length, 2);
-  assert.equal(published.at(-1)?.reading.result.kind, 'ready');
   assert.equal(published.at(-1)?.reading.result.limits[0].usedPercent, 25);
 
-  // Window goes inactive: subscription detaches while keeping the last rendered snapshot.
+  // Window goes inactive, >60s passes so cache expires naturally, and another target evicts it.
   sub.sync(target, false);
-  assert.equal(published.length, 2);
+  now += 61_000;
+  const stopOther = watchUsageLimits(host, { kind: 'external', runtime: 'codex' }, () => {});
+  stopOther();
 
-  // Even if cache entry was invalidated while inactive (forcing a fresh fetch on resume),
-  // returning to active for the same target must not flash null before new data arrives.
-  invalidateUsageLimits(host, target);
+  // Returning to active for the same target must keep the last snapshot while refetching.
   sub.sync(target, true);
-  assert.equal(published.length, 2, 'must not emit null when resuming same target');
-  assert.equal(calls, 2);
+  assert.equal(published.length, 2, 'natural expiry resume must not flash null');
+  assert.equal(connACalls, 2);
 
-  // Fresh observation overwrites smoothly once fetched.
   secondFetch.resolve(readyResult(40));
   await secondFetch.promise;
   await Promise.resolve();
@@ -122,6 +132,145 @@ test('same target background -> active with warm cache never emits null', async 
     'warm-cache resume must not emit null',
   );
   assert.equal(published.at(-1)?.reading.result.limits[0].usedPercent, 10);
+
+  sub.dispose();
+});
+
+test('explicit invalidateUsageLimits while inactive clears snapshot immediately on foreground resume', async (t) => {
+  const firstUsage = deferred();
+  const secondUsage = deferred();
+  let usageCalls = 0;
+  const host = {
+    async query(_endpoint, method, input) {
+      if (method === 'connection') {
+        return {
+          kind: 'ready',
+          enabled: true,
+          name: usageCalls === 0 ? 'Old Account' : 'New Account',
+          target: { connectionId: input.connectionId, revision: usageCalls + 1 },
+        };
+      }
+      assert.equal(method, 'connectionUsageLimits');
+      usageCalls += 1;
+      return usageCalls === 1 ? firstUsage.promise : secondUsage.promise;
+    },
+  };
+
+  const published = [];
+  const sub = createUsageLimitsSubscription(host, (obs) => published.push(obs));
+  t.after(() => sub.dispose());
+  // Target without basis/revision (as used by ComposerUsageLimits).
+  const target = { kind: 'connection', connectionId: 'oauth-conn' };
+
+  sub.sync(target, true);
+  await setImmediate();
+  firstUsage.resolve(readyResult(80));
+  await setImmediate();
+  assert.equal(published.at(-1)?.sourceName, 'Old Account');
+  assert.equal(published.at(-1)?.reading.result.limits[0].usedPercent, 80);
+
+  // Window goes inactive; OAuth account switches or logs out via invalidateUsageLimits.
+  sub.sync(target, false);
+  invalidateUsageLimits(host, target);
+
+  // Resuming active MUST immediately emit null instead of showing old account limits.
+  sub.sync(target, true);
+  assert.equal(published.at(-1), null);
+
+  await setImmediate();
+  secondUsage.resolve(readyResult(12));
+  await setImmediate();
+  assert.equal(published.at(-1)?.sourceName, 'New Account');
+  assert.equal(published.at(-1)?.reading.result.limits[0].usedPercent, 12);
+
+  // Subsequent ordinary background -> active resume keeps new account snapshot.
+  const beforeOrdinaryResume = published.length;
+  sub.sync(target, false);
+  sub.sync(target, true);
+  assert.equal(
+    published.slice(beforeOrdinaryResume).some((obs) => obs === null),
+    false,
+  );
+});
+
+test('explicit invalidateExternalUsageLimits while inactive clears snapshot even after cache eviction', async (t) => {
+  let now = 2_000_000;
+  t.mock.method(Date, 'now', () => now);
+
+  const firstFetch = deferred();
+  const secondFetch = deferred();
+  const otherFetch = deferred();
+  let codexCalls = 0;
+  const host = {
+    query(_endpoint, _method, input) {
+      if (input.runtime === 'claude') return otherFetch.promise;
+      codexCalls += 1;
+      return codexCalls === 1 ? firstFetch.promise : secondFetch.promise;
+    },
+  };
+
+  const published = [];
+  const sub = createUsageLimitsSubscription(host, (obs) => published.push(obs));
+  const target = { kind: 'external', runtime: 'codex' };
+
+  sub.sync(target, true);
+  firstFetch.resolve(readyResult(55));
+  await firstFetch.promise;
+  await Promise.resolve();
+  assert.equal(published.at(-1)?.reading.result.limits[0].usedPercent, 55);
+
+  // Inactive + natural eviction + explicit external invalidation.
+  sub.sync(target, false);
+  now += 61_000;
+  const stopOther = watchUsageLimits(host, { kind: 'external', runtime: 'claude' }, () => {});
+  stopOther();
+  invalidateExternalUsageLimits(host);
+
+  sub.sync(target, true);
+  assert.equal(published.at(-1), null);
+
+  secondFetch.resolve(readyResult(5));
+  await secondFetch.promise;
+  await Promise.resolve();
+  assert.equal(published.at(-1)?.reading.result.limits[0].usedPercent, 5);
+
+  sub.dispose();
+});
+
+test('foreground invalidateUsageLimits updates epoch so next background -> active does not flash null', async () => {
+  const firstFetch = deferred();
+  const secondFetch = deferred();
+  let calls = 0;
+  const host = {
+    query() {
+      calls += 1;
+      return calls === 1 ? firstFetch.promise : secondFetch.promise;
+    },
+  };
+
+  const published = [];
+  const sub = createUsageLimitsSubscription(host, (obs) => published.push(obs));
+  const target = { kind: 'external', runtime: 'codex' };
+
+  sub.sync(target, true);
+  firstFetch.resolve(readyResult(20));
+  await firstFetch.promise;
+  await Promise.resolve();
+
+  invalidateUsageLimits(host, target);
+  assert.equal(published.at(-1), null);
+  secondFetch.resolve(readyResult(35));
+  await secondFetch.promise;
+  await Promise.resolve();
+  assert.equal(published.at(-1)?.reading.result.limits[0].usedPercent, 35);
+
+  const beforePause = published.length;
+  sub.sync(target, false);
+  sub.sync(target, true);
+  assert.equal(
+    published.slice(beforePause).some((obs) => obs === null),
+    false,
+  );
 
   sub.dispose();
 });
@@ -174,4 +323,23 @@ test('switching target key, bumping revision, or clearing target immediately res
   assert.equal(published.at(-1)?.reading.result.limits[0].usedPercent, 15);
 
   sub.dispose();
+});
+
+test('dispose prevents subsequent sync calls from re-attaching or publishing', async () => {
+  let queryCalls = 0;
+  const host = {
+    query() {
+      queryCalls += 1;
+      return Promise.resolve(readyResult(50));
+    },
+  };
+
+  const published = [];
+  const sub = createUsageLimitsSubscription(host, (obs) => published.push(obs));
+  sub.dispose();
+
+  sub.sync({ kind: 'external', runtime: 'codex' }, true);
+  sub.sync(null, true);
+  assert.equal(queryCalls, 0);
+  assert.deepEqual(published, []);
 });

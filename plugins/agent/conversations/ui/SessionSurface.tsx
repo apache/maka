@@ -227,9 +227,8 @@ import { projectComposerAttachments } from '../../../../products/maka/workbench/
 import { watchBotHead } from '../../../../products/maka/workbench/app/botNotificationHead';
 import {
   createNotificationOpenController,
-  findKnownSession,
-  isKnownBotSession,
   resolveKnownSessionKind,
+  resolveKnownSessionTitle,
   resolveSessionWindowTitle,
 } from '../../../../products/maka/workbench/app/notificationActivation';
 import {
@@ -3007,14 +3006,19 @@ export function createConversationUi(
         automationsTitle: tr('Automations'),
         selectedSessionId: selected(),
         activeHandle: handle(),
-        knownTitle: (sessionId) => {
-          const known = findKnownSession(sessionId, knownSessionCatalogs());
-          if (known) return known.title || tr('Untitled conversation');
-          if (isKnownBotSession(sessionId, botSession() ?? null, notificationBotHead())) {
-            return tr('Maka Bot');
-          }
-          return null;
-        },
+        knownTitle: (sessionId) =>
+          resolveKnownSessionTitle(
+            sessionId,
+            {
+              catalogs: knownSessionCatalogs(),
+              botSessionId: botSession() ?? null,
+              botHead: notificationBotHead(),
+            },
+            {
+              botTitle: tr('Maka Bot'),
+              untitledTitle: tr('Untitled conversation'),
+            },
+          ),
       }),
     sidebar: {
       shown: sidebarShown,
