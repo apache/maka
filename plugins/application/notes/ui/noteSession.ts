@@ -148,8 +148,11 @@ export function createDraftVault(): DraftVault {
     const newKey = docKeyOf(newTarget);
     const existing = drafts.get(oldKey);
     if (existing) {
-      save(newKey, existing);
-      clear(oldKey);
+      drafts.delete(oldKey);
+      // Mint a fresh version without raising discardedThrough[oldKey], so moving A -> B -> A
+      // never tombstones the migrated draft.
+      const v = nextVersion();
+      drafts.set(newKey, { ...existing, editVersion: v });
     }
     for (const [tabKey, entry] of rememberedTabs) {
       if (entry.target.kind === 'personal' && entry.target.id === fromId) {
