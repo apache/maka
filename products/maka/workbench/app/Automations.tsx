@@ -1692,7 +1692,7 @@ function AutomationEditor(props: {
                   multiline
                   submitBehavior="newline"
                   value={draft().scriptSource}
-                  placeholder="console.log((await Deno.readTextFile('status.txt')).trim() === 'ready');"
+                  placeholder="const f = await tools.Read({ path: 'status.txt' }); return f.kind === 'completed' && f.value.content.trim() === 'ready';"
                   onChange={({ value }) => patch({ scriptSource: value })}
                   autoCapitalize="none"
                   autoCorrect={false}

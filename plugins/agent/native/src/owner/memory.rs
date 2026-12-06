@@ -448,6 +448,37 @@ impl Owner {
         ))
     }
 
+    pub(super) async fn memory_read_access_for_session(
+        &self,
+        caller_session_id: &str,
+        requested: &MemoryScope,
+    ) -> Result<(), String> {
+        if matches!(requested, MemoryScope::Project { session_id } if session_id != caller_session_id)
+        {
+            return Err("agent_memory_scope_denied".into());
+        }
+        let policy = self
+            .configuration
+            .runtime_policy()
+            .await
+            .map_err(|e| e.to_string())?
+            .policy
+            .memory;
+        if !policy.enabled || !policy.agent_read_enabled {
+            return Err("agent_memory_read_disabled".into());
+        }
+        let session = self.session(caller_session_id).await?;
+        if session.configuration.incognito {
+            return Err("agent_memory_incognito".into());
+        }
+        if session.configuration.parent_session_id.is_some()
+            || session.configuration.tools.is_some()
+        {
+            return Err("agent_memory_model_read_not_admitted".into());
+        }
+        Ok(())
+    }
+
     pub(super) async fn memory_read_access(
         &self,
         scope: &Scope,
@@ -455,31 +486,12 @@ impl Owner {
     ) -> Result<(), String> {
         if let Some(execution) = scope.identity.agent() {
             let access = self.access_for_scope(scope).await?;
-            if matches!(requested,MemoryScope::Project{session_id} if session_id!=&execution.session_id)
-            {
-                return Err("agent_memory_scope_denied".into());
-            }
-            let policy = self
-                .configuration
-                .runtime_policy()
-                .await
-                .map_err(|e| e.to_string())?
-                .policy
-                .memory;
-            if !policy.enabled || !policy.agent_read_enabled {
-                return Err("agent_memory_read_disabled".into());
-            }
-            let session = self.session(&execution.session_id).await?;
-            if session.configuration.incognito {
-                return Err("agent_memory_incognito".into());
-            }
-            if session.configuration.parent_session_id.is_some()
-                || session.configuration.tools.is_some()
-                || !matches!(
-                    access.spec().origin,
-                    maka_agent_facts::durable::RunOrigin::Local
-                )
-            {
+            self.memory_read_access_for_session(&execution.session_id, requested)
+                .await?;
+            if !matches!(
+                access.spec().origin,
+                maka_agent_facts::durable::RunOrigin::Local
+            ) {
                 return Err("agent_memory_model_read_not_admitted".into());
             }
             return Ok(());

@@ -340,8 +340,33 @@ impl LiveBinding {
     pub(super) fn available(&self) -> bool {
         self.binding.connection.available()
     }
-    pub(super) fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.definition.name
+    }
+    pub(crate) fn description(&self) -> &str {
+        &self.definition.description
+    }
+    pub(crate) fn invoke_background(
+        &self,
+        input: serde_json::Value,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> maka_agent_facts::tools::ToolFuture {
+        let connection = self.binding.connection.clone();
+        let remote = self.binding.remote_name.clone();
+        let input_projection = self.binding.input_projection;
+        Box::pin(async move {
+            if !connection.available() {
+                return Err(ToolError::Failed("MCP server is unavailable".into()));
+            }
+            if cancellation.is_cancelled() {
+                return Err(ToolError::Failed("MCP tool cancelled".into()));
+            }
+            let input = input_projection
+                .decode(input)
+                .map_err(|rejection| ToolError::Failed(rejection.to_string()))?;
+            let success = connection.call(remote, input, cancellation).await?;
+            success.into_json().map_err(ToolError::Failed)
+        })
     }
     pub(super) fn server(&self) -> &str {
         &self.binding.server
@@ -400,7 +425,7 @@ pub(crate) fn require_compatible_floor(floor: &maka_sandbox::Sandbox) -> Result<
         )
     }
 }
-fn permitted(configuration: &ResolvedConfiguration, name: &str) -> bool {
+pub(crate) fn permitted(configuration: &ResolvedConfiguration, name: &str) -> bool {
     matches!(
         configuration.permissions.access,
         WorkspaceAccess::WorkspaceWrite | WorkspaceAccess::DangerFullAccess

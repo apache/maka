@@ -313,6 +313,10 @@
       "plugins/agent/state/migrations/0078_external_agent_full_access.sql": {
         "version": 78,
         "sha384": "03e7fedb6abc66f543b3f124dc5be0789c86eeaeacddfc29bfc71696234528860d8a1fe15858fbb169eea14444b60d62"
+      },
+      "plugins/agent/state/migrations/0080_automation_script_codemode.sql": {
+        "version": 80,
+        "sha384": "b592871dd43ad6f6f9f5e921e953e3d9f0cc969f46773c0ce85aef8565bdedeeb0543b60edef8f6b758110615aeb78fa"
       }
     },
     "checkpoint-repository": {
