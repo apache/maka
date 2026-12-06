@@ -58,6 +58,7 @@ impl Owner {
             return Err("Conversation access changed. Update this automation to continue.".into());
         }
         self.check_automation(
+            &target.session_id,
             &config,
             approval.sandbox_ceiling().unwrap_or(&Sandbox::Disabled),
             source,
@@ -71,18 +72,49 @@ impl Owner {
 
     async fn check_automation(
         self: &Arc<Self>,
+        session_id: &str,
         config: &ResolvedConfiguration,
         ceiling: &Sandbox,
         source: String,
         prev_state: Option<&str>,
         cancellation: CancellationToken,
     ) -> Result<ScriptExecution, ToolError> {
-        let (tools, metadata) = AutomationTools::build(self, config, ceiling).await?;
-        run_script(tools, metadata, source, prev_state, cancellation).await
+        let run_cancel = cancellation.child_token();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timer_cancel = run_cancel.clone();
+        let timer_flag = timed_out.clone();
+        let watchdog = tokio::spawn(async move {
+            tokio::time::sleep(SCRIPT_WALL_TIMEOUT).await;
+            timer_flag.store(true, Ordering::Release);
+            timer_cancel.cancel();
+        });
+        let built = AutomationTools::build(self, session_id, config, ceiling, &run_cancel).await;
+        let result = match built {
+            Ok((tools, metadata)) => {
+                run_script_with_watchdog(
+                    tools,
+                    metadata,
+                    source,
+                    prev_state,
+                    run_cancel,
+                    timed_out.clone(),
+                )
+                .await
+            }
+            Err(_) if timed_out.load(Ordering::Acquire) => Ok(ScriptExecution {
+                result: Err("Script check timed out".into()),
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+            Err(error) => Err(error),
+        };
+        watchdog.abort();
+        result
     }
 
     pub(super) async fn test_script_preview(
         self: &Arc<Self>,
+        session_id: &str,
         config: &ResolvedConfiguration,
         ceiling: &Sandbox,
         source: String,
@@ -97,7 +129,7 @@ impl Owner {
         .map_err(reason)?;
         let start = Instant::now();
         let execution = self
-            .check_automation(config, ceiling, source, None, cancellation)
+            .check_automation(session_id, config, ceiling, source, None, cancellation)
             .await
             .map_err(reason)?;
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -125,6 +157,7 @@ impl Owner {
 
     pub(super) async fn test_script(
         self: &Arc<Self>,
+        session_id: &str,
         config: &ResolvedConfiguration,
         ceiling: &Sandbox,
         source: String,
@@ -145,7 +178,14 @@ impl Owner {
             }
         };
         let execution = self
-            .check_automation(config, ceiling, source, state.as_deref(), cancellation)
+            .check_automation(
+                session_id,
+                config,
+                ceiling,
+                source,
+                state.as_deref(),
+                cancellation,
+            )
             .await?;
         execution.report(start.elapsed()).map_err(failed)
     }
@@ -192,12 +232,36 @@ fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
 }
 
+#[cfg(test)]
 async fn run_script(
     tools: Arc<dyn maka_agent_facts::tools::ToolExecutor>,
     metadata: Vec<maka_code_runtime::ToolMetadata>,
     source: String,
     prev_state: Option<&str>,
     cancellation: CancellationToken,
+) -> Result<ScriptExecution, ToolError> {
+    let run_cancel = cancellation.child_token();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timer_cancel = run_cancel.clone();
+    let timer_flag = timed_out.clone();
+    let watchdog = tokio::spawn(async move {
+        tokio::time::sleep(SCRIPT_WALL_TIMEOUT).await;
+        timer_flag.store(true, Ordering::Release);
+        timer_cancel.cancel();
+    });
+    let result =
+        run_script_with_watchdog(tools, metadata, source, prev_state, run_cancel, timed_out).await;
+    watchdog.abort();
+    result
+}
+
+async fn run_script_with_watchdog(
+    tools: Arc<dyn maka_agent_facts::tools::ToolExecutor>,
+    metadata: Vec<maka_code_runtime::ToolMetadata>,
+    source: String,
+    prev_state: Option<&str>,
+    run_cancel: CancellationToken,
+    timed_out: Arc<AtomicBool>,
 ) -> Result<ScriptExecution, ToolError> {
     let executor = maka_js_runtime::CodeExecutor::new(CellLimits {
         timeout: SCRIPT_CPU_TIMEOUT,
@@ -219,20 +283,9 @@ async fn run_script(
 
     // Enforce wall-clock timeout by cancelling the child token and awaiting full
     // VM + tool settlement rather than dropping the future mid-flight.
-    let run_cancel = cancellation.child_token();
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let timer_cancel = run_cancel.clone();
-    let timer_flag = timed_out.clone();
-    let watchdog = tokio::spawn(async move {
-        tokio::time::sleep(SCRIPT_WALL_TIMEOUT).await;
-        timer_flag.store(true, Ordering::Release);
-        timer_cancel.cancel();
-    });
-
     let cell = executor
         .execute_with_context(source, tools, run_cancel, context.clone())
         .await;
-    watchdog.abort();
 
     let stdout = collect_text_output(&context);
     match cell {

@@ -157,19 +157,21 @@ impl Recall {
         &self,
         call: &Scope,
         query: &search::Query,
+        source_session: Option<&str>,
     ) -> maka_agent_state::memory::recall::FactPage {
-        self.load_facts(call, query).await.unwrap_or_else(|reason| {
-            maka_agent_state::memory::recall::FactPage {
+        self.load_facts(call, query, source_session)
+            .await
+            .unwrap_or_else(|reason| maka_agent_state::memory::recall::FactPage {
                 gaps: vec![reason],
                 ..Default::default()
-            }
-        })
+            })
     }
 
     async fn load_facts(
         &self,
         call: &Scope,
         query: &search::Query,
+        source_session: Option<&str>,
     ) -> Result<maka_agent_state::memory::recall::FactPage, String> {
         use crate::contract::MemoryScope;
         let owner = self
@@ -177,22 +179,37 @@ impl Recall {
             .get()
             .and_then(std::sync::Weak::upgrade)
             .ok_or("Memory owner unavailable")?;
-        owner
-            .memory_read_access(call, &MemoryScope::Personal)
-            .await?;
+        let check_access = |requested: MemoryScope| {
+            let owner = owner.clone();
+            async move {
+                if let Some(session_id) = source_session {
+                    owner
+                        .memory_read_access_for_session(session_id, &requested)
+                        .await
+                } else {
+                    owner.memory_read_access(call, &requested).await
+                }
+            }
+        };
+        check_access(MemoryScope::Personal).await?;
         let personal = owner.memory_scope(MemoryScope::Personal).await?;
-        let session = call
-            .identity
-            .agent()
-            .map(|execution| &execution.session_id)
-            .or(query.session_id.as_ref());
+        let session = source_session
+            .map(str::to_owned)
+            .or_else(|| call.identity.agent().map(|e| e.session_id.clone()))
+            .or_else(|| query.session_id.clone());
         let mut project_gap = None;
         let project = if let Some(session_id) = session {
             let requested = MemoryScope::Project {
                 session_id: session_id.clone(),
             };
-            match owner.memory_scope(requested).await {
-                Ok(scope) => Some((scope, session_id.clone())),
+            match check_access(requested.clone()).await {
+                Ok(()) => match owner.memory_scope(requested).await {
+                    Ok(scope) => Some((scope, session_id)),
+                    Err(reason) => {
+                        project_gap = Some(reason);
+                        None
+                    }
+                },
                 Err(reason) => {
                     project_gap = Some(reason);
                     None
@@ -217,9 +234,7 @@ impl Recall {
         if let Some(reason) = project_gap {
             page.gaps.push(reason);
         }
-        owner
-            .memory_read_access(call, &MemoryScope::Personal)
-            .await?;
+        check_access(MemoryScope::Personal).await?;
         Ok(page)
     }
 
@@ -277,7 +292,7 @@ impl Recall {
         }
         let stop = call.cancellation.child_token();
         let _guard = stop.clone().drop_guard();
-        let facts = self.facts(call, &query).await;
+        let facts = self.facts(call, &query, None).await;
         gaps.extend(facts.gaps);
         let terms = query.terms;
         let passages = self
@@ -312,6 +327,7 @@ impl Recall {
         query: &search::Query,
         before: usize,
         after: usize,
+        source_session: Option<&str>,
     ) -> Result<search::ResultSet, ToolError> {
         let found = self.batch(call, query, before, after, false).await?;
         let mut passages = Vec::with_capacity(found.hits.len());
@@ -329,7 +345,7 @@ impl Recall {
                 hit.has_more_after,
             )?);
         }
-        let facts = self.facts(call, query).await;
+        let facts = self.facts(call, query, source_session).await;
         let mut gaps = found.gaps;
         gaps.extend(facts.gaps);
         Ok(search::ResultSet {
@@ -425,6 +441,7 @@ enum Input {
 impl Recall {
     pub(super) async fn invoke_background(
         self: &Arc<Self>,
+        session_id: &str,
         name: &str,
         input: Value,
         cancellation: CancellationToken,
@@ -467,7 +484,10 @@ impl Recall {
                     query,
                     before,
                     after,
-                } => self.search_result(call, &query, before, after).await?,
+                } => {
+                    self.search_result(call, &query, before, after, Some(session_id))
+                        .await?
+                }
                 Input::More(more) => self.more_result(call, more).await?,
             };
             self.check(call).await?;
@@ -602,7 +622,11 @@ impl ToolPreparer for Recall {
                                 query,
                                 before,
                                 after,
-                            } => recall.search_result(call, &query, before, after).await?,
+                            } => {
+                                recall
+                                    .search_result(call, &query, before, after, None)
+                                    .await?
+                            }
                             Input::More(more) => recall.more_result(call, more).await?,
                         };
                         recall.check(call).await?;

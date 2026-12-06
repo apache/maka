@@ -1667,7 +1667,10 @@ async fn automation_delivery(
                 && checked["task"]["nextFireAt"].as_i64().unwrap() > next_check
                 && let Some(error) = denied["task"]["lastError"].as_str()
             {
-                assert!(!error.is_empty(), "{error}");
+                assert!(
+                    error.to_ascii_lowercase().contains("denied") || error.contains("WebFetch"),
+                    "expected WebFetch network denial error, got: {error}"
+                );
                 assert_eq!(queued["task"]["fireCount"], 0);
                 assert_eq!(checked["task"]["fireCount"], 0);
                 assert_eq!(model.producer_requests.load(Ordering::SeqCst), 1);

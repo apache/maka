@@ -533,9 +533,9 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         data: Some(migrate_external_agent_full_access),
     },
     maka_event_log::migration::Migration {
-        version: 79,
+        version: 80,
         description: "pause legacy Deno script automations after moving scripts to Code Mode",
-        sql: include_str!("../migrations/0079_automation_script_codemode.sql"),
+        sql: include_str!("../migrations/0080_automation_script_codemode.sql"),
         configure: None,
         data: Some(migrate_legacy_script_automations),
     },
@@ -859,7 +859,6 @@ fn migrate_legacy_script_automations(
         "SELECT scope_id, key, value_json
          FROM plugin_data
          WHERE package_id = 'maka.agent.scheduler'
-           AND key LIKE 'task:%'
            AND value_json IS NOT NULL
            AND json_extract(value_json, '$.task.schedule.kind') = 'script'",
     )?;
@@ -876,9 +875,9 @@ fn migrate_legacy_script_automations(
     let mut clear_ready = c.prepare(
         "UPDATE plugin_data
          SET value_json = NULL, revision = revision + 1
-         WHERE package_id = 'maka.agent.scheduler' AND scope_id = ?1 AND key = 'ready'",
+         WHERE package_id = 'maka.agent.scheduler' AND scope_id = ?1 AND key = ?2",
     )?;
-    let mut affected_scopes = std::collections::BTreeSet::new();
+    let mut affected_ready_keys = std::collections::BTreeSet::new();
 
     for (scope_id, key, raw) in rows {
         let mut parsed: serde_json::Value = serde_json::from_str(&raw)?;
@@ -886,6 +885,18 @@ fn migrate_legacy_script_automations(
             .get_mut("task")
             .and_then(serde_json::Value::as_object_mut)
         else {
+            continue;
+        };
+        let Some(task_id) = task
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        // Storage prefixes logical keys with `{instance_prefix}` (e.g. `ma_<sha256>_`).
+        let suffix = format!("task:{task_id}");
+        let Some(prefix) = key.strip_suffix(&suffix).map(str::to_owned) else {
             continue;
         };
         if task.get("status").and_then(serde_json::Value::as_str) != Some("active") {
@@ -898,10 +909,10 @@ fn migrate_legacy_script_automations(
         );
         let updated = serde_json::to_string(&parsed)?;
         update.execute(rusqlite::params![updated, &scope_id, &key])?;
-        affected_scopes.insert(scope_id);
+        affected_ready_keys.insert((scope_id, format!("{prefix}ready")));
     }
-    for scope_id in affected_scopes {
-        clear_ready.execute(rusqlite::params![scope_id])?;
+    for (scope_id, ready_key) in affected_ready_keys {
+        clear_ready.execute(rusqlite::params![scope_id, ready_key])?;
     }
     Ok(())
 }
@@ -915,7 +926,7 @@ mod migration_tests {
             .chain(super::MIGRATIONS)
             .copied()
             .collect();
-        for through in [0, 41].into_iter().chain(46..=78) {
+        for through in [0, 41].into_iter().chain(46..=79) {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("root.sqlite");
             let db = rusqlite::Connection::open(&path).unwrap();
@@ -1633,17 +1644,20 @@ mod migration_tests {
     }
 
     #[test]
-    fn migration_79_pauses_legacy_script_automations_and_preserves_state() {
+    fn migration_80_pauses_legacy_script_automations_and_preserves_state() {
         let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
             .iter()
             .chain(super::MIGRATIONS)
             .copied()
             .collect();
-        let before_79: Vec<_> = catalog.iter().filter(|m| m.version < 79).copied().collect();
+        let before_80: Vec<_> = catalog.iter().filter(|m| m.version < 80).copied().collect();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("root.sqlite");
         let db = rusqlite::Connection::open(&path).unwrap();
-        maka_event_log::migration::run(&db, &before_79).unwrap();
+        maka_event_log::migration::run(&db, &before_80).unwrap();
+
+        let prefix = "ma_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_";
+        let other_prefix = "ma_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210_";
 
         let active_script = serde_json::json!({
             "task": {
@@ -1672,12 +1686,16 @@ mod migration_tests {
             }
         });
         for (key, value) in [
-            ("task:script-active", active_script),
-            ("task:script-paused", paused_script),
-            ("task:interval-active", active_interval),
+            (format!("{prefix}task:script-active"), active_script),
+            (format!("{prefix}task:script-paused"), paused_script),
+            (format!("{prefix}task:interval-active"), active_interval),
             (
-                "ready",
+                format!("{prefix}ready"),
                 serde_json::json!({ "pending": [], "due": { "100": ["script-active"] } }),
+            ),
+            (
+                format!("{other_prefix}ready"),
+                serde_json::json!({ "pending": [], "due": { "200": ["other-task"] } }),
             ),
         ] {
             db.execute(
@@ -1700,7 +1718,7 @@ mod migration_tests {
             raw.map(|s| serde_json::from_str(&s).unwrap())
         };
 
-        let migrated = read("task:script-active").unwrap();
+        let migrated = read(&format!("{prefix}task:script-active")).unwrap();
         assert_eq!(migrated["task"]["status"], "paused");
         assert_eq!(
             migrated["task"]["lastError"],
@@ -1708,15 +1726,16 @@ mod migration_tests {
         );
         assert_eq!(migrated["scriptState"], r#""seed-cursor""#);
 
-        let untouched_paused = read("task:script-paused").unwrap();
+        let untouched_paused = read(&format!("{prefix}task:script-paused")).unwrap();
         assert_eq!(untouched_paused["task"]["status"], "paused");
         assert!(untouched_paused["task"]["lastError"].is_null());
         assert_eq!(untouched_paused["scriptState"], "42");
 
-        let untouched_interval = read("task:interval-active").unwrap();
+        let untouched_interval = read(&format!("{prefix}task:interval-active")).unwrap();
         assert_eq!(untouched_interval["task"]["status"], "active");
 
-        assert!(read("ready").is_none());
+        assert!(read(&format!("{prefix}ready")).is_none());
+        assert!(read(&format!("{other_prefix}ready")).is_some());
     }
 
     #[tokio::test]

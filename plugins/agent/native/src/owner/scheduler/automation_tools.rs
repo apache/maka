@@ -20,7 +20,7 @@
 //! Non-interactive, Run-free ToolExecutor for Code Mode automation trigger scripts.
 
 use super::*;
-use crate::contract::{SessionListInput, SessionReadInput};
+use crate::contract::{SessionListInput, SessionReadInput, SessionToolScope};
 use crate::mcp::LiveBinding;
 use futures_util::future::BoxFuture;
 use maka_agent_facts::tools::{ToolError, ToolExecutor, ToolFuture};
@@ -28,8 +28,7 @@ use maka_capabilities::call::{Identity, Scope};
 use maka_capabilities::http::Error as HttpError;
 use maka_code_runtime::ToolMetadata;
 use maka_fs_tools::{
-    EDIT_NAME, MutationExecutor, PATCH_NAME, READ_NAME, ReadExecutor, ReadScope, WRITE_NAME,
-    WriteCoordinator, WriteScope,
+    EDIT_NAME, MutationExecutor, PATCH_NAME, READ_NAME, ReadExecutor, WRITE_NAME, WriteCoordinator,
 };
 use maka_host_runtime::http::{Authority, Http, Worker};
 use maka_host_runtime::shell::request::Execute as ShellExecute;
@@ -52,6 +51,7 @@ const MAX_SHELL_TIMEOUT_MS: u64 = 30_000;
 
 pub(super) struct AutomationTools {
     owner: Arc<Owner>,
+    session_id: String,
     cwd: PathBuf,
     sandbox: Sandbox,
     read: Option<ReadExecutor>,
@@ -72,9 +72,14 @@ pub(super) struct AutomationTools {
 impl AutomationTools {
     pub(super) async fn build(
         owner: &Arc<Owner>,
+        session_id: &str,
         config: &ResolvedConfiguration,
         ceiling: &Sandbox,
+        cancellation: &CancellationToken,
     ) -> Result<(Arc<Self>, Vec<ToolMetadata>), ToolError> {
+        if cancellation.is_cancelled() {
+            return Err(failed("Script check cancelled"));
+        }
         let sandbox = owner
             .capture_sandbox(config, ceiling)
             .await
@@ -87,31 +92,28 @@ impl AutomationTools {
         .await
         .map_err(failed)?;
 
-        let allowed = |name: &str| {
-            config
-                .tools
-                .as_ref()
+        // Compute the real admitted tool ceiling for this session (includes Bot
+        // coordination narrowing, checkpoint ceilings, and session config.tools).
+        let admitted = owner.admitted_tools(session_id, &config.tools);
+        let in_admitted = |name: &str| {
+            admitted
+                .as_deref()
                 .is_none_or(|tools| tools.iter().any(|allowed| allowed == name))
         };
+        let service_preapproved = |name: &str| {
+            in_admitted(name)
+                && owner
+                    .tool_basis
+                    .iter()
+                    .any(|tool| tool.name() == name && tool.is_preapproved())
+        };
+        let builtin_allowed = |name: &str| in_admitted(name) && owner.tools.contains(name);
 
-        let (read_scope, write_scope) = match &sandbox {
+        let fs_policy = match &sandbox {
             Sandbox::Managed { filesystem, .. } => {
-                let policy = Arc::new(filesystem.compile().map_err(failed)?);
-                let write = if config.permissions.access == WorkspaceAccess::ReadOnly {
-                    WriteScope::Disabled
-                } else {
-                    WriteScope::Policy(policy.clone())
-                };
-                (ReadScope::Policy(policy), write)
+                Some(Arc::new(filesystem.compile().map_err(failed)?))
             }
-            Sandbox::Disabled => {
-                let write = if config.permissions.access == WorkspaceAccess::ReadOnly {
-                    WriteScope::Disabled
-                } else {
-                    WriteScope::Unrestricted
-                };
-                (ReadScope::Unrestricted, write)
-            }
+            Sandbox::Disabled => None,
             Sandbox::External { .. } => {
                 return Err(failed(
                     "External sandbox delegation is unavailable for automation scripts",
@@ -121,11 +123,14 @@ impl AutomationTools {
 
         let mut metadata = Vec::new();
 
-        let read = if allowed(READ_NAME) {
+        let read = if service_preapproved(READ_NAME) {
             let cwd = path.clone();
-            let executor = tokio::task::spawn_blocking(move || ReadExecutor::new(&cwd, read_scope))
-                .await
-                .map_err(failed)??;
+            let dir = directory.try_clone().map_err(failed)?;
+            let policy = fs_policy.clone();
+            let executor =
+                tokio::task::spawn_blocking(move || ReadExecutor::from_directory(cwd, dir, policy))
+                    .await
+                    .map_err(failed)??;
             metadata.push(ToolMetadata {
                 name: READ_NAME.into(),
                 description: "Read UTF-8 files under the conversation workspace permissions."
@@ -136,14 +141,16 @@ impl AutomationTools {
             None
         };
 
-        let can_write = !matches!(write_scope, WriteScope::Disabled);
-        let allow_write = can_write && allowed(WRITE_NAME);
-        let allow_edit = can_write && allowed(EDIT_NAME);
-        let allow_apply_patch = can_write && allowed(APPLY_PATCH_NAME);
+        let can_write = config.permissions.access != WorkspaceAccess::ReadOnly;
+        let allow_write = can_write && service_preapproved(WRITE_NAME);
+        let allow_edit = can_write && service_preapproved(EDIT_NAME);
+        let allow_apply_patch = can_write && service_preapproved(APPLY_PATCH_NAME);
         let mutation = if allow_write || allow_edit || allow_apply_patch {
             let cwd = path.clone();
+            let dir = directory.try_clone().map_err(failed)?;
+            let policy = fs_policy.clone();
             let executor = tokio::task::spawn_blocking(move || {
-                MutationExecutor::new(&cwd, write_scope, WriteCoordinator::shared())
+                MutationExecutor::from_directory(cwd, dir, WriteCoordinator::shared(), policy)
             })
             .await
             .map_err(failed)??;
@@ -176,7 +183,7 @@ impl AutomationTools {
             None
         };
 
-        let shell = if allowed(SHELL_NAME) {
+        let shell = if service_preapproved(SHELL_NAME) {
             let shell_policy = owner
                 .configuration
                 .runtime_policy()
@@ -228,7 +235,7 @@ impl AutomationTools {
             None
         };
 
-        let allow_web_fetch = allowed(WEB_FETCH_NAME);
+        let allow_web_fetch = service_preapproved(WEB_FETCH_NAME);
         if allow_web_fetch {
             metadata.push(ToolMetadata {
                 name: WEB_FETCH_NAME.into(),
@@ -236,7 +243,7 @@ impl AutomationTools {
             });
         }
 
-        let allow_session_list = allowed(SESSION_LIST_NAME);
+        let allow_session_list = builtin_allowed(SESSION_LIST_NAME);
         if allow_session_list {
             metadata.push(ToolMetadata {
                 name: SESSION_LIST_NAME.into(),
@@ -244,7 +251,7 @@ impl AutomationTools {
             });
         }
 
-        let allow_session_read = allowed(SESSION_READ_NAME);
+        let allow_session_read = builtin_allowed(SESSION_READ_NAME);
         if allow_session_read {
             metadata.push(ToolMetadata {
                 name: SESSION_READ_NAME.into(),
@@ -252,7 +259,7 @@ impl AutomationTools {
             });
         }
 
-        let allow_recall = owner.recall.enabled && allowed(RECALL_NAME);
+        let allow_recall = owner.recall.enabled && builtin_allowed(RECALL_NAME);
         if allow_recall {
             metadata.push(ToolMetadata {
                 name: RECALL_NAME.into(),
@@ -260,7 +267,7 @@ impl AutomationTools {
             });
         }
 
-        let allow_recall_more = owner.recall.enabled && allowed(RECALL_MORE_NAME);
+        let allow_recall_more = owner.recall.enabled && builtin_allowed(RECALL_MORE_NAME);
         if allow_recall_more {
             metadata.push(ToolMetadata {
                 name: RECALL_MORE_NAME.into(),
@@ -269,24 +276,41 @@ impl AutomationTools {
         }
 
         let mut mcp = BTreeMap::new();
-        if crate::mcp::floor_allows_mcp(&sandbox)
+        let may_use_mcp = admitted
+            .as_deref()
+            .is_none_or(|list| list.iter().any(|name| name.starts_with("mcp__")));
+        if may_use_mcp
+            && crate::mcp::floor_allows_mcp(&sandbox)
             && matches!(
                 config.permissions.access,
                 WorkspaceAccess::WorkspaceWrite | WorkspaceAccess::DangerFullAccess
             )
-            && let Ok(catalog) = owner
-                .mcp_projects
-                .available(&config.workspace, &sandbox)
-                .await
         {
-            for binding in &catalog.live_bindings {
-                let name = binding.name();
-                if binding.available() && crate::mcp::permitted(config, name) {
-                    metadata.push(ToolMetadata {
-                        name: name.to_owned(),
-                        description: binding.description().to_owned(),
-                    });
-                    mcp.insert(name.to_owned(), binding.clone());
+            let fetched = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(failed("Script check cancelled")),
+                result = owner.mcp_projects.available(&config.workspace, &sandbox) => result,
+            };
+            if let Ok(base_catalog) = fetched {
+                let effective = match owner
+                    .mcp_projects
+                    .with_client(session_id, base_catalog.clone())
+                {
+                    Ok(composed) => composed,
+                    Err(_) => base_catalog,
+                };
+                for binding in effective.effective_background_bindings() {
+                    let name = binding.name();
+                    if binding.available()
+                        && in_admitted(name)
+                        && crate::mcp::permitted(config, name)
+                    {
+                        metadata.push(ToolMetadata {
+                            name: name.to_owned(),
+                            description: binding.description().to_owned(),
+                        });
+                        mcp.insert(name.to_owned(), binding);
+                    }
                 }
             }
         }
@@ -295,6 +319,7 @@ impl AutomationTools {
         Ok((
             Arc::new(Self {
                 owner: owner.clone(),
+                session_id: session_id.to_owned(),
                 cwd: path,
                 sandbox,
                 read,
@@ -503,8 +528,15 @@ impl ToolExecutor for AutomationTools {
                     });
                 }
                 let owner = self.owner.clone();
+                let session_id = self.session_id.clone();
                 Box::pin(async move {
-                    let input: SessionListInput = serde_json::from_value(input).map_err(failed)?;
+                    let mut input: SessionListInput =
+                        serde_json::from_value(input).map_err(failed)?;
+                    if matches!(input.scope, SessionToolScope::Children)
+                        && input.parent_session_id.is_none()
+                    {
+                        input.parent_session_id = Some(session_id);
+                    }
                     let request = owner
                         .services
                         .request(Identity::Native, cancellation)
@@ -524,8 +556,13 @@ impl ToolExecutor for AutomationTools {
                     });
                 }
                 let owner = self.owner.clone();
+                let session_id = self.session_id.clone();
                 Box::pin(async move {
-                    let input: SessionReadInput = serde_json::from_value(input).map_err(failed)?;
+                    let mut input: SessionReadInput =
+                        serde_json::from_value(input).map_err(failed)?;
+                    if input.session_id.is_none() {
+                        input.session_id = Some(session_id);
+                    }
                     let request = owner
                         .services
                         .request(Identity::Native, cancellation)
@@ -545,9 +582,10 @@ impl ToolExecutor for AutomationTools {
                     });
                 }
                 let recall = self.owner.recall.clone();
+                let session_id = self.session_id.clone();
                 Box::pin(async move {
                     recall
-                        .invoke_background(RECALL_NAME, input, cancellation)
+                        .invoke_background(&session_id, RECALL_NAME, input, cancellation)
                         .await
                 })
             }
@@ -558,9 +596,10 @@ impl ToolExecutor for AutomationTools {
                     });
                 }
                 let recall = self.owner.recall.clone();
+                let session_id = self.session_id.clone();
                 Box::pin(async move {
                     recall
-                        .invoke_background(RECALL_MORE_NAME, input, cancellation)
+                        .invoke_background(&session_id, RECALL_MORE_NAME, input, cancellation)
                         .await
                 })
             }

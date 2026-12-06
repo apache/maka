@@ -698,7 +698,13 @@ impl Owner {
             cancel_forward.cancel();
         });
         let result = self
-            .test_script_preview(&session.configuration, &ceiling, input.source, cancel)
+            .test_script_preview(
+                &input.session_id,
+                &session.configuration,
+                &ceiling,
+                input.source,
+                cancel,
+            )
             .await;
         guard.abort();
         result

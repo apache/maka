@@ -89,6 +89,9 @@ impl SelectedTool {
     pub(crate) fn name(&self) -> &str {
         &self.selection.name
     }
+    pub(crate) fn is_preapproved(&self) -> bool {
+        self.selection.confirmation == ToolConfirmation::Preapproved
+    }
     pub(crate) fn reads_session_content(&self) -> bool {
         use crate::contract::DiscoveryToolGroup;
         self.discovery_group == DiscoveryToolGroup::ReadFiles

@@ -348,6 +348,7 @@ impl Owner {
             let session = current_session().map_err(failed)?;
             return self
                 .test_script(
+                    &context.execution.session_id,
                     &session.configuration,
                     &view.spec.permission_ceiling.sandbox,
                     source,

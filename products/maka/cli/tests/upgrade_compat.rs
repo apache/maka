@@ -1738,7 +1738,7 @@ async fn produce_capsule(
                 "title": format!("Compat Primary {nonce}"),
                 "automaticTitle": false,
                 "labels": ["compat"],
-                "tools": ["Shell", "GoalStatus"],
+                "tools": ["Read", "Shell", "GoalStatus"],
                 "workspace": {"kind": "directory", "path": dirs.workspace},
                 "backend": {
                     "kind": "model",
@@ -2694,21 +2694,22 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             let sealed_with_codemode = manifest
                 .migrations
                 .values()
-                .any(|versions| versions.contains(&79));
+                .any(|versions| versions.contains(&80));
             if sealed_with_codemode {
                 wait_successful_script_check(&client, id).await;
             } else {
                 let detail = call(
                     &client,
                     "agent",
-                    "scheduleDetail",
-                    json!({ "taskId": id }),
+                    "schedules",
+                    json!({ "kind": "get", "taskId": id }),
                     Attachments::new(),
                 )
                 .await;
-                assert_eq!(detail["task"]["status"], "paused", "{detail}");
+                let task = &detail["detail"]["task"];
+                assert_eq!(task["status"], "paused", "{detail}");
                 assert!(
-                    detail["task"]["lastError"]
+                    task["lastError"]
                         .as_str()
                         .is_some_and(|msg| msg.contains("Code Mode")),
                     "legacy Deno script task should be paused with upgrade notice: {detail}"
