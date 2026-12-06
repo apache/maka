@@ -475,8 +475,9 @@ async fn begin(
     let deployment = sources.deployment;
     // These product endpoints publish every method of their selected service.
     // Explicit generic Host selections leave this ownership set empty.
-    let product_methods = ["agent", "settings", "authentication", "setup", "terminal"]
-        .into_iter()
+    let product_methods = publication::PRODUCT_METHOD_ENDPOINTS
+        .iter()
+        .copied()
         .filter(|name| sources.endpoints.contains_key(*name))
         .map(str::to_owned)
         .collect();
