@@ -89,38 +89,20 @@ function formatTextEmphases(raw: string): string {
   return out;
 }
 
+const NOTE_ASSET_IMAGE_URI_RE = /^note-asset:\/\/[a-f0-9]{64}\.[a-z0-9]+$/i;
+
 /**
- * Extract only real embedded `![alt](note-asset://...)` image URIs outside fenced code
- * blocks and inline code spans so code examples containing literal URIs never fail export.
+ * Extract the exact set of `note-asset://` image URIs rendered by `buildNoteExportHtml`
+ * (including callouts, excluding fenced/inline code) via the same parser & renderer pass.
  */
 export function extractExportImageAssetUris(markdown: string): string[] {
-  const { body } = splitFrontmatter(markdown);
-  const lines = body.replace(/\r\n/g, '\n').split('\n');
   const uris = new Set<string>();
-  let inFence: { ch: string; len: number } | null = null;
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (inFence) {
-      const closeRe = new RegExp(`^${inFence.ch}{${inFence.len},}\\s*$`);
-      if (closeRe.test(trimmed)) inFence = null;
-      continue;
-    }
-    const fence = line.match(/^ {0,3}(`{3,}|~{3,})/);
-    if (fence) {
-      const marker = fence[1]!;
-      inFence = { ch: marker[0]!, len: marker.length };
-      continue;
-    }
-    // Strip inline code spans before scanning image links.
-    const withoutCode = line.replace(/`[^`]+`/g, '');
-    const imgRe = /!\[[^\]]*\]\((note-asset:\/\/[a-f0-9]{64}\.[a-z0-9]+)\)/gi;
-    let m: RegExpExecArray | null = imgRe.exec(withoutCode);
-    while (m !== null) {
-      if (m[1]) uris.add(m[1]);
-      m = imgRe.exec(withoutCode);
-    }
-  }
+  buildNoteExportHtml({
+    markdown,
+    onImageAssetUri: (uri) => {
+      if (NOTE_ASSET_IMAGE_URI_RE.test(uri)) uris.add(uri);
+    },
+  });
   return [...uris];
 }
 
@@ -133,6 +115,7 @@ function renderInlineMarkdown(
   raw: string,
   assetDataUris: ReadonlyMap<string, string>,
   renderMathSvg?: (tex: string, display: boolean) => string | null,
+  onImageAssetUri?: (uri: string) => void,
 ): string {
   const tokenRe =
     /(`[^`]+`)|(!\[([^\]]*)\]\(([^)]+)\))|(\[([^\]]+)\]\(([^)]+)\))|(\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
@@ -148,6 +131,7 @@ function renderInlineMarkdown(
     } else if (match[2]) {
       const alt = match[3] ?? '';
       const rawUrl = (match[4] ?? '').trim();
+      if (rawUrl.startsWith('note-asset://')) onImageAssetUri?.(rawUrl);
       const resolved = assetDataUris.get(rawUrl) ?? rawUrl;
       const safeSrc = sanitizeExportImgSrc(resolved);
       if (safeSrc) {
@@ -215,6 +199,7 @@ export interface NoteExportOptions {
   assetDataUris?: ReadonlyMap<string, string>;
   renderMermaidSvg?: (source: string) => string | null;
   renderMathSvg?: (tex: string, display: boolean) => string | null;
+  onImageAssetUri?: (uri: string) => void;
 }
 
 export function buildNoteExportHtml(options: NoteExportOptions): string {
@@ -293,7 +278,7 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
         const parsed = safeJson<CalloutBlockData>(raw);
         const tone = parsed?.tone ?? 'info';
         htmlParts.push(
-          `<aside class="callout callout-${escHtml(tone)}">${renderInlineMarkdown(parsed?.text ?? raw, assets, options.renderMathSvg)}</aside>`,
+          `<aside class="callout callout-${escHtml(tone)}">${renderInlineMarkdown(parsed?.text ?? raw, assets, options.renderMathSvg, options.onImageAssetUri)}</aside>`,
         );
       } else if (lang === 'maka-canvas') {
         const parsed = safeJson<CanvasBlockData>(raw);
@@ -346,7 +331,7 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
     if (heading) {
       const level = heading[1]!.length;
       htmlParts.push(
-        `<h${level}>${renderInlineMarkdown(heading[2]!.trim(), assets, options.renderMathSvg)}</h${level}>`,
+        `<h${level}>${renderInlineMarkdown(heading[2]!.trim(), assets, options.renderMathSvg, options.onImageAssetUri)}</h${level}>`,
       );
       i += 1;
       continue;
@@ -379,8 +364,8 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
         bodyRows.push(splitRow(lines[i]!));
         i += 1;
       }
-      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h, assets, options.renderMathSvg)}</th>`).join('')}</tr></thead>`;
-      const tbody = `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${renderInlineMarkdown(c, assets, options.renderMathSvg)}</td>`).join('')}</tr>`).join('')}</tbody>`;
+      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h, assets, options.renderMathSvg, options.onImageAssetUri)}</th>`).join('')}</tr></thead>`;
+      const tbody = `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${renderInlineMarkdown(c, assets, options.renderMathSvg, options.onImageAssetUri)}</td>`).join('')}</tr>`).join('')}</tbody>`;
       htmlParts.push(`<table>${thead}${tbody}</table>`);
       continue;
     }
@@ -392,9 +377,22 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
         qLines.push(lines[i]!.replace(/^\s*>\s?/, ''));
         i += 1;
       }
-      htmlParts.push(
-        `<blockquote>${qLines.map((ql) => renderInlineMarkdown(ql, assets, options.renderMathSvg)).join('<br />')}</blockquote>`,
-      );
+      // Filter out fenced code blocks inside blockquotes so code examples do not emit images.
+      let inQuoteFence = false;
+      const renderedQuoteLines: string[] = [];
+      for (const ql of qLines) {
+        if (/^ {0,3}(`{3,}|~{3,})/.test(ql)) {
+          inQuoteFence = !inQuoteFence;
+          renderedQuoteLines.push(`<code>${escHtml(ql)}</code>`);
+        } else if (inQuoteFence) {
+          renderedQuoteLines.push(`<code>${escHtml(ql)}</code>`);
+        } else {
+          renderedQuoteLines.push(
+            renderInlineMarkdown(ql, assets, options.renderMathSvg, options.onImageAssetUri),
+          );
+        }
+      }
+      htmlParts.push(`<blockquote>${renderedQuoteLines.join('<br />')}</blockquote>`);
       continue;
     }
 
@@ -407,10 +405,12 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
         if (task) {
           const checked = task[1]!.toLowerCase() === 'x';
           items.push(
-            `<li class="task-item"><input type="checkbox" disabled${checked ? ' checked' : ''} /> ${renderInlineMarkdown(task[2]!, assets, options.renderMathSvg)}</li>`,
+            `<li class="task-item"><input type="checkbox" disabled${checked ? ' checked' : ''} /> ${renderInlineMarkdown(task[2]!, assets, options.renderMathSvg, options.onImageAssetUri)}</li>`,
           );
         } else {
-          items.push(`<li>${renderInlineMarkdown(rawItem, assets, options.renderMathSvg)}</li>`);
+          items.push(
+            `<li>${renderInlineMarkdown(rawItem, assets, options.renderMathSvg, options.onImageAssetUri)}</li>`,
+          );
         }
         i += 1;
       }
@@ -423,7 +423,9 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
       const items: string[] = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i]!)) {
         const rawItem = lines[i]!.replace(/^\s*\d+\.\s+/, '');
-        items.push(`<li>${renderInlineMarkdown(rawItem, assets, options.renderMathSvg)}</li>`);
+        items.push(
+          `<li>${renderInlineMarkdown(rawItem, assets, options.renderMathSvg, options.onImageAssetUri)}</li>`,
+        );
         i += 1;
       }
       htmlParts.push(`<ol>${items.join('')}</ol>`);
@@ -444,7 +446,7 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
       i += 1;
     }
     htmlParts.push(
-      `<p>${renderInlineMarkdown(paraLines.join(' '), assets, options.renderMathSvg)}</p>`,
+      `<p>${renderInlineMarkdown(paraLines.join(' '), assets, options.renderMathSvg, options.onImageAssetUri)}</p>`,
     );
   }
 

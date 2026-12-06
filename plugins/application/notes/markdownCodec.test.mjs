@@ -423,7 +423,8 @@ test('preprocessDisplayMathMarkdown and hydrateLiveBlocks preserve inline code a
   ].join('\n');
   const pre = preprocessDisplayMathMarkdown(raw);
   assert.ok(pre.includes('`$$inline_code$$`'), pre);
-  assert.ok(pre.includes('  $$indented_in_list$$'), pre);
+  assert.ok(pre.includes('  $$indented\\_in\\_list$$'), pre);
+  assert.ok(pre.replace(/\\([\\*_~\[\]<>])/g, '$1').includes('  $$indented_in_list$$'), pre);
   assert.ok(!pre.includes('```maka-math-dollar\nindented_in_list'), pre);
   assert.ok(
     pre.includes('```maka-math-dollar\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n```'),
@@ -518,16 +519,32 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
   assert.ok(!html.includes('javascript:'), html);
   assert.ok(html.includes('$$ unclosed formula line'), html);
 
-  // Code fence note-asset:// examples must not be collected for export asset fetching
+  // Code fence (including inside blockquote) must not be collected, while callout image IS collected
   const withCodeAsset = [
     '```md',
     '![example](note-asset://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png)',
     '```',
+    '> ```md',
+    '> ![quoted-code](note-asset://cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.png)',
+    '> ```',
+    '```maka-callout',
+    '{"tone":"info","text":"See ![callout](note-asset://dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.png)"}',
+    '```',
     '![real](note-asset://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png)',
   ].join('\n');
-  assert.deepEqual(extractExportImageAssetUris(withCodeAsset), [
+  assert.deepEqual(extractExportImageAssetUris(withCodeAsset).sort(), [
     'note-asset://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png',
+    'note-asset://dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.png',
   ]);
+
+  // Inline TeX escapes (e.g. $\{x\}$) survive save -> preprocessDisplayMathMarkdown -> CommonMark unescape -> re-save
+  const rawSetMath = 'Set $\\{x\\}$ and $\\alpha_i$ with `$\\{code\\}$`';
+  const preInline = preprocessDisplayMathMarkdown(rawSetMath);
+  assert.ok(preInline.includes('$\\\\{x\\\\}$'), preInline);
+  assert.ok(preInline.includes('`$\\{code\\}$`'), preInline);
+  // Simulate CommonMark backslash unescaping on the preprocessed paragraph text
+  const afterCmark = preInline.replace(/\\([\\*_~\[\]<>])/g, '$1');
+  assert.equal(afterCmark, rawSetMath);
 
   // Inline math survives serializeDocToMarkdown -> buildNoteExportHtml without backslash/underscore escaping
   const inlineMathDoc = {

@@ -757,6 +757,32 @@ export function NotesStageView(props: {
   const exportCurrentNote = async (format: 'html' | 'pdf') => {
     exportMenuOpen.set(false);
     if (exporting() || !sessionState().doc) return;
+    const g = globalThis as unknown as {
+      document?: {
+        createElement: (tag: string) => { href: string; download: string; click: () => void };
+      };
+      window?: {
+        open: (
+          u: string,
+          t: string,
+        ) => {
+          document: { write: (s: string) => void; close: () => void };
+          focus: () => void;
+          print: () => void;
+          close: () => void;
+        } | null;
+      };
+    };
+    // Acquire the print popup synchronously within the click gesture before any async awaits
+    // so browser pop-up blockers do not swallow the print window on slow assets or cold math fonts.
+    let webPrintPopup: ReturnType<NonNullable<typeof g.window>['open']> = null;
+    if (format === 'pdf' && !host.exportNoteDocument && g.window) {
+      webPrintPopup = g.window.open('', '_blank');
+      if (!webPrintPopup) {
+        docSession.setError(tr('Pop-up blocked — allow pop-ups to print or save as PDF.'));
+        return;
+      }
+    }
     exporting.set(true);
     try {
       const markdown = docSession.serializeCurrentMarkdown();
@@ -840,21 +866,6 @@ export function NotesStageView(props: {
           });
         }
       } else if (typeof Blob !== 'undefined') {
-        const g = globalThis as unknown as {
-          document?: {
-            createElement: (tag: string) => { href: string; download: string; click: () => void };
-          };
-          window?: {
-            open: (
-              u: string,
-              t: string,
-            ) => {
-              document: { write: (s: string) => void; close: () => void };
-              focus: () => void;
-              print: () => void;
-            } | null;
-          };
-        };
         if (format === 'html' && g.document) {
           const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
           const url = URL.createObjectURL(blob);
@@ -864,17 +875,23 @@ export function NotesStageView(props: {
           a.click();
           setTimeout(() => URL.revokeObjectURL(url), 1000);
           toast.show({ tone: 'info', message: tr('Exported HTML file.') });
-        } else if (g.window) {
-          const popup = g.window.open('', '_blank');
-          if (popup) {
-            popup.document.write(html);
-            popup.document.close();
-            popup.focus();
-            popup.print();
-          }
+        } else if (webPrintPopup) {
+          webPrintPopup.document.write(html);
+          webPrintPopup.document.close();
+          webPrintPopup.focus();
+          webPrintPopup.print();
+          webPrintPopup = null;
         }
       }
     } catch (reason) {
+      if (webPrintPopup) {
+        try {
+          webPrintPopup.close();
+        } catch {
+          // Ignore close errors.
+        }
+        webPrintPopup = null;
+      }
       if (alive) {
         docSession.setError(
           reason instanceof Error ? reason.message : tr('Unable to export note.'),
