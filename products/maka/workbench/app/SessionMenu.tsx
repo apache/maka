@@ -96,12 +96,7 @@ export function SessionMenuItems(props: {
         />
       </If>
       <If when={!!session.appliedRole}>
-        <Item
-          action="role"
-          label={tr('Applied role')}
-          text={tr('Applied role')}
-          icon="bot"
-        />
+        <Item action="role" label={tr('Applied role')} text={tr('Applied role')} icon="bot" />
       </If>
       <If when={props.childrenAvailable || props.besideAvailable || !!session.appliedRole}>
         <MenuSeparator style={menuSeparatorStyle()} />

@@ -45,7 +45,11 @@
     },
     {
       "id": "recover",
-      "editFile": { "path": "artifacts/recovery.txt", "old": "state=started", "new": "state=recovered" }
+      "editFile": {
+        "path": "artifacts/recovery.txt",
+        "old": "state=started",
+        "new": "state=recovered"
+      }
     },
     {
       "id": "verify",
@@ -62,6 +66,11 @@
   "faults": [
     { "step": "read", "attempt": 1, "at": "beforeHeaders", "emit": "http429" },
     { "step": "write", "attempt": 1, "at": "beforeHeaders", "emit": "http503" },
-    { "step": "interrupted-check", "attempt": 1, "at": "afterFirstCompleteCall", "emit": "disconnect" }
+    {
+      "step": "interrupted-check",
+      "attempt": 1,
+      "at": "afterFirstCompleteCall",
+      "emit": "disconnect"
+    }
   ]
 }

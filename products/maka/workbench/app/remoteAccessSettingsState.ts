@@ -380,12 +380,19 @@ export function createRemoteAccessSettings() {
         serverRevokeTarget.set(null);
         serverRevokeError.set('');
       }
-      if (scope === 'builtin' && !fleetServer()?.builtinAttached && typeof host.fleetServerStatus === 'function') {
-        void host.fleetServerStatus().then((nextFleet) => {
-          if (run === generation && nextFleet) {
-            fleetServer.set(nextFleet as FleetServerStatus);
-          }
-        }).catch(() => {});
+      if (
+        scope === 'builtin' &&
+        !fleetServer()?.builtinAttached &&
+        typeof host.fleetServerStatus === 'function'
+      ) {
+        void host
+          .fleetServerStatus()
+          .then((nextFleet) => {
+            if (run === generation && nextFleet) {
+              fleetServer.set(nextFleet as FleetServerStatus);
+            }
+          })
+          .catch(() => {});
       }
     } catch (error) {
       if (run !== generation) return;

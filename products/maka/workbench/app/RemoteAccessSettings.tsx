@@ -205,9 +205,7 @@ function RemoteAccessForm({ owner }: Props) {
               <SettingsRow
                 label={tr('Connection status')}
                 description={
-                  live().connectedRelays.length > 0
-                    ? live().connectedRelays.join(' · ')
-                    : undefined
+                  live().connectedRelays.length > 0 ? live().connectedRelays.join(' · ') : undefined
                 }
                 trailing={
                   <Text
@@ -235,11 +233,7 @@ function RemoteAccessForm({ owner }: Props) {
                 description={live().error!}
                 tone="danger"
                 trailing={
-                  <SettingsButton
-                    label={tr('Retry')}
-                    disabled={disabled()}
-                    onPress={owner.retry}
-                  />
+                  <SettingsButton label={tr('Retry')} disabled={disabled()} onPress={owner.retry} />
                 }
               />
             </If>
@@ -278,9 +272,7 @@ function RemoteAccessForm({ owner }: Props) {
             <SettingsRow
               label={tr('Device ID')}
               detail={
-                <Text style={{ ...peerIdStyle, color: C.muted }}>
-                  {shortPeerId(live().peerId)}
-                </Text>
+                <Text style={{ ...peerIdStyle, color: C.muted }}>{shortPeerId(live().peerId)}</Text>
               }
               trailing={
                 <SettingsButton
@@ -417,9 +409,7 @@ function RemoteAccessForm({ owner }: Props) {
             <SettingsAnchor id="paired-devices">
               <SettingsRow
                 label={tr('Legacy paired devices')}
-                description={
-                  owner.devices().length === 0 ? tr('No paired devices') : undefined
-                }
+                description={owner.devices().length === 0 ? tr('No paired devices') : undefined}
               />
               <Each of={owner.devices()} key={(device) => device.peerId}>
                 {(device) => (
@@ -451,7 +441,9 @@ function RemoteAccessForm({ owner }: Props) {
 
             <SettingsRow
               label={tr('Connect computer manually (WebSocket)')}
-              description={tr('Direct wss:// connection using a provisioned Root ID and Bearer token.')}
+              description={tr(
+                'Direct wss:// connection using a provisioned Root ID and Bearer token.',
+              )}
             />
             <SettingsInput
               label={tr('Root ID')}
@@ -689,7 +681,9 @@ function BuiltinServerSection({ owner }: Props) {
                       ? tr(
                           'Paste this link into Maka Desktop on another computer, or run the CLI command on a headless server.',
                         )
-                      : tr('Scan this QR code in Maka on iPhone, or copy the link for another device.')
+                      : tr(
+                          'Scan this QR code in Maka on iPhone, or copy the link for another device.',
+                        )
                   }
                   trailing={
                     <SettingsButton
@@ -729,7 +723,9 @@ function BuiltinServerSection({ owner }: Props) {
                 <If when={invite()!.role !== 'host' && invite()!.localWebUrl}>
                   <SettingsRow
                     label={tr('This computer’s browser')}
-                    description={tr('Opens the local loopback Web Console bound directly to this server.')}
+                    description={tr(
+                      'Opens the local loopback Web Console bound directly to this server.',
+                    )}
                     trailing={
                       <SettingsButton
                         label={tr('Open in this browser')}
@@ -939,7 +935,9 @@ function BuiltinServerSection({ owner }: Props) {
               />
               <SettingsSwitch
                 label={tr('Serve Web console')}
-                description={tr('Expose the built-in browser console and live chat UI on the API port.')}
+                description={tr(
+                  'Expose the built-in browser console and live chat UI on the API port.',
+                )}
                 checked={form()!.webEnabled}
                 disabled={disabled()}
                 onPress={() => owner.editBuiltin({ webEnabled: !form()!.webEnabled })}
@@ -1084,8 +1082,7 @@ function JoinServerSection({ owner }: Props) {
   const ext = () => owner.externalServer();
   const externalClientUrl = () => owner.fleetServer()?.serverUrl ?? null;
   const invalidMembership = () => owner.builtinStatus()?.blockedReason === 'invalidMembership';
-  const joinedExternal = () =>
-    Boolean(ext() || externalClientUrl() || invalidMembership());
+  const joinedExternal = () => Boolean(ext() || externalClientUrl() || invalidMembership());
   const hostOnly = () => Boolean(ext() && !externalClientUrl());
   const sameServer = () =>
     Boolean(
@@ -1431,7 +1428,9 @@ function Pairing({ owner }: Props) {
           label={tr('Verification code')}
           description={tr('Confirm this code matches on the new device.')}
           trailing={
-            <Text style={{ fontSize: fontSizes.body, fontWeight: fontWeights.medium, color: C.text }}>
+            <Text
+              style={{ fontSize: fontSizes.body, fontWeight: fontWeights.medium, color: C.text }}
+            >
               {owner.sas()!.sas}
             </Text>
           }
