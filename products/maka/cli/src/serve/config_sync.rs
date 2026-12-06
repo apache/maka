@@ -655,7 +655,7 @@ impl RoleChange {
         };
         Ok(match self.previous {
             Some(previous) => RoleUndo::Restore {
-                previous,
+                previous: Box::new(previous),
                 expected_digest: role.digest,
             },
             None => RoleUndo::Delete(RoleDelete {
@@ -672,7 +672,7 @@ impl RoleChange {
 enum RoleUndo {
     Delete(RoleDelete),
     Restore {
-        previous: RoleDetail,
+        previous: Box<RoleDetail>,
         expected_digest: String,
     },
 }

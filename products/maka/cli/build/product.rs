@@ -148,8 +148,7 @@ pub fn bundle() {
         product.join("product-version.txt").to_str().unwrap(),
         authoring.to_str().unwrap()
     );
-    let mut originals =
-        String::from("#[cfg(test)] const ORIGINAL_FILES: &[(&str, &str, &[u8])] = &[\n");
+
     let packages = product.join("packages");
     let mut entries = fs::read_dir(&packages)
         .unwrap()
@@ -173,9 +172,7 @@ pub fn bundle() {
                 .to_str()
                 .unwrap()
                 .replace('\\', "/");
-            originals.push_str(&format!(
-                "({name:?}, {relative:?}, include_bytes!({path:?})),\n"
-            ));
+
             let bytes = fs::read(path).unwrap();
             source.push_str(&format!("({relative:?}, {}),\n", bytes.len()));
             contents.extend_from_slice(&bytes);
@@ -184,8 +181,6 @@ pub fn bundle() {
             .unwrap();
         source.push_str("] },\n");
     }
-    source.push_str("];\n");
-    source.push_str(&originals);
     source.push_str("];\n");
     maka_ui_build::write_if_changed(&output.join("product-assets.rs"), source.as_bytes()).unwrap();
 }

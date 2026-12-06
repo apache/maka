@@ -69,8 +69,6 @@ fn main() {
         !locale_tags.is_empty(),
         "expected non-default locales in locales.manifest.json"
     );
-    let mut generated_locales =
-        String::from("#[cfg(test)]\npub(crate) const NON_ENGLISH_TAGS: &[&str] = &[\n");
     for &tag in &locale_tags {
         let source = format!("locales/{tag}.json");
         println!("cargo:rerun-if-changed={source}");
@@ -79,10 +77,9 @@ fn main() {
             &zstd::stream::compress_file(&source, 9).expect("compress workbench locale"),
         )
         .expect("write workbench locale");
-        generated_locales.push_str(&format!("    {tag:?},\n"));
     }
-    generated_locales.push_str(
-        "];\n\npub(crate) fn frame(locale: &str) -> Option<&'static [u8]> {\n    match locale {\n",
+    let mut generated_locales = String::from(
+        "pub(crate) fn frame(locale: &str) -> Option<&'static [u8]> {\n    match locale {\n",
     );
     for &tag in &locale_tags {
         generated_locales.push_str(&format!(

@@ -242,7 +242,7 @@ impl Args {
                     match maka_updater::try_acquire_root_lease(&root).await {
                         Ok(RootLeaseAttempt::Absent) => break (None, Some(launch), false),
                         Ok(RootLeaseAttempt::Acquired(lease)) => {
-                            break (Some(lease), Some(launch), false);
+                            break (Some(*lease), Some(launch), false);
                         }
                         Ok(RootLeaseAttempt::Busy) => {
                             drop(launch);

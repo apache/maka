@@ -41,7 +41,7 @@ pub(super) struct Library {
 }
 pub(super) enum Input {
     Ready {
-        message: MessageInput,
+        message: Box<MessageInput>,
         required_tools: BTreeSet<String>,
     },
     Rejected {
@@ -300,7 +300,7 @@ impl Owner {
                     reject(SendRejection::SkillsUnavailable, Some(invocation))
                 }
                 maka_skills::PreparedInvocation::Passthrough => Ok(Input::Ready {
-                    message,
+                    message: Box::new(message),
                     required_tools: Default::default(),
                 }),
                 maka_skills::PreparedInvocation::Ready { .. } => {
@@ -408,7 +408,7 @@ impl Owner {
         maka_agent_facts::input::validate_receipts(&message.preparation)
             .map_err(|_| "agent_skill_preparation_invalid")?;
         Ok(Input::Ready {
-            message,
+            message: Box::new(message),
             required_tools,
         })
     }

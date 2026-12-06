@@ -429,7 +429,7 @@ impl MessageDictation {
                     }
                     #[cfg(not(any(target_os = "macos", windows)))]
                     {
-                        let _ = path;
+                        let () = path;
                         Ok(true)
                     }
                 },

@@ -18,6 +18,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { globSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -55,11 +56,24 @@ async function run(args, env) {
 
 export async function productTests(root = repository) {
   const directory = 'products/maka/bundle/tests';
-  const tests = (await readdir(join(root, directory)))
-    .filter((name) => name.endsWith('.test.mjs'))
-    .sort()
-    .map((name) => join(directory, name));
-  if (!tests.length) throw new Error(`No product tests found in ${directory}`);
+  let bundleTests = [];
+  let bundleDirPresent = true;
+  try {
+    bundleTests = (await readdir(join(root, directory)))
+      .filter((name) => name.endsWith('.test.mjs'))
+      .sort()
+      .map((name) => join(directory, name));
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+    bundleDirPresent = false;
+  }
+  const pluginTests = globSync(['plugins/**/*.test.mjs'], { cwd: root })
+    .map((path) => path.replaceAll('\\', '/'))
+    .sort();
+  const tests = [...bundleTests, ...pluginTests];
+  if (bundleDirPresent && !tests.length) {
+    throw new Error(`No product tests found in ${directory}`);
+  }
   return tests;
 }
 
@@ -68,7 +82,7 @@ async function product(action, args) {
   const tests = action === 'test' ? await productTests() : [];
   const env = { ...process.env, MAKA_UI_BUNDLER: await uiCompiler() };
   await run(['products/maka/bundle/scripts/build.mjs', ...(action === 'build' ? args : [])], env);
-  if (action === 'test') {
+  if (action === 'test' && tests.length > 0) {
     await run(['--test', '--test-concurrency=1', ...args, ...tests], env);
   }
 }

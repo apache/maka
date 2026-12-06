@@ -360,7 +360,7 @@ pub struct RoleDelete {
 )]
 pub enum RoleResult {
     Saved {
-        role: RoleDetail,
+        role: Box<RoleDetail>,
     },
     Deleted {
         slug: RoleSlug,
@@ -433,7 +433,7 @@ pub enum AgentRoleToolOutput {
         writable_locations: Vec<RoleLocation>,
     },
     Read {
-        role: Option<RoleDetail>,
+        role: Option<Box<RoleDetail>>,
     },
     Result {
         result: RoleResult,

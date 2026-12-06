@@ -207,8 +207,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cli = Cli::parse();
     if let Some(cassette) = &cli.calibrate {
-        let report = maka_mock_ai::proxy::calibrate_cassette(cassette)
-            .map_err(|e| std::io::Error::other(e))?;
+        let report =
+            maka_mock_ai::proxy::calibrate_cassette(cassette).map_err(std::io::Error::other)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
         if !report.passed() {
             std::process::exit(2);

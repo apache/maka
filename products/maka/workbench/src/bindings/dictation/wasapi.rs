@@ -355,10 +355,10 @@ impl Recorder {
                     }
                     let stopped = unsafe { stream.client.Stop() };
                     let wav = stream.pcm.wav();
-                    if let Err(e) = stopped {
-                        if wav.is_none() || e.code() != AUDCLNT_E_DEVICE_INVALIDATED {
-                            return Err(endpoint_problem(e, stream.selected));
-                        }
+                    if let Err(e) = stopped
+                        && (wav.is_none() || e.code() != AUDCLNT_E_DEVICE_INVALIDATED)
+                    {
+                        return Err(endpoint_problem(e, stream.selected));
                     }
                     Ok(wav)
                 })();

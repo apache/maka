@@ -200,7 +200,7 @@ pub(super) async fn while_open<T>(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 async fn request_microphone(
     start: impl FnOnce(*mut std::ffi::c_void, extern "C" fn(*mut std::ffi::c_void, bool)),
 ) -> Result<(), String> {

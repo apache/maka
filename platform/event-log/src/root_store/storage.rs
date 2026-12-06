@@ -406,11 +406,7 @@ impl RootStore {
             return Err(StoreError::SessionBusy);
         };
 
-        let plan = self
-            .log
-            .connection
-            .run(|connection| plan_orphan_checkpoint_gc(connection))
-            .await?;
+        let plan = self.log.connection.run(plan_orphan_checkpoint_gc).await?;
 
         let report = tokio::task::spawn_blocking(move || {
             execute_checkpoint_sweep(&root_path, &root_id, plan, true)
