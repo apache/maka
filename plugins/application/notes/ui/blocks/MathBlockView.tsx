@@ -22,6 +22,7 @@ import { Input, TextView, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
 import {
+  bodyTextStyle,
   Button,
   C,
   captionTextStyle,
@@ -116,7 +117,7 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
               <Text
                 style={{
                   ...captionTextStyle,
-                  color: editing() ? C.surface : C.text,
+                  color: editing() ? C.onAccent : C.text,
                   fontWeight: fontWeights.medium,
                 }}
               >
@@ -178,7 +179,14 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
               </Button>
             }
           >
-            <TextView markdown={previewMarkdown()} style={{ width: '100%' }} />
+            <TextView
+              markdown={previewMarkdown()}
+              style={{ width: '100%' }}
+              styles={{
+                root: { ...bodyTextStyle, color: C.text },
+                paragraph: bodyTextStyle,
+              }}
+            />
           </If>
         </View>
       </View>

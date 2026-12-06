@@ -634,7 +634,11 @@ function InlineInteractionCard(props: {
     );
   }
   if (request.kind === 'form' || request.kind === 'system_permission') {
-    return <Text>{tr('Review on Desktop')}</Text>;
+    return (
+      <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+        {tr('Review on Desktop')}
+      </Text>
+    );
   }
 
   const badge = () => interactionBadge(req().kind);

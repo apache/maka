@@ -5605,7 +5605,7 @@ export function Conversation(props: ConversationProps) {
                     open.set(!open());
                   }}
                 >
-                  <Text style={captionTextStyle}>{label}</Text>
+                  <Text style={{ ...captionTextStyle, color: C.muted }}>{label}</Text>
                 </Disclosure>
                 <If when={open()}>
                   <AnswerSourceList sources={sources} openLink={openLink} />
