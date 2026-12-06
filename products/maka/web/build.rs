@@ -99,10 +99,26 @@ fn main() {
 ",
     );
     for (route, file_path) in files {
+        // Embed one canonical representation per asset: prefer the precompressed
+        // .gz sidecar when smaller (served zero-copy to browsers, decompressed on
+        // demand for non-gzip clients) instead of tripling binary size with raw,
+        // .gz, and .br copies.
+        if route.ends_with(".br") || route.ends_with(".gz") {
+            continue;
+        }
         let content_type = content_type_for(&file_path);
-        let immutable =
-            route != "/index.html" && route != "/index.html.br" && route != "/index.html.gz";
-        let abs = file_path
+        let immutable = route != "/index.html";
+        let mut gz_os = file_path.as_os_str().to_os_string();
+        gz_os.push(".gz");
+        let gz_path = PathBuf::from(gz_os);
+        let raw_len = fs::metadata(&file_path)
+            .expect("stat built web asset")
+            .len();
+        let (embed_path, gzipped) = match fs::metadata(&gz_path) {
+            Ok(meta) if meta.is_file() && meta.len() < raw_len => (gz_path, true),
+            _ => (file_path, false),
+        };
+        let abs = embed_path
             .canonicalize()
             .expect("canonicalize built web asset");
         generated.push_str(&format!(
@@ -110,12 +126,14 @@ fn main() {
         path: {:?},
         content_type: {:?},
         bytes: include_bytes!({:?}),
+        gzipped: {},
         immutable: {},
     }},
 ",
             route,
             content_type,
             abs.to_string_lossy(),
+            gzipped,
             immutable,
         ));
     }
@@ -173,11 +191,7 @@ fn content_type_for(path: &Path) -> &'static str {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
-    let base = name
-        .strip_suffix(".br")
-        .or_else(|| name.strip_suffix(".gz"))
-        .unwrap_or(name);
-    let ext = base.rsplit_once('.').map(|(_, ext)| ext);
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext);
     match ext {
         Some("html") => "text/html; charset=utf-8",
         Some("js" | "mjs") => "text/javascript; charset=utf-8",

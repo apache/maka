@@ -8169,6 +8169,7 @@ name = "maka-remote-transport"
 version = "0.3.0"
 dependencies = [
  "axum",
+ "flate2",
  "futures-util",
  "hex",
  "httparse",
