@@ -14,6 +14,8 @@
     ".github/workflows/pr.yml",
     ".github/workflows/ci.yml",
     "tools/mock-ai/src/watchdog.rs",
+    "tools/mock-ai/src/auditor.rs",
+    "tools/mock-ai/src/diagnostic.rs",
     "tools/mock-ai/src/proxy.rs",
     "products/maka/cli/Cargo.toml",
     "products/maka/cli/tests/upgrade_compat.rs",

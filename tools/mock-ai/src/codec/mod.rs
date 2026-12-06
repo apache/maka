@@ -322,16 +322,3 @@ fn unix_timestamp() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-
-#[cfg(test)]
-fn sse_json(frame: &EncodedFrame) -> Value {
-    let WireFrame::Sse(bytes) = &frame.wire else {
-        panic!("expected SSE, got {frame:?}");
-    };
-    let payload = std::str::from_utf8(bytes)
-        .unwrap()
-        .lines()
-        .find_map(|line| line.strip_prefix("data: "))
-        .expect("SSE data line");
-    serde_json::from_str(payload).unwrap()
-}

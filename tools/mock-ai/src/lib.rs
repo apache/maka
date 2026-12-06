@@ -25,8 +25,10 @@
 //! RPM/TPM rate limiting, JSON Schema tool argument synthesis, inline invariant watchdog,
 //! Prometheus metrics, and optional TLS / YAML rules / transparent proxy record & replay.
 
+pub mod auditor;
 pub mod codec;
 pub mod control;
+pub mod diagnostic;
 pub mod handler;
 pub mod metrics;
 pub mod pacing;
@@ -46,7 +48,15 @@ pub mod tls;
 pub mod watchdog;
 pub mod workload;
 
+pub use auditor::{
+    AuditCategory, AuditFinding, AuditMetrics, AuditReport, AuditSeverity, CustomCheckResult,
+    RuntimeAuditConfig, RuntimeAuditor,
+};
 pub use control::{ControlPlaneConfig, CustomResponse, CustomRouteFn, ModelEntry, StoredResponses};
+pub use diagnostic::{
+    DIAGNOSTIC_DIR_ENV, DIAGNOSTIC_LINE_PREFIX, DIAGNOSTIC_SCHEMA_VERSION, DiagnosticBundle,
+    DiagnosticEvent, assert_audit_clean,
+};
 pub use handler::{
     ChainHandler, FnHandler, InteractiveHandler, ScriptedHandler, SessionTracker, TurnContext,
     TurnDecision, TurnHandle, TurnHandler,
