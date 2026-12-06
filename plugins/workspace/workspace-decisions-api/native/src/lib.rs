@@ -185,7 +185,6 @@ impl Handler for Service {
                             headers: vec![HeaderPatch { name, change }],
                         },
                     };
-                    // Validate against the stored key as well, for Authorization conflicts.
                     let result = owner
                         .repository
                         .patch_credentials(input.url, input.revision, patch)

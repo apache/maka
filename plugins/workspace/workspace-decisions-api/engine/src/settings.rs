@@ -38,10 +38,18 @@ pub enum Protocol {
     GeminiDecisions,
 }
 impl Protocol {
+    pub fn api_key_header_name(self) -> &'static str {
+        match self {
+            Self::Jev | Self::OpenAiDecisions => "Authorization",
+            Self::GeminiDecisions => "x-goog-api-key",
+        }
+    }
     fn api_key_header(self, key: &str) -> (&'static str, String) {
         match self {
-            Self::Jev | Self::OpenAiDecisions => ("Authorization", format!("Bearer {key}")),
-            Self::GeminiDecisions => ("x-goog-api-key", key.to_string()),
+            Self::Jev | Self::OpenAiDecisions => {
+                (self.api_key_header_name(), format!("Bearer {key}"))
+            }
+            Self::GeminiDecisions => (self.api_key_header_name(), key.to_string()),
         }
     }
 }
@@ -206,11 +214,22 @@ impl Secrets {
         }
         Ok(())
     }
+    pub fn auth_header_conflict(&self, protocol: Protocol) -> Option<&'static str> {
+        self.api_key.as_ref()?;
+        let name = protocol.api_key_header_name();
+        self.headers
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+            .then_some(name)
+    }
     pub fn request_headers(
         &self,
         protocol: Protocol,
     ) -> Result<Vec<(String, String)>, storage::StoreError> {
         self.validate()?;
+        if self.auth_header_conflict(protocol).is_some() {
+            return Err(invalid_headers());
+        }
         let mut headers: Vec<_> = self
             .headers
             .iter()
@@ -219,13 +238,6 @@ impl Secrets {
         headers.push(("Content-Type".into(), "application/json".into()));
         if let Some(key) = &self.api_key {
             let (name, value) = protocol.api_key_header(key);
-            if self
-                .headers
-                .keys()
-                .any(|existing| existing.eq_ignore_ascii_case(name))
-            {
-                return Err(invalid_headers());
-            }
             headers.push((name.into(), value));
         }
         Ok(headers)

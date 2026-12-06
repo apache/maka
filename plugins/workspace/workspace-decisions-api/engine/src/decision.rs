@@ -189,6 +189,8 @@ pub enum Error {
     Unsupported(&'static str),
     #[error("Decisions API is disabled or its endpoint credential is not configured")]
     Unavailable,
+    #[error("Decisions API custom {0} header conflicts with the configured API key")]
+    CredentialConflict(&'static str),
     #[error("Decisions API network access is not authorized")]
     Denied,
     #[error("Decision request cancelled")]
@@ -314,7 +316,7 @@ fn distribution(p: impl Iterator<Item = f64>) -> bool {
         }
         sum += v;
     }
-    (sum - 1.0).abs() <= 0.01
+    (0.99..=1.01).contains(&sum)
 }
 #[derive(Clone)]
 pub struct DecisionsApi {
@@ -356,6 +358,9 @@ impl DecisionsApi {
             .ok_or(Error::Unavailable)?;
         let secrets: Secrets = serde_json::from_str(&key).map_err(|_| Error::Unavailable)?;
         secrets.validate().map_err(|_| Error::Unavailable)?;
+        if let Some(header) = secrets.auth_header_conflict(settings.protocol) {
+            return Err(Error::CredentialConflict(header));
+        }
         let owned = call::Owned::new(parent.child().map_err(|_| Error::Denied)?);
         let scope = owned.scope();
         let result = tokio::select! {
