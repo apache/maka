@@ -872,34 +872,69 @@ fn list_assets_sync(
     })
 }
 
+/// Strict reference scan used before destructive unreferenced-only deletion.
+/// Unlike `scan_summaries_sync`, any unreadable directory entry or `.md` file
+/// aborts with an error rather than treating unreadable notes as zero references.
+fn collect_referenced_asset_ids_strict(notes_dir: &Path) -> Result<BTreeSet<String>, String> {
+    ensure_dirs(notes_dir)?;
+    let entries = fs::read_dir(notes_dir).map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
+    let mut referenced = BTreeSet::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
+        let path = entry.path();
+        let meta = fs::metadata(&path)
+            .map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if ext != "md" {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if validate_id(id).is_err() {
+            continue;
+        }
+        let content = fs::read_to_string(&path)
+            .map_err(|e| format!("notes_asset_scan_failed: {id}: {e}"))?;
+        for asset_id in extract_asset_refs(&content) {
+            referenced.insert(asset_id);
+        }
+    }
+    Ok(referenced)
+}
+
 fn delete_assets_sync(
     notes_dir: &Path,
-    cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
+    _cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
     input: DeleteAssetsInput,
 ) -> Result<DeleteAssetsOutput, String> {
+    if input.ids.is_empty() {
+        return Ok(DeleteAssetsOutput {
+            deleted_ids: Vec::new(),
+            reclaimed_bytes: 0,
+        });
+    }
+
+    let mut unique = BTreeSet::new();
+    let candidate_ids: Vec<String> = input
+        .ids
+        .into_iter()
+        .filter(|id| unique.insert(id.clone()))
+        .collect();
+
     let target_ids: Vec<String> = if input.unreferenced_only {
-        let listed = list_assets_sync(notes_dir, cache)?;
-        let requested: Option<BTreeSet<String>> = if input.ids.is_empty() {
-            None
-        } else {
-            Some(input.ids.into_iter().collect())
-        };
-        listed
-            .assets
+        let referenced = collect_referenced_asset_ids_strict(notes_dir)?;
+        candidate_ids
             .into_iter()
-            .filter(|a| {
-                a.referenced_by.is_empty()
-                    && requested.as_ref().is_none_or(|set| set.contains(&a.id))
-            })
-            .map(|a| a.id)
+            .filter(|id| !referenced.contains(id))
             .collect()
     } else {
-        let mut unique = BTreeSet::new();
-        input
-            .ids
-            .into_iter()
-            .filter(|id| unique.insert(id.clone()))
-            .collect()
+        candidate_ids
     };
 
     let assets_dir = notes_dir.join("assets");
@@ -908,23 +943,43 @@ fn delete_assets_sync(
 
     for id in target_ids {
         let asset_path = assets_dir.join(&id);
-        let Ok(meta) = fs::metadata(&asset_path) else {
-            continue;
+        let meta = match fs::metadata(&asset_path) {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("notes_asset_stat_failed: {e}")),
         };
-        if !meta.is_file() {
-            continue;
-        }
         let size = meta.len();
-        fs::remove_file(&asset_path).map_err(|e| format!("notes_asset_delete_failed: {e}"))?;
-        reclaimed_bytes = reclaimed_bytes.saturating_add(size);
+
+        // Remove the .mime sidecar first so a read-only/locked sidecar fails cleanly
+        // without leaving an orphan sidecar or miscounting reclaimed bytes.
         let mime_path = assets_dir.join(format!("{id}.mime"));
-        if let Ok(mime_meta) = fs::metadata(&mime_path)
-            && mime_meta.is_file()
-        {
-            let _ = fs::remove_file(&mime_path);
-            reclaimed_bytes = reclaimed_bytes.saturating_add(mime_meta.len());
+        let mut mime_reclaimed = 0u64;
+        match fs::metadata(&mime_path) {
+            Ok(mime_meta) if mime_meta.is_file() => match fs::remove_file(&mime_path) {
+                Ok(()) => {
+                    mime_reclaimed = mime_meta.len();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("notes_asset_sidecar_delete_failed: {e}")),
+            },
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("notes_asset_sidecar_stat_failed: {e}")),
         }
-        deleted_ids.push(id);
+
+        match fs::remove_file(&asset_path) {
+            Ok(()) => {
+                reclaimed_bytes = reclaimed_bytes
+                    .saturating_add(size)
+                    .saturating_add(mime_reclaimed);
+                deleted_ids.push(id);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(mime_reclaimed);
+            }
+            Err(e) => return Err(format!("notes_asset_delete_failed: {e}")),
+        }
     }
 
     Ok(DeleteAssetsOutput {
@@ -943,14 +998,14 @@ fn decode_percent_uri_path(raw: &str) -> String {
     let src = stripped.as_bytes();
     let mut i = 0;
     while i < src.len() {
-        if src[i] == b'%' && i + 2 < src.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&src[i + 1..i + 3])
-                && let Ok(val) = u8::from_str_radix(hex_str, 16)
-            {
-                bytes.push(val);
-                i += 3;
-                continue;
-            }
+        if src[i] == b'%'
+            && i + 2 < src.len()
+            && let Ok(hex_str) = std::str::from_utf8(&src[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            bytes.push(val);
+            i += 3;
+            continue;
         }
         bytes.push(src[i]);
         i += 1;

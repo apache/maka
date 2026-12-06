@@ -60,6 +60,7 @@ export interface RememberedTabEntry {
 export interface DraftVault {
   nextVersion(): number;
   get(docKey: string): SavedNoteDraft | undefined;
+  allDrafts(): readonly SavedNoteDraft[];
   save(docKey: string, draft: SavedNoteDraft): void;
   clear(docKey: string, upToVersion?: number): void;
   getTab(tabKey: string): RememberedTabEntry | undefined;
@@ -80,6 +81,7 @@ export function createDraftVault(): DraftVault {
   };
 
   const get = (docKey: string): SavedNoteDraft | undefined => drafts.get(docKey);
+  const allDrafts = (): readonly SavedNoteDraft[] => Array.from(drafts.values());
 
   const save = (docKey: string, draft: SavedNoteDraft): void => {
     if (draft.editVersion > versionCounter) versionCounter = draft.editVersion;
@@ -124,6 +126,7 @@ export function createDraftVault(): DraftVault {
   return {
     nextVersion,
     get,
+    allDrafts,
     save,
     clear,
     getTab,

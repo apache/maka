@@ -50,11 +50,31 @@ import {
 } from '../../../../products/maka/workbench/app/ui';
 import type { NoteAssetInfo, NotesListAssetsOutput, PersonalNotesStore } from './store';
 
-type AssetFilter = 'all' | 'unused' | 'images' | 'videos' | 'other';
+type AssetFilter = 'all' | 'unlinked' | 'images' | 'videos' | 'other';
 
 type AssetConfirmRequest =
-  | { kind: 'clean_unused'; count: number; bytes: number }
-  | { kind: 'delete_one'; asset: NoteAssetInfo };
+  | {
+      kind: 'delete_selected';
+      ids: readonly string[];
+      totalBytes: number;
+      referencedCount: number;
+    }
+  | { kind: 'delete_one'; asset: NoteAssetInfo; inLocalDraft: boolean };
+
+const NOTE_ASSET_URI_RE = /note-asset:\/\/([A-Za-z0-9.]+)/g;
+
+function extractDraftAssetIds(store: PersonalNotesStore): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const draft of store.vault().allDrafts()) {
+    NOTE_ASSET_URI_RE.lastIndex = 0;
+    let match: RegExpExecArray | null = NOTE_ASSET_URI_RE.exec(draft.markdown);
+    while (match) {
+      if (match[1]) ids.add(match[1]);
+      match = NOTE_ASSET_URI_RE.exec(draft.markdown);
+    }
+  }
+  return ids;
+}
 
 function assetKind(mime: string): 'image' | 'video' | 'other' {
   if (mime.startsWith('image/')) return 'image';
@@ -80,6 +100,8 @@ export function NotesStorageView(props: {
   input: StoragePluginViewInput;
 }) {
   const data = signal<NotesListAssetsOutput | null>(null);
+  const draftAssetIds = signal<ReadonlySet<string>>(extractDraftAssetIds(props.store));
+  const selectedIds = signal<ReadonlySet<string>>(new Set());
   const loading = signal(true);
   const busy = signal(false);
   const error = createText();
@@ -94,54 +116,95 @@ export function NotesStorageView(props: {
     ++seq;
   });
 
-  const load = async (silent = false) => {
+  const isAssetReferenced = (asset: NoteAssetInfo): boolean =>
+    asset.referencedBy.length > 0 || draftAssetIds().has(asset.id);
+
+  const load = async (silent = false): Promise<boolean> => {
     const ticket = ++seq;
     if (!silent || !data()) loading.set(true);
     if (!silent) error.set('');
     try {
       const result = await props.store.listAssets();
-      if (!alive || ticket !== seq) return;
+      if (!alive || ticket !== seq) return false;
+      const existing = new Set(result.assets.map((a) => a.id));
+      const nextSelected = new Set<string>();
+      for (const id of selectedIds()) {
+        if (existing.has(id)) nextSelected.add(id);
+      }
       batch(() => {
         data.set(result);
+        draftAssetIds.set(extractDraftAssetIds(props.store));
+        selectedIds.set(nextSelected);
         error.set('');
         loading.set(false);
       });
+      return true;
     } catch (reason) {
-      if (!alive || ticket !== seq) return;
+      if (!alive || ticket !== seq) return false;
       batch(() => {
+        draftAssetIds.set(extractDraftAssetIds(props.store));
         error.set(errorText(reason, 'Could not load note attachments.'));
         loading.set(false);
       });
+      return false;
     }
   };
 
   void load(false);
 
+  const toggleSelected = (id: string) => {
+    const next = new Set(selectedIds());
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    selectedIds.set(next);
+  };
+
   const filteredAssets = computed(() => {
     const assets = data()?.assets ?? [];
     const current = filter();
     if (current === 'all') return assets;
-    if (current === 'unused') return assets.filter((a) => a.referencedBy.length === 0);
+    if (current === 'unlinked') return assets.filter((a) => !isAssetReferenced(a));
     if (current === 'images') return assets.filter((a) => assetKind(a.mimeType) === 'image');
     if (current === 'videos') return assets.filter((a) => assetKind(a.mimeType) === 'video');
     return assets.filter((a) => assetKind(a.mimeType) === 'other');
   });
 
-  const counts = computed(() => {
+  const stats = computed(() => {
     const assets = data()?.assets ?? [];
-    let unused = 0;
+    let unlinked = 0;
+    let unlinkedBytes = 0;
     let images = 0;
     let videos = 0;
     let other = 0;
     for (const asset of assets) {
-      if (asset.referencedBy.length === 0) unused += 1;
+      if (!isAssetReferenced(asset)) {
+        unlinked += 1;
+        unlinkedBytes += asset.byteLength;
+      }
       const kind = assetKind(asset.mimeType);
       if (kind === 'image') images += 1;
       else if (kind === 'video') videos += 1;
       else other += 1;
     }
-    return { all: assets.length, unused, images, videos, other };
+    return { all: assets.length, unlinked, unlinkedBytes, images, videos, other };
   });
+
+  const openDeleteSelectedConfirm = () => {
+    const assets = data()?.assets ?? [];
+    const chosen = selectedIds();
+    const ids: string[] = [];
+    let totalBytes = 0;
+    let referencedCount = 0;
+    for (const asset of assets) {
+      if (!chosen.has(asset.id)) continue;
+      ids.push(asset.id);
+      totalBytes += asset.byteLength;
+      if (isAssetReferenced(asset)) referencedCount += 1;
+    }
+    if (ids.length === 0) return;
+    confirmError.set('');
+    confirm.set({ kind: 'delete_selected', ids, totalBytes, referencedCount });
+  };
 
   const executeConfirm = () => {
     const req = confirm();
@@ -150,15 +213,59 @@ export function NotesStorageView(props: {
     confirmError.set('');
     void (async () => {
       try {
-        const res =
-          req.kind === 'clean_unused'
-            ? await props.store.deleteAssets({ unreferencedOnly: true })
-            : await props.store.deleteAssets({ ids: [req.asset.id] });
+        const requestedIds = req.kind === 'delete_selected' ? [...req.ids] : [req.asset.id];
+        const forceReferenced =
+          req.kind === 'delete_selected'
+            ? req.referencedCount > 0
+            : req.asset.referencedBy.length > 0 || req.inLocalDraft;
+        const res = await props.store.deleteAssets({
+          ids: requestedIds,
+          unreferencedOnly: !forceReferenced,
+        });
         if (!alive) return;
         confirm.set(null);
-        await Promise.all([load(true), props.input.refreshOverview()]);
+        const deletedSet = new Set(res.deletedIds);
+        if (deletedSet.size > 0) {
+          const remaining = new Set<string>();
+          for (const id of selectedIds()) {
+            if (!deletedSet.has(id)) remaining.add(id);
+          }
+          selectedIds.set(remaining);
+        }
+        const [refreshed] = await Promise.all([load(true), props.input.refreshOverview()]);
         if (!alive) return;
-        if (res.deletedIds.length > 0) {
+        const kept = requestedIds.length - res.deletedIds.length;
+        if (res.deletedIds.length === 0) {
+          toast.show({
+            tone: 'info',
+            message: tr(
+              'No attachments were removed — they are now referenced by a personal note or already deleted.',
+            ),
+          });
+        } else if (!refreshed) {
+          toast.show({
+            tone: 'info',
+            message: tr(
+              'Removed {count} attachment(s) · freed {size}, but the list could not be refreshed.',
+              {
+                count: res.deletedIds.length,
+                size: formatStorageBytes(res.reclaimedBytes),
+              },
+            ),
+          });
+        } else if (kept > 0) {
+          toast.show({
+            tone: 'info',
+            message: tr(
+              'Removed {count} attachment(s) · freed {size} · {kept} newly referenced kept',
+              {
+                count: res.deletedIds.length,
+                size: formatStorageBytes(res.reclaimedBytes),
+                kept,
+              },
+            ),
+          });
+        } else {
           toast.show({
             tone: 'info',
             message: tr('Removed {count} attachment(s) · freed {size}', {
@@ -166,8 +273,6 @@ export function NotesStorageView(props: {
               size: formatStorageBytes(res.reclaimedBytes),
             }),
           });
-        } else {
-          toast.show({ tone: 'info', message: tr('No unused attachments to remove.') });
         }
       } catch (reason) {
         if (alive) {
@@ -180,11 +285,11 @@ export function NotesStorageView(props: {
   };
 
   const filters: readonly { id: AssetFilter; label: () => string }[] = [
-    { id: 'all', label: () => tr('All ({count})', { count: counts().all }) },
-    { id: 'unused', label: () => tr('Unused ({count})', { count: counts().unused }) },
-    { id: 'images', label: () => tr('Images ({count})', { count: counts().images }) },
-    { id: 'videos', label: () => tr('Videos ({count})', { count: counts().videos }) },
-    { id: 'other', label: () => tr('Other ({count})', { count: counts().other }) },
+    { id: 'all', label: () => tr('All ({count})', { count: stats().all }) },
+    { id: 'unlinked', label: () => tr('Unlinked ({count})', { count: stats().unlinked }) },
+    { id: 'images', label: () => tr('Images ({count})', { count: stats().images }) },
+    { id: 'videos', label: () => tr('Videos ({count})', { count: stats().videos }) },
+    { id: 'other', label: () => tr('Other ({count})', { count: stats().other }) },
   ];
 
   return (
@@ -203,6 +308,10 @@ export function NotesStorageView(props: {
         }
       >
         <SettingsBody>
+          <If when={error().length > 0}>
+            <SettingsProblem message={error()} retry={() => void load(false)} />
+          </If>
+
           <View style={{ ...sheetStyle(12), padding: 16, gap: 12 }}>
             <View
               style={{
@@ -213,7 +322,7 @@ export function NotesStorageView(props: {
                 gap: 10,
               }}
             >
-              <View style={{ gap: 2 }}>
+              <View style={{ gap: 2, flexShrink: 1 }}>
                 <Text
                   style={{
                     fontSize: fontSizes.title,
@@ -224,15 +333,20 @@ export function NotesStorageView(props: {
                   {formatStorageBytes(data()!.totalBytes)}
                 </Text>
                 <Text style={{ ...captionTextStyle, color: C.muted }}>
-                  {data()!.unreferencedCount > 0
-                    ? tr('{count} attachments · {unused} unused ({size})', {
+                  {stats().unlinked > 0
+                    ? tr('{count} attachments · {unlinked} not in personal notes ({size})', {
                         count: data()!.assets.length,
-                        unused: data()!.unreferencedCount,
-                        size: formatStorageBytes(data()!.unreferencedBytes),
+                        unlinked: stats().unlinked,
+                        size: formatStorageBytes(stats().unlinkedBytes),
                       })
-                    : tr('{count} attachments · all referenced', {
+                    : tr('{count} attachments · all in personal notes', {
                         count: data()!.assets.length,
                       })}
+                </Text>
+                <Text style={{ ...captionTextStyle, color: C.muted }}>
+                  {tr(
+                    'Only saved personal notes and local drafts are checked. Workspace Markdown files are not scanned.',
+                  )}
                 </Text>
               </View>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -241,19 +355,19 @@ export function NotesStorageView(props: {
                   disabled={busy() || loading()}
                   onPress={() => void load(false)}
                 />
-                <SettingsButton
-                  label={tr('Clean unused')}
-                  tone="danger"
-                  disabled={busy() || data()!.unreferencedCount === 0}
-                  onPress={() => {
-                    confirmError.set('');
-                    confirm.set({
-                      kind: 'clean_unused',
-                      count: data()!.unreferencedCount,
-                      bytes: data()!.unreferencedBytes,
-                    });
-                  }}
-                />
+                <If when={selectedIds().size > 0}>
+                  <SettingsButton
+                    label={tr('Clear selection')}
+                    disabled={busy()}
+                    onPress={() => selectedIds.set(new Set())}
+                  />
+                  <SettingsButton
+                    label={tr('Delete selected ({count})', { count: selectedIds().size })}
+                    tone="danger"
+                    disabled={busy()}
+                    onPress={openDeleteSelectedConfirm}
+                  />
+                </If>
               </View>
             </View>
           </View>
@@ -278,8 +392,8 @@ export function NotesStorageView(props: {
                     <Text
                       style={{
                         ...captionTextStyle,
-                        fontWeight: active() ? fontWeights.medium : fontWeights.regular,
-                        color: active() ? C.text : C.secondary,
+                        fontWeight: active() ? fontWeights.semibold : fontWeights.regular,
+                        color: active() ? C.accent : C.muted,
                       }}
                     >
                       {item().label()}
@@ -293,54 +407,69 @@ export function NotesStorageView(props: {
           <If
             when={filteredAssets().length > 0}
             else={
-              <View style={{ ...sheetStyle(12), padding: 20, alignItems: 'center' }}>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
+              <View
+                style={{
+                  ...sheetStyle(12),
+                  padding: 20,
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+              >
+                <Text style={{ ...bodyTextStyle, color: C.muted }}>
                   {data()!.assets.length === 0
-                    ? tr('No note attachments stored yet')
-                    : tr('No attachments match this filter')}
+                    ? tr('No note attachments stored yet.')
+                    : tr('No attachments match this filter.')}
                 </Text>
               </View>
             }
           >
-            <SettingsSection title={tr('Attachments')}>
+            <SettingsSection>
               <Each of={filteredAssets()} key={(asset) => asset.id}>
                 {(asset, index) => {
-                  const unused = () => asset().referencedBy.length === 0;
-                  const metaLine = () => {
-                    const parts = [asset().mimeType];
-                    const when = formatRelativeTime(asset().updatedAt);
-                    if (when) parts.push(when);
+                  const inDraft = () => draftAssetIds().has(asset().id);
+                  const unlinked = () => !isAssetReferenced(asset());
+                  const checked = () => selectedIds().has(asset().id);
+                  const subtitle = () => {
+                    const parts = [asset().mimeType, formatRelativeTime(asset().updatedAt)];
+                    if (unlinked()) parts.push(tr('Not in personal notes'));
                     return parts.join(' · ');
                   };
                   return (
-                    <View>
+                    <View
+                      style={{
+                        borderTopWidth: index() > 0 ? 1 : 0,
+                        borderTopColor: C.line,
+                      }}
+                    >
                       <SettingsRow
-                        line={index() > 0}
                         leading={
-                          <Icon
-                            name={assetIcon(asset().mimeType)}
-                            size={16}
-                            color={unused() ? C.warning : C.secondary}
-                          />
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                            <Button
+                              focusStyle={quietFocusStyle()}
+                              onPress={() => toggleSelected(asset().id)}
+                              accessibilityLabel={tr('Select attachment')}
+                              style={{
+                                width: 18,
+                                height: 18,
+                                borderRadius: radius(4),
+                                borderWidth: 1,
+                                borderColor: checked() ? C.accent : C.line,
+                                backgroundColor: checked() ? C.accent : 'transparent',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                            >
+                              <If when={checked()}>
+                                <Icon name="check" size={12} color={C.surface} />
+                              </If>
+                            </Button>
+                            <Icon name={assetIcon(asset().mimeType)} size={16} color={C.muted} />
+                          </View>
                         }
                         label={compactAssetId(asset().id)}
-                        description={metaLine()}
+                        description={subtitle()}
                         trailing={
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                            <If when={unused()}>
-                              <View
-                                style={{
-                                  paddingHorizontal: 6,
-                                  paddingVertical: 2,
-                                  borderRadius: radius(999),
-                                  backgroundColor: stateLayer('hover'),
-                                }}
-                              >
-                                <Text style={{ ...captionTextStyle, color: C.warning }}>
-                                  {tr('Unused')}
-                                </Text>
-                              </View>
-                            </If>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                             <Text
                               style={{
                                 ...bodyTextStyle,
@@ -356,13 +485,17 @@ export function NotesStorageView(props: {
                               disabled={busy()}
                               onPress={() => {
                                 confirmError.set('');
-                                confirm.set({ kind: 'delete_one', asset: asset() });
+                                confirm.set({
+                                  kind: 'delete_one',
+                                  asset: asset(),
+                                  inLocalDraft: inDraft(),
+                                });
                               }}
                             />
                           </View>
                         }
                       />
-                      <If when={asset().referencedBy.length > 0}>
+                      <If when={asset().referencedBy.length > 0 || inDraft()}>
                         <View
                           style={{
                             flexDirection: 'row',
@@ -374,31 +507,49 @@ export function NotesStorageView(props: {
                             paddingBottom: 10,
                           }}
                         >
-                          <Text style={{ ...captionTextStyle, color: C.muted }}>
-                            {tr('Used in:')}
-                          </Text>
-                          <Each of={asset().referencedBy} key={(ref) => ref.id}>
-                            {(ref) => (
-                              <Button
-                                focusStyle={quietFocusStyle()}
-                                onPress={() => {
-                                  props.input.openStageUri?.(`note://${ref().id}`);
-                                }}
-                                style={{
-                                  paddingHorizontal: 8,
-                                  paddingVertical: 2,
-                                  borderRadius: radius(999),
-                                  borderWidth: 1,
-                                  borderColor: C.line,
-                                  backgroundColor: stateLayer('hover'),
-                                }}
-                              >
-                                <Text style={{ ...captionTextStyle, color: C.accent }}>
-                                  {ref().title}
-                                </Text>
-                              </Button>
-                            )}
-                          </Each>
+                          <If when={asset().referencedBy.length > 0}>
+                            <Text style={{ ...captionTextStyle, color: C.muted }}>
+                              {tr('Used in:')}
+                            </Text>
+                            <Each of={asset().referencedBy} key={(ref) => ref.id}>
+                              {(ref) => (
+                                <Button
+                                  focusStyle={quietFocusStyle()}
+                                  onPress={() => {
+                                    props.input.openStageUri?.(`note://${ref().id}`);
+                                  }}
+                                  style={{
+                                    paddingHorizontal: 8,
+                                    paddingVertical: 2,
+                                    borderRadius: radius(999),
+                                    borderWidth: 1,
+                                    borderColor: C.line,
+                                    backgroundColor: stateLayer('hover'),
+                                  }}
+                                >
+                                  <Text style={{ ...captionTextStyle, color: C.accent }}>
+                                    {ref().title}
+                                  </Text>
+                                </Button>
+                              )}
+                            </Each>
+                          </If>
+                          <If when={inDraft()}>
+                            <View
+                              style={{
+                                paddingHorizontal: 8,
+                                paddingVertical: 2,
+                                borderRadius: radius(999),
+                                borderWidth: 1,
+                                borderColor: C.line,
+                                backgroundColor: stateLayer('hover'),
+                              }}
+                            >
+                              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                                {tr('In unsaved draft')}
+                              </Text>
+                            </View>
+                          </If>
                         </View>
                       </If>
                     </View>
@@ -434,24 +585,37 @@ function AssetConfirmDialog(props: {
 }) {
   const copy = () => {
     const req = props.request;
-    if (req.kind === 'clean_unused') {
+    if (req.kind === 'delete_selected') {
+      if (req.referencedCount > 0) {
+        return {
+          title: tr('Delete referenced attachments?'),
+          body: tr(
+            '{referenced} of {count} selected attachment(s) ({size}) are still referenced by personal notes or local drafts. Deleting them will break embedded images or videos.',
+            {
+              referenced: req.referencedCount,
+              count: req.ids.length,
+              size: formatStorageBytes(req.totalBytes),
+            },
+          ),
+          confirmLabel: tr('Delete anyway'),
+        };
+      }
       return {
-        title: tr('Remove unused note attachments?'),
+        title: tr('Delete selected attachments?'),
         body: tr(
-          'Permanently delete {count} unreferenced attachment(s) and free {size}. Notes that reference other files are unaffected.',
-          { count: req.count, size: formatStorageBytes(req.bytes) },
+          'Permanently delete {count} selected attachment(s) ({size}). Only saved personal notes and local drafts are checked — workspace Markdown files are not scanned.',
+          { count: req.ids.length, size: formatStorageBytes(req.totalBytes) },
         ),
-        confirmLabel: tr('Clean unused'),
+        confirmLabel: tr('Delete selected'),
       };
     }
-    if (req.asset.referencedBy.length > 0) {
+    if (req.asset.referencedBy.length > 0 || req.inLocalDraft) {
       return {
         title: tr('Delete referenced attachment?'),
         body: tr(
-          'This file ({size}) is still referenced by {count} note(s). Deleting it will break embedded images or videos in those notes.',
+          'This file ({size}) is still referenced by personal notes or a local draft. Deleting it will break embedded images or videos in those notes.',
           {
             size: formatStorageBytes(req.asset.byteLength),
-            count: req.asset.referencedBy.length,
           },
         ),
         confirmLabel: tr('Delete anyway'),
@@ -459,9 +623,12 @@ function AssetConfirmDialog(props: {
     }
     return {
       title: tr('Delete attachment?'),
-      body: tr('Permanently delete this unused attachment ({size}).', {
-        size: formatStorageBytes(req.asset.byteLength),
-      }),
+      body: tr(
+        'Permanently delete this attachment ({size}). Only saved personal notes and local drafts are checked — workspace Markdown files are not scanned.',
+        {
+          size: formatStorageBytes(req.asset.byteLength),
+        },
+      ),
       confirmLabel: tr('Delete'),
     };
   };

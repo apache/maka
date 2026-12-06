@@ -165,7 +165,7 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
         || (endpoint == "notes"
             && matches!(
                 method,
-                "create" | "edit" | "delete" | "storeAsset" | "importAsset"
+                "create" | "edit" | "delete" | "storeAsset" | "importAsset" | "deleteAssets"
             ))
 }
 fn settings_owner(operation: &Operation, owner: &ServiceOwner) -> bool {
