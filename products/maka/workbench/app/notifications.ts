@@ -23,6 +23,7 @@ import type { Output } from './host';
 import type { BrowserSession } from './browsing';
 import { ownTitleBar } from './chrome';
 import { tr } from './locale';
+import { createNotificationPressCoordinator } from './notificationActivation';
 import { sessionStatusCaption } from './sessionStatus';
 
 export type BotHead = Pick<
@@ -159,7 +160,7 @@ export function watchNotifications(props: {
   sessions(): readonly BrowserSession[] | null;
   bot(): BotHead | null;
   viewing(sessionId: string): boolean;
-  open(sessionId: string): void;
+  open(sessionId: string): Promise<unknown> | void;
   readSession(sessionId: string): Promise<SessionDetail | null>;
 }) {
   if (!ownTitleBar) return;
@@ -170,6 +171,10 @@ export function watchNotifications(props: {
   const inFlight = new Map<string, { kind: 'idle' | 'waiting'; cancel(): void }>();
   let badge: number | undefined;
   let checking = false;
+  const pressCoordinator = createNotificationPressCoordinator({
+    open: (id) => props.open(id),
+    focus: () => Window.get('main')?.focus(),
+  });
 
   function cancelInFlight() {
     for (const entry of inFlight.values()) entry.cancel();
@@ -178,11 +183,11 @@ export function watchNotifications(props: {
   cleanup(() => {
     pending.clear();
     cancelInFlight();
+    pressCoordinator.dispose();
   });
   cleanup(
     Notifications.on('press', ({ id }) => {
-      Window.get('main')?.focus();
-      props.open(id);
+      void pressCoordinator.press(id);
     }),
   );
 

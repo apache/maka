@@ -378,3 +378,56 @@ export function watchUsageLimits(
     if (currentEntry.subscribers.size === 0) clearTimer(currentEntry);
   };
 }
+
+export interface UsageLimitsSubscription {
+  sync(target: UsageTarget | null, active: boolean): void;
+  dispose(): void;
+}
+
+/**
+ * Coordinates lifecycle-aware usage limit watching for a single consumer.
+ * Preserves the last observation across background -> active transitions for the same
+ * target key and revision, while clearing immediately when the target changes or disappears.
+ */
+export function createUsageLimitsSubscription(
+  host: UsageLimitsHost,
+  publish: (observation: UsageObservation | null) => void,
+): UsageLimitsSubscription {
+  let activeKey: string | null = null;
+  let activeRevision: number | undefined;
+  let stop: (() => void) | undefined;
+  const detach = () => {
+    stop?.();
+    stop = undefined;
+  };
+  return {
+    sync(current, active) {
+      if (!current) {
+        detach();
+        activeKey = null;
+        activeRevision = undefined;
+        publish(null);
+        return;
+      }
+      const key = usageTargetKey(current);
+      const revision = current.kind === 'connection' ? current.basis?.revision : undefined;
+      const sameTarget = key === activeKey && revision === activeRevision;
+      if (!active) {
+        detach();
+        if (!sameTarget) {
+          activeKey = key;
+          activeRevision = revision;
+          publish(peekUsageLimits(host, current));
+        }
+        return;
+      }
+      if (sameTarget && stop !== undefined) return;
+      detach();
+      activeKey = key;
+      activeRevision = revision;
+      if (!sameTarget) publish(null);
+      stop = watchUsageLimits(host, current, publish);
+    },
+    dispose: detach,
+  };
+}
