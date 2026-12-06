@@ -28,6 +28,9 @@ type NoteSummary = ServiceMethods['notes']['list']['output']['notes'][number];
 type NoteDocument = ServiceMethods['notes']['create']['output']['note'];
 type NotesEditOutput = ServiceMethods['notes']['edit']['output'];
 type NotesStoreAssetOutput = ServiceMethods['notes']['storeAsset']['output'];
+export type NotesListAssetsOutput = ServiceMethods['notes']['listAssets']['output'];
+export type NoteAssetInfo = NotesListAssetsOutput['assets'][number];
+type NotesDeleteAssetsOutput = ServiceMethods['notes']['deleteAssets']['output'];
 type NotesWatchEvent = ServiceMethods['notes']['watch']['output'];
 import type { Host } from '../../../../products/maka/workbench/app/host';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
@@ -298,6 +301,28 @@ export function createPersonalNotesStore(host: Host) {
     }
   };
 
+  const listAssets = async (): Promise<NotesListAssetsOutput> => {
+    return host.query('notes', 'listAssets', {});
+  };
+
+  const deleteAssets = async (options: {
+    ids?: string[];
+    unreferencedOnly?: boolean;
+  }): Promise<NotesDeleteAssetsOutput> => {
+    const attempt = await host.settingsMutation('notes', 'deleteAssets', {
+      ids: options.ids ?? [],
+      unreferencedOnly: options.unreferencedOnly ?? false,
+    });
+    const out = unwrapMutationReply<NotesDeleteAssetsOutput>(attempt);
+    if (!out) throw new Error('Unable to delete note assets on Host.');
+    for (const id of out.deletedIds) {
+      const uri = `note-asset://${id}`;
+      assetDataUriCache.delete(uri);
+      assetPlaybackUrlCache.delete(uri);
+    }
+    return out;
+  };
+
   const resolveAssetDataUri = async (uri: string): Promise<string | null> => {
     if (!uri.startsWith('note-asset://')) return uri;
     if (VIDEO_ASSET_EXT_RE.test(uri)) return null;
@@ -341,6 +366,8 @@ export function createPersonalNotesStore(host: Host) {
     deleteNote,
     storeAsset,
     importAsset,
+    listAssets,
+    deleteAssets,
     resolveAssetPlaybackUrl,
     resolveAssetDataUri,
     searchPersonal,

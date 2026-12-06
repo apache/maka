@@ -18,17 +18,20 @@
  */
 
 import type { JSX } from 'nsh';
-import type {
-  StageSearchContext,
-  StageSearchItem,
-  StageViewProps,
-  UiActivation,
-  UiContext,
-  UiHost,
+import {
+  storagePluginView,
+  type StageSearchContext,
+  type StageSearchItem,
+  type StageViewProps,
+  type StoragePluginViewInput,
+  type UiActivation,
+  type UiContext,
+  type UiHost,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { NotesStageView, type NotesRouteParams } from './NotesStageView';
+import { NotesStorageView } from './NotesStorageView';
 import { createPersonalNotesStore, listWorkspaceMarkdownFiles } from './store';
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
@@ -99,6 +102,17 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
         kind: 'command',
         run() {
           context.runtime.openStage(stageTarget);
+        },
+      },
+      storage: {
+        kind: 'view',
+        contract: storagePluginView.id,
+        render(props) {
+          return (
+            <HostProvider value={host}>
+              <NotesStorageView store={store} input={props.input as StoragePluginViewInput} />
+            </HostProvider>
+          );
         },
       },
     },

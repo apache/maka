@@ -57,6 +57,10 @@ export default localizePackage({
           title: localizedTitle('Notes'),
           description: localizedTitle('Open live notes in the right stage'),
         },
+        storage: {
+          kind: 'view',
+          contract: 'maka.storage.plugin',
+        },
       },
     },
   },

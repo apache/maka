@@ -357,6 +357,17 @@ export interface SettingsViewInput {
 
 export const settingsViewContract = defineUiViewContract<SettingsViewInput>('maka.settings');
 
+export interface StoragePluginViewInput {
+  readonly packageId: string;
+  /** Refresh Storage Settings totals after plugin-side cleanup. */
+  refreshOverview(): Promise<void>;
+  /** Open a Stage URI (for example `note://...`) from the plugin storage manager. */
+  openStageUri?(uri: string): boolean;
+}
+
+export const storagePluginView =
+  defineUiViewContract<StoragePluginViewInput>('maka.storage.plugin');
+
 export interface SettingsPageAction {
   label: string;
   run(): void;
