@@ -65,12 +65,12 @@ const NOTE_ASSET_URI_RE = /note-asset:\/\/([A-Za-z0-9.]+)/g;
 
 function extractDraftAssetIds(store: PersonalNotesStore): ReadonlySet<string> {
   const ids = new Set<string>();
-  for (const draft of store.vault().allDrafts()) {
+  for (const markdown of store.vault().allLiveMarkdowns()) {
     NOTE_ASSET_URI_RE.lastIndex = 0;
-    let match: RegExpExecArray | null = NOTE_ASSET_URI_RE.exec(draft.markdown);
+    let match: RegExpExecArray | null = NOTE_ASSET_URI_RE.exec(markdown);
     while (match) {
       if (match[1]) ids.add(match[1]);
-      match = NOTE_ASSET_URI_RE.exec(draft.markdown);
+      match = NOTE_ASSET_URI_RE.exec(markdown);
     }
   }
   return ids;
