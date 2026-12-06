@@ -573,7 +573,7 @@ pub fn compile_docs(
     code.push_str("pub mod i18n_docs {\n");
     code.push_str("    use maka_i18n::BuiltinLocale;\n");
     code.push_str("    use std::sync::OnceLock;\n\n");
-    code.push_str(&format!("    const FRAMES: [&'static [u8]; {count}] = [\n"));
+    code.push_str(&format!("    const FRAMES: [&[u8]; {count}] = [\n"));
 
     for entry in &manifest.locales {
         let text = contents.get(&entry.tag).unwrap_or_else(|| {

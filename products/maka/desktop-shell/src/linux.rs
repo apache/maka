@@ -359,6 +359,7 @@ impl ConnectedView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn follow(
     window: glib::WeakRef<gtk::ApplicationWindow>,
     view: Rc<AppView>,

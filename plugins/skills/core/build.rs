@@ -199,7 +199,6 @@ fn main() {
         .parent()
         .unwrap();
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let mut originals = String::from("#[cfg(test)] const ORIGINALS: &[(&str, &str, &[u8])] = &[\n");
     let mut source = String::from("const BUNDLED: &[Bundled] = &[\n");
     for (id, relative, resources) in [
         ("maka-cua", "platform/computer-use/skills/maka-cua", &[][..]),
@@ -260,12 +259,9 @@ fn main() {
                 "None".into()
             };
             source.push_str(&format!("({name:?}, {text}),\n"));
-            originals.push_str(&format!("({id:?}, {name:?}, include_bytes!({path:?})),\n"));
         }
         source.push_str("] },\n");
     }
-    source.push_str("];\n");
-    source.push_str(&originals);
     source.push_str("];\n");
     fs::write(output.join("bundled.rs"), source).unwrap();
 }
