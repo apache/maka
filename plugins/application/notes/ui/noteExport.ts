@@ -427,6 +427,14 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
         continue;
       }
 
+      const renderNestedBlocks = (nested: string[]): string => {
+        if (nested.length === 0) return '';
+        if (depth < 12) return renderBlockLines(nested, depth + 1);
+        // Past the recursion cap, emit literal escaped text so nothing is lost and
+        // fenced code examples inside deep containers never trigger asset/image parsing.
+        return `<pre class="code-block"><code>${escHtml(nested.join('\n'))}</code></pre>`;
+      };
+
       // Blockquote
       if (line.trimStart().startsWith('>')) {
         const qLines: string[] = [];
@@ -434,43 +442,9 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
           qLines.push(lines[i]!.replace(/^\s*>\s?/, ''));
           i += 1;
         }
-        // Track matching fence char/length inside blockquotes so 4-backtick outer fences
-        // containing 3-backtick examples stay inside code and do not emit example images.
-        let quoteFence: { ch: string; len: number } | null = null;
-        const renderedQuoteLines: string[] = [];
-        for (const ql of qLines) {
-          if (quoteFence) {
-            renderedQuoteLines.push(`<code>${escHtml(ql)}</code>`);
-            const closeRe = new RegExp(`^ {0,3}${quoteFence.ch}{${quoteFence.len},}[ \\t]*$`);
-            if (closeRe.test(ql)) quoteFence = null;
-          } else {
-            const open = ql.match(/^ {0,3}(`{3,}|~{3,})/);
-            if (open) {
-              const marker = open[1]!;
-              quoteFence = { ch: marker[0]!, len: marker.length };
-              renderedQuoteLines.push(`<code>${escHtml(ql)}</code>`);
-            } else {
-              renderedQuoteLines.push(
-                renderInlineMarkdown(ql, assets, options.renderMathSvg, options.onImageAssetUri),
-              );
-            }
-          }
-        }
-        htmlParts.push(`<blockquote>${renderedQuoteLines.join('<br />')}</blockquote>`);
+        htmlParts.push(`<blockquote>${renderNestedBlocks(qLines)}</blockquote>`);
         continue;
       }
-
-      const renderContinuation = (cont: string[]): string => {
-        if (cont.length === 0) return '';
-        if (depth < 12) return renderBlockLines(cont, depth + 1);
-        return cont
-          .filter((l) => l.trim().length > 0)
-          .map(
-            (l) =>
-              `<p>${renderInlineMarkdown(l.trim(), assets, options.renderMathSvg, options.onImageAssetUri)}</p>`,
-          )
-          .join('');
-      };
 
       // Unordered or task list
       const ulStart = line.match(/^( {0,3})([-*+])( +)(.*)$/);
@@ -482,7 +456,7 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
           const minIndent = itemMatch[1]!.length + itemMatch[2]!.length + itemMatch[3]!.length;
           const rawItem = itemMatch[4]!;
           const { cont, nextIdx } = collectListContinuation(lines, i + 1, minIndent);
-          const contHtml = renderContinuation(cont);
+          const contHtml = renderNestedBlocks(cont);
           const task = rawItem.match(/^\[([ xX])\]\s+(.*)$/);
           if (task) {
             const checked = task[1]!.toLowerCase() === 'x';
@@ -518,7 +492,7 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
           const minIndent = itemMatch[1]!.length + itemMatch[2]!.length + 1 + itemMatch[3]!.length;
           const rawItem = itemMatch[4]!;
           const { cont, nextIdx } = collectListContinuation(lines, i + 1, minIndent);
-          const contHtml = renderContinuation(cont);
+          const contHtml = renderNestedBlocks(cont);
           items.push(
             `<li>${renderInlineMarkdown(rawItem, assets, options.renderMathSvg, options.onImageAssetUri)}${contHtml}</li>`,
           );

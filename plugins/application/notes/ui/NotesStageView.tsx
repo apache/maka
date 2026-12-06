@@ -798,7 +798,7 @@ export function NotesStageView(props: {
       );
 
       let renderMermaidSvg: ((src: string) => string | null) | undefined;
-      if (/^[ \t]*(`{3,}|~{3,})\s*mermaid\b/im.test(markdown)) {
+      if (/^[ \t>]*(`{3,}|~{3,})\s*mermaid\b/im.test(markdown)) {
         try {
           const mod = await loadDiagramSvg();
           renderMermaidSvg = (src: string) => {

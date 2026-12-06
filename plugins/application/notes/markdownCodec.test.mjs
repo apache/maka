@@ -706,13 +706,48 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
     '- First\n  ```math\n  E = mc^2\n  ```\n',
   );
 
-  // Deeply nested lists (14 levels) never silently drop content past the recursion depth cap
-  const deepListMd = Array.from(
+  // Blockquote containing a math fence renders the SVG inside <blockquote>
+  const quoteMathDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'blockquote',
+        content: [{ type: 'makaMath', attrs: { source: 'E = mc^2', delimiter: 'dollar' } }],
+      },
+    ],
+  };
+  const quoteMathMd = serializeDocToMarkdown(quoteMathDoc);
+  const quoteMathSeen = [];
+  const quoteMathHtml = buildNoteExportHtml({
+    markdown: quoteMathMd,
+    renderMathSvg: (tex, display) => {
+      if (display) quoteMathSeen.push(tex);
+      return '<svg class="quote-math"></svg>';
+    },
+  });
+  assert.deepEqual(quoteMathSeen, ['E = mc^2']);
+  assert.ok(
+    quoteMathHtml.includes(
+      '<blockquote><div class="math-block"><svg class="quote-math"></svg></div></blockquote>',
+    ),
+    quoteMathHtml,
+  );
+
+  // Deeply nested lists (14 levels) preserve text past the recursion cap without parsing code examples as assets
+  const deepListLines = Array.from(
     { length: 14 },
     (_, idx) => `${'  '.repeat(idx)}- Level ${idx + 1}`,
-  ).join('\n');
+  );
+  const deepIndent = '  '.repeat(14);
+  deepListLines.push(
+    `${deepIndent}${'```md'}`,
+    `${deepIndent}![deep-example](note-asset://eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.png)`,
+    `${deepIndent}${'```'}`,
+  );
+  const deepListMd = deepListLines.join('\n');
   const deepHtml = buildNoteExportHtml({ markdown: deepListMd });
   assert.ok(deepHtml.includes('Level 14'), deepHtml);
+  assert.deepEqual(extractExportImageAssetUris(deepListMd), []);
   assert.ok(inlineHtml.includes('<em>italics</em>'), inlineHtml);
 
   assert.ok(html.includes('<h1>Technical Spec</h1>'));
