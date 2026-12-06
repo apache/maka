@@ -1059,6 +1059,7 @@
   "Discovery web tools": "网页工具",
   "Discovery workspace": "Bot 工作区",
   "Discovery workspace scope": "工作区权限为「{access}」。",
+  "Discovery: {title}": "主动发现：{title}",
   "Dismiss": "关闭",
   "Dismiss Goal": "关闭目标状态",
   "Dismiss action feedback": "关闭操作反馈",

@@ -26,6 +26,15 @@ import {
   discoveryTasks,
 } from '../app/discoveryCore.ts';
 import { quoteBotMessage } from '../app/botTranscriptCore.ts';
+import { activityMessage } from '../app/history.ts';
+
+test('discovery worker openings are activity, not messages sent by the user', () => {
+  assert.equal(
+    activityMessage({ kind: 'discovery', taskId: 'task-123', title: 'Check releases' }),
+    true,
+  );
+  assert.equal(activityMessage(undefined), false);
+});
 
 const approval = {
   target: {

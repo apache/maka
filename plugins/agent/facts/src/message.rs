@@ -80,6 +80,10 @@ pub enum MessageOrigin {
     DiscoveryReport {
         session_id: String,
     },
+    Discovery {
+        task_id: String,
+        title: String,
+    },
 }
 impl MessageOrigin {
     pub fn prompt_header(&self, language: crate::language::Language) -> String {
@@ -164,7 +168,8 @@ impl MessageOrigin {
             Self::SessionCompletion { .. }
             | Self::CrossRoot { .. }
             | Self::BotWorker { .. }
-            | Self::DiscoveryReport { .. } => {}
+            | Self::DiscoveryReport { .. }
+            | Self::Discovery { .. } => {}
         }
         header
     }
@@ -246,6 +251,13 @@ impl MessageOrigin {
                 crate::interaction::entity_id(automation_id)?;
                 if title.trim().is_empty() {
                     return Err("Automation title is empty");
+                }
+                Ok(())
+            }
+            Self::Discovery { task_id, title } => {
+                crate::interaction::entity_id(task_id)?;
+                if title.trim().is_empty() {
+                    return Err("Discovery title is empty");
                 }
                 Ok(())
             }
@@ -438,6 +450,25 @@ fn append<T: Clone>(target: &mut Option<Vec<T>>, source: Option<&[T]>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_origin_round_trips_without_automation_guidance() {
+        let json = serde_json::json!({
+            "kind": "discovery", "taskId": "task-123", "title": "Check releases"
+        });
+        let origin: MessageOrigin = serde_json::from_value(json.clone()).unwrap();
+        assert!(origin.validate().is_ok());
+        assert_eq!(serde_json::to_value(&origin).unwrap(), json);
+        let language = crate::language::Language::EN;
+        assert_eq!(
+            origin.prompt_header(language),
+            format!(
+                "{}{}]\n",
+                MessageOrigin::prompt_header_prefix(language),
+                serde_json::to_string(&origin).unwrap()
+            )
+        );
+    }
 
     #[test]
     fn atomic_starts_preserve_intent_without_accepting_mixed_queue_sources() {

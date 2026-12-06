@@ -281,6 +281,24 @@ mod tests {
     }
 
     #[test]
+    fn discovery_opening_shows_a_preview_and_expands_to_the_original_prompt() {
+        let mut app = headless_fixture(
+            "tests/fixtures/discovery.tsx",
+            Size::new(px(1100.0), px(900.0)),
+            false,
+        );
+        let disclosure = "role:button[/Discovery: Check releases/]";
+        let original = "text:/Earlier releases/";
+        app.wait_for("text:Discovery: Check releases").unwrap();
+        app.wait_for("text:/Check authorized sources/").unwrap();
+        assert!(!app.screen().matches(original).unwrap());
+        app.press(disclosure).unwrap();
+        app.wait_for(original).unwrap();
+        app.press(disclosure).unwrap();
+        assert!(!app.screen().matches(original).unwrap());
+    }
+
+    #[test]
     fn discovery_draft_preserves_group_choices_when_switching_tool_presets() {
         let mut app = headless_fixture(
             "tests/fixtures/discovery.tsx",

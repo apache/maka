@@ -1059,6 +1059,7 @@
   "Discovery web tools": "ウェブツール",
   "Discovery workspace": "Bot ワークスペース",
   "Discovery workspace scope": "ワークスペースアクセス：{access}。",
+  "Discovery: {title}": "プロアクティブ調査：{title}",
   "Dismiss": "閉じる",
   "Dismiss Goal": "ゴール表示を閉じる",
   "Dismiss action feedback": "操作フィードバックを閉じる",
