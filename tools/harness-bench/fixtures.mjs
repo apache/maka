@@ -150,10 +150,14 @@ function expectedMcpCall(spec, contents, action) {
     let output = parsed.text;
     if (parsed.kind === 'grep') {
       const content = contents.get(parsed.path);
-      if (content === undefined) throw new Error(`No scenario content for grep target ${parsed.path}`);
+      if (content === undefined)
+        throw new Error(`No scenario content for grep target ${parsed.path}`);
       const lines = content.split('\n');
       if (lines.at(-1) === '') lines.pop();
-      output = lines.filter((line) => line === parsed.marker).map((line) => line + '\n').join('');
+      output = lines
+        .filter((line) => line === parsed.marker)
+        .map((line) => line + '\n')
+        .join('');
     }
     return call('bench_exec_shell', { command }, output, { exitCode: 0 });
   }
@@ -196,11 +200,18 @@ function expectedWorkspace(spec, initialManifest, errors) {
 
 function validAuditRow(row) {
   const nonnegativeInteger = (value) => Number.isSafeInteger(value) && value >= 0;
-  if (!row || !nonnegativeInteger(row.seq) || row.seq < 1
-      || typeof row.tool !== 'string' || typeof row.ok !== 'boolean'
-      || !nonnegativeInteger(row.inputBytes) || !nonnegativeInteger(row.outputBytes)
-      || ![row.startedNs, row.endedNs, row.durationNs]
-        .every((value) => typeof value === 'string' && /^\d+$/.test(value))) {
+  if (
+    !row ||
+    !nonnegativeInteger(row.seq) ||
+    row.seq < 1 ||
+    typeof row.tool !== 'string' ||
+    typeof row.ok !== 'boolean' ||
+    !nonnegativeInteger(row.inputBytes) ||
+    !nonnegativeInteger(row.outputBytes) ||
+    ![row.startedNs, row.endedNs, row.durationNs].every(
+      (value) => typeof value === 'string' && /^\d+$/.test(value),
+    )
+  ) {
     return false;
   }
   return BigInt(row.endedNs) - BigInt(row.startedNs) === BigInt(row.durationNs);
@@ -252,10 +263,15 @@ async function verifyMcpAudit(path, groups, errors) {
     const unmatched = rows.slice(offset, offset + calls.length);
     offset += calls.length;
     for (const expected of calls) {
-      const index = unmatched.findIndex((row) => row.ok
-        && row.tool === expected.tool && row.path === expected.path
-        && row.exitCode === expected.exitCode
-        && row.inputBytes === expected.inputBytes && row.outputBytes === expected.outputBytes);
+      const index = unmatched.findIndex(
+        (row) =>
+          row.ok &&
+          row.tool === expected.tool &&
+          row.path === expected.path &&
+          row.exitCode === expected.exitCode &&
+          row.inputBytes === expected.inputBytes &&
+          row.outputBytes === expected.outputBytes,
+      );
       if (index < 0) {
         errors.push(`MCP audit mismatch at ${step}: expected ${JSON.stringify(expected)}`);
       } else {
@@ -266,7 +282,10 @@ async function verifyMcpAudit(path, groups, errors) {
   return proof;
 }
 
-export async function verifyWorkspace(spec, { workspaceDir, initialManifest, agentOutputText, mcpAuditPath }) {
+export async function verifyWorkspace(
+  spec,
+  { workspaceDir, initialManifest, agentOutputText, mcpAuditPath },
+) {
   const errors = [];
   const { hashes, mcpGroups } = expectedWorkspace(spec, initialManifest, errors);
   let root;
@@ -292,6 +311,7 @@ export async function verifyWorkspace(spec, { workspaceDir, initialManifest, age
   const markers = spec.steps.at(-1).finalAnswer.expectMarkers ?? [];
   const missingMarkers = markers.filter((marker) => !agentOutputText.includes(marker));
   for (const marker of missingMarkers) errors.push(`Missing final answer marker: ${marker}`);
-  const mcpAudit = spec.track === 'sharedMcp' ? await verifyMcpAudit(mcpAuditPath, mcpGroups, errors) : null;
+  const mcpAudit =
+    spec.track === 'sharedMcp' ? await verifyMcpAudit(mcpAuditPath, mcpGroups, errors) : null;
   return { passed: errors.length === 0, errors, files, missingMarkers, mcpAudit };
 }

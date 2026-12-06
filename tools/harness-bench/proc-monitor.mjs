@@ -40,15 +40,28 @@ export function killProcessGroup(pid, signal = 'SIGKILL') {
 }
 
 async function processTable() {
-  const { stdout } = await execFileAsync('/bin/ps', ['-axo', 'pid=,ppid=,pgid=,state=,rss=,pcpu='], {
-    env: { LC_ALL: 'C' },
-    maxBuffer: 8 * 1024 * 1024,
-  });
-  return stdout.trim().split('\n').map(line => {
-    const [pid, parent, group, state, rssKib, cpuPercent] = line.trim().split(/\s+/);
-    return { pid: Number(pid), parent: Number(parent), group: Number(group),
-      live: !state.startsWith('Z'), rssKib: Number(rssKib), cpuPercent: Number(cpuPercent) };
-  });
+  const { stdout } = await execFileAsync(
+    '/bin/ps',
+    ['-axo', 'pid=,ppid=,pgid=,state=,rss=,pcpu='],
+    {
+      env: { LC_ALL: 'C' },
+      maxBuffer: 8 * 1024 * 1024,
+    },
+  );
+  return stdout
+    .trim()
+    .split('\n')
+    .map((line) => {
+      const [pid, parent, group, state, rssKib, cpuPercent] = line.trim().split(/\s+/);
+      return {
+        pid: Number(pid),
+        parent: Number(parent),
+        group: Number(group),
+        live: !state.startsWith('Z'),
+        rssKib: Number(rssKib),
+        cpuPercent: Number(cpuPercent),
+      };
+    });
 }
 
 async function stateBytes(path) {
@@ -70,7 +83,9 @@ function processMetrics() {
 }
 
 function sample(metrics, atNs, rows) {
-  let rssKib = 0, cpuPercent = 0, processCount = 0;
+  let rssKib = 0,
+    cpuPercent = 0,
+    processCount = 0;
   for (const row of rows) {
     if (!row.live) continue;
     rssKib += row.rssKib;
@@ -106,8 +121,15 @@ export class ClusterMonitor {
   #error;
   #cleanupErrors = [];
 
-  constructor({ signal, maxClusterRssGib = Infinity, sampleIntervalMs = 100, stateDirs = new Map() } = {}) {
-    this.signal = signal ? AbortSignal.any([signal, this.#controller.signal]) : this.#controller.signal;
+  constructor({
+    signal,
+    maxClusterRssGib = Infinity,
+    sampleIntervalMs = 100,
+    stateDirs = new Map(),
+  } = {}) {
+    this.signal = signal
+      ? AbortSignal.any([signal, this.#controller.signal])
+      : this.#controller.signal;
     this.limitKib = maxClusterRssGib * 1024 ** 2;
     this.stateDirs = stateDirs;
     this.abort = () => {
@@ -148,12 +170,18 @@ export class ClusterMonitor {
   #tick() {
     if (this.#closed || this.signal.aborted) return;
     if (!this.#sample && this.#roots.size) {
-      this.#sample = this.#sampleProcesses().catch(error => this.#fail(error))
-        .finally(() => { this.#sample = undefined; });
+      this.#sample = this.#sampleProcesses()
+        .catch((error) => this.#fail(error))
+        .finally(() => {
+          this.#sample = undefined;
+        });
     }
     if (!this.#diskSample && this.stateDirs.size) {
-      this.#diskSample = this.#sampleDisk().catch(error => this.#fail(error))
-        .finally(() => { this.#diskSample = undefined; });
+      this.#diskSample = this.#sampleDisk()
+        .catch((error) => this.#fail(error))
+        .finally(() => {
+          this.#diskSample = undefined;
+        });
     }
   }
 
@@ -165,13 +193,18 @@ export class ClusterMonitor {
   async #sampleProcesses() {
     const atNs = process.hrtime.bigint().toString();
     const table = await processTable();
-    const children = Map.groupBy(table, row => row.parent);
-    const groups = Map.groupBy(table, row => row.group);
-    const byPid = new Map(table.map(row => [row.pid, row]));
+    const children = Map.groupBy(table, (row) => row.parent);
+    const groups = Map.groupBy(table, (row) => row.group);
+    const byPid = new Map(table.map((row) => [row.pid, row]));
     const cluster = new Map();
     for (const root of this.#roots.values()) {
-      const tree = descendants([...(groups.get(root.pid) ?? []),
-        ...root.escaped.map(pid => byPid.get(pid)).filter(Boolean)], children);
+      const tree = descendants(
+        [
+          ...(groups.get(root.pid) ?? []),
+          ...root.escaped.map((pid) => byPid.get(pid)).filter(Boolean),
+        ],
+        children,
+      );
       root.escaped = [];
       for (const row of tree.values()) {
         if (!row.live) continue;
@@ -190,10 +223,12 @@ export class ClusterMonitor {
   }
 
   async #sampleDisk() {
-    await Promise.all([...this.stateDirs].map(async ([name, path]) => {
-      const bytes = await stateBytes(path);
-      this.#diskPeaks.set(name, Math.max(bytes, this.#diskPeaks.get(name) ?? 0));
-    }));
+    await Promise.all(
+      [...this.stateDirs].map(async ([name, path]) => {
+        const bytes = await stateBytes(path);
+        this.#diskPeaks.set(name, Math.max(bytes, this.#diskPeaks.get(name) ?? 0));
+      }),
+    );
   }
 
   async close() {
@@ -204,7 +239,10 @@ export class ClusterMonitor {
     await Promise.all([this.#sample, this.#diskSample]);
     await this.#sampleDisk();
     if (this.#cleanupErrors.length) {
-      throw new Error('Could not kill benchmark processes: ' + this.#cleanupErrors.map(error => error.message).join(', '));
+      throw new Error(
+        'Could not kill benchmark processes: ' +
+          this.#cleanupErrors.map((error) => error.message).join(', '),
+      );
     }
     if (this.#error) throw this.#error;
     return {
@@ -212,7 +250,9 @@ export class ClusterMonitor {
       peakClusterProcessCount: this.#cluster.peakProcessCount,
       peakClusterCpuPercent: this.#cluster.peakCpuPercent,
       clusterSamples: this.#cluster.samples,
-      diskStateMib: Object.fromEntries([...this.#diskPeaks].map(([name, bytes]) => [name, bytes / 1024 ** 2])),
+      diskStateMib: Object.fromEntries(
+        [...this.#diskPeaks].map(([name, bytes]) => [name, bytes / 1024 ** 2]),
+      ),
     };
   }
 }
@@ -221,7 +261,7 @@ async function collectOutput(stream, onLine) {
   const chunks = [];
   let bytes = 0;
   let truncated = false;
-  stream.on('data', chunk => {
+  stream.on('data', (chunk) => {
     chunks.push(chunk);
     bytes += chunk.length;
     while (bytes > logLimit) {
@@ -245,15 +285,30 @@ async function collectOutput(stream, onLine) {
 }
 
 export async function runMonitoredProcess({
-  command, args = [], cwd, env, stdinText, timeoutMs, sampleIntervalMs = 100, sigkillAfterMs,
-  onStdoutLine, onStderrLine, signal, monitor, onTimeout, reportsDaemon = false,
+  command,
+  args = [],
+  cwd,
+  env,
+  stdinText,
+  timeoutMs,
+  sampleIntervalMs = 100,
+  sigkillAfterMs,
+  onStdoutLine,
+  onStderrLine,
+  signal,
+  monitor,
+  onTimeout,
+  reportsDaemon = false,
 }) {
   for (const [name, value, minimum] of [
     ['sampleIntervalMs', sampleIntervalMs, 1],
     ['timeoutMs', timeoutMs, 0],
     ['sigkillAfterMs', sigkillAfterMs, 0],
   ]) {
-    if (value !== undefined && (!Number.isFinite(value) || value < minimum || value > 2 ** 31 - 1)) {
+    if (
+      value !== undefined &&
+      (!Number.isFinite(value) || value < minimum || value > 2 ** 31 - 1)
+    ) {
       throw new RangeError(`Invalid ${name}: ${value}`);
     }
   }
@@ -267,7 +322,12 @@ export async function runMonitoredProcess({
     cwd,
     env,
     detached: true,
-    stdio: [stdinText === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe', ...(reportsDaemon ? ['ipc'] : [])],
+    stdio: [
+      stdinText === undefined ? 'ignore' : 'pipe',
+      'pipe',
+      'pipe',
+      ...(reportsDaemon ? ['ipc'] : []),
+    ],
   });
   const ownedMonitor = monitor ? undefined : new ClusterMonitor({ signal, sampleIntervalMs });
   monitor ??= ownedMonitor;
@@ -297,49 +357,59 @@ export async function runMonitoredProcess({
 
   child.on('error', fail);
   const observation = monitor.watch(child.pid);
-  if (reportsDaemon) child.on('message', message => {
-    if (!Number.isSafeInteger(message?.daemonPid) || message.daemonPid <= 0 || observation.daemon) {
-      fail(new Error('Invalid shared driver daemon announcement'));
-      return;
-    }
-    observation.daemon = { pid: message.daemonPid, metrics: processMetrics() };
-  });
+  if (reportsDaemon)
+    child.on('message', (message) => {
+      if (
+        !Number.isSafeInteger(message?.daemonPid) ||
+        message.daemonPid <= 0 ||
+        observation.daemon
+      ) {
+        fail(new Error('Invalid shared driver daemon announcement'));
+        return;
+      }
+      observation.daemon = { pid: message.daemonPid, metrics: processMetrics() };
+    });
   child.once('exit', () => {
     endNs = process.hrtime.bigint();
     clearTimeout(timeout);
     clearTimeout(injection);
     monitor.release(observation);
   });
-  const closed = new Promise(resolveClose => {
+  const closed = new Promise((resolveClose) => {
     child.once('close', (code, signal) => resolveClose({ code, signal }));
   });
 
   const outputs = [
     [child.stdout, onStdoutLine],
     [child.stderr, onStderrLine],
-  ].map(([stream, onLine]) => collectOutput(stream, onLine).catch(error => {
-    fail(error);
-    stream.resume();
-  }));
+  ].map(([stream, onLine]) =>
+    collectOutput(stream, onLine).catch((error) => {
+      fail(error);
+      stream.resume();
+    }),
+  );
   if (child.stdin) {
-    child.stdin.on('error', error => {
+    child.stdin.on('error', (error) => {
       stdinError = error.message;
       if (error.code !== 'EPIPE' && error.code !== 'ERR_STREAM_DESTROYED') fail(error);
     });
     child.stdin.end(stdinText);
   }
-  if (timeoutMs !== undefined) timeout = setTimeout(() => {
-    terminate('timeout');
-    onTimeout?.();
-  }, timeoutMs);
-  if (sigkillAfterMs !== undefined) injection = setTimeout(() => terminate('sigkill'), sigkillAfterMs);
+  if (timeoutMs !== undefined)
+    timeout = setTimeout(() => {
+      terminate('timeout');
+      onTimeout?.();
+    }, timeoutMs);
+  if (sigkillAfterMs !== undefined)
+    injection = setTimeout(() => terminate('sigkill'), sigkillAfterMs);
   signal?.addEventListener('abort', abort, { once: true });
   if (signal?.aborted) abort();
 
   try {
     const [exit, stdout, stderr] = await Promise.all([closed, ...outputs]);
     if (failure) throw failure;
-    if (reportsDaemon && exit.code === 0 && !observation.daemon) throw new Error('Shared driver did not announce its daemon');
+    if (reportsDaemon && exit.code === 0 && !observation.daemon)
+      throw new Error('Shared driver did not announce its daemon');
     return {
       ...exit,
       termination,

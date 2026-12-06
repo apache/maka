@@ -39,7 +39,9 @@ export function resolveMockAiBinary(repoRoot, explicitPath) {
   }
 
   const name = process.platform === 'win32' ? 'maka-mock-ai.exe' : 'maka-mock-ai';
-  const candidates = ['release', 'debug'].map(profile => resolve(repoRoot, 'target', profile, name));
+  const candidates = ['release', 'debug'].map((profile) =>
+    resolve(repoRoot, 'target', profile, name),
+  );
   for (const binary of candidates) {
     try {
       if (!statSync(binary).isFile()) continue;
@@ -49,7 +51,9 @@ export function resolveMockAiBinary(repoRoot, explicitPath) {
       if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error;
     }
   }
-  throw new Error(`Cannot find an executable maka-mock-ai at ${candidates.join(' or ')}. Run ${buildCommand}.`);
+  throw new Error(
+    `Cannot find an executable maka-mock-ai at ${candidates.join(' or ')}. Run ${buildCommand}.`,
+  );
 }
 
 export async function probeMockAiVersion(binary) {
@@ -65,8 +69,12 @@ export async function probeMockAiVersion(binary) {
 // The Rust router uses raw path components and query values as IDs.
 function pathId(id) {
   const path = `/s/${id}/x`;
-  if (typeof id !== 'string' || !id || /[/\\?#]/.test(id)
-      || new URL(path, 'http://localhost').pathname !== path) {
+  if (
+    typeof id !== 'string' ||
+    !id ||
+    /[/\\?#]/.test(id) ||
+    new URL(path, 'http://localhost').pathname !== path
+  ) {
     throw new TypeError(`Invalid mock-ai path ID: ${id}`);
   }
   return id;
@@ -106,8 +114,15 @@ export class MockAdminClient {
   }
 
   registerSession({
-    runId, sessionId, harness, logicalLane, scenario, launchMode, workspace,
-    credentialBinding, clientSessionAliases,
+    runId,
+    sessionId,
+    harness,
+    logicalLane,
+    scenario,
+    launchMode,
+    workspace,
+    credentialBinding,
+    clientSessionAliases,
   }) {
     return this.#request('/admin/sessions', {
       method: 'POST',
@@ -131,8 +146,11 @@ export class MockAdminClient {
     if (cursor !== undefined && cursor !== null) params.set('cursor', cursor);
     if (limit !== undefined) params.set('limit', limit);
     if (run !== undefined) {
-      if (typeof run !== 'string' || /[&#]/.test(run)
-          || new URL(`http://localhost/?run=${run}`).search !== `?run=${run}`) {
+      if (
+        typeof run !== 'string' ||
+        /[&#]/.test(run) ||
+        new URL(`http://localhost/?run=${run}`).search !== `?run=${run}`
+      ) {
         throw new TypeError(`Invalid mock-ai run filter: ${run}`);
       }
       return this.#request(`/admin/sessions?run=${run}${params.size ? `&${params}` : ''}`);
@@ -153,12 +171,21 @@ export class MockAdminClient {
       const { nextCursor, summary } = page;
       items.push(...page.items);
       // Only items are paged. nextCursor also acknowledges dropped attempts.
-      if (!Number.isSafeInteger(nextCursor) || nextCursor < after || nextCursor > summary.attempts) {
+      if (
+        !Number.isSafeInteger(nextCursor) ||
+        nextCursor < after ||
+        nextCursor > summary.attempts
+      ) {
         throw new Error(`Invalid mock-ai cursor for ${sessionId}: ${after} -> ${nextCursor}`);
       }
       if (nextCursor === summary.attempts) {
-        if (finalization && (!summary.finalized || finalization.runId !== summary.runId
-            || finalization.sessionId !== summary.sessionId || finalization.cursor !== summary.cursor)) {
+        if (
+          finalization &&
+          (!summary.finalized ||
+            finalization.runId !== summary.runId ||
+            finalization.sessionId !== summary.sessionId ||
+            finalization.cursor !== summary.cursor)
+        ) {
           throw new Error(`Finalization does not match mock-ai session ${sessionId}`);
         }
         return { ...page, items, scenarioCompleted: finalization?.scenarioCompleted === true };
@@ -172,13 +199,15 @@ export class MockAdminClient {
 
   recordObservation(sessionId, observation) {
     return this.#request(`/admin/sessions/${pathId(sessionId)}/observations`, {
-      method: 'POST', body: observation,
+      method: 'POST',
+      body: observation,
     });
   }
 
   async finalizeSession(sessionId, proof) {
     const summary = await this.#request(`/admin/sessions/${pathId(sessionId)}/finalize`, {
-      method: 'POST', body: proof,
+      method: 'POST',
+      body: proof,
     });
     return { ...summary, scenarioCompleted: proof !== undefined && proof !== null };
   }
@@ -186,8 +215,12 @@ export class MockAdminClient {
   async verifyFinalizedSession(sessionId, finalization, proof) {
     // Repeating the endpoint with proof does not move the mock's finalize timestamp.
     const verified = await this.finalizeSession(sessionId, proof);
-    if (!verified.finalized || verified.cursor !== finalization.cursor
-        || verified.runId !== finalization.runId || verified.sessionId !== sessionId) {
+    if (
+      !verified.finalized ||
+      verified.cursor !== finalization.cursor ||
+      verified.runId !== finalization.runId ||
+      verified.sessionId !== sessionId
+    ) {
       throw new Error(`Completion proof does not match finalized mock-ai session ${sessionId}`);
     }
   }
@@ -225,8 +258,10 @@ export class MockAiProcess {
 
   constructor(binary, args) {
     this.#child = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    this.#child.on('error', error => { this.#error = error; });
-    this.#closed = new Promise(resolveClose => {
+    this.#child.on('error', (error) => {
+      this.#error = error;
+    });
+    this.#closed = new Promise((resolveClose) => {
       this.#child.once('close', (code, signal) => {
         this.#exit = { code, signal };
         resolveClose(this.#exit);
@@ -235,13 +270,15 @@ export class MockAiProcess {
 
     for (const stream of [this.#child.stdout, this.#child.stderr]) {
       const lines = createInterface({ input: stream, crlfDelay: Infinity });
-      lines.on('line', raw => {
+      lines.on('line', (raw) => {
         const line = stripVTControlCharacters(raw);
         this.#log = `${this.#log}${line}\n`.slice(-16_384);
         const match = /maka-mock-ai listening origin=(https?:\/\/\S+)/.exec(line);
         if (match) this.#origin = new URL(match[1]).origin;
       });
-      lines.on('error', error => { this.#error = error; });
+      lines.on('error', (error) => {
+        this.#error = error;
+      });
     }
   }
 
@@ -273,7 +310,9 @@ export class MockAiProcess {
           if (!this.#exit && !this.#error) return this;
         } catch (error) {
           if (!(error instanceof TypeError) && error.name !== 'TimeoutError') {
-            throw new Error(`maka-mock-ai health check failed: ${error.message}\n${this.#log}`, { cause: error });
+            throw new Error(`maka-mock-ai health check failed: ${error.message}\n${this.#log}`, {
+              cause: error,
+            });
           }
           lastError = error;
         }
@@ -302,8 +341,16 @@ export class MockAiProcess {
 }
 
 export async function startMockAi({
-  binary, scenarioPath, listen = '127.0.0.1:0', strictBenchmark = true,
-  latencyProfile, providerDialect, maxConcurrent, rpm, itpm, extraArgs = [],
+  binary,
+  scenarioPath,
+  listen = '127.0.0.1:0',
+  strictBenchmark = true,
+  latencyProfile,
+  providerDialect,
+  maxConcurrent,
+  rpm,
+  itpm,
+  extraArgs = [],
 }) {
   const args = ['--listen', listen, '--admin'];
   if (strictBenchmark) args.push('--strict-benchmark');

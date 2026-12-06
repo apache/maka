@@ -1845,7 +1845,12 @@ Object.defineProperty(globalThis, 'cua', {
       if (options?.emit !== undefined && typeof options.emit !== 'boolean') {
         throw new ErrorClass('cua.getApp options.emit must be a boolean');
       }
-      return bind('getApp', { target: validateAppReference(target) }, true, options?.emit !== false);
+      return bind(
+        'getApp',
+        { target: validateAppReference(target) },
+        true,
+        options?.emit !== false,
+      );
     },
     listBrowsers: (options) => observation('listBrowsers', options),
     listTabs: (options) => observation('listTabs', options),

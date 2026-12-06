@@ -34,16 +34,19 @@ function formatBackend(
 ): string {
   if (!backend && !label) return tr('Follow default');
   const thinking =
-    backend?.kind === 'model'
-      ? backend.thinkingLevel
-      : backend?.selection.settings.thinkingLevel;
+    backend?.kind === 'model' ? backend.thinkingLevel : backend?.selection.settings.thinkingLevel;
   if (label) {
     return [label, sourceName, thinking].filter(Boolean).join(' · ');
   }
   if (!backend) return tr('Follow default');
   return backend.kind === 'model'
     ? [backend.modelId, thinking].filter(Boolean).join(' · ')
-    : [backend.selection.settings.model ?? backend.selection.settings.runtime ?? backend.selection.executor, thinking]
+    : [
+        backend.selection.settings.model ??
+          backend.selection.settings.runtime ??
+          backend.selection.executor,
+        thinking,
+      ]
         .filter(Boolean)
         .join(' · ');
 }

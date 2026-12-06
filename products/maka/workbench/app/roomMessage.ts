@@ -188,9 +188,7 @@ export function buildRoomMentionChoices(options: {
   );
   const memberIds = new Set(activeMembers.map(roomMemberId));
   const activeRoleSlugs = new Set(
-    activeMembers
-      .map((member) => member.roleSlug)
-      .filter((slug): slug is string => Boolean(slug)),
+    activeMembers.map((member) => member.roleSlug).filter((slug): slug is string => Boolean(slug)),
   );
   const unmentionedMembers = activeMembers.filter(
     (m) => !options.alreadyMentioned.has(roomMemberId(m)),
