@@ -882,8 +882,7 @@ fn collect_referenced_asset_ids_strict(notes_dir: &Path) -> Result<BTreeSet<Stri
     for entry_res in entries {
         let entry = entry_res.map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
         let path = entry.path();
-        let meta = fs::metadata(&path)
-            .map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
+        let meta = fs::metadata(&path).map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
         if !meta.is_file() {
             continue;
         }
@@ -899,8 +898,8 @@ fn collect_referenced_asset_ids_strict(notes_dir: &Path) -> Result<BTreeSet<Stri
         if validate_id(id).is_err() {
             continue;
         }
-        let content = fs::read_to_string(&path)
-            .map_err(|e| format!("notes_asset_scan_failed: {id}: {e}"))?;
+        let content =
+            fs::read_to_string(&path).map_err(|e| format!("notes_asset_scan_failed: {id}: {e}"))?;
         for asset_id in extract_asset_refs(&content) {
             referenced.insert(asset_id);
         }

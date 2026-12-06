@@ -62,6 +62,7 @@ export interface DraftVault {
   get(docKey: string): SavedNoteDraft | undefined;
   allDrafts(): readonly SavedNoteDraft[];
   registerLiveDraft(id: symbol, read: () => string | null): () => void;
+  unregisterLiveDraft?(id: symbol): void;
   allLiveMarkdowns(): readonly string[];
   save(docKey: string, draft: SavedNoteDraft): void;
   clear(docKey: string, upToVersion?: number): void;
@@ -75,6 +76,7 @@ export function createDraftVault(): DraftVault {
   let versionCounter = 0;
   const drafts = new Map<string, SavedNoteDraft>();
   const liveReaders = new Map<symbol, () => string | null>();
+  let mergedTarget: DraftVault | null = null;
   const discardedThrough = new Map<string, number>();
   const rememberedTabs = new Map<string, RememberedTabEntry>();
 
@@ -85,10 +87,15 @@ export function createDraftVault(): DraftVault {
 
   const get = (docKey: string): SavedNoteDraft | undefined => drafts.get(docKey);
   const allDrafts = (): readonly SavedNoteDraft[] => Array.from(drafts.values());
+  const unregisterLiveDraft = (id: symbol): void => {
+    liveReaders.delete(id);
+    mergedTarget?.unregisterLiveDraft?.(id);
+  };
   const registerLiveDraft = (id: symbol, read: () => string | null): (() => void) => {
+    if (mergedTarget) return mergedTarget.registerLiveDraft(id, read);
     liveReaders.set(id, read);
     return () => {
-      liveReaders.delete(id);
+      unregisterLiveDraft(id);
     };
   };
   const allLiveMarkdowns = (): readonly string[] => {
@@ -143,9 +150,11 @@ export function createDraftVault(): DraftVault {
     for (const [tabKey, entry] of rememberedTabs) {
       other.setTab(tabKey, entry);
     }
+    mergedTarget = other;
     for (const [id, read] of liveReaders) {
       other.registerLiveDraft(id, read);
     }
+    liveReaders.clear();
   };
 
   return {
@@ -153,6 +162,7 @@ export function createDraftVault(): DraftVault {
     get,
     allDrafts,
     registerLiveDraft,
+    unregisterLiveDraft,
     allLiveMarkdowns,
     save,
     clear,

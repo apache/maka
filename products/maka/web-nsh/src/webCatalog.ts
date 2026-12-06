@@ -324,6 +324,10 @@ export function buildWebUiCatalog() {
             title: text('Notes'),
             description: text('Open live notes in the right stage'),
           },
+          storage: {
+            kind: 'view',
+            contract: 'maka.storage.plugin',
+          },
         },
       },
       {
