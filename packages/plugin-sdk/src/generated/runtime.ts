@@ -565,6 +565,7 @@ export type BindingConsumer =
   | {
       kind: 'package';
       package: PackageRef;
+      usePackage?: PackageUse | null;
     };
 export type BindingCandidate =
   | {
@@ -5283,7 +5284,8 @@ export type AgentAttachmentImagePage = {
   data: string;
 };
 /**
- * Resource names select slots in the current request, not durable grants.
+ * Operations invokable through a plugin's `context.invoke` (per-request) or
+ * `host.invoke` (instance-lifetime, passed to `activate(configuration, host)`).
  */
 export type HostRequest =
   | {
@@ -5293,6 +5295,10 @@ export type HostRequest =
   | {
       operation: 'stateScan';
       query: Scan;
+    }
+  | {
+      operation: 'stateWrite';
+      mutations: Mutation[];
     }
   | {
       operation: 'completeState';
@@ -5306,24 +5312,66 @@ export type HostRequest =
   | {
       operation: 'call';
       import: string;
-      provider: number;
+      provider?: number;
       method: string;
       input: unknown;
-      attachments: {
+      attachments?: {
         [k: string]: string | undefined;
       };
     }
   | {
       operation: 'mutate';
       import: string;
-      provider: number;
+      provider?: number;
       method: string;
       input: unknown;
       operationId: string;
-      recovery: unknown;
-      attachments: {
+      recovery?: {
+        [k: string]: unknown | undefined;
+      };
+      attachments?: {
         [k: string]: string | undefined;
       };
+    }
+  | {
+      operation: 'subscribe';
+      import: string;
+      provider?: number;
+      method: string;
+      input: unknown;
+      attachments?: {
+        [k: string]: string | undefined;
+      };
+    }
+  | {
+      operation: 'subscriptionNext';
+      subscriptionId: number;
+    }
+  | {
+      operation: 'subscriptionClose';
+      subscriptionId: number;
+    }
+  | {
+      operation: 'beginMutation';
+      import: string;
+      provider?: number;
+      method: string;
+      input: unknown;
+      operationId: string;
+      recovery?: {
+        [k: string]: unknown | undefined;
+      };
+      attachments?: {
+        [k: string]: string | undefined;
+      };
+    }
+  | {
+      operation: 'mutationNext';
+      mutationId: number;
+    }
+  | {
+      operation: 'mutationCancel';
+      mutationId: number;
     }
   | {
       operation: 'lookupIntent';
@@ -5342,6 +5390,65 @@ export type HostRequest =
       slot: string;
       start: number;
       end: number;
+    }
+  | {
+      operation: 'fetch';
+      url: string;
+      method?: string | null;
+      headers?: {
+        [k: string]: string | undefined;
+      };
+      body?: string | null;
+      timeoutMs?: number | null;
+    }
+  | {
+      operation: 'webSocketConnect';
+      url: string;
+      headers?: {
+        [k: string]: string | undefined;
+      };
+      protocols?: string[];
+    }
+  | {
+      operation: 'webSocketSend';
+      socketId: number;
+      data: string;
+      binary?: boolean;
+    }
+  | {
+      operation: 'webSocketRecv';
+      socketId: number;
+    }
+  | {
+      operation: 'webSocketClose';
+      socketId: number;
+      code?: number | null;
+      reason?: string | null;
+    }
+  | {
+      operation: 'processSpawn';
+      command: string;
+      args?: string[];
+      cwd?: string | null;
+      env?: {
+        [k: string]: string | undefined;
+      };
+      clearEnv?: boolean;
+    }
+  | {
+      operation: 'processWrite';
+      processId: number;
+      data?: string | null;
+      binary?: boolean;
+      close?: boolean;
+    }
+  | {
+      operation: 'processRead';
+      processId: number;
+    }
+  | {
+      operation: 'processKill';
+      processId: number;
     };
 export type Data =
   | {
@@ -5717,6 +5824,12 @@ export interface PackageInstall {
 export interface PackageInstalled {
   source: DeploymentRef;
   package: PackageRef;
+  entries?: PackageEntries;
+}
+export interface PackageEntries {
+  host?: boolean;
+  ui?: boolean;
+  composition?: boolean;
 }
 export interface DeploymentReplace {
   expectedRevision: number;
@@ -5912,11 +6025,16 @@ export interface PackageSettingsPage {
   fields: SettingField[];
   next?: string | null;
   imports: ManagedImport[];
+  exports?: ManagedExport[];
 }
 export interface ManagedImport {
   name: string;
   contract: string;
   cardinality: Cardinality;
+}
+export interface ManagedExport {
+  name: string;
+  contract: string;
 }
 export interface CompositionEdit {
   expectedRevision: number;
@@ -9458,9 +9576,6 @@ export interface Mutation {
   expectedRevision?: number | null;
   data: Data;
 }
-/**
- * Actual callback observation. Neither the source nor receipt is a grant.
- */
 export interface HostObservation {
   source: Identity2;
   operation?: RecoveryRef | null;

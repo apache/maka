@@ -92,6 +92,7 @@ mod symbols;
 mod system_permission;
 mod title;
 mod todo;
+mod tool_providers;
 mod work;
 pub(crate) mod worker_progress;
 mod workspace_change;
@@ -611,6 +612,15 @@ impl Owner {
             additional.extend(bot.tools());
         }
         additional.extend(mcp::tools::declarations());
+        let existing_tool_names: std::collections::HashSet<String> = settings
+            .tools
+            .iter()
+            .map(|t| t.name.clone())
+            .chain(additional.iter().map(|t| t.definition.name.clone()))
+            .collect();
+        let (plugin_tool_providers, plugin_tool_registrations) =
+            tool_providers::load(&context.services(), &existing_tool_names).await;
+        additional.extend(plugin_tool_registrations);
         let mut mcp = match crate::mcp::Servers::open(&settings.mcp_servers, &configuration).await {
             Ok(mcp) => mcp,
             Err(error) => {
@@ -789,6 +799,7 @@ impl Owner {
             producer_gate: Arc::default(),
             stop,
         });
+        plugin_tool_providers.set_owner(&owner);
         if let Err(error) = owner.durable.ensure_diagnostics(owner.run_owner()).await {
             return Err(initialization::InitializationError::instance(
                 error.to_string(),

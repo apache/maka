@@ -91,7 +91,6 @@ pub(crate) async fn select_committed_host(
             source.source.reference,
             serde_json::to_value(Selection::PublicHost {
                 endpoints: request.endpoints.clone(),
-                native: request.native.clone(),
                 product_methods: Default::default(),
             })?,
         )
@@ -483,7 +482,6 @@ async fn begin(
         .collect();
     let selection = Selection::PublicHost {
         endpoints: sources.endpoints,
-        native: sources.native,
         product_methods,
     };
     let preparation = Preparation {

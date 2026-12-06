@@ -328,7 +328,6 @@ impl Fixture {
             None,
             Configuration::PublicHost {
                 endpoints: serde_json::from_value(authored["endpoints"].clone()).unwrap(),
-                native: serde_json::from_value(authored["native"].clone()).unwrap(),
                 product_methods: Default::default(),
             },
         )

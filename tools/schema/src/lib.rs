@@ -372,6 +372,7 @@ pub fn catalog() -> Value {
         // Bundled availability is data, never an activated service or grant.
         "agent": maka_agent_api::contract(),
         "executor": maka_agent_api::executor::contract(),
+        "toolProvider": maka_agent_api::tool_provider::contract(),
         "questions": maka_interactions_api::questions::contract(),
         "forms": maka_interactions_api::forms::contract(),
         "skillLibrary": maka_skills_api::contract(),

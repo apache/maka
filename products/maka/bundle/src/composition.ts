@@ -122,19 +122,10 @@ interface Endpoint {
   import: string;
   grant: { methods: string[]; recovery: boolean };
 }
-interface NativeGrant {
-  origin: string[];
-  consumer: string[];
-  provider: string[];
-  export: string;
-  methods: string[];
-  recovery: boolean;
-}
 interface ApplicationSources {
   host: CompositionInput;
   deployment: string;
   endpoints: Record<string, Endpoint>;
-  native: NativeGrant[];
 }
 
 const defaultUi = {
@@ -669,96 +660,5 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
       ),
     });
   }
-  const native: NativeGrant[] = [
-    ...executors.flatMap((executor) => [
-      ...(configuration.executorProcesses?.setupDirectory
-        ? [
-            {
-              origin: [keys.agent],
-              consumer: [keys.agent],
-              provider: [keys[executorPath(executor.name)]!],
-              export: 'setup',
-              methods: ['setup'],
-              recovery: true,
-            },
-          ]
-        : []),
-      {
-        origin: [keys.agent],
-        consumer: [keys.agent],
-        provider: [keys[executorPath(executor.name)]!],
-        export: 'executor',
-        methods: ['execute', 'observe'],
-        recovery: true,
-      },
-      ...[
-        {
-          provider: keys['protocol-processes'],
-          export: 'protocol',
-          methods: [
-            'run',
-            'input',
-            ...(configuration.executorProcesses?.setupDirectory ? ['launch'] : []),
-          ],
-        },
-        { provider: keys['workspace-files'], export: 'files', methods: ['read', 'write'] },
-        { provider: keys.forms, export: 'forms', methods: ['ask'] },
-      ].map((grant) => ({
-        ...grant,
-        origin: [keys[executorPath(executor.name)]!],
-        consumer: [keys[executorPath(executor.name)]!],
-        provider: [grant.provider],
-        recovery: true,
-      })),
-    ]),
-    ...(computerMethods.length
-      ? [
-          {
-            origin: [keys.agent],
-            consumer: [keys.agent],
-            provider: [keys['workspace-computer']],
-            export: 'computer',
-            methods: ['state'],
-            recovery: true,
-          },
-        ]
-      : []),
-    ...(webMethods.length
-      ? [
-          {
-            origin: [keys.agent],
-            consumer: [keys.agent],
-            provider: [keys['workspace-web']],
-            export: 'web',
-            methods: ['capture'],
-            recovery: true,
-          },
-        ]
-      : []),
-    ...(configuration.agent.skillLibrary
-      ? [
-          {
-            origin: [keys.agent],
-            consumer: [keys.agent],
-            provider: [keys.skills],
-            export: 'skills',
-            methods: ['prepare', 'search', 'candidates'],
-            recovery: false,
-          },
-        ]
-      : []),
-    ...(processMethods.includes('health') && configuration.web
-      ? [
-          {
-            origin: [keys.agent],
-            consumer: [keys['workspace-processes']],
-            provider: [keys['workspace-web']],
-            export: 'web',
-            methods: ['probe'],
-            recovery: true,
-          },
-        ]
-      : []),
-  ];
-  return { host, deployment: configuration.hostDeployment, endpoints, native };
+  return { host, deployment: configuration.hostDeployment, endpoints };
 }

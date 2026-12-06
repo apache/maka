@@ -7603,12 +7603,24 @@ dependencies = [
 name = "maka-host-js"
 version = "0.3.0"
 dependencies = [
+ "base64 0.23.1",
  "futures-util",
+ "maka-capabilities",
+ "maka-event-log",
  "maka-host-runtime",
  "maka-js-runtime",
+ "maka-packages",
  "maka-plugin-core",
+ "maka-process",
+ "reqwest",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "which 8.0.6",
 ]
 
 [[package]]
@@ -7787,6 +7799,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -58,8 +58,6 @@ fn runtime_base(health: &Arc<Health>, limits: &Limits, realm: super::Realm) -> R
         watch.fail(failed("heap budget exceeded"));
         current.saturating_add(16 * 1024 * 1024)
     });
-    // Pure codec/URL APIs reuse the existing Deno dependency. Do not install
-    // ambient fetch, timers or processes: system work goes through owned SDK calls.
     runtime
         .execute_script(
             "maka-plugin-globals",
@@ -68,7 +66,7 @@ fn runtime_base(health: &Arc<Health>, limits: &Limits, realm: super::Realm) -> R
                 message => new DOMException(message, 'InvalidCharacterError'));
             for (const [path, names] of [
                 ['ext:deno_web/08_text_encoding.js', ['TextEncoder', 'TextDecoder']],
-                ['ext:deno_web/05_base64.js', ['atob']],
+                ['ext:deno_web/05_base64.js', ['atob', 'btoa']],
                 ['ext:deno_web/00_url.js', ['URL', 'URLSearchParams']],
             ]) {
                 const exports = Deno.core.loadExtScript(path);
@@ -76,7 +74,7 @@ fn runtime_base(health: &Arc<Health>, limits: &Limits, realm: super::Realm) -> R
                     value: exports[name], configurable: true, writable: true,
                 });
             }
-            for (const name of ['Atomics', 'SharedArrayBuffer', 'WebAssembly']) {
+            for (const name of ['Atomics', 'SharedArrayBuffer']) {
                 delete globalThis[name];
             }"#,
         )
@@ -89,7 +87,7 @@ pub(super) fn pure_runtime(health: &Arc<Health>, limits: &Limits) -> Result<JsRu
     runtime
         .execute_script(
             "maka-pure-globals",
-            "delete globalThis.Deno; delete globalThis.__bootstrap; delete globalThis.console;",
+            "delete globalThis.Deno; delete globalThis.__bootstrap; delete globalThis.console; delete globalThis.WebAssembly;",
         )
         .map_err(failed)?;
     Ok(runtime)
@@ -97,11 +95,11 @@ pub(super) fn pure_runtime(health: &Arc<Health>, limits: &Limits) -> Result<JsRu
 
 pub(super) fn scoped_runtime(health: &Arc<Health>, limits: &Limits) -> Result<JsRuntime> {
     let mut runtime = runtime_base(health, limits, super::Realm::Scoped)?;
-    super::request::initialize(&mut runtime)?;
+    super::request::initialize(&mut runtime, health.stopped.clone())?;
     runtime
         .execute_script(
             "maka-scoped-globals",
-            "delete globalThis.Deno; delete globalThis.__bootstrap; delete globalThis.console;",
+            "delete globalThis.Deno; delete globalThis.__bootstrap;",
         )
         .map_err(failed)?;
     Ok(runtime)
@@ -186,10 +184,16 @@ pub(super) fn call(
     module: &Module,
     path: &[String],
     args: &[Value],
-) -> Result<Call> {
-    let value = invoke(runtime, module, path, args)?;
+    context: Option<&Arc<super::request::Owner>>,
+    optional: bool,
+) -> Result<Option<Call>> {
+    let Some(value) = invoke(runtime, module, path, args, context, optional)? else {
+        return Ok(None);
+    };
     let resolving = runtime.resolve(value);
-    Ok(Box::pin(async move { resolving.await.map_err(rejected) }))
+    Ok(Some(Box::pin(
+        async move { resolving.await.map_err(rejected) },
+    )))
 }
 
 fn invoke(
@@ -197,7 +201,17 @@ fn invoke(
     module: &Module,
     path: &[String],
     args: &[Value],
-) -> Result<v8::Global<v8::Value>> {
+    context: Option<&Arc<super::request::Owner>>,
+    optional: bool,
+) -> Result<Option<v8::Global<v8::Value>>> {
+    let factory = context.map(|_| {
+        runtime
+            .op_state()
+            .borrow()
+            .borrow::<super::request::Factory>()
+            .0
+            .clone()
+    });
     let value = {
         deno_core::scope!(scope, runtime);
         v8::tc_scope!(scope, scope);
@@ -208,6 +222,9 @@ fn invoke(
             let value = object
                 .get(scope, key.into())
                 .ok_or_else(|| failed("export lookup failed"))?;
+            if optional && (value.is_undefined() || value.is_null()) {
+                return Ok(None);
+            }
             object = v8::Local::<v8::Object>::try_from(value).map_err(failed)?;
         }
         let key = v8::String::new(scope, path.last().unwrap())
@@ -215,12 +232,25 @@ fn invoke(
         let function = object
             .get(scope, key.into())
             .ok_or_else(|| failed("export lookup failed"))?;
+        if optional && (function.is_undefined() || function.is_null()) {
+            return Ok(None);
+        }
         let function = v8::Local::<v8::Function>::try_from(function)
             .map_err(|_| failed("export is not callable"))?;
-        let args = args
+        let mut args = args
             .iter()
             .map(|value| super::json::to_v8(scope, value).map_err(failed))
             .collect::<Result<Vec<_>>>()?;
+        if let Some(context) = context {
+            let native =
+                deno_core::cppgc::make_cppgc_object(scope, super::request::Handle::new(context));
+            let factory = v8::Local::new(scope, factory.as_ref().expect("scoped factory"));
+            let undefined = v8::undefined(scope).into();
+            let context = factory
+                .call(scope, undefined, &[native.into()])
+                .ok_or_else(|| failed("request context construction failed"))?;
+            args.push(context);
+        }
         let Some(value) = function.call(scope, object.into(), &args) else {
             return Err(if scope.has_terminated() {
                 failed("plugin call terminated")
@@ -232,7 +262,7 @@ fn invoke(
         };
         v8::Global::new(scope, value)
     };
-    Ok(value)
+    Ok(Some(value))
 }
 
 /// Capture an actual receiver and all required functions before publishing a

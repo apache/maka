@@ -25,8 +25,8 @@ use maka_plugin_core::contract::binary_resource_type;
 use maka_plugin_core::deployment::management::{
     DeploymentDocument, DeploymentDocumentChunk, DeploymentDocumentRead, DeploymentInstances,
     DeploymentRead, DeploymentReplace, InstanceSetEnabled, ManagedInstance, ManagedInstancesPage,
-    ManagementRejection, ManagementResult, PackageBundleExport, PackageBundleRead, PackageInstall,
-    PackageInstalled, deployment_manager_contract,
+    ManagementRejection, ManagementResult, PackageBundleExport, PackageBundleRead, PackageEntries,
+    PackageInstall, PackageInstalled, deployment_manager_contract,
 };
 use serde::Deserialize;
 
@@ -274,6 +274,19 @@ impl Manager {
             .await
             .map_err(|error| error.to_string())?
             .ok_or("managed source not found")?;
+        let entries = package
+            .manifest()
+            .application
+            .as_ref()
+            .map(|decl| {
+                let d = decl.declaration();
+                PackageEntries {
+                    host: d.host.is_some(),
+                    ui: d.ui.is_some(),
+                    composition: d.composition.is_some(),
+                }
+            })
+            .unwrap_or_default();
         let (source, mut packages, _, _) = loaded.into_parts();
         if !packages
             .iter()
@@ -289,6 +302,7 @@ impl Manager {
             move |source| PackageInstalled {
                 source,
                 package: reference,
+                entries,
             },
         )
         .await

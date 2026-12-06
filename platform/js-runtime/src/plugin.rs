@@ -24,7 +24,7 @@ mod request;
 mod worker;
 
 pub use captured::Captured;
-pub use request::RequestBridge;
+pub use request::{ContextOwner, RequestBridge};
 
 use crate::json;
 use deno_core::v8;
@@ -34,7 +34,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -52,11 +52,6 @@ impl Error {
     }
 }
 type Result<T> = std::result::Result<T, Error>;
-
-const INPUT_WINDOW: usize = 32 * 1024 * 1024;
-fn input_charge(bytes: usize) -> Result<u32> {
-    u32::try_from(bytes.clamp(1, INPUT_WINDOW)).map_err(|_| failed("VM input budget exhausted"))
-}
 
 #[derive(Clone)]
 pub struct Limits {
@@ -92,7 +87,6 @@ struct Inner {
     realm: Realm,
     commands: mpsc::UnboundedSender<Command>,
     health: Arc<Health>,
-    bytes: Arc<Semaphore>,
     sequence: AtomicU64,
 }
 
@@ -134,7 +128,6 @@ enum Command {
         name: String,
         source: String,
         state: watch::Sender<State>,
-        bytes: OwnedSemaphorePermit,
     },
     Call {
         module: Module,
@@ -142,14 +135,12 @@ enum Command {
         args: Vec<Value>,
         context: Option<Arc<request::Owner>>,
         reply: oneshot::Sender<Result<Value>>,
-        bytes: OwnedSemaphorePermit,
     },
     Capture {
         module: Module,
         namespace: Vec<String>,
         methods: Vec<String>,
         reply: oneshot::Sender<Result<Captured>>,
-        bytes: OwnedSemaphorePermit,
     },
     ReleaseCaptured {
         module: u64,
@@ -258,7 +249,6 @@ impl Vm {
             realm,
             commands,
             health,
-            bytes: Arc::new(Semaphore::new(INPUT_WINDOW)),
             sequence: AtomicU64::new(1),
         })))
     }
@@ -269,17 +259,6 @@ impl Vm {
         if self.0.health.stopped.is_cancelled() {
             return Err(self.0.health.error());
         }
-        let bytes = self
-            .0
-            .bytes
-            .clone()
-            .try_acquire_many_owned(input_charge(
-                source
-                    .len()
-                    .checked_add(name.len())
-                    .ok_or_else(|| failed("module input length is not representable"))?,
-            )?)
-            .map_err(|_| failed("VM input budget exhausted"))?;
         let id = self
             .0
             .sequence
@@ -293,7 +272,6 @@ impl Vm {
                 name,
                 source,
                 state,
-                bytes,
             })
             .map_err(|_| self.0.health.error())?;
         Ok(Module(Arc::new(ModuleOwner {
@@ -358,7 +336,27 @@ impl Module {
 
     /// Function paths are relative to the module namespace, not globalThis.
     pub async fn call(&self, path: Vec<String>, args: Vec<Value>) -> Result<Value> {
-        self.call_inner(path, args).await
+        self.call_inner(path, args, None, false).await
+    }
+
+    /// Call a module export with a persistent context handle appended as the
+    /// final argument. The handle stays valid until `context` is dropped.
+    pub async fn call_with_context(
+        &self,
+        path: Vec<String>,
+        args: Vec<Value>,
+        context: &ContextOwner,
+    ) -> Result<Value> {
+        if self.0.vm.0.realm != Realm::Scoped {
+            return Err(failed("request contexts require a scoped VM"));
+        }
+        self.call_inner(path, args, Some(context.0.clone()), false)
+            .await
+    }
+
+    /// Call an optional module export (returns `Value::Null` when absent).
+    pub async fn call_optional(&self, path: Vec<String>, args: Vec<Value>) -> Result<Value> {
+        self.call_inner(path, args, None, true).await
     }
 
     /// The fault domain is this module's entire VM, including shared peers.
@@ -366,20 +364,17 @@ impl Module {
         self.0.vm.terminate(reason);
     }
 
-    async fn call_inner(&self, path: Vec<String>, args: Vec<Value>) -> Result<Value> {
+    async fn call_inner(
+        &self,
+        path: Vec<String>,
+        args: Vec<Value>,
+        context: Option<Arc<request::Owner>>,
+        optional: bool,
+    ) -> Result<Value> {
         self.ready().await?;
         if path.is_empty() || path.iter().any(|name| name.is_empty()) {
             return Err(failed("invalid export path"));
         }
-        let size = json::encoded_size(&(&path, &args), usize::MAX).map_err(failed)?;
-        let bytes = self
-            .0
-            .vm
-            .0
-            .bytes
-            .clone()
-            .try_acquire_many_owned(input_charge(size)?)
-            .map_err(|_| failed("VM input budget exhausted"))?;
         let (reply, result) = oneshot::channel();
         self.0
             .vm
@@ -387,11 +382,10 @@ impl Module {
             .commands
             .send(Command::Call {
                 module: self.clone(),
-                target: captured::Target::Path(path),
+                target: captured::Target::Path { path, optional },
                 args,
-                context: None,
+                context,
                 reply,
-                bytes,
             })
             .map_err(|_| self.0.vm.0.health.error())?;
         result.await.map_err(|_| self.0.vm.0.health.error())?

@@ -19,6 +19,6 @@
 
 //! Authenticated Host session and channel contracts.
 pub use maka_host_runtime::application::transport::{
-    Call, Catalogue, Description, Endpoint, Endpoints, Grant, NativeGrant, Peer, PeerPolicy, Peers,
-    Reply, Selection, Server, Source,
+    Call, Catalogue, Description, Endpoint, Endpoints, Grant, Peer, PeerPolicy, Peers, Reply,
+    Selection, Server, Source,
 };

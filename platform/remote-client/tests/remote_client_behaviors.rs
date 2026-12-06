@@ -259,7 +259,6 @@ async fn logs_host_with_cleanup(
             "probe":{"consumer":[consumer],"import":"probe","grant":{"methods":["commit","inspect","record"],"recovery":false}},
             "receipts":{"consumer":[consumer],"import":"receipts","grant":{"methods":["read"],"recovery":true}}
         })).unwrap(),
-        native: Default::default(),
         product_methods: Default::default(),
     };
     store

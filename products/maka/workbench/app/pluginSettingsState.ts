@@ -23,13 +23,18 @@ import { localizedPresentation, tr } from './locale';
 import { message, UiError } from './text';
 import { sameValue as same } from '../../../../plugins/shared/value';
 import type {
+  CompositionChange,
   DeploymentRef,
   InstanceId,
   InstanceSettingsPage,
   InstanceSettingsRead,
+  ManagedExport,
   ManagedInstance,
+  PackageRef,
+  PackageUse,
   SettingField,
   SettingValue,
+  Target,
   ManagementResultForDeploymentRef,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { SettingsOperations } from './settingsOperations';
@@ -303,6 +308,63 @@ export function createPluginSettings(
     installCommunity(repo: string) {
       const current = inventory();
       if (!current || disabled() || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return;
+      const resolveEntryBindings = async (
+        source: DeploymentRef,
+        pkg: PackageRef,
+        usePackage: PackageUse,
+        localProvider?: { name: string; exports: ManagedExport[] },
+      ) => {
+        const page = await host.query('management', 'packageSettings', {
+          source,
+          package: pkg,
+          usePackage,
+          path: [],
+          changes: [],
+        });
+        const bindings: Record<string, Target[]> = {};
+        for (const imp of page.imports) {
+          const targets: Target[] = [];
+          if (localProvider) {
+            for (const exp of localProvider.exports) {
+              if (exp.contract === imp.contract) {
+                targets.push({ kind: 'instance', path: [localProvider.name], export: exp.name });
+              }
+            }
+          }
+          if (targets.length === 0 || imp.cardinality.kind === 'many') {
+            let after: string | undefined;
+            for (;;) {
+              const candidates = await host.query('management', 'bindingCandidates', {
+                source,
+                consumer: { kind: 'package', package: pkg, usePackage },
+                import: imp.name,
+                includePackages: false,
+                ...(after ? { after } : {}),
+              });
+              for (const candidate of candidates.candidates) {
+                if (
+                  candidate.kind === 'bound' &&
+                  !targets.some((existing) => same(existing, candidate.target))
+                ) {
+                  targets.push(candidate.target);
+                }
+              }
+              if (!candidates.next || (imp.cardinality.kind !== 'many' && targets.length > 0)) {
+                break;
+              }
+              after = candidates.next;
+            }
+          }
+          if (imp.cardinality.kind === 'one' || imp.cardinality.kind === 'optional') {
+            if (targets.length > 0) bindings[imp.name] = [targets[0]];
+          } else if (imp.cardinality.kind === 'many') {
+            const limited =
+              imp.cardinality.max != null ? targets.slice(0, imp.cardinality.max) : targets;
+            if (limited.length > 0) bindings[imp.name] = limited;
+          }
+        }
+        return { bindings, exports: page.exports ?? [] };
+      };
       return operations.run(
         async () => {
           installingCommunity.set(repo);
@@ -318,18 +380,99 @@ export function createPluginSettings(
             if (
               !current.instances.some((item) => item.package.id === downloaded.value.package.id)
             ) {
-              const inserted = await operations.mutate('management', 'editComposition', {
-                expectedRevision: downloaded.value.source.revision,
-                edits: [
-                  {
+              const baseName = 'community-' + repo.toLowerCase().replace('/', '--');
+              const source = downloaded.value.source;
+              const pkg = downloaded.value.package;
+              const entries = downloaded.value.entries;
+              const hasComposition = Boolean(entries?.composition);
+              const hasHost = Boolean(entries?.host);
+              const hasUi = entries ? Boolean(entries.ui) : true;
+              const edits: CompositionChange[] = [];
+              let hostName: string | null = null;
+              let hostExports: ManagedExport[] = [];
+
+              if (hasComposition) {
+                const resolved = await resolveEntryBindings(source, pkg, 'composition');
+                edits.push({
+                  kind: 'insert',
+                  name: baseName,
+                  package: pkg,
+                  usePackage: 'composition',
+                  settings: [],
+                  bindings: resolved.bindings,
+                });
+              } else {
+                if (hasHost) {
+                  hostName = baseName;
+                  const resolved = await resolveEntryBindings(source, pkg, 'host');
+                  hostExports = resolved.exports;
+                  edits.push({
                     kind: 'insert',
-                    name: 'community-' + repo.toLowerCase().replace('/', '--'),
-                    package: downloaded.value.package,
+                    name: hostName,
+                    package: pkg,
+                    usePackage: 'host',
+                    settings: [],
+                    bindings: resolved.bindings,
+                  });
+                }
+                if (hasUi) {
+                  const uiName = hostName ? baseName + '-ui' : baseName;
+                  const resolved = await resolveEntryBindings(
+                    source,
+                    pkg,
+                    'ui',
+                    hostName ? { name: hostName, exports: hostExports } : undefined,
+                  );
+                  edits.push({
+                    kind: 'insert',
+                    name: uiName,
+                    package: pkg,
                     usePackage: 'ui',
                     settings: [],
-                    bindings: {},
-                  },
-                ],
+                    bindings: resolved.bindings,
+                  });
+                }
+              }
+              if (edits.length === 0) {
+                throw new Error('Plugin package declares no host, UI, or composition entry.');
+              }
+
+              const toolProviderExports = hostExports.filter(
+                (exp) => exp.contract === 'maka.agent.ToolProvider',
+              );
+              if (
+                hostName &&
+                toolProviderExports.length > 0 &&
+                current.instances.some((item) => item.path.length === 1 && item.path[0] === 'agent')
+              ) {
+                const agentProviders = await host.query('management', 'bindingCandidates', {
+                  source,
+                  consumer: { kind: 'root', name: 'agent' },
+                  import: 'toolProviders',
+                  includePackages: false,
+                });
+                const nextTargets: Target[] = [...agentProviders.current];
+                for (const exp of toolProviderExports) {
+                  const target: Target = {
+                    kind: 'instance',
+                    path: [hostName],
+                    export: exp.name,
+                  };
+                  if (!nextTargets.some((existing) => same(existing, target))) {
+                    nextTargets.push(target);
+                  }
+                }
+                edits.push({
+                  kind: 'update',
+                  name: 'agent',
+                  configuration: {},
+                  bindings: { toolProviders: nextTargets },
+                });
+              }
+
+              const inserted = await operations.mutate('management', 'editComposition', {
+                expectedRevision: source.revision,
+                edits,
               });
               if (inserted.status !== 'committed')
                 throw new Error(

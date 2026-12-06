@@ -6377,6 +6377,28 @@ export interface ServiceMethods {
           };
     };
   };
+  toolProvider: {
+    callTool: {
+      mode: 'mutation';
+      input: {
+        name: string;
+        arguments: unknown;
+        sessionId: string;
+        workspacePath?: string | null;
+      };
+      output: {
+        content: unknown;
+        isError?: boolean;
+      };
+    };
+    listTools: {
+      mode: 'query';
+      input: {};
+      output: {
+        tools: ToolProviderListToolsOutput_AgentToolProviderTool[];
+      };
+    };
+  };
   settings: {
     assistantPreferences: {
       mode: 'query';
@@ -9710,6 +9732,13 @@ export interface AgentWatchRolesOutput_RoleBackendDisplay {
   thinkingLevel?: string | null;
   serviceTier?: string | null;
   backend?: AgentWatchRolesOutput_AgentBackendPreference | null;
+}
+export interface ToolProviderListToolsOutput_AgentToolProviderTool {
+  name: string;
+  description: string;
+  inputSchema: unknown;
+  readOnly?: boolean;
+  nestable?: boolean;
 }
 export interface SettingsAssistantPreferencesOutput_MessagePredictionSettings {
   enabled: boolean;

@@ -419,8 +419,13 @@ impl Context {
         }
         let dispatch = self.dispatch.upgrade().ok_or("Host deployment is closed")?;
         let ticket = self.scope.resources.reserve().map_err(|e| e.to_string())?;
-        let result =
-            dispatch.lookup_intent(self.consumer.clone(), operation, self.scope.clone(), ticket)?;
+        let result = dispatch.lookup_intent(
+            true,
+            self.consumer.clone(),
+            operation,
+            self.scope.clone(),
+            ticket,
+        )?;
         Ok(Box::pin(async move {
             result
                 .await
@@ -438,6 +443,7 @@ impl Context {
         let dispatch = self.dispatch.upgrade().ok_or("Host deployment is closed")?;
         let ticket = self.scope.resources.reserve().map_err(|e| e.to_string())?;
         let result = dispatch.recover(
+            true,
             self.consumer.clone(),
             reference,
             self.scope.clone(),
@@ -477,7 +483,16 @@ impl Context {
         } else {
             Some(self.scope.resources.reserve().map_err(|e| e.to_string())?)
         };
-        dispatch.enqueue(binding, method, input, scope, attachments, ticket, kind)?;
+        dispatch.enqueue(
+            true,
+            binding,
+            method,
+            input,
+            scope,
+            attachments,
+            ticket,
+            kind,
+        )?;
         Ok(())
     }
 }
