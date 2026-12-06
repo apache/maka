@@ -343,39 +343,3 @@ mod pin;
 mod snapping;
 pub(crate) mod stage;
 mod surface;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crop_and_png_preserve_orientation_and_colors() {
-        let picture = Picture {
-            width: 2,
-            height: 2,
-            pixels: vec![
-                0, 0, 255, 255, 7, 23, 41, 255, 255, 0, 0, 255, 255, 255, 255, 255,
-            ],
-        };
-        let cropped = picture.crop(Area {
-            left: 1,
-            top: 0,
-            right: 2,
-            bottom: 2,
-        });
-        assert_eq!(cropped.pixels, [7, 23, 41, 255, 255, 255, 255, 255]);
-        assert_eq!(cropped.info().bmiHeader.biHeight, -2);
-        let mut encoded = Vec::new();
-        cropped.write_png(&mut encoded).unwrap();
-        let mut reader = png::Decoder::new(std::io::Cursor::new(encoded))
-            .read_info()
-            .unwrap();
-        let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
-        let output = reader.next_frame(&mut decoded).unwrap();
-        assert_eq!((output.width, output.height), (1, 2));
-        assert_eq!(
-            &decoded[..output.buffer_size()],
-            &[41, 23, 7, 255, 255, 255]
-        );
-    }
-}

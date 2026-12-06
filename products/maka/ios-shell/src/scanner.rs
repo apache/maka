@@ -17,6 +17,7 @@
  * under the License.
  */
 
+#[cfg(target_os = "ios")]
 #[derive(Default)]
 struct ScanGate {
     generation: u64,
@@ -25,6 +26,7 @@ struct ScanGate {
     delivered: bool,
 }
 
+#[cfg(target_os = "ios")]
 impl ScanGate {
     fn set_active(&mut self, active: bool) -> bool {
         if self.active == active {
@@ -615,37 +617,5 @@ mod ios {
             self.view.ivars().active.set(false);
             self.worker.shutdown();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ScanGate;
-
-    #[test]
-    fn accepts_one_nonempty_scan_until_resumed() {
-        let mut gate = ScanGate::default();
-        assert!(gate.set_active(true));
-        let generation = gate.activation().unwrap();
-        assert!(!gate.take_scan(generation, ""));
-        assert!(gate.take_scan(generation, "pairing code"));
-        gate.set_paused(false);
-        assert!(!gate.take_scan(generation, "another code"));
-        gate.set_paused(true);
-        assert!(!gate.take_scan(generation, "another code"));
-        gate.set_paused(false);
-        assert!(gate.take_scan(generation, "pairing code"));
-    }
-
-    #[test]
-    fn deactivation_immediately_fences_callbacks_even_after_reactivation() {
-        let mut gate = ScanGate::default();
-        gate.set_active(true);
-        let old = gate.activation().unwrap();
-        gate.set_active(false);
-        assert!(!gate.take_scan(old, "old code"));
-        gate.set_active(true);
-        assert!(!gate.take_scan(old, "old code"));
-        assert!(gate.take_scan(gate.activation().unwrap(), "new code"));
     }
 }

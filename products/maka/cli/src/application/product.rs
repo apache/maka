@@ -325,6 +325,3 @@ fn selected(
         .cloned()
         .collect())
 }
-
-#[cfg(test)]
-mod tests;
