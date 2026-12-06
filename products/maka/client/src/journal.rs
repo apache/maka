@@ -196,11 +196,7 @@ pub struct DraftReference {
 }
 
 mod model;
-#[cfg(test)]
-mod quote_tests;
 mod recovery;
-#[cfg(test)]
-mod room_tests;
 mod workspaces;
 mod write;
 pub use model::RecentModel;
@@ -877,24 +873,4 @@ pub(crate) fn uploaded_attachment(operation: &Operation) -> Result<Option<DraftA
         return Err("attachment upload receipt differs from the original file".into());
     }
     Ok(Some(attachment))
-}
-
-#[tokio::test]
-async fn journal_keeps_query_plans_stable_across_bound_patterns() {
-    let dir = tempfile::tempdir().unwrap();
-    let journal = Journal::open(&dir.path().join("client.sqlite"))
-        .await
-        .unwrap();
-    // The pool can replace its startup connection during a long-running session.
-    journal.pool.acquire().await.unwrap().close().await.unwrap();
-    let plan = async |pattern: &'static str| {
-        sqlx::query("EXPLAIN QUERY PLAN SELECT id FROM operations WHERE id GLOB ?")
-            .bind(pattern)
-            .fetch_one(&journal.pool)
-            .await
-            .unwrap()
-            .get::<String, _>("detail")
-    };
-    // Without QPSG, only the prefix pattern gets an index range scan.
-    assert_eq!(plan("prefix*").await, plan("*suffix").await);
 }

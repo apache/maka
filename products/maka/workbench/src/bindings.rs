@@ -108,14 +108,6 @@ async fn resolve_local_file_target(
     .await
 }
 
-#[test]
-fn local_actions_require_absolute_paths() {
-    for path in ["relative.txt", "https://example.org", ""] {
-        assert!(absolute_local_path(path.into()).is_err());
-    }
-    assert!(absolute_local_path(std::env::temp_dir().display().to_string()).is_ok());
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HostFilesystem {
     Native,

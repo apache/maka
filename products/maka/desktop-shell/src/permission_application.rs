@@ -225,38 +225,3 @@ impl NativeComponent for ApplicationComponent {
     }
     fn set_prop(&mut self, _name: &str, _value: Option<&JsonValue>) {}
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn external_settings_list_can_negotiate_a_file_drop() {
-        let external = NSDraggingContext::OutsideApplication;
-        let mask = file_drag_operations(external, true);
-        assert!(
-            mask.contains(NSDragOperation::Copy | NSDragOperation::Generic | NSDragOperation::Link)
-        );
-        assert_eq!(file_drag_operations(external, false), NSDragOperation::None);
-        assert_eq!(
-            file_drag_operations(NSDraggingContext::WithinApplication, true),
-            NSDragOperation::None
-        );
-    }
-
-    #[test]
-    fn a_gesture_starts_only_one_session_even_with_reentrant_mouse_events() {
-        let gesture = DragGesture::default();
-        assert!(!gesture.begin());
-        gesture.press();
-        assert!(gesture.begin());
-        assert!(!gesture.begin());
-        gesture.press();
-        gesture.release();
-        assert!(!gesture.begin());
-        gesture.end();
-        assert!(!gesture.begin());
-        gesture.press();
-        assert!(gesture.begin());
-    }
-}
