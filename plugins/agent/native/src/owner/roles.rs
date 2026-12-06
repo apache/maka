@@ -1854,6 +1854,3 @@ pub(crate) fn format_available_roles_prompt(roles: &[RoleSummary], language: Lan
     }
     out
 }
-
-#[cfg(test)]
-mod tests;

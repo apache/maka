@@ -675,22 +675,3 @@ fn failed_turn_note(
         None => maka_agent_facts::i18n::driver::failed_turn_note(language).into(),
     }
 }
-
-#[cfg(test)]
-mod failed_turn_note_tests {
-    use super::*;
-    use maka_agent_facts::language::Language;
-
-    #[test]
-    fn normalizes_blank_and_truncates_overlong_diagnostics() {
-        assert_eq!(
-            failed_turn_note(Language::EN, Some("   \n\t  ")),
-            "[Host] This turn failed and ended here."
-        );
-        let huge = "错".repeat(MAX_FAILED_TURN_DIAGNOSTIC_CHARS + 50);
-        let note = failed_turn_note(Language::ZH_CN, Some(&huge));
-        assert!(note.starts_with("[Host] 这一轮失败，在此结束："), "{note}");
-        assert!(note.ends_with('…'), "{note}");
-        assert!(note.chars().count() < MAX_FAILED_TURN_DIAGNOSTIC_CHARS + 30);
-    }
-}

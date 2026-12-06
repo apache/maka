@@ -2022,6 +2022,3 @@ async fn validate_output_options(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

@@ -800,18 +800,6 @@ impl Owner {
         }
         Ok(owner)
     }
-    #[cfg(test)]
-    pub(crate) fn with_model_observation(
-        mut self: Arc<Self>,
-        observation: crate::model::Observation,
-    ) -> Arc<Self> {
-        Arc::get_mut(&mut self)
-            .expect("install fixture observation before publishing the Native owner")
-            .credentials
-            .observation = Some(observation);
-        self
-    }
-
     pub(crate) fn physical_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.physical_changes.subscribe()
     }

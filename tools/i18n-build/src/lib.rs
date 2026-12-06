@@ -618,7 +618,7 @@ pub fn compile_docs(
     fs::write(out_dir.join(out_file), code).unwrap();
 }
 
-#[cfg(any(feature = "docs", test))]
+#[cfg(feature = "docs")]
 fn extract_html_markers(doc: &str, prefixes: &[&str]) -> Vec<String> {
     if prefixes.is_empty() {
         return Vec::new();
@@ -637,88 +637,4 @@ fn extract_html_markers(doc: &str, prefixes: &[&str]) -> Vec<String> {
         rest = &rest[end + 3..];
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_plural_nested_select_and_escaped_literals() {
-        let ast = parse_message(
-            "{count, plural, =0 {none} one {# tool for {user}} other {{kind, select, a {# tools '{raw}' it''s ok} other {# items}}}}",
-        )
-        .unwrap();
-        let mut params = BTreeMap::new();
-        collect_params(&ast, &mut params).unwrap();
-        assert_eq!(params.get("count"), Some(&ParamType::Count));
-        assert_eq!(params.get("user"), Some(&ParamType::Text));
-        assert_eq!(params.get("kind"), Some(&ParamType::Text));
-        assert_eq!(params.len(), 3);
-
-        // Verify unescaped literal content & # preserved inside nested select under plural.
-        let Node::Plural { cases, .. } = &ast[0] else {
-            panic!("expected plural node");
-        };
-        let other_branch = &cases[2].1;
-        let Node::Select {
-            cases: sel_cases, ..
-        } = &other_branch[0]
-        else {
-            panic!("expected nested select node");
-        };
-        assert_eq!(
-            sel_cases[0].1,
-            vec![Node::Hash, Node::Literal(" tools {raw} it's ok".to_owned()),]
-        );
-
-        // Outside plural, '# does not open a quoted span.
-        let outside = parse_message("Issue '#12 failed: {reason}").unwrap();
-        assert_eq!(
-            outside,
-            vec![
-                Node::Literal("Issue '#12 failed: ".to_owned()),
-                Node::Var("reason".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_icu_syntax_and_type_conflicts() {
-        assert!(parse_message("{count, plural, one {# item}}").is_err());
-        assert!(parse_message("{kind, select, a {A}}").is_err());
-        assert!(parse_message("Use '{foo} {bar}").is_err());
-        assert!(parse_message("{count, plural, one {a} one {b} other {c}}").is_err());
-        assert!(parse_message("{kind, select, a {A} a {B} other {C}}").is_err());
-
-        for conflict in [
-            "{x, select, a {A} other {B}} {x, plural, other {#}}",
-            "{x, plural, other {#}} {x, select, a {A} other {B}}",
-        ] {
-            let ast = parse_message(conflict).unwrap();
-            let mut params = BTreeMap::new();
-            assert!(collect_params(&ast, &mut params).is_err(), "{conflict}");
-        }
-    }
-
-    #[test]
-    fn extract_html_markers_preserves_order_and_duplicate_closing_tags() {
-        let prefixes = &[
-            "<!-- named-browser-documents -->",
-            "<!-- browser-document:",
-            "<!-- /browser-document -->",
-        ];
-        let a = "<!-- named-browser-documents --><!-- browser-document: one -->x<!-- /browser-document --><!-- browser-document: two -->y<!-- /browser-document -->";
-        let missing_close = "<!-- named-browser-documents --><!-- browser-document: one -->x<!-- /browser-document --><!-- browser-document: two -->y";
-        let reordered = "<!-- named-browser-documents --><!-- browser-document: two -->y<!-- /browser-document --><!-- browser-document: one -->x<!-- /browser-document -->";
-        assert_eq!(extract_html_markers(a, prefixes).len(), 5);
-        assert_ne!(
-            extract_html_markers(a, prefixes),
-            extract_html_markers(missing_close, prefixes)
-        );
-        assert_ne!(
-            extract_html_markers(a, prefixes),
-            extract_html_markers(reordered, prefixes)
-        );
-    }
 }

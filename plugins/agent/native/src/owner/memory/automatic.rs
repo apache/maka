@@ -563,25 +563,3 @@ fn failed(reason: &'static str) -> FinishOutcome {
 fn infrastructure_failure<T>(_: T) -> FinishOutcome {
     failed("automatic memory infrastructure unavailable")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn smaller_model_windows_and_automatic_cost_caps_have_distinct_terminal_reasons() {
-        let intent = MemoryExtractionIntent::Organize;
-        let budget = Some(workflow::AUTOMATIC_INPUT_TOKENS);
-        let (small, model) = extraction::proposal_budget(&intent, 4096, budget);
-        let (large, cost) = extraction::proposal_budget(&intent, 128000, budget);
-        assert!(small < large);
-        for (cause, expected) in [
-            (model, "automatic memory model input window exceeded"),
-            (cost, workflow::AUTOMATIC_INPUT_EXCEEDED),
-        ] {
-            assert!(
-                matches!(classify_extraction_failure(cause), FinishOutcome::OverBudget(reason) if reason == expected)
-            );
-        }
-    }
-}

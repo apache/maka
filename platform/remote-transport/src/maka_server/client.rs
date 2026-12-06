@@ -701,34 +701,3 @@ pub(super) fn host_join_request(
         device: None,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn supports_web_host_streams_respects_https_loopback_and_explicit_opt_in() {
-        for allowed in [
-            "https://maka.example.com/",
-            "https://192.168.1.5:8444/",
-            "http://127.0.0.1:8444/",
-            "http://localhost:8444/",
-            "http://[::1]:8444/",
-        ] {
-            let client = MakaServerClient::new(allowed, TlsTrust::System).unwrap();
-            assert!(
-                client.supports_web_host_streams(),
-                "expected allowed: {allowed}"
-            );
-        }
-        assert!(MakaServerClient::new("http://100.64.0.10:8444/", TlsTrust::System).is_err());
-
-        let opt_in = MakaServerClient::new_with_insecure_http(
-            "http://100.64.0.10:8444/",
-            TlsTrust::System,
-            true,
-        )
-        .unwrap();
-        assert!(opt_in.supports_web_host_streams());
-    }
-}

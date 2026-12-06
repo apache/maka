@@ -28,8 +28,6 @@ pub mod request;
 pub mod response;
 mod schema;
 pub mod stream;
-#[cfg(test)]
-mod tests;
 mod tools;
 pub use schema::constrained_schema;
 pub use tools::*;

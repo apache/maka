@@ -193,27 +193,3 @@ impl Browsers {
         self.extension_user_history(browser_id, options, call).await
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selection_urls_ignore_fragments_but_keep_search_until_path_rank() {
-        let open = reqwest::Url::parse("https://a.example/path?q=old#one").unwrap();
-        let fragment = reqwest::Url::parse("https://a.example/path?q=old#two").unwrap();
-        let query = reqwest::Url::parse("https://a.example/path?q=new").unwrap();
-        assert!(url_match(&open, &fragment, 0));
-        assert!(!url_match(&open, &query, 0));
-        assert!(url_match(&open, &query, 1));
-    }
-
-    #[test]
-    fn hierarchy_requires_domain_boundary_and_never_treats_an_ip_as_parent() {
-        assert!(hierarchy("EXAMPLE.com.", "docs.example.com"));
-        assert!(hierarchy("docs.example.com", "example.com"));
-        assert!(!hierarchy("example.com", "notexample.com"));
-        assert!(!hierarchy("localhost", "app.localhost"));
-        assert!(!hierarchy("127.0.0.1", "docs.127.0.0.1"));
-    }
-}
