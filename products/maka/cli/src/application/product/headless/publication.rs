@@ -30,6 +30,18 @@ use maka_plugin_core::{
 };
 use std::collections::BTreeMap;
 
+/// First-party product endpoints whose full service contract is managed by the
+/// product launcher. Explicit generic Host selections leave `product_methods`
+/// empty so none of these are auto-admitted or auto-expanded there.
+pub(super) const PRODUCT_METHOD_ENDPOINTS: &[&str] = &[
+    "agent",
+    "settings",
+    "authentication",
+    "setup",
+    "terminal",
+    "notes",
+];
+
 pub(super) fn rebase(
     selection: &mut Selection,
     previous: &LoadedDeployment,
@@ -134,6 +146,7 @@ fn rebase_endpoints(
         product_methods,
         ..
     } = selection;
+    let product_managed = !product_methods.is_empty();
     let mut changes = Vec::new();
     // A new default is not a grant. Only existing routes can follow their baseline.
     for (name, before) in previous {
@@ -159,6 +172,24 @@ fn rebase_endpoints(
                 product_methods.remove(name);
                 changes.push(format!(
                     "/publication/endpoints/{path}: remove obsolete product endpoint"
+                ));
+            }
+        }
+    }
+    // Admit newly introduced first-party product endpoints on product-managed
+    // Hosts (non-empty product_methods) when absent from the previous baseline.
+    // Previously present endpoints removed by the user stay opted out.
+    if product_managed {
+        for &name in PRODUCT_METHOD_ENDPOINTS {
+            if previous.contains_key(name) || endpoints.contains_key(name) {
+                continue;
+            }
+            if let Some(after) = target.get(name) {
+                endpoints.insert(name.to_owned(), after.clone());
+                product_methods.insert(name.to_owned());
+                let path = name.replace('~', "~0").replace('/', "~1");
+                changes.push(format!(
+                    "/publication/endpoints/{path}: publish new product endpoint"
                 ));
             }
         }

@@ -38,6 +38,10 @@
         "version": 79,
         "sha384": "828468c7ef8468d28c8da4e1e7e97ec752b809eb792d724eb757a08de3dd4fcc4ae029d79d3bd8fb04522a0c134d63fe"
       },
+      "platform/event-log/migrations/0081_publish_notes_endpoint.sql": {
+        "version": 81,
+        "sha384": "692829384d74fa87580bfd7792303868fdd6fefe026dd510811ffd86b6a97fdb536ac752b80875024abe008e53c69993"
+      },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
         "sha384": "cc1d058e9b871d3ecdb844b7cd525dfa695cadbf0a70c2133def97d2f527089a198d3d433b0daa78bf214cf682a7f0c2"
