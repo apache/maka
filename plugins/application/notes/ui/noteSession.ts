@@ -946,6 +946,7 @@ export function createNotesDocSession(options: {
   const applyFrontmatterMarkdown = (nextMarkdown: string) => {
     const doc = current;
     if (!alive || !doc || opening !== null) return;
+    doc.pendingExternalLoad = null;
     doc.frontmatter = splitFrontmatter(nextMarkdown).frontmatter;
     if (doc.rawDraft !== null) {
       doc.rawDraft = joinFrontmatter(doc.frontmatter, splitFrontmatter(doc.rawDraft).body);
@@ -1002,6 +1003,7 @@ export function createNotesDocSession(options: {
     const doc = current;
     if (!alive || !doc || opening !== null) return false;
     if (doc.rawDraft === null) return true;
+    if (doc.save.kind === 'conflict') return false;
     // Flush dirty raw source verbatim before handing ownership back to the rich editor,
     // so rapid toggling never replaces user-authored Markdown syntax with re-serialized output.
     if (doc.save.kind === 'dirty') {
