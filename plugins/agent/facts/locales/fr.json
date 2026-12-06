@@ -167,6 +167,11 @@
     "with_target_continued": "{action} · {target} · suite",
     "search_skills": "Rechercher des compétences",
     "read_skill_resource": "Lire une ressource de compétence",
-    "read_skill": "Lire la compétence"
+    "read_skill": "Lire la compétence",
+    "search_notes": "Rechercher des notes",
+    "read_note": "Lire la note",
+    "patch_note": "Appliquer un correctif à la note",
+    "move_note": "Déplacer la note",
+    "write_note": "Écrire la note"
   }
 }

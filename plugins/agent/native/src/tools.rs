@@ -579,6 +579,14 @@ pub(crate) fn catalog(
                 (None, Group::Desktop, None)
             } else if contract == &deployment_contract && method.mode == MethodMode::Mutation {
                 (None, Group::PluginManagement, None)
+            } else if contract.name == "maka.notes.Notes" && contract.version == 1 {
+                let kind = match selection.method.as_str() {
+                    "list" => Some(Kind::ListNotes),
+                    "read" => Some(Kind::ReadNote),
+                    "write" => Some(Kind::WriteNote),
+                    _ => None,
+                };
+                (kind, Group::Other, None)
             } else {
                 (None, Group::Other, None)
             };
@@ -666,6 +674,7 @@ pub(crate) fn catalog(
                     || contract == &questions_contract
                     || contract == &computer_contract
                     || contract == &skill_contract
+                    || (contract.name == "maka.notes.Notes" && contract.version == 1)
                     || (contract == &process_contract && selection.method == "health"))
                     .then(|| format!("{}@{}/{}", contract.name, contract.version, selection.method))
             });

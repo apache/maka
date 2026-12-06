@@ -167,6 +167,11 @@
     "with_target_continued": "{action} · {target} · continuación",
     "search_skills": "Buscar habilidades",
     "read_skill_resource": "Leer recurso de habilidad",
-    "read_skill": "Leer habilidad"
+    "read_skill": "Leer habilidad",
+    "search_notes": "Buscar notas",
+    "read_note": "Leer nota",
+    "patch_note": "Modificar nota",
+    "move_note": "Mover nota",
+    "write_note": "Escribir nota"
   }
 }

@@ -167,6 +167,11 @@
     "with_target_continued": "{action} · {target} · 계속",
     "search_skills": "스킬 검색",
     "read_skill_resource": "스킬 리소스 읽기",
-    "read_skill": "스킬 읽기"
+    "read_skill": "스킬 읽기",
+    "search_notes": "노트 검색",
+    "read_note": "노트 읽기",
+    "patch_note": "노트 수정",
+    "move_note": "노트 이동",
+    "write_note": "노트 작성"
   }
 }

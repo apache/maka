@@ -4101,6 +4101,7 @@ export type TerminalReadDisplayOutput_Color =
        */
       rgb: [number, number, number];
     };
+export type NotesWriteInput_NotesWriteAction = 'write' | 'patch' | 'move';
 
 export interface ServiceMethods {
   agent: {
@@ -7453,6 +7454,44 @@ export interface ServiceMethods {
             revision: string;
           };
     };
+    write: {
+      mode: 'mutation';
+      input: {
+        action?: NotesWriteInput_NotesWriteAction & string;
+        id?: string | null;
+        title?: string | null;
+        content?: string | null;
+        oldString?: string | null;
+        newString?: string | null;
+        replaceAll?: boolean;
+        targetId?: string | null;
+        expectedRevision?: string | null;
+      };
+      output:
+        | {
+            kind: 'created';
+            note: NotesWriteOutput_NoteDocument;
+          }
+        | {
+            kind: 'updated';
+            note: NotesWriteOutput_NoteDocument;
+          }
+        | {
+            kind: 'patched';
+            note: NotesWriteOutput_NoteDocument;
+          }
+        | {
+            kind: 'moved';
+            note: NotesWriteOutput_NoteDocument;
+          }
+        | {
+            kind: 'conflict';
+            current: NotesWriteOutput_NoteDocument;
+          }
+        | {
+            kind: 'not_found';
+          };
+    };
   };
   workspaceComputer: {
     evaluate: {
@@ -10342,4 +10381,12 @@ export interface NotesResolveAssetOutput_NotesResolvedAsset {
   mimeType: string;
   byteLength: number;
   playbackUrl: string;
+}
+export interface NotesWriteOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
 }
