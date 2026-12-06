@@ -44,6 +44,18 @@ const textScale = (size: number) => size / defaultTextSize;
 const validTextScale = (scale: number) =>
   Number.isFinite(scale) && scale >= textScale(minTextSize) - 1e-6 && scale <= 1.3 + 1e-6;
 
+// The text weight is chosen as a baseline weight (200..600 in steps of 100;
+// 400 is the default) and sent as a signed offset (-200..+200) to the window.
+export const defaultFontWeight = 400;
+export const minFontWeight = 200;
+export const maxFontWeight = 600;
+export const fontWeightStep = 100;
+const validFontWeight = (weight: number) =>
+  Number.isInteger(weight) &&
+  weight >= minFontWeight &&
+  weight <= maxFontWeight &&
+  weight % fontWeightStep === 0;
+
 export type TrayIcon = 'line' | 'bold' | 'tile' | 'none';
 // Without its icon the window that was closed comes back from the Dock, which only macOS has.
 export const trayIcons: TrayIcon[] =
@@ -53,6 +65,7 @@ const THEME = 'appearance-theme';
 export type ChatLineSpacing = 'standard' | 'compact';
 const CHAT_LINE_SPACING = 'appearance-chat-line-spacing';
 const TEXT_SIZE = 'appearance-text-size';
+const FONT_WEIGHT = 'appearance-font-weight';
 const LOOK = 'appearance-look';
 // The palette and custom recipe Settings kept before looks: read once into a look.
 const PALETTE = 'appearance-palette';
@@ -61,6 +74,7 @@ const TRAY_ICON = 'appearance-tray-icon';
 type StorageKey =
   | typeof THEME
   | typeof TEXT_SIZE
+  | typeof FONT_WEIGHT
   | typeof CHAT_LINE_SPACING
   | typeof LOOK
   | typeof TRAY_ICON;
@@ -87,6 +101,7 @@ const validRecipe = (value: unknown): value is PaletteRecipe => {
 function createAppearanceOwner() {
   const theme = signal<ColorTheme>('system');
   const textSize = signal(1);
+  const fontWeight = signal(defaultFontWeight);
   const chatLineSpacing = signal<ChatLineSpacing>('standard');
   // Null: the default look unchanged, which the window's own colors draw.
   const look = signal<Look | null>(null);
@@ -97,7 +112,7 @@ function createAppearanceOwner() {
   const trayIconKnown = signal(platform.os !== 'macos' || !ownTitleBar);
   let initialization: Initialization = {
     kind: 'uninitialized',
-    pending: new Set([THEME, TEXT_SIZE, CHAT_LINE_SPACING, LOOK, TRAY_ICON]),
+    pending: new Set([THEME, TEXT_SIZE, FONT_WEIGHT, CHAT_LINE_SPACING, LOOK, TRAY_ICON]),
   };
   let persistence: Persistence = { kind: 'idle' };
   // The look last saved, which an undo step goes back to.
@@ -135,6 +150,14 @@ function createAppearanceOwner() {
     textSize.set(scale);
     void applyTextSize(scale);
     persist(TEXT_SIZE, String(scale));
+  };
+  const applyFontWeight = (offset: number) =>
+    shell.call('appearance.fontWeight', { offset }).catch(() => undefined);
+  const chooseFontWeight = (weight: number) => {
+    selected(FONT_WEIGHT);
+    fontWeight.set(weight);
+    void applyFontWeight(weight - defaultFontWeight);
+    persist(FONT_WEIGHT, String(weight));
   };
   const applyFont = (value: Look | null) => {
     const font = value?.cssVars.theme['font-sans'];
@@ -211,6 +234,8 @@ function createAppearanceOwner() {
     textSize: () => textSize(),
     /** The size of the conversation's text at this ratio, in points. */
     fontSize: () => Math.round(textSize() * defaultTextSize),
+    /** The baseline text weight (200..600 in steps of 100; 400 is the default). */
+    fontWeight: () => fontWeight(),
     /** The look in effect, or null for the default one unchanged. */
     look: () => look(),
     trayIcon: () => trayIcon(),
@@ -263,6 +288,14 @@ function createAppearanceOwner() {
       const scale = textScale(next);
       if (scale !== textSize()) chooseTextSize(scale);
     },
+    /** Steps the baseline text weight lighter (-1) or bolder (1) within its limits. */
+    stepFontWeight(step: -1 | 1) {
+      const next = Math.min(
+        maxFontWeight,
+        Math.max(minFontWeight, fontWeight() + step * fontWeightStep),
+      );
+      if (next !== fontWeight()) chooseFontWeight(next);
+    },
     saving: () => persistence.kind === 'saving',
     whenIdle: () => (persistence.kind === 'saving' ? persistence.completion : Promise.resolve()),
     /** Reads the saved choices; settles once they are applied. */
@@ -288,6 +321,15 @@ function createAppearanceOwner() {
           if (value !== null && validTextScale(scale)) {
             textSize.set(scale);
             void applyTextSize(scale);
+          }
+        }),
+        restore(FONT_WEIGHT, (value) => {
+          if (value !== null && /^\d+$/.test(value)) {
+            const weight = Number(value);
+            if (validFontWeight(weight)) {
+              fontWeight.set(weight);
+              void applyFontWeight(weight - defaultFontWeight);
+            }
           }
         }),
       ]).then(() => {

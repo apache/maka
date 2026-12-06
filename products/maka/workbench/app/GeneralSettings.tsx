@@ -46,7 +46,9 @@ import { uiScale } from './uiScale';
 import {
   appearance,
   colorThemes,
+  maxFontWeight,
   maxTextSize,
+  minFontWeight,
   minTextSize,
   trayIcons,
   type ChatLineSpacing,
@@ -783,6 +785,38 @@ function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
                 icon="plus"
                 disabled={appearance.fontSize() >= maxTextSize}
                 onPress={() => appearance.stepTextSize(1)}
+              />
+            </View>
+          }
+        />
+      </SettingsAnchor>
+      <SettingsAnchor id="text-weight">
+        <SettingsRow
+          label={tr('Text weight')}
+          trailing={
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <IconButton
+                label={tr('Lighter text')}
+                icon="minus"
+                disabled={appearance.fontWeight() <= minFontWeight}
+                onPress={() => appearance.stepFontWeight(-1)}
+              />
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  minWidth: 32,
+                  textAlign: 'center',
+                  color: C.text,
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
+                {String(appearance.fontWeight())}
+              </Text>
+              <IconButton
+                label={tr('Bolder text')}
+                icon="plus"
+                disabled={appearance.fontWeight() >= maxFontWeight}
+                onPress={() => appearance.stepFontWeight(1)}
               />
             </View>
           }

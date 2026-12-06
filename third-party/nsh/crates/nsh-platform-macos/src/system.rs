@@ -429,6 +429,7 @@ fn update(surface: &Surface) {
     env.locale = current_locale();
     env.locale_settings = locale_settings(env.locale);
     env.font_scale = 1.0;
+    env.font_weight_offset = 0;
     env.reduce_motion = workspace.accessibilityDisplayShouldReduceMotion();
     env.screen_reader = workspace.isVoiceOverEnabled();
     env.rtl = preferred_language_rtl();

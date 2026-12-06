@@ -500,6 +500,7 @@ fn update(surface: &Surface, settings: Settings) {
     env.locale_settings = settings.locale_settings;
     env.locale_settings.time_zone = time_zone();
     env.font_scale = settings.font_scale;
+    env.font_weight_offset = 0;
     env.reduce_motion = settings.reduce_motion;
     env.rtl = settings.rtl;
     env.screen_reader = settings.screen_reader;

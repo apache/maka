@@ -2878,6 +2878,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         core.set_window_backend(config.windows.clone());
         core.set_login_item(config.login_item.clone());
         core.set_font_scale(config.environment.font_scale);
+        core.set_font_weight_offset(config.environment.font_weight_offset);
         core.set_class_environment(class_environment(&config.environment));
         core.set_header_heights(config.header_heights.0, config.header_heights.1);
         core.set_safe_area(insets(&config.environment));
@@ -4951,6 +4952,7 @@ fn apply_environment<M: TextEngine>(
         env.locale_settings.languages = env.locale_settings.languages.preferring(locale);
     }
     state.core.set_font_scale(env.font_scale);
+    state.core.set_font_weight_offset(env.font_weight_offset);
     state.core.set_class_environment(class_environment(&env));
     state.core.set_safe_area(insets(&env));
     let window = env.window;
