@@ -237,6 +237,7 @@ async fn js_host_plugin_composition_admission_background_lifecycle_streaming_and
                         },
                     )]),
                 }),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -421,6 +422,7 @@ async fn js_host_plugin_composition_admission_background_lifecycle_streaming_and
                         },
                     )]),
                 }),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -450,6 +452,7 @@ async fn js_host_plugin_composition_admission_background_lifecycle_streaming_and
                         },
                     )]),
                 }),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -797,8 +800,7 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
             "test.backend",
             Declaration {
                 host: Some(EntryDeclaration {
-                    implementation: Implementation::Native {
-                        implementation: "test.backend.native".into(),
+                    implementation: Implementation::Native {                        implementation: "test.backend.native".into(),
                     },
                     configuration: json!({"type": "object"}).into(),
                     imports: BTreeMap::new(),
@@ -810,6 +812,7 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
                         },
                     )]),
                 }),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -834,6 +837,7 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
                         },
                     )]),
                 }),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -863,6 +867,7 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
                         },
                     )]),
                 }),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -901,6 +906,7 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
                         },
                     )]),
                 }),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -1157,6 +1163,7 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
                     ),
                 ]),
             }),
+            hosts: BTreeMap::new(),
             ui: Some(maka_plugin_core::package::UiEntry {
                 module: "ui.js".into(),
                 configuration: json!({"type": "object"}).into(),
@@ -1350,15 +1357,33 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
         .await;
         assert_eq!(edited["status"], json!("committed"));
 
-        client.refresh().await.unwrap();
-
-        let probe_res = call_query(
-            &client,
-            "agent",
-            "runProviderTool",
-            json!({"name": "DemoArtifact", "arguments": {"title": "chart"}}),
-        )
-        .await;
+        let probe_res = loop {
+            client.refresh().await.unwrap();
+            let mut call = client
+                .call(
+                    "agent",
+                    "runProviderTool".into(),
+                    json!({"name": "DemoArtifact", "arguments": {"title": "chart"}}),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            call.start().await.unwrap();
+            match call.receive().await.unwrap() {
+                Reply::Finished { result, cleanup } => {
+                    cleanup.unwrap();
+                    let val = result.unwrap();
+                    if val["listed"]["tools"].as_array().is_some_and(|t| !t.is_empty()) {
+                        break val;
+                    }
+                }
+                Reply::BindingRetired { cleanup, .. } => {
+                    cleanup.unwrap();
+                }
+                other => panic!("unexpected query reply: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert_eq!(probe_res["listed"]["tools"][0]["name"], json!("DemoArtifact"));
         assert_eq!(
             probe_res["called"]["content"]["args"],
@@ -1518,6 +1543,7 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
                         },
                     )]),
                 }),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -1541,6 +1567,7 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
                         },
                     )]),
                 }),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -1597,8 +1624,7 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
                         input: null,
                     }});
                     const nextPromise = context.invoke({{
-                        operation: 'subscriptionNext',
-                        subscriptionId,
+                        operation: 'subscriptionNext',                        subscriptionId,
                     }});
                     await new Promise((r) => setTimeout(r, 40));
                     await context.invoke({{
@@ -1667,6 +1693,7 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
                         },
                     )]),
                 }),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -1712,6 +1739,7 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
                         },
                     )]),
                 }),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -2037,6 +2065,902 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
         // 4. Un-awaited subscribe racing with handler return must not hang host shutdown.
         let leak_res = call_query(&client, "plugin", "leakRequestStream", Value::Null).await;
         assert_eq!(leak_res["leaked"], json!(true));
+
+        drop(client);
+        stop.cancel();
+        server.await.unwrap().unwrap();
+        store.drain().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn multi_host_package_install_wires_acyclic_dag_and_toggles_atomically() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let store_contract = || Contract {
+            name: "test.ArtifactsStore".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([("save".into(), method(MethodMode::Query))]),
+            },
+        };
+        let bridge_contract = || Contract {
+            name: "test.ArtifactsBridge".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([("generate".into(), method(MethodMode::Query))]),
+            },
+        };
+        let agent_contract = || Contract {
+            name: "test.Agent".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([
+                    ("runProviderTool".into(), method(MethodMode::Query)),
+                    (
+                        "sample".into(),
+                        Method {
+                            progress: Some(json!({"type": "object"}).into()),
+                            ..method(MethodMode::Mutation)
+                        },
+                    ),
+                ]),
+            },
+        };
+        let tool_provider_contract = || Contract {
+            name: "maka.agent.ToolProvider".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([
+                    ("listTools".into(), method(MethodMode::Query)),
+                    ("callTool".into(), method(MethodMode::Mutation)),
+                ]),
+            },
+        };
+
+        let mgmt_pkg = make_package(
+            "test.management",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: maka_host_runtime::application::management::DEPLOYMENT_MANAGER
+                            .into(),
+                    },
+                    configuration: json!({"type": "object", "properties": {}, "additionalProperties": false}).into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        "Management".into(),
+                        Export {
+                            contract: maka_plugin_core::deployment::management::deployment_manager_contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+            vec![],
+        );
+
+        let agent_js = format!(
+            r#"
+            const CONTRACT = {contract};
+            export async function activate() {{
+                return {{ agent: {{ contract: CONTRACT, service: ['agent'] }} }};
+            }}
+            export const agent = {{
+                async runProviderTool(input, _obs, context) {{
+                    const listed = await context.invoke({{
+                        operation: 'call',
+                        import: 'toolProviders',
+                        method: 'listTools',
+                        input: {{}},
+                    }});
+                    const called = await context.invoke({{
+                        operation: 'mutate',
+                        import: 'toolProviders',
+                        method: 'callTool',
+                        operationId: '00000000-0000-4000-8000-' + String(Math.floor(Math.random() * 1e12)).padStart(12, '0'),
+                        input: {{
+                            name: input.name,
+                            arguments: input.arguments,
+                            sessionId: 'sess-multi',
+                            workspace: null,
+                        }},
+                    }});
+                    const value = called.receipt.outcome.result.value;
+                    return {{ listed, called: value }};
+                }},
+                async sample(input, _obs, context) {{
+                    await context.invoke({{ operation: 'emit', value: {{ text: 'hello ' }} }});
+                    await context.invoke({{ operation: 'emit', value: {{ text: input.topic }} }});
+                    return {{ text: 'hello ' + input.topic }};
+                }},
+            }};
+            "#,
+            contract = serde_json::to_string(&agent_contract()).unwrap(),
+        );
+        let agent_pkg = make_package(
+            "test.agent",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::JavaScript {
+                        module: "agent.mjs".into(),
+                        realm: Realm::Dedicated,
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::from([(
+                        "toolProviders".into(),
+                        Import {
+                            contract: tool_provider_contract(),
+                            cardinality: Cardinality::Many { min: 0, max: 32 },
+                        },
+                    )]),
+                    exports: BTreeMap::from([(
+                        "agent".into(),
+                        Export {
+                            contract: agent_contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+            vec![("agent.mjs", agent_js.as_str())],
+        );
+
+        let probe_contract = || Contract {
+            name: "test.BridgeProbe".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([("generate".into(), method(MethodMode::Query))]),
+            },
+        };
+        let gateway_pkg = make_package(
+            "test.gateway",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.gateway".into(),
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::from([
+                        (
+                            "management".into(),
+                            Import {
+                                contract: maka_plugin_core::deployment::management::deployment_manager_contract(),
+                                cardinality: Cardinality::One,
+                            },
+                        ),
+                        (
+                            "agent".into(),
+                            Import {
+                                contract: agent_contract(),
+                                cardinality: Cardinality::One,
+                            },
+                        ),
+                        (
+                            "bridge".into(),
+                            Import {
+                                contract: bridge_contract(),
+                                cardinality: Cardinality::Many { min: 0, max: 32 },
+                            },
+                        ),
+                        (
+                            "probe".into(),
+                            Import {
+                                contract: probe_contract(),
+                                cardinality: Cardinality::One,
+                            },
+                        ),
+                    ]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+            vec![],
+        );
+        let probe_pkg = make_package(
+            "test.probe",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::JavaScript {
+                        module: "probe.mjs".into(),
+                        realm: Realm::Dedicated,
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::from([(
+                        "bridge".into(),
+                        Import {
+                            contract: bridge_contract(),
+                            cardinality: Cardinality::Many { min: 0, max: 32 },
+                        },
+                    )]),
+                    exports: BTreeMap::from([(
+                        "probe".into(),
+                        Export {
+                            contract: probe_contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+            vec![(
+                "probe.mjs",
+                &format!(
+                    r#"
+                    const PROBE = {probe};
+                    export async function activate() {{
+                        return {{ probe: {{ contract: PROBE, service: ['probe'] }} }};
+                    }}
+                    export const probe = {{
+                        async generate(input, _obs, context) {{
+                            return await context.invoke({{
+                                operation: 'call',
+                                import: 'bridge',
+                                method: 'generate',
+                                input,
+                            }});
+                        }},
+                    }};
+                    "#,
+                    probe = serde_json::to_string(&probe_contract()).unwrap(),
+                ),
+            )],
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+        let mut native = NativeRegistry::default();
+        native
+            .insert(
+                "test.gateway".into(),
+                Arc::new(|_, _| {
+                    Box::pin(async {
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+
+        let deployment = Uuid::new_v4();
+        let gateway_key = Uuid::from_u128(10);
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "management": {
+                            "key": Uuid::from_u128(11),
+                            "package": { "source": "pinned", "package": mgmt_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "agent": {
+                            "key": Uuid::from_u128(12),
+                            "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "probe": {
+                            "key": Uuid::from_u128(13),
+                            "package": { "source": "pinned", "package": probe_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "management": [{"kind": "instance", "path": ["management"], "export": "Management"}],
+                                "agent": [{"kind": "instance", "path": ["agent"], "export": "agent"}],
+                                "probe": [{"kind": "instance", "path": ["probe"], "export": "probe"}]
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+                vec![],
+                vec![mgmt_pkg, agent_pkg, probe_pkg, gateway_pkg],
+            )
+            .await
+            .unwrap();
+
+        let configuration = Configuration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "management": {
+                    "consumer": [gateway_key],
+                    "import": "management",
+                    "grant": {
+                        "methods": ["read", "instances", "installSource", "packageSettings", "bindingCandidates", "editComposition", "setEnabled"],
+                        "recovery": false
+                    }
+                },
+                "agent": {
+                    "consumer": [gateway_key],
+                    "import": "agent",
+                    "grant": {
+                        "methods": ["runProviderTool", "sample"],
+                        "recovery": false
+                    }
+                },
+                "bridge": {
+                    "consumer": [gateway_key],
+                    "import": "probe",
+                    "grant": {
+                        "methods": ["generate"],
+                        "recovery": false
+                    }
+                }
+            }))
+            .unwrap(),
+            product_methods: Default::default(),
+        };
+        store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let host = Host::open_with_options(
+            store.clone(),
+            deployment,
+            native,
+            Some(maka_host_js::factory(Default::default())),
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let sock_dir = dir.path().join("sock");
+        private_directory(&sock_dir).unwrap();
+        let address = sock_dir.join("host.sock");
+        let local = LocalListener::bind(&address).unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn({
+            let stop = stop.clone();
+            async move { host.serve(local, None, stop).await }
+        });
+
+        let mut client = Client::connect(&address, None).await.unwrap();
+
+        async fn call_query(client: &Client, endpoint: &str, method: &str, input: Value) -> Value {
+            let mut call = client
+                .call(endpoint, method.into(), input, Default::default())
+                .await
+                .unwrap();
+            call.start().await.unwrap();
+            match call.receive().await.unwrap() {
+                Reply::Finished { result, cleanup } => {
+                    cleanup.unwrap();
+                    result.unwrap()
+                }
+                other => panic!("unexpected query reply: {other:?}"),
+            }
+        }
+
+        async fn call_mutation(client: &Client, endpoint: &str, method: &str, input: Value) -> Value {
+            let mut call = client
+                .call(endpoint, method.into(), input, Default::default())
+                .await
+                .unwrap();
+            call.start().await.unwrap();
+            match call.receive().await.unwrap() {
+                Reply::Prepared { .. } => {}
+                other => panic!("expected Prepared reply, got {other:?}"),
+            }
+            match call.confirm(Value::Null).await.unwrap() {
+                Reply::Mutation { reply, cleanup } => {
+                    cleanup.unwrap();
+                    match reply.receipt {
+                        maka_plugin_core::operation::Receipt::Recorded {
+                            outcome:
+                                maka_plugin_core::operation::OperationOutcome::Returned {
+                                    result:
+                                        maka_plugin_core::operation::OperationResult::Success {
+                                            value,
+                                        },
+                                },
+                            ..
+                        } => value,
+                        other => panic!("unexpected mutation receipt: {other:?}"),
+                    }
+                }
+                other => panic!("unexpected mutation reply: {other:?}"),
+            }
+        }
+
+        let initial = call_query(&client, "management", "read", json!({})).await;
+        let rev0 = initial["source"]["reference"]["revision"].as_u64().unwrap();
+
+        let multi_decl = Declaration {
+            host: None,
+            hosts: BTreeMap::from([
+                (
+                    "tools".into(),
+                    EntryDeclaration {
+                        implementation: Implementation::JavaScript {
+                            module: "tools.mjs".into(),
+                            realm: Realm::Dedicated,
+                        },
+                        configuration: json!({"type": "object"}).into(),
+                        imports: BTreeMap::new(),
+                        exports: BTreeMap::from([
+                            (
+                                "tools".into(),
+                                Export {
+                                    contract: tool_provider_contract(),
+                                    availability: Availability::Required,
+                                },
+                            ),
+                            (
+                                "store".into(),
+                                Export {
+                                    contract: store_contract(),
+                                    availability: Availability::Required,
+                                },
+                            ),
+                        ]),
+                    },
+                ),
+                (
+                    "bridge".into(),
+                    EntryDeclaration {
+                        implementation: Implementation::JavaScript {
+                            module: "bridge.mjs".into(),
+                            realm: Realm::Dedicated,
+                        },
+                        configuration: json!({"type": "object"}).into(),
+                        imports: BTreeMap::from([
+                            (
+                                "agent".into(),
+                                Import {
+                                    contract: agent_contract(),
+                                    cardinality: Cardinality::One,
+                                },
+                            ),
+                            (
+                                "store".into(),
+                                Import {
+                                    contract: store_contract(),
+                                    cardinality: Cardinality::One,
+                                },
+                            ),
+                        ]),
+                        exports: BTreeMap::from([(
+                            "bridge".into(),
+                            Export {
+                                contract: bridge_contract(),
+                                availability: Availability::Required,
+                            },
+                        )]),
+                    },
+                ),
+            ]),
+            ui: Some(maka_plugin_core::package::UiEntry {
+                module: "ui.js".into(),
+                configuration: json!({"type": "object"}).into(),
+                imports: BTreeMap::from([
+                    (
+                        "bridge".into(),
+                        Import {
+                            contract: bridge_contract(),
+                            cardinality: Cardinality::One,
+                        },
+                    ),
+                    (
+                        "store".into(),
+                        Import {
+                            contract: store_contract(),
+                            cardinality: Cardinality::One,
+                        },
+                    ),
+                ]),
+                contributions: BTreeMap::new(),
+            }),
+            composition: None,
+        };
+        let multi_manifest = json!({
+            "schemaVersion": 1,
+            "id": "community.open-artifacts",
+            "displayName": "Open Artifacts",
+            "description": "Multi-host acyclic DAG test package",
+            "application": multi_decl,
+        });
+        let tools_js = format!(
+            r#"
+            const TOOLS = {tools};
+            const STORE = {store};
+            export async function activate() {{
+                return {{
+                    tools: {{ contract: TOOLS, service: ['tools'] }},
+                    store: {{ contract: STORE, service: ['store'] }},
+                }};
+            }}
+            export const tools = {{
+                async listTools() {{
+                    return {{
+                        tools: [{{
+                            name: 'CreateArtifact',
+                            description: 'Create artifact',
+                            inputSchema: {{ type: 'object' }},
+                        }}],
+                    }};
+                }},
+                async callTool(input) {{
+                    return {{ content: {{ created: input.arguments.title }}, isError: false }};
+                }},
+            }};
+            export const store = {{
+                async save(input) {{
+                    return {{ saved: input.text }};
+                }},
+            }};
+            "#,
+            tools = serde_json::to_string(&tool_provider_contract()).unwrap(),
+            store = serde_json::to_string(&store_contract()).unwrap(),
+        );
+        let bridge_js = format!(
+            r#"
+            const BRIDGE = {bridge};
+            export async function activate() {{
+                return {{
+                    bridge: {{ contract: BRIDGE, service: ['bridge'] }},
+                }};
+            }}
+            export const bridge = {{
+                async generate(input, _obs, context) {{
+                    const {{ mutationId }} = await context.invoke({{
+                        operation: 'beginMutation',
+                        import: 'agent',
+                        method: 'sample',
+                        operationId: '00000000-0000-4000-8000-' + String(Math.floor(Math.random() * 1e12)).padStart(12, '0'),
+                        input: {{ topic: input.topic }},
+                    }});
+                    const chunks = [];
+                    let finalText = '';
+                    for (;;) {{
+                        const step = await context.invoke({{
+                            operation: 'mutationNext',
+                            mutationId,
+                        }});
+                        if (step.kind === 'progress') chunks.push(step.value.text);
+                        if (step.kind === 'finished') {{
+                            finalText = step.reply.receipt.outcome.result.value.text;
+                            break;
+                        }}
+                    }}
+                    const stored = await context.invoke({{
+                        operation: 'call',
+                        import: 'store',
+                        method: 'save',
+                        input: {{ text: finalText }},
+                    }});
+                    return {{ chunks, stored }};
+                }},
+            }};
+            "#,
+            bridge = serde_json::to_string(&bridge_contract()).unwrap(),
+        );
+
+        let installed = call_mutation(
+            &client,
+            "management",
+            "installSource",
+            json!({
+                "expectedRevision": rev0,
+                "files": {
+                    "maka.extension.json": serde_json::to_string(&multi_manifest).unwrap(),
+                    "tools.mjs": tools_js,
+                    "bridge.mjs": bridge_js,
+                    "ui.js": "export default {};"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(installed["status"], json!("committed"));
+        assert_eq!(
+            installed["value"]["entries"],
+            json!({"host": false, "hosts": ["bridge", "tools"], "ui": true, "composition": false})
+        );
+        let source_after_install = installed["value"]["source"].clone();
+        let pkg_ref = installed["value"]["package"].clone();
+
+        // bindingCandidates(includePackages: true) exposes distinct hostEntry targets.
+        let tp_candidates = call_query(
+            &client,
+            "management",
+            "bindingCandidates",
+            json!({
+                "source": source_after_install,
+                "consumer": { "kind": "root", "name": "agent" },
+                "import": "toolProviders",
+                "includePackages": true
+            }),
+        )
+        .await;
+        assert!(tp_candidates["candidates"].as_array().unwrap().iter().any(|c| {
+            c["kind"] == "package"
+                && c["package"] == pkg_ref
+                && c["hostEntry"] == "tools"
+                && c["export"] == "tools"
+        }));
+
+        let bridge_store_candidates = call_query(
+            &client,
+            "management",
+            "bindingCandidates",
+            json!({
+                "source": source_after_install,
+                "consumer": {
+                    "kind": "package",
+                    "package": pkg_ref,
+                    "usePackage": { "hostEntry": "bridge" }
+                },
+                "import": "store",
+                "includePackages": true
+            }),
+        )
+        .await;
+        assert!(bridge_store_candidates["candidates"].as_array().unwrap().iter().any(|c| {
+            c["kind"] == "package"
+                && c["package"] == pkg_ref
+                && c["hostEntry"] == "tools"
+                && c["export"] == "store"
+        }));
+
+        // Atomically insert tools + bridge + ui and wire agent.toolProviders + gateway.bridge.
+        let rev1 = source_after_install["revision"].as_u64().unwrap();
+        let edited = call_mutation(
+            &client,
+            "management",
+            "editComposition",
+            json!({
+                "expectedRevision": rev1,
+                "edits": [
+                    {
+                        "kind": "insert",
+                        "name": "community-oa-tools",
+                        "package": pkg_ref,
+                        "usePackage": { "hostEntry": "tools" },
+                        "settings": [],
+                        "bindings": {}
+                    },
+                    {
+                        "kind": "insert",
+                        "name": "community-oa-bridge",
+                        "package": pkg_ref,
+                        "usePackage": { "hostEntry": "bridge" },
+                        "settings": [],
+                        "bindings": {
+                            "agent": [{"kind": "instance", "path": ["agent"], "export": "agent"}],
+                            "store": [{"kind": "instance", "path": ["community-oa-tools"], "export": "store"}]
+                        }
+                    },
+                    {
+                        "kind": "insert",
+                        "name": "community-oa-ui",
+                        "package": pkg_ref,
+                        "usePackage": "ui",
+                        "settings": [],
+                        "bindings": {
+                            "bridge": [{"kind": "instance", "path": ["community-oa-bridge"], "export": "bridge"}],
+                            "store": [{"kind": "instance", "path": ["community-oa-tools"], "export": "store"}]
+                        }
+                    },
+                    {
+                        "kind": "update",
+                        "name": "agent",
+                        "configuration": {},
+                        "bindings": {
+                            "toolProviders": [{"kind": "instance", "path": ["community-oa-tools"], "export": "tools"}]
+                        }
+                    },
+                    {
+                        "kind": "update",
+                        "name": "probe",
+                        "configuration": {},
+                        "bindings": {
+                            "bridge": [{"kind": "instance", "path": ["community-oa-bridge"], "export": "bridge"}]
+                        }
+                    }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(edited["status"], json!("committed"));
+        let rev2 = edited["value"]["revision"].as_u64().unwrap();
+
+        async fn call_query_ready(
+            client: &mut Client,
+            endpoint: &str,
+            method: &str,
+            input: Value,
+        ) -> Value {
+            loop {
+                client.refresh().await.unwrap();
+                let mut call = client
+                    .call(endpoint, method.into(), input.clone(), Default::default())
+                    .await
+                    .unwrap();
+                call.start().await.unwrap();
+                match call.receive().await.unwrap() {
+                    Reply::Finished {
+                        result: Ok(val),
+                        cleanup,
+                    } => {
+                        cleanup.unwrap();
+                        return val;
+                    }
+                    Reply::Finished {
+                        result: Err(_),
+                        cleanup,
+                    }
+                    | Reply::BindingRetired { cleanup, .. } => {
+                        cleanup.unwrap();
+                    }
+                    other => panic!("unexpected query reply: {other:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        // Both directions across the DAG work live:
+        // 1. agent -> tools (ToolProvider)
+        let tool_res = call_query_ready(
+            &mut client,
+            "agent",
+            "runProviderTool",
+            json!({"name": "CreateArtifact", "arguments": {"title": "dashboard"}}),
+        )
+        .await;
+        assert_eq!(tool_res["called"]["content"]["created"], json!("dashboard"));
+
+        // 2. bridge -> agent.sample (streaming subscription) + bridge -> tools.store
+        let gen_res =
+            call_query_ready(&mut client, "bridge", "generate", json!({"topic": "artifacts"}))
+                .await;
+        assert_eq!(gen_res["chunks"], json!(["hello ", "artifacts"]));
+        assert_eq!(gen_res["stored"]["saved"], json!("hello artifacts"));
+
+        // Atomic multi-instance disable + re-enable via related.
+        let mut all_instances = Vec::new();
+        let first_page = call_query(&client, "management", "instances", json!({"kind": "start"})).await;
+        let inst_source = first_page["source"].clone();
+        all_instances.extend(first_page["instances"].as_array().unwrap().iter().cloned());
+        let mut after = first_page["next"].clone();
+        while !after.is_null() {
+            let next_page = call_query(
+                &client,
+                "management",
+                "instances",
+                json!({"kind": "continue", "source": inst_source, "after": after}),
+            )
+            .await;
+            all_instances.extend(next_page["instances"].as_array().unwrap().iter().cloned());
+            after = next_page["next"].clone();
+        }
+        let find_id = |name: &str| {
+            all_instances
+                .iter()
+                .find(|item| item["path"] == json!([name]))
+                .unwrap()["instance"]
+                .clone()
+        };
+        let find_use_package = |name: &str| {
+            all_instances
+                .iter()
+                .find(|item| item["path"] == json!([name]))
+                .unwrap()["usePackage"]
+                .clone()
+        };
+        assert_eq!(
+            find_use_package("community-oa-tools"),
+            json!({"hostEntry": "tools"})
+        );
+        assert_eq!(
+            find_use_package("community-oa-bridge"),
+            json!({"hostEntry": "bridge"})
+        );
+        assert_eq!(find_use_package("community-oa-ui"), json!("ui"));
+        let tools_id = find_id("community-oa-tools");
+        let bridge_id = find_id("community-oa-bridge");
+        let ui_id = find_id("community-oa-ui");
+
+        let disabled = call_mutation(
+            &client,
+            "management",
+            "setEnabled",
+            json!({
+                "expectedRevision": rev2,
+                "instance": tools_id,
+                "enabled": false,
+                "related": [bridge_id, ui_id]
+            }),
+        )
+        .await;
+        assert_eq!(disabled["status"], json!("committed"));
+        let rev3 = disabled["value"]["revision"].as_u64().unwrap();
+
+        let reenabled = call_mutation(
+            &client,
+            "management",
+            "setEnabled",
+            json!({
+                "expectedRevision": rev3,
+                "instance": tools_id,
+                "enabled": true,
+                "related": [bridge_id, ui_id]
+            }),
+        )
+        .await;
+        assert_eq!(reenabled["status"], json!("committed"));
+
+        // After re-enable, wait across asynchronous BindingRetired reconciliation.
+        let restored = loop {
+            client.refresh().await.unwrap();
+            let mut call = client
+                .call(
+                    "bridge",
+                    "generate".into(),
+                    json!({"topic": "reborn"}),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            call.start().await.unwrap();
+            match call.receive().await.unwrap() {
+                Reply::Finished {
+                    result: Ok(val),
+                    cleanup,
+                } => {
+                    cleanup.unwrap();
+                    break val;
+                }
+                Reply::Finished {
+                    result: Err(_),
+                    cleanup,
+                }
+                | Reply::BindingRetired { cleanup, .. } => {
+                    cleanup.unwrap();
+                }
+                other => panic!("unexpected query reply: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(restored["stored"]["saved"], json!("hello reborn"));
 
         drop(client);
         stop.cancel();

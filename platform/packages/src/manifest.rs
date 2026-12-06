@@ -52,11 +52,12 @@ impl Manifest {
             .application
             .as_ref()
             .ok_or_else(|| Error::Invalid("application declaration is missing".into()))?;
-        if let Some(entry) = &application.host
-            && let maka_plugin_core::package::Implementation::JavaScript { module, .. } =
+        for (_, entry) in application.all_host_entries() {
+            if let maka_plugin_core::package::Implementation::JavaScript { module, .. } =
                 &entry.implementation
-        {
-            validate_path(module)?;
+            {
+                validate_path(module)?;
+            }
         }
         if let Some(ui) = &application.ui {
             validate_path(&ui.module)?;

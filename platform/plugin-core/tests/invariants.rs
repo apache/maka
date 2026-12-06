@@ -118,6 +118,7 @@ fn build_graph_input(n: usize, edges: &[(usize, usize)]) -> (Input, Packages) {
                     },
                 )]),
             }),
+            hosts: BTreeMap::new(),
             ui: None,
             composition: None,
         };

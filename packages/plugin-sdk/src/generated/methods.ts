@@ -2201,6 +2201,11 @@ export type AgentRoomSearchOutput_AgentRoomDeliveryState =
       sessionId: string;
       reason: string;
     };
+export type AgentSampleInput_AgentSampleRole = 'user' | 'assistant';
+export type AgentSampleInput_AgentSampleThinking =
+  | ('off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra')
+  | 'least';
+export type AgentSampleOutput_ModelFinishReason = 'stop' | 'tool-calls' | 'length';
 export type AgentSaveGitHubTokenOutput_AgentGitHubTokenSource =
   | 'manual'
   | 'env'
@@ -4141,8 +4146,8 @@ export interface ServiceMethods {
         description?: string;
         instruction?: string;
         backend?: AgentAgentRoleInput_RoleBackend | null;
-        permissions?: AgentAgentRoleInput_RolePermissions & string;
-        workspaceMode?: AgentAgentRoleInput_RoleWorkspace & string;
+        permissions?: AgentAgentRoleInput_RolePermissions;
+        workspaceMode?: AgentAgentRoleInput_RoleWorkspace;
         skills?: string[];
         enabled?: boolean;
       };
@@ -4160,20 +4165,6 @@ export interface ServiceMethods {
             kind: 'result';
             result: AgentAgentRoleOutput_RoleResult;
           };
-    };
-    askQuickQuestion: {
-      mode: 'mutation';
-      input: {
-        sessionId: string;
-        question: string;
-        requestId: string;
-        continueFrom?: string | null;
-        /**
-         * @maxItems 32
-         */
-        history?: Runtime.QuickTurn[];
-      };
-      output: Runtime.QuickReplyInfo;
     };
     attachmentImage: {
       mode: 'query';
@@ -4789,7 +4780,7 @@ export interface ServiceMethods {
       input: {
         sessionId: string;
         repo?: AgentGithubPullRequestsInput_AgentGitHubRepoRef | null;
-        state?: AgentGithubPullRequestsInput_AgentGitHubPullStateFilter & string;
+        state?: AgentGithubPullRequestsInput_AgentGitHubPullStateFilter;
         headBranch?: string | null;
       };
       output:
@@ -5007,7 +4998,7 @@ export interface ServiceMethods {
          */
         rootId?: string | null;
         kind?: AgentListRootSessionsInput_AgentSessionKind | null;
-        scope?: AgentListRootSessionsInput_AgentSessionToolScope & string;
+        scope?: AgentListRootSessionsInput_AgentSessionToolScope;
         /**
          * Optional parent Session ID when scope is "children"; defaults to your own Session.
          */
@@ -5100,7 +5091,7 @@ export interface ServiceMethods {
         sessionId: string;
         position: AgentLoadedHistoryCheckpointHistoryInput_HistoryPosition;
         includeThinking?: boolean;
-        view?: AgentLoadedHistoryCheckpointHistoryInput_HistoryView & string;
+        view?: AgentLoadedHistoryCheckpointHistoryInput_HistoryView;
       };
       output: Runtime.AgentHistoryPage;
     };
@@ -5540,8 +5531,8 @@ export interface ServiceMethods {
        * The Host derives the instruction, model and source range from the calling Run.
        */
       input: {
-        scope?: AgentRememberConversationInput_ConversationMemoryScope & string;
-        mode?: AgentRememberConversationInput_ConversationMemoryMode & string;
+        scope?: AgentRememberConversationInput_ConversationMemoryScope;
+        mode?: AgentRememberConversationInput_ConversationMemoryMode;
       };
       output:
         | {
@@ -5707,6 +5698,30 @@ export interface ServiceMethods {
         pinned: Runtime.AgentRoomMessage[];
       };
     };
+    sample: {
+      mode: 'mutation';
+      input: {
+        system?: string | null;
+        /**
+         * @minItems 1
+         */
+        messages: [AgentSampleInput_AgentSampleMessage, ...AgentSampleInput_AgentSampleMessage[]];
+        sessionId?: string | null;
+        model?: AgentSampleInput_ModelSelection | null;
+        thinkingLevel?: AgentSampleInput_AgentSampleThinking | null;
+        maxTokens?: number | null;
+      };
+      /**
+       * Durable completion payload of an accounted model sampling mutation.
+       */
+      output: {
+        modelId: string;
+        text: string;
+        finishReason: AgentSampleOutput_ModelFinishReason;
+        usage: AgentSampleOutput_ModelUsage;
+        durationMs: number;
+      };
+    };
     saveFile: {
       mode: 'mutation';
       input: {
@@ -5750,8 +5765,8 @@ export interface ServiceMethods {
         description?: string;
         instruction?: string;
         backend?: AgentSaveRoleInput_RoleBackend | null;
-        permissions?: AgentSaveRoleInput_RolePermissions & string;
-        workspaceMode?: AgentSaveRoleInput_RoleWorkspace & string;
+        permissions?: AgentSaveRoleInput_RolePermissions;
+        workspaceMode?: AgentSaveRoleInput_RoleWorkspace;
         skills?: string[];
         enabled?: boolean;
       };
@@ -5895,7 +5910,7 @@ export interface ServiceMethods {
          */
         rootId?: string | null;
         kind?: AgentSessionListInput_AgentSessionKind | null;
-        scope?: AgentSessionListInput_AgentSessionToolScope & string;
+        scope?: AgentSessionListInput_AgentSessionToolScope;
         /**
          * Optional parent Session ID when scope is "children"; defaults to your own Session.
          */
@@ -5980,7 +5995,7 @@ export interface ServiceMethods {
          * Target Session or Room ID. Omit to inspect your own Session.
          */
         sessionId?: string | null;
-        view?: AgentSessionReadInput_AgentSessionTranscriptView & string;
+        view?: AgentSessionReadInput_AgentSessionTranscriptView;
         position?: AgentSessionReadInput_AgentSessionWindowPosition | null;
         /**
          * Opaque pagination token (beforeCursor or afterCursor) from a previous SessionRead.
@@ -7479,7 +7494,7 @@ export interface ServiceMethods {
     write: {
       mode: 'mutation';
       input: {
-        action?: NotesWriteInput_NotesWriteAction & string;
+        action?: NotesWriteInput_NotesWriteAction;
         id?: string | null;
         title?: string | null;
         content?: string | null;
@@ -8589,7 +8604,7 @@ export interface AgentLoadedHistoryCheckpointHistoryInput_AgentCheckpointInspect
  * Byte offset in one message field's UTF-8 text, not a bearer capability.
  */
 export interface AgentLoadedHistoryCheckpointHistoryInput_Cursor {
-  field?: AgentLoadedHistoryCheckpointHistoryInput_HistoryField & string;
+  field?: AgentLoadedHistoryCheckpointHistoryInput_HistoryField;
   position: AgentLoadedHistoryCheckpointHistoryInput_HistoryRowAddress;
   offset: number;
 }
@@ -9028,6 +9043,27 @@ export interface AgentRoomSearchOutput_AgentRoomReaction {
   emoji: string;
   actors: AgentRoomSearchOutput_AgentRoomActor[];
 }
+export interface AgentSampleInput_AgentSampleMessage {
+  role: AgentSampleInput_AgentSampleRole;
+  content: string;
+}
+/**
+ * Selected model and optional service tier, resolved from the connection at admission.
+ */
+export interface AgentSampleInput_ModelSelection {
+  serviceTier?: string | null;
+  connectionId: string;
+  modelId: string;
+  [k: string]: unknown | undefined;
+}
+export interface AgentSampleOutput_ModelUsage {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cache_write_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  [k: string]: unknown | undefined;
+}
 export interface AgentSaveGitHubTokenOutput_AgentGitHubAuthStatus {
   host: string;
   authenticated: boolean;
@@ -9397,7 +9433,7 @@ export interface AgentSessionManageOutput_AgentRoomReaction {
 export interface AgentSessionReadInput_AgentSessionRowLookup {
   through?: number | null;
   position: AgentSessionReadInput_HistoryRowAddress;
-  field?: AgentSessionReadInput_HistoryField & string;
+  field?: AgentSessionReadInput_HistoryField;
 }
 export interface AgentSessionReadOutput_AgentSessionSummary {
   id: string;
@@ -9502,7 +9538,7 @@ export interface AgentSessionReadOutput_PermissionRequest {
    * before sources were recorded decode as Web, the only source that could
    * be granted network access then.
    */
-  source?: AgentSessionReadOutput_PermissionSource & string;
+  source?: AgentSessionReadOutput_PermissionSource;
 }
 export interface AgentSessionReadOutput_PermissionCommand {
   command: string;

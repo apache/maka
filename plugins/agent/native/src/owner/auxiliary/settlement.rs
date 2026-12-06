@@ -172,6 +172,7 @@ pub(in crate::owner) struct Cleanup {
     observer: ModelCleanupObserver,
     outcome: Outcome,
     completion: Option<Completion>,
+    _retained: Option<Arc<Mutex<Retained>>>,
 }
 impl fmt::Display for Cleanup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -213,6 +214,7 @@ impl Cleanup {
             observer,
             outcome,
             completion: None,
+            _retained: None,
         }
     }
     pub(in crate::owner) fn pending(&self) -> bool {
@@ -225,20 +227,20 @@ impl Cleanup {
         }
     }
     pub(super) fn retain(mut self, mut custody: JournalCustody) -> Self {
-        let original = custody
-            .retention
-            .0
-            .take()
-            .expect("original auxiliary cleanup custody");
+        let original = custody.retention.as_mut().and_then(|idle| idle.0.take());
         let material = Arc::new(Mutex::new(Retained {
             custody: Some(custody),
             error: self.error.clone(),
         }));
         if self.error.observer().is_none() {
-            original.retain_unconfirmed(material);
+            if let Some(original) = original {
+                original.retain_unconfirmed(material);
+            } else {
+                self._retained = Some(material);
+            }
             return self;
         }
-        let settlement = original.retain_original_material(material.clone());
+        let settlement = original.map(|lease| lease.retain_original_material(material.clone()));
         let observer = self.observer.clone();
         let outcome = self.outcome;
         let worker = tokio::spawn(async move {
@@ -282,7 +284,9 @@ impl Cleanup {
                 physical.finish_after_cleanup();
             }
             drop(custody);
-            settlement.confirm_cleanup();
+            if let Some(settlement) = settlement {
+                settlement.confirm_cleanup();
+            }
             Ok(metadata.map_or(
                 PhysicalSettlement::Acknowledged,
                 PhysicalSettlement::MetadataFailure,

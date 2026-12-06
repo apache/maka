@@ -170,6 +170,10 @@ fn category(manifest: &serde_json::Value) -> &'static str {
     if ["ui", "host", "composition"]
         .iter()
         .any(|key| app.contains_key(*key))
+        || app
+            .get("hosts")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|entries| !entries.is_empty())
     {
         return "other";
     }

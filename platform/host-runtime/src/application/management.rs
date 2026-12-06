@@ -117,6 +117,7 @@ impl Manager {
                     .find(|package| package.application_ref() == instance.package)
                     .map(|package| package.manifest().presentation())
                     .unwrap_or_default(),
+                use_package: instance.use_package.clone(),
                 structural: instance.entry.is_none(),
                 disabled: instance.disabled,
                 parent_disabled: instance
@@ -293,6 +294,7 @@ impl Manager {
                 let d = decl.declaration();
                 PackageEntries {
                     host: d.host.is_some(),
+                    hosts: d.hosts.keys().cloned().collect(),
                     ui: d.ui.is_some(),
                     composition: d.composition.is_some(),
                 }

@@ -110,6 +110,7 @@ fn fixture() -> (Input, Packages) {
             package("content", 1),
             Declaration {
                 host: Some(entry()),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -120,6 +121,7 @@ fn fixture() -> (Input, Packages) {
             package("product", 1),
             Declaration {
                 host: None,
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: Some(template("default")),
             },
@@ -167,6 +169,7 @@ fn package_replacements_validate_nested_providers_and_consumers_atomically() {
             package("content", 2),
             Declaration {
                 host: Some(next_content),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -190,6 +193,7 @@ fn package_replacements_validate_nested_providers_and_consumers_atomically() {
                 package("consumer", revision),
                 Declaration {
                     host: Some(consumer),
+                    hosts: BTreeMap::new(),
                     ui: None,
                     composition: None,
                 },
@@ -276,6 +280,7 @@ fn template_instances_keep_overrides_and_identity_through_upgrade_and_alias_chan
             package("product", 2),
             Declaration {
                 host: None,
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: Some(template("new default")),
             },
@@ -334,6 +339,7 @@ fn removed_source_or_template_child_cannot_silently_discard_other_intent() {
             package("consumer", 1),
             Declaration {
                 host: Some(consumer_entry),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -385,6 +391,7 @@ fn structural_imports_forward_exact_capabilities_and_detect_dependency_cycles() 
             package("dependent", 1),
             Declaration {
                 host: Some(content),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -411,6 +418,7 @@ fn structural_imports_forward_exact_capabilities_and_detect_dependency_cycles() 
             package("wrapper", 1),
             Declaration {
                 host: None,
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: Some(wrapper),
             },
@@ -457,6 +465,7 @@ fn compositions_select_nested_or_standalone_ui_roots_without_host_execution() {
             ui_package.clone(),
             Declaration {
                 host: None,
+                hosts: BTreeMap::new(),
                 ui: Some(UiEntry {
                     module: "ui.js".into(),
                     configuration: entry().configuration,
@@ -496,6 +505,7 @@ fn compositions_select_nested_or_standalone_ui_roots_without_host_execution() {
             package("mixed", 1),
             Declaration {
                 host: None,
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: Some(mixed),
             },
@@ -603,6 +613,7 @@ fn incompatible_binding_missing_variant_and_optional_provider_fail_before_activa
             package("consumer", 1),
             Declaration {
                 host: Some(entry.clone()),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -619,6 +630,7 @@ fn incompatible_binding_missing_variant_and_optional_provider_fail_before_activa
             package("consumer", 2),
             Declaration {
                 host: Some(entry),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -633,6 +645,7 @@ fn incompatible_binding_missing_variant_and_optional_provider_fail_before_activa
             package("content", 2),
             Declaration {
                 host: Some(provider),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -645,6 +658,7 @@ fn incompatible_binding_missing_variant_and_optional_provider_fail_before_activa
             package("product", 2),
             Declaration {
                 host: None,
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: Some(updated),
             },
@@ -693,6 +707,7 @@ fn remote_binding_requires_a_remotable_observed_contract() {
             package("consumer", 1),
             Declaration {
                 host: Some(entry),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -734,6 +749,7 @@ fn recursive_template_expansion_rejects_cycles_and_duplicate_source_keys() {
             package("recursive", 1),
             Declaration {
                 host: None,
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: Some(Template {
                     ui: None,
@@ -768,6 +784,7 @@ fn template_can_use_its_own_package_without_a_self_referential_revision() {
             reference.clone(),
             Declaration {
                 host: Some(entry()),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: Some(own),
             },
@@ -793,6 +810,7 @@ fn forwarding_rejects_a_real_import_export_cycle() {
             package("forwarding-cycle", 1),
             Declaration {
                 host: None,
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: Some(Template {
                     ui: None,
@@ -856,6 +874,7 @@ fn root_baselines() -> (Input, Packages) {
                 package("root-product", revision),
                 Declaration {
                     host: None,
+                    hosts: BTreeMap::new(),
                     ui: None,
                     composition: Some(baseline),
                 },
@@ -1010,6 +1029,7 @@ fn field_overrides_preserve_nested_intent_without_freezing_sibling_defaults() {
             package("nested", 1),
             Declaration {
                 host: Some(leaf),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -1021,7 +1041,7 @@ fn field_overrides_preserve_nested_intent_without_freezing_sibling_defaults() {
         .parameters
         .insert("agent".into(), "agent".into());
     packages.insert(package("field-product", 2), Declaration {
-        host: None, ui: None, composition: Some(Template {
+        host: None, hosts: BTreeMap::new(), ui: None, composition: Some(Template {
             ui: None, imports: BTreeMap::new(), exports: BTreeMap::new(),
             parameters: BTreeMap::from([("agent".into(), Parameter {
                 schema: json!({"type":"object"}).into(),
@@ -1080,6 +1100,7 @@ fn disabled_provider_omitted_for_optional_many_and_rejected_for_required_one() {
             package("provider", 1),
             Declaration {
                 host: Some(provider_entry),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -1100,6 +1121,7 @@ fn disabled_provider_omitted_for_optional_many_and_rejected_for_required_one() {
             package("agent", 1),
             Declaration {
                 host: Some(optional_consumer),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -1120,6 +1142,7 @@ fn disabled_provider_omitted_for_optional_many_and_rejected_for_required_one() {
             package("ui", 1),
             Declaration {
                 host: Some(required_consumer),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -1184,5 +1207,212 @@ fn disabled_provider_omitted_for_optional_many_and_rejected_for_required_one() {
     assert!(
         err.contains("binding selects a disabled provider"),
         "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn named_host_entries_form_acyclic_dag_and_reject_reserved_names() {
+    let tools_contract = Contract {
+        name: "test.Tools".into(),
+        version: 1,
+        transport: Transport::Remote,
+        interface: Interface::Service {
+            methods: BTreeMap::new(),
+        },
+    };
+    let agent_contract = Contract {
+        name: "test.Agent".into(),
+        version: 1,
+        transport: Transport::Remote,
+        interface: Interface::Service {
+            methods: BTreeMap::new(),
+        },
+    };
+    let bridge_contract = Contract {
+        name: "test.Bridge".into(),
+        version: 1,
+        transport: Transport::Remote,
+        interface: Interface::Service {
+            methods: BTreeMap::new(),
+        },
+    };
+
+    // Reserved named host keys are rejected at declaration validation.
+    for reserved in ["host", "ui", "composition"] {
+        let mut bad_entry = entry();
+        bad_entry.configuration = json!({"type": "object"}).into();
+        let bad = Declaration {
+            host: None,
+            hosts: BTreeMap::from([(reserved.into(), bad_entry)]),
+            ui: None,
+            composition: None,
+        };
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("reserved"),
+            "expected reserved-name error for {reserved}, got: {err}"
+        );
+    }
+
+    let mut tools_entry = entry();
+    tools_entry.configuration = json!({"type": "object"}).into();
+    tools_entry.exports.insert(
+        "tools".into(),
+        Export {
+            contract: tools_contract.clone(),
+            availability: Availability::Required,
+        },
+    );
+
+    let mut bridge_entry = entry();
+    bridge_entry.configuration = json!({"type": "object"}).into();
+    bridge_entry.imports.insert(
+        "agent".into(),
+        Import {
+            contract: agent_contract.clone(),
+            cardinality: Cardinality::One,
+        },
+    );
+    bridge_entry.imports.insert(
+        "tools".into(),
+        Import {
+            contract: tools_contract.clone(),
+            cardinality: Cardinality::One,
+        },
+    );
+    bridge_entry.exports.insert(
+        "bridge".into(),
+        Export {
+            contract: bridge_contract.clone(),
+            availability: Availability::Required,
+        },
+    );
+
+    let ui_entry = UiEntry {
+        module: "ui.js".into(),
+        configuration: json!({"type": "object"}).into(),
+        imports: BTreeMap::from([
+            (
+                "bridge".into(),
+                Import {
+                    contract: bridge_contract.clone(),
+                    cardinality: Cardinality::One,
+                },
+            ),
+            (
+                "tools".into(),
+                Import {
+                    contract: tools_contract.clone(),
+                    cardinality: Cardinality::One,
+                },
+            ),
+        ]),
+        contributions: BTreeMap::new(),
+    };
+
+    let mut agent_entry = entry();
+    agent_entry.configuration = json!({"type": "object"}).into();
+    agent_entry.imports.insert(
+        "toolProviders".into(),
+        Import {
+            contract: tools_contract.clone(),
+            cardinality: Cardinality::Many { min: 0, max: 32 },
+        },
+    );
+    agent_entry.exports.insert(
+        "agent".into(),
+        Export {
+            contract: agent_contract,
+            availability: Availability::Required,
+        },
+    );
+
+    let mut packages = Packages::default();
+    packages
+        .insert(
+            package("multi-plugin", 1),
+            Declaration {
+                host: None,
+                hosts: BTreeMap::from([
+                    ("tools".into(), tools_entry),
+                    ("bridge".into(), bridge_entry),
+                ]),
+                ui: Some(ui_entry),
+                composition: None,
+            },
+        )
+        .unwrap();
+    packages
+        .insert(
+            package("agent", 1),
+            Declaration {
+                host: Some(agent_entry),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        )
+        .unwrap();
+
+    // Strict DAG: ui -> bridge -> agent -> tools (plus bridge -> tools, ui -> tools).
+    let input: Input = serde_json::from_value(json!({
+        "instances": {
+            "tools": {
+                "key": Uuid::from_u128(100),
+                "package": { "source": "pinned", "package": package("multi-plugin", 1) },
+                "usePackage": { "hostEntry": "tools" }
+            },
+            "agent": {
+                "key": Uuid::from_u128(101),
+                "package": { "source": "pinned", "package": package("agent", 1) },
+                "usePackage": "host",
+                "bindings": {
+                    "toolProviders": [{ "kind": "instance", "path": ["tools"], "export": "tools" }]
+                }
+            },
+            "bridge": {
+                "key": Uuid::from_u128(102),
+                "package": { "source": "pinned", "package": package("multi-plugin", 1) },
+                "usePackage": { "hostEntry": "bridge" },
+                "bindings": {
+                    "agent": [{ "kind": "instance", "path": ["agent"], "export": "agent" }],
+                    "tools": [{ "kind": "instance", "path": ["tools"], "export": "tools" }]
+                }
+            },
+            "ui": {
+                "key": Uuid::from_u128(103),
+                "package": { "source": "pinned", "package": package("multi-plugin", 1) },
+                "usePackage": "ui",
+                "bindings": {
+                    "bridge": [{ "kind": "instance", "path": ["bridge"], "export": "bridge" }],
+                    "tools": [{ "kind": "instance", "path": ["tools"], "export": "tools" }]
+                }
+            }
+        }
+    }))
+    .unwrap();
+
+    let plan = Plan::prepare(&input, &packages, &RemoteExports::new()).unwrap();
+    assert!(instance(&plan, &["tools"]).host_entry().is_some());
+    assert!(instance(&plan, &["bridge"]).host_entry().is_some());
+    assert_eq!(
+        instance(&plan, &["agent"]).bindings["toolProviders"].len(),
+        1
+    );
+    assert_eq!(instance(&plan, &["bridge"]).bindings["agent"].len(), 1);
+    assert_eq!(instance(&plan, &["bridge"]).bindings["tools"].len(), 1);
+    assert_eq!(instance(&plan, &["ui"]).bindings["bridge"].len(), 1);
+    assert_eq!(instance(&plan, &["ui"]).bindings["tools"].len(), 1);
+
+    // Unknown named host entry fails cleanly.
+    let mut bad_input = input;
+    bad_input.instances.get_mut("tools").unwrap().use_package =
+        PackageUse::HostEntry("missing".into());
+    let err = Plan::prepare(&bad_input, &packages, &RemoteExports::new())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("missing"),
+        "expected missing host entry diagnostic, got: {err}"
     );
 }
