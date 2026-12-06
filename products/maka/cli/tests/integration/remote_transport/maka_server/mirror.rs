@@ -632,14 +632,30 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                     .mirror_search(ADMIN, "vanishingturn", None)
                     .await
                     .unwrap();
-                (search.hits.len() == 2
+                if !(search.hits.len() == 2
                     && projects
                         .projects
                         .first()
                         .is_some_and(|p| p.checkouts.len() == 2)
                     && transient.hits.len() == 2
                     && search.coverage.iter().all(|host| host.online))
-                .then_some(())
+                {
+                    return None;
+                }
+                for id in [&linux_room, &removed, &later_private] {
+                    let transcript = client
+                        .mirror_transcript(ADMIN, &linux, id, None, None)
+                        .await
+                        .ok()?;
+                    let last = transcript.messages.last()?;
+                    if last
+                        .created_at_ms
+                        .is_some_and(|at| transcript.entry.session.updated_at_ms < at)
+                    {
+                        return None;
+                    }
+                }
+                Some(())
             })
             .await;
 

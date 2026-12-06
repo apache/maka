@@ -356,19 +356,23 @@ impl Desktop {
     }
 
     async fn copy_input(&self) -> String {
-        self.target_after(None).await;
         let _ = self.platform.take_clipboard_write();
+        let mut focused = None::<std::time::Instant>;
         let mut acted = None::<std::time::Instant>;
         self.until("the selected draft was not copied", || {
             if let Some(copied) = self.platform.take_clipboard_write() {
                 return Some(copied);
             }
-            if acted.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-                if self.platform.text_input_target().is_none()
+            if self.platform.text_input_target().is_none() {
+                if focused.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
                     && let [composer] = self.controls("Focus message composer").as_slice()
                 {
                     self.press_at(composer.center());
+                    focused = Some(std::time::Instant::now());
                 }
+                return None;
+            }
+            if acted.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                 self.key("a", true);
                 self.key("c", true);
                 acted = Some(std::time::Instant::now());
@@ -415,15 +419,15 @@ impl Desktop {
     /// Enter does nothing until the typed draft can be sent.
     async fn submit(&self) {
         self.control("Send message").await;
-        self.target_after(None).await;
         self.retry(
             "the typed draft was not submitted",
             || self.controls("Send message").is_empty(),
             || {
-                if self.platform.text_input_target().is_none()
-                    && let [composer] = self.controls("Focus message composer").as_slice()
-                {
-                    self.press_at(composer.center());
+                if self.platform.text_input_target().is_none() {
+                    if let [composer] = self.controls("Focus message composer").as_slice() {
+                        self.press_at(composer.center());
+                    }
+                    return;
                 }
                 self.key("enter", false);
             },
@@ -1791,8 +1795,15 @@ async fn desktop_quotes_a_message_into_the_current_session() {
         .await;
     let copy_token_user = desktop
         .until("the token user message action row did not appear", || {
-            let controls = desktop.controls("Copy user message");
-            (controls.len() >= 3).then(|| *controls.last().unwrap())
+            let replies = desktop.controls("Copy message");
+            let prev_reply = replies.iter().rev().nth(1)?;
+            let last_reply = replies.last()?;
+            desktop
+                .controls("Copy user message")
+                .into_iter()
+                .find(|bounds| {
+                    bounds.top() > prev_reply.bottom() && bounds.bottom() < last_reply.top()
+                })
         })
         .await;
     let _ = copy_token_user;
