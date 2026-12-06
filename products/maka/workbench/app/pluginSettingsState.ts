@@ -737,8 +737,7 @@ export function createPluginSettings(
         const all = inventory()?.instances ?? [];
         let related: InstanceId[] | undefined;
         if (instance.path.length === 1) {
-          const name = instance.path[0];
-          const isUi = name.endsWith('-ui');
+          const isUi = instance.entryKind === 'ui';
           const siblings = all.filter(
             (item) =>
               item.path.length === 1 &&
@@ -751,7 +750,7 @@ export function createPluginSettings(
               : siblings.filter((item) => !item.disabled).map((item) => item.instance)
             : isUi
               ? siblings
-                  .filter((item) => item.disabled && !item.path[0].endsWith('-ui'))
+                  .filter((item) => item.disabled && item.entryKind !== 'ui')
                   .map((item) => item.instance)
               : siblings.filter((item) => item.disabled).map((item) => item.instance);
           if (linked.length > 0) related = linked;

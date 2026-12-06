@@ -2101,7 +2101,13 @@ async fn multi_host_package_install_wires_acyclic_dag_and_toggles_atomically() {
             interface: Interface::Service {
                 methods: BTreeMap::from([
                     ("runProviderTool".into(), method(MethodMode::Query)),
-                    ("sample".into(), method(MethodMode::Subscription)),
+                    (
+                        "sample".into(),
+                        Method {
+                            progress: Some(json!({"type": "object"}).into()),
+                            ..method(MethodMode::Mutation)
+                        },
+                    ),
                 ]),
             },
         };
@@ -2172,13 +2178,9 @@ async fn multi_host_package_install_wires_acyclic_dag_and_toggles_atomically() {
                     return {{ listed, called: value }};
                 }},
                 async sample(input, _obs, context) {{
-                    await context.invoke({{ operation: 'emit', value: {{ kind: 'delta', text: 'hello ' }} }});
-                    await context.invoke({{ operation: 'emit', value: {{ kind: 'delta', text: input.topic }} }});
-                    await context.invoke({{
-                        operation: 'emit',
-                        value: {{ kind: 'done', text: 'hello ' + input.topic }},
-                    }});
-                    return null;
+                    await context.invoke({{ operation: 'emit', value: {{ text: 'hello ' }} }});
+                    await context.invoke({{ operation: 'emit', value: {{ text: input.topic }} }});
+                    return {{ text: 'hello ' + input.topic }};
                 }},
             }};
             "#,
@@ -2640,29 +2642,25 @@ async fn multi_host_package_install_wires_acyclic_dag_and_toggles_atomically() {
             }}
             export const bridge = {{
                 async generate(input, _obs, context) {{
-                    const {{ subscriptionId }} = await context.invoke({{
-                        operation: 'subscribe',
+                    const {{ mutationId }} = await context.invoke({{
+                        operation: 'beginMutation',
                         import: 'agent',
                         method: 'sample',
+                        operationId: '00000000-0000-4000-8000-' + String(Math.floor(Math.random() * 1e12)).padStart(12, '0'),
                         input: {{ topic: input.topic }},
                     }});
                     const chunks = [];
                     let finalText = '';
-                    try {{
-                        for (;;) {{
-                            const step = await context.invoke({{
-                                operation: 'subscriptionNext',
-                                subscriptionId,
-                            }});
-                            if (step.done) break;
-                            if (step.value.kind === 'delta') chunks.push(step.value.text);
-                            if (step.value.kind === 'done') finalText = step.value.text;
-                        }}
-                    }} finally {{
-                        await context.invoke({{
-                            operation: 'subscriptionClose',
-                            subscriptionId,
+                    for (;;) {{
+                        const step = await context.invoke({{
+                            operation: 'mutationNext',
+                            mutationId,
                         }});
+                        if (step.kind === 'progress') chunks.push(step.value.text);
+                        if (step.kind === 'finished') {{
+                            finalText = step.reply.receipt.outcome.result.value.text;
+                            break;
+                        }}
                     }}
                     const stored = await context.invoke({{
                         operation: 'call',
@@ -2881,6 +2879,16 @@ async fn multi_host_package_install_wires_acyclic_dag_and_toggles_atomically() {
                 .unwrap()["instance"]
                 .clone()
         };
+        let find_entry_kind = |name: &str| {
+            all_instances
+                .iter()
+                .find(|item| item["path"] == json!([name]))
+                .unwrap()["entryKind"]
+                .clone()
+        };
+        assert_eq!(find_entry_kind("community-oa-tools"), json!("host"));
+        assert_eq!(find_entry_kind("community-oa-bridge"), json!("host"));
+        assert_eq!(find_entry_kind("community-oa-ui"), json!("ui"));
         let tools_id = find_id("community-oa-tools");
         let bridge_id = find_id("community-oa-bridge");
         let ui_id = find_id("community-oa-ui");

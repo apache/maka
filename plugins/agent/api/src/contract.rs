@@ -2469,16 +2469,15 @@ pub fn contract() -> Contract {
                     method::<ChecklistRead, Checklist>(MethodMode::Query),
                 ),
                 (
-                    "askQuickQuestion".into(),
-                    Method { progress: Some(schemars::schema_for!(String).into()), ..method::<QuickQuestion, maka_agent_facts::model::QuickReplyInfo>(MethodMode::Mutation) },
-                ),
-                (
                     "predictNextMessage".into(),
                     method::<PredictNextMessage, MessagePrediction>(MethodMode::Mutation),
                 ),
                 (
                     "sample".into(),
-                    method::<SampleInput, SampleEvent>(MethodMode::Subscription),
+                    Method {
+                        progress: Some(schemars::schema_for!(SampleDelta).into()),
+                        ..method::<SampleInput, SampleOutput>(MethodMode::Mutation)
+                    },
                 ),
                 (
                     "watchWorkerProgress".into(),

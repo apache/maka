@@ -41,6 +41,38 @@ pub struct SampleMessage {
     pub content: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentSampleThinking")]
+pub enum SampleThinking {
+    /// Least reasoning level declared by the selected model.
+    Least,
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+    Ultra,
+}
+
+impl SampleThinking {
+    pub fn explicit(self) -> Option<ThinkingLevel> {
+        match self {
+            Self::Least => None,
+            Self::Off => Some(ThinkingLevel::Off),
+            Self::Minimal => Some(ThinkingLevel::Minimal),
+            Self::Low => Some(ThinkingLevel::Low),
+            Self::Medium => Some(ThinkingLevel::Medium),
+            Self::High => Some(ThinkingLevel::High),
+            Self::Xhigh => Some(ThinkingLevel::Xhigh),
+            Self::Max => Some(ThinkingLevel::Max),
+            Self::Ultra => Some(ThinkingLevel::Ultra),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSampleInput")]
@@ -54,27 +86,27 @@ pub struct SampleInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_level: Option<ThinkingLevel>,
+    pub thinking_level: Option<SampleThinking>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
 }
 
+/// Incremental text chunk emitted as mutation progress while sampling.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-#[schemars(rename = "AgentSampleEvent")]
-pub enum SampleEvent {
-    Delta {
-        text: String,
-    },
-    Done {
-        model_id: String,
-        text: String,
-        finish_reason: ModelFinishReason,
-        usage: ModelUsage,
-    },
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentSampleDelta")]
+pub struct SampleDelta {
+    pub text: String,
+}
+
+/// Durable completion payload of an accounted model sampling mutation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentSampleOutput")]
+pub struct SampleOutput {
+    pub model_id: String,
+    pub text: String,
+    pub finish_reason: ModelFinishReason,
+    pub usage: ModelUsage,
+    pub duration_ms: u64,
 }

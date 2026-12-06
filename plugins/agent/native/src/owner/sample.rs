@@ -18,12 +18,53 @@
  */
 
 use super::*;
-use maka_agent_api::contract::{SampleEvent, SampleInput, SampleRole};
+use maka_agent_api::contract::{SampleInput, SampleOutput, SampleRole, SampleThinking};
 use maka_agent_engine::ModelSource;
-use maka_agent_facts::model::{ModelEvent, TextKind};
 use maka_capabilities::call::Scope;
-use maka_host_runtime::application::Context;
+use maka_event_log::applications::operations::OperationDispatchScope;
 use maka_model::prompt::{AssistantPart, Message};
+use maka_plugin_core::operation::RecoveryRef;
+
+/// Fixed namespace scope for stateless `agent.sample` calls without a `sessionId`,
+/// bounding `agent_namespaces` to a single row per owner while keeping full usage accounting.
+const STATELESS_USAGE_SCOPE: &str = "agent:sample";
+
+/// Coalescing text delta buffer between the synchronous model stream callback and
+/// the async mutation progress emitter.
+#[derive(Default)]
+pub(crate) struct DeltaBuffer {
+    pending: std::sync::Mutex<String>,
+    notify: tokio::sync::Notify,
+}
+
+impl DeltaBuffer {
+    pub(crate) fn push(&self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.pending
+            .lock()
+            .expect("sample delta buffer lock poisoned")
+            .push_str(chunk);
+        self.notify.notify_one();
+    }
+
+    pub(crate) fn take(&self) -> Option<String> {
+        let mut pending = self
+            .pending
+            .lock()
+            .expect("sample delta buffer lock poisoned");
+        if pending.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut *pending))
+        }
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
 
 impl Owner {
     async fn default_native_model(&self) -> Result<ModelSelection, String> {
@@ -76,7 +117,7 @@ impl Owner {
         &self,
         scope: &Scope,
         input: &SampleInput,
-    ) -> Result<(ModelSelection, Option<ThinkingLevel>, String), String> {
+    ) -> Result<(ModelSelection, Option<ThinkingLevel>, bool, String), String> {
         let session = match input.session_id.as_deref() {
             Some(session_id) => Some(self.scoped_session(scope, session_id).await?),
             None => None,
@@ -85,8 +126,16 @@ impl Owner {
             .session_id
             .clone()
             .unwrap_or_else(|| format!("sample:{}", uuid::Uuid::new_v4()));
+        let use_least_thinking = matches!(input.thinking_level, Some(SampleThinking::Least));
+        let explicit_thinking = input.thinking_level.and_then(SampleThinking::explicit);
+
         if let Some(selection) = input.model.clone() {
-            return Ok((selection, input.thinking_level, session_key));
+            return Ok((
+                selection,
+                explicit_thinking,
+                use_least_thinking,
+                session_key,
+            ));
         }
         if let Some(session) = session
             && !session.archived
@@ -108,34 +157,33 @@ impl Owner {
                         connection_id,
                         model_id,
                     },
-                    input.thinking_level.or(thinking_level),
+                    if use_least_thinking {
+                        None
+                    } else {
+                        explicit_thinking.or(thinking_level)
+                    },
+                    use_least_thinking,
                     session_key,
                 ));
             }
         }
         let selection = self.default_native_model().await?;
-        Ok((selection, input.thinking_level, session_key))
-    }
-
-    async fn emit_sample_event(&self, context: &Context, event: SampleEvent) -> Result<(), String> {
-        if context.scope().cancellation.is_cancelled() || self.stop.is_cancelled() {
-            return Err("agent_sample_cancelled".into());
-        }
-        let value = serde_json::to_value(event).map_err(|_| "agent_output_unavailable")?;
-        maka_plugin_core::json::exact_numbers(&value).map_err(|_| "agent_output_unavailable")?;
-        tokio::select! {
-            biased;
-            _ = context.scope().cancellation.cancelled() => Err("agent_sample_cancelled".into()),
-            _ = self.stop.cancelled() => Err("agent_sample_cancelled".into()),
-            result = context.emit(value) => result,
-        }
+        Ok((
+            selection,
+            explicit_thinking,
+            use_least_thinking,
+            session_key,
+        ))
     }
 
     pub async fn sample(
         self: &Arc<Self>,
         input: SampleInput,
-        context: Context,
-    ) -> Result<Value, String> {
+        scope: &Scope,
+        operation: &RecoveryRef,
+        dispatch: OperationDispatchScope,
+        deltas: Arc<DeltaBuffer>,
+    ) -> Result<SampleOutput, String> {
         if input.messages.is_empty() || input.max_tokens == Some(0) {
             return Err("agent_sample_input_invalid".into());
         }
@@ -148,7 +196,8 @@ impl Owner {
         }
 
         let owner = self.clone();
-        let scope = context.scope().clone();
+        let scope = scope.clone();
+        let operation = operation.clone();
         let mut ticket = scope.resources.reserve().map_err(|_| "agent_work_closed")?;
         self.workers
             .spawn(async move {
@@ -159,7 +208,7 @@ impl Owner {
                 }
 
                 let prepared_result = async {
-                    let (selection, thinking_level, session_key) =
+                    let (selection, thinking_level, use_least_thinking, session_key) =
                         owner.resolve_sample_model(&scope, &input).await?;
                     let source = crate::model::Source::select(
                         owner.configuration.clone(),
@@ -172,7 +221,16 @@ impl Owner {
                     )
                     .await
                     .map_err(|error| error.to_string())?;
-                    let prepared = source.capture().await.map_err(|error| error.to_string())?;
+                    let source = match &owner.pricing {
+                        Some(pricing) => source.with_pricing(pricing.clone()),
+                        None => source,
+                    };
+                    let prepared = if use_least_thinking {
+                        source.capture_auxiliary().await
+                    } else {
+                        source.capture().await
+                    }
+                    .map_err(|error| error.to_string())?;
                     let language = owner.resolve_language(
                         &owner
                             .configuration
@@ -180,17 +238,45 @@ impl Owner {
                             .await
                             .map_err(|error| error.to_string())?,
                     );
-                    Ok::<_, String>((prepared, language))
+                    let quote = source
+                        .quote(&prepared)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let (execution, accounting_session) = match input.session_id.as_deref() {
+                        Some(session_id) => {
+                            let lease = auxiliary::IdleLease(Some(
+                                owner.auxiliary_lease(&scope, session_id).await.map_err(
+                                    |error| {
+                                        maka_agent_facts::tools::ToolError::from(error).to_string()
+                                    },
+                                )?,
+                            ));
+                            (auxiliary::Execution::Prepared(lease), session_id.to_owned())
+                        }
+                        None => (
+                            auxiliary::Execution::RootOnly,
+                            STATELESS_USAGE_SCOPE.to_owned(),
+                        ),
+                    };
+                    Ok::<_, String>((
+                        source.accepted.binding,
+                        prepared,
+                        language,
+                        quote,
+                        execution,
+                        accounting_session,
+                    ))
                 }
                 .await;
 
-                let (prepared, language) = match prepared_result {
-                    Ok(value) => value,
-                    Err(error) => {
-                        ticket.complete(Ok(()));
-                        return Err(error);
-                    }
-                };
+                let (binding, prepared, language, quote, execution, accounting_session) =
+                    match prepared_result {
+                        Ok(value) => value,
+                        Err(error) => {
+                            ticket.complete(Ok(()));
+                            return Err(error);
+                        }
+                    };
                 if scope.cancellation.is_cancelled() || owner.stop.is_cancelled() {
                     ticket.complete(Ok(()));
                     return Err("agent_sample_cancelled".into());
@@ -223,10 +309,10 @@ impl Owner {
                         (None, limit) => limit,
                     };
 
-                let model_id = prepared.provider.model.clone();
                 let cancellation = scope.cancellation.child_token();
                 let _cancel_guard = cancellation.clone().drop_guard();
-                let stream_start = owner.credentials.executor.stream(
+                let started = std::time::Instant::now();
+                let generation = owner.auxiliary.generate_streamed(
                     maka_model::ModelRequest {
                         operation: maka_agent_facts::context::ModelOperation::Inference,
                         language,
@@ -238,117 +324,62 @@ impl Owner {
                         max_output_tokens,
                     },
                     cancellation.clone(),
+                    &owner.store,
+                    auxiliary::Admission::Operation {
+                        authorize_send: None,
+                        final_answer_only: false,
+                        reference: Box::new(operation),
+                        scope: Box::new(dispatch),
+                        attempt: None,
+                        purpose: maka_agent_facts::context::ModelPurpose::Main,
+                        execution,
+                        binding,
+                        session_id: accounting_session,
+                    },
+                    quote,
+                    |chunk| deltas.push(chunk),
                 );
-                tokio::pin!(stream_start);
-                let stream_outcome = tokio::select! {
-                    result = &mut stream_start => result,
+                tokio::pin!(generation);
+                let result = tokio::select! {
+                    result = &mut generation => result,
                     _ = owner.stop.cancelled() => {
                         cancellation.cancel();
-                        stream_start.await
+                        generation.await
                     }
                 };
-                let mut stream = match stream_outcome {
-                    Ok(stream) => stream,
+                let duration_ms = started.elapsed().as_millis() as u64;
+                match result {
+                    Ok(generation) => {
+                        ticket.complete(Ok(()));
+                        Ok(SampleOutput {
+                            model_id: generation.model_id,
+                            text: generation.text,
+                            finish_reason: generation.finish_reason,
+                            usage: generation.usage,
+                            duration_ms,
+                        })
+                    }
+                    Err(auxiliary::Error::Cleanup(cleanup)) => {
+                        let diagnostic = maka_agent_facts::tools::ToolError::CleanupUnconfirmed(
+                            cleanup.to_string(),
+                        )
+                        .to_string();
+                        ticket.unconfirmed(diagnostic.clone(), cleanup);
+                        Err(diagnostic)
+                    }
+                    Err(auxiliary::Error::Model(error)) if error.cleanup_unconfirmed() => {
+                        let diagnostic = maka_agent_facts::tools::ToolError::CleanupUnconfirmed(
+                            error.to_string(),
+                        )
+                        .to_string();
+                        ticket.complete(Err(diagnostic.clone()));
+                        Err(diagnostic)
+                    }
                     Err(error) => {
-                        if error.cleanup_unconfirmed() {
-                            ticket.complete(Err(error.to_string()));
-                        } else {
-                            ticket.complete(Ok(()));
-                        }
-                        return Err(error.to_string());
+                        ticket.complete(Ok(()));
+                        Err(maka_agent_facts::tools::ToolError::from(error).to_string())
                     }
-                };
-                let observer = stream.cleanup_observer();
-
-                let mut text_parts: Vec<String> = Vec::new();
-                let mut full_text = String::new();
-                let mut finished = None;
-                let stream_result: Result<(), String> = loop {
-                    let next = tokio::select! {
-                        biased;
-                        _ = scope.cancellation.cancelled() => {
-                            cancellation.cancel();
-                            break Err("agent_sample_cancelled".into());
-                        }
-                        _ = owner.stop.cancelled() => {
-                            cancellation.cancel();
-                            break Err("agent_sample_cancelled".into());
-                        }
-                        next = stream.next() => next,
-                    };
-                    let Some(event) = next else {
-                        break Ok(());
-                    };
-                    let emission = match event {
-                        Ok(emission) => emission,
-                        Err(error) => {
-                            cancellation.cancel();
-                            break Err(error.to_string());
-                        }
-                    };
-                    match emission.event {
-                        ModelEvent::PartStarted {
-                            id,
-                            text_kind: TextKind::Text,
-                            ..
-                        } => {
-                            if !text_parts.iter().any(|part| part == &id) {
-                                text_parts.push(id);
-                            }
-                        }
-                        ModelEvent::PartDelta { id, text, .. } => {
-                            if text_parts.iter().any(|part| part == &id) && !text.is_empty() {
-                                full_text.push_str(&text);
-                                if let Err(error) = owner
-                                    .emit_sample_event(&context, SampleEvent::Delta { text })
-                                    .await
-                                {
-                                    cancellation.cancel();
-                                    break Err(error);
-                                }
-                            }
-                        }
-                        ModelEvent::Finished { reason, usage, .. } => {
-                            finished = Some((reason, usage));
-                        }
-                        ModelEvent::ToolCall(_) | ModelEvent::ProviderToolResult { .. } => {
-                            cancellation.cancel();
-                            break Err("agent_sample_unexpected_tool_call".into());
-                        }
-                        _ => {}
-                    }
-                };
-
-                if let Err(error) = stream.cancel_and_wait().await {
-                    tracing::error!(
-                        stage = "sample_model_cleanup_unconfirmed",
-                        %error,
-                        "Sample model stream cleanup is unconfirmed"
-                    );
-                    ticket.unconfirmed(error.to_string(), observer);
-                    return Err(format!("agent_sample_cleanup_unconfirmed: {error}"));
                 }
-
-                let final_result = match stream_result {
-                    Err(error) => Err(error),
-                    Ok(()) => match finished {
-                        Some((finish_reason, usage)) => owner
-                            .emit_sample_event(
-                                &context,
-                                SampleEvent::Done {
-                                    model_id,
-                                    text: full_text,
-                                    finish_reason,
-                                    usage,
-                                },
-                            )
-                            .await
-                            .map(|()| Value::Null),
-                        None => Err("agent_sample_incomplete".into()),
-                    },
-                };
-                ticket.complete(Ok(()));
-                final_result
             })
             .await
             .map_err(|_| "agent_work_unknown".to_owned())?
@@ -358,9 +389,11 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maka_agent_api::contract::SampleDelta;
     use maka_agent_facts::{
         configuration::CatalogMutationResult, model::ModelFinishReason, provider::Credential,
     };
+    use maka_agent_state::usage::{UsageQuery, UsageStore};
     use maka_config::oauth::enrollment::{LoginCompletion, LoginPreparation};
     use maka_event_log::{
         ROOT_MIGRATIONS,
@@ -381,6 +414,7 @@ mod tests {
     use maka_packages::Package;
     use maka_plugin_core::{
         contract::{Availability, Cardinality, Export, Import},
+        operation::{OperationOutcome, OperationResult, Receipt},
         package::{Declaration, EntryDeclaration, Implementation},
     };
     use serde_json::json;
@@ -406,35 +440,54 @@ mod tests {
         Package::new(files).unwrap()
     }
 
-    async fn collect_sample(client: &Client, input: Value) -> Result<Vec<SampleEvent>, String> {
+    async fn run_sample(
+        client: &Client,
+        input: Value,
+    ) -> Result<(Vec<String>, SampleOutput), String> {
         let mut call = client
             .call("agent", "sample".into(), input, Default::default())
             .await
             .map_err(|error| error.to_string())?;
         call.start().await.map_err(|error| error.to_string())?;
         match call.receive().await.map_err(|error| error.to_string())? {
-            Reply::Subscribed => {}
-            Reply::Finished { result, cleanup } => {
-                cleanup.expect("sample stream cleanup confirmed");
-                result?;
-                return Ok(Vec::new());
-            }
+            Reply::Prepared { .. } => {}
             Reply::Aborted { reason, cleanup } => {
                 cleanup.expect("aborted sample cleanup confirmed");
                 return Err(reason);
             }
-            other => panic!("unexpected subscribe reply: {other:?}"),
+            other => panic!("expected Prepared reply, got {other:?}"),
         }
-        let mut events = Vec::new();
+        let mut reply = call.confirm(Value::Null).await.map_err(|e| e.to_string())?;
+        let mut deltas = Vec::new();
         loop {
-            match call.pull().await.map_err(|error| error.to_string())? {
-                Reply::Item { value } => {
-                    events.push(serde_json::from_value::<SampleEvent>(value).unwrap());
+            match reply {
+                Reply::Progress { value } => {
+                    let delta: SampleDelta = serde_json::from_value(value).unwrap();
+                    deltas.push(delta.text);
+                    reply = call.receive().await.map_err(|e| e.to_string())?;
                 }
-                Reply::Finished { result, cleanup } => {
-                    cleanup.expect("sample stream cleanup confirmed");
-                    result?;
-                    return Ok(events);
+                Reply::Mutation { reply, cleanup } => {
+                    cleanup.expect("sample mutation cleanup confirmed");
+                    match reply.receipt {
+                        Receipt::Recorded {
+                            outcome:
+                                OperationOutcome::Returned {
+                                    result: OperationResult::Success { value },
+                                },
+                            ..
+                        } => {
+                            let output: SampleOutput = serde_json::from_value(value).unwrap();
+                            return Ok((deltas, output));
+                        }
+                        Receipt::Recorded {
+                            outcome:
+                                OperationOutcome::Returned {
+                                    result: OperationResult::Failure { diagnostic },
+                                },
+                            ..
+                        } => return Err(diagnostic),
+                        other => panic!("unexpected sample receipt: {other:?}"),
+                    }
                 }
                 Reply::Aborted { reason, cleanup } => {
                     cleanup.expect("aborted sample cleanup confirmed");
@@ -446,7 +499,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sample_streams_deltas_respects_model_selection_and_cleans_up_on_cancel() {
+    async fn sample_streams_progress_records_usage_and_cleans_up_on_cancel() {
         tokio::time::timeout(Duration::from_secs(20), async {
             let calls = Arc::new(AtomicUsize::new(0));
             let mock = MockAiBuilder::new()
@@ -495,7 +548,6 @@ mod tests {
                 .unwrap(),
             );
 
-            // Configure one connection with two enabled models and a default target.
             let config = Arc::new(ConfigurationStore::for_root(root.clone()).await.unwrap());
             let provider = json!({"packageId": "maka.providers", "entryId": "maka.providers", "scope": "profile", "name": "openai-compatible"});
             let base = mock.base_url();
@@ -590,7 +642,7 @@ mod tests {
             let data = store.data_writer().unwrap();
             let state = maka_agent_state::Store::new(
                 data.clone(),
-                maka_agent_state::DriverDomain::new(data).unwrap(),
+                maka_agent_state::DriverDomain::new(data.clone()).unwrap(),
             )
             .unwrap();
 
@@ -754,46 +806,26 @@ mod tests {
 
             let client = Client::connect(&address, None).await.unwrap();
 
-            // 1. Stateless call with no model / no sessionId uses configured default target and streams deltas.
-            let events = collect_sample(
+            // 1. Stateless call uses configured default target, streams progress deltas, and records usage.
+            let (deltas, output) = run_sample(
                 &client,
                 json!({
                     "system": "Be concise.",
-                    "messages": [{"role": "user", "content": "Say hello"}]
+                    "messages": [{"role": "user", "content": "Say hello"}],
+                    "thinkingLevel": "least"
                 }),
             )
             .await
             .unwrap();
-            let deltas: String = events
-                .iter()
-                .filter_map(|event| match event {
-                    SampleEvent::Delta { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(deltas, "reply-for-fixture-default");
-            assert!(
-                events.iter().filter(|e| matches!(e, SampleEvent::Delta { .. })).count() >= 2,
-                "expected streamed delta chunks: {events:?}"
-            );
-            match events.last().unwrap() {
-                SampleEvent::Done {
-                    model_id,
-                    text,
-                    finish_reason,
-                    usage,
-                } => {
-                    assert_eq!(model_id, "fixture-default");
-                    assert_eq!(text, "reply-for-fixture-default");
-                    assert_eq!(*finish_reason, ModelFinishReason::Stop);
-                    assert_eq!(usage.input_tokens, Some(17));
-                    assert_eq!(usage.output_tokens, Some(9));
-                }
-                other => panic!("expected Done event last, got {other:?}"),
-            }
+            assert_eq!(deltas.concat(), "reply-for-fixture-default");
+            assert_eq!(output.model_id, "fixture-default");
+            assert_eq!(output.text, "reply-for-fixture-default");
+            assert_eq!(output.finish_reason, ModelFinishReason::Stop);
+            assert_eq!(output.usage.input_tokens, Some(17));
+            assert_eq!(output.usage.output_tokens, Some(9));
 
             // 2. Explicit model override targets the requested model.
-            let alt_events = collect_sample(
+            let (_alt_deltas, alt_output) = run_sample(
                 &client,
                 json!({
                     "messages": [{"role": "user", "content": "Use alt"}],
@@ -805,17 +837,27 @@ mod tests {
             )
             .await
             .unwrap();
-            match alt_events.last().unwrap() {
-                SampleEvent::Done { model_id, text, .. } => {
-                    assert_eq!(model_id, "fixture-alt");
-                    assert_eq!(text, "reply-for-fixture-alt");
-                }
-                other => panic!("expected Done event, got {other:?}"),
-            }
+            assert_eq!(alt_output.model_id, "fixture-alt");
+            assert_eq!(alt_output.text, "reply-for-fixture-alt");
+
+            // Verify both stateless calls were physically accounted in UsageStore.
+            let usage_report = UsageStore::new(data.clone())
+                .totals(UsageQuery {
+                    from: 0.0,
+                    to: 9_007_199_254_740_991.0,
+                    owner: None,
+                    session_id: None,
+                    through: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(usage_report.summary.models.calls, 2);
+            assert_eq!(usage_report.summary.models.input.known, 34);
+            assert_eq!(usage_report.summary.models.output.known, 18);
 
             // 3. Unknown / out-of-scope sessionId is rejected before touching the model provider.
             let calls_before_invalid = calls.load(Ordering::SeqCst);
-            let err = collect_sample(
+            let err = run_sample(
                 &client,
                 json!({
                     "sessionId": "foreign-session-not-owned",
@@ -830,7 +872,7 @@ mod tests {
             );
             assert_eq!(calls.load(Ordering::SeqCst), calls_before_invalid);
 
-            // 4. Mid-stream cancellation terminates promptly with confirmed stream cleanup.
+            // 4. Mid-stream cancellation terminates promptly with confirmed stream cleanup and settles usage.
             let mut slow_call = client
                 .call(
                     "agent",
@@ -841,9 +883,12 @@ mod tests {
                 .await
                 .unwrap();
             slow_call.start().await.unwrap();
-            assert!(matches!(slow_call.receive().await.unwrap(), Reply::Subscribed));
-            let first_item = slow_call.pull().await.unwrap();
-            assert!(matches!(first_item, Reply::Item { .. }), "got {first_item:?}");
+            assert!(matches!(
+                slow_call.receive().await.unwrap(),
+                Reply::Prepared { .. }
+            ));
+            let first = slow_call.confirm(Value::Null).await.unwrap();
+            assert!(matches!(first, Reply::Progress { .. }), "got {first:?}");
             let started_cancel = Instant::now();
             let cancel_reply = slow_call.cancel().await.unwrap();
             assert!(
@@ -852,15 +897,36 @@ mod tests {
                 started_cancel.elapsed()
             );
             match cancel_reply {
-                Reply::Finished { result, cleanup } => {
+                Reply::Mutation { reply, cleanup } => {
                     cleanup.expect("cancelled sample cleanup confirmed");
-                    assert!(result.is_err());
+                    assert!(matches!(
+                        reply.receipt,
+                        Receipt::Recorded {
+                            outcome: OperationOutcome::Returned {
+                                result: OperationResult::Failure { .. }
+                            },
+                            ..
+                        }
+                    ));
                 }
                 Reply::Aborted { cleanup, .. } => {
                     cleanup.expect("aborted sample cleanup confirmed");
                 }
                 other => panic!("unexpected cancel reply: {other:?}"),
             }
+
+            let usage_after_cancel = UsageStore::new(data)
+                .totals(UsageQuery {
+                    from: 0.0,
+                    to: 9_007_199_254_740_991.0,
+                    owner: None,
+                    session_id: None,
+                    through: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(usage_after_cancel.summary.models.calls, 3);
+            assert_eq!(usage_after_cancel.summary.models.aborted, 1);
 
             drop(client);
             stop.cancel();

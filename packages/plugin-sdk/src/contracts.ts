@@ -2023,173 +2023,6 @@ export const contracts: {
           },
           resources: {},
         },
-        askQuickQuestion: {
-          mode: 'mutation',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'QuickQuestion',
-            type: 'object',
-            properties: {
-              sessionId: {
-                type: 'string',
-              },
-              question: {
-                type: 'string',
-              },
-              requestId: {
-                type: 'string',
-              },
-              continueFrom: {
-                type: ['string', 'null'],
-              },
-              history: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/QuickTurn',
-                },
-                maxItems: 32,
-                default: [],
-              },
-            },
-            additionalProperties: false,
-            required: ['sessionId', 'question', 'requestId'],
-            $defs: {
-              QuickTurn: {
-                type: 'object',
-                properties: {
-                  question: {
-                    type: 'string',
-                  },
-                  answer: {
-                    type: 'string',
-                  },
-                  replyInfo: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/QuickReplyInfo',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                },
-                additionalProperties: false,
-                required: ['question', 'answer'],
-              },
-              QuickReplyInfo: {
-                description:
-                  'Provider-reported counters and measured generation time, copied with a quick reply.',
-                type: 'object',
-                properties: {
-                  modelId: {
-                    type: 'string',
-                  },
-                  durationMs: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  usage: {
-                    $ref: '#/$defs/ModelUsage',
-                  },
-                },
-                additionalProperties: false,
-                required: ['modelId', 'durationMs', 'usage'],
-              },
-              ModelUsage: {
-                type: 'object',
-                properties: {
-                  input_tokens: {
-                    type: ['integer', 'null'],
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  output_tokens: {
-                    type: ['integer', 'null'],
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  cache_read_tokens: {
-                    type: ['integer', 'null'],
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  cache_write_tokens: {
-                    type: ['integer', 'null'],
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  reasoning_tokens: {
-                    type: ['integer', 'null'],
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                },
-              },
-            },
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'QuickReplyInfo',
-            description:
-              'Provider-reported counters and measured generation time, copied with a quick reply.',
-            type: 'object',
-            properties: {
-              modelId: {
-                type: 'string',
-              },
-              durationMs: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              usage: {
-                $ref: '#/$defs/ModelUsage',
-              },
-            },
-            additionalProperties: false,
-            required: ['modelId', 'durationMs', 'usage'],
-            $defs: {
-              ModelUsage: {
-                type: 'object',
-                properties: {
-                  input_tokens: {
-                    type: ['integer', 'null'],
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  output_tokens: {
-                    type: ['integer', 'null'],
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  cache_read_tokens: {
-                    type: ['integer', 'null'],
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  cache_write_tokens: {
-                    type: ['integer', 'null'],
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                  reasoning_tokens: {
-                    type: ['integer', 'null'],
-                    format: 'uint64',
-                    minimum: 0,
-                  },
-                },
-              },
-            },
-          },
-          progress: {
-            type: 'string',
-            title: 'string',
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-          },
-          resources: {},
-        },
         attachmentImage: {
           mode: 'query',
           input: {
@@ -48922,7 +48755,7 @@ export const contracts: {
           resources: {},
         },
         sample: {
-          mode: 'subscription',
+          mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'AgentSampleInput',
@@ -48954,7 +48787,7 @@ export const contracts: {
               thinkingLevel: {
                 anyOf: [
                   {
-                    $ref: '#/$defs/ThinkingLevel',
+                    $ref: '#/$defs/AgentSampleThinking',
                   },
                   {
                     type: 'null',
@@ -49006,54 +48839,47 @@ export const contracts: {
                 },
                 required: ['connectionId', 'modelId'],
               },
-              ThinkingLevel: {
-                type: 'string',
-                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              AgentSampleThinking: {
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+                  },
+                  {
+                    description: 'Least reasoning level declared by the selected model.',
+                    type: 'string',
+                    const: 'least',
+                  },
+                ],
               },
             },
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentSampleEvent',
-            oneOf: [
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'delta',
-                  },
-                  text: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'text'],
+            title: 'AgentSampleOutput',
+            description: 'Durable completion payload of an accounted model sampling mutation.',
+            type: 'object',
+            properties: {
+              modelId: {
+                type: 'string',
               },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'done',
-                  },
-                  modelId: {
-                    type: 'string',
-                  },
-                  text: {
-                    type: 'string',
-                  },
-                  finishReason: {
-                    $ref: '#/$defs/ModelFinishReason',
-                  },
-                  usage: {
-                    $ref: '#/$defs/ModelUsage',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'modelId', 'text', 'finishReason', 'usage'],
+              text: {
+                type: 'string',
               },
-            ],
+              finishReason: {
+                $ref: '#/$defs/ModelFinishReason',
+              },
+              usage: {
+                $ref: '#/$defs/ModelUsage',
+              },
+              durationMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['modelId', 'text', 'finishReason', 'usage', 'durationMs'],
             $defs: {
               ModelFinishReason: {
                 type: 'string',
@@ -49090,6 +48916,19 @@ export const contracts: {
                 },
               },
             },
+          },
+          progress: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              text: {
+                type: 'string',
+              },
+            },
+            required: ['text'],
+            description: 'Incremental text chunk emitted as mutation progress while sampling.',
+            title: 'AgentSampleDelta',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
           },
           resources: {},
         },
@@ -92201,6 +92040,10 @@ export const contracts: {
                       localizations: {},
                     },
                   },
+                  entryKind: {
+                    $ref: '#/$defs/InstanceEntryKind',
+                    default: 'host',
+                  },
                   structural: {
                     type: 'boolean',
                   },
@@ -92277,6 +92120,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['displayName', 'description'],
+              },
+              InstanceEntryKind: {
+                type: 'string',
+                enum: ['host', 'ui', 'composition'],
               },
             },
           },

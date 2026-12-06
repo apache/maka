@@ -170,6 +170,15 @@ pub enum DeploymentInstances {
         after: Option<InstanceId>,
     },
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceEntryKind {
+    #[default]
+    Host,
+    Ui,
+    Composition,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedInstance {
@@ -178,6 +187,8 @@ pub struct ManagedInstance {
     pub package: PackageRef,
     #[serde(default)]
     pub presentation: crate::package::PackagePresentation,
+    #[serde(default)]
+    pub entry_kind: InstanceEntryKind,
     pub structural: bool,
     pub disabled: bool,
     pub parent_disabled: bool,

@@ -2202,15 +2202,9 @@ export type AgentRoomSearchOutput_AgentRoomDeliveryState =
       reason: string;
     };
 export type AgentSampleInput_AgentSampleRole = 'user' | 'assistant';
-export type AgentSampleInput_ThinkingLevel =
-  | 'off'
-  | 'minimal'
-  | 'low'
-  | 'medium'
-  | 'high'
-  | 'xhigh'
-  | 'max'
-  | 'ultra';
+export type AgentSampleInput_AgentSampleThinking =
+  | ('off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra')
+  | 'least';
 export type AgentSampleOutput_ModelFinishReason = 'stop' | 'tool-calls' | 'length';
 export type AgentSaveGitHubTokenOutput_AgentGitHubTokenSource =
   | 'manual'
@@ -4172,20 +4166,6 @@ export interface ServiceMethods {
             result: AgentAgentRoleOutput_RoleResult;
           };
     };
-    askQuickQuestion: {
-      mode: 'mutation';
-      input: {
-        sessionId: string;
-        question: string;
-        requestId: string;
-        continueFrom?: string | null;
-        /**
-         * @maxItems 32
-         */
-        history?: Runtime.QuickTurn[];
-      };
-      output: Runtime.QuickReplyInfo;
-    };
     attachmentImage: {
       mode: 'query';
       input: Runtime.AgentAttachmentImageRead;
@@ -5719,7 +5699,7 @@ export interface ServiceMethods {
       };
     };
     sample: {
-      mode: 'subscription';
+      mode: 'mutation';
       input: {
         system?: string | null;
         /**
@@ -5728,21 +5708,19 @@ export interface ServiceMethods {
         messages: [AgentSampleInput_AgentSampleMessage, ...AgentSampleInput_AgentSampleMessage[]];
         sessionId?: string | null;
         model?: AgentSampleInput_ModelSelection | null;
-        thinkingLevel?: AgentSampleInput_ThinkingLevel | null;
+        thinkingLevel?: AgentSampleInput_AgentSampleThinking | null;
         maxTokens?: number | null;
       };
-      output:
-        | {
-            kind: 'delta';
-            text: string;
-          }
-        | {
-            kind: 'done';
-            modelId: string;
-            text: string;
-            finishReason: AgentSampleOutput_ModelFinishReason;
-            usage: AgentSampleOutput_ModelUsage;
-          };
+      /**
+       * Durable completion payload of an accounted model sampling mutation.
+       */
+      output: {
+        modelId: string;
+        text: string;
+        finishReason: AgentSampleOutput_ModelFinishReason;
+        usage: AgentSampleOutput_ModelUsage;
+        durationMs: number;
+      };
     };
     saveFile: {
       mode: 'mutation';
