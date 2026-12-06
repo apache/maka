@@ -363,8 +363,8 @@ export function preprocessDisplayMathMarkdown(markdown: string): string {
 
     if (inFence) {
       out.push(line);
-      const closeRe = new RegExp(`^${inFence.ch}{${inFence.len},}\\s*$`);
-      if (closeRe.test(trimmed)) inFence = null;
+      const closeRe = new RegExp(`^ {0,3}${inFence.ch}{${inFence.len},}[ \\t]*$`);
+      if (closeRe.test(line)) inFence = null;
       i += 1;
       continue;
     }
@@ -873,10 +873,12 @@ function serializeBlock(node: RichDocNode, indent = ''): string {
       const start = Number(node.attrs?.start ?? 1);
       return (node.content ?? [])
         .map((item, i) => {
+          const prefix = `${start + i}. `;
+          const childIndent = `${indent}${' '.repeat(prefix.length)}`;
           const parts = (item.content ?? []).map((child, idx) =>
-            idx === 0 ? serializeBlock(child) : serializeBlock(child, `${indent}   `),
+            idx === 0 ? serializeBlock(child) : serializeBlock(child, childIndent),
           );
-          return `${indent}${start + i}. ${parts.join('\n')}`;
+          return `${indent}${prefix}${parts.join('\n')}`;
         })
         .join('\n');
     }

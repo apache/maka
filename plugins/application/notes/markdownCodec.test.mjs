@@ -610,8 +610,78 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
       return '<svg class="list-math-ok"></svg>';
     },
   });
-  assert.ok(listMathHtml.includes('list-math-ok'), listMathHtml);
-  assert.equal(listMathBlocks.length, 1);
+  assert.ok(
+    listMathHtml.includes(
+      '<ul><li>Derivation:<div class="math-block"><svg class="list-math-ok"></svg></div></li></ul>',
+    ),
+    listMathHtml,
+  );
+  assert.deepEqual(listMathBlocks, ['x + y\na + b']);
+
+  // 4-space-indented closing fence inside a 4-backtick fence must NOT terminate the fence in preprocessDisplayMathMarkdown
+  const indentedFenceCode = ['````md', '    ````', '$$x$$', '````'].join('\n');
+  assert.equal(preprocessDisplayMathMarkdown(indentedFenceCode), indentedFenceCode);
+
+  // Two-digit ordered list item uses exact marker-width indent (4 spaces for "10. ") and exports as one <ol start="10">
+  const olMathDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'orderedList',
+        attrs: { start: 10 },
+        content: [
+          {
+            type: 'listItem',
+            content: [
+              { type: 'paragraph', content: [{ type: 'text', text: 'First' }] },
+              { type: 'makaMath', attrs: { source: 'x + y\na + b', delimiter: 'fence' } },
+            ],
+          },
+          {
+            type: 'listItem',
+            content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Next' }] }],
+          },
+        ],
+      },
+    ],
+  };
+  const olMathMd = serializeDocToMarkdown(olMathDoc);
+  assert.equal(olMathMd, '10. First\n    ```math\n    x + y\n    a + b\n    ```\n11. Next\n');
+  const olSeen = [];
+  const olHtml = buildNoteExportHtml({
+    markdown: olMathMd,
+    renderMathSvg: (tex, display) => {
+      if (display) olSeen.push(tex);
+      return '<svg class="ol-math"></svg>';
+    },
+  });
+  assert.deepEqual(olSeen, ['x + y\na + b']);
+  assert.ok(
+    olHtml.includes(
+      '<ol start="10"><li>First<div class="math-block"><svg class="ol-math"></svg></div></li><li>Next</li></ol>',
+    ),
+    olHtml,
+  );
+
+  // Inline matrix ampersands (&) and row breaks (\\) survive serialize -> export symmetrically
+  const matrixDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [{ type: 'text', text: '$\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}$' }],
+      },
+    ],
+  };
+  const matrixSeen = [];
+  buildNoteExportHtml({
+    markdown: serializeDocToMarkdown(matrixDoc),
+    renderMathSvg: (tex) => {
+      matrixSeen.push(tex);
+      return '<svg />';
+    },
+  });
+  assert.deepEqual(matrixSeen, ['\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}']);
   assert.ok(inlineHtml.includes('<em>italics</em>'), inlineHtml);
 
   assert.ok(html.includes('<h1>Technical Spec</h1>'));
