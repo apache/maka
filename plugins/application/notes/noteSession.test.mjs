@@ -642,3 +642,42 @@ test('DraftVault migration forwards exact pre-move save clear without affecting 
   vault.clear(keyA, vNewA);
   assert.equal(vault.get(keyArchA)?.text, '# Conflicted draft on A');
 });
+
+test('applyFrontmatterMarkdown cancels in-flight exitRawMarkdown handoff and conflict blocks exitRawMarkdown', async () => {
+  const exitGate = deferred();
+  let gateArmed = false;
+  const editor = makeFakeEditor({
+    beforeLoad: async () => {
+      if (gateArmed) await exitGate.promise;
+    },
+  });
+  const h = makeHarness({ editor });
+  await h.session.openPersonal('a');
+
+  // 1. Entering raw mode, starting exitRawMarkdown, and updating frontmatter mid-handoff
+  // must cancel the stale loadMarkdown result so new frontmatter is never overwritten.
+  h.session.enterRawMarkdown();
+  gateArmed = true;
+  const exitPromise = h.session.exitRawMarkdown();
+  await new Promise((r) => setTimeout(r, 0));
+
+  h.session.applyFrontmatterMarkdown('---\nstatus: done\n---\n# Note A');
+  await new Promise((r) => setTimeout(r, 0));
+  exitGate.resolve();
+  assert.equal(await exitPromise, false);
+  assert.ok(h.session.current?.frontmatter.includes('status: done'));
+  assert.ok(h.session.current?.rawDraft?.includes('status: done'));
+  gateArmed = false;
+  assert.equal(await h.session.exitRawMarkdown(), true);
+
+  // 2. While in conflict during source mode, exitRawMarkdown must return false and preserve rawDraft.
+  h.session.enterRawMarkdown();
+  h.session.setRawMarkdown('---\nstatus: done\n---\n# Raw local edit');
+  h.personal.set('a', { id: 'a', content: '# External change', revision: 'rConflict' });
+  h.session.handlePersonalWatchChanged('a', 'rConflict');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.session.current?.save.kind, 'conflict');
+  assert.equal(await h.session.exitRawMarkdown(), false);
+  assert.equal(h.session.current?.rawDraft, '---\nstatus: done\n---\n# Raw local edit');
+  h.session.dispose();
+});

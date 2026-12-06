@@ -953,6 +953,110 @@ export function extractOutline(doc: RichDocNode): OutlineHeading[] {
   return headings;
 }
 
+export interface TextMatchRange {
+  from: number;
+  to: number;
+}
+
+/**
+ * Find exact ProseMirror offsets of all case-insensitive occurrences of `query` inside `doc`.
+ * Matches across contiguous inline text nodes (e.g. mixed bold/plain spans) within each textblock
+ * while mapping folded UTF-16 indices back to original UTF-16 document offsets (e.g. `İstanbul`)
+ * and never bridging across separate paragraphs or inline atom nodes.
+ */
+export function findTextRangesInDoc(doc: RichDocNode, query: string): TextMatchRange[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  // Fold query and document runs identically, normalizing Greek final sigma (ς -> σ)
+  // so mixed-case searches (e.g. "ΚΌΣΜΟΣ" vs "κόσμος") match while preserving offsets.
+  const foldChar = (ch: string): string => ch.toLowerCase().replace(/ς/g, 'σ');
+  let needle = '';
+  for (const ch of trimmed) needle += foldChar(ch);
+  const matches: TextMatchRange[] = [];
+
+  const flushRun = (folded: string, starts: number[], ends: number[]) => {
+    if (folded.length < needle.length) return;
+    let idx = 0;
+    while (idx <= folded.length - needle.length) {
+      const hit = folded.indexOf(needle, idx);
+      if (hit < 0) break;
+      const from = starts[hit]!;
+      const to = ends[hit + needle.length - 1]!;
+      if (to > from) matches.push({ from, to });
+      idx = hit + Math.max(1, needle.length);
+    }
+  };
+
+  const walk = (node: RichDocNode, pos: number) => {
+    if (!Array.isArray(node.content)) return;
+    let cursor = node.type === 'doc' ? pos : pos + 1;
+    let folded = '';
+    const starts: number[] = [];
+    const ends: number[] = [];
+    for (const child of node.content) {
+      if (child.type === 'text') {
+        const text = child.text ?? '';
+        let offset = cursor;
+        for (const ch of text) {
+          const origLen = ch.length;
+          const lower = foldChar(ch);
+          folded += lower;
+          for (let k = 0; k < lower.length; k += 1) {
+            starts.push(offset);
+            ends.push(offset + origLen);
+          }
+          offset += origLen;
+        }
+      } else {
+        if (folded.length > 0) {
+          flushRun(folded, starts, ends);
+          folded = '';
+          starts.length = 0;
+          ends.length = 0;
+        }
+        walk(child, cursor);
+      }
+      cursor += nodeSize(child);
+    }
+    if (folded.length > 0) {
+      flushRun(folded, starts, ends);
+    }
+  };
+
+  walk(doc, 0);
+  return matches;
+}
+
+export interface DocumentStats {
+  words: number;
+  chars: number;
+}
+
+/** Count words (handling both CJK characters and Latin words) and non-newline characters. */
+export function countDocumentStats(doc: RichDocNode): DocumentStats {
+  const parts: string[] = [];
+  const collect = (node: RichDocNode) => {
+    if (node.type === 'text' && node.text) {
+      parts.push(node.text);
+      return;
+    }
+    if (Array.isArray(node.content)) {
+      for (const child of node.content) collect(child);
+      parts.push(' ');
+    }
+  };
+  collect(doc);
+  const combined = parts.join('');
+  const chars = combined.replace(/\s/g, '').length;
+  const cjk = (combined.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) ?? []).length;
+  const latin = combined
+    .replace(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean).length;
+  return { words: cjk + latin, chars };
+}
+
 /**
  * Compute inline block-level diff highlights against an incoming external/Agent revision
  * so `agentReviewPlugin` can paint real decorations right inside the editor.

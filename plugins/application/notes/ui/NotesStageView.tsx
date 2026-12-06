@@ -66,9 +66,11 @@ import {
 } from '../../../../products/maka/workbench/app/ui';
 import { buildNotesEditorConfig, SLASH_ITEMS, type SlashItem } from './editorExtensions';
 import {
+  countDocumentStats,
   extractDocumentTitle,
   extractOutline,
   extractWikiLinks,
+  findTextRangesInDoc,
   formatTimestamp,
   hydrateLiveBlocks,
   parseFrontmatterMeta,
@@ -79,9 +81,11 @@ import {
   updateFrontmatterStatus,
   updateFrontmatterTags,
   type DiffSummary,
+  type DocumentStats,
   type NoteStatus,
   type OutlineHeading,
   type RichDocNode,
+  type TextMatchRange,
 } from './markdownCodec';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { loadDiagramSvg } from '../../../../products/maka/workbench/app/MermaidView';
@@ -170,6 +174,16 @@ export function NotesStageView(props: {
   const linksPopoverOpen = signal(false);
   const exportMenuOpen = signal(false);
   const exporting = signal(false);
+  const inTable = signal(false);
+  const docStats = signal<DocumentStats>({ words: 0, chars: 0 });
+  const findOpen = signal(false);
+  const findQuery = signal('');
+  const findMatches = signal<readonly TextMatchRange[]>([]);
+  const findIndex = signal(0);
+  const sourceMode = signal(false);
+  const sourceDraft = signal('');
+  const linkEditing = signal(false);
+  const linkDraft = signal('');
   const sidebarOpen = signal(true);
   const workspaceDocs = signal<readonly WorkspaceMarkdownFile[]>([]);
   const outline = signal<readonly OutlineHeading[]>([]);
@@ -392,6 +406,22 @@ export function NotesStageView(props: {
         });
       },
     },
+    canvas: {
+      quoteSketch({ title, strokeCount, svg }) {
+        quoteToSession({
+          label: `${title} (${strokeCount})`,
+          text: `Sketch: ${title}\n\`\`\`svg\n${svg}\n\`\`\``,
+        });
+      },
+    },
+    webEmbed: {
+      quoteWeb({ url, title }) {
+        quoteToSession({
+          label: title,
+          text: `[${title}](${url})`,
+        });
+      },
+    },
   });
 
   const editor = createRichEditor({
@@ -400,6 +430,79 @@ export function NotesStageView(props: {
     content: '',
     format: 'markdown',
   });
+
+  const paintFindDecorations = (matches: readonly TextMatchRange[], activeIdx: number) => {
+    try {
+      if (matches.length === 0) {
+        editor.setDecorations('notes-find', []);
+        return;
+      }
+      editor.setDecorations(
+        'notes-find',
+        matches.map((m, i) => ({
+          from: m.from,
+          to: m.to,
+          kind: 'inline' as const,
+          attrs: {
+            class: i === activeIdx ? 'bg-amber-500/40 rounded-sm' : 'bg-amber-500/20 rounded-sm',
+          },
+        })),
+      );
+    } catch {
+      // Non-fatal if doc changed mid-search.
+    }
+  };
+
+  const runFind = (query: string, jumpToIndex?: number) => {
+    findQuery.set(query);
+    if (!query.trim()) {
+      findMatches.set([]);
+      findIndex.set(0);
+      paintFindDecorations([], 0);
+      return;
+    }
+    const matches = findTextRangesInDoc(editor.getJSON() as RichDocNode, query);
+    findMatches.set(matches);
+    if (matches.length === 0) {
+      findIndex.set(0);
+      paintFindDecorations([], 0);
+      return;
+    }
+    const nextIdx =
+      jumpToIndex !== undefined
+        ? ((jumpToIndex % matches.length) + matches.length) % matches.length
+        : Math.min(findIndex(), matches.length - 1);
+    findIndex.set(nextIdx);
+    paintFindDecorations(matches, nextIdx);
+    const hit = matches[nextIdx]!;
+    editor.run(command('setTextSelection', { position: hit }));
+    editor.run(command('scrollIntoView'));
+  };
+
+  const closeFind = () => {
+    findOpen.set(false);
+    findQuery.set('');
+    findMatches.set([]);
+    findIndex.set(0);
+    paintFindDecorations([], 0);
+    editor.focus();
+  };
+
+  const toggleSourceMode = () => {
+    if (!sessionState().doc) return;
+    if (sourceMode()) {
+      void docSession.exitRawMarkdown().then((switched) => {
+        if (!alive || !switched) return;
+        sourceMode.set(false);
+        editor.focus();
+      });
+    } else {
+      closeFind();
+      const initial = docSession.enterRawMarkdown();
+      sourceDraft.set(initial);
+      sourceMode.set(true);
+    }
+  };
 
   const paintReviewDecorations = (diff: DiffSummary | null) => {
     try {
@@ -654,7 +757,19 @@ export function NotesStageView(props: {
           settledJson = JSON.stringify(settledDoc);
           confirmDelete.set(false);
           propertiesExpanded.set(false);
+          sourceMode.set(false);
           outline.set(extractOutline(settledDoc));
+          docStats.set(countDocumentStats(settledDoc));
+          if (findOpen() && findQuery().trim()) {
+            const nextMatches = findTextRangesInDoc(settledDoc, findQuery());
+            findMatches.set(nextMatches);
+            findIndex.set(0);
+            paintFindDecorations(nextMatches, 0);
+          } else {
+            findMatches.set([]);
+            findIndex.set(0);
+            paintFindDecorations([], 0);
+          }
           editorTick.set(editorTick() + 1);
         } finally {
           suppressChange = false;
@@ -1144,6 +1259,15 @@ export function NotesStageView(props: {
       wikiQuery.set(null);
     }
 
+    try {
+      inTable.set(editor.isActive('table'));
+    } catch {
+      inTable.set(false);
+    }
+    if (!selectionNonEmpty() && untracked(linkEditing)) {
+      linkEditing.set(false);
+      linkDraft.set('');
+    }
     publishMetaAndContext();
   });
 
@@ -1151,7 +1275,16 @@ export function NotesStageView(props: {
     if (suppressChange || docSession.loading || !docSession.current) return;
     const currentDoc = editor.getJSON() as RichDocNode;
     outline.set(extractOutline(currentDoc));
+    docStats.set(countDocumentStats(currentDoc));
     editorTick.set(editorTick() + 1);
+    if (untracked(findOpen) && untracked(findQuery).trim()) {
+      const refreshed = findTextRangesInDoc(currentDoc, untracked(findQuery));
+      findMatches.set(refreshed);
+      const clamped =
+        refreshed.length > 0 ? Math.min(untracked(findIndex), refreshed.length - 1) : 0;
+      findIndex.set(clamped);
+      paintFindDecorations(refreshed, clamped);
+    }
     docSession.markEditorUpdated(JSON.stringify(currentDoc));
   });
 
@@ -1210,6 +1343,20 @@ export function NotesStageView(props: {
     keymap.bind('mod+l', () => {
       if (!stageProps.active()) return;
       quoteSelectionToAgent();
+    }),
+  );
+
+  cleanup(
+    keymap.bind('mod+f', () => {
+      if (!stageProps.active() || !sessionState().doc || sourceMode()) return;
+      findOpen.set(true);
+    }),
+  );
+
+  cleanup(
+    keymap.bind('mod+shift+m', () => {
+      if (!stageProps.active() || !sessionState().doc) return;
+      toggleSourceMode();
     }),
   );
 
@@ -1376,6 +1523,70 @@ export function NotesStageView(props: {
           <Text style={{ ...captionTextStyle, color: C.text, fontStyle: 'italic' }}>I</Text>
         </Button>
         <Button
+          accessibilityLabel={tr('Strikethrough')}
+          onPress={() => editor.run(toggleMark('strike'))}
+          style={{
+            width: 28,
+            height: 28,
+            borderRadius: radius(6),
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Text style={{ ...captionTextStyle, color: C.text, textDecorationLine: 'line-through' }}>
+            S
+          </Text>
+        </Button>
+        <If
+          when={linkEditing()}
+          else={
+            <Button
+              accessibilityLabel={tr('Add or edit link')}
+              onPress={() => {
+                linkDraft.set('');
+                linkEditing.set(true);
+              }}
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: radius(6),
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon name="link" size={13} color={C.text} />
+            </Button>
+          }
+        >
+          <Input
+            value={linkDraft()}
+            onChange={({ value }) => linkDraft.set(value)}
+            onSubmit={() => {
+              const raw = linkDraft().trim();
+              linkEditing.set(false);
+              linkDraft.set('');
+              if (!raw) {
+                editor.run(command('unsetLink'));
+              } else {
+                const href =
+                  /^https?:\/\//i.test(raw) || raw.startsWith('note://') ? raw : `https://${raw}`;
+                editor.run(command('setLink', { href }));
+              }
+            }}
+            placeholder="https://…"
+            autoFocus
+            style={{
+              ...captionTextStyle,
+              width: 150,
+              height: 24,
+              paddingHorizontal: 6,
+              borderRadius: radius(5),
+              backgroundColor: C.panel,
+              color: C.text,
+            }}
+          />
+        </If>
+        <Button
           accessibilityLabel={tr('Inline code')}
           onPress={() => editor.run(toggleMark('code'))}
           style={{
@@ -1525,6 +1736,49 @@ export function NotesStageView(props: {
         >
           <Icon name="squarePen" size={14} color={C.secondary} />
         </Button>
+
+        <If when={sessionState().doc !== null && !sourceMode()}>
+          <Button
+            accessibilityLabel={tr('Find in note')}
+            tooltip={textTooltip(() => tr('Find in note · ⌘F'))}
+            onPress={() => {
+              if (findOpen()) closeFind();
+              else findOpen.set(true);
+            }}
+            style={{
+              width: 26,
+              height: 26,
+              borderRadius: radius(6),
+              backgroundColor: findOpen() ? stateLayer('selected') : 'transparent',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="search" size={14} color={findOpen() ? C.accentText : C.secondary} />
+          </Button>
+        </If>
+
+        <If when={sessionState().doc !== null}>
+          <Button
+            accessibilityLabel={
+              sourceMode() ? tr('Switch to rich editor') : tr('Edit Markdown source')
+            }
+            tooltip={textTooltip(() =>
+              sourceMode() ? tr('Rich editor · ⌘⇧M') : tr('Markdown source · ⌘⇧M'),
+            )}
+            onPress={toggleSourceMode}
+            style={{
+              width: 26,
+              height: 26,
+              borderRadius: radius(6),
+              backgroundColor: sourceMode() ? stateLayer('selected') : 'transparent',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="code" size={14} color={sourceMode() ? C.accentText : C.secondary} />
+          </Button>
+        </If>
 
         <If when={sessionState().doc !== null}>
           <Button
@@ -1988,6 +2242,200 @@ export function NotesStageView(props: {
               </Button>
             </View>
           </If>
+          {/* Find in Note Bar */}
+          <If when={findOpen() && !sourceMode() && sessionState().doc !== null}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                borderBottomWidth: lineWidth(),
+                borderBottomColor: C.lineSoft,
+                backgroundColor: C.chrome,
+              }}
+            >
+              <Icon name="search" size={13} color={C.muted} />
+              <Input
+                value={findQuery()}
+                onChange={({ value }) => runFind(value, 0)}
+                onSubmit={() => runFind(findQuery(), findIndex() + 1)}
+                placeholder={tr('Find in note…')}
+                autoFocus
+                style={{
+                  ...captionTextStyle,
+                  flex: 1,
+                  minWidth: 0,
+                  height: 24,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(6),
+                  backgroundColor: C.card,
+                  color: C.text,
+                }}
+              />
+              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                {findMatches().length > 0
+                  ? `${findIndex() + 1} / ${findMatches().length}`
+                  : findQuery().trim()
+                    ? tr('0 matches')
+                    : ''}
+              </Text>
+              <Button
+                accessibilityLabel={tr('Previous match')}
+                disabled={findMatches().length === 0}
+                onPress={() => runFind(findQuery(), findIndex() - 1)}
+                style={{
+                  width: 22,
+                  height: 22,
+                  borderRadius: radius(5),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="up" size={12} color={C.secondary} />
+              </Button>
+              <Button
+                accessibilityLabel={tr('Next match')}
+                disabled={findMatches().length === 0}
+                onPress={() => runFind(findQuery(), findIndex() + 1)}
+                style={{
+                  width: 22,
+                  height: 22,
+                  borderRadius: radius(5),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="down" size={12} color={C.secondary} />
+              </Button>
+              <Button
+                accessibilityLabel={tr('Close find bar')}
+                onPress={closeFind}
+                style={{
+                  width: 22,
+                  height: 22,
+                  borderRadius: radius(5),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="close" size={12} color={C.muted} />
+              </Button>
+            </View>
+          </If>
+
+          {/* Contextual Table Editing Toolbar */}
+          <If when={inTable() && !sourceMode() && sessionState().doc !== null}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 4,
+                paddingHorizontal: 12,
+                paddingVertical: 5,
+                borderBottomWidth: lineWidth(),
+                borderBottomColor: C.lineSoft,
+                backgroundColor: C.chrome,
+              }}
+            >
+              <Icon name="mosaic" size={12} color={C.accentText} />
+              <Text style={{ ...captionTextStyle, color: C.muted, marginRight: 4 }}>
+                {tr('Table')}
+              </Text>
+              <Button
+                accessibilityLabel={tr('Add row below')}
+                onPress={() => editor.run(command('addRowAfter'))}
+                style={{
+                  height: 22,
+                  paddingHorizontal: 7,
+                  borderRadius: radius(5),
+                  backgroundColor: C.card,
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('+ Row')}</Text>
+              </Button>
+              <Button
+                accessibilityLabel={tr('Delete row')}
+                onPress={() => editor.run(command('deleteRow'))}
+                style={{
+                  height: 22,
+                  paddingHorizontal: 7,
+                  borderRadius: radius(5),
+                  backgroundColor: C.card,
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('- Row')}</Text>
+              </Button>
+              <Button
+                accessibilityLabel={tr('Add column right')}
+                onPress={() => editor.run(command('addColumnAfter'))}
+                style={{
+                  height: 22,
+                  paddingHorizontal: 7,
+                  borderRadius: radius(5),
+                  backgroundColor: C.card,
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('+ Col')}</Text>
+              </Button>
+              <Button
+                accessibilityLabel={tr('Delete column')}
+                onPress={() => editor.run(command('deleteColumn'))}
+                style={{
+                  height: 22,
+                  paddingHorizontal: 7,
+                  borderRadius: radius(5),
+                  backgroundColor: C.card,
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('- Col')}</Text>
+              </Button>
+              <Button
+                accessibilityLabel={tr('Delete table')}
+                onPress={() => editor.run(command('deleteTable'))}
+                style={{
+                  height: 22,
+                  paddingHorizontal: 7,
+                  borderRadius: radius(5),
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.danger }}>{tr('Delete table')}</Text>
+              </Button>
+            </View>
+          </If>
+
+          {/* Raw Markdown Source Editor */}
+          <If when={sourceMode() && sessionState().doc !== null}>
+            <View style={{ flex: 1, minHeight: 0, padding: 14 }}>
+              <Input
+                multiline
+                value={sessionState().doc?.rawDraft ?? sourceDraft()}
+                onChange={({ value }) => {
+                  sourceDraft.set(value);
+                  docSession.setRawMarkdown(value);
+                }}
+                style={{
+                  flex: 1,
+                  minHeight: 240,
+                  fontFamily: 'monospace',
+                  fontSize: 13,
+                  lineHeight: 21,
+                  color: C.text,
+                  backgroundColor: C.card,
+                  borderRadius: radius(8),
+                  padding: 12,
+                }}
+              />
+            </View>
+          </If>
+
           <RichEditor
             editor={editor}
             placeholder={tr('Write something, type / for live blocks, or [[ to link a page…')}
@@ -2065,7 +2513,7 @@ export function NotesStageView(props: {
             }}
             styles={{
               root: {
-                display: sessionState().doc === null ? 'none' : 'flex',
+                display: sessionState().doc === null || sourceMode() ? 'none' : 'flex',
                 flex: 1,
                 minHeight: 0,
                 color: C.text,
@@ -2105,6 +2553,35 @@ export function NotesStageView(props: {
               paddingBottom: 140,
             }}
           />
+          <If when={sessionState().doc !== null}>
+            <View
+              style={{
+                height: 24,
+                paddingHorizontal: 14,
+                borderTopWidth: lineWidth(),
+                borderTopColor: C.lineSoft,
+                backgroundColor: C.chrome,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+              }}
+            >
+              <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+                {docMode() === 'personal' && activePersonalId()?.includes('/')
+                  ? activePersonalId()!.slice(0, activePersonalId()!.lastIndexOf('/'))
+                  : docMode() === 'workspace'
+                    ? (workspaceTarget()?.title ?? '')
+                    : ''}
+              </Text>
+              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                {tr('{words} words · {chars} chars', {
+                  words: docStats().words,
+                  chars: docStats().chars,
+                })}
+              </Text>
+            </View>
+          </If>
         </View>
 
         {/* Docked Document Switcher Popover */}
