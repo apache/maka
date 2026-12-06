@@ -18,6 +18,7 @@
  */
 
 import { batch, cleanup, signal } from 'nsh';
+import type { UiTarget } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Host, Input, Output } from './host';
 import { tr } from './locale';
 import { createText, errorText } from './text';
@@ -42,6 +43,12 @@ export type StorageSafeTarget = Extract<
   StorageCleanupAction,
   { kind: 'reclaim_safe' }
 >['targets'][number];
+
+export interface SelectedPluginStorage {
+  readonly packageId: string;
+  readonly title: string;
+  readonly target: UiTarget;
+}
 
 export type StorageConfirmRequest =
   | {
@@ -126,6 +133,7 @@ export function createStorageSettings(
   const loading = signal(false);
   const error = createText();
   const category = signal<StorageCategoryId | null>(null);
+  const selectedPlugin = signal<SelectedPluginStorage | null>(null);
   const hoveredCategory = signal<StorageCategoryId | null>(null);
   const cleaning = signal(false);
   const confirm = signal<StorageConfirmRequest | null>(null);
@@ -306,6 +314,7 @@ export function createStorageSettings(
   const openCategory = (id: StorageCategoryId) => {
     batch(() => {
       category.set(id);
+      selectedPlugin.set(null);
       hoveredCategory.set(null);
       confirm.set(null);
       confirmError.set('');
@@ -315,9 +324,29 @@ export function createStorageSettings(
     else if (id === 'checkpoints') void loadCheckpoints(Boolean(checkpointsPage()));
   };
 
+  const openPluginStorage = (plugin: SelectedPluginStorage) => {
+    batch(() => {
+      category.set('plugins');
+      selectedPlugin.set(plugin);
+      hoveredCategory.set(null);
+      confirm.set(null);
+      confirmError.set('');
+    });
+  };
+
+  const closePluginStorage = () => {
+    batch(() => {
+      selectedPlugin.set(null);
+      confirm.set(null);
+      confirmError.set('');
+    });
+    void loadOverview(true);
+  };
+
   const returnToRoot = () => {
     batch(() => {
       category.set(null);
+      selectedPlugin.set(null);
       confirm.set(null);
       confirmError.set('');
     });
@@ -661,6 +690,7 @@ export function createStorageSettings(
     loading,
     error,
     category,
+    selectedPlugin,
     hoveredCategory,
     cleaning,
     confirm,
@@ -680,11 +710,18 @@ export function createStorageSettings(
     checkpointsError,
     selectedCheckpoints,
     title: () => {
+      const plugin = selectedPlugin();
+      if (plugin) return plugin.title;
       const current = category();
       return current ? categoryTitle(current) : tr('Storage');
     },
-    nested: () => category() !== null,
-    navigation: () => category() ?? 'overview',
+    backLabel: () => (selectedPlugin() ? tr('Back to plugins') : tr('Back to storage overview')),
+    nested: () => category() !== null || selectedPlugin() !== null,
+    navigation: () => {
+      const plugin = selectedPlugin();
+      if (plugin) return `plugins:${plugin.packageId}`;
+      return category() ?? 'overview';
+    },
     busy: () => cleaning() || operations.navigationBusy(),
     activate() {
       void refreshActiveView(Boolean(overview()));
@@ -696,9 +733,14 @@ export function createStorageSettings(
     refresh() {
       if (active() && !cleaning()) void refreshActiveView(true);
     },
+    refreshOverviewSilently: () => loadOverview(true),
     back() {
       if (confirm()) {
         cancelConfirm();
+        return false;
+      }
+      if (selectedPlugin() !== null) {
+        closePluginStorage();
         return false;
       }
       if (category() !== null) {
@@ -710,6 +752,8 @@ export function createStorageSettings(
     returnToRoot,
     reload: () => void refreshActiveView(false),
     openCategory,
+    openPluginStorage,
+    closePluginStorage,
     setHoveredCategory: (id: StorageCategoryId | null) => hoveredCategory.set(id),
     setSessionFilter,
     setSessionQuery,

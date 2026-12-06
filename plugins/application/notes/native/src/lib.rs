@@ -31,8 +31,9 @@ use maka_host_runtime::application::{
     NativeOwner, NativeRegistry,
 };
 use maka_notes_api::{
-    Configuration, CreateInput, CreateOutput, DeleteInput, DeleteOutput, EXPORT, EditInput,
-    EditOutput, IMPLEMENTATION, ImportAssetInput, ListInput, ListOutput, NoteAsset, NoteDocument,
+    Configuration, CreateInput, CreateOutput, DeleteAssetsInput, DeleteAssetsOutput, DeleteInput,
+    DeleteOutput, EXPORT, EditInput, EditOutput, IMPLEMENTATION, ImportAssetInput, ListAssetsInput,
+    ListAssetsOutput, ListInput, ListOutput, NoteAsset, NoteAssetInfo, NoteAssetRef, NoteDocument,
     NoteSummary, ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput, ResolveAssetInput,
     ResolveAssetOutput, ResolvedAsset, StoreAssetInput, StoreAssetOutput, WatchEvent, WatchInput,
     contract,
@@ -40,7 +41,7 @@ use maka_notes_api::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write as _,
     path::{Path, PathBuf},
@@ -125,6 +126,7 @@ struct CachedSummary {
     len: u64,
     summary: NoteSummary,
     search_haystack: String,
+    asset_refs: Vec<String>,
 }
 
 type SummaryCache = Arc<std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>>;
@@ -227,6 +229,23 @@ impl Handler for Service {
                     })?;
                     let output = store
                         .resolve_asset(&input.id)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "listAssets" => {
+                    let _input: ListAssetsInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_list_assets_invalid: {e}"))
+                    })?;
+                    let output = store.list_assets().await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "deleteAssets" => {
+                    let input: DeleteAssetsInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_delete_assets_invalid: {e}"))
+                    })?;
+                    let output = store
+                        .delete_assets(input)
                         .await
                         .map_err(HandlerError::from)?;
                     encode(output)
@@ -437,6 +456,32 @@ impl NotesStore {
             .map_err(|_| "notes_resolve_asset_join_failed".to_owned())?
     }
 
+    async fn list_assets(&self) -> Result<ListAssetsOutput, String> {
+        let dir = self.notes_dir.clone();
+        let cache = self.summary_cache.clone();
+        tokio::task::spawn_blocking(move || list_assets_sync(&dir, &cache))
+            .await
+            .map_err(|_| "notes_list_assets_join_failed".to_owned())?
+    }
+
+    async fn delete_assets(&self, input: DeleteAssetsInput) -> Result<DeleteAssetsOutput, String> {
+        if !input.unreferenced_only && input.ids.is_empty() {
+            return Ok(DeleteAssetsOutput {
+                deleted_ids: Vec::new(),
+                reclaimed_bytes: 0,
+            });
+        }
+        for id in &input.ids {
+            validate_asset_id(id)?;
+        }
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let cache = self.summary_cache.clone();
+        tokio::task::spawn_blocking(move || delete_assets_sync(&dir, &cache, input))
+            .await
+            .map_err(|_| "notes_delete_assets_join_failed".to_owned())?
+    }
+
     async fn watch(&self, context: &Context) -> Result<(), String> {
         let mut rx = self.events.subscribe();
         loop {
@@ -620,16 +665,14 @@ fn read_sync(notes_dir: &Path, id: &str) -> Result<ReadOutput, String> {
     })
 }
 
-fn list_sync(
+fn scan_summaries_sync(
     notes_dir: &Path,
     cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
-    query: Option<&str>,
-) -> Result<ListOutput, String> {
+) -> Result<BTreeMap<String, Arc<CachedSummary>>, String> {
     ensure_dirs(notes_dir)?;
     let entries = fs::read_dir(notes_dir).map_err(|e| format!("notes_readdir_failed: {e}"))?;
     let snapshot = cache.lock().map(|g| g.clone()).unwrap_or_default();
     let mut next_cache: BTreeMap<String, Arc<CachedSummary>> = BTreeMap::new();
-    let mut notes = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -666,6 +709,7 @@ fn list_sync(
                     parsed.tags.join(" ").to_lowercase(),
                     content.to_lowercase()
                 );
+                let asset_refs = extract_asset_refs(&content);
                 Arc::new(CachedSummary {
                     modified,
                     len,
@@ -681,21 +725,32 @@ fn list_sync(
                         updated_at: mtime_ms(&fs_meta),
                     },
                     search_haystack,
+                    asset_refs,
                 })
             }
         };
-        let matches = match query {
-            Some(q) if !q.is_empty() => cached.search_haystack.contains(q),
-            _ => true,
-        };
-        if matches {
-            notes.push(cached.summary.clone());
-        }
         next_cache.insert(id.to_owned(), cached);
     }
     if let Ok(mut guard) = cache.lock() {
-        *guard = next_cache;
+        *guard = next_cache.clone();
     }
+    Ok(next_cache)
+}
+
+fn list_sync(
+    notes_dir: &Path,
+    cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
+    query: Option<&str>,
+) -> Result<ListOutput, String> {
+    let summaries = scan_summaries_sync(notes_dir, cache)?;
+    let mut notes: Vec<NoteSummary> = summaries
+        .values()
+        .filter(|cached| match query {
+            Some(q) if !q.is_empty() => cached.search_haystack.contains(q),
+            _ => true,
+        })
+        .map(|cached| cached.summary.clone())
+        .collect();
     notes.sort_by(|a, b| {
         b.updated_at
             .cmp(&a.updated_at)
@@ -704,6 +759,177 @@ fn list_sync(
     Ok(ListOutput {
         notes,
         root_id: None,
+    })
+}
+
+fn extract_asset_refs(content: &str) -> Vec<String> {
+    const PREFIX: &str = "note-asset://";
+    let mut refs = BTreeSet::new();
+    let mut rest = content;
+    while let Some(idx) = rest.find(PREFIX) {
+        rest = &rest[idx + PREFIX.len()..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+            .unwrap_or(rest.len());
+        let candidate = &rest[..end];
+        if validate_asset_id(candidate).is_ok() {
+            refs.insert(candidate.to_owned());
+        }
+        rest = &rest[end..];
+    }
+    refs.into_iter().collect()
+}
+
+fn list_assets_sync(
+    notes_dir: &Path,
+    cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
+) -> Result<ListAssetsOutput, String> {
+    let summaries = scan_summaries_sync(notes_dir, cache)?;
+    let mut refs_by_asset: BTreeMap<String, Vec<NoteAssetRef>> = BTreeMap::new();
+    for cached in summaries.values() {
+        for asset_id in &cached.asset_refs {
+            refs_by_asset
+                .entry(asset_id.clone())
+                .or_default()
+                .push(NoteAssetRef {
+                    id: cached.summary.id.clone(),
+                    title: cached.summary.title.clone(),
+                });
+        }
+    }
+    for list in refs_by_asset.values_mut() {
+        list.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
+    }
+
+    let assets_dir = notes_dir.join("assets");
+    if !assets_dir.exists() {
+        return Ok(ListAssetsOutput {
+            assets: Vec::new(),
+            total_bytes: 0,
+            unreferenced_bytes: 0,
+            unreferenced_count: 0,
+        });
+    }
+    let entries =
+        fs::read_dir(&assets_dir).map_err(|e| format!("notes_assets_readdir_failed: {e}"))?;
+    let mut assets = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut unreferenced_bytes = 0u64;
+    let mut unreferenced_count = 0u64;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if validate_asset_id(name).is_err() {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let byte_length = meta.len();
+        let mime_path = assets_dir.join(format!("{name}.mime"));
+        let mime_type = fs::read_to_string(&mime_path)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+                mime_for_extension(ext).to_owned()
+            });
+        let referenced_by = refs_by_asset.remove(name).unwrap_or_default();
+        total_bytes = total_bytes.saturating_add(byte_length);
+        if referenced_by.is_empty() {
+            unreferenced_bytes = unreferenced_bytes.saturating_add(byte_length);
+            unreferenced_count += 1;
+        }
+        assets.push(NoteAssetInfo {
+            id: name.to_owned(),
+            uri: format!("note-asset://{name}"),
+            mime_type,
+            byte_length,
+            updated_at: mtime_ms(&meta),
+            referenced_by,
+        });
+    }
+
+    assets.sort_by(|a, b| {
+        b.byte_length
+            .cmp(&a.byte_length)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    Ok(ListAssetsOutput {
+        assets,
+        total_bytes,
+        unreferenced_bytes,
+        unreferenced_count,
+    })
+}
+
+fn delete_assets_sync(
+    notes_dir: &Path,
+    cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
+    input: DeleteAssetsInput,
+) -> Result<DeleteAssetsOutput, String> {
+    let target_ids: Vec<String> = if input.unreferenced_only {
+        let listed = list_assets_sync(notes_dir, cache)?;
+        let requested: Option<BTreeSet<String>> = if input.ids.is_empty() {
+            None
+        } else {
+            Some(input.ids.into_iter().collect())
+        };
+        listed
+            .assets
+            .into_iter()
+            .filter(|a| {
+                a.referenced_by.is_empty()
+                    && requested.as_ref().is_none_or(|set| set.contains(&a.id))
+            })
+            .map(|a| a.id)
+            .collect()
+    } else {
+        let mut unique = BTreeSet::new();
+        input
+            .ids
+            .into_iter()
+            .filter(|id| unique.insert(id.clone()))
+            .collect()
+    };
+
+    let assets_dir = notes_dir.join("assets");
+    let mut deleted_ids = Vec::new();
+    let mut reclaimed_bytes = 0u64;
+
+    for id in target_ids {
+        let asset_path = assets_dir.join(&id);
+        let Ok(meta) = fs::metadata(&asset_path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let size = meta.len();
+        fs::remove_file(&asset_path).map_err(|e| format!("notes_asset_delete_failed: {e}"))?;
+        reclaimed_bytes = reclaimed_bytes.saturating_add(size);
+        let mime_path = assets_dir.join(format!("{id}.mime"));
+        if let Ok(mime_meta) = fs::metadata(&mime_path)
+            && mime_meta.is_file()
+        {
+            let _ = fs::remove_file(&mime_path);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(mime_meta.len());
+        }
+        deleted_ids.push(id);
+    }
+
+    Ok(DeleteAssetsOutput {
+        deleted_ids,
+        reclaimed_bytes,
     })
 }
 

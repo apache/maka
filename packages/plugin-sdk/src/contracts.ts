@@ -95204,6 +95204,49 @@ export const contracts: {
           },
           resources: {},
         },
+        deleteAssets: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              ids: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+                default: [],
+              },
+              unreferencedOnly: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            title: 'NotesDeleteAssetsInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              deletedIds: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+              },
+              reclaimedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            required: ['deletedIds', 'reclaimedBytes'],
+            title: 'NotesDeleteAssetsOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
         edit: {
           mode: 'mutation',
           input: {
@@ -95426,6 +95469,93 @@ export const contracts: {
                   'revision',
                   'updatedAt',
                 ],
+              },
+            },
+          },
+          resources: {},
+        },
+        listAssets: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            title: 'NotesListAssetsInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              assets: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/NotesAssetInfo',
+                },
+              },
+              totalBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              unreferencedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              unreferencedCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            required: ['assets', 'totalBytes', 'unreferencedBytes', 'unreferencedCount'],
+            title: 'NotesListAssetsOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NotesAssetInfo: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  byteLength: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  referencedBy: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/NotesAssetRef',
+                    },
+                  },
+                },
+                required: ['id', 'uri', 'mimeType', 'byteLength', 'updatedAt', 'referencedBy'],
+              },
+              NotesAssetRef: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                required: ['id', 'title'],
               },
             },
           },
