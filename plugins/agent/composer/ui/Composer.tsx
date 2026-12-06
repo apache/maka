@@ -410,7 +410,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         <Icon
           name="folder"
           size={composerToolbarIconSize}
-          color={platform.idiom === 'terminal' ? C.secondary : C.muted}
+          color={platform.idiom === 'terminal' || !narrowToolbar() ? C.secondary : C.muted}
         />
         <If when={!narrowToolbar()}>
           <Text

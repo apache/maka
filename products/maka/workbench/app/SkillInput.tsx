@@ -22,7 +22,7 @@ import { cleanup, effect, keymap, signal, untracked, View } from 'nsh';
 import type { CaretEvent, StyleProp, TextStyle } from 'nsh';
 import type { ComposerEditor, EditorKeyOptions } from './ComposerEditor';
 import type { ComposerPaste } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import { lucide } from './lucide';
+import { materialSymbols } from './materialSymbols';
 import { C, inputTextStyle, isTouchIdiom } from './ui';
 
 type Selection = { start: number; end: number };
@@ -215,7 +215,7 @@ export function SkillInput(props: Props) {
         placeholder={props.placeholder}
         tokenColor={C.accentText}
         tokenBackgroundColor={`${C.accent}20`}
-        tokenIcon={lucide.book[0].d}
+        tokenIcon={materialSymbols.menu_book.outline}
         captureKeys={captureKeys()}
         styles={{
           root: { ...inputTextStyle, color: C.text },

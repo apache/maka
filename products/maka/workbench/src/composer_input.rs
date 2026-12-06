@@ -42,7 +42,6 @@ use nsh_base::rich_editor::{
 };
 use nsh_core::{
     Color,
-    canvas::{LineCap, LineJoin},
     keymap::{Key as NativeKey, Keystroke, Modifiers},
     prelude::*,
 };
@@ -310,13 +309,10 @@ impl NodeView for ReferenceView {
         } else {
             canvas(move || {
                 Painter::new()
-                    .scale(icon_size / 24.0, icon_size / 24.0)
-                    .stroke_color(Hsla::from(props.token_color.get()))
-                    // Match Material Symbols weight 500 (~68/960) on Lucide's 24-point grid.
-                    .line_width(1.7)
-                    .line_cap(LineCap::Round)
-                    .line_join(LineJoin::Round)
-                    .stroke_svg(&props.token_icon.get())
+                    .scale(icon_size / 960.0, icon_size / 960.0)
+                    .translate(0.0, 960.0)
+                    .fill_color(Hsla::from(props.token_color.get()))
+                    .fill_svg(&props.token_icon.get())
             })
             .w(px(icon_size))
             .h(px(icon_size))

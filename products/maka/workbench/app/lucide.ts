@@ -8,12 +8,6 @@ export type LucideElement =
   | { tag: 'line'; x1: number; y1: number; x2: number; y2: number }
   | { tag: 'polyline' | 'polygon'; points: string };
 export const lucide = {
-  book: [
-    {
-      tag: 'path',
-      d: 'M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20',
-    },
-  ],
   'git-branch': [
     { tag: 'path', d: 'M15 6a9 9 0 0 0-9 9V3' },
     { tag: 'circle', cx: 18.0, cy: 6.0, r: 3.0 },

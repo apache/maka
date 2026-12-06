@@ -1676,7 +1676,7 @@ function renderImage(ctx: SpecElementRenderContext): JSX.Element {
             gap: 8,
           }}
         >
-          <Icon name="image" color={C.muted} />
+          <Icon name="image" color={C.secondary} />
           <Text style={{ ...captionTextStyle, color: C.secondary }}>{alt() || src()}</Text>
         </View>
       }

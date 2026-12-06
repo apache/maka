@@ -467,7 +467,9 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                       <Icon
                         name={tabIcon(tab())}
                         size={13}
-                        color={tab().kind === 'pr' ? C.accentText : selected() ? C.text : C.muted}
+                        color={
+                          tab().kind === 'pr' ? C.accentText : selected() ? C.text : C.secondary
+                        }
                       />
                       <Text
                         style={[

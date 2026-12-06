@@ -488,7 +488,7 @@ export function RootSidebar(props: {
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             <If when={item().session.pinned}>
-              <Icon name="pin" size={12} color={C.muted} />
+              <Icon name="pin" size={12} color={C.secondary} />
             </If>
             <Text
               style={[

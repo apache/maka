@@ -1783,7 +1783,7 @@ function AutomationEditor(props: {
               paddingVertical: 4,
             }}
           >
-            <Icon name={advancedOpen() ? 'down' : 'right'} color={C.muted} size={14} />
+            <Icon name={advancedOpen() ? 'down' : 'right'} color={C.secondary} size={14} />
             <Text
               style={{ ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium }}
             >
