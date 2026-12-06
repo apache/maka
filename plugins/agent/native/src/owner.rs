@@ -296,6 +296,7 @@ pub(crate) struct Owner {
     >,
     mcp: crate::mcp::Servers,
     mcp_projects: Arc<crate::mcp::Projects>,
+    tool_providers: tool_providers::Registry,
     tool_basis: Arc<Vec<crate::tools::SelectedTool>>,
     editing_tools: Vec<(String, maka_agent_facts::execution::EditingTools)>,
     skills: Option<skills::Library>,
@@ -612,15 +613,6 @@ impl Owner {
             additional.extend(bot.tools());
         }
         additional.extend(mcp::tools::declarations());
-        let existing_tool_names: std::collections::HashSet<String> = settings
-            .tools
-            .iter()
-            .map(|t| t.name.clone())
-            .chain(additional.iter().map(|t| t.definition.name.clone()))
-            .collect();
-        let (plugin_tool_providers, plugin_tool_registrations) =
-            tool_providers::load(&context.services(), &existing_tool_names).await;
-        additional.extend(plugin_tool_registrations);
         let mut mcp = match crate::mcp::Servers::open(&settings.mcp_servers, &configuration).await {
             Ok(mcp) => mcp,
             Err(error) => {
@@ -634,7 +626,7 @@ impl Owner {
         };
         let mcp_registrations = std::mem::take(&mut mcp.registrations);
         internal_bindings.append(&mut mcp.bindings);
-        let internal_tools: Vec<_> = additional
+        let mut internal_tools: Vec<_> = additional
             .iter()
             .chain(mcp_registrations.iter())
             .map(|tool| tool.definition.clone())
@@ -663,7 +655,7 @@ impl Owner {
             Ok(catalog)
         });
         let crate::tools::Catalog {
-            tools,
+            mut tools,
             prepared: tool_catalog,
             basis: tool_basis,
             editing: editing_tools,
@@ -699,6 +691,9 @@ impl Owner {
                 stop.clone(),
             )),
         };
+        let (tool_providers, plugin_tool_definitions) =
+            tool_providers::load(&context.services(), &mut tools).await;
+        internal_tools.extend(plugin_tool_definitions);
         let mcp_projects = Arc::new(crate::mcp::Projects::new(
             crate::mcp::Catalog {
                 revision: None,
@@ -785,6 +780,7 @@ impl Owner {
             selection_cache: std::sync::Mutex::new(Vec::new()),
             mcp,
             mcp_projects,
+            tool_providers,
             tool_basis: Arc::new(tool_basis),
             editing_tools,
             skills,
@@ -799,7 +795,6 @@ impl Owner {
             producer_gate: Arc::default(),
             stop,
         });
-        plugin_tool_providers.set_owner(&owner);
         if let Err(error) = owner.durable.ensure_diagnostics(owner.run_owner()).await {
             return Err(initialization::InitializationError::instance(
                 error.to_string(),

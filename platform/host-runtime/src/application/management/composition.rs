@@ -432,6 +432,7 @@ impl Manager {
         .map(|(name, import)| ManagedImport {
             name: name.clone(),
             contract: import.contract.name.clone(),
+            version: import.contract.version,
             cardinality: import.cardinality,
         })
         .collect();
@@ -441,9 +442,11 @@ impl Manager {
         }
         .into_iter()
         .flatten()
+        .filter(|(_, export)| export.availability == Availability::Required)
         .map(|(name, export)| ManagedExport {
             name: name.clone(),
             contract: export.contract.name.clone(),
+            version: export.contract.version,
         })
         .collect();
         serde_json::to_value(PackageSettingsPage {

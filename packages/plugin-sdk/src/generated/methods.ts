@@ -9737,7 +9737,6 @@ export interface ToolProviderListToolsOutput_AgentToolProviderTool {
   name: string;
   description: string;
   inputSchema: unknown;
-  readOnly?: boolean;
   nestable?: boolean;
 }
 export interface SettingsAssistantPreferencesOutput_MessagePredictionSettings {

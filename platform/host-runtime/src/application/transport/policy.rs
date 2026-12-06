@@ -347,26 +347,24 @@ impl Policy for PeerPolicy {
         if invocation.internal_caller {
             return Ok(());
         }
-        let origin = invocation
-            .native_origin
-            .ok_or("caller intent lookup requires local consumer ownership")?;
-        if origin != invocation.consumer {
-            return Err("caller intent lookup is limited to its own consumer".into());
-        }
-        Ok(())
+        Err("caller intent lookup requires local consumer ownership".into())
     }
     fn recover(&self, invocation: RecoveryInvocation<'_>) -> Result<()> {
         if let Some(e) = self.issuer.evidence::<Evidence>(invocation.scope) {
             e.approval.live()?;
+            if invocation.native_origin.is_none() {
+                if !e.endpoint.grant.recovery
+                    || invocation.consumer != e.endpoint.binding.provider()
+                {
+                    return Err("original receipt recovery is not granted".into());
+                }
+                return Ok(());
+            }
         }
         if invocation.internal_caller || invocation.native_origin.is_some() {
             return Ok(());
         }
-        let e = self.evidence(invocation.scope)?;
-        if !e.endpoint.grant.recovery || invocation.consumer != e.endpoint.binding.provider() {
-            return Err("original receipt recovery is not granted".into());
-        }
-        Ok(())
+        Err("original receipt recovery is not granted".into())
     }
 }
 // Policy ownership is shared with the original Application, not a second kernel.

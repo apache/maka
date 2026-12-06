@@ -97,6 +97,7 @@ pub struct PackageSettingsPage {
 pub struct ManagedImport {
     pub name: String,
     pub contract: String,
+    pub version: u32,
     pub cardinality: crate::contract::Cardinality,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -104,6 +105,7 @@ pub struct ManagedImport {
 pub struct ManagedExport {
     pub name: String,
     pub contract: String,
+    pub version: u32,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

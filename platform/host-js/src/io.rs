@@ -27,12 +27,13 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
 };
 use maka_host_runtime::application::Result;
+use rustls_platform_verifier::BuilderVerifierExt;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -43,7 +44,7 @@ use tokio::{
     sync::{Mutex as AsyncMutex, mpsc, watch},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream,
+    Connector, MaybeTlsStream, WebSocketStream,
     tungstenite::{
         Message,
         client::IntoClientRequest,
@@ -54,6 +55,24 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+fn ws_tls_config() -> Result<Arc<rustls::ClientConfig>> {
+    static CONFIG: OnceLock<std::result::Result<Arc<rustls::ClientConfig>, String>> =
+        OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS protocol configuration failed: {e}"))?
+            .with_platform_verifier()
+            .map_err(|e| format!("platform TLS verifier failed: {e}"))?
+            .with_no_client_auth();
+            Ok(Arc::new(config))
+        })
+        .clone()
+}
 
 struct WsHandle {
     sink: AsyncMutex<SplitSink<WsStream, Message>>,
@@ -69,7 +88,7 @@ enum ProcessEvent {
 
 struct ProcessHandle {
     stdin: AsyncMutex<Option<maka_process::pipe::Input>>,
-    events: AsyncMutex<mpsc::Receiver<ProcessEvent>>,
+    events: AsyncMutex<Option<mpsc::Receiver<ProcessEvent>>>,
     stop: CancellationToken,
     done: watch::Receiver<bool>,
 }
@@ -80,6 +99,12 @@ pub(crate) struct IoState {
     next_id: AtomicU64,
     websockets: Mutex<HashMap<u64, Arc<WsHandle>>>,
     processes: Mutex<HashMap<u64, Arc<ProcessHandle>>>,
+}
+
+impl Drop for IoState {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
 }
 
 impl IoState {
@@ -104,9 +129,13 @@ impl IoState {
         headers: BTreeMap<String, String>,
         body: Option<String>,
         timeout_ms: Option<u64>,
+        cancel: CancellationToken,
     ) -> Result<Value> {
         if self.shutdown.is_cancelled() {
             return Err("plugin activation is closing".into());
+        }
+        if cancel.is_cancelled() {
+            return Err("Host request was revoked".into());
         }
         let method = match method.as_deref() {
             Some(name) => reqwest::Method::from_bytes(name.as_bytes())
@@ -124,6 +153,7 @@ impl IoState {
         req = req.timeout(timeout);
         let response = tokio::select! {
             _ = self.shutdown.cancelled() => return Err("plugin activation is closing".into()),
+            _ = cancel.cancelled() => return Err("Host request was revoked".into()),
             res = req.send() => res.map_err(|e| format!("fetch failed: {e}"))?,
         };
         let status = response.status().as_u16();
@@ -136,6 +166,7 @@ impl IoState {
         }
         let text = tokio::select! {
             _ = self.shutdown.cancelled() => return Err("plugin activation is closing".into()),
+            _ = cancel.cancelled() => return Err("Host request was revoked".into()),
             res = response.text() => res.map_err(|e| format!("fetch body failed: {e}"))?,
         };
         Ok(json!({
@@ -151,9 +182,13 @@ impl IoState {
         url: String,
         headers: BTreeMap<String, String>,
         protocols: Vec<String>,
+        cancel: CancellationToken,
     ) -> Result<Value> {
         if self.shutdown.is_cancelled() {
             return Err("plugin activation is closing".into());
+        }
+        if cancel.is_cancelled() {
+            return Err("Host request was revoked".into());
         }
         let mut request = url
             .into_client_request()
@@ -168,38 +203,55 @@ impl IoState {
         if !protocols.is_empty() {
             let joined = protocols.join(", ");
             let header_value = HeaderValue::from_str(&joined)
-                .map_err(|e| format!("invalid WebSocket protocol list: {e}"))?;
+                .map_err(|e| format!("invalid WebSocket protocols: {e}"))?;
             request
                 .headers_mut()
-                .insert("sec-websocket-protocol", header_value);
+                .insert("Sec-WebSocket-Protocol", header_value);
         }
+        let connector = Connector::Rustls(ws_tls_config()?);
         let (ws, response) = tokio::select! {
             _ = self.shutdown.cancelled() => return Err("plugin activation is closing".into()),
-            res = tokio_tungstenite::connect_async(request) => {
+            _ = cancel.cancelled() => return Err("Host request was revoked".into()),
+            res = tokio_tungstenite::connect_async_tls_with_config(
+                request,
+                None,
+                false,
+                Some(connector),
+            ) => {
                 res.map_err(|e| format!("WebSocket connect failed: {e}"))?
             }
         };
         let protocol = response
             .headers()
-            .get("sec-websocket-protocol")
+            .get("Sec-WebSocket-Protocol")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         let (sink, stream) = ws.split();
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let handle = Arc::new(WsHandle {
             sink: AsyncMutex::new(sink),
             stream: AsyncMutex::new(stream),
             closed: self.shutdown.child_token(),
         });
-        if self.shutdown.is_cancelled() {
-            let _ = handle.sink.lock().await.close().await;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let inserted = {
+            let mut map = self.websockets.lock().unwrap();
+            if self.shutdown.is_cancelled() {
+                false
+            } else {
+                map.insert(id, handle.clone());
+                true
+            }
+        };
+        if !inserted {
+            handle.closed.cancel();
+            let close_op = async {
+                let mut sink = handle.sink.lock().await;
+                let _ = sink.close().await;
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(1), close_op).await;
             return Err("plugin activation is closing".into());
         }
-        self.websockets.lock().unwrap().insert(id, handle);
-        Ok(json!({
-            "socketId": id,
-            "protocol": protocol,
-        }))
+        Ok(json!({ "socketId": id, "protocol": protocol }))
     }
 
     pub(crate) async fn ws_send(
@@ -207,6 +259,7 @@ impl IoState {
         socket_id: u64,
         data: String,
         binary: bool,
+        cancel: CancellationToken,
     ) -> Result<Value> {
         let handle = self
             .websockets
@@ -215,22 +268,33 @@ impl IoState {
             .get(&socket_id)
             .cloned()
             .ok_or("unknown or closed WebSocket")?;
+        if handle.closed.is_cancelled() {
+            return Err("WebSocket is closed".into());
+        }
+        if cancel.is_cancelled() {
+            return Err("Host request was revoked".into());
+        }
         let message = if binary {
             let bytes = base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .map_err(|e| format!("invalid base64 WebSocket payload: {e}"))?;
+                .decode(&data)
+                .map_err(|e| format!("invalid base64 payload: {e}"))?;
             Message::Binary(bytes.into())
         } else {
             Message::Text(data.into())
         };
-        let mut sink = handle.sink.lock().await;
+        let mut sink = tokio::select! {
+            _ = handle.closed.cancelled() => return Err("WebSocket is closed".into()),
+            _ = cancel.cancelled() => return Err("Host request was revoked".into()),
+            guard = handle.sink.lock() => guard,
+        };
         tokio::select! {
             _ = handle.closed.cancelled() => Err("WebSocket is closed".into()),
+            _ = cancel.cancelled() => Err("Host request was revoked".into()),
             res = sink.send(message) => res.map(|()| Value::Null).map_err(|e| format!("WebSocket send failed: {e}")),
         }
     }
 
-    pub(crate) async fn ws_recv(&self, socket_id: u64) -> Result<Value> {
+    pub(crate) async fn ws_recv(&self, socket_id: u64, cancel: CancellationToken) -> Result<Value> {
         let handle = self
             .websockets
             .lock()
@@ -238,12 +302,25 @@ impl IoState {
             .get(&socket_id)
             .cloned()
             .ok_or("unknown or closed WebSocket")?;
-        let mut stream = handle.stream.lock().await;
+        if cancel.is_cancelled() {
+            return Err("Host request was revoked".into());
+        }
+        let mut stream = tokio::select! {
+            _ = handle.closed.cancelled() => {
+                self.websockets.lock().unwrap().remove(&socket_id);
+                return Ok(json!({ "kind": "closed", "code": null, "reason": "closing" }));
+            }
+            _ = cancel.cancelled() => return Err("Host request was revoked".into()),
+            guard = handle.stream.lock() => guard,
+        };
         loop {
             let next = tokio::select! {
                 _ = handle.closed.cancelled() => {
                     self.websockets.lock().unwrap().remove(&socket_id);
                     return Ok(json!({ "kind": "closed", "code": null, "reason": "closing" }));
+                }
+                _ = cancel.cancelled() => {
+                    return Err("Host request was revoked".into());
                 }
                 item = stream.next() => item,
             };
@@ -256,15 +333,26 @@ impl IoState {
                     return Ok(json!({ "kind": "binary", "data": encoded }));
                 }
                 Some(Ok(Message::Ping(payload))) => {
-                    let _ = handle.sink.lock().await.send(Message::Pong(payload)).await;
+                    let pong = async {
+                        let mut sink = handle.sink.lock().await;
+                        let _ = sink.send(Message::Pong(payload)).await;
+                    };
+                    tokio::select! {
+                        _ = handle.closed.cancelled() => {
+                            self.websockets.lock().unwrap().remove(&socket_id);
+                            return Ok(json!({ "kind": "closed", "code": null, "reason": "closing" }));
+                        }
+                        _ = cancel.cancelled() => return Err("Host request was revoked".into()),
+                        () = pong => {}
+                    }
                 }
                 Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
                 Some(Ok(Message::Close(frame))) => {
                     handle.closed.cancel();
                     self.websockets.lock().unwrap().remove(&socket_id);
                     let (code, reason) = match frame {
-                        Some(f) => (Some(u16::from(f.code)), Some(f.reason.to_string())),
-                        None => (None, None),
+                        Some(frame) => (Some(u16::from(frame.code)), frame.reason.to_string()),
+                        None => (None, String::new()),
                     };
                     return Ok(json!({ "kind": "closed", "code": code, "reason": reason }));
                 }
@@ -276,7 +364,7 @@ impl IoState {
                 None => {
                     handle.closed.cancel();
                     self.websockets.lock().unwrap().remove(&socket_id);
-                    return Ok(json!({ "kind": "closed", "code": null, "reason": null }));
+                    return Ok(json!({ "kind": "closed", "code": null, "reason": "eof" }));
                 }
             }
         }
@@ -296,9 +384,12 @@ impl IoState {
             code: CloseCode::from(c),
             reason: reason.unwrap_or_default().into(),
         });
-        let mut sink = handle.sink.lock().await;
-        let _ = sink.send(Message::Close(frame)).await;
-        let _ = sink.close().await;
+        let close_op = async {
+            let mut sink = handle.sink.lock().await;
+            let _ = sink.send(Message::Close(frame)).await;
+            let _ = sink.close().await;
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), close_op).await;
         Ok(Value::Null)
     }
 
@@ -313,35 +404,22 @@ impl IoState {
         if self.shutdown.is_cancelled() {
             return Err("plugin activation is closing".into());
         }
-        let executable = if command.contains('/') || command.contains('\\') {
-            let path = PathBuf::from(&command);
-            if path.is_absolute() {
-                path
-            } else {
-                std::env::current_dir()
-                    .map_err(|e| format!("unable to resolve executable path: {e}"))?
-                    .join(path)
-            }
-        } else {
-            which::which(&command)
-                .map_err(|_| format!("executable not found in PATH: {command}"))?
-        };
-        let cwd = match cwd {
+        let executable = resolve_program(&command)?;
+        let working_dir = match cwd {
             Some(dir) => {
                 let path = PathBuf::from(dir);
                 if path.is_absolute() {
                     path
                 } else {
                     std::env::current_dir()
-                        .map_err(|e| format!("unable to resolve cwd: {e}"))?
+                        .map_err(|e| format!("cannot determine current directory: {e}"))?
                         .join(path)
                 }
             }
-            None => {
-                std::env::current_dir().map_err(|e| format!("unable to read current dir: {e}"))?
-            }
+            None => std::env::current_dir()
+                .map_err(|e| format!("cannot determine current directory: {e}"))?,
         };
-        let mut plan = maka_process::Command::new(executable, cwd);
+        let mut plan = maka_process::Command::new(executable, working_dir);
         if clear_env {
             plan.env_clear();
         }
@@ -355,94 +433,128 @@ impl IoState {
             .await
             .map_err(|e| format!("process spawn failed: {e}"))?;
         let pid = spawned.child.id();
-        let stop = self.shutdown.child_token();
+
         let (tx, rx) = mpsc::channel::<ProcessEvent>(64);
+        let stop = self.shutdown.child_token();
         let (done_tx, done_rx) = watch::channel(false);
 
-        let mut child = spawned.child;
         let mut stdout = spawned.stdout;
         let mut stderr = spawned.stderr;
+        let mut child = spawned.child;
+
+        let tx_out = tx.clone();
+        let stop_out = stop.clone();
+        let out_task = tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = tokio::select! {
+                    biased;
+                    _ = stop_out.cancelled() => break,
+                    res = stdout.read(&mut buf) => match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    },
+                };
+                tokio::select! {
+                    biased;
+                    _ = stop_out.cancelled() => break,
+                    res = tx_out.send(ProcessEvent::Stdout(buf[..n].to_vec())) => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let tx_err = tx.clone();
+        let stop_err = stop.clone();
+        let err_task = tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = tokio::select! {
+                    biased;
+                    _ = stop_err.cancelled() => break,
+                    res = stderr.read(&mut buf) => match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    },
+                };
+                tokio::select! {
+                    biased;
+                    _ = stop_err.cancelled() => break,
+                    res = tx_err.send(ProcessEvent::Stderr(buf[..n].to_vec())) => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         let task_stop = stop.clone();
         tokio::spawn(async move {
-            let tx_out = tx.clone();
-            let out_task = tokio::spawn(async move {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match stdout.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if tx_out
-                                .send(ProcessEvent::Stdout(buf[..n].to_vec()))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-            let tx_err = tx.clone();
-            let err_task = tokio::spawn(async move {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match stderr.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if tx_err
-                                .send(ProcessEvent::Stderr(buf[..n].to_vec()))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-
+            let mut out_task = out_task;
+            let mut err_task = err_task;
             let status = tokio::select! {
-                status = child.wait() => status.ok(),
                 _ = task_stop.cancelled() => {
                     let _ = child.terminate().await;
-                    tokio::time::timeout(Duration::from_secs(3), child.wait())
-                        .await
-                        .ok()
-                        .and_then(|res| res.ok())
+                    let waited = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+                    out_task.abort();
+                    err_task.abort();
+                    let _ = out_task.await;
+                    let _ = err_task.await;
+                    let status = waited.ok().and_then(std::result::Result::ok);
+                    let _ = tx.try_send(ProcessEvent::Exit {
+                        code: status.and_then(|s| s.code()),
+                        success: status.is_some_and(|s| s.success()),
+                    });
+                    let _ = done_tx.send(true);
+                    return;
                 }
+                res = child.wait() => res.ok(),
             };
-            let _ = out_task.await;
-            let _ = err_task.await;
-            let (code, success) = match status {
-                Some(s) => (s.code(), s.success()),
-                None => (None, false),
+            // Bound pump draining so an inherited grandchild holding stdout open
+            // cannot stall process retirement indefinitely.
+            let drain = async {
+                let _ = (&mut out_task).await;
+                let _ = (&mut err_task).await;
             };
-            let _ = tx.send(ProcessEvent::Exit { code, success }).await;
+            if tokio::time::timeout(Duration::from_secs(1), drain)
+                .await
+                .is_err()
+            {
+                out_task.abort();
+                err_task.abort();
+            }
+            let _ = tx.try_send(ProcessEvent::Exit {
+                code: status.and_then(|s| s.code()),
+                success: status.is_some_and(|s| s.success()),
+            });
             let _ = done_tx.send(true);
         });
 
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let handle = Arc::new(ProcessHandle {
             stdin: AsyncMutex::new(Some(spawned.stdin)),
-            events: AsyncMutex::new(rx),
+            events: AsyncMutex::new(Some(rx)),
             stop,
             done: done_rx,
         });
-        if self.shutdown.is_cancelled() {
-            handle.stop.cancel();
-            let mut done = handle.done.clone();
-            while !*done.borrow_and_update() {
-                if done.changed().await.is_err() {
-                    break;
-                }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let inserted = {
+            let mut map = self.processes.lock().unwrap();
+            if self.shutdown.is_cancelled() {
+                false
+            } else {
+                map.insert(id, handle.clone());
+                true
             }
+        };
+        if !inserted {
+            Self::terminate_process(handle).await;
             return Err("plugin activation is closing".into());
         }
-        self.processes.lock().unwrap().insert(id, handle);
-        Ok(json!({
-            "processId": id,
-            "pid": pid,
-        }))
+        Ok(json!({ "processId": id, "pid": pid }))
     }
 
     pub(crate) async fn process_write(
@@ -451,6 +563,7 @@ impl IoState {
         data: Option<String>,
         binary: bool,
         close: bool,
+        cancel: CancellationToken,
     ) -> Result<Value> {
         let handle = self
             .processes
@@ -458,22 +571,33 @@ impl IoState {
             .unwrap()
             .get(&process_id)
             .cloned()
-            .ok_or("unknown or exited process")?;
-        let mut stdin_guard = handle.stdin.lock().await;
-        if let Some(data) = data {
-            let stdin = stdin_guard
-                .as_mut()
-                .ok_or("process stdin is already closed")?;
-            let bytes = if binary {
-                base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .map_err(|e| format!("invalid base64 stdin payload: {e}"))?
-            } else {
-                data.into_bytes()
-            };
+            .ok_or("unknown or closed process")?;
+        if handle.stop.is_cancelled() {
+            return Err("process is closed".into());
+        }
+        if cancel.is_cancelled() {
+            return Err("Host request was revoked".into());
+        }
+        let bytes = match data {
+            Some(data) if binary => base64::engine::general_purpose::STANDARD
+                .decode(&data)
+                .map_err(|e| format!("invalid base64 payload: {e}"))?,
+            Some(data) => data.into_bytes(),
+            None => Vec::new(),
+        };
+        let mut stdin_guard = tokio::select! {
+            _ = handle.stop.cancelled() => return Err("process is closed".into()),
+            _ = cancel.cancelled() => return Err("Host request was revoked".into()),
+            guard = handle.stdin.lock() => guard,
+        };
+        if !bytes.is_empty() {
+            let stdin = stdin_guard.as_mut().ok_or("process stdin is closed")?;
             tokio::select! {
-                _ = handle.stop.cancelled() => return Err("process is closing".into()),
-                res = stdin.write_all(&bytes) => res.map_err(|e| format!("process write failed: {e}"))?,
+                _ = handle.stop.cancelled() => return Err("process is closed".into()),
+                _ = cancel.cancelled() => return Err("Host request was revoked".into()),
+                res = stdin.write_all(&bytes) => {
+                    res.map_err(|e| format!("process write failed: {e}"))?;
+                }
             }
             let _ = stdin.flush().await;
         }
@@ -483,32 +607,68 @@ impl IoState {
         Ok(Value::Null)
     }
 
-    pub(crate) async fn process_read(&self, process_id: u64) -> Result<Value> {
+    pub(crate) async fn process_read(
+        &self,
+        process_id: u64,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
         let handle = self
             .processes
             .lock()
             .unwrap()
             .get(&process_id)
             .cloned()
-            .ok_or("unknown or exited process")?;
-        let mut rx = handle.events.lock().await;
-        let event = tokio::select! {
-            _ = self.shutdown.cancelled() => {
+            .ok_or("unknown or closed process")?;
+        if cancel.is_cancelled() {
+            return Err("Host request was revoked".into());
+        }
+        let mut events_guard = tokio::select! {
+            _ = handle.stop.cancelled() => {
                 self.processes.lock().unwrap().remove(&process_id);
                 return Ok(json!({ "kind": "exit", "code": null, "success": false }));
             }
-            ev = rx.recv() => ev,
+            _ = cancel.cancelled() => return Err("Host request was revoked".into()),
+            guard = handle.events.lock() => guard,
         };
-        match event {
+        let Some(events) = events_guard.as_mut() else {
+            self.processes.lock().unwrap().remove(&process_id);
+            return Ok(json!({ "kind": "exit", "code": null, "success": false }));
+        };
+        let next = tokio::select! {
+            _ = handle.stop.cancelled() => {
+                events_guard.take();
+                self.processes.lock().unwrap().remove(&process_id);
+                return Ok(json!({ "kind": "exit", "code": null, "success": false }));
+            }
+            _ = cancel.cancelled() => return Err("Host request was revoked".into()),
+            item = events.recv() => item,
+        };
+        match next {
             Some(ProcessEvent::Stdout(bytes)) => Ok(encode_chunk("stdout", bytes)),
             Some(ProcessEvent::Stderr(bytes)) => Ok(encode_chunk("stderr", bytes)),
             Some(ProcessEvent::Exit { code, success }) => {
+                events_guard.take();
                 self.processes.lock().unwrap().remove(&process_id);
                 Ok(json!({ "kind": "exit", "code": code, "success": success }))
             }
             None => {
+                events_guard.take();
                 self.processes.lock().unwrap().remove(&process_id);
                 Ok(json!({ "kind": "exit", "code": null, "success": false }))
+            }
+        }
+    }
+
+    async fn terminate_process(handle: Arc<ProcessHandle>) {
+        handle.stop.cancel();
+        // Close stdin and drop output receiver before waiting so full stdout/stderr
+        // channels can never deadlock termination.
+        handle.stdin.lock().await.take();
+        handle.events.lock().await.take();
+        let mut done = handle.done.clone();
+        while !*done.borrow_and_update() {
+            if done.changed().await.is_err() {
+                break;
             }
         }
     }
@@ -517,14 +677,7 @@ impl IoState {
         let Some(handle) = self.processes.lock().unwrap().remove(&process_id) else {
             return Ok(Value::Null);
         };
-        handle.stop.cancel();
-        handle.stdin.lock().await.take();
-        let mut done = handle.done.clone();
-        while !*done.borrow_and_update() {
-            if done.changed().await.is_err() {
-                break;
-            }
-        }
+        Self::terminate_process(handle).await;
         Ok(Value::Null)
     }
 
@@ -540,8 +693,11 @@ impl IoState {
             .collect();
         for handle in sockets {
             handle.closed.cancel();
-            let mut sink = handle.sink.lock().await;
-            let _ = sink.close().await;
+            let close_op = async {
+                let mut sink = handle.sink.lock().await;
+                let _ = sink.close().await;
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(2), close_op).await;
         }
 
         let processes: Vec<Arc<ProcessHandle>> = self
@@ -552,16 +708,25 @@ impl IoState {
             .map(|(_, h)| h)
             .collect();
         for handle in processes {
-            handle.stop.cancel();
-            handle.stdin.lock().await.take();
-            let mut done = handle.done.clone();
-            while !*done.borrow_and_update() {
-                if done.changed().await.is_err() {
-                    break;
-                }
-            }
+            Self::terminate_process(handle).await;
         }
     }
+}
+
+fn resolve_program(command: &str) -> Result<PathBuf> {
+    if command.is_empty() {
+        return Err("process command must not be empty".into());
+    }
+    if command.contains('/') || command.contains('\\') {
+        let path = PathBuf::from(command);
+        if path.is_absolute() {
+            return Ok(path);
+        }
+        return Ok(std::env::current_dir()
+            .map_err(|e| format!("unable to resolve executable path: {e}"))?
+            .join(path));
+    }
+    which::which(command).map_err(|_| format!("executable not found in PATH: {command}"))
 }
 
 fn encode_chunk(stream: &str, bytes: Vec<u8>) -> Value {
@@ -571,5 +736,16 @@ fn encode_chunk(stream: &str, bytes: Vec<u8>) -> Value {
             let encoded = base64::engine::general_purpose::STANDARD.encode(err.into_bytes());
             json!({ "kind": stream, "data": encoded, "binary": true })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_tls_config_initializes_platform_verifier() {
+        let cfg = ws_tls_config().expect("rustls platform verifier config");
+        assert!(!cfg.alpn_protocols.iter().any(|p| p == b"h2"));
     }
 }

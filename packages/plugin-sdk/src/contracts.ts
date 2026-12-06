@@ -71993,10 +71993,6 @@ export const contracts: {
                     minLength: 1,
                   },
                   inputSchema: true,
-                  readOnly: {
-                    type: 'boolean',
-                    default: false,
-                  },
                   nestable: {
                     type: 'boolean',
                     default: true,
@@ -92423,12 +92419,17 @@ export const contracts: {
                   contract: {
                     type: 'string',
                   },
+                  version: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                   cardinality: {
                     $ref: '#/$defs/Cardinality',
                   },
                 },
                 additionalProperties: false,
-                required: ['name', 'contract', 'cardinality'],
+                required: ['name', 'contract', 'version', 'cardinality'],
               },
               Cardinality: {
                 oneOf: [
@@ -92486,9 +92487,14 @@ export const contracts: {
                   contract: {
                     type: 'string',
                   },
+                  version: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                 },
                 additionalProperties: false,
-                required: ['name', 'contract'],
+                required: ['name', 'contract', 'version'],
               },
             },
           },

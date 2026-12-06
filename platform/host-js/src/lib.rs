@@ -44,11 +44,11 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 pub fn factory(limits: Limits) -> Arc<dyn backend::Factory> {
@@ -91,15 +91,59 @@ impl backend::Realm for Realm {
     }
 }
 
-struct ActiveSubscription {
+struct SubscriptionSlot {
     subscription: Subscription,
-    _request: Option<NativeRequest>,
+    owned_request: Option<NativeRequest>,
+}
+
+struct ActiveSubscription {
+    close_requested: CancellationToken,
+    producer_stop: CancellationToken,
+    slot: AsyncMutex<Option<SubscriptionSlot>>,
+}
+
+struct MutationSlot {
+    mutation: Mutation,
+    owned_request: Option<NativeRequest>,
 }
 
 struct ActiveMutation {
-    mutation: Mutation,
     cancel: CancellationToken,
-    _request: Option<NativeRequest>,
+    slot: AsyncMutex<Option<MutationSlot>>,
+}
+
+struct InflightGuard {
+    runtime: Arc<ActivationRuntime>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.runtime.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.runtime.inflight_zero.notify_waiters();
+        }
+    }
+}
+
+#[derive(Default)]
+struct RequestStreams {
+    subscriptions: Mutex<Vec<u64>>,
+    mutations: Mutex<Vec<u64>>,
+}
+
+impl RequestStreams {
+    fn record_subscription(&self, id: u64) {
+        self.subscriptions.lock().unwrap().push(id);
+    }
+
+    fn record_mutation(&self, id: u64) {
+        self.mutations.lock().unwrap().push(id);
+    }
+
+    fn take_all(&self) -> (Vec<u64>, Vec<u64>) {
+        let subs = std::mem::take(&mut *self.subscriptions.lock().unwrap());
+        let muts = std::mem::take(&mut *self.mutations.lock().unwrap());
+        (subs, muts)
+    }
 }
 
 struct ActivationRuntime {
@@ -107,8 +151,10 @@ struct ActivationRuntime {
     state: Result<Storage>,
     shutdown: CancellationToken,
     next_id: AtomicU64,
-    subscriptions: Mutex<HashMap<u64, Arc<AsyncMutex<Option<ActiveSubscription>>>>>,
-    mutations: Mutex<HashMap<u64, Arc<AsyncMutex<Option<ActiveMutation>>>>>,
+    inflight: AtomicUsize,
+    inflight_zero: Notify,
+    subscriptions: Mutex<HashMap<u64, Arc<ActiveSubscription>>>,
+    mutations: Mutex<HashMap<u64, Arc<ActiveMutation>>>,
     io: IoState,
 }
 
@@ -121,27 +167,91 @@ impl ActivationRuntime {
             io: IoState::new(shutdown.clone()),
             shutdown,
             next_id: AtomicU64::new(1),
+            inflight: AtomicUsize::new(0),
+            inflight_zero: Notify::new(),
             subscriptions: Mutex::new(HashMap::new()),
             mutations: Mutex::new(HashMap::new()),
         })
     }
 
-    fn new_instance_request(&self) -> Result<(NativeRequest, CancellationToken)> {
+    fn track_inflight(self: &Arc<Self>) -> Result<InflightGuard> {
+        self.inflight.fetch_add(1, Ordering::AcqRel);
+        let guard = InflightGuard {
+            runtime: self.clone(),
+        };
         if self.shutdown.is_cancelled() {
+            drop(guard);
             return Err("plugin activation is closing".into());
         }
+        Ok(guard)
+    }
+
+    fn new_instance_request(
+        self: &Arc<Self>,
+    ) -> Result<(NativeRequest, CancellationToken, InflightGuard)> {
+        let guard = self.track_inflight()?;
         let cancel = self.shutdown.child_token();
         let request = self
             .services
             .request(maka_capabilities::call::Identity::Native, cancel.clone())?;
-        Ok((request, cancel))
+        Ok((request, cancel, guard))
+    }
+
+    async fn finish_subscription_entry(entry: Arc<ActiveSubscription>) -> Result<Value> {
+        entry.close_requested.cancel();
+        entry.producer_stop.cancel();
+        let mut guard = entry.slot.lock().await;
+        if let Some(mut slot) = guard.take() {
+            slot.subscription.cancel();
+            let completion = slot.subscription.completion().await;
+            if let Some(req) = slot.owned_request {
+                let _ = req.finish().await;
+            }
+            completion.cleanup?;
+            completion.result?;
+        }
+        Ok(Value::Null)
+    }
+
+    async fn finish_mutation_entry(entry: Arc<ActiveMutation>) -> Result<Value> {
+        entry.cancel.cancel();
+        let mut guard = entry.slot.lock().await;
+        if let Some(slot) = guard.take() {
+            let completion = slot.mutation.completion().await;
+            if let Some(req) = slot.owned_request {
+                let _ = req.finish().await;
+            }
+            completion.cleanup?;
+            return receipt_value(completion.reply);
+        }
+        Ok(Value::Null)
+    }
+
+    async fn cleanup_request_streams(&self, streams: &RequestStreams) {
+        let (sub_ids, mut_ids) = streams.take_all();
+        for id in sub_ids {
+            let entry = self.subscriptions.lock().unwrap().remove(&id);
+            if let Some(entry) = entry {
+                let _ = Self::finish_subscription_entry(entry).await;
+            }
+        }
+        for id in mut_ids {
+            let entry = self.mutations.lock().unwrap().remove(&id);
+            if let Some(entry) = entry {
+                let _ = Self::finish_mutation_entry(entry).await;
+            }
+        }
     }
 
     fn handle_shared_operation(
         self: &Arc<Self>,
         operation: HostRequest,
-        request_context: Option<&Context>,
+        request_context: Option<(&Context, &Arc<RequestStreams>)>,
     ) -> Result<BoxFuture<'static, Result<Value>>> {
+        let cancel = request_context
+            .map(|(ctx, _)| ctx.scope().cancellation.clone())
+            .unwrap_or_else(|| self.shutdown.clone());
+
         match operation {
             HostRequest::Subscribe {
                 import,
@@ -151,95 +261,132 @@ impl ActivationRuntime {
                 attachments,
             } => {
                 let runtime = self.clone();
-                let (sub_future, owned_request) = if let Some(ctx) = request_context {
+                let req_streams = request_context.map(|(_, s)| s.clone());
+                let (sub_future, owned_request, inflight) = if let Some((ctx, _)) = request_context
+                {
                     let forwarded = ctx.forward_attachments(attachments)?;
-                    (
-                        ctx.subscribe(&import, provider, method, input, forwarded)?,
-                        None,
-                    )
+                    let fut = ctx.subscribe(&import, provider, method, input, forwarded)?;
+                    (fut, None, None)
                 } else {
                     if !attachments.is_empty() {
                         return Err("instance host calls do not have request attachments".into());
                     }
-                    let (req, _) = self.new_instance_request()?;
+                    let (req, _, guard) = self.new_instance_request()?;
                     let fut =
                         req.subscribe(&import, provider, method, input, Attachments::default())?;
-                    (fut, Some(req))
+                    (fut, Some(req), Some(guard))
                 };
                 Ok(Box::pin(async move {
-                    let subscription = sub_future.await?;
-                    if runtime.shutdown.is_cancelled() {
-                        let _ = subscription.completion().await;
+                    let _inflight = inflight;
+                    let subscription = match sub_future.await {
+                        Ok(sub) => sub,
+                        Err(error) => {
+                            if let Some(req) = owned_request {
+                                let _ = req.finish().await;
+                            }
+                            return Err(error);
+                        }
+                    };
+                    let producer_stop = subscription.stop_token();
+                    let entry = Arc::new(ActiveSubscription {
+                        close_requested: CancellationToken::new(),
+                        producer_stop,
+                        slot: AsyncMutex::new(Some(SubscriptionSlot {
+                            subscription,
+                            owned_request,
+                        })),
+                    });
+                    let id = runtime.next_id.fetch_add(1, Ordering::Relaxed);
+                    let inserted = {
+                        let mut map = runtime.subscriptions.lock().unwrap();
+                        if runtime.shutdown.is_cancelled() || cancel.is_cancelled() {
+                            false
+                        } else {
+                            map.insert(id, entry.clone());
+                            true
+                        }
+                    };
+                    if !inserted {
+                        let _ = Self::finish_subscription_entry(entry).await;
                         return Err("plugin activation is closing".into());
                     }
-                    let id = runtime.next_id.fetch_add(1, Ordering::Relaxed);
-                    runtime.subscriptions.lock().unwrap().insert(
-                        id,
-                        Arc::new(AsyncMutex::new(Some(ActiveSubscription {
-                            subscription,
-                            _request: owned_request,
-                        }))),
-                    );
+                    if let Some(streams) = req_streams {
+                        streams.record_subscription(id);
+                    }
                     Ok(json!({ "subscriptionId": id }))
                 }))
             }
             HostRequest::SubscriptionNext { subscription_id } => {
+                let entry = self
+                    .subscriptions
+                    .lock()
+                    .unwrap()
+                    .get(&subscription_id)
+                    .cloned()
+                    .ok_or("unknown or closed subscription")?;
                 let runtime = self.clone();
                 Ok(Box::pin(async move {
-                    let slot = runtime
-                        .subscriptions
-                        .lock()
-                        .unwrap()
-                        .get(&subscription_id)
-                        .cloned()
-                        .ok_or("unknown or closed subscription")?;
-                    let mut guard = slot.lock().await;
+                    let mut guard = tokio::select! {
+                        _ = entry.close_requested.cancelled() => {
+                            return Ok(json!({ "done": true }));
+                        }
+                        _ = runtime.shutdown.cancelled() => {
+                            return Ok(json!({ "done": true }));
+                        }
+                        _ = cancel.cancelled() => {
+                            return Err("Host request was revoked".into());
+                        }
+                        guard = entry.slot.lock() => guard,
+                    };
                     let Some(active) = guard.as_mut() else {
                         return Ok(json!({ "done": true }));
                     };
-                    let next = tokio::select! {
-                        _ = runtime.shutdown.cancelled() => None,
-                        item = active.subscription.recv() => item,
-                    };
-                    if let Some(value) = next {
-                        Ok(json!({ "done": false, "value": value }))
+                    let cancelled =
+                        entry.close_requested.is_cancelled() || runtime.shutdown.is_cancelled();
+                    let next = if cancelled {
+                        None
                     } else {
-                        runtime
-                            .subscriptions
-                            .lock()
-                            .unwrap()
-                            .remove(&subscription_id);
-                        if let Some(active) = guard.take() {
-                            let completion = active.subscription.completion().await;
-                            if let Some(req) = active._request {
+                        tokio::select! {
+                            biased;
+                            _ = entry.close_requested.cancelled() => None,
+                            _ = runtime.shutdown.cancelled() => None,
+                            _ = cancel.cancelled() => {
+                                return Err("Host request was revoked".into());
+                            }
+                            item = active.subscription.recv() => item,
+                        }
+                    };
+                    match next {
+                        Some(value) => Ok(json!({ "done": false, "value": value })),
+                        None => {
+                            let Some(slot) = guard.take() else {
+                                return Ok(json!({ "done": true }));
+                            };
+                            runtime
+                                .subscriptions
+                                .lock()
+                                .unwrap()
+                                .remove(&subscription_id);
+                            let completion = slot.subscription.completion().await;
+                            if let Some(req) = slot.owned_request {
                                 let _ = req.finish().await;
                             }
-                            if !runtime.shutdown.is_cancelled() {
+                            if !entry.close_requested.is_cancelled()
+                                && !runtime.shutdown.is_cancelled()
+                            {
+                                completion.cleanup?;
                                 completion.result?;
                             }
+                            Ok(json!({ "done": true }))
                         }
-                        Ok(json!({ "done": true }))
                     }
                 }))
             }
             HostRequest::SubscriptionClose { subscription_id } => {
-                let runtime = self.clone();
+                let entry = self.subscriptions.lock().unwrap().remove(&subscription_id);
                 Ok(Box::pin(async move {
-                    let Some(slot) = runtime
-                        .subscriptions
-                        .lock()
-                        .unwrap()
-                        .remove(&subscription_id)
-                    else {
-                        return Ok(Value::Null);
-                    };
-                    let mut guard = slot.lock().await;
-                    if let Some(mut active) = guard.take() {
-                        active.subscription.cancel();
-                        let _ = active.subscription.completion().await;
-                        if let Some(req) = active._request {
-                            let _ = req.finish().await;
-                        }
+                    if let Some(entry) = entry {
+                        Self::finish_subscription_entry(entry).await?;
                     }
                     Ok(Value::Null)
                 }))
@@ -254,27 +401,26 @@ impl ActivationRuntime {
                 attachments,
             } => {
                 let runtime = self.clone();
-                let (mut_future, cancel, owned_request) = if let Some(ctx) = request_context {
+                let req_streams = request_context.map(|(_, s)| s.clone());
+                let (mut_future, owned_request, mut_cancel, inflight) = if let Some((ctx, _)) =
+                    request_context
+                {
                     let forwarded = ctx.forward_attachments(attachments)?;
-                    let cancel = ctx.scope().cancellation.child_token();
-                    (
-                        ctx.begin_mutation(
-                            &import,
-                            provider,
-                            method,
-                            input,
-                            operation_id,
-                            recovery,
-                            forwarded,
-                        )?,
-                        cancel,
-                        None,
-                    )
+                    let (mut_cancel, fut) = ctx.begin_mutation_with_cancel(
+                        &import,
+                        provider,
+                        method,
+                        input,
+                        operation_id,
+                        recovery,
+                        forwarded,
+                    )?;
+                    (fut, None, mut_cancel, None)
                 } else {
                     if !attachments.is_empty() {
                         return Err("instance host calls do not have request attachments".into());
                     }
-                    let (req, cancel) = self.new_instance_request()?;
+                    let (req, mut_cancel, guard) = self.new_instance_request()?;
                     let fut = req.begin_mutation(
                         &import,
                         provider,
@@ -284,65 +430,103 @@ impl ActivationRuntime {
                         recovery,
                         Attachments::default(),
                     )?;
-                    (fut, cancel, Some(req))
+                    (fut, Some(req), mut_cancel, Some(guard))
                 };
                 Ok(Box::pin(async move {
-                    let mutation = mut_future.await?;
-                    let id = runtime.next_id.fetch_add(1, Ordering::Relaxed);
-                    runtime.mutations.lock().unwrap().insert(
-                        id,
-                        Arc::new(AsyncMutex::new(Some(ActiveMutation {
+                    let _inflight = inflight;
+                    let mutation = match mut_future.await {
+                        Ok(mutation) => mutation,
+                        Err(error) => {
+                            if let Some(req) = owned_request {
+                                let _ = req.finish().await;
+                            }
+                            return Err(error);
+                        }
+                    };
+                    let entry = Arc::new(ActiveMutation {
+                        cancel: mut_cancel,
+                        slot: AsyncMutex::new(Some(MutationSlot {
                             mutation,
-                            cancel,
-                            _request: owned_request,
-                        }))),
-                    );
+                            owned_request,
+                        })),
+                    });
+                    let id = runtime.next_id.fetch_add(1, Ordering::Relaxed);
+                    let inserted = {
+                        let mut map = runtime.mutations.lock().unwrap();
+                        if runtime.shutdown.is_cancelled() || cancel.is_cancelled() {
+                            false
+                        } else {
+                            map.insert(id, entry.clone());
+                            true
+                        }
+                    };
+                    if !inserted {
+                        let _ = Self::finish_mutation_entry(entry).await;
+                        return Err("plugin activation is closing".into());
+                    }
+                    if let Some(streams) = req_streams {
+                        streams.record_mutation(id);
+                    }
                     Ok(json!({ "mutationId": id }))
                 }))
             }
             HostRequest::MutationNext { mutation_id } => {
+                let entry = self
+                    .mutations
+                    .lock()
+                    .unwrap()
+                    .get(&mutation_id)
+                    .cloned()
+                    .ok_or("unknown or finished mutation")?;
                 let runtime = self.clone();
                 Ok(Box::pin(async move {
-                    let slot = runtime
-                        .mutations
-                        .lock()
-                        .unwrap()
-                        .get(&mutation_id)
-                        .cloned()
-                        .ok_or("unknown or finished mutation")?;
-                    let mut guard = slot.lock().await;
-                    let Some(active) = guard.as_mut() else {
-                        return Err("mutation already finished".into());
-                    };
-                    if let Some(value) = active.mutation.recv().await {
-                        Ok(json!({ "kind": "progress", "value": value }))
-                    } else {
-                        runtime.mutations.lock().unwrap().remove(&mutation_id);
-                        let active = guard.take().expect("checked active mutation");
-                        let reply = active.mutation.result().await;
-                        if let Some(req) = active._request {
-                            let _ = req.finish().await;
+                    let mut guard = tokio::select! {
+                        _ = entry.cancel.cancelled() => {
+                            return Err("mutation was cancelled".into());
                         }
-                        Ok(json!({
-                            "kind": "finished",
-                            "reply": receipt_value(reply)?,
-                        }))
+                        _ = runtime.shutdown.cancelled() => {
+                            return Err("plugin activation is closing".into());
+                        }
+                        _ = cancel.cancelled() => {
+                            return Err("Host request was revoked".into());
+                        }
+                        guard = entry.slot.lock() => guard,
+                    };
+                    let Some(active) = guard.as_mut() else {
+                        return Err("mutation already settled".into());
+                    };
+                    let next = tokio::select! {
+                        biased;
+                        _ = entry.cancel.cancelled() => None,
+                        _ = runtime.shutdown.cancelled() => None,
+                        _ = cancel.cancelled() => {
+                            return Err("Host request was revoked".into());
+                        }
+                        item = active.mutation.recv() => item,
+                    };
+                    match next {
+                        Some(value) => Ok(json!({ "kind": "progress", "value": value })),
+                        None => {
+                            let Some(slot) = guard.take() else {
+                                return Err("mutation already settled".into());
+                            };
+                            runtime.mutations.lock().unwrap().remove(&mutation_id);
+                            let completion = slot.mutation.completion().await;
+                            if let Some(req) = slot.owned_request {
+                                let _ = req.finish().await;
+                            }
+                            completion.cleanup?;
+                            let reply = receipt_value(completion.reply)?;
+                            Ok(json!({ "kind": "finished", "reply": reply }))
+                        }
                     }
                 }))
             }
             HostRequest::MutationCancel { mutation_id } => {
-                let runtime = self.clone();
+                let entry = self.mutations.lock().unwrap().remove(&mutation_id);
                 Ok(Box::pin(async move {
-                    let Some(slot) = runtime.mutations.lock().unwrap().remove(&mutation_id) else {
-                        return Ok(Value::Null);
-                    };
-                    let mut guard = slot.lock().await;
-                    if let Some(active) = guard.take() {
-                        active.cancel.cancel();
-                        let _ = active.mutation.completion().await;
-                        if let Some(req) = active._request {
-                            let _ = req.finish().await;
-                        }
+                    if let Some(entry) = entry {
+                        let _ = Self::finish_mutation_entry(entry).await;
                     }
                     Ok(Value::Null)
                 }))
@@ -358,7 +542,7 @@ impl ActivationRuntime {
                 Ok(Box::pin(async move {
                     runtime
                         .io
-                        .fetch(url, method, headers, body, timeout_ms)
+                        .fetch(url, method, headers, body, timeout_ms, cancel)
                         .await
                 }))
             }
@@ -369,7 +553,7 @@ impl ActivationRuntime {
             } => {
                 let runtime = self.clone();
                 Ok(Box::pin(async move {
-                    runtime.io.ws_connect(url, headers, protocols).await
+                    runtime.io.ws_connect(url, headers, protocols, cancel).await
                 }))
             }
             HostRequest::WebSocketSend {
@@ -379,12 +563,14 @@ impl ActivationRuntime {
             } => {
                 let runtime = self.clone();
                 Ok(Box::pin(async move {
-                    runtime.io.ws_send(socket_id, data, binary).await
+                    runtime.io.ws_send(socket_id, data, binary, cancel).await
                 }))
             }
             HostRequest::WebSocketRecv { socket_id } => {
                 let runtime = self.clone();
-                Ok(Box::pin(async move { runtime.io.ws_recv(socket_id).await }))
+                Ok(Box::pin(async move {
+                    runtime.io.ws_recv(socket_id, cancel).await
+                }))
             }
             HostRequest::WebSocketClose {
                 socket_id,
@@ -421,14 +607,14 @@ impl ActivationRuntime {
                 Ok(Box::pin(async move {
                     runtime
                         .io
-                        .process_write(process_id, data, binary, close)
+                        .process_write(process_id, data, binary, close, cancel)
                         .await
                 }))
             }
             HostRequest::ProcessRead { process_id } => {
                 let runtime = self.clone();
                 Ok(Box::pin(async move {
-                    runtime.io.process_read(process_id).await
+                    runtime.io.process_read(process_id, cancel).await
                 }))
             }
             HostRequest::ProcessKill { process_id } => {
@@ -438,7 +624,7 @@ impl ActivationRuntime {
                 }))
             }
             other => {
-                if let Some(ctx) = request_context {
+                if let Some((ctx, _)) = request_context {
                     Ok(ctx.request(other))
                 } else {
                     self.handle_instance_only_operation(other)
@@ -454,21 +640,27 @@ impl ActivationRuntime {
         match operation {
             HostRequest::StateRead { key } => {
                 let store = self.state.clone()?;
+                let guard = self.track_inflight()?;
                 Ok(Box::pin(async move {
+                    let _guard = guard;
                     let record = store.read(key).await.map_err(|e| e.to_string())?;
                     serde_json::to_value(record).map_err(|e| e.to_string())
                 }))
             }
             HostRequest::StateScan { query } => {
                 let store = self.state.clone()?;
+                let guard = self.track_inflight()?;
                 Ok(Box::pin(async move {
+                    let _guard = guard;
                     let page = store.scan(query).await.map_err(|e| e.to_string())?;
                     serde_json::to_value(page).map_err(|e| e.to_string())
                 }))
             }
             HostRequest::StateWrite { mutations } => {
                 let store = self.state.clone()?;
+                let guard = self.track_inflight()?;
                 Ok(Box::pin(async move {
+                    let _guard = guard;
                     let records = store.batch(mutations).await.map_err(|e| e.to_string())?;
                     serde_json::to_value(records).map_err(|e| e.to_string())
                 }))
@@ -483,9 +675,10 @@ impl ActivationRuntime {
                 if !attachments.is_empty() {
                     return Err("instance host calls do not have request attachments".into());
                 }
-                let (req, _) = self.new_instance_request()?;
+                let (req, _, guard) = self.new_instance_request()?;
                 let fut = req.call(&import, provider, method, input, Attachments::default())?;
                 Ok(Box::pin(async move {
+                    let _guard = guard;
                     let res = fut.await;
                     let _ = req.finish().await;
                     res
@@ -503,7 +696,7 @@ impl ActivationRuntime {
                 if !attachments.is_empty() {
                     return Err("instance host calls do not have request attachments".into());
                 }
-                let (req, _) = self.new_instance_request()?;
+                let (req, _, guard) = self.new_instance_request()?;
                 let fut = req.mutate(
                     &import,
                     provider,
@@ -514,24 +707,27 @@ impl ActivationRuntime {
                     Attachments::default(),
                 )?;
                 Ok(Box::pin(async move {
+                    let _guard = guard;
                     let reply = fut.await;
                     let _ = req.finish().await;
                     receipt_value(reply?)
                 }))
             }
             HostRequest::LookupIntent { operation_id } => {
-                let (req, _) = self.new_instance_request()?;
+                let (req, _, guard) = self.new_instance_request()?;
                 let fut = req.lookup_intent(operation_id)?;
                 Ok(Box::pin(async move {
+                    let _guard = guard;
                     let res = fut.await;
                     let _ = req.finish().await;
                     serde_json::to_value(res?).map_err(|e| e.to_string())
                 }))
             }
             HostRequest::Recover { reference } => {
-                let (req, _) = self.new_instance_request()?;
+                let (req, _, guard) = self.new_instance_request()?;
                 let fut = req.recover(reference.clone())?;
                 Ok(Box::pin(async move {
+                    let _guard = guard;
                     let res = fut.await;
                     let _ = req.finish().await;
                     let reply =
@@ -562,15 +758,8 @@ impl ActivationRuntime {
             .drain()
             .map(|(_, s)| s)
             .collect();
-        for slot in subs {
-            let mut guard = slot.lock().await;
-            if let Some(mut active) = guard.take() {
-                active.subscription.cancel();
-                let _ = active.subscription.completion().await;
-                if let Some(req) = active._request {
-                    let _ = req.finish().await;
-                }
-            }
+        for entry in subs {
+            let _ = Self::finish_subscription_entry(entry).await;
         }
 
         let muts: Vec<_> = self
@@ -580,18 +769,19 @@ impl ActivationRuntime {
             .drain()
             .map(|(_, m)| m)
             .collect();
-        for slot in muts {
-            let mut guard = slot.lock().await;
-            if let Some(active) = guard.take() {
-                active.cancel.cancel();
-                let _ = active.mutation.completion().await;
-                if let Some(req) = active._request {
-                    let _ = req.finish().await;
-                }
-            }
+        for entry in muts {
+            let _ = Self::finish_mutation_entry(entry).await;
         }
 
         self.io.close_all().await;
+
+        while self.inflight.load(Ordering::Acquire) > 0 {
+            let notified = self.inflight_zero.notified();
+            if self.inflight.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -693,7 +883,8 @@ impl backend::Module for Module {
         let owner = self.owner.lock().unwrap().take();
         Box::pin(async move {
             if let Some(runtime) = runtime {
-                runtime.shutdown.cancel();
+                // Keep the activation host handle and I/O live during the bounded
+                // JS close() hook so plugins can perform graceful remote teardown.
                 let _ = tokio::time::timeout(
                     Duration::from_secs(5),
                     module.call_optional(vec!["close".into()], vec![]),
@@ -730,22 +921,25 @@ impl Handler for Service {
             .map_err(|error| HandlerError::Unknown {
                 diagnostic: error.to_string(),
             })?;
+            let streams = Arc::new(RequestStreams::default());
             let request = Arc::new(Request {
                 context,
-                runtime,
+                runtime: runtime.clone(),
+                streams: streams.clone(),
                 completion: Mutex::new(None),
             });
-            let value = callbacks
+            let result = callbacks
                 .call_with_context(&method, vec![input, observation], request.clone())
-                .await
-                .map_err(|error| match error {
-                    maka_js_runtime::plugin::Error::Rejected { diagnostic } => {
-                        HandlerError::Returned { diagnostic }
-                    }
-                    maka_js_runtime::plugin::Error::Unavailable { diagnostic } => {
-                        HandlerError::Unknown { diagnostic }
-                    }
-                })?;
+                .await;
+            runtime.cleanup_request_streams(&streams).await;
+            let value = result.map_err(|error| match error {
+                maka_js_runtime::plugin::Error::Rejected { diagnostic } => {
+                    HandlerError::Returned { diagnostic }
+                }
+                maka_js_runtime::plugin::Error::Unavailable { diagnostic } => {
+                    HandlerError::Unknown { diagnostic }
+                }
+            })?;
             let completion = request
                 .completion
                 .lock()
@@ -767,6 +961,7 @@ impl Handler for Service {
 struct Request {
     context: Context,
     runtime: Arc<ActivationRuntime>,
+    streams: Arc<RequestStreams>,
     completion: Mutex<Option<(Value, StateChange)>>,
 }
 impl maka_js_runtime::plugin::RequestBridge for Request {
@@ -791,7 +986,7 @@ impl maka_js_runtime::plugin::RequestBridge for Request {
                 }
                 operation => self
                     .runtime
-                    .handle_shared_operation(operation, Some(&self.context)),
+                    .handle_shared_operation(operation, Some((&self.context, &self.streams))),
             }
         })();
         Box::pin(async move {
@@ -803,6 +998,6 @@ impl maka_js_runtime::plugin::RequestBridge for Request {
     }
 }
 
-fn message(error: impl ToString) -> String {
+fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
 }

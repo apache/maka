@@ -256,3 +256,110 @@ async fn shared_worker_isolates_panics_and_releases_contexts_on_actual_completio
         vm.shutdown().await;
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn shared_vm_module_close_cancels_own_timers_and_isolates_unhandled_rejections() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let vm = Vm::scoped(Limits::default()).unwrap();
+        let mod_a = vm
+            .load(
+                "mod-a.mjs".into(),
+                r#"
+                globalThis.__aTicks = 0;
+                globalThis.__bTicks = 0;
+                export const service = {
+                    startTimer() {
+                        setInterval(() => {
+                            globalThis.__aTicks += 1;
+                        }, 15);
+                        return globalThis.__aTicks;
+                    },
+                    triggerUnhandledRejection() {
+                        Promise.reject(new Error('background boom'));
+                        setTimeout(async () => {
+                            throw new Error('async timer boom');
+                        }, 5);
+                        return 'triggered';
+                    },
+                    ticks() {
+                        return globalThis.__aTicks;
+                    },
+                };
+                "#
+                .into(),
+            )
+            .unwrap();
+        let mod_b = vm
+            .load(
+                "mod-b.mjs".into(),
+                r#"
+                export const service = {
+                    startTimer() {
+                        setInterval(() => {
+                            globalThis.__bTicks += 1;
+                        }, 15);
+                        return 'ok';
+                    },
+                    ping() {
+                        return { a: globalThis.__aTicks, b: globalThis.__bTicks };
+                    },
+                };
+                "#
+                .into(),
+            )
+            .unwrap();
+
+        let a = mod_a
+            .capture(
+                vec!["service".into()],
+                vec![
+                    "startTimer".into(),
+                    "triggerUnhandledRejection".into(),
+                    "ticks".into(),
+                ],
+            )
+            .await
+            .unwrap();
+        let b = mod_b
+            .capture(
+                vec!["service".into()],
+                vec!["startTimer".into(), "ping".into()],
+            )
+            .await
+            .unwrap();
+
+        a.call("startTimer", vec![]).await.unwrap();
+        b.call("startTimer", vec![]).await.unwrap();
+        a.call("triggerUnhandledRejection", vec![]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        assert!(
+            !vm.is_terminated(),
+            "unhandled rejection must not kill shared VM"
+        );
+        let before = b.call("ping", vec![]).await.unwrap();
+        assert!(before["a"].as_u64().unwrap() >= 1);
+        assert!(before["b"].as_u64().unwrap() >= 1);
+
+        // Closing module A stops A's interval without affecting B's interval.
+        mod_a.close().await.unwrap();
+        let after_close_a = b.call("ping", vec![]).await.unwrap()["a"].as_u64().unwrap();
+        let after_close_b = b.call("ping", vec![]).await.unwrap()["b"].as_u64().unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let later = b.call("ping", vec![]).await.unwrap();
+        assert_eq!(
+            later["a"].as_u64().unwrap(),
+            after_close_a,
+            "module A interval must stop after module A closes"
+        );
+        assert!(
+            later["b"].as_u64().unwrap() > after_close_b,
+            "module B interval must stay alive after module A closes"
+        );
+
+        mod_b.close().await.unwrap();
+        vm.shutdown().await;
+    })
+    .await
+    .unwrap();
+}

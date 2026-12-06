@@ -38,14 +38,9 @@ impl Context {
                 }) as BoxFuture<'static, Result<Value>>)
             }
             HostRequest::StateWrite { mutations } => {
-                let store = self.state.clone()?;
-                if self.scope.cancellation.is_cancelled() {
-                    return Err("Host request was revoked".into());
-                }
+                let result = self.state_write(mutations)?;
                 Ok(Box::pin(async move {
-                    use maka_plugin_core::storage::Store as _;
-                    let records = store.batch(mutations).await.map_err(|e| e.to_string())?;
-                    serde_json::to_value(records).map_err(|e| e.to_string())
+                    serde_json::to_value(result.await?).map_err(|error| error.to_string())
                 }) as BoxFuture<'static, Result<Value>>)
             }
             HostRequest::CompleteState { .. } => {

@@ -326,7 +326,7 @@ export function createPluginSettings(
           const targets: Target[] = [];
           if (localProvider) {
             for (const exp of localProvider.exports) {
-              if (exp.contract === imp.contract) {
+              if (exp.contract === imp.contract && exp.version === imp.version) {
                 targets.push({ kind: 'instance', path: [localProvider.name], export: exp.name });
               }
             }
@@ -438,36 +438,50 @@ export function createPluginSettings(
               }
 
               const toolProviderExports = hostExports.filter(
-                (exp) => exp.contract === 'maka.agent.ToolProvider',
+                (exp) => exp.contract === 'maka.agent.ToolProvider' && exp.version === 1,
               );
-              if (
-                hostName &&
-                toolProviderExports.length > 0 &&
-                current.instances.some((item) => item.path.length === 1 && item.path[0] === 'agent')
-              ) {
-                const agentProviders = await host.query('management', 'bindingCandidates', {
+              const agentInstance = current.instances.find(
+                (item) => item.path.length === 1 && item.path[0] === 'agent',
+              );
+              if (hostName && toolProviderExports.length > 0 && agentInstance) {
+                const agentSettings = await host.query('management', 'packageSettings', {
                   source,
-                  consumer: { kind: 'root', name: 'agent' },
-                  import: 'toolProviders',
-                  includePackages: false,
+                  package: agentInstance.package,
+                  usePackage: 'host',
+                  path: [],
+                  changes: [],
                 });
-                const nextTargets: Target[] = [...agentProviders.current];
-                for (const exp of toolProviderExports) {
-                  const target: Target = {
-                    kind: 'instance',
-                    path: [hostName],
-                    export: exp.name,
-                  };
-                  if (!nextTargets.some((existing) => same(existing, target))) {
-                    nextTargets.push(target);
+                const supportsToolProviders = agentSettings.imports.some(
+                  (imp) =>
+                    imp.name === 'toolProviders' &&
+                    imp.contract === 'maka.agent.ToolProvider' &&
+                    imp.version === 1,
+                );
+                if (supportsToolProviders) {
+                  const agentProviders = await host.query('management', 'bindingCandidates', {
+                    source,
+                    consumer: { kind: 'root', name: 'agent' },
+                    import: 'toolProviders',
+                    includePackages: false,
+                  });
+                  const nextTargets: Target[] = [...agentProviders.current];
+                  for (const exp of toolProviderExports) {
+                    const target: Target = {
+                      kind: 'instance',
+                      path: [hostName],
+                      export: exp.name,
+                    };
+                    if (!nextTargets.some((existing) => same(existing, target))) {
+                      nextTargets.push(target);
+                    }
                   }
+                  edits.push({
+                    kind: 'update',
+                    name: 'agent',
+                    configuration: {},
+                    bindings: { toolProviders: nextTargets },
+                  });
                 }
-                edits.push({
-                  kind: 'update',
-                  name: 'agent',
-                  configuration: {},
-                  bindings: { toolProviders: nextTargets },
-                });
               }
 
               const inserted = await operations.mutate('management', 'editComposition', {
@@ -654,9 +668,43 @@ export function createPluginSettings(
         return;
       return operations.run(async () => {
         if (!current(request)) return;
+        let expectedRevision = request.revision;
+        const all = inventory()?.instances ?? [];
+        if (instance.path.length === 1) {
+          const name = instance.path[0];
+          const prerequisite = !next
+            ? all.find(
+                (item) =>
+                  item.path.length === 1 &&
+                  item.path[0] === name + '-ui' &&
+                  item.package.id === instance.package.id &&
+                  !item.disabled,
+              )
+            : name.endsWith('-ui')
+              ? all.find(
+                  (item) =>
+                    item.path.length === 1 &&
+                    item.path[0] === name.slice(0, -3) &&
+                    item.package.id === instance.package.id &&
+                    item.disabled,
+                )
+              : undefined;
+          if (prerequisite) {
+            const first = await operations.mutate('management', 'setEnabled', {
+              expectedRevision,
+              instance: prerequisite.instance,
+              enabled: next,
+            });
+            if (first.status !== 'committed') {
+              await settle(first);
+              return;
+            }
+            expectedRevision = first.value.revision;
+          }
+        }
         await settle(
           await operations.mutate('management', 'setEnabled', {
-            expectedRevision: request.revision,
+            expectedRevision,
             instance: instance.instance,
             enabled: next,
           }),

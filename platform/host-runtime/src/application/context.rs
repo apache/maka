@@ -103,6 +103,20 @@ impl Context {
             Box::pin(async move { store.scan(query).await.map_err(|error| error.to_string()) })
         })
     }
+    pub fn state_write(
+        &self,
+        mutations: Vec<StateMutation>,
+    ) -> Result<BoxFuture<'static, Result<Vec<Record>>>> {
+        self.state_query(move |store| {
+            Box::pin(async move {
+                use maka_plugin_core::storage::Store as _;
+                store
+                    .batch(mutations)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        })
+    }
     /// Pure preparation only. The original durable dispatch owns final validation
     /// and the atomic data/receipt commit after the handler actually returns.
     pub fn prepare_state(&self, mutations: Vec<StateMutation>) -> Result<StateChange> {
@@ -314,6 +328,7 @@ impl Context {
             recovery,
             CallResources::default(),
             Some(Box::new(local_input)),
+            self.scope.clone(),
         )?
         .await
     }
@@ -340,7 +355,42 @@ impl Context {
             recovery,
             attachments.into(),
             None,
+            self.scope.clone(),
         )
+    }
+
+    /// Like `begin_mutation`, with a child cancellation token so callers can cancel
+    /// this mutation without cancelling the enclosing request Scope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_mutation_with_cancel(
+        &self,
+        import: &str,
+        provider: usize,
+        method: String,
+        input: Value,
+        operation: Uuid,
+        recovery: Value,
+        attachments: impl Into<CallResources>,
+    ) -> Result<(
+        tokio_util::sync::CancellationToken,
+        BoxFuture<'static, Result<Mutation>>,
+    )> {
+        let scope = self
+            .scope
+            .with_child_cancellation()
+            .map_err(|error| error.to_string())?;
+        let cancel = scope.cancellation.clone();
+        let future = self.begin_mutation_binding(
+            self.import_binding(import, provider)?,
+            method,
+            input,
+            operation,
+            recovery,
+            attachments.into(),
+            None,
+            scope,
+        )?;
+        Ok((cancel, future))
     }
     /// Mutate an imported service or own export with the original operation receipt.
     pub fn mutate_target(
@@ -374,6 +424,7 @@ impl Context {
             recovery,
             attachments.into(),
             None,
+            self.scope.clone(),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -386,6 +437,7 @@ impl Context {
         recovery: Value,
         attachments: CallResources,
         local_input: Option<LocalInput>,
+        scope: Scope,
     ) -> Result<BoxFuture<'static, Result<Mutation>>> {
         let (reply, result) = oneshot::channel();
         self.enqueue_binding(
@@ -393,7 +445,7 @@ impl Context {
             method,
             input,
             attachments,
-            self.scope.clone(),
+            scope,
             CallKind::PendingMutation {
                 operation,
                 recovery,

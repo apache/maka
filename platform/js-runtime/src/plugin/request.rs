@@ -78,6 +78,8 @@ pub(super) struct Factory(pub v8::Global<v8::Function>);
 
 struct Timers {
     stop: CancellationToken,
+    current_module: u64,
+    modules: HashMap<u64, CancellationToken>,
     active: HashMap<u32, CancellationToken>,
 }
 
@@ -103,14 +105,48 @@ async fn op_maka_request(
     Json::encode(&output)
 }
 
+#[op2(fast)]
+fn op_maka_plugin_current_module(state: &OpState) -> f64 {
+    state
+        .try_borrow::<Timers>()
+        .map_or(0.0, |timers| timers.current_module as f64)
+}
+
+#[op2(fast)]
+fn op_maka_plugin_set_module(state: &mut OpState, module_id: f64) {
+    if let Some(timers) = state.try_borrow_mut::<Timers>() {
+        timers.current_module = if module_id.is_finite() && module_id > 0.0 {
+            module_id as u64
+        } else {
+            0
+        };
+    }
+}
+
 #[op2]
-async fn op_maka_plugin_timer(state: Rc<RefCell<OpState>>, id: u32, millis: f64) -> bool {
+async fn op_maka_plugin_timer(
+    state: Rc<RefCell<OpState>>,
+    id: u32,
+    millis: f64,
+    module_id: f64,
+) -> bool {
     let token = {
         let mut state = state.borrow_mut();
         let Some(timers) = state.try_borrow_mut::<Timers>() else {
             return false;
         };
-        let token = timers.stop.child_token();
+        let parent = if module_id.is_finite() && module_id > 0.0 {
+            let Some(mod_token) = timers.modules.get(&(module_id as u64)) else {
+                return false;
+            };
+            mod_token
+        } else {
+            &timers.stop
+        };
+        if parent.is_cancelled() {
+            return false;
+        }
+        let token = parent.child_token();
         timers.active.insert(id, token.clone());
         token
     };
@@ -158,6 +194,8 @@ deno_core::extension!(
     maka_requests,
     ops = [
         op_maka_request,
+        op_maka_plugin_current_module,
+        op_maka_plugin_set_module,
         op_maka_plugin_timer,
         op_maka_plugin_clear_timer,
         op_maka_plugin_console,
@@ -165,39 +203,97 @@ deno_core::extension!(
     ]
 );
 
+pub(super) fn register_module(runtime: &mut JsRuntime, id: u64) {
+    let state = runtime.op_state();
+    let mut state = state.borrow_mut();
+    if let Some(timers) = state.try_borrow_mut::<Timers>() {
+        let token = timers.stop.child_token();
+        timers.modules.insert(id, token);
+    }
+}
+
+pub(super) fn set_current_module(runtime: &mut JsRuntime, id: u64) -> u64 {
+    let state = runtime.op_state();
+    let mut state = state.borrow_mut();
+    if let Some(timers) = state.try_borrow_mut::<Timers>() {
+        std::mem::replace(&mut timers.current_module, id)
+    } else {
+        0
+    }
+}
+
+pub(super) fn close_module(runtime: &mut JsRuntime, id: u64) {
+    let state = runtime.op_state();
+    let mut state = state.borrow_mut();
+    if let Some(timers) = state.try_borrow_mut::<Timers>()
+        && let Some(token) = timers.modules.remove(&id)
+    {
+        token.cancel();
+    }
+}
+
 pub(super) fn initialize(runtime: &mut JsRuntime, stop: CancellationToken) -> Result<()> {
     let factory = runtime
         .execute_script(
             "maka-request-factory",
             r#"
-        ((ops, freeze) => {
+        ((core, ops, freeze) => {
             const {
                 op_maka_request: invoke,
+                op_maka_plugin_current_module: currentModuleOp,
+                op_maka_plugin_set_module: setModuleOp,
                 op_maka_plugin_timer: startTimer,
                 op_maka_plugin_clear_timer: clearTimerOp,
                 op_maka_plugin_console: logOp,
                 op_maka_plugin_random_uuid: randomUuidOp,
             } = ops;
 
+            const logErr = (err) => {
+                logOp('error', err && err.stack ? String(err.stack) : String(err));
+            };
+
+            // Keep background unhandled rejections from tearing down sibling
+            // plugins sharing a Realm::Shared VM.
+            if (typeof core.setUnhandledPromiseRejectionHandler === 'function') {
+                core.setUnhandledPromiseRejectionHandler((_promise, reason) => {
+                    logErr(reason);
+                    return true;
+                });
+            }
+
             let nextTimerId = 1;
             const timers = new Map();
+            const runTimer = (ownerModule, fn, args) => {
+                const prev = currentModuleOp();
+                setModuleOp(ownerModule);
+                try {
+                    const out = fn(...args);
+                    if (out && typeof out.then === 'function') {
+                        Promise.resolve(out).catch(logErr);
+                    }
+                } catch (err) {
+                    logErr(err);
+                } finally {
+                    setModuleOp(prev);
+                }
+            };
             const scheduleOnce = (fn, ms, args) => {
                 if (typeof fn !== 'function') throw new TypeError('timer callback must be a function');
+                const ownerModule = currentModuleOp();
                 const id = nextTimerId++;
                 const entry = { cancelled: false };
                 timers.set(id, entry);
-                startTimer(id, Number(ms) || 0).then((fired) => {
+                startTimer(id, Number(ms) || 0, ownerModule).then((fired) => {
                     timers.delete(id);
                     if (fired && !entry.cancelled) {
-                        try { fn(...args); } catch (err) {
-                            logOp('error', err && err.stack ? String(err.stack) : String(err));
-                        }
+                        runTimer(ownerModule, fn, args);
                     }
                 });
                 return id;
             };
             const scheduleInterval = (fn, ms, args) => {
                 if (typeof fn !== 'function') throw new TypeError('timer callback must be a function');
+                const ownerModule = currentModuleOp();
                 const id = nextTimerId++;
                 const entry = { cancelled: false, opId: id };
                 timers.set(id, entry);
@@ -205,14 +301,12 @@ pub(super) fn initialize(runtime: &mut JsRuntime, stop: CancellationToken) -> Re
                 const tick = () => {
                     const opId = nextTimerId++;
                     entry.opId = opId;
-                    startTimer(opId, delay).then((fired) => {
+                    startTimer(opId, delay, ownerModule).then((fired) => {
                         if (!fired || entry.cancelled) {
                             timers.delete(id);
                             return;
                         }
-                        try { fn(...args); } catch (err) {
-                            logOp('error', err && err.stack ? String(err.stack) : String(err));
-                        }
+                        runTimer(ownerModule, fn, args);
                         if (!entry.cancelled) tick();
                     });
                 };
@@ -252,7 +346,7 @@ pub(super) fn initialize(runtime: &mut JsRuntime, stop: CancellationToken) -> Re
             return (native) => freeze({
                 invoke: (input) => invoke(native, input),
             });
-        })(Deno.core.ops, Object.freeze)
+        })(Deno.core, Deno.core.ops, Object.freeze)
     "#,
         )
         .map_err(failed)?;
@@ -267,6 +361,8 @@ pub(super) fn initialize(runtime: &mut JsRuntime, stop: CancellationToken) -> Re
     state.put(Factory(factory));
     state.put(Timers {
         stop,
+        current_module: 0,
+        modules: HashMap::new(),
         active: HashMap::new(),
     });
     Ok(())

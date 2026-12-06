@@ -297,6 +297,11 @@ impl Declarations {
     pub(crate) fn as_catalog(&self) -> &ToolCatalog {
         &self.0
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_catalog(catalog: ToolCatalog) -> Self {
+        Self(catalog)
+    }
 }
 
 struct PreparedServiceTool {

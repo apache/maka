@@ -6030,11 +6030,13 @@ export interface PackageSettingsPage {
 export interface ManagedImport {
   name: string;
   contract: string;
+  version: number;
   cardinality: Cardinality;
 }
 export interface ManagedExport {
   name: string;
   contract: string;
+  version: number;
 }
 export interface CompositionEdit {
   expectedRevision: number;

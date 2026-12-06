@@ -185,10 +185,19 @@ async fn js_host_plugin_composition_admission_background_lifecycle_streaming_and
     tokio::time::timeout(Duration::from_secs(25), async {
         let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = http_listener.local_addr().unwrap();
+        let close_http_seen = Arc::new(AtomicUsize::new(0));
+        let close_http_seen_task = close_http_seen.clone();
         tokio::spawn(async move {
-            if let Ok((mut sock, _)) = http_listener.accept().await {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = http_listener.accept().await else {
+                    break;
+                };
                 let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /goodbye") {
+                    close_http_seen_task.fetch_add(1, Ordering::SeqCst);
+                }
                 let body = r#"{"ok":true,"from":"http"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -281,6 +290,12 @@ async fn js_host_plugin_composition_admission_background_lifecycle_streaming_and
             export async function close() {{
                 closed = true;
                 if (timer !== null) clearTimeout(timer);
+                if (hostRef !== null) {{
+                    await hostRef.invoke({{
+                        operation: 'fetch',
+                        url: '{close_url}',
+                    }});
+                }}
             }}
 
             export const service = {{
@@ -378,7 +393,8 @@ async fn js_host_plugin_composition_admission_background_lifecycle_streaming_and
                 }},
             }};
             "#,
-            contract = serde_json::to_string(&plugin_contract()).unwrap()
+            contract = serde_json::to_string(&plugin_contract()).unwrap(),
+            close_url = format!("http://{http_addr}/goodbye"),
         );
 
         let plugin_pkg = make_package(
@@ -648,6 +664,11 @@ async fn js_host_plugin_composition_admission_background_lifecycle_streaming_and
         drop(client);
         stop.cancel();
         server.await.unwrap().unwrap();
+        assert_eq!(
+            close_http_seen.load(Ordering::SeqCst),
+            1,
+            "JS close() hook must still be able to use host.invoke I/O before forced teardown"
+        );
         store.drain().await;
     })
     .await
@@ -1006,7 +1027,7 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
                     "consumer": [gateway_key],
                     "import": "management",
                     "grant": {
-                        "methods": ["read", "instances", "installSource", "packageSettings", "bindingCandidates", "editComposition"],
+                        "methods": ["read", "instances", "installSource", "packageSettings", "bindingCandidates", "editComposition", "setEnabled"],
                         "recovery": false
                     }
                 },
@@ -1244,8 +1265,8 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
         .await;
         assert_eq!(host_settings["imports"].as_array().unwrap().len(), 1);
         let host_exports = host_settings["exports"].as_array().unwrap();
-        assert!(host_exports.iter().any(|e| e["name"] == "tools" && e["contract"] == "maka.agent.ToolProvider"));
-        assert!(host_exports.iter().any(|e| e["name"] == "service" && e["contract"] == "test.Community"));
+        assert!(host_exports.iter().any(|e| e["name"] == "tools" && e["contract"] == "maka.agent.ToolProvider" && e["version"] == 1));
+        assert!(host_exports.iter().any(|e| e["name"] == "service" && e["contract"] == "test.Community" && e["version"] == 1));
 
         // UI packageSettings returns UI entry imports (previously omitted).
         let ui_settings = call_query(
@@ -1262,8 +1283,8 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
         )
         .await;
         let ui_imports = ui_settings["imports"].as_array().unwrap();
-        assert!(ui_imports.iter().any(|i| i["name"] == "own" && i["contract"] == "test.Community"));
-        assert!(ui_imports.iter().any(|i| i["name"] == "backend" && i["contract"] == "test.Backend"));
+        assert!(ui_imports.iter().any(|i| i["name"] == "own" && i["contract"] == "test.Community" && i["version"] == 1));
+        assert!(ui_imports.iter().any(|i| i["name"] == "backend" && i["contract"] == "test.Backend" && i["version"] == 1));
 
         // bindingCandidates supports PackageUse::Ui.
         let ui_backend_candidates = call_query(
@@ -1347,6 +1368,566 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
             probe_res["called"]["content"]["ping"]["echo"],
             json!({"tool": "DemoArtifact", "session": "sess-1"})
         );
+
+        // Disabling community-demo-ui then community-demo must succeed even while
+        // agent.toolProviders keeps its wiring to community-demo, and re-enabling restores it.
+        let mut all_instances = Vec::new();
+        let first_page = call_query(&client, "management", "instances", json!({"kind": "start"})).await;
+        let inst_source = first_page["source"].clone();
+        all_instances.extend(first_page["instances"].as_array().unwrap().iter().cloned());
+        let mut after = first_page["next"].clone();
+        while !after.is_null() {
+            let next_page = call_query(
+                &client,
+                "management",
+                "instances",
+                json!({"kind": "continue", "source": inst_source, "after": after}),
+            )
+            .await;
+            all_instances.extend(next_page["instances"].as_array().unwrap().iter().cloned());
+            after = next_page["next"].clone();
+        }
+        let ui_id = all_instances
+            .iter()
+            .find(|i| i["path"] == json!(["community-demo-ui"]))
+            .unwrap()["instance"]
+            .clone();
+        let host_id = all_instances
+            .iter()
+            .find(|i| i["path"] == json!(["community-demo"]))
+            .unwrap()["instance"]
+            .clone();
+        let rev2 = edited["value"]["revision"].as_u64().unwrap();
+        let disabled_ui = call_mutation(
+            &client,
+            "management",
+            "setEnabled",
+            json!({"expectedRevision": rev2, "instance": ui_id, "enabled": false}),
+        )
+        .await;
+        assert_eq!(disabled_ui["status"], json!("committed"));
+        let rev3 = disabled_ui["value"]["revision"].as_u64().unwrap();
+        let disabled_host = call_mutation(
+            &client,
+            "management",
+            "setEnabled",
+            json!({"expectedRevision": rev3, "instance": host_id, "enabled": false}),
+        )
+        .await;
+        assert_eq!(disabled_host["status"], json!("committed"));
+        let rev4 = disabled_host["value"]["revision"].as_u64().unwrap();
+        let reenabled_host = call_mutation(
+            &client,
+            "management",
+            "setEnabled",
+            json!({"expectedRevision": rev4, "instance": host_id, "enabled": true}),
+        )
+        .await;
+        assert_eq!(reenabled_host["status"], json!("committed"));
+        client.refresh().await.unwrap();
+        let restored = call_query(
+            &client,
+            "agent",
+            "runProviderTool",
+            json!({"name": "DemoArtifact", "arguments": {"title": "after-reenable"}}),
+        )
+        .await;
+        assert_eq!(
+            restored["called"]["content"]["args"],
+            json!({"title": "after-reenable"})
+        );
+
+        drop(client);
+        stop.cancel();
+        server.await.unwrap().unwrap();
+        store.drain().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_receipt_recovery_grant()
+ {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let slow_contract = Contract {
+            name: "test.SlowBackend".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([
+                    ("stalledStream".into(), method(MethodMode::Subscription)),
+                    ("mutateOnce".into(), method(MethodMode::Mutation)),
+                ]),
+            },
+        };
+        let plugin_contract = Contract {
+            name: "test.HardeningPlugin".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([
+                    ("killNoisyProcess".into(), method(MethodMode::Query)),
+                    ("closeBlockedStream".into(), method(MethodMode::Query)),
+                    ("leakRequestStream".into(), method(MethodMode::Query)),
+                ]),
+            },
+        };
+        let receipts_contract = maka_plugin_core::operation::receipt_reader_contract();
+
+        let slow_pkg = make_package(
+            "test.slow",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.slow.native".into(),
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        "slow".into(),
+                        Export {
+                            contract: slow_contract.clone(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                ui: None,
+                composition: None,
+            },
+            vec![],
+        );
+
+        let receipts_pkg = make_package(
+            "test.receipts",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: maka_host_runtime::application::operations::RECEIPT_READER.into(),
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        "Receipts".into(),
+                        Export {
+                            contract: receipts_contract.clone(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                ui: None,
+                composition: None,
+            },
+            vec![],
+        );
+
+        let js_source = format!(
+            r#"
+            const CONTRACT = {contract};
+            export async function activate() {{
+                return {{ plugin: {{ contract: CONTRACT, service: ['service'] }} }};
+            }}
+            export const service = {{
+                async killNoisyProcess(input, _obs, context) {{
+                    const {{ processId }} = await context.invoke({{
+                        operation: 'processSpawn',
+                        command: input.cmd,
+                        args: input.args,
+                    }});
+                    // Give the child time to fill stdout beyond the bounded 64-item channel.
+                    await new Promise((r) => setTimeout(r, 80));
+                    await context.invoke({{ operation: 'processKill', processId }});
+                    return {{ killed: true }};
+                }},
+                async closeBlockedStream(_input, _obs, context) {{
+                    const {{ subscriptionId }} = await context.invoke({{
+                        operation: 'subscribe',
+                        import: 'slow',
+                        method: 'stalledStream',
+                        input: null,
+                    }});
+                    const nextPromise = context.invoke({{
+                        operation: 'subscriptionNext',
+                        subscriptionId,
+                    }});
+                    await new Promise((r) => setTimeout(r, 40));
+                    await context.invoke({{
+                        operation: 'subscriptionClose',
+                        subscriptionId,
+                    }});
+                    const step = await nextPromise;
+                    return {{ done: step.done }};
+                }},
+                async leakRequestStream(_input, _obs, context) {{
+                    await context.invoke({{
+                        operation: 'subscribe',
+                        import: 'slow',
+                        method: 'stalledStream',
+                        input: null,
+                    }});
+                    return {{ leaked: true }};
+                }},
+            }};
+            "#,
+            contract = serde_json::to_string(&plugin_contract).unwrap()
+        );
+        let plugin_pkg = make_package(
+            "test.hardening.plugin",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::JavaScript {
+                        module: "host.mjs".into(),
+                        realm: Realm::Dedicated,
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::from([(
+                        "slow".into(),
+                        Import {
+                            contract: slow_contract.clone(),
+                            cardinality: Cardinality::One,
+                        },
+                    )]),
+                    exports: BTreeMap::from([(
+                        "plugin".into(),
+                        Export {
+                            contract: plugin_contract.clone(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                ui: None,
+                composition: None,
+            },
+            vec![("host.mjs", &js_source)],
+        );
+
+        let gateway_pkg = make_package(
+            "test.hardening.gateway",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.gateway.native".into(),
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::from([
+                        (
+                            "plugin".into(),
+                            Import {
+                                contract: plugin_contract.clone(),
+                                cardinality: Cardinality::One,
+                            },
+                        ),
+                        (
+                            "slow".into(),
+                            Import {
+                                contract: slow_contract.clone(),
+                                cardinality: Cardinality::One,
+                            },
+                        ),
+                        (
+                            "receipts".into(),
+                            Import {
+                                contract: receipts_contract,
+                                cardinality: Cardinality::One,
+                            },
+                        ),
+                    ]),
+                    exports: BTreeMap::from([(
+                        "gateway".into(),
+                        Export {
+                            contract: gateway_contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                ui: None,
+                composition: None,
+            },
+            vec![],
+        );
+
+        struct SlowHandler;
+        impl Handler for SlowHandler {
+            fn call(
+                &self,
+                method: String,
+                _input: Value,
+                context: maka_host_runtime::application::Context,
+            ) -> futures_util::future::BoxFuture<'static, maka_host_runtime::application::HandlerResult>
+            {
+                Box::pin(async move {
+                    match method.as_str() {
+                        "stalledStream" => {
+                            context.scope().cancellation.cancelled().await;
+                            Ok(HandlerValue::Json(Value::Null))
+                        }
+                        "mutateOnce" => Ok(HandlerValue::Json(json!({"mutated": true}))),
+                        other => Err(maka_host_runtime::application::HandlerError::Returned {
+                            diagnostic: format!("unexpected method: {other}"),
+                        }),
+                    }
+                })
+            }
+        }
+
+        let mut native = NativeRegistry::default();
+        let slow_contract_clone = slow_contract.clone();
+        native
+            .insert(
+                "test.slow.native".into(),
+                Arc::new(move |_, _| {
+                    let slow_contract_clone = slow_contract_clone.clone();
+                    Box::pin(async move {
+                        NativeActivation {
+                            exports: Ok(BTreeMap::from([(
+                                "slow".into(),
+                                Published {
+                                    contract: slow_contract_clone,
+                                    value: Arc::new(SlowHandler) as Arc<dyn Handler>,
+                                },
+                            )])),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+        native
+            .insert(
+                "test.gateway.native".into(),
+                Arc::new(|_, _| {
+                    Box::pin(async {
+                        NativeActivation {
+                            exports: Ok(BTreeMap::from([(
+                                "gateway".into(),
+                                Published {
+                                    contract: gateway_contract(),
+                                    value: Arc::new(EmptyHandler) as Arc<dyn Handler>,
+                                },
+                            )])),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+        let gateway_key = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "slow": {
+                            "key": Uuid::new_v4(),
+                            "package": {"source": "pinned", "package": slow_pkg.application_ref()},
+                            "usePackage": "host"
+                        },
+                        "receipts": {
+                            "key": Uuid::new_v4(),
+                            "package": {"source": "pinned", "package": receipts_pkg.application_ref()},
+                            "usePackage": "host"
+                        },
+                        "plugin": {
+                            "key": Uuid::new_v4(),
+                            "package": {"source": "pinned", "package": plugin_pkg.application_ref()},
+                            "usePackage": "host",
+                            "bindings": {
+                                "slow": [{"kind": "instance", "path": ["slow"], "export": "slow"}]
+                            }
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": {"source": "pinned", "package": gateway_pkg.application_ref()},
+                            "usePackage": "host",
+                            "bindings": {
+                                "plugin": [{"kind": "instance", "path": ["plugin"], "export": "plugin"}],
+                                "slow": [{"kind": "instance", "path": ["slow"], "export": "slow"}],
+                                "receipts": [{"kind": "instance", "path": ["receipts"], "export": "Receipts"}]
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+                vec![],
+                vec![slow_pkg, receipts_pkg, plugin_pkg, gateway_pkg],
+            )
+            .await
+            .unwrap();
+
+        let configuration = Configuration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "plugin": {
+                    "consumer": [gateway_key],
+                    "import": "plugin",
+                    "grant": {
+                        "methods": ["killNoisyProcess", "closeBlockedStream", "leakRequestStream"],
+                        "recovery": false
+                    }
+                },
+                "slow": {
+                    "consumer": [gateway_key],
+                    "import": "slow",
+                    "grant": {
+                        "methods": ["mutateOnce"],
+                        "recovery": false
+                    }
+                },
+                "receipts_denied": {
+                    "consumer": [gateway_key],
+                    "import": "receipts",
+                    "grant": {
+                        "methods": ["read"],
+                        "recovery": false
+                    }
+                },
+                "receipts_allowed": {
+                    "consumer": [gateway_key],
+                    "import": "receipts",
+                    "grant": {
+                        "methods": ["read"],
+                        "recovery": true
+                    }
+                }
+            }))
+            .unwrap(),
+            product_methods: Default::default(),
+        };
+        store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let host = Host::open_with_options(
+            store.clone(),
+            deployment,
+            native,
+            Some(maka_host_js::factory(Default::default())),
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let sock_dir = dir.path().join("sock");
+        private_directory(&sock_dir).unwrap();
+        let address = sock_dir.join("host.sock");
+        let local = LocalListener::bind(&address).unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn({
+            let stop = stop.clone();
+            async move { host.serve(local, None, stop).await }
+        });
+
+        let client = Client::connect(&address, None).await.unwrap();
+
+        async fn call_query(client: &Client, endpoint: &str, method: &str, input: Value) -> Value {
+            let mut call = client
+                .call(endpoint, method.into(), input, Default::default())
+                .await
+                .unwrap();
+            call.start().await.unwrap();
+            match call.receive().await.unwrap() {
+                Reply::Finished { result, cleanup } => {
+                    cleanup.unwrap();
+                    result.unwrap()
+                }
+                other => panic!("unexpected query reply: {other:?}"),
+            }
+        }
+
+        // 1. B1: ReceiptReader must honor endpoint recovery grant (denied when false, recorded when true).
+        let mut mutation_call = client
+            .call("slow", "mutateOnce".into(), Value::Null, Default::default())
+            .await
+            .unwrap();
+        mutation_call.start().await.unwrap();
+        assert!(matches!(
+            mutation_call.receive().await.unwrap(),
+            Reply::Prepared { .. }
+        ));
+        let recovery_ref = match mutation_call.confirm(Value::Null).await.unwrap() {
+            Reply::Mutation { reply, cleanup } => {
+                cleanup.unwrap();
+                reply.reference
+            }
+            other => panic!("unexpected mutation reply: {other:?}"),
+        };
+        let denied_receipt = call_query(
+            &client,
+            "receipts_denied",
+            "read",
+            serde_json::to_value(&recovery_ref).unwrap(),
+        )
+        .await;
+        assert_eq!(denied_receipt["receipt"]["kind"], json!("unavailable"));
+        assert!(
+            denied_receipt["receipt"]["diagnostic"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not granted"),
+            "ReceiptReader with recovery:false must reject peer recovery: {denied_receipt}"
+        );
+        let allowed_receipt = call_query(
+            &client,
+            "receipts_allowed",
+            "read",
+            serde_json::to_value(&recovery_ref).unwrap(),
+        )
+        .await;
+        assert_eq!(allowed_receipt["receipt"]["kind"], json!("recorded"));
+
+        // 2. B3: Killing a noisy child whose stdout exceeds the 64-chunk buffer must not deadlock.
+        #[cfg(unix)]
+        let (noisy_cmd, noisy_args) = (
+            "sh",
+            vec![
+                "-c",
+                "i=0; while [ $i -lt 200 ]; do echo line-$i; i=$((i+1)); done; sleep 30",
+            ],
+        );
+        #[cfg(windows)]
+        let (noisy_cmd, noisy_args) = (
+            "cmd",
+            vec!["/C", "for /L %i in (1,1,200) do @echo line-%i && ping -n 30 127.0.0.1 >nul"],
+        );
+        let kill_res = call_query(
+            &client,
+            "plugin",
+            "killNoisyProcess",
+            json!({ "cmd": noisy_cmd, "args": noisy_args }),
+        )
+        .await;
+        assert_eq!(kill_res["killed"], json!(true));
+
+        // 3. I1: Concurrent subscriptionClose must unblock an in-flight subscriptionNext immediately.
+        let close_res = call_query(&client, "plugin", "closeBlockedStream", Value::Null).await;
+        assert_eq!(close_res["done"], json!(true));
+
+        // 4. I2: Unclosed request-scoped subscription must be cancelled when the handler returns
+        // so host shutdown completes promptly without hanging.
+        let leak_res = call_query(&client, "plugin", "leakRequestStream", Value::Null).await;
+        assert_eq!(leak_res["leaked"], json!(true));
 
         drop(client);
         stop.cancel();

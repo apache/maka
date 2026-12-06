@@ -43,8 +43,6 @@ pub struct ProvidedTool {
     #[schemars(length(min = 1))]
     pub description: String,
     pub input_schema: Value,
-    #[serde(default)]
-    pub read_only: bool,
     #[serde(default = "default_true")]
     pub nestable: bool,
 }

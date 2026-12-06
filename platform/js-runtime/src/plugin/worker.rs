@@ -91,7 +91,11 @@ pub(super) async fn run(
                             source,
                             state,
                         } => {
-                            match engine::load(&mut runtime, &name, &source) {
+                            super::request::register_module(&mut runtime, id);
+                            let prev_mod = super::request::set_current_module(&mut runtime, id);
+                            let loaded = engine::load(&mut runtime, &name, &source);
+                            super::request::set_current_module(&mut runtime, prev_mod);
+                            match loaded {
                                 Ok(code) => {
                                     modules.insert(
                                         id,
@@ -106,6 +110,7 @@ pub(super) async fn run(
                                     states.insert(id, state);
                                 }
                                 Err(error) => {
+                                    super::request::close_module(&mut runtime, id);
                                     state.send_replace(State::Closed(Some(error)));
                                 }
                             }
@@ -124,6 +129,8 @@ pub(super) async fn run(
                                 let _ = reply.send(Err(failed("module is retired")));
                                 continue;
                             };
+                            let prev_mod =
+                                super::request::set_current_module(&mut runtime, module.0.id);
                             let call = match target {
                                 Target::Path { path, optional } => engine::call(
                                     &mut runtime,
@@ -148,6 +155,7 @@ pub(super) async fn run(
                                         .map(Some)
                                     }),
                             };
+                            super::request::set_current_module(&mut runtime, prev_mod);
                             match call {
                                 Ok(Some(call)) => {
                                     next_call = next_call
@@ -216,7 +224,7 @@ pub(super) async fn run(
                             if let Some(module) = modules.get_mut(&id) {
                                 module.closing = true;
                                 if module.calls == 0 {
-                                    close(&mut modules, &mut states, id);
+                                    close(&mut runtime, &mut modules, &mut states, id);
                                 }
                             }
                         }
@@ -250,7 +258,7 @@ pub(super) async fn run(
                         if let Some(module) = modules.get_mut(&request.module.0.id) {
                             module.calls -= 1;
                             if module.closing && module.calls == 0 {
-                                close(&mut modules, &mut states, request.module.0.id);
+                                close(&mut runtime, &mut modules, &mut states, request.module.0.id);
                             }
                         }
                     }
@@ -311,10 +319,12 @@ pub(super) async fn run(
 }
 
 fn close(
+    runtime: &mut deno_core::JsRuntime,
     modules: &mut BTreeMap<u64, Loaded>,
     states: &mut BTreeMap<u64, watch::Sender<State>>,
     id: u64,
 ) {
+    super::request::close_module(runtime, id);
     modules.remove(&id);
     if let Some(state) = states.remove(&id) {
         state.send_replace(State::Closed(None));

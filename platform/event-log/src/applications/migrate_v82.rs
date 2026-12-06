@@ -355,6 +355,21 @@ fn migrate_pending_launch(
                 let Some(file_map) = raw_pkg.as_object_mut() else {
                     continue;
                 };
+                let Some(manifest_b64) = file_map
+                    .get(maka_packages::MANIFEST_FILE)
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let Ok(manifest_bytes) = STANDARD.decode(manifest_b64) else {
+                    continue;
+                };
+                let Ok(manifest) = serde_json::from_slice::<Value>(&manifest_bytes) else {
+                    continue;
+                };
+                if manifest.get("id").and_then(Value::as_str) != Some(BASELINE_ID) {
+                    continue;
+                }
                 let Some(meta_b64) = file_map
                     .get(BASELINE_METADATA_PATH)
                     .and_then(Value::as_str)
@@ -557,10 +572,23 @@ mod tests {
                 },
                 "instances": {}
             },
-            "packages": [{
-                "maka.extension.json": STANDARD.encode(serde_json::to_vec(&baseline_manifest).unwrap()),
-                "installation.json": STANDARD.encode(serde_json::to_vec(&legacy_meta).unwrap())
-            }]
+            "packages": [
+                {
+                    "maka.extension.json": STANDARD.encode(
+                        serde_json::to_vec(&json!({
+                            "schemaVersion": 1,
+                            "id": "community.non-json-install-asset",
+                            "displayName": "Community"
+                        }))
+                        .unwrap()
+                    ),
+                    "installation.json": STANDARD.encode(b"not valid json at all {{{")
+                },
+                {
+                    "maka.extension.json": STANDARD.encode(serde_json::to_vec(&baseline_manifest).unwrap()),
+                    "installation.json": STANDARD.encode(serde_json::to_vec(&legacy_meta).unwrap())
+                }
+            ]
         });
         store.drain().await;
         {
@@ -617,7 +645,14 @@ mod tests {
             pending_after["input"]["base"]["package"]["revision"],
             json!(new_rev)
         );
-        let pending_meta_b64 = pending_after["packages"][0][BASELINE_METADATA_PATH]
+        let community_b64 = pending_after["packages"][0][BASELINE_METADATA_PATH]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            STANDARD.decode(community_b64).unwrap(),
+            b"not valid json at all {{{"
+        );
+        let pending_meta_b64 = pending_after["packages"][1][BASELINE_METADATA_PATH]
             .as_str()
             .unwrap();
         let pending_meta: Value =
