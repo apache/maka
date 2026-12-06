@@ -23,7 +23,9 @@ import assert from 'node:assert/strict';
 import { buildNoteExportHtml, extractExportImageAssetUris } from './ui/noteExport.ts';
 import {
   computeIncomingDiffHighlights,
+  countDocumentStats,
   dehydrateLiveBlocks,
+  findTextRangesInDoc,
   extractDocumentTitle,
   extractOutline,
   extractWikiLinks,
@@ -401,6 +403,7 @@ test('serializeDocToMarkdown escapes pipes in table cells exactly once', () => {
   };
   const md = serializeDocToMarkdown(doc);
   assert.ok(md.includes('| A\\|B | `x\\|y` |'), md);
+  assert.ok(!md.includes('\\\\|'), md);
 });
 
 test('preprocessDisplayMathMarkdown and hydrateLiveBlocks preserve inline code and list schema', () => {
@@ -756,5 +759,58 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
   assert.ok(html.includes('class="mock-mermaid"'));
   assert.ok(html.includes('src="data:image/png;base64,AAAA"'));
   assert.ok(html.includes('<table><thead><tr><th>Col A</th><th>Col B</th></tr></thead>'));
-  assert.ok(!md.includes('\\\\|'), md);
+});
+
+test('findTextRangesInDoc locates exact ProseMirror offsets and countDocumentStats counts CJK + Latin words', () => {
+  const doc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'heading',
+        attrs: { level: 1 },
+        content: [{ type: 'text', text: 'Maka Notes 笔记' }],
+      },
+      {
+        type: 'paragraph',
+        content: [{ type: 'text', text: 'Write maka notes faster.' }],
+      },
+    ],
+  };
+  const matches = findTextRangesInDoc(doc, 'maka');
+  assert.equal(matches.length, 2);
+  assert.deepEqual(matches[0], { from: 1, to: 5 });
+  assert.deepEqual(matches[1], { from: 22, to: 26 });
+
+  const stats = countDocumentStats(doc);
+  assert.equal(stats.words, 8);
+  assert.ok(stats.chars > 25);
+
+  // Cross-mark span (note + bold book) and Unicode case-folding expansion (İstanbul)
+  const richDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: 'note' },
+          { type: 'text', text: 'book', marks: [{ type: 'bold' }] },
+        ],
+      },
+      {
+        type: 'paragraph',
+        content: [{ type: 'text', text: 'İstanbul' }],
+      },
+    ],
+  };
+  assert.deepEqual(findTextRangesInDoc(richDoc, 'notebook'), [{ from: 1, to: 9 }]);
+  // Paragraph 2 starts at offset 1 + 8 + 1 = 10 -> text starts at 11: İ(11) s(12) t(13) a(14) n(15)
+  assert.deepEqual(findTextRangesInDoc(richDoc, 'stan'), [{ from: 12, to: 16 }]);
+
+  // Context-dependent Unicode folding (Greek final sigma) matches across cases
+  const greekDoc = {
+    type: 'doc',
+    content: [{ type: 'paragraph', content: [{ type: 'text', text: 'ΚΌΣΜΟΣ' }] }],
+  };
+  assert.deepEqual(findTextRangesInDoc(greekDoc, 'κόσμος'), [{ from: 1, to: 7 }]);
+  assert.deepEqual(findTextRangesInDoc(greekDoc, 'ΚΌΣΜΟΣ'), [{ from: 1, to: 7 }]);
 });

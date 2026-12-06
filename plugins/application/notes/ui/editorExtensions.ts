@@ -34,13 +34,13 @@ import {
 import type { IconName } from '../../../../products/maka/workbench/app/Icon';
 import { tr, type MessageKey } from '../../../../products/maka/workbench/app/locale';
 import { CalloutBlockView } from './blocks/CalloutBlockView';
-import { CanvasBlockView } from './blocks/CanvasBlockView';
+import { createCanvasBlockView, type CanvasBlockCallbacks } from './blocks/CanvasBlockView';
 import { createCodeRefBlockView, type CodeRefCallbacks } from './blocks/CodeRefBlockView';
 import { createMathBlockView, type MathBlockCallbacks } from './blocks/MathBlockView';
 import { createMermaidBlockView, type MermaidBlockCallbacks } from './blocks/MermaidBlockView';
 import { SpecBlockView } from './blocks/SpecBlockView';
 import { createVideoBlockView, type VideoBlockCallbacks } from './blocks/VideoBlockView';
-import { WebEmbedBlockView } from './blocks/WebEmbedBlockView';
+import { createWebEmbedBlockView, type WebEmbedCallbacks } from './blocks/WebEmbedBlockView';
 
 export interface SlashItem {
   readonly id: string;
@@ -274,6 +274,8 @@ export function buildNotesEditorConfig(callbacks: {
   codeRef: CodeRefCallbacks;
   mermaid?: MermaidBlockCallbacks;
   math?: MathBlockCallbacks;
+  canvas?: CanvasBlockCallbacks;
+  webEmbed?: WebEmbedCallbacks;
 }): {
   extensions: (RichExtension | RichExtensionClass)[];
   plugins: (RichPluginSpec | RichEditorPlugin)[];
@@ -282,6 +284,8 @@ export function buildNotesEditorConfig(callbacks: {
   const CodeRefNodeView = createCodeRefBlockView(callbacks.codeRef);
   const MermaidNodeView = createMermaidBlockView(callbacks.mermaid);
   const MathNodeView = createMathBlockView(callbacks.math);
+  const CanvasNodeView = createCanvasBlockView(callbacks.canvas);
+  const WebEmbedNodeView = createWebEmbedBlockView(callbacks.webEmbed);
 
   const MakaVideoExtension = defineExtension({
     name: 'makaVideo',
@@ -353,7 +357,7 @@ export function buildNotesEditorConfig(callbacks: {
         strokesJson: { default: '[]' },
       },
     },
-    addNodeView: () => CanvasBlockView,
+    addNodeView: () => CanvasNodeView,
   });
 
   const MakaWebExtension = defineExtension({
@@ -367,7 +371,7 @@ export function buildNotesEditorConfig(callbacks: {
         title: { default: '' },
       },
     },
-    addNodeView: () => WebEmbedBlockView,
+    addNodeView: () => WebEmbedNodeView,
   });
 
   const MakaMermaidExtension = defineExtension({
@@ -419,6 +423,7 @@ export function buildNotesEditorConfig(callbacks: {
   });
 
   const agentReviewPlugin = new RichEditorPlugin('agent-review');
+  const findPlugin = new RichEditorPlugin('notes-find');
 
   return {
     extensions: [
@@ -436,6 +441,6 @@ export function buildNotesEditorConfig(callbacks: {
       MakaMermaidExtension,
       MakaMathExtension,
     ],
-    plugins: [markdown(), agentReviewPlugin],
+    plugins: [markdown(), agentReviewPlugin, findPlugin],
   };
 }

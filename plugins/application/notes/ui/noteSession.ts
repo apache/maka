@@ -239,6 +239,7 @@ export interface LoadedDoc {
   version: string;
   diskText: string;
   frontmatter: string;
+  rawDraft: string | null;
   lastSavedDocJson: string;
   save: SaveState;
   error: string | null;
@@ -362,7 +363,7 @@ export function createNotesDocSession(options: {
   };
 
   const serializeCurrentMarkdown = (doc: LoadedDoc): string =>
-    joinFrontmatter(doc.frontmatter, editor.serializeBody());
+    doc.rawDraft !== null ? doc.rawDraft : joinFrontmatter(doc.frontmatter, editor.serializeBody());
 
   const liveDraftToken = Symbol('live-note-session');
   const unregisterLiveDraft = backend
@@ -388,10 +389,12 @@ export function createNotesDocSession(options: {
     const localMd = serializeCurrentMarkdown(doc);
     // Own in-flight save echoed via watch after user already typed/undid newer edits:
     // advance base version without clobbering or raising a spurious conflict on newer local edits.
+    const isRaw = doc.rawDraft !== null;
+    const eqText = (a: string, b: string) => (isRaw ? a === b : a.trimEnd() === b.trimEnd());
     if (
       doc.inflightSave &&
-      nextText.trimEnd() === doc.inflightSave.markdown.trimEnd() &&
-      nextText.trimEnd() !== localMd.trimEnd()
+      eqText(nextText, doc.inflightSave.markdown) &&
+      !eqText(nextText, localMd)
     ) {
       doc.pendingExternalLoad = null;
       doc.version = nextVersion;
@@ -399,7 +402,7 @@ export function createNotesDocSession(options: {
       emit();
       return;
     }
-    if (nextText.trimEnd() === localMd.trimEnd()) {
+    if (eqText(nextText, localMd)) {
       doc.pendingExternalLoad = null;
       doc.version = nextVersion;
       doc.diskText = nextText;
@@ -437,6 +440,7 @@ export function createNotesDocSession(options: {
           doc.version = nextVersion;
           doc.diskText = nextText;
           doc.frontmatter = res.frontmatter;
+          doc.rawDraft = null;
           doc.lastSavedDocJson = res.docJson;
           doc.error = null;
           editor.paintHighlights(null);
@@ -501,7 +505,9 @@ export function createNotesDocSession(options: {
         doc.error = null;
         const currentSave: SaveState = current.save;
         const matchesSaved =
-          editor.getDocJson() === savingDocJson && serializeCurrentMarkdown(doc) === text;
+          doc.rawDraft !== null
+            ? doc.rawDraft === text
+            : editor.getDocJson() === savingDocJson && serializeCurrentMarkdown(doc) === text;
         if (
           matchesSaved &&
           (currentSave.kind === 'clean' ||
@@ -615,6 +621,7 @@ export function createNotesDocSession(options: {
       version: baseVersion,
       diskText,
       frontmatter: loaded.frontmatter,
+      rawDraft: null,
       lastSavedDocJson: restoreDraft ? '' : loaded.docJson,
       save,
       error: docError,
@@ -901,6 +908,7 @@ export function createNotesDocSession(options: {
           doc.version = externalVersion;
           doc.diskText = externalText;
           doc.frontmatter = res.frontmatter;
+          doc.rawDraft = null;
           doc.lastSavedDocJson = res.docJson;
           emit();
         });
@@ -938,7 +946,11 @@ export function createNotesDocSession(options: {
   const applyFrontmatterMarkdown = (nextMarkdown: string) => {
     const doc = current;
     if (!alive || !doc || opening !== null) return;
+    doc.pendingExternalLoad = null;
     doc.frontmatter = splitFrontmatter(nextMarkdown).frontmatter;
+    if (doc.rawDraft !== null) {
+      doc.rawDraft = joinFrontmatter(doc.frontmatter, splitFrontmatter(doc.rawDraft).body);
+    }
     const v = backend.vault().nextVersion();
     if (doc.save.kind === 'conflict') {
       doc.save = { ...doc.save, editVersion: v };
@@ -948,6 +960,76 @@ export function createNotesDocSession(options: {
     doc.save = { kind: 'dirty', editVersion: v };
     emit();
     void flushSave();
+  };
+
+  const enterRawMarkdown = (): string => {
+    const doc = current;
+    if (!alive || !doc || opening !== null) return '';
+    // When clean, preserve exact on-disk bytes (e.g. "* item" or trailing newlines)
+    // so merely inspecting source never dirties or reformats the file.
+    const initial = doc.save.kind === 'clean' ? doc.diskText : serializeCurrentMarkdown(doc);
+    doc.rawDraft = initial;
+    emit();
+    return initial;
+  };
+
+  const setRawMarkdown = (nextMarkdown: string) => {
+    const doc = current;
+    if (!alive || !doc || opening !== null) return;
+    doc.pendingExternalLoad = null;
+    doc.rawDraft = nextMarkdown;
+    doc.frontmatter = splitFrontmatter(nextMarkdown).frontmatter;
+    if (nextMarkdown === doc.diskText && !doc.inflightSave) {
+      if (doc.save.kind === 'dirty') {
+        backend.vault().clear(doc.docKey, doc.save.editVersion);
+        doc.save = { kind: 'clean' };
+        doc.error = null;
+        clearSaveTimer();
+        emit();
+      }
+      return;
+    }
+    const v = backend.vault().nextVersion();
+    if (doc.save.kind === 'conflict') {
+      doc.save = { ...doc.save, editVersion: v };
+    } else {
+      doc.save = { kind: 'dirty', editVersion: v };
+      scheduleSave();
+    }
+    emit();
+  };
+
+  const exitRawMarkdown = async (): Promise<boolean> => {
+    const doc = current;
+    if (!alive || !doc || opening !== null) return false;
+    if (doc.rawDraft === null) return true;
+    if (doc.save.kind === 'conflict') return false;
+    // Flush dirty raw source verbatim before handing ownership back to the rich editor,
+    // so rapid toggling never replaces user-authored Markdown syntax with re-serialized output.
+    if (doc.save.kind === 'dirty') {
+      const saved = await flushSave();
+      if (!alive || current !== doc || !saved || doc.rawDraft === null) return false;
+    }
+    const raw = doc.rawDraft;
+    const isDirty = doc.save.kind !== 'clean';
+    const loadToken = Symbol('exit-raw-markdown');
+    doc.pendingExternalLoad = loadToken;
+    const res = await editor.loadMarkdown(
+      raw,
+      () => alive && current === doc && doc.pendingExternalLoad === loadToken,
+      isDirty,
+    );
+    if (!alive || current !== doc || doc.pendingExternalLoad !== loadToken || !res.applied) {
+      return false;
+    }
+    doc.pendingExternalLoad = null;
+    doc.frontmatter = res.frontmatter;
+    doc.rawDraft = null;
+    if (!isDirty) {
+      doc.lastSavedDocJson = res.docJson;
+    }
+    emit();
+    return true;
   };
 
   const setComposing = (active: boolean) => {
@@ -1020,6 +1102,9 @@ export function createNotesDocSession(options: {
     resolveConflict,
     markEditorUpdated,
     applyFrontmatterMarkdown,
+    enterRawMarkdown,
+    setRawMarkdown,
+    exitRawMarkdown,
     setComposing,
     setError,
     flushSave,
