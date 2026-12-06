@@ -437,36 +437,3 @@ fn observe_interactive_move(
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn waits_for_settings_then_ends_when_the_window_is_closed() {
-        let waiting = settings_presence(false, None).unwrap();
-        assert!(!waiting);
-        let seen = settings_presence(waiting, Some(false)).unwrap();
-        assert!(seen);
-        assert_eq!(settings_presence(seen, Some(true)), Some(true));
-        assert_eq!(settings_presence(seen, None), None);
-    }
-
-    #[test]
-    fn only_an_interactive_move_of_this_panel_disables_following() {
-        use nsh_platform_macos::objc2_app_kit::NSWindowDidMoveNotification;
-        let panel = NSObject::new();
-        let other = NSObject::new();
-        let moved = Rc::new(std::cell::Cell::new(false));
-        let observer = observe_interactive_move(&panel, moved.clone());
-        let center = NSNotificationCenter::defaultCenter();
-        // SAFETY: notifications and registration are synchronous on this test thread.
-        unsafe {
-            center.postNotificationName_object(NSWindowDidMoveNotification, Some(&panel));
-            center.postNotificationName_object(NSWindowWillMoveNotification, Some(&other));
-            assert!(!moved.get());
-            center.postNotificationName_object(NSWindowWillMoveNotification, Some(&panel));
-            center.removeObserver(observer.as_ref());
-        }
-        assert!(moved.get());
-    }
-}

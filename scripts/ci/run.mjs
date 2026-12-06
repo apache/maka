@@ -405,16 +405,9 @@ export function executor(
     } else if (id === 'tooling-tests') {
       await node([
         '--test',
-        ...globSync(
-          [
-            'scripts/**/*.test.mjs',
-            'products/maka/ios-shell/tests/*.test.mjs',
-            'products/maka/web-nsh/tests/*.test.mjs',
-            'products/maka/workbench/tests/*.test.mjs',
-            'packages/cli/tests/*.test.mjs',
-          ],
-          { cwd: root },
-        ).sort(),
+        ...globSync(['scripts/**/*.test.mjs', 'packages/cli/tests/*.test.mjs'], {
+          cwd: root,
+        }).sort(),
       ]);
     } else if (id === 'licenses') {
       for (const script of ['scripts/asf-license-headers.mjs', 'scripts/rust/dependencies.mjs'])

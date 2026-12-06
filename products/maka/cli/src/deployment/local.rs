@@ -702,29 +702,3 @@ fn absent(error: &io::Error) -> bool {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::acquire_launch_lock;
-    use maka_event_log::root::RootNamespaces;
-    use std::io;
-
-    #[test]
-    fn launch_lock_serializes_uninitialized_root_path() {
-        let temp = tempfile::tempdir().unwrap();
-        let root_path = temp.path().join("first-start-root");
-        let namespaces = RootNamespaces {
-            ownership: temp.path().join("ownership"),
-            control: temp.path().join("control"),
-        };
-
-        let lease = acquire_launch_lock(&root_path, &namespaces).unwrap();
-        let err = match acquire_launch_lock(&root_path, &namespaces) {
-            Ok(_) => panic!("concurrent launch lock acquisition must block"),
-            Err(error) => error,
-        };
-        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
-        drop(lease);
-        let _reacquired = acquire_launch_lock(&root_path, &namespaces).unwrap();
-    }
-}

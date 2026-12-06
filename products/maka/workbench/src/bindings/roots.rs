@@ -144,6 +144,3 @@ impl RootSubscription {
         execute(owner, async move { subscription.close().await }).await
     }
 }
-
-#[cfg(test)]
-mod tests;

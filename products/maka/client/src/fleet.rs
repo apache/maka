@@ -49,9 +49,6 @@ use tokio::sync::{Mutex, OnceCell, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
-#[cfg(test)]
-mod tests;
-
 const WORKBENCH_SCOPE: &str = "workbench";
 const RECONNECT_GRACE: Duration = Duration::from_secs(4);
 

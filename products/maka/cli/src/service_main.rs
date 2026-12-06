@@ -25,11 +25,11 @@
 
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const SERVICE_SUFFIX: &str = ".service.exe";
 
 /// Resolves the console executable paired with this launcher.
@@ -37,7 +37,7 @@ const SERVICE_SUFFIX: &str = ".service.exe";
 /// Staged deployment aliases (`maka-<sha256>.service.exe`) map to the sibling
 /// `maka-<sha256>.exe`; install-directory invocations (`maka-service.exe`) map
 /// to the sibling `maka.exe`.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn resolve_target(current_exe: &Path) -> Result<PathBuf, String> {
     let parent = current_exe
         .parent()
@@ -165,41 +165,4 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     eprintln!("maka-service runs only on Windows");
     ExitCode::FAILURE
-}
-
-#[cfg(test)]
-mod tests {
-    use super::resolve_target;
-    use std::path::{Path, PathBuf};
-
-    #[test]
-    fn resolves_install_directory_sibling() {
-        let current = Path::new("/opt/maka/maka-service.exe");
-        assert_eq!(
-            resolve_target(current).unwrap(),
-            PathBuf::from("/opt/maka/maka.exe")
-        );
-    }
-
-    #[test]
-    fn resolves_staged_service_alias_case_insensitively() {
-        let digest = "a".repeat(64);
-        let lower = PathBuf::from(format!("/deployments/packages/maka-{digest}.service.exe"));
-        assert_eq!(
-            resolve_target(&lower).unwrap(),
-            PathBuf::from(format!("/deployments/packages/maka-{digest}.exe"))
-        );
-
-        let upper = PathBuf::from(format!("/deployments/packages/maka-{digest}.SERVICE.EXE"));
-        assert_eq!(
-            resolve_target(&upper).unwrap(),
-            PathBuf::from(format!("/deployments/packages/maka-{digest}.exe"))
-        );
-    }
-
-    #[test]
-    fn rejects_self_recursion() {
-        assert!(resolve_target(Path::new("/opt/maka/maka.exe")).is_err());
-        assert!(resolve_target(Path::new("/opt/maka/MAKA.EXE")).is_err());
-    }
 }

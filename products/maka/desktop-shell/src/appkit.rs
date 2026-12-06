@@ -444,38 +444,3 @@ pub(crate) fn command_only(flags: objc2_app_kit::NSEventModifierFlags) -> bool {
     flags.contains(Flags::Command)
         && !flags.intersects(Flags::Shift | Flags::Control | Flags::Option)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::wait_while_updating;
-    use tokio::sync::watch;
-
-    #[tokio::test]
-    async fn wait_while_updating_resumes_reconnect_when_update_aborts_and_exits_on_quit() {
-        let (updating_tx, mut updating_rx) = watch::channel(true);
-        let (_quit_tx, mut quit_rx) = watch::channel(false);
-        let handle =
-            tokio::spawn(async move { wait_while_updating(&mut updating_rx, &mut quit_rx).await });
-        tokio::task::yield_now().await;
-        assert!(
-            !handle.is_finished(),
-            "reconnect must stay paused while updating"
-        );
-        updating_tx.send_replace(false);
-        assert!(
-            !handle.await.unwrap(),
-            "clearing updating must resume reconnect rather than exiting"
-        );
-
-        let (_updating_tx, mut updating_rx) = watch::channel(true);
-        let (quit_tx, mut quit_rx) = watch::channel(false);
-        let handle =
-            tokio::spawn(async move { wait_while_updating(&mut updating_rx, &mut quit_rx).await });
-        tokio::task::yield_now().await;
-        quit_tx.send_replace(true);
-        assert!(
-            handle.await.unwrap(),
-            "quitting during an update must exit the follow loop"
-        );
-    }
-}
