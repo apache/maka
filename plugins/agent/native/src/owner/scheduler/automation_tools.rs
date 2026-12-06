@@ -92,9 +92,16 @@ impl AutomationTools {
         .await
         .map_err(failed)?;
 
-        // Compute the real admitted tool ceiling for this session (includes Bot
-        // coordination narrowing, checkpoint ceilings, and session config.tools).
-        let admitted = owner.admitted_tools(session_id, &config.tools);
+        // Enforce explicit session narrowing and checkpoint tool ceilings without
+        // applying Bot coordination-only role narrowing (Bot automations still
+        // monitor files, commands, and MCP within the session's sandbox).
+        let admitted = intersect_tools(
+            config.tools.clone(),
+            owner
+                .store
+                .checkpoint_execution()
+                .and_then(|e| e.grant().permissions.tools.clone()),
+        );
         let in_admitted = |name: &str| {
             admitted
                 .as_deref()
