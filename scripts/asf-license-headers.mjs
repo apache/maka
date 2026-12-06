@@ -163,7 +163,7 @@ const isUnder =
     startsWith(prefix)(path) && hasExtension(...extensions)(path);
 
 // Finite reviewed upstream files, not a blanket third-party directory exemption.
-// New Maka-only files (including platform/cleanup.rs) still require ASF headers.
+// New Maka-only source files still require ASF headers.
 const upstreamFiles = new Set(
   [
     'async-io',

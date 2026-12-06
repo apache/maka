@@ -1569,7 +1569,7 @@ impl Query for RefreshAgentStorageDelta {
     }
 }
 
-/// Match `plugins/agent/state/src/store/session.rs` effective revision semantics:
+/// Match `plugins/agent/state/src/session_catalog/query.rs` effective revision semantics:
 /// `BindingRef::session_revision` combines local session revision with workspace
 /// binding `metadata_epoch` so `changeSession` CAS succeeds after relocation.
 fn effective_session_revision(
