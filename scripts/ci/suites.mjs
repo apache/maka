@@ -449,11 +449,11 @@ export const suites = {
   'macos-host': {
     workspace: 'root',
     packages: ['maka-cli', 'maka-host-shell'],
-    cargoArgs: ['--locked', '-p', 'maka-cli', '--bin', 'maka', '--test', 'integration'],
-    targetArgs: ['--bin', 'maka', '--test', 'integration'],
+    cargoArgs: ['--locked', '-p', 'maka-cli', '--bin', 'maka', '--test', 'blackbox'],
+    targetArgs: ['--bin', 'maka', '--test', 'blackbox'],
     filter:
       '(binary_id(=maka-cli::bin/maka) & test(deployment::host_identity::tests::)) | ' +
-      '(binary_id(=maka-cli::integration) & (test(terminal_shell::) | test(remote_transport::)))',
+      '(binary_id(=maka-cli::blackbox) & (test(terminal_shell::) | test(remote_transport::)))',
     extraInputs: [
       ...distributionInputs,
       'scripts/rust/build-cli.mjs',
@@ -465,9 +465,9 @@ export const suites = {
   'agent-execution': {
     workspace: 'root',
     packages: ['maka-cli'],
-    cargoArgs: ['--locked', '-p', 'maka-cli', '--test', 'external_jobs'],
-    targetArgs: ['--test', 'external_jobs'],
-    filter: 'binary_id(=maka-cli::external_jobs)',
+    cargoArgs: ['--locked', '-p', 'maka-cli', '--test', 'blackbox'],
+    targetArgs: ['--test', 'blackbox'],
+    filter: '(binary_id(=maka-cli::blackbox) & test(external_jobs::))',
     extraInputs: [...nonWorkbenchProductInputs, ...skillInputs, externalCodexFixture],
   },
   'windows-shell': {
@@ -504,9 +504,9 @@ export const suites = {
       '-p',
       'maka-fs-tools',
     ],
-    targetArgs: ['--lib', '--test', 'integration'],
+    targetArgs: ['--lib', '--test', 'blackbox', '--test', 'integration'],
     filter: [
-      '(binary_id(=maka-cli::integration) & test(sandbox::isolated::))',
+      '(binary_id(=maka-cli::blackbox) & test(sandbox::isolated::))',
       '(package(=maka-agent-native) & test(transcript_uses_the_windows_launch_directory_spelling))',
       '(package(=maka-process) & test(drained_job_with_failed_cleanup_keeps_local_resources_open))',
       '(package(=maka-processes-native) & test(managed_worktree_shell_keeps_writes_inside_its_workspace))',

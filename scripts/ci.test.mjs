@@ -244,7 +244,10 @@ test('external_jobs run on both native workers and the Linux workspace suite', (
   assert.ok(plan.suites.root);
   assert.ok(!worker.suites.includes('macos-nsh'));
   assert.ok(!suites['agent-execution'].cargoArgs.includes('--workspace'));
-  assert.equal(plan.suites['agent-execution'].filter, 'binary_id(=maka-cli::external_jobs)');
+  assert.equal(
+    plan.suites['agent-execution'].filter,
+    '(binary_id(=maka-cli::blackbox) & test(external_jobs::))',
+  );
 });
 
 test('Node tooling tests under scripts/ map to tooling instead of triggering full CI', () => {
@@ -340,10 +343,17 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     assert.match(plan.suites['windows-shell'].filter, /sandbox::windows::policy::tests::/);
     assert.ok(
       plan.suites['windows-shell'].filter.includes(
-        '(binary_id(=maka-cli::integration) & test(sandbox::isolated::))',
+        '(binary_id(=maka-cli::blackbox) & test(sandbox::isolated::))',
       ),
     );
     assert.ok(!suites['windows-shell'].cargoArgs.includes('--workspace'));
+    assert.deepEqual(suites['windows-shell'].targetArgs, [
+      '--lib',
+      '--test',
+      'blackbox',
+      '--test',
+      'integration',
+    ]);
     for (const pkg of [
       'maka-process',
       'maka-cli',
@@ -1114,13 +1124,11 @@ test('scoped native workers compile once with one unified Cargo feature scope', 
         '--bin',
         'maka',
         '--test',
-        'integration',
+        'blackbox',
         '--bin',
         'maka-desktop-shell',
         '--test',
         'open_directly',
-        '--test',
-        'external_jobs',
         '--test',
         'native-desktop',
         '--test',

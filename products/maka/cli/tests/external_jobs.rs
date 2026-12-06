@@ -19,8 +19,7 @@
 
 #[path = "support/acp_release.rs"]
 mod acp_release;
-#[path = "support/host.rs"]
-mod host;
+use crate::host_support as host;
 
 use futures_util::FutureExt;
 use host::{Host, Result, Sandbox};
