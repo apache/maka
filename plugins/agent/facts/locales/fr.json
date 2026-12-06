@@ -84,7 +84,8 @@
     "delegated_task_needs_attention": "Votre tâche déléguée (messageId: {message_id}) requiert votre attention et n'est pas terminée. Inspectez {instruction} dans les limites de votre autorité existante ; demandez à l'utilisateur si une intervention humaine est requise. Ne réexpédiez pas la tâche. Vous serez toujours notifié lorsqu'elle se terminera.",
     "delegated_task_ended": "Votre tâche déléguée (messageId: {message_id}) s'est terminée avec le statut {status}. Pour le contexte complet ou les sorties d'outils, appelez {read_uri} ou {session_read}.{inline_result}",
     "operation_result_unknown": "Le résultat de l'opération est inconnu. Vérifiez l'état actuel et poursuivez à partir de là.",
-    "computer_repl_state_label": "État REPL"
+    "computer_repl_state_label": "État REPL",
+    "required_tool_fallback_cue": "Votre réponse ci-dessus a été rédigée en texte brut et n’est pas visible pour l’utilisateur. Appelez SendUser pour l’envoyer, ou sleep si rien ne requiert son attention."
   },
   "bot": {
     "list_separator": ", ",

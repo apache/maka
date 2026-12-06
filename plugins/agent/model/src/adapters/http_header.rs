@@ -28,6 +28,7 @@ pub(super) struct Header {
     chunks: Arc<[Bytes]>,
     length: usize,
     usage: Option<Usage>,
+    tool_choice: Option<Usage>,
 }
 #[derive(Clone)]
 struct Usage {
@@ -37,18 +38,21 @@ struct Usage {
 impl Header {
     pub async fn freeze(fields: Value) -> Self {
         let mut encoder = JsonChunks::new(fields);
-        let (mut current, mut selected, mut last) = (None, None, 0..0);
+        let (mut current, mut selected_usage, mut selected_tool_choice, mut last) =
+            (None, None, None, 0..0);
         let mut chunks = Vec::new();
         let mut length = 0;
         while let Some(chunk) = encoder.next_with_member_boundaries(|boundary| match boundary {
             MemberBoundary::Start { key, offset } => {
-                current = Some((key == "stream_options", offset))
+                current = Some((key == "stream_options", key == "tool_choice", offset));
             }
             MemberBoundary::End { offset } => {
-                let (usage, start) = current.take().expect("started header member");
+                let (usage, tool_choice, start) = current.take().expect("started header member");
                 last = start..offset;
                 if usage {
-                    selected = Some(last.clone());
+                    selected_usage = Some(last.clone());
+                } else if tool_choice {
+                    selected_tool_choice = Some(last.clone());
                 }
             }
         }) {
@@ -59,7 +63,11 @@ impl Header {
         Self {
             chunks: chunks.into(),
             length,
-            usage: selected.map(|field| Usage { field, last }),
+            usage: selected_usage.map(|field| Usage {
+                field,
+                last: last.clone(),
+            }),
+            tool_choice: selected_tool_choice.map(|field| Usage { field, last }),
         }
     }
     pub fn has_stream_options(&self) -> bool {
@@ -78,7 +86,13 @@ impl Header {
         }
     }
     pub async fn without_usage(&self) -> Self {
-        let Some(usage) = &self.usage else {
+        self.strip_field(self.usage.as_ref(), true).await
+    }
+    pub async fn without_tool_choice(&self) -> Self {
+        self.strip_field(self.tool_choice.as_ref(), false).await
+    }
+    async fn strip_field(&self, target: Option<&Usage>, strip_usage: bool) -> Self {
+        let Some(usage) = target else {
             return self.clone();
         };
         // Match serde_json::Map::remove (swap_remove under preserve_order).
@@ -116,10 +130,33 @@ impl Header {
                 }
             }
         }
+        let other_present = if strip_usage {
+            self.tool_choice.is_some()
+        } else {
+            self.usage.is_some()
+        };
+        if other_present {
+            let mut raw = Vec::with_capacity(length);
+            for chunk in &chunks {
+                raw.extend_from_slice(chunk);
+            }
+            if let Ok(value) = serde_json::from_slice::<Value>(&raw) {
+                return Self::freeze(value).await;
+            }
+        }
         Self {
             chunks: chunks.into(),
             length,
-            usage: None,
+            usage: if strip_usage {
+                None
+            } else {
+                self.usage.clone()
+            },
+            tool_choice: if strip_usage {
+                self.tool_choice.clone()
+            } else {
+                None
+            },
         }
     }
 }

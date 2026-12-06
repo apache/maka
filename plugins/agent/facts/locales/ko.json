@@ -84,7 +84,8 @@
     "delegated_task_needs_attention": "위임한 작업(messageId: {message_id})에 확인이 필요하며 아직 끝나지 않았습니다. 현재 권한 범위 내에서 {instruction}을(를) 확인하고, 사람의 조치가 필요하면 사용자에게 요청하세요. 작업을 다시 위임하지 마세요. 작업이 끝나면 여전히 알림을 받게 됩니다.",
     "delegated_task_ended": "위임한 작업(messageId: {message_id})이 {status} 상태로 종료되었습니다. 전체 맥락이나 도구 출력을 보려면 {read_uri} 또는 {session_read}을(를) 호출하세요.{inline_result}",
     "operation_result_unknown": "작업 결과를 알 수 없습니다. 현재 상태를 확인한 뒤 이어서 진행하세요.",
-    "computer_repl_state_label": "REPL 상태"
+    "computer_repl_state_label": "REPL 상태",
+    "required_tool_fallback_cue": "위 답변은 일반 텍스트로 작성되어 사용자에게 표시되지 않습니다. 전달하려면 SendUser를 호출하고, 주의를 기울일 필요가 없다면 sleep을 호출하세요."
   },
   "bot": {
     "list_separator": ", ",

@@ -178,6 +178,8 @@ async fn setup_running_cell(
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: blob.reference().clone(),
         source_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
             .into(),
