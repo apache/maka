@@ -3106,6 +3106,7 @@
   "Summarize context for the next request": "Summarize context for the next request",
   "Summary": "Summary",
   "Support effort {level}": "Support effort {level}",
+  "Supports KaTeX / AMS LaTeX (fractions, roots, matrices, aligned, cases, Greek, integrals).": "Supports KaTeX / AMS LaTeX (fractions, roots, matrices, aligned, cases, Greek, integrals).",
   "Switch document": "Switch document",
   "Switch sibling": "Switch sibling",
   "Switch worktree": "Switch worktree",

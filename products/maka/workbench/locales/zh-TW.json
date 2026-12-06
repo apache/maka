@@ -3106,6 +3106,7 @@
   "Summarize context for the next request": "為下一次請求整理上下文摘要",
   "Summary": "摘要",
   "Support effort {level}": "支援 {level} 推理強度",
+  "Supports KaTeX / AMS LaTeX (fractions, roots, matrices, aligned, cases, Greek, integrals).": "支援 KaTeX / AMS LaTeX（分式、根號、矩陣、aligned、分段函數、希臘字母與積分）。",
   "Switch document": "切換文件",
   "Switch sibling": "切換同層對話",
   "Switch worktree": "切換工作樹",

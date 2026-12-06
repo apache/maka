@@ -17,7 +17,6 @@
  * under the License.
  */
 
-import { renderLatexToSvg } from './latexMath.ts';
 import {
   extractDocumentTitle,
   formatTimestamp,
@@ -45,62 +44,109 @@ function safeJson<T>(raw: string): T | null {
   }
 }
 
-function renderInlineMarkdown(raw: string, assetDataUris: ReadonlyMap<string, string>): string {
-  // Split inline code spans first so math/markdown inside backticks stays literal.
-  const segments = raw.split(/(`[^`]+`)/g);
-  return segments
-    .map((seg) => {
-      if (seg.startsWith('`') && seg.endsWith('`') && seg.length >= 2) {
-        return `<code>${escHtml(seg.slice(1, -1))}</code>`;
-      }
-      // Inline math $...$ (single dollar, non-empty, no leading/trailing space)
-      let out = '';
-      let pos = 0;
-      const inlineMathRe = /(?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$/g;
-      let match: RegExpExecArray | null;
-      while ((match = inlineMathRe.exec(seg)) !== null) {
-        out += formatInlinePlain(seg.slice(pos, match.index), assetDataUris);
-        try {
-          const rendered = renderLatexToSvg(match[1]!, {
-            fontSize: 15,
-            color: '#1f2328',
-            paddingX: 3,
-            paddingY: 2,
-          });
-          out += `<span class="inline-math">${rendered.svg}</span>`;
-        } catch {
-          out += `<code>${escHtml(match[0])}</code>`;
-        }
-        pos = match.index + match[0].length;
-      }
-      out += formatInlinePlain(seg.slice(pos), assetDataUris);
-      return out;
-    })
-    .join('');
+/**
+ * Restrict exported anchor href targets to safe protocols (http, https, mailto,
+ * fragment, or relative path). Rejects script schemes like javascript:/vbscript:/data:.
+ */
+export function sanitizeExportHref(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (
+    trimmed.startsWith('#') ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('../')
+  ) {
+    return trimmed;
+  }
+  const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+  if (!schemeMatch) {
+    // Relative path without explicit scheme; reject control chars.
+    return /[\u0000-\u001f]/.test(trimmed) ? null : trimmed;
+  }
+  const scheme = schemeMatch[1]!.toLowerCase();
+  if (scheme === 'http' || scheme === 'https' || scheme === 'mailto') {
+    return trimmed;
+  }
+  return null;
 }
 
-function formatInlinePlain(text: string, assetDataUris: ReadonlyMap<string, string>): string {
-  let out = escHtml(text);
-  // Images ![alt](url)
-  out = out.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt: string, url: string) => {
-    const resolved = assetDataUris.get(url) ?? url;
-    return `<img src="${escHtml(resolved)}" alt="${alt}" />`;
-  });
-  // Links [label](url)
-  out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, url: string) => {
-    return `<a href="${escHtml(url)}">${label}</a>`;
-  });
-  // WikiLinks [[target]]
-  out = out.replace(/\[\[([^\]]+)\]\]/g, (_m, target: string) => {
-    const label = target.split('|').at(-1)?.trim() ?? target;
-    return `<span class="wikilink">${label}</span>`;
-  });
-  // Bold + italic
+function sanitizeExportImgSrc(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('data:image/')) return trimmed;
+  return sanitizeExportHref(trimmed);
+}
+
+function formatTextEmphases(raw: string): string {
+  let out = escHtml(raw);
   out = out.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
   out = out.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/__(.+?)__/g, '<strong>$1</strong>');
   out = out.replace(/~~(.+?)~~/g, '<del>$1</del>');
   out = out.replace(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g, '<em>$1</em>');
+  return out;
+}
+
+/**
+ * Tokenize raw unescaped inline Markdown (code spans, inline math, images,
+ * links, wikilinks) BEFORE HTML escaping so URLs with `&` are escaped strictly once
+ * and link protocols are validated before emitting `href`.
+ */
+function renderInlineMarkdown(
+  raw: string,
+  assetDataUris: ReadonlyMap<string, string>,
+  renderMathSvg?: (tex: string, display: boolean) => string | null,
+): string {
+  const tokenRe =
+    /(`[^`]+`)|(!\[([^\]]*)\]\(([^)]+)\))|(\[([^\]]+)\]\(([^)]+)\))|(\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
+  let out = '';
+  let lastIdx = 0;
+  let match: RegExpExecArray | null = tokenRe.exec(raw);
+  while (match !== null) {
+    if (match.index > lastIdx) {
+      out += formatTextEmphases(raw.slice(lastIdx, match.index));
+    }
+    if (match[1]) {
+      out += `<code>${escHtml(match[1].slice(1, -1))}</code>`;
+    } else if (match[2]) {
+      const alt = match[3] ?? '';
+      const rawUrl = (match[4] ?? '').trim();
+      const resolved = assetDataUris.get(rawUrl) ?? rawUrl;
+      const safeSrc = sanitizeExportImgSrc(resolved);
+      if (safeSrc) {
+        out += `<img src="${escHtml(safeSrc)}" alt="${escHtml(alt)}" />`;
+      } else {
+        out += escHtml(alt || rawUrl);
+      }
+    } else if (match[5]) {
+      const label = match[6] ?? '';
+      const rawUrl = (match[7] ?? '').trim();
+      const safeHref = sanitizeExportHref(rawUrl);
+      if (safeHref) {
+        out += `<a href="${escHtml(safeHref)}">${formatTextEmphases(label)}</a>`;
+      } else {
+        out += formatTextEmphases(label);
+      }
+    } else if (match[8]) {
+      const target = match[9] ?? '';
+      const label = target.split('|').at(-1)?.trim() ?? target;
+      out += `<span class="wikilink">${escHtml(label)}</span>`;
+    } else if (match[10]) {
+      const tex = match[11] ?? '';
+      const svg = renderMathSvg?.(tex, false) ?? null;
+      if (svg) {
+        out += `<span class="inline-math">${svg}</span>`;
+      } else {
+        out += `<code>${escHtml(match[10])}</code>`;
+      }
+    }
+    lastIdx = match.index + match[0].length;
+    match = tokenRe.exec(raw);
+  }
+  if (lastIdx < raw.length) {
+    out += formatTextEmphases(raw.slice(lastIdx));
+  }
   return out;
 }
 
@@ -124,63 +170,62 @@ function renderCanvasSvg(data: CanvasBlockData): string {
       return `<path d="${d}" fill="none" stroke="${escHtml(s.color || '#1f2328')}" stroke-width="${Number(s.width || 2)}" stroke-linecap="round" stroke-linejoin="round" />`;
     })
     .join('');
-  return `<figure class="live-block canvas-block"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${Math.ceil(maxX)} ${Math.ceil(maxY)}" style="max-width:100%;height:auto">${paths}</svg></figure>`;
+  return `<figure class="canvas-block"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${Math.ceil(maxX)} ${Math.ceil(maxY)}" style="max-width:100%;height:auto;border:1px solid #e5e7eb;border-radius:8px;background:#fff">${paths}</svg>${data.title ? `<figcaption>${escHtml(data.title)}</figcaption>` : ''}</figure>`;
 }
 
-export interface ExportHtmlOptions {
+export interface NoteExportOptions {
   markdown: string;
   title?: string;
-  /** Optional map of `note-asset://...` -> `data:...` URIs to embed inline. */
   assetDataUris?: ReadonlyMap<string, string>;
-  /** Optional Mermaid SVG renderer (reusing Workbench's `diagramSvg`). */
   renderMermaidSvg?: (source: string) => string | null;
+  renderMathSvg?: (tex: string, display: boolean) => string | null;
 }
 
-/**
- * Compile a Maka Note (Markdown + frontmatter + live blocks + Mermaid + LaTeX)
- * into a self-contained, print-ready HTML document suitable for both HTML export
- * and PDF printing.
- */
-export function buildNoteExportHtml(options: ExportHtmlOptions): string {
-  const { body } = splitFrontmatter(options.markdown);
-  const title = options.title?.trim() || extractDocumentTitle(options.markdown, 'Untitled');
+export function buildNoteExportHtml(options: NoteExportOptions): string {
   const assets = options.assetDataUris ?? new Map<string, string>();
+  const { body } = splitFrontmatter(options.markdown);
+  const title = options.title || extractDocumentTitle(options.markdown, 'Untitled Note');
   const lines = body.replace(/\r\n/g, '\n').split('\n');
   const htmlParts: string[] = [];
+
+  const renderMathBlock = (tex: string) => {
+    const svg = options.renderMathSvg?.(tex, true) ?? null;
+    if (svg) {
+      htmlParts.push(`<div class="math-block">${svg}</div>`);
+    } else {
+      htmlParts.push(`<pre class="code-block"><code>${escHtml(tex)}</code></pre>`);
+    }
+  };
 
   let i = 0;
   while (i < lines.length) {
     const line = lines[i]!;
 
-    // Display math block: $$ ... $$
+    // Multi-line display math block: $$ ... $$
     if (line.trim() === '$$') {
-      const mathLines: string[] = [];
-      i += 1;
-      while (i < lines.length && lines[i]!.trim() !== '$$') {
-        mathLines.push(lines[i]!);
-        i += 1;
+      let closeIdx = -1;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (lines[j]!.trim() === '$$') {
+          closeIdx = j;
+          break;
+        }
       }
-      if (i < lines.length) i += 1;
-      const tex = mathLines.join('\n').trim();
-      try {
-        const rendered = renderLatexToSvg(tex, { fontSize: 20, color: '#1f2328' });
-        htmlParts.push(`<div class="math-block">${rendered.svg}</div>`);
-      } catch {
-        htmlParts.push(`<pre class="code-block"><code>${escHtml(tex)}</code></pre>`);
+      if (closeIdx > i) {
+        const tex = lines
+          .slice(i + 1, closeIdx)
+          .join('\n')
+          .trim();
+        renderMathBlock(tex);
+        i = closeIdx + 1;
+        continue;
       }
-      continue;
+      // Unclosed $$ falls through to paragraph handling so the loop always advances.
     }
 
     // Single-line display math: $$expr$$
-    const singleMath = line.trim().match(/^\$\$(.+)\$\$$/);
-    if (singleMath) {
-      const tex = singleMath[1]!.trim();
-      try {
-        const rendered = renderLatexToSvg(tex, { fontSize: 20, color: '#1f2328' });
-        htmlParts.push(`<div class="math-block">${rendered.svg}</div>`);
-      } catch {
-        htmlParts.push(`<pre class="code-block"><code>${escHtml(tex)}</code></pre>`);
-      }
+    const singleMath = line.trim().match(/^\$\$(.+?)\$\$$/);
+    if (singleMath && singleMath[1]!.trim().length > 0 && !singleMath[1]!.includes('$$')) {
+      renderMathBlock(singleMath[1]!.trim());
       i += 1;
       continue;
     }
@@ -206,18 +251,13 @@ export function buildNoteExportHtml(options: ExportHtmlOptions): string {
         } else {
           htmlParts.push(`<pre class="code-block"><code>${escHtml(raw)}</code></pre>`);
         }
-      } else if (lang === 'math' || lang === 'latex') {
-        try {
-          const rendered = renderLatexToSvg(raw, { fontSize: 20, color: '#1f2328' });
-          htmlParts.push(`<div class="math-block">${rendered.svg}</div>`);
-        } catch {
-          htmlParts.push(`<pre class="code-block"><code>${escHtml(raw)}</code></pre>`);
-        }
+      } else if (lang === 'math' || lang === 'latex' || lang === 'tex') {
+        renderMathBlock(raw);
       } else if (lang === 'maka-callout') {
         const parsed = safeJson<CalloutBlockData>(raw);
         const tone = parsed?.tone ?? 'info';
         htmlParts.push(
-          `<aside class="callout callout-${escHtml(tone)}">${renderInlineMarkdown(parsed?.text ?? raw, assets)}</aside>`,
+          `<aside class="callout callout-${escHtml(tone)}">${renderInlineMarkdown(parsed?.text ?? raw, assets, options.renderMathSvg)}</aside>`,
         );
       } else if (lang === 'maka-canvas') {
         const parsed = safeJson<CanvasBlockData>(raw);
@@ -233,8 +273,12 @@ export function buildNoteExportHtml(options: ExportHtmlOptions): string {
       } else if (lang === 'maka-web') {
         const parsed = safeJson<WebEmbedBlockData>(raw);
         if (parsed?.url) {
+          const safeHref = sanitizeExportHref(parsed.url);
+          const label = escHtml(parsed.title || parsed.url);
           htmlParts.push(
-            `<div class="live-card"><a href="${escHtml(parsed.url)}">${escHtml(parsed.title || parsed.url)}</a></div>`,
+            safeHref
+              ? `<div class="live-card"><a href="${escHtml(safeHref)}">${label}</a></div>`
+              : `<div class="live-card">${label}</div>`,
           );
         }
       } else if (lang === 'maka-video') {
@@ -265,7 +309,9 @@ export function buildNoteExportHtml(options: ExportHtmlOptions): string {
     const heading = line.match(/^(#{1,6})\s+(.+)$/);
     if (heading) {
       const level = heading[1]!.length;
-      htmlParts.push(`<h${level}>${renderInlineMarkdown(heading[2]!.trim(), assets)}</h${level}>`);
+      htmlParts.push(
+        `<h${level}>${renderInlineMarkdown(heading[2]!.trim(), assets, options.renderMathSvg)}</h${level}>`,
+      );
       i += 1;
       continue;
     }
@@ -297,8 +343,8 @@ export function buildNoteExportHtml(options: ExportHtmlOptions): string {
         bodyRows.push(splitRow(lines[i]!));
         i += 1;
       }
-      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h, assets)}</th>`).join('')}</tr></thead>`;
-      const tbody = `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${renderInlineMarkdown(c, assets)}</td>`).join('')}</tr>`).join('')}</tbody>`;
+      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h, assets, options.renderMathSvg)}</th>`).join('')}</tr></thead>`;
+      const tbody = `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${renderInlineMarkdown(c, assets, options.renderMathSvg)}</td>`).join('')}</tr>`).join('')}</tbody>`;
       htmlParts.push(`<table>${thead}${tbody}</table>`);
       continue;
     }
@@ -311,7 +357,7 @@ export function buildNoteExportHtml(options: ExportHtmlOptions): string {
         i += 1;
       }
       htmlParts.push(
-        `<blockquote>${renderInlineMarkdown(qLines.join('<br />'), assets)}</blockquote>`,
+        `<blockquote>${qLines.map((ql) => renderInlineMarkdown(ql, assets, options.renderMathSvg)).join('<br />')}</blockquote>`,
       );
       continue;
     }
@@ -325,10 +371,10 @@ export function buildNoteExportHtml(options: ExportHtmlOptions): string {
         if (task) {
           const checked = task[1]!.toLowerCase() === 'x';
           items.push(
-            `<li class="task-item"><input type="checkbox" disabled${checked ? ' checked' : ''} /> ${renderInlineMarkdown(task[2]!, assets)}</li>`,
+            `<li class="task-item"><input type="checkbox" disabled${checked ? ' checked' : ''} /> ${renderInlineMarkdown(task[2]!, assets, options.renderMathSvg)}</li>`,
           );
         } else {
-          items.push(`<li>${renderInlineMarkdown(rawItem, assets)}</li>`);
+          items.push(`<li>${renderInlineMarkdown(rawItem, assets, options.renderMathSvg)}</li>`);
         }
         i += 1;
       }
@@ -341,24 +387,29 @@ export function buildNoteExportHtml(options: ExportHtmlOptions): string {
       const items: string[] = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i]!)) {
         const rawItem = lines[i]!.replace(/^\s*\d+\.\s+/, '');
-        items.push(`<li>${renderInlineMarkdown(rawItem, assets)}</li>`);
+        items.push(`<li>${renderInlineMarkdown(rawItem, assets, options.renderMathSvg)}</li>`);
         i += 1;
       }
       htmlParts.push(`<ol>${items.join('')}</ol>`);
       continue;
     }
 
-    // Paragraph
-    const paraLines: string[] = [];
+    // Paragraph — always consume the starting line first so unrecognized lines (e.g. unclosed $$) advance.
+    const paraLines: string[] = [lines[i]!];
+    i += 1;
     while (
       i < lines.length &&
       lines[i]!.trim().length > 0 &&
-      !/^(#{1,6}\s|`{3,}|~{3,}|>|\s*[-*+]\s|\s*\d+\.\s|\$\$)/.test(lines[i]!)
+      !/^(#{1,6}\s|`{3,}|~{3,}|>|\s*[-*+]\s|\s*\d+\.\s)/.test(lines[i]!) &&
+      lines[i]!.trim() !== '$$' &&
+      !/^\$\$(.+?)\$\$$/.test(lines[i]!.trim())
     ) {
       paraLines.push(lines[i]!);
       i += 1;
     }
-    htmlParts.push(`<p>${renderInlineMarkdown(paraLines.join(' '), assets)}</p>`);
+    htmlParts.push(
+      `<p>${renderInlineMarkdown(paraLines.join(' '), assets, options.renderMathSvg)}</p>`,
+    );
   }
 
   return `<!doctype html>
@@ -458,7 +509,7 @@ export function buildNoteExportHtml(options: ExportHtmlOptions): string {
     }
     @media print {
       body { padding: 0; max-width: none; }
-      a { color: #1f2328; }
+      @page { margin: 18mm; }
     }
   </style>
 </head>

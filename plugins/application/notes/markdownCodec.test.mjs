@@ -19,7 +19,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderLatexToSvg } from './ui/latexMath.ts';
+
 import { buildNoteExportHtml } from './ui/noteExport.ts';
 import {
   computeIncomingDiffHighlights,
@@ -31,6 +31,7 @@ import {
   hydrateLiveBlocks,
   joinFrontmatter,
   parseFrontmatterMeta,
+  preprocessDisplayMathMarkdown,
   serializeDocToMarkdown,
   splitFrontmatter,
   updateFrontmatterPriority,
@@ -402,7 +403,28 @@ test('serializeDocToMarkdown escapes pipes in table cells exactly once', () => {
   assert.ok(md.includes('| A\\|B | `x\\|y` |'), md);
 });
 
-test('hydrateLiveBlocks and dehydrateLiveBlocks round-trip Mermaid and LaTeX math blocks', () => {
+test('preprocessDisplayMathMarkdown and hydrateLiveBlocks preserve inline code and list schema', () => {
+  const raw = [
+    '`$$inline_code$$`',
+    '',
+    '- $$list_item$$',
+    '',
+    '$$',
+    '\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}',
+    '$$',
+    '',
+    '```math',
+    '\\sum_{i=1}^n i^2',
+    '```',
+  ].join('\n');
+  const pre = preprocessDisplayMathMarkdown(raw);
+  assert.ok(pre.includes('`$$inline_code$$`'), pre);
+  assert.ok(pre.includes('- $$list_item$$'), pre);
+  assert.ok(
+    pre.includes('```maka-math-dollar\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n```'),
+    pre,
+  );
+
   const doc = {
     type: 'doc',
     content: [
@@ -413,7 +435,16 @@ test('hydrateLiveBlocks and dehydrateLiveBlocks round-trip Mermaid and LaTeX mat
       },
       {
         type: 'paragraph',
-        content: [{ type: 'text', text: '$$\\frac{a+b}{c}$$' }],
+        content: [{ type: 'text', text: '$$x$$', marks: [{ type: 'code' }] }],
+      },
+      {
+        type: 'listItem',
+        content: [{ type: 'paragraph', content: [{ type: 'text', text: '$$x$$' }] }],
+      },
+      {
+        type: 'codeBlock',
+        attrs: { language: 'maka-math-dollar' },
+        content: [{ type: 'text', text: '\\frac{a+b}{c}' }],
       },
       {
         type: 'codeBlock',
@@ -425,30 +456,24 @@ test('hydrateLiveBlocks and dehydrateLiveBlocks round-trip Mermaid and LaTeX mat
   const hydrated = hydrateLiveBlocks(doc);
   assert.deepEqual(
     hydrated.content.map((n) => n.type),
-    ['makaMermaid', 'makaMath', 'makaMath'],
+    ['makaMermaid', 'paragraph', 'listItem', 'makaMath', 'makaMath'],
   );
-  assert.equal(hydrated.content[0].attrs.source, 'flowchart LR\n  A --> B');
-  assert.equal(hydrated.content[1].attrs.source, '\\frac{a+b}{c}');
-  const dehydrated = dehydrateLiveBlocks(hydrated);
-  assert.equal(dehydrated.content[0].attrs.language, 'mermaid');
-  assert.equal(dehydrated.content[1].attrs.language, 'math');
+  assert.equal(hydrated.content[2].content[0].type, 'paragraph');
+  assert.equal(hydrated.content[3].attrs.delimiter, 'dollar');
+  assert.equal(hydrated.content[4].attrs.delimiter, 'fence');
+
+  const md = serializeDocToMarkdown(hydrated);
+  assert.ok(md.includes('$$\n\\frac{a+b}{c}\n$$'), md);
+  assert.ok(md.includes('```math\n\\sum_{i=1}^n i^2\n```'), md);
 });
 
-test('renderLatexToSvg renders fractions, roots, Greek symbols, scripts, and matrices', () => {
-  const res = renderLatexToSvg('\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}');
-  assert.ok(res.svg.startsWith('<svg '), res.svg);
-  assert.ok(res.svg.includes('<line '), res.svg);
-  assert.ok(res.svg.includes('<path '), res.svg);
-  assert.ok(res.svg.includes('±'), res.svg);
-  assert.ok(res.width > 40 && res.height > 30);
-
-  const matrix = renderLatexToSvg('\\begin{pmatrix} \\alpha & 0 \\\\ 0 & \\beta \\end{pmatrix}');
-  assert.ok(matrix.svg.includes('α') && matrix.svg.includes('β'), matrix.svg);
-});
-
-test('buildNoteExportHtml compiles Markdown, inline/block math, Mermaid, and embedded assets', () => {
+test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and safe href protocols', () => {
   const md = [
     '# Technical Spec',
+    '',
+    '$$ unclosed formula line',
+    '',
+    'Visit [docs](https://example.org/?a=1&b=2) and [bad](javascript:alert(1)).',
     '',
     'Energy is $E = mc^2$ and see [[Design]].',
     '',
@@ -459,6 +484,10 @@ test('buildNoteExportHtml compiles Markdown, inline/block math, Mermaid, and emb
     '```mermaid',
     'flowchart LR',
     '  A --> B',
+    '```',
+    '',
+    '```maka-web',
+    '{"url":"javascript:alert(2)","title":"Blocked"}',
     '```',
     '',
     '![diagram](note-asset://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png)',
@@ -477,7 +506,12 @@ test('buildNoteExportHtml compiles Markdown, inline/block math, Mermaid, and emb
       ],
     ]),
     renderMermaidSvg: () => '<svg class="mock-mermaid"></svg>',
+    renderMathSvg: (tex) => `<svg data-tex="${tex.length}"></svg>`,
   });
+  assert.ok(html.includes('href="https://example.org/?a=1&amp;b=2"'), html);
+  assert.ok(!html.includes('&amp;amp;'), html);
+  assert.ok(!html.includes('javascript:'), html);
+  assert.ok(html.includes('$$ unclosed formula line'), html);
 
   assert.ok(html.includes('<h1>Technical Spec</h1>'));
   assert.ok(html.includes('class="inline-math"'));

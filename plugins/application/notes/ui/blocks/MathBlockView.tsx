@@ -17,9 +17,8 @@
  * under the License.
  */
 
-import { cleanup, effect, Image, signal, Text, View } from 'nsh';
-import { Input, type RichNodeViewProps } from 'nsh/base';
-import { host as nativeHost } from 'maka/host';
+import { signal, Text, View } from 'nsh';
+import { Input, TextView, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
 import {
@@ -32,7 +31,6 @@ import {
   radius,
   stateLayer,
 } from '../../../../../products/maka/workbench/app/ui';
-import { renderLatexToSvg } from '../latexMath';
 
 export interface MathBlockCallbacks {
   quoteFormula?: (source: string) => void;
@@ -42,53 +40,14 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
   return function MathBlockView(props: RichNodeViewProps) {
     const editing = signal(false);
     const draft = signal('');
-    const rendered = signal<{ uri: string; width: number; height: number } | null>(null);
-    const renderError = signal<string | null>(null);
     const source = () =>
       typeof props.node.attrs.source === 'string' ? props.node.attrs.source : '';
 
-    let alive = true;
-    let seq = 0;
-    cleanup(() => {
-      alive = false;
-      ++seq;
-    });
-
-    effect(() => {
-      const tex = (editing() ? draft() : source()).trim();
-      const color = C.text;
-      const ticket = ++seq;
-      if (!tex) {
-        rendered.set(null);
-        renderError.set(null);
-        return;
-      }
-      try {
-        const { svg, width, height } = renderLatexToSvg(tex, { fontSize: 20, color });
-        renderError.set(null);
-        const diagramImage = (
-          nativeHost as unknown as { diagramImage?: (s: string) => Promise<string> }
-        ).diagramImage;
-        if (typeof diagramImage === 'function') {
-          void diagramImage(svg)
-            .then((uri) => {
-              if (alive && ticket === seq) rendered.set({ uri, width, height });
-            })
-            .catch(() => {
-              if (alive && ticket === seq) {
-                const dataUri = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
-                rendered.set({ uri: dataUri, width, height });
-              }
-            });
-        } else {
-          const dataUri = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
-          rendered.set({ uri: dataUri, width, height });
-        }
-      } catch (reason) {
-        rendered.set(null);
-        renderError.set(reason instanceof Error ? reason.message : String(reason));
-      }
-    });
+    const activeTex = () => (editing() ? draft() : source()).trim();
+    const previewMarkdown = () => {
+      const tex = activeTex();
+      return tex ? `$$\n${tex}\n$$` : '';
+    };
 
     const openEditor = () => {
       draft.set(source());
@@ -135,29 +94,32 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
                 accessibilityLabel={tr('Quote formula to Agent')}
                 onPress={() => callbacks?.quoteFormula?.(source())}
                 style={{
-                  height: 22,
-                  paddingHorizontal: 8,
+                  paddingHorizontal: 7,
+                  paddingVertical: 3,
                   borderRadius: radius(6),
-                  alignItems: 'center',
-                  justifyContent: 'center',
+                  backgroundColor: stateLayer('hover'),
                 }}
               >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Quote')}</Text>
+                <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Quote')}</Text>
               </Button>
             </If>
             <Button
               accessibilityLabel={editing() ? tr('Apply formula') : tr('Edit LaTeX source')}
               onPress={() => (editing() ? commit() : openEditor())}
               style={{
-                height: 22,
-                paddingHorizontal: 8,
+                paddingHorizontal: 7,
+                paddingVertical: 3,
                 borderRadius: radius(6),
-                backgroundColor: editing() ? stateLayer('selected') : 'transparent',
-                alignItems: 'center',
-                justifyContent: 'center',
+                backgroundColor: editing() ? C.accent : stateLayer('hover'),
               }}
             >
-              <Text style={{ ...captionTextStyle, color: editing() ? C.accentText : C.secondary }}>
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  color: editing() ? C.surface : C.text,
+                  fontWeight: fontWeights.medium,
+                }}
+              >
                 {editing() ? tr('Done') : tr('Edit')}
               </Text>
             </Button>
@@ -170,53 +132,53 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
               padding: 10,
               borderBottomWidth: lineWidth(),
               borderBottomColor: C.lineSoft,
-              backgroundColor: C.card,
+              backgroundColor: C.surface,
+              gap: 6,
             }}
           >
             <Input
-              multiline
               value={draft()}
-              onChange={({ value }) => {
-                draft.set(value);
-                props.updateAttributes({ source: value });
-              }}
-              placeholder="\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}"
+              onChange={({ value }) => draft.set(value)}
+              onSubmit={commit}
+              multiline
+              placeholder="\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}"
               style={{
                 ...codeTextStyle,
-                minHeight: 72,
-                padding: 8,
-                borderRadius: radius(8),
-                backgroundColor: C.panel,
                 color: C.text,
+                minHeight: 68,
+                padding: 8,
+                borderRadius: radius(6),
+                borderWidth: lineWidth(),
+                borderColor: C.line,
+                backgroundColor: C.panel,
               }}
             />
+            <Text style={{ ...captionTextStyle, color: C.muted }}>
+              {tr(
+                'Supports KaTeX / AMS LaTeX (fractions, roots, matrices, aligned, cases, Greek, integrals).',
+              )}
+            </Text>
           </View>
         </If>
 
         <View
           style={{
-            padding: 14,
+            paddingHorizontal: 14,
+            paddingVertical: 12,
             alignItems: 'center',
             justifyContent: 'center',
             minHeight: 48,
           }}
         >
           <If
-            when={rendered() !== null}
+            when={previewMarkdown().length > 0}
             else={
-              <Text style={{ ...codeTextStyle, color: renderError() ? C.danger : C.muted }}>
-                {renderError() ?? (source().trim() || tr('Empty formula'))}
-              </Text>
+              <Button onPress={openEditor} style={{ padding: 6 }}>
+                <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Empty formula')}</Text>
+              </Button>
             }
           >
-            <Image
-              src={rendered()!.uri}
-              style={{
-                width: rendered()!.width,
-                height: rendered()!.height,
-                maxWidth: '100%',
-              }}
-            />
+            <TextView markdown={previewMarkdown()} style={{ width: '100%' }} />
           </If>
         </View>
       </View>

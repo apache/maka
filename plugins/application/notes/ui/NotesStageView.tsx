@@ -21,7 +21,6 @@ import {
   cleanup,
   computed,
   effect,
-  importModule,
   keymap,
   platform,
   Scroll,
@@ -39,6 +38,7 @@ import {
   replaceSuggestion,
   RichEditor,
   setSuggestionOpen,
+  TextView,
   toggleMark,
 } from 'nsh/base';
 import type {
@@ -72,6 +72,7 @@ import {
   formatTimestamp,
   hydrateLiveBlocks,
   parseFrontmatterMeta,
+  preprocessDisplayMathMarkdown,
   serializeDocToMarkdown,
   splitFrontmatter,
   updateFrontmatterPriority,
@@ -83,7 +84,7 @@ import {
   type RichDocNode,
 } from './markdownCodec';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
-import type { diagramSvg as DiagramSvgFn } from '../../../../products/maka/workbench/app/mermaid';
+import { loadDiagramSvg } from '../../../../products/maka/workbench/app/MermaidView';
 import { buildNoteExportHtml } from './noteExport';
 import { NotesDocList, NotesFullscreenSidebar } from './NotesSidebar';
 import {
@@ -643,7 +644,7 @@ export function NotesStageView(props: {
         let settledJson = '';
         suppressChange = true;
         try {
-          editor.setContent(hydratedAssets.markdown, 'markdown');
+          editor.setContent(preprocessDisplayMathMarkdown(hydratedAssets.markdown), 'markdown');
           const parsed = editor.getJSON() as RichDocNode;
           const hydrated = hydrateLiveBlocks(parsed);
           if (JSON.stringify(hydrated) !== JSON.stringify(parsed)) {
@@ -766,17 +767,15 @@ export function NotesStageView(props: {
       await Promise.all(
         [...uniqueUris].map(async (assetUri) => {
           if (VIDEO_ASSET_EXT_RE.test(assetUri)) return;
-          const resolved = await store.resolveAssetDataUri(assetUri);
-          if (resolved && resolved.startsWith('data:')) {
-            assetDataUris.set(assetUri, resolved);
-          }
+          const dataUri = await store.readAssetAsDataUri(assetUri);
+          assetDataUris.set(assetUri, dataUri);
         }),
       );
 
       let renderMermaidSvg: ((src: string) => string | null) | undefined;
       if (/^(`{3,}|~{3,})\s*mermaid\b/im.test(markdown)) {
         try {
-          const mod = await importModule<{ diagramSvg: typeof DiagramSvgFn }>('maka-mermaid.js');
+          const mod = await loadDiagramSvg();
           renderMermaidSvg = (src: string) => {
             try {
               const out = mod.diagramSvg(
@@ -804,11 +803,18 @@ export function NotesStageView(props: {
         }
       }
 
+      const renderMathSvg =
+        typeof TextView.renderMathSvg === 'function'
+          ? (tex: string, display: boolean) =>
+              TextView.renderMathSvg(tex, display, display ? 18 : 14) ?? null
+          : undefined;
+
       const html = buildNoteExportHtml({
         markdown,
         title,
         assetDataUris,
         renderMermaidSvg,
+        renderMathSvg,
       });
 
       if (host.exportNoteDocument) {

@@ -3106,6 +3106,7 @@
   "Summarize context for the next request": "Суммировать контекст для следующего запроса",
   "Summary": "Сводка",
   "Support effort {level}": "Поддержка уровня {level}",
+  "Supports KaTeX / AMS LaTeX (fractions, roots, matrices, aligned, cases, Greek, integrals).": "Поддерживает KaTeX / AMS LaTeX (дроби, корни, матрицы, aligned, cases, греческий алфавит, интегралы).",
   "Switch document": "Переключить документ",
   "Switch sibling": "Переключить соседний диалог",
   "Switch worktree": "Переключить worktree",

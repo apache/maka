@@ -3106,6 +3106,7 @@
   "Summarize context for the next request": "다음 요청을 위해 컨텍스트 요약",
   "Summary": "요약",
   "Support effort {level}": "{level} 추론 강도 지원",
+  "Supports KaTeX / AMS LaTeX (fractions, roots, matrices, aligned, cases, Greek, integrals).": "KaTeX / AMS LaTeX(분수, 제곱근, 행렬, aligned, cases, 그리스 문자, 적분)를 지원합니다.",
   "Switch document": "문서 전환",
   "Switch sibling": "형제 대화 전환",
   "Switch worktree": "워크트리 전환",

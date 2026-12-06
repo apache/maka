@@ -391,6 +391,7 @@ export function buildNotesEditorConfig(callbacks: {
       selectable: true,
       attrs: {
         source: { default: '' },
+        delimiter: { default: 'dollar' },
       },
     },
     addNodeView: () => MathNodeView,

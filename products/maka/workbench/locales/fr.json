@@ -3106,6 +3106,7 @@
   "Summarize context for the next request": "Résumer le contexte pour la prochaine requête",
   "Summary": "Résumé",
   "Support effort {level}": "Prendre en charge l’effort {level}",
+  "Supports KaTeX / AMS LaTeX (fractions, roots, matrices, aligned, cases, Greek, integrals).": "Prend en charge KaTeX / AMS LaTeX (fractions, racines, matrices, aligned, cases, grec, intégrales).",
   "Switch document": "Changer de document",
   "Switch sibling": "Changer de conversation sœur",
   "Switch worktree": "Changer de worktree",

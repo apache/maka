@@ -3684,6 +3684,19 @@ impl TextView {
             .markdown(&markdown);
         extract_headings(&doc)
     }
+
+    /// Typesets a TeX formula into a self-contained SVG with vector glyph outlines.
+    pub fn render_math_svg(
+        tex: String,
+        display: Option<bool>,
+        font_size: Option<f64>,
+    ) -> Option<String> {
+        super::formula::render_svg(
+            &tex,
+            display.unwrap_or(true),
+            font_size.unwrap_or(18.0) as f32,
+        )
+    }
 }
 
 /// Lines that stand out more than the theme's borders (quotes' and

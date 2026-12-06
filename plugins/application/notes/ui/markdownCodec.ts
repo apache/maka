@@ -345,10 +345,86 @@ function nodeSize(node: RichDocNode): number {
   return node.type === 'doc' ? inner : inner + 2;
 }
 
+/**
+ * Lift standalone top-level `$$ ... $$` display-math blocks into temporary
+ * `maka-math-dollar` fences BEFORE GFM parsing so TeX backslashes are preserved
+ * verbatim and inline code like `\`$$x$$\`` or list items like `- $$x$$` are
+ * never misparsed as display math blocks.
+ */
+export function preprocessDisplayMathMarkdown(markdown: string): string {
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+  const out: string[] = [];
+  let inFence: { ch: string; len: number } | null = null;
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+
+    if (inFence) {
+      out.push(line);
+      const closeRe = new RegExp(`^${inFence.ch}{${inFence.len},}\\s*$`);
+      if (closeRe.test(trimmed)) inFence = null;
+      i += 1;
+      continue;
+    }
+
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      inFence = { ch: marker[0]!, len: marker.length };
+      out.push(line);
+      i += 1;
+      continue;
+    }
+
+    // Only top-level (0-3 spaces indent) standalone $$ blocks — never inside lists or indented code.
+    if (/^ {0,3}\$\$/.test(line)) {
+      const single = trimmed.match(/^\$\$(.+?)\$\$$/);
+      if (single && single[1]!.trim().length > 0 && !single[1]!.includes('$$')) {
+        out.push('```maka-math-dollar');
+        out.push(single[1]!.trim());
+        out.push('```');
+        i += 1;
+        continue;
+      }
+      if (trimmed === '$$') {
+        let closeIdx = -1;
+        for (let j = i + 1; j < lines.length; j += 1) {
+          if (lines[j]!.trim() === '$$') {
+            closeIdx = j;
+            break;
+          }
+        }
+        if (closeIdx > i) {
+          const body = lines
+            .slice(i + 1, closeIdx)
+            .join('\n')
+            .trim();
+          if (body.length > 0) {
+            out.push('```maka-math-dollar');
+            out.push(body);
+            out.push('```');
+            i = closeIdx + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    out.push(line);
+    i += 1;
+  }
+
+  return out.join('\n');
+}
+
 export function hydrateLiveBlocks(doc: RichDocNode): RichDocNode {
   if (!Array.isArray(doc.content)) return doc;
-  const content = doc.content.map((node): RichDocNode => {
-    if (node.type === 'codeBlock') {
+  const parentType = doc.type;
+  const content = doc.content.map((node, idx): RichDocNode => {
+    const isListLead = (parentType === 'listItem' || parentType === 'taskItem') && idx === 0;
+    if (node.type === 'codeBlock' && !isListLead) {
       const lang = String(node.attrs?.language ?? '')
         .trim()
         .toLowerCase();
@@ -447,22 +523,17 @@ export function hydrateLiveBlocks(doc: RichDocNode): RichDocNode {
         };
       }
 
-      if (lang === 'math' || lang === 'latex') {
+      if (lang === 'maka-math-dollar') {
         return {
           type: 'makaMath',
-          attrs: { source: raw },
+          attrs: { source: raw, delimiter: 'dollar' },
         };
       }
-    }
 
-    // Hydrate standard display-math paragraphs ($$ ... $$) into live Math blocks.
-    if (node.type === 'paragraph') {
-      const rawText = nodeText(node).trim();
-      const displayMatch = rawText.match(/^\$\$([\s\S]+?)\$\$$/);
-      if (displayMatch && displayMatch[1]!.trim().length > 0) {
+      if (lang === 'math' || lang === 'latex' || lang === 'tex') {
         return {
           type: 'makaMath',
-          attrs: { source: displayMatch[1]!.trim() },
+          attrs: { source: raw, delimiter: 'fence' },
         };
       }
     }
@@ -567,9 +638,10 @@ export function dehydrateLiveBlocks(doc: RichDocNode): RichDocNode {
     }
 
     if (node.type === 'makaMath') {
+      const delim = node.attrs?.delimiter === 'fence' ? 'math' : 'maka-math-dollar';
       return {
         type: 'codeBlock',
-        attrs: { language: 'math' },
+        attrs: { language: delim },
         content: [{ type: 'text', text: String(node.attrs?.source ?? '') }],
       };
     }
@@ -768,6 +840,9 @@ function serializeBlock(node: RichDocNode, indent = ''): string {
     case 'codeBlock': {
       const lang = String(node.attrs?.language ?? '').trim();
       const raw = nodeText(node);
+      if (lang === 'maka-math-dollar') {
+        return `${indent}$$\n${raw.trim()}\n${indent}$$`;
+      }
       const fence = raw.includes('```') ? '````' : '```';
       return `${indent}${fence}${lang}\n${raw}\n${indent}${fence}`;
     }
@@ -819,6 +894,11 @@ function serializeBlock(node: RichDocNode, indent = ''): string {
       return serializeTable(node);
     case 'makaMath': {
       const tex = String(node.attrs?.source ?? '').trim();
+      if (node.attrs?.delimiter === 'fence') {
+        return `${indent}\`\`\`math
+${tex}
+${indent}\`\`\``;
+      }
       return `${indent}$$
 ${tex}
 ${indent}$$`;
