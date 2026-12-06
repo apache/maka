@@ -141,7 +141,7 @@ export function NewChatSheet(props: {
     if (currentRole?.backendDisplay?.backend) {
       const nextBackend =
         index !== ''
-          ? models()[Number(index)]?.selection ?? null
+          ? (models()[Number(index)]?.selection ?? null)
           : defaultModel()
             ? modelBackend(defaultModel()!)
             : null;
@@ -345,9 +345,7 @@ export function NewChatSheet(props: {
 
   const createInput = (): CreateInput | null => {
     const isRoom = modeIndex() === 1;
-    const role = isRoom
-      ? null
-      : (roles().find((item) => item.slug === selectedRoleSlug()) ?? null);
+    const role = isRoom ? null : (roles().find((item) => item.slug === selectedRoleSlug()) ?? null);
     const backend = isRoom ? null : (role?.backendDisplay?.backend ?? selectedBackend());
     const picked = workspaces().find((w) => w.id === selectedWorkspaceId());
     if (!picked || (!isRoom && !backend)) return null;

@@ -30,7 +30,12 @@ test('encodes a four-byte big-endian UTF-8 byte count followed by JSON', () => {
 
 test('parses fragmented prefixes and UTF-8, then a coalesced frame', async () => {
   const wire = Buffer.concat([unicodeFrame, readyFrame]);
-  const chunks = [wire.subarray(0, 1), wire.subarray(1, 4), wire.subarray(4, 15), wire.subarray(15)];
+  const chunks = [
+    wire.subarray(0, 1),
+    wire.subarray(1, 4),
+    wire.subarray(4, 15),
+    wire.subarray(15),
+  ];
   assert.deepEqual(await Array.fromAsync(decodeFrames(chunks)), [
     { value: '稳🌱' },
     { kind: 'ready' },
@@ -39,21 +44,32 @@ test('parses fragmented prefixes and UTF-8, then a coalesced frame', async () =>
 
 test('rejects an incomplete prefix or body at EOF', async () => {
   for (const partial of [unicodeFrame.subarray(0, 3), unicodeFrame.subarray(0, -1)]) {
-    await assert.rejects(Array.fromAsync(decodeFrames([readyFrame, partial])), /before a complete frame/);
+    await assert.rejects(
+      Array.fromAsync(decodeFrames([readyFrame, partial])),
+      /before a complete frame/,
+    );
   }
 });
 
 test('rejects zero length, invalid UTF-8 and invalid JSON', async () => {
   await assert.rejects(Array.fromAsync(decodeFrames([Buffer.alloc(4)])), /frame length/);
-  await assert.rejects(Array.fromAsync(decodeFrames([Buffer.from('0000000322ff22', 'hex')])),
-    { code: 'ERR_ENCODING_INVALID_ENCODED_DATA' });
-  await assert.rejects(Array.fromAsync(decodeFrames([Buffer.from('000000017b', 'hex')])), SyntaxError);
+  await assert.rejects(Array.fromAsync(decodeFrames([Buffer.from('0000000322ff22', 'hex')])), {
+    code: 'ERR_ENCODING_INVALID_ENCODED_DATA',
+  });
+  await assert.rejects(
+    Array.fromAsync(decodeFrames([Buffer.from('000000017b', 'hex')])),
+    SyntaxError,
+  );
 });
 
 test('rejects an ambiguous single invocation before opening the Host', async () => {
   const lane = { logicalLane: 'one', model: 'mock-model', prompt: 'edit', workspace: '/tmp/lane' };
   await assert.rejects(
-    runMakaHostIpc({ root: '/tmp/unused', batch: false, lanes: [lane, { ...lane, logicalLane: 'two' }] }),
+    runMakaHostIpc({
+      root: '/tmp/unused',
+      batch: false,
+      lanes: [lane, { ...lane, logicalLane: 'two' }],
+    }),
     /exactly one in single mode/,
   );
 });

@@ -23,7 +23,12 @@ import { open, readFile, writeFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs, promisify } from 'node:util';
-import { parseBenchmarkCommand, replaceUnique, resolveWorkspaceFile, workspaceRoot } from './fixtures.mjs';
+import {
+  parseBenchmarkCommand,
+  replaceUnique,
+  resolveWorkspaceFile,
+  workspaceRoot,
+} from './fixtures.mjs';
 
 const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const execFileAsync = promisify(execFile);
@@ -32,8 +37,16 @@ const writeFlags = constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW
 const tools = [
   ['bench_read_file', 'Read a UTF-8 file in the benchmark workspace.', ['path']],
   ['bench_write_file', 'Write a UTF-8 file in the benchmark workspace.', ['path', 'content']],
-  ['bench_edit_file', 'Replace one exact match in a workspace file.', ['path', 'old_string', 'new_string']],
-  ['bench_exec_shell', 'Run a fixed-line grep or literal printf in the benchmark workspace.', ['command']],
+  [
+    'bench_edit_file',
+    'Replace one exact match in a workspace file.',
+    ['path', 'old_string', 'new_string'],
+  ],
+  [
+    'bench_exec_shell',
+    'Run a fixed-line grep or literal printf in the benchmark workspace.',
+    ['command'],
+  ],
 ].map(([name, description, required]) => ({
   name,
   description,
@@ -48,15 +61,20 @@ const tools = [
 async function runShell(root, command) {
   const parsed = parseBenchmarkCommand(command);
   // Pass fixture values as arguments to fixed shell source.
-  const args = parsed.kind === 'grep'
-    ? ['exec grep -Fx -- "$1" "$2"', parsed.marker, await resolveWorkspaceFile(root, parsed.path)]
-    : ['printf "%s" "$1"', parsed.text];
+  const args =
+    parsed.kind === 'grep'
+      ? ['exec grep -Fx -- "$1" "$2"', parsed.marker, await resolveWorkspaceFile(root, parsed.path)]
+      : ['printf "%s" "$1"', parsed.text];
   const [source, ...operands] = args;
   try {
-    const { stdout, stderr } = await execFileAsync('/bin/sh', ['-c', source, 'bench', ...operands], {
-      cwd: root,
-      env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
-    });
+    const { stdout, stderr } = await execFileAsync(
+      '/bin/sh',
+      ['-c', source, 'bench', ...operands],
+      {
+        cwd: root,
+        env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+      },
+    );
     return { text: stdout + stderr, exitCode: 0 };
   } catch (error) {
     if (!Number.isInteger(error.code)) throw error;
@@ -67,9 +85,13 @@ async function runShell(root, command) {
 async function runTool(root, tool, args) {
   const schema = tools.find(({ name }) => name === tool)?.inputSchema;
   if (!schema) throw new Error(`Unknown benchmark tool ${tool}`);
-  if (!args || typeof args !== 'object' || Array.isArray(args)
-      || Object.keys(args).length !== schema.required.length
-      || schema.required.some((key) => !Object.hasOwn(args, key) || typeof args[key] !== 'string')) {
+  if (
+    !args ||
+    typeof args !== 'object' ||
+    Array.isArray(args) ||
+    Object.keys(args).length !== schema.required.length ||
+    schema.required.some((key) => !Object.hasOwn(args, key) || typeof args[key] !== 'string')
+  ) {
     throw new Error(`Expected string arguments: ${schema.required.join(', ')}`);
   }
   if (tool === 'bench_exec_shell') return runShell(root, args.command);
@@ -128,8 +150,11 @@ async function serve(root, audit, sequence) {
     }
     const id = request?.id;
     const validId = typeof id === 'string' || Number.isFinite(id);
-    if (request?.jsonrpc !== '2.0' || typeof request.method !== 'string'
-        || (id !== undefined && !validId)) {
+    if (
+      request?.jsonrpc !== '2.0' ||
+      typeof request.method !== 'string' ||
+      (id !== undefined && !validId)
+    ) {
       return errorResponse(validId ? id : null, -32600, 'Invalid request');
     }
     if (id === undefined) return null;
@@ -171,13 +196,15 @@ async function serve(root, audit, sequence) {
   let failure;
   for await (const line of input) {
     if (failure) break;
-    const operation = handleLine(line).then((response) => {
-      if (response) process.stdout.write(JSON.stringify(response) + '\n');
-    }).catch((error) => {
-      failure ??= error;
-      input.close();
-      process.stdin.pause();
-    });
+    const operation = handleLine(line)
+      .then((response) => {
+        if (response) process.stdout.write(JSON.stringify(response) + '\n');
+      })
+      .catch((error) => {
+        failure ??= error;
+        input.close();
+        process.stdin.pause();
+      });
     pending.add(operation);
     void operation.then(() => pending.delete(operation));
   }
@@ -187,17 +214,26 @@ async function serve(root, audit, sequence) {
 
 async function main() {
   const { values } = parseArgs({
-    options: { workspace: { type: 'string' }, 'audit-log': { type: 'string' }, 'resume-audit': { type: 'boolean' } },
+    options: {
+      workspace: { type: 'string' },
+      'audit-log': { type: 'string' },
+      'resume-audit': { type: 'boolean' },
+    },
   });
   const auditPath = values['audit-log'];
   if (!values.workspace || !isAbsolute(values.workspace) || !auditPath) {
-    throw new Error('Usage: node mcp-server.mjs --workspace <absolute-directory> --audit-log <jsonl-path>');
+    throw new Error(
+      'Usage: node mcp-server.mjs --workspace <absolute-directory> --audit-log <jsonl-path>',
+    );
   }
   const root = await workspaceRoot(values.workspace);
   const resume = values['resume-audit'];
   const audit = await open(
     auditPath,
-    (resume ? constants.O_RDWR : constants.O_WRONLY) | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW,
+    (resume ? constants.O_RDWR : constants.O_WRONLY) |
+      constants.O_CREAT |
+      constants.O_APPEND |
+      constants.O_NOFOLLOW,
     0o600,
   );
   try {

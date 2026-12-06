@@ -89,7 +89,10 @@ async function withCleanup(run, cleanup) {
     } catch (error) {
       if (!failure) throw error;
       if (failure !== error) {
-        throw new AggregateError([failure, error], `${failure.message}. Cleanup failed: ${error.message}`);
+        throw new AggregateError(
+          [failure, error],
+          `${failure.message}. Cleanup failed: ${error.message}`,
+        );
       }
     }
   }
@@ -97,9 +100,11 @@ async function withCleanup(run, cleanup) {
 
 async function withSocket(endpoint, run) {
   const socket = createConnection(endpoint);
-  const closed = new Promise(resolve => socket.once('close', resolve));
+  const closed = new Promise((resolve) => socket.once('close', resolve));
   let socketError;
-  socket.on('error', error => { socketError = error; });
+  socket.on('error', (error) => {
+    socketError = error;
+  });
   const frames = decodeFrames(socket);
   const channel = {
     send(value) {
@@ -111,12 +116,15 @@ async function withSocket(endpoint, run) {
       return frame.value;
     },
   };
-  return withCleanup(() => run(channel), async () => {
-    socket.destroy();
-    await closed;
-    await frames.return();
-    if (socketError) throw socketError;
-  });
+  return withCleanup(
+    () => run(channel),
+    async () => {
+      socket.destroy();
+      await closed;
+      await frames.return();
+      if (socketError) throw socketError;
+    },
+  );
 }
 
 async function readRecord(path) {
@@ -140,10 +148,17 @@ async function discover(root) {
   if (typeof marker?.rootId !== 'string' || !/^[a-f0-9]{64}$/.test(marker.rootId)) {
     throw new Error('Invalid Maka State Root marker');
   }
-  const record = await readRecord(join(userInfo().homedir, namespace, marker.rootId, 'registration.json'));
-  if (record?.version !== version || record.rootId !== marker.rootId
-      || !uuid.test(record.hostEpoch) || record.hostEpoch === nilUuid
-      || typeof record.endpoint !== 'string' || !isAbsolute(record.endpoint)) {
+  const record = await readRecord(
+    join(userInfo().homedir, namespace, marker.rootId, 'registration.json'),
+  );
+  if (
+    record?.version !== version ||
+    record.rootId !== marker.rootId ||
+    !uuid.test(record.hostEpoch) ||
+    record.hostEpoch === nilUuid ||
+    typeof record.endpoint !== 'string' ||
+    !isAbsolute(record.endpoint)
+  ) {
     throw new Error('Maka discovery does not match the State Root or protocol');
   }
   return record;
@@ -168,13 +183,20 @@ function expectReply(reply, kind, operation) {
 }
 
 async function verifyRegistration(record) {
-  await withSocket(record.endpoint, async channel => {
+  await withSocket(record.endpoint, async (channel) => {
     channel.send(opening(record.hostEpoch, { kind: 'status' }));
     const { value: status } = expectReply(await channel.receive(), 'status', 'Host discovery');
-    if (status.version !== version || status.epoch !== record.hostEpoch
-        || status.root_id !== record.rootId || status.pid !== record.pid
-        || status.generation !== record.generation || status.lifecycle_mode !== record.lifecycleMode
-        || !isDeepStrictEqual(status.source, record.source) || status.closing || status.closed) {
+    if (
+      status.version !== version ||
+      status.epoch !== record.hostEpoch ||
+      status.root_id !== record.rootId ||
+      status.pid !== record.pid ||
+      status.generation !== record.generation ||
+      status.lifecycle_mode !== record.lifecycleMode ||
+      !isDeepStrictEqual(status.source, record.source) ||
+      status.closing ||
+      status.closed
+    ) {
       throw new Error('Maka Host discovery is stale, incompatible or unready');
     }
   });
@@ -187,7 +209,7 @@ function hostCalls(endpoint, { epoch, session, catalogue, consumers, source }) {
     const consumer = consumers[service];
     if (!registrationEpoch || !consumer) throw new Error(`Unavailable Maka endpoint: ${service}`);
 
-    return withSocket(endpoint, async channel => {
+    return withSocket(endpoint, async (channel) => {
       channel.send(opening(epoch, { kind: 'call', session }));
       expectReply(await channel.receive(), 'accepted', operation);
       channel.send({
@@ -221,8 +243,14 @@ function hostCalls(endpoint, { epoch, session, catalogue, consumers, source }) {
         unwrapResult(reply.cleanup, operation);
         const { receipt } = reply.reply;
         const outcome = receipt.outcome;
-        if (receipt.kind !== 'recorded' || receipt.cleanup.kind !== 'confirmed' || outcome.kind !== 'returned') {
-          throw new Error(`${operation}: mutation did not return a confirmed outcome: ${JSON.stringify(receipt)}`);
+        if (
+          receipt.kind !== 'recorded' ||
+          receipt.cleanup.kind !== 'confirmed' ||
+          outcome.kind !== 'returned'
+        ) {
+          throw new Error(
+            `${operation}: mutation did not return a confirmed outcome: ${JSON.stringify(receipt)}`,
+          );
         }
         if (outcome.result.kind === 'failure') {
           throw new Error(`${operation}: ${outcome.result.diagnostic}`);
@@ -246,23 +274,30 @@ function hostCalls(endpoint, { epoch, session, catalogue, consumers, source }) {
           }
           return expectReply(reply, 'item', operation).value;
         };
-        return withCleanup(() => run(pull), async () => {
-          if (terminal) return;
-          channel.send({ kind: 'cancel' });
-          const reply = await channel.receive();
-          unwrapResult(reply.cleanup, operation);
-        });
+        return withCleanup(
+          () => run(pull),
+          async () => {
+            if (terminal) return;
+            channel.send({ kind: 'cancel' });
+            const reply = await channel.receive();
+            unwrapResult(reply.cleanup, operation);
+          },
+        );
       });
     },
   };
 }
 
 async function selectBackends(host, lanes) {
-  const wanted = new Map(lanes.map(lane => [lane.logicalLane, lane]));
+  const wanted = new Map(lanes.map((lane) => [lane.logicalLane, lane]));
   const byId = new Map();
   let request = { kind: 'start' };
   while (wanted.size > 0) {
-    const page = expectReply(await host.query('settings', 'connections', request), 'ready', 'settings.connections');
+    const page = expectReply(
+      await host.query('settings', 'connections', request),
+      'ready',
+      'settings.connections',
+    );
     for (const connection of page.connections) {
       const lane = wanted.get(connection.slug);
       if (lane && connection.enabled) byId.set(connection.basis.connectionId, lane);
@@ -275,11 +310,22 @@ async function selectBackends(host, lanes) {
   const backends = new Map();
   request = { kind: 'start' };
   while (byId.size > 0) {
-    const page = expectReply(await host.query('settings', 'models', request), 'ready', 'settings.models');
-    for (const { selection: { connectionId, modelId } } of page.choices) {
+    const page = expectReply(
+      await host.query('settings', 'models', request),
+      'ready',
+      'settings.models',
+    );
+    for (const {
+      selection: { connectionId, modelId },
+    } of page.choices) {
       const lane = byId.get(connectionId);
       if (lane?.model === modelId) {
-        backends.set(lane.logicalLane, { kind: 'model', connectionId, modelId, thinkingLevel: null });
+        backends.set(lane.logicalLane, {
+          kind: 'model',
+          connectionId,
+          modelId,
+          thinkingLevel: null,
+        });
         byId.delete(connectionId);
       }
     }
@@ -294,19 +340,23 @@ function readWork(host, sessionId, target, cursor = null) {
 }
 
 function followRun(host, sessionId, messageId, after) {
-  return host.watch(sessionId, after, async pull => {
+  return host.watch(sessionId, after, async (pull) => {
     let queued = true;
     let runId;
     while (true) {
       const page = await pull();
       if (page.kind === 'interactions' && page.pending.entries.length > 0) {
-        throw new Error(`Run blocked by pending interactions: ${JSON.stringify(page.pending.entries)}`);
+        throw new Error(
+          `Run blocked by pending interactions: ${JSON.stringify(page.pending.entries)}`,
+        );
       }
       if (page.kind === 'queue') {
-        queued = page.queue.entries.some(entry => entry.messageId === messageId);
+        queued = page.queue.entries.some((entry) => entry.messageId === messageId);
       }
       if (page.kind === 'events' && runId !== undefined) {
-        const ended = page.events.find(event => event.runId === runId && event.fact.kind === 'ended');
+        const ended = page.events.find(
+          (event) => event.runId === runId && event.fact.kind === 'ended',
+        );
         if (ended) return { runId, through: ended.sequence };
       }
       if (!queued && runId === undefined && (page.kind === 'queue' || page.kind === 'events')) {
@@ -327,11 +377,21 @@ function followRun(host, sessionId, messageId, after) {
 
 async function readAnswer(host, sessionId, { runId, through = null, work }) {
   const target = { kind: 'run', runId };
-  const delivered = expectReply(work ?? await readWork(host, sessionId, target), 'delivered', 'agent.work');
+  const delivered = expectReply(
+    work ?? (await readWork(host, sessionId, target)),
+    'delivered',
+    'agent.work',
+  );
   const { state } = delivered.execution;
   if (state.kind === 'failed') {
-    const history = await host.query('agent', 'history', { sessionId, through, position: { kind: 'tail' } });
-    const diagnostic = history.chunks?.findLast(chunk => chunk.runId === runId && chunk.role === 'failure');
+    const history = await host.query('agent', 'history', {
+      sessionId,
+      through,
+      position: { kind: 'tail' },
+    });
+    const diagnostic = history.chunks?.findLast(
+      (chunk) => chunk.runId === runId && chunk.role === 'failure',
+    );
     throw new Error(`Run failed: ${diagnostic?.text.trim() || JSON.stringify(state.reason)}`);
   }
   if (state.kind === 'cancelled') throw new Error('Run cancelled');
@@ -346,7 +406,11 @@ async function readAnswer(host, sessionId, { runId, through = null, work }) {
       throw new Error('agent.work answer cursor did not advance');
     }
     offset = cursor.offset;
-    page = expectReply(await readWork(host, sessionId, target, cursor), 'delivered', 'agent.work').answer;
+    page = expectReply(
+      await readWork(host, sessionId, target, cursor),
+      'delivered',
+      'agent.work',
+    ).answer;
     if (!page) throw new Error('agent.work answer page is missing');
     answer += page.text;
   }
@@ -356,7 +420,8 @@ async function readAnswer(host, sessionId, { runId, through = null, work }) {
 
 async function runLane(host, backends, lane) {
   const backend = backends.get(lane.logicalLane);
-  if (!backend) throw new Error(`Unavailable Maka connection/model: ${lane.logicalLane}/${lane.model}`);
+  if (!backend)
+    throw new Error(`Unavailable Maka connection/model: ${lane.logicalLane}/${lane.model}`);
   const workspace = await realpath(lane.workspace);
   const created = await host.mutate('create', {
     title: lane.logicalLane,
@@ -381,67 +446,96 @@ async function runLane(host, backends, lane) {
 
 function writeOutput(output) {
   return new Promise((resolve, reject) => {
-    process.stdout.write(output + '\n', error => error ? reject(error) : resolve());
+    process.stdout.write(output + '\n', (error) => (error ? reject(error) : resolve()));
   });
 }
 
 /** Writes results to stdout and returns batch rows in input order or a single answer. */
 export async function runMakaHostIpc({ root, lanes, batch }) {
-  if (typeof root !== 'string' || !root || typeof batch !== 'boolean'
-      || !Array.isArray(lanes) || lanes.length === 0 || (!batch && lanes.length !== 1)) {
+  if (
+    typeof root !== 'string' ||
+    !root ||
+    typeof batch !== 'boolean' ||
+    !Array.isArray(lanes) ||
+    lanes.length === 0 ||
+    (!batch && lanes.length !== 1)
+  ) {
     throw new TypeError('Expected a Maka root, batch flag and lanes (exactly one in single mode)');
   }
   const fields = ['logicalLane', 'model', 'prompt', 'workspace'];
-  if (lanes.some(lane => fields.some(field => typeof lane?.[field] !== 'string' || !lane[field].trim()))) {
+  if (
+    lanes.some((lane) =>
+      fields.some((field) => typeof lane?.[field] !== 'string' || !lane[field].trim()),
+    )
+  ) {
     throw new TypeError('Every lane requires logicalLane, model, prompt and workspace');
   }
-  if (lanes.some(({ followUps = [] }) => !Array.isArray(followUps)
-      || followUps.some(message => typeof message !== 'string' || !message.trim()))) {
+  if (
+    lanes.some(
+      ({ followUps = [] }) =>
+        !Array.isArray(followUps) ||
+        followUps.some((message) => typeof message !== 'string' || !message.trim()),
+    )
+  ) {
     throw new TypeError('Lane follow-up messages must be nonempty strings');
   }
-  if (new Set(lanes.map(lane => lane.logicalLane)).size !== lanes.length) {
+  if (new Set(lanes.map((lane) => lane.logicalLane)).size !== lanes.length) {
     throw new TypeError('Maka benchmark lane slugs must be unique');
   }
 
   const record = await discover(root);
   await verifyRegistration(record);
-  return withSocket(record.endpoint, async anchor => {
+  return withSocket(record.endpoint, async (anchor) => {
     anchor.send(opening(record.hostEpoch, { kind: 'connect' }));
     const { value: connected } = expectReply(await anchor.receive(), 'connected', 'Host connect');
-    return withCleanup(async () => {
-      if (connected.version !== version || connected.epoch !== record.hostEpoch
-          || !uuid.test(connected.session) || connected.session === nilUuid
-          || !isDeepStrictEqual(connected.source, record.source)) {
-        throw new Error('Maka Host protocol or incarnation changed at connect');
-      }
-      const host = hostCalls(record.endpoint, connected);
-      const backends = await selectBackends(host, lanes);
-      if (!batch) {
-        const answer = await runLane(host, backends, lanes[0]);
-        await writeOutput(answer);
-        return answer;
-      }
-      const results = await Promise.allSettled(lanes.map(async lane => {
-        const start = performance.now();
-        let answer = null;
-        let error = null;
-        try {
-          answer = await runLane(host, backends, lane);
-        } catch (failure) {
-          error = failure.message;
+    return withCleanup(
+      async () => {
+        if (
+          connected.version !== version ||
+          connected.epoch !== record.hostEpoch ||
+          !uuid.test(connected.session) ||
+          connected.session === nilUuid ||
+          !isDeepStrictEqual(connected.source, record.source)
+        ) {
+          throw new Error('Maka Host protocol or incarnation changed at connect');
         }
-        const row = { logicalLane: lane.logicalLane, answer, error, wallMs: performance.now() - start };
-        await writeOutput(JSON.stringify(row));
-        return row;
-      }));
-      return results.map(result => {
-        if (result.status === 'rejected') throw result.reason;
-        return result.value;
-      });
-    }, async () => {
-      anchor.send({ kind: 'close' });
-      expectReply(await anchor.receive(), 'closed', 'Host close');
-    });
+        const host = hostCalls(record.endpoint, connected);
+        const backends = await selectBackends(host, lanes);
+        if (!batch) {
+          const answer = await runLane(host, backends, lanes[0]);
+          await writeOutput(answer);
+          return answer;
+        }
+        const results = await Promise.allSettled(
+          lanes.map(async (lane) => {
+            const start = performance.now();
+            let answer = null;
+            let error = null;
+            try {
+              answer = await runLane(host, backends, lane);
+            } catch (failure) {
+              error = failure.message;
+            }
+            const row = {
+              logicalLane: lane.logicalLane,
+              answer,
+              error,
+              wallMs: performance.now() - start,
+            };
+            await writeOutput(JSON.stringify(row));
+            return row;
+          }),
+        );
+        return results.map((result) => {
+          if (result.status === 'rejected') throw result.reason;
+          return result.value;
+        });
+      },
+      async () => {
+        anchor.send({ kind: 'close' });
+        expectReply(await anchor.receive(), 'closed', 'Host close');
+      },
+    );
   });
 }
 

@@ -37,10 +37,13 @@ const fullAccess = [{ action: '*', resource: '*', effect: 'allow' }];
 function scopedBase({ scopedOrigin, runId, sessionId }) {
   const url = new URL(scopedOrigin);
   const path = '/s/' + runId + '/' + sessionId;
-  if (!loopbackHosts.includes(url.hostname) || !['http:', 'https:'].includes(url.protocol)
-      || url.href !== url.origin + '/'
-      || [runId, sessionId].some(id => typeof id !== 'string' || !id || /[/\\?#]/.test(id))
-      || new URL(path, url).pathname !== path) {
+  if (
+    !loopbackHosts.includes(url.hostname) ||
+    !['http:', 'https:'].includes(url.protocol) ||
+    url.href !== url.origin + '/' ||
+    [runId, sessionId].some((id) => typeof id !== 'string' || !id || /[/\\?#]/.test(id)) ||
+    new URL(path, url).pathname !== path
+  ) {
     throw new Error('Expected a bare loopback mock origin and raw run/session IDs');
   }
   return url.origin + path;
@@ -61,27 +64,46 @@ function makeOpenCodeConfigure(pkg, useBareBase = false) {
       OPENCODE_DISABLE_PROJECT_CONFIG: '1',
       OPENCODE_PASSWORD: randomBytes(24).toString('hex'),
     });
-    await privateFile(config, json({
-      model: lanes[0].provider + '/' + lanes[0].model,
-      permissions: fullAccess,
-      providers: Object.fromEntries(lanes.map(({ provider, base, apiKey, model }) => [provider, {
-        name: provider, package: pkg,
-        settings: { baseURL: useBareBase ? base : base + '/v1', apiKey },
-        models: { [model]: { name: model, limit: { context: millionTokenWindow } } },
-      }])),
-    }));
+    await privateFile(
+      config,
+      json({
+        model: lanes[0].provider + '/' + lanes[0].model,
+        permissions: fullAccess,
+        providers: Object.fromEntries(
+          lanes.map(({ provider, base, apiKey, model }) => [
+            provider,
+            {
+              name: provider,
+              package: pkg,
+              settings: { baseURL: useBareBase ? base : base + '/v1', apiKey },
+              models: { [model]: { name: model, limit: { context: millionTokenWindow } } },
+            },
+          ]),
+        ),
+      }),
+    );
   };
 }
 
 function makeDimConfigure(adapterName, useBareBase = false) {
   return async function configureDim(_dir, env, lanes, command, cwd) {
-    const setup = async args => {
+    const setup = async (args) => {
       const { stderr } = await execute(command, ['provider', ...args], { cwd, env });
       if (stderr) process.stderr.write(stderr);
     };
     for (const { provider, base, apiKey, model } of lanes) {
-      await setup(['add', provider, '--adapter', adapterName, '--base-url', useBareBase ? base : base + '/v1',
-        '--api-key', apiKey, '--model', model]);
+      await setup([
+        'add',
+        provider,
+        '--adapter',
+        adapterName,
+        '--base-url',
+        useBareBase ? base : base + '/v1',
+        '--api-key',
+        apiKey,
+        '--model',
+        model,
+      ]);
     }
     await setup(['switch', lanes[0].provider, '--model', lanes[0].model]);
   };
@@ -91,16 +113,24 @@ function makeDshConfigure(api, useBareBase = false) {
   return async function configureDsh(dir, env, lanes) {
     env.DSH_HOME = join(dir, 'dsh');
     env.DSH_PERMISSION_MODE = 'danger-full-access';
-    const providers = Object.fromEntries(lanes.map(({ provider, model, base, apiKey }, index) => {
-      const apiKeyEnv = 'HARNESS_BENCH_DSH_KEY_' + index;
-      env[apiKeyEnv] = apiKey;
-      return [provider, { api, baseURL: useBareBase ? base : base + '/v1', apiKeyEnv, models: [{ id: model }] }];
-    }));
+    const providers = Object.fromEntries(
+      lanes.map(({ provider, model, base, apiKey }, index) => {
+        const apiKeyEnv = 'HARNESS_BENCH_DSH_KEY_' + index;
+        env[apiKeyEnv] = apiKey;
+        return [
+          provider,
+          { api, baseURL: useBareBase ? base : base + '/v1', apiKeyEnv, models: [{ id: model }] },
+        ];
+      }),
+    );
     const { provider, model } = lanes[0];
-    await privateFile(join(env.DSH_HOME, 'cordis.patch.yml'), json([
-      { id: 'llm-pi-ai', config: { providers } },
-      { id: 'acp', config: { provider, model } },
-    ]));
+    await privateFile(
+      join(env.DSH_HOME, 'cordis.patch.yml'),
+      json([
+        { id: 'llm-pi-ai', config: { providers } },
+        { id: 'acp', config: { provider, model } },
+      ]),
+    );
   };
 }
 
@@ -108,16 +138,24 @@ function makeKimiConfigure(type) {
   return async function configureKimi(dir, env, lanes) {
     env.KIMI_CODE_HOME = join(dir, 'kimi');
     env.KIMI_CODE_NO_AUTO_UPDATE = '1';
-    await privateFile(join(env.KIMI_CODE_HOME, 'config.toml'), [
-      'default_model = ' + json(lanes[0].provider), 'telemetry = false',
-      ...lanes.flatMap(({ provider, model, base, apiKey }) => [
-        '[providers.' + provider + ']', 'type = ' + json(type),
-        'base_url = ' + json(type === 'anthropic' ? base : base + '/v1'),
-        'api_key = ' + json(apiKey), '[models.' + provider + ']', 'provider = ' + json(provider),
-        'model = ' + json(model), 'max_context_size = ' + millionTokenWindow,
-      ]),
-      '',
-    ].join('\n'));
+    await privateFile(
+      join(env.KIMI_CODE_HOME, 'config.toml'),
+      [
+        'default_model = ' + json(lanes[0].provider),
+        'telemetry = false',
+        ...lanes.flatMap(({ provider, model, base, apiKey }) => [
+          '[providers.' + provider + ']',
+          'type = ' + json(type),
+          'base_url = ' + json(type === 'anthropic' ? base : base + '/v1'),
+          'api_key = ' + json(apiKey),
+          '[models.' + provider + ']',
+          'provider = ' + json(provider),
+          'model = ' + json(model),
+          'max_context_size = ' + millionTokenWindow,
+        ]),
+        '',
+      ].join('\n'),
+    );
   };
 }
 
@@ -128,43 +166,73 @@ function makeZCodeConfigure(apiType) {
     env.ZCODE_CREDENTIAL_SECRET_FILE = join(home, 'credential-secret');
     await privateFile(env.ZCODE_CREDENTIAL_SECRET_FILE, randomBytes(32).toString('hex'));
     const selections = lanes.map(zcodeSelection);
-    await privateFile(join(home, 'provider_config.json'), json({
-      schemaVersion: 1,
-      config: {
-        providerConfigRules: { providerRules: lanes.map(({ provider, base, apiKey, model }) => ({
-          providerId: provider, providerName: provider, enabled: true,
-          config: {
-            group: 'standard-personal',
-            api: { type: apiType, baseUrl: apiType === 'anthropic-messages' ? base : base + '/v1' },
-            access: { type: 'api-key', apiKey }, personalModelIds: [model],
+    await privateFile(
+      join(home, 'provider_config.json'),
+      json({
+        schemaVersion: 1,
+        config: {
+          providerConfigRules: {
+            providerRules: lanes.map(({ provider, base, apiKey, model }) => ({
+              providerId: provider,
+              providerName: provider,
+              enabled: true,
+              config: {
+                group: 'standard-personal',
+                api: {
+                  type: apiType,
+                  baseUrl: apiType === 'anthropic-messages' ? base : base + '/v1',
+                },
+                access: { type: 'api-key', apiKey },
+                personalModelIds: [model],
+              },
+            })),
           },
-        })) },
-        modelConfigRules: {
-          providerModelRules: selections.map(({ providerId, modelId }) => ({
-            providerId, modelId,
-            config: {
-              enabled: true, properties: { contextWindow: millionTokenWindow },
-              optionSpecs: { reasoningLevel: { values: ['disabled'], map: '{}' } },
-            },
-          })),
-          manualProviderModelRules: [],
+          modelConfigRules: {
+            providerModelRules: selections.map(({ providerId, modelId }) => ({
+              providerId,
+              modelId,
+              config: {
+                enabled: true,
+                properties: { contextWindow: millionTokenWindow },
+                optionSpecs: { reasoningLevel: { values: ['disabled'], map: '{}' } },
+              },
+            })),
+            manualProviderModelRules: [],
+          },
+          defaultModelSelection: selections[0],
         },
-        defaultModelSelection: selections[0],
-      },
-    }));
-    await privateFile(join(env.HOME, '.zcode', 'cli', 'setting.json'), json({
-      plugins: { enabled: false }, features: { mcp: false },
-    }));
+      }),
+    );
+    await privateFile(
+      join(env.HOME, '.zcode', 'cli', 'setting.json'),
+      json({
+        plugins: { enabled: false },
+        features: { mcp: false },
+      }),
+    );
   };
 }
 
 function zcodeSelection(lane) {
-  return { providerId: lane.provider, modelId: lane.model, options: { reasoningLevel: 'disabled' } };
+  return {
+    providerId: lane.provider,
+    modelId: lane.model,
+    options: { reasoningLevel: 'disabled' },
+  };
 }
 
-const openDimAcp = child => openAcp(child, lane => [['model', lane.provider + '/' + lane.model], ['permission', 'full-access']]);
-const openDshAcp = child => openAcp(child, lane => [['model', json([lane.provider, lane.model])]]);
-const openKimiAcp = child => openAcp(child, lane => [['model', lane.provider], ['mode', 'yolo']]);
+const openDimAcp = (child) =>
+  openAcp(child, (lane) => [
+    ['model', lane.provider + '/' + lane.model],
+    ['permission', 'full-access'],
+  ]);
+const openDshAcp = (child) =>
+  openAcp(child, (lane) => [['model', json([lane.provider, lane.model])]]);
+const openKimiAcp = (child) =>
+  openAcp(child, (lane) => [
+    ['model', lane.provider],
+    ['mode', 'yolo'],
+  ]);
 
 const drivers = {
   'opencode-serve-api': {
@@ -183,56 +251,86 @@ const drivers = {
     open: openOpenCode,
   },
   'dim-acp': {
-    args: ['acp'], configure: makeDimConfigure('openai'), open: openDimAcp,
+    args: ['acp'],
+    configure: makeDimConfigure('openai'),
+    open: openDimAcp,
   },
   'dim-acp-responses': {
-    args: ['acp'], configure: makeDimConfigure('openai-responses'), open: openDimAcp,
+    args: ['acp'],
+    configure: makeDimConfigure('openai-responses'),
+    open: openDimAcp,
   },
   'dim-acp-anthropic': {
-    args: ['acp'], configure: makeDimConfigure('anthropic', true), open: openDimAcp,
+    args: ['acp'],
+    configure: makeDimConfigure('anthropic', true),
+    open: openDimAcp,
   },
   'dsh-acp': {
-    args: ['--profile', 'acp'], configure: makeDshConfigure('openai-completions'), open: openDshAcp,
+    args: ['--profile', 'acp'],
+    configure: makeDshConfigure('openai-completions'),
+    open: openDshAcp,
   },
   'dsh-acp-responses': {
-    args: ['--profile', 'acp'], configure: makeDshConfigure('openai-responses'), open: openDshAcp,
+    args: ['--profile', 'acp'],
+    configure: makeDshConfigure('openai-responses'),
+    open: openDshAcp,
   },
   'dsh-acp-anthropic': {
-    args: ['--profile', 'acp'], configure: makeDshConfigure('anthropic-messages', true), open: openDshAcp,
+    args: ['--profile', 'acp'],
+    configure: makeDshConfigure('anthropic-messages', true),
+    open: openDshAcp,
   },
   'kimi-acp': {
-    args: ['acp'], configure: makeKimiConfigure('openai'), open: openKimiAcp,
+    args: ['acp'],
+    configure: makeKimiConfigure('openai'),
+    open: openKimiAcp,
   },
   'kimi-acp-responses': {
-    args: ['acp'], configure: makeKimiConfigure('openai_responses'), open: openKimiAcp,
+    args: ['acp'],
+    configure: makeKimiConfigure('openai_responses'),
+    open: openKimiAcp,
   },
   'kimi-acp-anthropic': {
-    args: ['acp'], configure: makeKimiConfigure('anthropic'), open: openKimiAcp,
+    args: ['acp'],
+    configure: makeKimiConfigure('anthropic'),
+    open: openKimiAcp,
   },
   'zcode-app-server': {
-    args: ['app-server'], configure: makeZCodeConfigure('openai-chat-completions'), open: openZCode,
+    args: ['app-server'],
+    configure: makeZCodeConfigure('openai-chat-completions'),
+    open: openZCode,
   },
   'zcode-app-server-responses': {
-    args: ['app-server'], configure: makeZCodeConfigure('openai-responses'), open: openZCode,
+    args: ['app-server'],
+    configure: makeZCodeConfigure('openai-responses'),
+    open: openZCode,
   },
   'zcode-app-server-anthropic': {
-    args: ['app-server'], configure: makeZCodeConfigure('anthropic-messages'), open: openZCode,
+    args: ['app-server'],
+    configure: makeZCodeConfigure('anthropic-messages'),
+    open: openZCode,
   },
 };
 
 // The adapter supplies the working directory and isolated environment to this invocation.
 export function prepareSharedServerBatch(id, ctx, lanes) {
-  if (!Object.hasOwn(drivers, id) || lanes.length === 0) throw new Error('Invalid shared server batch: ' + id);
+  if (!Object.hasOwn(drivers, id) || lanes.length === 0)
+    throw new Error('Invalid shared server batch: ' + id);
   return {
     command: process.execPath,
     args: [script, id],
     reportsDaemon: true,
     stdinText: json({
-      command: ctx.command, isolatedDir: ctx.isolatedDir,
+      command: ctx.command,
+      isolatedDir: ctx.isolatedDir,
       lanes: lanes.map((lane, index) => ({
-        logicalLane: lane.logicalLane, provider: 'bench-' + index, base: scopedBase(lane),
-        model: lane.model ?? ctx.model, apiKey: lane.apiKey,
-        workspace: lane.workspace, prompt: lane.prompt,
+        logicalLane: lane.logicalLane,
+        provider: 'bench-' + index,
+        base: scopedBase(lane),
+        model: lane.model ?? ctx.model,
+        apiKey: lane.apiKey,
+        workspace: lane.workspace,
+        prompt: lane.prompt,
       })),
     }),
   };
@@ -242,15 +340,18 @@ function startServer(command, args, env) {
   const child = spawn(command, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
   child.stderr.pipe(process.stderr, { end: false });
   const controller = new AbortController();
-  const fail = error => controller.abort(error);
+  const fail = (error) => controller.abort(error);
   child.on('error', fail);
   child.stdin.on('error', fail);
-  const closed = new Promise(resolve => child.once('close', (code, signal) => {
-    fail(new Error('Shared server exited (' + (signal ?? code) + ')'));
-    resolve();
-  }));
+  const closed = new Promise((resolve) =>
+    child.once('close', (code, signal) => {
+      fail(new Error('Shared server exited (' + (signal ?? code) + ')'));
+      resolve();
+    }),
+  );
   return {
-    child, signal: controller.signal,
+    child,
+    signal: controller.signal,
     async stop() {
       child.stdin.end();
       child.kill('SIGTERM');
@@ -276,10 +377,10 @@ function rpcClient({ child, signal }, { envelope, notify, onFailure }) {
     onFailure?.(error);
   }
   signal.addEventListener('abort', () => fail(signal.reason), { once: true });
-  const send = message => child.stdin.write(json({ ...envelope, ...message }) + '\n');
+  const send = (message) => child.stdin.write(json({ ...envelope, ...message }) + '\n');
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   lines.on('error', fail);
-  lines.on('line', line => {
+  lines.on('line', (line) => {
     if (failure) return;
     try {
       const { method, params, id, result, error } = JSON.parse(line);
@@ -321,13 +422,20 @@ async function openAcp(server, optionsForLane) {
       }
     },
   });
-  const { protocolVersion } = await rpc('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const { protocolVersion } = await rpc('initialize', {
+    protocolVersion: 1,
+    clientCapabilities: {},
+  });
   if (protocolVersion !== 1) throw new Error('Unsupported ACP version ' + protocolVersion);
-  return async lane => {
+  return async (lane) => {
     const { sessionId } = await rpc('session/new', { cwd: lane.workspace, mcpServers: [] });
     for (const [configId, value] of optionsForLane(lane)) {
-      const { configOptions } = await rpc('session/set_config_option', { sessionId, configId, value });
-      if (configOptions.find(option => option.id === configId)?.currentValue !== value) {
+      const { configOptions } = await rpc('session/set_config_option', {
+        sessionId,
+        configId,
+        value,
+      });
+      if (configOptions.find((option) => option.id === configId)?.currentValue !== value) {
         throw new Error('ACP did not select ' + configId + ' = ' + value);
       }
     }
@@ -335,7 +443,8 @@ async function openAcp(server, optionsForLane) {
     prompts.set(sessionId, { chunks });
     try {
       const { stopReason } = await rpc('session/prompt', {
-        sessionId, prompt: [{ type: 'text', text: lane.prompt }],
+        sessionId,
+        prompt: [{ type: 'text', text: lane.prompt }],
       });
       if (stopReason !== 'end_turn') throw new Error('ACP stopped with ' + stopReason);
       return chunks.join('');
@@ -352,29 +461,34 @@ function failTurns(turns, error) {
 function openZCode(server) {
   const turns = new Map();
   const rpc = rpcClient(server, {
-    onFailure: error => failTurns(turns, error),
+    onFailure: (error) => failTurns(turns, error),
     notify(method, params) {
       if (method !== 'session/event') return;
       const turn = turns.get(params.sessionId);
       if (!turn) return;
       if (params.type === 'turn.completed') turn.resolve(params.payload.response);
-      if (params.type === 'turn.failed') turn.reject(new Error('ZCode turn failed: ' + json(params.payload)));
+      if (params.type === 'turn.failed')
+        turn.reject(new Error('ZCode turn failed: ' + json(params.payload)));
     },
   });
-  return async lane => {
+  return async (lane) => {
     const model = zcodeSelection(lane);
     const sessionId = randomUUID();
     await rpc('session/create', {
       sessionId,
       workspace: { workspacePath: lane.workspace, workspaceKey: lane.workspace },
-      model, mode: 'yolo', titleGenerationEnabled: false, mcpServers: [],
+      model,
+      mode: 'yolo',
+      titleGenerationEnabled: false,
+      mcpServers: [],
     });
     const turn = Promise.withResolvers();
     turns.set(sessionId, turn);
     try {
       const [, answer] = await Promise.all([
         rpc('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous' }).then(() =>
-          rpc('session/send', { sessionId, content: lane.prompt, modelSelection: model })),
+          rpc('session/send', { sessionId, content: lane.prompt, modelSelection: model }),
+        ),
         turn.promise,
       ]);
       return answer;
@@ -390,7 +504,7 @@ async function openOpenCode({ child, signal }, env) {
   const exited = () => listening.reject(signal.reason);
   signal.addEventListener('abort', exited, { once: true });
   stdout.on('error', listening.reject);
-  stdout.on('line', line => {
+  stdout.on('line', (line) => {
     const origin = /^server listening on (http:\/\/127\.0\.0\.1:\d+)$/.exec(line)?.[1];
     if (origin) listening.resolve(origin);
   });
@@ -408,7 +522,10 @@ async function openOpenCode({ child, signal }, env) {
       options.body = json(payload);
     }
     const response = await fetch(origin + path, options);
-    if (!response.ok) throw new Error('OpenCode ' + path + ' returned HTTP ' + response.status + ': ' + await response.text());
+    if (!response.ok)
+      throw new Error(
+        'OpenCode ' + path + ' returned HTTP ' + response.status + ': ' + (await response.text()),
+      );
     return response;
   }
 
@@ -432,13 +549,16 @@ async function openOpenCode({ child, signal }, env) {
         turn.messages.set(assistantMessageID, (turn.messages.get(assistantMessageID) ?? '') + text);
       } else if (event.type === 'session.execution.succeeded') {
         turn.resolve([...turn.messages.values()].at(-1));
-      } else if (event.type === 'session.execution.failed' || event.type === 'session.execution.interrupted') {
+      } else if (
+        event.type === 'session.execution.failed' ||
+        event.type === 'session.execution.interrupted'
+      ) {
         turn.reject(new Error('OpenCode ' + event.type + ': ' + json(event.data)));
       }
     }
     throw new Error('OpenCode event stream closed');
   };
-  const finished = readEvents().catch(error => {
+  const finished = readEvents().catch((error) => {
     failure = error;
     connected.reject(error);
     failTurns(turns, error);
@@ -452,9 +572,16 @@ async function openOpenCode({ child, signal }, env) {
   }
   async function run(lane) {
     const model = { providerID: lane.provider, id: lane.model };
-    const created = await request('/api/session', { model, location: { directory: lane.workspace } });
+    const created = await request('/api/session', {
+      model,
+      location: { directory: lane.workspace },
+    });
     const { data } = await created.json();
-    if (data.location.directory !== lane.workspace || data.model?.providerID !== model.providerID || data.model.id !== model.id) {
+    if (
+      data.location.directory !== lane.workspace ||
+      data.model?.providerID !== model.providerID ||
+      data.model.id !== model.id
+    ) {
       throw new Error('OpenCode session resolved to unexpected location or model: ' + json(data));
     }
     if (failure) throw failure;
@@ -462,7 +589,9 @@ async function openOpenCode({ child, signal }, env) {
     turns.set(data.id, turn);
     try {
       const [, answer] = await Promise.all([
-        request('/api/session/' + encodeURIComponent(data.id) + '/prompt', { text: lane.prompt }).then(response => response.json()),
+        request('/api/session/' + encodeURIComponent(data.id) + '/prompt', {
+          text: lane.prompt,
+        }).then((response) => response.json()),
         turn.promise,
       ]);
       return answer;
@@ -489,19 +618,28 @@ async function main(id) {
   try {
     if (server.child.pid) process.send?.({ daemonPid: server.child.pid });
     run = await open(server, env);
-    await Promise.all(lanes.map(async lane => {
-      const start = performance.now();
-      let answer = null;
-      let error = null;
-      try {
-        const output = await run({ ...lane, workspace: await realpath(lane.workspace) });
-        if (!output?.trim()) throw new Error('Shared server returned an empty answer');
-        answer = output;
-      } catch (cause) {
-        error = cause.message;
-      }
-      process.stdout.write(json({ logicalLane: lane.logicalLane, answer, error, wallMs: performance.now() - start }) + '\n');
-    }));
+    await Promise.all(
+      lanes.map(async (lane) => {
+        const start = performance.now();
+        let answer = null;
+        let error = null;
+        try {
+          const output = await run({ ...lane, workspace: await realpath(lane.workspace) });
+          if (!output?.trim()) throw new Error('Shared server returned an empty answer');
+          answer = output;
+        } catch (cause) {
+          error = cause.message;
+        }
+        process.stdout.write(
+          json({
+            logicalLane: lane.logicalLane,
+            answer,
+            error,
+            wallMs: performance.now() - start,
+          }) + '\n',
+        );
+      }),
+    );
   } finally {
     await run?.close?.();
     await server.stop();
