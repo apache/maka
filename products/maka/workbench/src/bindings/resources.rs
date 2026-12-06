@@ -18,7 +18,7 @@
  */
 
 use maka_capabilities::call::{Attachments, ReadResource, ResourceEncoding};
-use maka_plugin_core::contract::{ResourceType, text_resource_type};
+use maka_plugin_core::contract::{ResourceType, binary_resource_type, text_resource_type};
 use serde_json::{Value, json};
 use std::{ops::Range, sync::Arc};
 
@@ -52,6 +52,35 @@ pub(super) fn settings(
 
 pub(super) fn text(slot: &str, value: String) -> Attachments {
     Attachments::from([(slot.into(), Arc::new(Text(value)) as Arc<dyn ReadResource>)])
+}
+
+pub(super) fn binary(slot: &str, bytes: Vec<u8>) -> Attachments {
+    Attachments::from([(
+        slot.into(),
+        Arc::new(Binary(bytes)) as Arc<dyn ReadResource>,
+    )])
+}
+
+struct Binary(Vec<u8>);
+impl ReadResource for Binary {
+    fn encoding(&self) -> ResourceEncoding {
+        ResourceEncoding::Bytes
+    }
+    fn resource_type(&self) -> ResourceType {
+        binary_resource_type()
+    }
+    fn bytes(&self) -> usize {
+        self.0.len()
+    }
+    fn metadata(&self) -> Value {
+        json!({})
+    }
+    fn read(&self, range: Range<usize>) -> Result<Vec<u8>, String> {
+        self.0
+            .get(range)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "binary resource range out of bounds".into())
+    }
 }
 
 struct Text(String);

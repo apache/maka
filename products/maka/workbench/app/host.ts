@@ -196,6 +196,14 @@ export function createHost(application: UiHost) {
   const nativeResolveImageUri = (
     nativeHost as unknown as { resolveImageUri?: (uri: string) => Promise<string> }
   ).resolveImageUri;
+  const nativeUploadLocalNoteAsset = (
+    nativeHost as unknown as {
+      uploadLocalNoteAsset?: (path: string) => Promise<Output<'notes', 'storeAsset'>>;
+    }
+  ).uploadLocalNoteAsset;
+  const nativeMaterializeNoteAsset = (
+    nativeHost as unknown as { materializeNoteAsset?: (assetId: string) => Promise<string> }
+  ).materializeNoteAsset;
 
   // Local journal methods serialize these actual Rust DTOs. Their receipt business
   // values remain unknown and continue through the application's existing guards.
@@ -203,6 +211,12 @@ export function createHost(application: UiHost) {
     assetUri: (uri: string) => nativeHost.assetUri(uri),
     resolveImageUri: nativeResolveImageUri
       ? (uri: string) => nativeResolveImageUri(uri)
+      : undefined,
+    uploadLocalNoteAsset: nativeUploadLocalNoteAsset
+      ? (path: string) => nativeUploadLocalNoteAsset(path)
+      : undefined,
+    materializeNoteAsset: nativeMaterializeNoteAsset
+      ? (assetId: string) => nativeMaterializeNoteAsset(assetId)
       : undefined,
     markdownSource,
     revealWorkspaceFile: (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>

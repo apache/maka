@@ -7189,6 +7189,41 @@ export interface ServiceMethods {
     };
   };
   notes: {
+    abortAssetUpload: {
+      mode: 'mutation';
+      input: {
+        uploadId: string;
+      };
+      output: {
+        aborted: boolean;
+      };
+    };
+    appendAssetChunk: {
+      mode: 'mutation';
+      input: {
+        uploadId: string;
+        offset: number;
+        /**
+         * Optional base64 payload for JS/Web callers; native clients attach raw bytes in the `chunk` resource.
+         */
+        dataBase64?: string | null;
+      };
+      output: {
+        uploadId: string;
+        receivedBytes: number;
+      };
+    };
+    beginAssetUpload: {
+      mode: 'mutation';
+      input: {
+        mimeType: string;
+        filename?: string | null;
+      };
+      output: {
+        uploadId: string;
+        maxChunkBytes: number;
+      };
+    };
     create: {
       mode: 'mutation';
       input: {
@@ -7239,6 +7274,19 @@ export interface ServiceMethods {
         | {
             kind: 'not_found';
           };
+    };
+    finishAssetUpload: {
+      mode: 'mutation';
+      input: {
+        uploadId: string;
+      };
+      output: {
+        id: string;
+        uri: string;
+        mimeType: string;
+        byteLength: number;
+        playbackUrl?: string | null;
+      };
     };
     importAsset: {
       mode: 'mutation';
@@ -7292,6 +7340,22 @@ export interface ServiceMethods {
       };
       output: {
         asset?: NotesReadAssetOutput_NoteAsset | null;
+      };
+    };
+    readAssetChunk: {
+      mode: 'query';
+      input: {
+        id: string;
+        offset: number;
+        length?: number | null;
+      };
+      output: {
+        id: string;
+        mimeType: string;
+        totalBytes: number;
+        offset: number;
+        dataBase64: string;
+        eof: boolean;
       };
     };
     resolveAsset: {

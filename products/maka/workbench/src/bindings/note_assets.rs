@@ -1,0 +1,380 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::{require_contract, resources};
+use base64::Engine as _;
+use maka_app_client::Client;
+use maka_capabilities::call::Attachments;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{Read as _, Write as _},
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+const NOTES_ENDPOINT: &str = "notes";
+const STREAM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+fn extract_mutation_value(reply: Value) -> Result<Value, String> {
+    let receipt = reply
+        .get("receipt")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "Missing settings mutation receipt".to_owned())?;
+    match receipt.get("kind").and_then(Value::as_str) {
+        Some("unavailable") => Err(receipt
+            .get("diagnostic")
+            .and_then(Value::as_str)
+            .unwrap_or("Settings mutation unavailable")
+            .to_owned()),
+        Some("recorded") => {
+            let outcome = receipt
+                .get("outcome")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "Missing mutation outcome".to_owned())?;
+            if outcome.get("kind").and_then(Value::as_str) != Some("returned") {
+                return Err("Settings mutation did not return a result".into());
+            }
+            let result = outcome
+                .get("result")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "Invalid mutation result".to_owned())?;
+            match result.get("kind").and_then(Value::as_str) {
+                Some("success") => Ok(result.get("value").cloned().unwrap_or(Value::Null)),
+                Some("failure") => Err(result
+                    .get("diagnostic")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Notes mutation failed")
+                    .to_owned()),
+                _ => Err("Invalid mutation result kind".into()),
+            }
+        }
+        _ => Err("Invalid settings receipt kind".into()),
+    }
+}
+
+async fn notes_mutation(
+    client: &Client,
+    method: &str,
+    input: Value,
+    attachments: Attachments,
+) -> Result<Value, String> {
+    require_contract(
+        NOTES_ENDPOINT,
+        method,
+        &client.describe(NOTES_ENDPOINT).await?.contract,
+    )?;
+    let mutation = client
+        .settings_mutation(Uuid::new_v4(), NOTES_ENDPOINT, method, input, attachments)
+        .await?;
+    mutation.prepare().await?;
+    let reply = mutation.confirm().await?;
+    let encoded = serde_json::to_value(reply).map_err(|e| e.to_string())?;
+    extract_mutation_value(encoded)
+}
+
+fn mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "avif" => Some("image/avif"),
+        "bmp" => Some("image/bmp"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        "ogv" => Some("video/ogg"),
+        "mkv" => Some("video/x-matroska"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "pdf" => Some("application/pdf"),
+        _ => None,
+    }
+}
+
+fn validate_asset_id(id: &str) -> Result<(), String> {
+    let Some((stem, ext)) = id.split_once('.') else {
+        return Err(format!("Invalid note asset id: {id}"));
+    };
+    if stem.len() != 64
+        || !stem.bytes().all(|b| b.is_ascii_hexdigit())
+        || ext.is_empty()
+        || ext.len() > 12
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(format!("Invalid note asset id: {id}"));
+    }
+    Ok(())
+}
+
+fn file_url_for_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    if raw.starts_with('/') {
+        encoded.push_str("file://");
+    } else {
+        encoded.push_str("file:///");
+    }
+    for byte in raw.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                encoded.push(*byte as char);
+            }
+            b => {
+                encoded.push('%');
+                let hex_chars = b"0123456789ABCDEF";
+                encoded.push(hex_chars[(b >> 4) as usize] as char);
+                encoded.push(hex_chars[(b & 0x0f) as usize] as char);
+            }
+        }
+    }
+    encoded
+}
+
+/// Stream a local file from the client machine directly into the target Host's
+/// Notes asset store using out-of-band binary chunks (works for local & remote Hosts).
+pub(super) async fn upload_local_note_asset(
+    client: &Client,
+    raw_path: String,
+) -> Result<Value, String> {
+    let (file, mime, filename, total_len) = tokio::task::spawn_blocking(move || {
+        let resolved = crate::attachment_paths::resolve(&[raw_path])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "No local file selected".to_owned())?;
+        let meta = fs::metadata(&resolved).map_err(|e| format!("Read file metadata: {e}"))?;
+        if !meta.is_file() {
+            return Err("Dropped item is not a file".into());
+        }
+        let len = meta.len();
+        if len == 0 {
+            return Err("Dropped file is empty".into());
+        }
+        let mime = mime_for_path(&resolved).unwrap_or("application/octet-stream");
+        let filename = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned);
+        let file = fs::File::open(&resolved).map_err(|e| format!("Open local file: {e}"))?;
+        Ok::<_, String>((file, mime.to_owned(), filename, len))
+    })
+    .await
+    .map_err(|_| "Local file open task failed".to_owned())??;
+
+    let started = notes_mutation(
+        client,
+        "beginAssetUpload",
+        json!({ "mimeType": mime, "filename": filename }),
+        Attachments::new(),
+    )
+    .await?;
+    let upload_id = started
+        .get("uploadId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Missing uploadId from beginAssetUpload".to_owned())?
+        .to_owned();
+    let max_chunk = started
+        .get("maxChunkBytes")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).min(STREAM_CHUNK_BYTES))
+        .unwrap_or(STREAM_CHUNK_BYTES)
+        .max(64 * 1024);
+
+    let mut file = Some(file);
+    let mut offset = 0u64;
+    let stream_res: Result<Value, String> = async {
+        while offset < total_len {
+            let mut handle = file
+                .take()
+                .ok_or_else(|| "Upload file handle lost".to_owned())?;
+            let to_read = ((total_len - offset) as usize).min(max_chunk);
+            let (handle, chunk) = tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0u8; to_read];
+                let mut filled = 0usize;
+                while filled < to_read {
+                    let n = handle
+                        .read(&mut buf[filled..])
+                        .map_err(|e| format!("Read local file chunk: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                buf.truncate(filled);
+                Ok::<_, String>((handle, buf))
+            })
+            .await
+            .map_err(|_| "Local chunk read task failed".to_owned())??;
+            file = Some(handle);
+            if chunk.is_empty() {
+                break;
+            }
+            let chunk_len = chunk.len() as u64;
+            notes_mutation(
+                client,
+                "appendAssetChunk",
+                json!({ "uploadId": upload_id, "offset": offset }),
+                resources::binary("chunk", chunk),
+            )
+            .await?;
+            offset = offset.saturating_add(chunk_len);
+        }
+        notes_mutation(
+            client,
+            "finishAssetUpload",
+            json!({ "uploadId": upload_id }),
+            Attachments::new(),
+        )
+        .await
+    }
+    .await;
+
+    if stream_res.is_err() {
+        let _ = notes_mutation(
+            client,
+            "abortAssetUpload",
+            json!({ "uploadId": upload_id }),
+            Attachments::new(),
+        )
+        .await;
+    }
+    stream_res
+}
+
+fn cache_dir() -> PathBuf {
+    std::env::temp_dir().join("maka-note-assets")
+}
+
+/// Stream a content-addressed Note asset from any Host (local or remote) into
+/// a local immutable cache file and return its native `file://` URL for media playback.
+pub(super) async fn materialize_note_asset(
+    client: &Client,
+    raw_id: String,
+) -> Result<String, String> {
+    let clean = raw_id
+        .trim()
+        .strip_prefix("note-asset://")
+        .unwrap_or(raw_id.trim())
+        .to_owned();
+    validate_asset_id(&clean)?;
+
+    let final_path = cache_dir().join(&clean);
+    if fs::metadata(&final_path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Ok(file_url_for_path(&final_path));
+    }
+
+    require_contract(
+        NOTES_ENDPOINT,
+        "readAssetChunk",
+        &client.describe(NOTES_ENDPOINT).await?.contract,
+    )?;
+
+    let dir = cache_dir();
+    let tmp_path = dir.join(format!(".dl-{}.tmp", Uuid::now_v7().simple()));
+    let tmp_for_create = tmp_path.clone();
+    let mut file = Some(
+        tokio::task::spawn_blocking(move || {
+            fs::create_dir_all(&dir).map_err(|e| format!("Create asset cache dir: {e}"))?;
+            fs::File::create(&tmp_for_create)
+                .map_err(|e| format!("Create cached asset temp file: {e}"))
+        })
+        .await
+        .map_err(|_| "Asset cache init task failed".to_owned())??,
+    );
+
+    let mut offset = 0u64;
+    let download_res: Result<(), String> = async {
+        loop {
+            let chunk_val = client
+                .query(
+                    NOTES_ENDPOINT,
+                    "readAssetChunk",
+                    json!({
+                        "id": clean,
+                        "offset": offset,
+                        "length": STREAM_CHUNK_BYTES,
+                    }),
+                )
+                .await?;
+            let data_b64 = chunk_val
+                .get("dataBase64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Invalid readAssetChunk response".to_owned())?;
+            let eof = chunk_val
+                .get("eof")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data_b64)
+                .map_err(|e| format!("Decode asset chunk: {e}"))?;
+            let len = bytes.len() as u64;
+            if len > 0 {
+                let mut handle = file
+                    .take()
+                    .ok_or_else(|| "Cache file handle lost".to_owned())?;
+                let handle = tokio::task::spawn_blocking(move || {
+                    handle
+                        .write_all(&bytes)
+                        .map_err(|e| format!("Write cached asset chunk: {e}"))?;
+                    Ok::<_, String>(handle)
+                })
+                .await
+                .map_err(|_| "Asset cache write task failed".to_owned())??;
+                file = Some(handle);
+                offset = offset.saturating_add(len);
+            }
+            if eof || len == 0 {
+                break;
+            }
+        }
+        let handle = file
+            .take()
+            .ok_or_else(|| "Cache file handle lost".to_owned())?;
+        let tmp_finish = tmp_path.clone();
+        let final_finish = final_path.clone();
+        tokio::task::spawn_blocking(move || {
+            handle
+                .sync_all()
+                .map_err(|e| format!("Sync cached asset: {e}"))?;
+            drop(handle);
+            if final_finish.exists() {
+                let _ = fs::remove_file(&tmp_finish);
+            } else {
+                fs::rename(&tmp_finish, &final_finish)
+                    .map_err(|e| format!("Commit cached asset: {e}"))?;
+            }
+            Ok::<_, String>(())
+        })
+        .await
+        .map_err(|_| "Asset cache commit task failed".to_owned())??;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = download_res {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(file_url_for_path(&final_path))
+}

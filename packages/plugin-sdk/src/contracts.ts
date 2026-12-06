@@ -95111,6 +95111,123 @@ export const contracts: {
     interface: {
       kind: 'service',
       methods: {
+        abortAssetUpload: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              uploadId: {
+                type: 'string',
+              },
+            },
+            required: ['uploadId'],
+            title: 'NotesAbortAssetUploadInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              aborted: {
+                type: 'boolean',
+              },
+            },
+            required: ['aborted'],
+            title: 'NotesAbortAssetUploadOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
+        appendAssetChunk: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              uploadId: {
+                type: 'string',
+              },
+              offset: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              dataBase64: {
+                type: ['string', 'null'],
+                description:
+                  'Optional base64 payload for JS/Web callers; native clients attach raw bytes in the `chunk` resource.',
+                default: null,
+              },
+            },
+            required: ['uploadId', 'offset'],
+            title: 'NotesAppendAssetChunkInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              uploadId: {
+                type: 'string',
+              },
+              receivedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            required: ['uploadId', 'receivedBytes'],
+            title: 'NotesAppendAssetChunkOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {
+            chunk: {
+              type: {
+                name: 'maka.bytes',
+                version: 1,
+              },
+              optional: true,
+            },
+          },
+        },
+        beginAssetUpload: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              mimeType: {
+                type: 'string',
+              },
+              filename: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            required: ['mimeType'],
+            title: 'NotesBeginAssetUploadInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              uploadId: {
+                type: 'string',
+              },
+              maxChunkBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            required: ['uploadId', 'maxChunkBytes'],
+            title: 'NotesBeginAssetUploadOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
         create: {
           mode: 'mutation',
           input: {
@@ -95341,6 +95458,48 @@ export const contracts: {
                 required: ['id', 'title', 'uri', 'content', 'revision', 'updatedAt'],
               },
             },
+          },
+          resources: {},
+        },
+        finishAssetUpload: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              uploadId: {
+                type: 'string',
+              },
+            },
+            required: ['uploadId'],
+            title: 'NotesFinishAssetUploadInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              uri: {
+                type: 'string',
+              },
+              mimeType: {
+                type: 'string',
+              },
+              byteLength: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              playbackUrl: {
+                type: ['string', 'null'],
+              },
+            },
+            required: ['id', 'uri', 'mimeType', 'byteLength'],
+            title: 'NotesStoreAssetOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
           },
           resources: {},
         },
@@ -95681,6 +95840,64 @@ export const contracts: {
                 required: ['id', 'uri', 'mimeType', 'dataBase64', 'byteLength'],
               },
             },
+          },
+          resources: {},
+        },
+        readAssetChunk: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              offset: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              length: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                default: null,
+              },
+            },
+            required: ['id', 'offset'],
+            title: 'NotesReadAssetChunkInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              mimeType: {
+                type: 'string',
+              },
+              totalBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              offset: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              dataBase64: {
+                type: 'string',
+              },
+              eof: {
+                type: 'boolean',
+              },
+            },
+            required: ['id', 'mimeType', 'totalBytes', 'offset', 'dataBase64', 'eof'],
+            title: 'NotesReadAssetChunkOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
           },
           resources: {},
         },
