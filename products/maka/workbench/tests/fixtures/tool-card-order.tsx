@@ -48,6 +48,7 @@ const makeTool = (
   presentation: string,
   callSeq: number,
   resSeq: number,
+  options: { isError?: boolean; settlement?: 'returned' | 'failed' } = {},
 ): HistoryTool => ({
   toolUseId: id,
   call: {
@@ -62,8 +63,8 @@ const makeTool = (
   },
   result: {
     position: pos(resSeq),
-    settlement: 'returned',
-    isError: false,
+    settlement: options.settlement ?? 'returned',
+    isError: options.isError ?? false,
     image: false,
     images: 0,
   },
@@ -73,6 +74,17 @@ const scriptTool = makeTool('script', 'exec', 'maka.agent.Builtin@1/exec', 1, 2)
 const readTool = makeTool('read', 'Read', 'maka.workspace.Files@1/read', 3, 4);
 const editTool = makeTool('edit', 'Edit', 'maka.workspace.Files@1/edit', 5, 6);
 const failingReadTool = makeTool('read-fail', 'Read', 'maka.workspace.Files@1/read', 7, 8);
+const failedShellTool = makeTool(
+  'shell-fail',
+  'Shell',
+  'maka.workspace.Processes@1/execute',
+  9,
+  10,
+  {
+    isError: true,
+    settlement: 'failed',
+  },
+);
 
 const scriptCode = Array.from({ length: 10 }, (_, i) => `const line${i + 1} = ${i + 1};`).join(
   '\n',
@@ -165,6 +177,27 @@ const sources: Record<
     }),
     role: 'tool_result',
   },
+  '9:arguments': {
+    tool: failedShellTool,
+    format: 'json',
+    text: JSON.stringify({ command: 'python3 -c bad' }),
+    role: 'tool_call',
+  },
+  '10:result': {
+    tool: failedShellTool,
+    format: 'json',
+    text: JSON.stringify({
+      kind: 'completed',
+      value: {
+        kind: 'terminal',
+        status: 'failed',
+        cwd: '/workspace',
+        cmd: 'python3 -c bad',
+        exitCode: 1,
+      },
+    }),
+    role: 'tool_result',
+  },
 };
 
 const readResultFetches = signal(0);
@@ -183,7 +216,22 @@ const host = {
     const entry = sources[key];
     if (!entry || !target) throw new Error(`Missing fixture source ${key}`);
     if (entry.fail) throw new Error(entry.fail);
-    const bytes = new TextEncoder().encode(entry.text).byteLength;
+    const sub = input.path?.length
+      ? input.path.reduce<unknown>(
+          (cur, seg) =>
+            cur && typeof cur === 'object'
+              ? (cur as Record<string, unknown>)[String(seg)]
+              : undefined,
+          JSON.parse(entry.text),
+        )
+      : undefined;
+    const text = input.path?.length
+      ? typeof sub === 'string'
+        ? sub
+        : JSON.stringify(sub)
+      : entry.text;
+    const format = input.path?.length ? (typeof sub === 'string' ? 'text' : 'json') : entry.format;
+    const bytes = new TextEncoder().encode(text).byteLength;
     return {
       kind: 'ready',
       through,
@@ -193,10 +241,11 @@ const host = {
         role: entry.role,
         fields: [input.field],
         field: input.field,
-        format: entry.format,
+        ...(input.path ? { path: input.path } : {}),
+        format,
         offset: 0,
         totalBytes: bytes,
-        text: entry.text,
+        text,
         tool: entry.tool,
       },
     };
@@ -233,7 +282,7 @@ mount(() => {
               <Text>Switch to German</Text>
             </Button>
           </View>
-          {[scriptTool, readTool, editTool, failingReadTool].map((tool) => (
+          {[scriptTool, readTool, editTool, failingReadTool, failedShellTool].map((tool) => (
             <ToolCard
               row={() => row(tool)}
               sessionId={sessionId}

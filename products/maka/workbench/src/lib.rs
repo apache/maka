@@ -811,7 +811,7 @@ mod tests {
     fn tool_cards_show_inputs_before_outputs_and_fold_long_scripts() {
         let mut app = headless_fixture_with_locales(
             "tests/fixtures/tool-card-order.tsx",
-            Size::new(px(900.0), px(1400.0)),
+            Size::new(px(900.0), px(1800.0)),
             Environment::default().idiom,
             Some(vec!["en".into(), "de".into()]),
         );
@@ -823,6 +823,8 @@ mod tests {
         app.wait_for("text:Recorded edit · 1,234 replacements · Recorded line 1234")
             .unwrap();
         app.wait_for("text:/read arguments timed out/").unwrap();
+        app.wait_for("label:Error · Exit 1").unwrap();
+        app.wait_for("text:$ python3 -c bad").unwrap();
 
         let texts = app.screen().texts();
         let pos = |needle: &str| {
@@ -857,6 +859,10 @@ mod tests {
         assert!(
             texts.contains(&"read-result-fetches:1"),
             "read result should load once: {texts:?}"
+        );
+        assert!(
+            !texts.contains(&"Requested command"),
+            "failed shell card should not duplicate arguments: {texts:?}"
         );
 
         app.press("label:Copy Script").unwrap();

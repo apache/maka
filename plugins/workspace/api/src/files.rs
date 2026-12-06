@@ -39,6 +39,27 @@ pub enum FileResult {
     },
 }
 
+impl FileResult {
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    /// Classifies a serialized `maka.workspace.Files@1` method result value.
+    pub fn method_is_error(method: &str, value: &Value) -> bool {
+        if !matches!(method, "read" | "write" | "edit" | "applyPatch") {
+            return false;
+        }
+        if value.get("kind").and_then(Value::as_str) == Some("failed") {
+            return Self::deserialize(value).is_ok_and(|result| result.is_error());
+        }
+        method == "applyPatch"
+            && value.get("kind").and_then(Value::as_str) == Some("completed")
+            && value
+                .get("value")
+                .is_some_and(maka_fs_tools::patch_result_is_error)
+    }
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(rename = "WorkspaceReadFrame")]

@@ -299,6 +299,44 @@ impl Declarations {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultErrorContract {
+    RpcOnly,
+    Files,
+    Processes,
+    Web,
+}
+
+impl ResultErrorContract {
+    fn for_contract(
+        contract: &maka_plugin_core::contract::Contract,
+        file_contract: &maka_plugin_core::contract::Contract,
+        process_contract: &maka_plugin_core::contract::Contract,
+        web_contract: &maka_plugin_core::contract::Contract,
+    ) -> Self {
+        if contract == file_contract {
+            Self::Files
+        } else if contract == process_contract {
+            Self::Processes
+        } else if contract == web_contract {
+            Self::Web
+        } else {
+            Self::RpcOnly
+        }
+    }
+
+    fn is_error(self, method: &str, value: &Value) -> bool {
+        match self {
+            Self::RpcOnly => false,
+            Self::Files => maka_workspace_api::files::FileResult::method_is_error(method, value),
+            Self::Processes => {
+                maka_workspace_api::processes::ProcessResult::method_is_error(method, value)
+            }
+            Self::Web => maka_web_api::contract::ResultValue::method_is_error(method, value),
+        }
+    }
+}
+
 struct PreparedServiceTool {
     selected: SelectedTool,
     services: NativeServices,
@@ -306,6 +344,7 @@ struct PreparedServiceTool {
     computer: bool,
     network_ceiling: bool,
     file_ceiling: bool,
+    error_contract: ResultErrorContract,
     input_projection: Projection,
     title_kind: Option<title::Kind>,
     presentation: Option<String>,
@@ -384,6 +423,7 @@ impl PreparedCatalog {
                 computer: template.computer,
                 network_ceiling: template.network_ceiling,
                 file_ceiling: template.file_ceiling,
+                error_contract: template.error_contract,
                 input_projection: template.input_projection,
                 title_kind: template.title_kind,
                 presentation: template.presentation.clone(),
@@ -691,6 +731,12 @@ pub(crate) fn catalog(
                 file_ceiling: contract == &file_contract
                     || (contract == &process_contract
                         && matches!(selection.method.as_str(), "execute" | "writeStdin")),
+                error_contract: ResultErrorContract::for_contract(
+                    contract,
+                    &file_contract,
+                    &process_contract,
+                    &web_contract,
+                ),
                 input_projection,
                 title_kind,
                 presentation,
@@ -805,6 +851,7 @@ struct Service {
     /// The workspace file and process tools ask for file writes per call, so
     /// their floor carries the Run's file approval ceiling.
     file_ceiling: bool,
+    error_contract: ResultErrorContract,
     input_projection: Projection,
     title_kind: Option<title::Kind>,
     presentation: Option<String>,
@@ -941,6 +988,7 @@ impl Service {
             computer,
             network_ceiling,
             file_ceiling,
+            error_contract,
             ..
         } = self;
         Box::pin(async move {
@@ -1056,17 +1104,19 @@ impl Service {
                     AssertUnwindSafe(async {
                         match mode {
                             MethodMode::Query => {
+                                let method = selection.method;
                                 let result = request
                                     .call_target(
                                         &selection.target,
-                                        selection.method,
+                                        method.clone(),
                                         input,
                                         Attachments::default(),
                                     )
                                     .map_err(ToolError::Failed)?
                                     .await
                                     .map_err(ToolError::Failed)?;
-                                Ok(ToolSuccess::from(result))
+                                let failed = error_contract.is_error(&method, &result);
+                                Ok(ToolSuccess::from(result).reporting_error(failed))
                             }
                             MethodMode::Mutation => {
                                 let language = access.spec().language;
@@ -1089,6 +1139,7 @@ impl Service {
                                     }),
                                 })
                                 .map_err(|error| ToolError::Failed(error.to_string()))?;
+                                let method = selection.method.clone();
                                 let observer = request
                                     .begin_mutation_target(
                                         &selection.target,
@@ -1122,7 +1173,11 @@ impl Service {
                                 if selection.result == ToolResult::Computer {
                                     computer::project(&access, reply, language).await
                                 } else {
-                                    mutation_result(reply, language)
+                                    mutation_result(
+                                        reply,
+                                        |value| error_contract.is_error(&method, value),
+                                        language,
+                                    )
                                 }
                             }
                             MethodMode::Subscription => {
@@ -1204,12 +1259,19 @@ pub(crate) fn operation_uuid(
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Uuid::from_bytes(bytes)
 }
-fn mutation_result(reply: OperationReply, language: Language) -> Result<ToolSuccess, ToolError> {
+fn mutation_result(
+    reply: OperationReply,
+    is_error: impl FnOnce(&Value) -> bool,
+    language: Language,
+) -> Result<ToolSuccess, ToolError> {
     let unknown = maka_agent_facts::i18n::driver::operation_result_unknown(language);
     match &reply.receipt {
         Receipt::Recorded { outcome, .. } => match outcome {
             OperationOutcome::Returned { result } => {
-                let failed = matches!(result, OperationResult::Failure { .. });
+                let failed = match result {
+                    OperationResult::Failure { .. } => true,
+                    OperationResult::Success { value } => is_error(value),
+                };
                 Ok(ToolSuccess::from(ToolOutput::Operation(Box::new(reply)))
                     .reporting_error(failed))
             }

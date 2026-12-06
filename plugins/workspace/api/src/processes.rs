@@ -54,12 +54,40 @@ pub struct Configuration {
 pub fn configuration_schema() -> Value {
     schemars::schema_for!(Configuration).into()
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "WorkspaceProcessResult")]
 pub enum ProcessResult {
     Completed { value: Value },
     Failed { message: String },
+}
+
+impl ProcessResult {
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    /// Classifies a serialized `maka.workspace.Processes@1` method result value.
+    pub fn method_is_error(method: &str, value: &Value) -> bool {
+        if !matches!(
+            method,
+            "execute" | "read" | "health" | "writeStdin" | "stop"
+        ) {
+            return false;
+        }
+        if value.get("kind").and_then(Value::as_str) == Some("failed") {
+            return Self::deserialize(value).is_ok_and(|result| result.is_error());
+        }
+        method == "execute"
+            && value.get("kind").and_then(Value::as_str) == Some("completed")
+            && value
+                .get("value")
+                .and_then(|inner| inner.get("status"))
+                .and_then(|status| {
+                    maka_plugin_core::shell_result::ShellStatus::deserialize(status).ok()
+                })
+                .is_some_and(maka_plugin_core::shell_result::ShellStatus::is_error)
+    }
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -136,4 +164,37 @@ pub fn native() -> maka_plugin_core::package::NativeDefinition {
             (crate::terminal::EXPORT, crate::terminal::contract()),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_plugin_core::shell_result::ShellStatus;
+
+    #[test]
+    fn process_result_classifies_execute_and_read_statuses() {
+        let failed = serde_json::to_value(ProcessResult::Failed {
+            message: "spawn failed".into(),
+        })
+        .unwrap();
+        assert!(ProcessResult::method_is_error("execute", &failed));
+        assert!(ProcessResult::method_is_error("read", &failed));
+
+        for (status, expected) in [
+            (ShellStatus::Starting, false),
+            (ShellStatus::Running, false),
+            (ShellStatus::Completed, false),
+            (ShellStatus::Failed, true),
+            (ShellStatus::TimedOut, true),
+            (ShellStatus::Cancelled, true),
+            (ShellStatus::Orphaned, true),
+        ] {
+            let value = serde_json::to_value(ProcessResult::Completed {
+                value: serde_json::json!({"status": status}),
+            })
+            .unwrap();
+            assert_eq!(ProcessResult::method_is_error("execute", &value), expected);
+            assert!(!ProcessResult::method_is_error("read", &value));
+        }
+    }
 }

@@ -2894,3 +2894,120 @@ async fn recall_model_observes_current_fact_and_policy() -> TestResult<()> {
     assert!(cleanup.is_empty(), "{cleanup:?}");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_tool_failures_set_is_error_across_direct_and_code_mode() -> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let mut provider = Provider::start().await?;
+    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(120), async {
+        let base = rig.directory.path().to_path_buf();
+        let boot = bootstrap_with(&base, provider.server.base_url(), |config| {
+            config["tools"] = json!([
+                {"name":"Read","description":"Read local file","target":{"kind":"import","name":"files"},"method":"read","nestable":true,"result":"image","confirmation":"preapproved"},
+                {"name":"Shell","description":"Run a command","target":{"kind":"import","name":"processes"},"method":"execute","input":"shell","nestable":true,"result":"json","confirmation":"preapproved"}
+            ]);
+        }).await?;
+        attach(&mut rig, &boot).await?;
+        let client = rig.client.as_ref().unwrap();
+        let catalog = call(client, "settings", "connections", json!({"kind": "start"})).await?;
+        let saved = call(client, "settings", "create", json!({
+            "expectedCatalogRevision": catalog["revision"],
+            "connection": {
+                "slug": "tool-is-error", "name": "Tool isError fixture",
+                "provider": {"packageId": "maka.providers", "entryId": "maka.providers", "scope": "profile", "name": "ollama"},
+                "configuration": {"baseUrl": provider.server.base_url()},
+                "enabled": true, "enabledModelIds": ["direct", "code"],
+                "modelOverrides": {
+                    "direct": {"codeMode": false, "apiProtocol": "openai-chat-completions"},
+                    "code": {"codeMode": true, "apiProtocol": "openai-chat-completions"}
+                }
+            }
+        })).await?;
+        assert_eq!(saved["kind"], "committed", "{saved}");
+        let conn = &saved["connection"]["connectionId"];
+        let direct = create(client, &base, &json!({"connectionId": conn, "modelId": "direct"}), None).await?;
+        let direct_id = direct["id"].as_str().unwrap();
+        let code = create(client, &base, &json!({"connectionId": conn, "modelId": "code"}), None).await?;
+        let code_id = code["id"].as_str().unwrap();
+
+        let content = |raw: &str| {
+            serde_json::from_str::<Vec<Value>>(raw).unwrap()[0]["content"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let tool_results = |history: &Value| -> Vec<Value> {
+            let mut seen = std::collections::BTreeSet::new();
+            history["chunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|c| c.get("tool").filter(|t| t["result"].is_object()))
+                .filter(|t| t["toolUseId"].as_str().is_some_and(|id| seen.insert(id.to_owned())))
+                .cloned()
+                .collect()
+        };
+
+        // Direct Mode: failed Shell keeps stderr/exitCode payload and settles as failed + isError=true.
+        let direct_shell = content(
+            &tool_round(
+                &rig, &mut provider, direct_id, false, "Shell",
+                json!({"command": "echo boom >&2; exit 1", "login": false}),
+            ).await?,
+        );
+        assert!(direct_shell.contains("boom") && direct_shell.contains(r#""exitCode":1"#), "{direct_shell}");
+        let direct_history = call(client, "agent", "history", json!({
+            "sessionId": direct_id, "position": {"kind": "tail"}, "includeThinking": false, "view": "conversation"
+        })).await?;
+        let direct_tools = tool_results(&direct_history);
+        let shell = direct_tools.iter().find(|t| t["call"]["name"] == "Shell")
+            .ok_or_else(|| format!("missing direct Shell: {direct_tools:?}"))?;
+        assert_eq!((&shell["result"]["settlement"], &shell["result"]["isError"]), (&json!("failed"), &json!(true)), "{shell}");
+
+        // Code Mode: failed Shell & Read resolve to JS (exec ok=true, isError=false) while inner tools set isError=true.
+        let code_out = content(
+            &tool_round(
+                &rig, &mut provider, code_id, false, "exec",
+                json!({
+                    "code": r#"const shell = await tools.Shell({ command: "echo boom >&2; exit 1", login: false });
+const read = await tools.Read({ path: "missing.txt" });
+text({ shell, read });"#,
+                    "yield_time_ms": 30000
+                }),
+            ).await?,
+        );
+        assert!(
+            code_out.contains(r#""ok":true"#)
+                && code_out.contains("boom")
+                && code_out.contains(r#""exitCode":1"#)
+                && code_out.contains(r#""read":{"kind":"failed""#),
+            "{code_out}"
+        );
+
+        let code_history = call(client, "agent", "history", json!({
+            "sessionId": code_id, "position": {"kind": "tail"}, "includeThinking": false, "view": "conversation"
+        })).await?;
+        let code_tools = tool_results(&code_history);
+        let exec = code_tools.iter().find(|t| t["call"]["name"] == "exec")
+            .ok_or_else(|| format!("missing outer exec: {code_tools:?}"))?;
+        assert_eq!(exec["result"]["isError"], json!(false), "{exec}");
+        for name in ["Shell", "Read"] {
+            let child = code_tools.iter().find(|t| t["call"]["name"] == name)
+                .ok_or_else(|| format!("missing code-mode {name}: {code_tools:?}"))?;
+            assert_eq!(
+                (&child["call"]["origin"], &child["result"]["settlement"], &child["result"]["isError"]),
+                (&json!("code_mode"), &json!("returned"), &json!(true)),
+                "{child}"
+            );
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    })).catch_unwind().await;
+    provider.server.shutdown().await;
+    let cleanup = tokio::time::timeout(Duration::from_secs(30), rig.finish()).await?;
+    match outcome {
+        Ok(result) => result??,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    Ok(())
+}
