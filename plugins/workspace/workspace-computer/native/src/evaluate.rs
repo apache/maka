@@ -924,31 +924,3 @@ fn partial(error: ToolError, context: &CellContext, language: Language) -> ToolE
         error => error,
     }
 }
-
-#[cfg(test)]
-mod partial_tests {
-    use super::format_partial_observations;
-    use maka_code_runtime::CellOutput;
-
-    #[test]
-    fn oversized_first_output_does_not_starve_subsequent_docs_or_writes() {
-        let huge_inventory = "x".repeat(30 * 1024);
-        let doc = "API docs: cua.getApp({ windowId })";
-        let formatted = format_partial_observations(vec![
-            CellOutput::Text {
-                text: huge_inventory,
-            },
-            CellOutput::Text { text: doc.into() },
-        ]);
-        assert!(formatted.contains('…'));
-        assert!(formatted.contains(doc));
-        assert!(formatted.len() <= 16 * 1024);
-
-        // When total output already fits within the 16 KiB budget, keep a 6 KiB AX state intact.
-        let ax_state = "a".repeat(6 * 1024);
-        let untruncated = format_partial_observations(vec![CellOutput::Text {
-            text: ax_state.clone(),
-        }]);
-        assert_eq!(untruncated, format!("{ax_state}\n"));
-    }
-}

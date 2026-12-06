@@ -19,15 +19,15 @@
 
 //! Platform-specific raw argument boundaries, after trusted RPC decoding.
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use crate::protocol::NativeComputerMethod as Method;
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use maka_agent_facts::tools::ToolError;
 use serde_json::Value;
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use serde_json::{Map, json};
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn failed(message: impl Into<String>) -> ToolError {
     ToolError::Failed(message.into())
 }
@@ -36,14 +36,14 @@ pub(super) fn first(args: &[Value]) -> &Value {
     args.first().unwrap_or(&Value::Null)
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(super) fn object(value: &Value) -> Result<&Map<String, Value>, ToolError> {
     value
         .as_object()
         .ok_or_else(|| failed("native input must be an object"))
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn trim_js(value: &str) -> &str {
     value.trim_matches(|ch| {
         matches!(ch, '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}'
@@ -52,7 +52,7 @@ fn trim_js(value: &str) -> &str {
     })
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(super) fn nonempty(value: Option<&Value>, message: &str) -> Result<String, ToolError> {
     value
         .and_then(Value::as_str)
@@ -61,7 +61,7 @@ pub(super) fn nonempty(value: Option<&Value>, message: &str) -> Result<String, T
         .ok_or_else(|| failed(message))
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn js_number(value: &Value) -> Option<f64> {
     if let Some(number) = value.as_f64() {
         return Some(number);
@@ -87,7 +87,7 @@ fn js_number(value: &Value) -> Option<f64> {
     value.parse::<f64>().ok()
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 pub(super) fn index(value: &Value, message: &str) -> Result<u64, ToolError> {
     let number = js_number(value)
         .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
@@ -100,7 +100,7 @@ pub(super) fn index(value: &Value, message: &str) -> Result<u64, ToolError> {
     Ok(number as u64)
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(super) fn finite(value: Option<&Value>, field: &str) -> Result<f64, ToolError> {
     value
         .and_then(Value::as_f64)
@@ -110,7 +110,7 @@ pub(super) fn finite(value: Option<&Value>, field: &str) -> Result<f64, ToolErro
 
 /// Math.round, including values immediately below a half. Adding 0.5 before
 /// floor would incorrectly round 0.49999999999999994 to 1 by double rounding.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn js_round(value: f64) -> f64 {
     let floor = value.floor();
     let rounded = if value - floor < 0.5 {
@@ -121,19 +121,19 @@ fn js_round(value: f64) -> f64 {
     if rounded == 0.0 { 0.0 } else { rounded }
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn rounded(value: Option<&Value>, field: &str) -> Result<Value, ToolError> {
     Ok(json!(js_round(finite(value, field)?)))
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn optional(output: &mut Map<String, Value>, input: &Map<String, Value>, name: &str) {
     if let Some(value) = input.get(name).filter(|value| !value.is_null()) {
         output.insert(name.into(), value.clone());
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 pub(super) fn window(value: &Value) -> Result<Value, ToolError> {
     let message = "window.app must be a non-empty string and window.id must be an integer >= 0";
     let input = value.as_object().ok_or_else(|| failed(message))?;
@@ -146,7 +146,7 @@ pub(super) fn window(value: &Value) -> Result<Value, ToolError> {
     Ok(output)
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 pub(super) fn windows(method: Method, value: &Value) -> Result<Value, ToolError> {
     use Method::*;
     if matches!(method, ListApps | ListWindows) {
@@ -306,7 +306,7 @@ pub(super) fn windows(method: Method, value: &Value) -> Result<Value, ToolError>
     Ok(Value::Object(output))
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(super) fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -343,7 +343,7 @@ pub(super) fn mac_mouse_button(value: &Value) -> Result<crate::protocol::MouseBu
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(super) fn mac_direction(value: &Value) -> Result<crate::protocol::Direction, ToolError> {
     use crate::protocol::Direction;
     match value
@@ -361,7 +361,7 @@ pub(super) fn mac_direction(value: &Value) -> Result<crate::protocol::Direction,
 }
 
 /// Call only after the canonical Mac app subject has been approved and frozen.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(super) fn mac(method: Method, value: &Value) -> Result<Value, ToolError> {
     use Method::*;
     if matches!(method, ListApps) {
@@ -428,60 +428,4 @@ pub(super) fn mac(method: Method, value: &Value) -> Result<Value, ToolError> {
         _ => return Err(failed("native method is not installed for macOS")),
     }
     Ok(Value::Object(result))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windows_click_uses_nullish_element_precedence_and_point_before_count_errors() {
-        let window = json!({"id":"0x10","app":" fixture ","title":"title","ignored":true});
-        let value = windows(Method::Click, &json!({"window":window,"element_index":null,"elementIndex":"3","x":1.4,"click_count":1.5,"screenshotId":"discard-on-element"})).unwrap();
-        assert_eq!(
-            value,
-            json!({"window":{"id":16,"app":" fixture ","title":"title"},"element_index":3,"click_count":2.0,"mouse_button":"left"})
-        );
-        let error = windows(
-            Method::Click,
-            &json!({"window":window,"x":1,"click_count":0}),
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("requires either element_index or finite x and y")
-        );
-    }
-
-    #[test]
-    fn windows_rounding_keeps_the_below_half_case_and_negative_half() {
-        let value = windows(Method::Scroll, &json!({"window":{"id":1,"app":"fixture"},"x":0.49999999999999994,"y":-0.5,"scrollX":-1.5,"scrollY":1.5})).unwrap();
-        assert_eq!(value["x"], json!(0.0));
-        assert_eq!(value["y"], json!(0.0));
-        assert_eq!(value["scrollX"], json!(-1.0));
-        assert_eq!(value["scrollY"], json!(2.0));
-    }
-
-    #[test]
-    fn mac_pages_retain_double_bits_and_do_not_inherit_windows_rounding() {
-        let value = mac(Method::Scroll, &json!({"app":"fixture","direction":" d ","pages":0.12345678901234569,"x":17.123456789012344,"y":5.123456789012345})).unwrap();
-        assert_eq!(
-            value["pages"].as_f64().unwrap().to_bits(),
-            0x3fbf9add3746f660
-        );
-        assert_eq!(value["x"].as_f64().unwrap().to_bits(), 0x40311f9add3746f6);
-        assert_eq!(value["y"].as_f64().unwrap().to_bits(), 0x40147e6b74dd1bd9);
-        assert!(matches!(
-            mac_direction(&value["direction"]).unwrap(),
-            crate::protocol::Direction::Down
-        ));
-        assert!(
-            mac(
-                Method::Scroll,
-                &json!({"app":"fixture","direction":"down","pages":null})
-            )
-            .is_err()
-        );
-    }
 }

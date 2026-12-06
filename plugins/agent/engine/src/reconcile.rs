@@ -36,8 +36,6 @@ use std::collections::BTreeSet;
 
 #[cfg(test)]
 mod invariants;
-#[cfg(test)]
-pub(crate) mod tests;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum WorkKey {

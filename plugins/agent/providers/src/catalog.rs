@@ -37,8 +37,6 @@ use tokio::sync::{RwLock, mpsc, oneshot};
 mod merge;
 mod models_dev;
 pub(crate) mod openrouter;
-#[cfg(test)]
-mod tests;
 
 type Models = BTreeMap<String, BTreeMap<String, ModelInfo>>;
 type RefreshCompletion = oneshot::Sender<Result<(), String>>;

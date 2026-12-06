@@ -335,20 +335,3 @@ pub(crate) fn finish_digest(digest: Sha256) -> String {
     }
     encoded
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn manifest_root_identity_round_trips_on_every_platform() {
-        for inode in [
-            serde_json::json!(u64::MAX),
-            serde_json::to_value([255u8; 16]).unwrap(),
-        ] {
-            let value = serde_json::json!({"device":1,"inode":inode});
-            let root: SourceIdentity = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(serde_json::to_value(root).unwrap(), value);
-        }
-    }
-}

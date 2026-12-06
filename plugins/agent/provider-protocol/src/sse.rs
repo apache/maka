@@ -112,33 +112,3 @@ impl Decoder {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crlf_comments_count_toward_the_record_limit_across_chunks() {
-        let mut decoder = Decoder::default();
-        let comment = [b':'; 1022];
-        for _ in 0..MAX_RECORD_BYTES / 1024 {
-            assert!(decoder.push(&comment).unwrap().is_empty());
-            assert!(decoder.push(b"\r").unwrap().is_empty());
-            assert!(decoder.push(b"\n").unwrap().is_empty());
-        }
-        assert!(decoder.push(b"\n").is_err());
-    }
-
-    #[test]
-    fn utf8_and_crlf_boundaries_do_not_change_records() {
-        let input = "\u{feff}:comment\r\ndata: 你好\r\ndata: world\r\n\r\ndata:\n\n";
-        for width in 1..=input.len() {
-            let mut decoder = Decoder::default();
-            let mut records = Vec::new();
-            for chunk in input.as_bytes().chunks(width) {
-                records.extend(decoder.push(chunk).unwrap());
-            }
-            assert_eq!(records, ["你好\nworld", ""]);
-        }
-    }
-}

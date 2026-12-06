@@ -113,29 +113,6 @@ impl Tools {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(
-        catalog: ToolCatalog,
-        effects: Arc<dyn HostEffects>,
-        execution: ExecutionIdentity,
-        custody: Arc<dyn WorkCustody>,
-        task: ExternalTaskId,
-        source: maka_agent_facts::executor::Binding,
-    ) -> Self {
-        let definitions = catalog.definitions().cloned().collect();
-        Self {
-            tools: Some(BoundTools {
-                catalog,
-                definitions,
-                effects,
-            }),
-            execution,
-            custody,
-            task,
-            source,
-        }
-    }
-
     pub fn finish_signal(&self) -> CancellationToken {
         self.tools
             .as_ref()

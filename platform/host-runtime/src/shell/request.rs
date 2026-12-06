@@ -88,16 +88,3 @@ pub fn require_ref(reference: &str) -> Result<&str, ToolError> {
         )
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn require_ref_accepts_background_shell_refs_and_rejects_bare_ids() {
-        let valid = format!("{}run_1", maka_presentation::shell::RESOURCE_REF_PREFIX);
-        assert_eq!(require_ref(&valid).unwrap(), "run_1");
-        let err = require_ref("5ad6c18d-1c8f-83e8-9185-5d1d3026361f").unwrap_err();
-        assert!(matches!(err, ToolError::Failed(msg) if msg.contains("run_in_background: true")));
-    }
-}

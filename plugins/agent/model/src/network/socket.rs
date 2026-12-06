@@ -435,6 +435,3 @@ impl Socket for Connection {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

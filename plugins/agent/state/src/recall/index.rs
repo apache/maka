@@ -3131,16 +3131,6 @@ fn head(
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn index_fact(
-    c: &Connection,
-    spec: &RunSpec,
-    fact: &RecordedFact,
-    sequence: u64,
-) -> Result<(), StoreError> {
-    index_fact_with_state(c, spec, fact, sequence, None, MessageLayout::Current, None)
-}
-
 pub(crate) fn index_fact_in_batch(
     c: &Connection,
     spec: &RunSpec,

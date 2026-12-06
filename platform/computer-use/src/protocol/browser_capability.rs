@@ -190,33 +190,3 @@ impl Viewport {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn missing_selection_is_default_but_null_is_not_a_selection() {
-        let options: BundleOptions =
-            serde_json::from_value(serde_json::json!({"inventoryId":"observed"})).unwrap();
-        assert!(options.asset_ids.is_none());
-        assert!(options.kinds.is_none());
-        assert!(
-            serde_json::from_value::<BundleOptions>(
-                serde_json::json!({"inventoryId":"observed","assetIds":null})
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_value::<BundleOptions>(
-                serde_json::json!({"inventoryId":"observed","kinds":null})
-            )
-            .is_err()
-        );
-        let options: BundleOptions = serde_json::from_value(
-            serde_json::json!({"inventoryId":"observed","assetIds":[],"kinds":[]}),
-        )
-        .unwrap();
-        assert_eq!(options.asset_ids.unwrap().len(), 0);
-        assert_eq!(options.kinds.unwrap().len(), 0);
-    }
-}

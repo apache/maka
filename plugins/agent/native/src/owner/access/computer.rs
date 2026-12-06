@@ -1116,29 +1116,3 @@ impl ComputerAccess for BoundCall {
         })
     }
 }
-
-// State-only fixture: Host dispatch validation has separate boundary tests.
-#[cfg(test)]
-pub(in crate::owner) async fn preview_fixture(
-    access: Arc<RunAccess>,
-    call: ToolCallContext,
-    original: RecoveryRef,
-) -> Result<Arc<dyn ComputerAccess>, ToolError> {
-    let target = access.target_for_context(&call).await?;
-    let bound = Arc::new(BoundCall {
-        access,
-        call,
-        target,
-        tool: "cua_repl".into(),
-        file_approval_base: None,
-        cancellation: CancellationToken::new(),
-        host_original: Default::default(),
-    });
-    let basis = bound.current().await?.permission_basis();
-    assert!(
-        bound.retain_preview(&basis).await.is_err(),
-        "Unbound input minted preview"
-    );
-    bound.host_original.set(original).unwrap();
-    Ok(bound)
-}

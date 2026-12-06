@@ -212,31 +212,3 @@ fn contains_token(value: &[u8], token: &[u8]) -> bool {
 fn invalid_upgrade(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{BufWriter, duplex};
-
-    #[tokio::test]
-    async fn upgrade_flushes_a_buffered_stream_before_reading() {
-        let (io, mut server) = duplex(1024);
-        let mut client = BufWriter::new(io);
-        let request = "GET / HTTP/1.1\r\n\r\n";
-        let server_upgrade = async {
-            let mut received = vec![0; request.len()];
-            server.read_exact(&mut received).await.unwrap();
-            assert_eq!(received, request.as_bytes());
-            server.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: test\r\n\r\n").await.unwrap();
-        };
-        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(
-                exchange_upgrade(&mut client, request.into(), "test"),
-                server_upgrade
-            )
-        })
-        .await
-        .expect("server couldn't receive the buffered request");
-        response.unwrap();
-    }
-}

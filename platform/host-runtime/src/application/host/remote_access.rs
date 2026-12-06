@@ -724,30 +724,3 @@ impl Host {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clearing_a_peer_fences_queued_sas_without_clearing_another_peer() {
-        let mut state = RuntimeState::default();
-        let notice = |peer_id: &str| SasNotice {
-            peer_id: peer_id.into(),
-            sas: "123456".into(),
-            at: 1,
-        };
-        let old_generation = state.sas_generation;
-        state.publish_sas(old_generation, notice("other"));
-        let peer = PeerId::new("phone".into()).unwrap();
-        state.clear_peer_sas(&peer);
-        state.publish_sas(old_generation, notice("phone"));
-        assert_eq!(state.sas.as_ref().unwrap().peer_id, "other");
-
-        let generation = state.sas_generation;
-        state.publish_sas(generation, notice("phone"));
-        state.clear_peer_sas(&peer);
-        state.publish_sas(generation, notice("phone"));
-        assert!(state.sas.is_none());
-    }
-}

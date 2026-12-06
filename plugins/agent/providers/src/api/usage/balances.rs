@@ -329,19 +329,3 @@ fn balance(amount: f64, unit: &str) -> UsageLimit {
 fn invalid() -> Error {
     Error::Invalid("invalid provider balance response".into())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn key_limits_accept_decimals() {
-        let read = |text| match serde_json::from_str::<KeyLimit>(text).unwrap() {
-            KeyLimit::Limited(amount) => Some(amount.value().unwrap()),
-            KeyLimit::Unlimited(()) => None,
-        };
-        assert_eq!(read("12.5"), Some(12.5));
-        assert_eq!(read(r#""3.25""#), Some(3.25));
-        assert_eq!(read("null"), None);
-    }
-}

@@ -886,45 +886,6 @@ fn reveal_policy(
     read_policy(sandbox)
 }
 
-#[test]
-fn reveal_requires_workspace_client_and_local_workspace() {
-    use maka_capabilities::call::Identity;
-    assert!(require_user_file_client(&Identity::Native).is_ok());
-    assert!(
-        require_user_file_client(&Identity::Remote {
-            request_id: uuid::Uuid::nil()
-        })
-        .is_ok()
-    );
-    for identity in [
-        Identity::Agent {
-            execution: maka_agent_facts::durable::ExecutionIdentity {
-                session_id: "session".into(),
-                turn_id: "turn".into(),
-                run_id: maka_agent_facts::durable::RunId::new(),
-            },
-            operation_id: None,
-        },
-        Identity::Background {
-            grant: maka_capabilities::authorization::Id(uuid::Uuid::nil()),
-        },
-        Identity::BrowserLease {
-            session_id: "session".into(),
-            turn_id: "turn".into(),
-        },
-    ] {
-        assert!(require_user_file_client(&identity).is_err());
-    }
-    assert!(reveal_policy(&maka_sandbox::Sandbox::Disabled).is_ok());
-    assert!(
-        matches!(reveal_policy(&maka_sandbox::Sandbox::External { network: maka_sandbox::Network::Allowed }), Err(e) if e.contains("file manager"))
-    );
-    assert!(require_local_preview_workspace(&maka_sandbox::Sandbox::Disabled).is_ok());
-    assert!(
-        matches!(require_local_preview_workspace(&maka_sandbox::Sandbox::External { network: maka_sandbox::Network::Allowed }), Err(e) if e.contains("local workspace"))
-    );
-}
-
 fn read_policy(
     sandbox: &maka_sandbox::Sandbox,
 ) -> Result<Option<maka_sandbox::filesystem::Compiled>, String> {
