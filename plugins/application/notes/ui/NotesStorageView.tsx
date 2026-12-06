@@ -55,9 +55,9 @@ type AssetFilter = 'all' | 'unlinked' | 'images' | 'videos' | 'other';
 type AssetConfirmRequest =
   | {
       kind: 'delete_selected';
-      ids: readonly string[];
+      forceIds: readonly string[];
+      unreferencedIds: readonly string[];
       totalBytes: number;
-      referencedCount: number;
     }
   | { kind: 'delete_one'; asset: NoteAssetInfo; inLocalDraft: boolean };
 
@@ -192,18 +192,18 @@ export function NotesStorageView(props: {
   const openDeleteSelectedConfirm = () => {
     const assets = data()?.assets ?? [];
     const chosen = selectedIds();
-    const ids: string[] = [];
+    const forceIds: string[] = [];
+    const unreferencedIds: string[] = [];
     let totalBytes = 0;
-    let referencedCount = 0;
     for (const asset of assets) {
       if (!chosen.has(asset.id)) continue;
-      ids.push(asset.id);
       totalBytes += asset.byteLength;
-      if (isAssetReferenced(asset)) referencedCount += 1;
+      if (isAssetReferenced(asset)) forceIds.push(asset.id);
+      else unreferencedIds.push(asset.id);
     }
-    if (ids.length === 0) return;
+    if (forceIds.length === 0 && unreferencedIds.length === 0) return;
     confirmError.set('');
-    confirm.set({ kind: 'delete_selected', ids, totalBytes, referencedCount });
+    confirm.set({ kind: 'delete_selected', forceIds, unreferencedIds, totalBytes });
   };
 
   const executeConfirm = () => {
@@ -213,15 +213,38 @@ export function NotesStorageView(props: {
     confirmError.set('');
     void (async () => {
       try {
-        const requestedIds = req.kind === 'delete_selected' ? [...req.ids] : [req.asset.id];
-        const forceReferenced =
+        const forceIds =
           req.kind === 'delete_selected'
-            ? req.referencedCount > 0
-            : req.asset.referencedBy.length > 0 || req.inLocalDraft;
-        const res = await props.store.deleteAssets({
-          ids: requestedIds,
-          unreferencedOnly: !forceReferenced,
-        });
+            ? [...req.forceIds]
+            : req.asset.referencedBy.length > 0 || req.inLocalDraft
+              ? [req.asset.id]
+              : [];
+        const unreferencedIds =
+          req.kind === 'delete_selected'
+            ? [...req.unreferencedIds]
+            : req.asset.referencedBy.length > 0 || req.inLocalDraft
+              ? []
+              : [req.asset.id];
+        const requestedIds = [...forceIds, ...unreferencedIds];
+        const deletedIds: string[] = [];
+        let reclaimedBytes = 0;
+        if (unreferencedIds.length > 0) {
+          const out = await props.store.deleteAssets({
+            ids: unreferencedIds,
+            unreferencedOnly: true,
+          });
+          deletedIds.push(...out.deletedIds);
+          reclaimedBytes += out.reclaimedBytes;
+        }
+        if (forceIds.length > 0) {
+          const out = await props.store.deleteAssets({
+            ids: forceIds,
+            unreferencedOnly: false,
+          });
+          deletedIds.push(...out.deletedIds);
+          reclaimedBytes += out.reclaimedBytes;
+        }
+        const res = { deletedIds, reclaimedBytes };
         if (!alive) return;
         confirm.set(null);
         const deletedSet = new Set(res.deletedIds);
@@ -277,6 +300,8 @@ export function NotesStorageView(props: {
       } catch (reason) {
         if (alive) {
           confirmError.set(errorText(reason, 'Could not delete attachment.'));
+          // Re-sync actual disk state in case earlier items in a batch succeeded before the error.
+          void Promise.all([load(true), props.input.refreshOverview()]);
         }
       } finally {
         if (alive) busy.set(false);
@@ -586,14 +611,15 @@ function AssetConfirmDialog(props: {
   const copy = () => {
     const req = props.request;
     if (req.kind === 'delete_selected') {
-      if (req.referencedCount > 0) {
+      const totalCount = req.forceIds.length + req.unreferencedIds.length;
+      if (req.forceIds.length > 0) {
         return {
           title: tr('Delete referenced attachments?'),
           body: tr(
             '{referenced} of {count} selected attachment(s) ({size}) are still referenced by personal notes or local drafts. Deleting them will break embedded images or videos.',
             {
-              referenced: req.referencedCount,
-              count: req.ids.length,
+              referenced: req.forceIds.length,
+              count: totalCount,
               size: formatStorageBytes(req.totalBytes),
             },
           ),
@@ -604,7 +630,7 @@ function AssetConfirmDialog(props: {
         title: tr('Delete selected attachments?'),
         body: tr(
           'Permanently delete {count} selected attachment(s) ({size}). Only saved personal notes and local drafts are checked — workspace Markdown files are not scanned.',
-          { count: req.ids.length, size: formatStorageBytes(req.totalBytes) },
+          { count: totalCount, size: formatStorageBytes(req.totalBytes) },
         ),
         confirmLabel: tr('Delete selected'),
       };

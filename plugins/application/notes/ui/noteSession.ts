@@ -797,12 +797,22 @@ export function createNotesDocSession(options: {
       return;
     }
     const v = backend.vault().nextVersion();
+    const isConflict = doc.save.kind === 'conflict';
     if (doc.save.kind === 'conflict') {
       doc.save = { ...doc.save, editVersion: v };
     } else {
       doc.save = { kind: 'dirty', editVersion: v };
       scheduleSave();
     }
+    // Keep the shared DraftVault synchronized with live dirty/conflict edits so
+    // storage cleanup and recovery always see newly pasted note-asset:// URIs.
+    backend.vault().save(doc.docKey, {
+      editVersion: v,
+      markdown: serializeCurrentMarkdown(doc),
+      baseVersion: doc.version,
+      hasConflict: isConflict,
+      error: doc.error,
+    });
     emit();
   };
 
