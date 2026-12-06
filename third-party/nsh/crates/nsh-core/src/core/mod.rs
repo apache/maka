@@ -1825,6 +1825,8 @@ pub struct Core<M: TextEngine> {
     color_changed: Vec<(Key, NodeId)>,
     /// The user's preferred text size (1.0 is the default).
     font_scale: f32,
+    /// The user's preferred text weight offset (-200..=200; 0 is the default).
+    font_weight_offset: i16,
     /// The font text is drawn with unless it sets its own: the tokens'
     /// `font-sans` (`None`: the system's), as a page's is Tailwind's
     /// `--font-sans`.
@@ -2125,6 +2127,7 @@ impl<M: TextEngine> Core<M> {
             ch_readers: 0,
             color_changed: Vec::new(),
             font_scale: 1.0,
+            font_weight_offset: 0,
             default_font: None,
             queue: Vec::new(),
             position_parents: Vec::new(),
@@ -2281,6 +2284,19 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.font_scale = scale;
+        self.ch_changed(self.root);
+        self.relayout_text();
+    }
+
+    /// Sets the user's preferred text weight offset (-200..=200; 0 is the
+    /// default): every text and input is laid out again with each span's
+    /// weight shifted and clamped to 100..=900.
+    pub fn set_font_weight_offset(&mut self, offset: i16) {
+        let offset = offset.clamp(-200, 200);
+        if offset == self.font_weight_offset {
+            return;
+        }
+        self.font_weight_offset = offset;
         self.ch_changed(self.root);
         self.relayout_text();
     }
@@ -5304,6 +5320,7 @@ impl<M: TextEngine> Core<M> {
         let style = scaled(
             self.inherited_text_style(key).inherit(&node.text_style),
             node.paragraph.font_multiplier(self.font_scale),
+            self.font_weight_offset,
         );
         text.paragraph_strut = Some(style);
         if multiline {
@@ -10061,6 +10078,7 @@ impl<M: TextEngine> Core<M> {
                     config.style = scaled(
                         self.inherited_text_style(key).inherit(&node.text_style),
                         node.paragraph.font_multiplier(self.font_scale),
+                        self.font_weight_offset,
                     );
                     config.align = directed_align(
                         node.text_style.text_align.unwrap_or_default(),
@@ -10418,12 +10436,12 @@ impl<M: TextEngine> Core<M> {
             ..
         } = parts;
         self.hide_attachments(key, false);
-        if multiplier != 1.0 {
+        if multiplier != 1.0 || self.font_weight_offset != 0 {
             if let Some(strut) = &mut text.paragraph_strut {
-                *strut = scaled(*strut, multiplier);
+                *strut = scaled(*strut, multiplier, self.font_weight_offset);
             }
             for span in &mut text.spans {
-                span.style = scaled(span.style, multiplier);
+                span.style = scaled(span.style, multiplier, self.font_weight_offset);
             }
         }
         let layout = self.nodes[key as usize]
@@ -14838,11 +14856,20 @@ fn apply_native(control: &mut NativeProps, prop: NativeProp) {
     }
 }
 
-/// `style` with its font metrics multiplied for the user's text size.
-fn scaled(mut style: ResolvedTextStyle, multiplier: f32) -> ResolvedTextStyle {
+/// `style` with its font metrics adjusted for the user's text size and
+/// weight preferences.
+pub(super) fn scaled(
+    mut style: ResolvedTextStyle,
+    multiplier: f32,
+    weight_offset: i16,
+) -> ResolvedTextStyle {
     if multiplier != 1.0 {
         style.font_size *= multiplier;
         style.line_height *= multiplier;
+    }
+    if weight_offset != 0 {
+        style.font_weight =
+            (i32::from(style.font_weight) + i32::from(weight_offset)).clamp(100, 900) as u16;
     }
     style
 }

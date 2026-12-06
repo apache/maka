@@ -50,7 +50,7 @@ async function importApp(file) {
 }
 async function setup(t, storage, os = 'macos') {
   const id = ++sequence;
-  const fixture = { storage, themes: [], sizes: [], fonts: [] };
+  const fixture = { storage, themes: [], sizes: [], weights: [], fonts: [] };
   globalThis.__appearanceFixture = fixture;
   delete globalThis[Symbol.for('maka.appearance')];
   const native = {
@@ -67,8 +67,15 @@ async function setup(t, storage, os = 'macos') {
       export const setColorScheme = value => fixture.themes.push(value);
       export const setTheme = value => fixture.fonts.push(value?.cssVars.theme['font-sans'] ?? null);
       export const host = {call: async (method, input) => {
-        if (method !== 'appearance.textSize') throw Error(method);
-        fixture.sizes.push(input.scale);
+        if (method === 'appearance.textSize') {
+          fixture.sizes.push(input.scale);
+          return;
+        }
+        if (method === 'appearance.fontWeight') {
+          fixture.weights.push(input.offset);
+          return;
+        }
+        throw Error(method);
       }};`,
     chrome: 'export const ownTitleBar = true;',
   };
@@ -121,6 +128,7 @@ test('independent UI bundles retain user choices and restore untouched startup p
   reads.get('appearance-theme').resolve('light');
   reads.get('appearance-chat-line-spacing').resolve(null);
   reads.get('appearance-text-size').resolve('1.15');
+  reads.get('appearance-font-weight').resolve('500');
   reads.get('appearance-tray-icon').resolve('tile');
   reads.get('appearance-look').resolve(JSON.stringify(look.presetLooks.mono));
   await setImmediate();
@@ -131,7 +139,10 @@ test('independent UI bundles retain user choices and restore untouched startup p
   assert.equal(root.appearance.look().base, 'paper');
   assert.equal(fixture.fonts.at(-1), look.fontFamilies.serif);
   assert.equal(fixture.themes.at(-1), 'dark');
+  assert.equal(settings.appearance.fontWeight(), 500);
+  assert.equal(root.appearance.fontWeight(), 500);
   assert.equal(fixture.sizes.at(-1), 1.15);
+  assert.equal(fixture.weights.at(-1), 100);
   assert.equal(saved.get('appearance-theme'), 'dark');
   assert.equal(JSON.parse(saved.get('appearance-look')).base, 'paper');
 });
@@ -437,4 +448,75 @@ test('chat spacing defaults to standard and restores the choice alongside text s
   reopened.settings.appearance.chooseChatLineSpacing('standard');
   await reopened.settings.appearance.whenIdle();
   assert.equal(saved.get('appearance-chat-line-spacing'), 'standard');
+});
+
+test('font weight steps by 100 between 200 and 600, persists, restores, and stays independent of theme changes', async (t) => {
+  const saved = new Map();
+  const storage = {
+    getItem: async (key) => saved.get(key) ?? null,
+    setItem: async (key, value) => saved.set(key, value),
+  };
+  const first = await setup(t, storage);
+  await first.root.initializeAppearance();
+  assert.equal(first.root.appearance.fontWeight(), 400);
+  assert.deepEqual(first.fixture.weights, []);
+
+  // Stepping lighter updates both bundles, forwards signed offsets, and stops at 200 without extra host calls.
+  first.settings.appearance.stepFontWeight(-1);
+  assert.equal(first.root.appearance.fontWeight(), 300);
+  assert.equal(first.fixture.weights.at(-1), -100);
+  first.settings.appearance.stepFontWeight(-1);
+  assert.equal(first.root.appearance.fontWeight(), 200);
+  assert.equal(first.fixture.weights.at(-1), -200);
+  const countAtMin = first.fixture.weights.length;
+  first.settings.appearance.stepFontWeight(-1);
+  assert.equal(first.root.appearance.fontWeight(), 200);
+  assert.equal(first.fixture.weights.length, countAtMin);
+
+  // Stepping bolder stops at 600 without extra host calls.
+  for (let i = 0; i < 5; i++) first.settings.appearance.stepFontWeight(1);
+  assert.equal(first.root.appearance.fontWeight(), 600);
+  assert.equal(first.fixture.weights.at(-1), 200);
+  const countAtMax = first.fixture.weights.length;
+  first.settings.appearance.stepFontWeight(1);
+  assert.equal(first.fixture.weights.length, countAtMax);
+
+  // Changing theme or look never resets text weight.
+  first.settings.appearance.chooseTheme('dark');
+  first.settings.appearance.choosePreset('paper');
+  first.settings.appearance.resetLook();
+  assert.equal(first.root.appearance.fontWeight(), 600);
+  await first.settings.appearance.whenIdle();
+  assert.equal(saved.get('appearance-font-weight'), '600');
+
+  // Reopening restores the saved baseline weight and applies +200 offset to the host.
+  const reopened = await setup(t, storage);
+  await reopened.root.initializeAppearance();
+  assert.equal(reopened.root.appearance.fontWeight(), 600);
+  assert.equal(reopened.fixture.weights.at(-1), 200);
+});
+
+test('invalid saved font weight values safely fall back to 400', async (t) => {
+  for (const invalid of [
+    '',
+    'bold',
+    'light',
+    'standard',
+    'custom:500',
+    '100',
+    '700',
+    '350',
+    '400.0',
+    '4e2',
+    '-100',
+  ]) {
+    const saved = new Map([['appearance-font-weight', invalid]]);
+    const { root, fixture } = await setup(t, {
+      getItem: async (key) => saved.get(key) ?? null,
+      setItem: async () => {},
+    });
+    await root.initializeAppearance();
+    assert.equal(root.appearance.fontWeight(), 400, `weight for ${JSON.stringify(invalid)}`);
+    assert.deepEqual(fixture.weights, [], `no host call for ${JSON.stringify(invalid)}`);
+  }
 });
