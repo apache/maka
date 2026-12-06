@@ -223,16 +223,12 @@ impl Decoder {
                     match self {
                         Self::Chat(_) => {
                             observed.output_tokens = raw["completion_tokens"].as_u64();
-                            observed.reasoning_tokens =
-                                raw["completion_tokens_details"]["reasoning_tokens"].as_u64();
                         }
                         Self::Anthropic { .. } => {
                             observed.input_tokens =
                                 raw["input_tokens"].as_u64().and(observed.input_tokens);
                             observed.output_tokens =
                                 raw["output_tokens"].as_u64().and(observed.output_tokens);
-                            observed.cache_write_tokens =
-                                raw["cache_creation_input_tokens"].as_u64();
                         }
                     }
                     return Some(observed);

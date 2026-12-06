@@ -75,8 +75,7 @@ impl Usage {
         let reasoning = self
             .completion_tokens_details
             .as_ref()
-            .and_then(|v| v.reasoning_tokens)
-            .or(default);
+            .and_then(|v| v.reasoning_tokens);
         output::Usage {
             input: self.prompt_tokens,
             uncached_input: self.prompt_tokens.zip(cache).map(|(input, cache)| {

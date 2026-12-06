@@ -1777,6 +1777,8 @@ pub struct HistoryRequestFinished {
     pub outcome: maka_agent_facts::accounting::Outcome,
     pub usage: maka_agent_facts::model::ModelUsage,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_time_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
 }
 

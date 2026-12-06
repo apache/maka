@@ -452,6 +452,19 @@ impl Snapshot {
             .query(read::ImportedItem(self.clone(), ordinal))
             .await
     }
+    pub(super) async fn query_main_model_usage(
+        &self,
+        query: super::metrics::ReadSnapshotMainModelUsage,
+        stop: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<
+        (
+            Option<maka_agent_facts::model::ModelUsage>,
+            Option<maka_agent_facts::model::PromptCacheUsage>,
+        ),
+        StoreError,
+    > {
+        run_with_snapshot_rebuild(stop, || self.data.query(query.clone())).await
+    }
     pub(super) async fn query_request_traces(
         &self,
         query: super::metrics::ReadRequestTraces,

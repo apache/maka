@@ -24366,6 +24366,11 @@ export const contracts: {
                   usage: {
                     $ref: '#/$defs/ModelUsage',
                   },
+                  modelTimeMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
                   diagnostic: {
                     type: ['string', 'null'],
                   },

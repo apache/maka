@@ -2181,8 +2181,16 @@ async fn history_exposes_only_reported_prompt_cache_usage() -> TestResult<()> {
                 .find(|chunk| chunk["finalOutput"] == true)
                 .expect("completed reply");
             assert_eq!(reply["text"], "Cached turn.");
-            assert_eq!(reply["timing"]["modelTokens"]["input_tokens"], 100);
-            assert_eq!(reply["timing"]["modelTokens"]["output_tokens"], 5);
+            assert_eq!(
+                reply["timing"]["modelTokens"],
+                json!({
+                    "input_tokens": 100,
+                    "output_tokens": 5,
+                    "cache_read_tokens": reported,
+                    "cache_write_tokens": null,
+                    "reasoning_tokens": null,
+                })
+            );
             let observed = query(&rig, "observe", json!({"sessionId":session})).await?;
             assert!(
                 observed["metrics"]["outputTokensPerSecond"]
@@ -2201,6 +2209,128 @@ async fn history_exposes_only_reported_prompt_cache_usage() -> TestResult<()> {
         assert_eq!(rig.finish().await, Vec::<String>::new());
         result.expect("prompt cache history assertion failed")??;
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_aggregates_five_dim_usage_and_request_traces_across_live_and_snapshot()
+-> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let listener = tokio::net::TcpListener::from_std(rig.model_listener.try_clone()?)?;
+    let server = MockAiBuilder::new()
+        .scripted([
+            TurnPlan::new()
+                .with_response_id("step-1")
+                .push_tool_call("call-1", "todo_read", json!({}))
+                .with_usage(
+                    Usage::new(100, 30)
+                        .with_cache_read(40)
+                        .with_cache_creation(15)
+                        .with_reasoning(10),
+                )
+                .finish(FinishReason::ToolCalls),
+            TurnPlan::new()
+                .with_response_id("step-2")
+                .push_text("Done.")
+                .with_usage(
+                    Usage::new(120, 25)
+                        .with_cache_read(0)
+                        .with_cache_creation(5)
+                        .with_reasoning(8),
+                )
+                .finish(FinishReason::Stop),
+        ])
+        .start_with_listener(listener)
+        .await?;
+    let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(30), async {
+        let session = rig.start().await?;
+        let owner = rig.captured.lock().unwrap().clone().ok_or("missing owner")?;
+        let catalog = owner.configuration.catalog().await?;
+        let CatalogMutationResult::Committed {
+            connection: Some(connection),
+            ..
+        } = owner
+            .configuration
+            .create_connection(serde_json::from_value(json!({
+                "expectedCatalogRevision": catalog.revision,
+                "connection": {
+                    "slug": "usage-local", "name": "usage-local",
+                    "provider": {"packageId": "maka.providers", "entryId": "maka.providers", "scope": "profile", "name": "ollama"},
+                    "configuration": {"baseUrl": format!("http://{}/v1", rig.model_listener.local_addr()?)},
+                    "enabled": true, "enabledModelIds": ["llama3.2"],
+                    "modelOverrides": {"llama3.2": {"codeMode": false, "apiProtocol": "openai-chat-completions"}}
+                }
+            }))?)
+            .await?
+        else {
+            return Err("local model configuration was not committed".into());
+        };
+        let client = rig.client.as_ref().unwrap();
+        let sent = model_recovery::call(
+            client,
+            "agent",
+            "send",
+            json!({
+                "sessionId": session,
+                "message": "Run two steps.",
+                "backend": {"kind": "model", "connectionId": connection.connection_id, "modelId": "llama3.2"}
+            }),
+        )
+        .await?;
+        model_recovery::completed_message(client, &session, &sent["messageId"]).await?;
+
+        let revision = owner.mutable_session(&session).await?.revision;
+        let forked = model_recovery::call(
+            client,
+            "agent",
+            "fork",
+            json!({
+                "sessionId": session, "expectedRevision": revision,
+                "position": {"kind": "end"}, "title": "Usage snapshot fork", "labels": []
+            }),
+        )
+        .await?;
+        assert_eq!(forked["kind"], "forked", "{forked}");
+        let forked_session = forked["session"]["id"].as_str().ok_or("forked session id")?.to_string();
+
+        let expected_step_usages = [
+            json!({"input_tokens": 100, "output_tokens": 30, "cache_read_tokens": 40, "cache_write_tokens": 15, "reasoning_tokens": 10}),
+            json!({"input_tokens": 120, "output_tokens": 25, "cache_read_tokens": 0, "cache_write_tokens": 5, "reasoning_tokens": 8}),
+        ];
+        for target in [&session, &forked_session] {
+            let page = live(&rig, target, wire::Position::Tail).await?;
+            let reply = page["chunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|chunk| chunk["finalOutput"] == true)
+                .expect("completed reply");
+            assert_eq!(
+                reply["timing"]["modelTokens"],
+                json!({"input_tokens": 220, "output_tokens": 55, "cache_read_tokens": 40, "cache_write_tokens": 20, "reasoning_tokens": 18})
+            );
+            assert_eq!(reply["timing"]["promptCache"], json!({"inputTokens": 220, "readTokens": 40}));
+
+            let requests = query(
+                &rig,
+                "historyRequests",
+                json!({"sessionId": target, "through": page["through"], "position": reply["position"]}),
+            )
+            .await?;
+            let items = requests["requests"].as_array().expect("historyRequests array");
+            assert_eq!(items.len(), 2, "{requests}");
+            for (item, expected_usage) in items.iter().zip(&expected_step_usages) {
+                assert!(item["finished"]["modelTimeMs"].is_u64(), "{item}");
+                assert_eq!(&item["finished"]["usage"], expected_usage);
+            }
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    }))
+    .catch_unwind()
+    .await;
+    server.shutdown().await;
+    assert_eq!(rig.finish().await, Vec::<String>::new());
+    result.expect("multi-step usage metrics assertion failed")??;
     Ok(())
 }
 

@@ -23,33 +23,45 @@ use serde_json::json;
 
 #[test]
 fn usage_preserves_reported_cache_reads_and_writes() {
-    for (raw, read, write, uncached) in [
+    for (raw, read, write, uncached, reasoning, text) in [
         (
             json!({"prompt_tokens":100, "completion_tokens":10}),
             None,
             None,
             None,
+            None,
+            None,
         ),
         (
-            json!({"prompt_tokens":100, "prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":80}}),
+            json!({"prompt_tokens":100, "completion_tokens":10, "prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":80}, "completion_tokens_details":{"reasoning_tokens":0}}),
             Some(0),
             Some(80),
             Some(20),
+            Some(0),
+            Some(10),
         ),
         (
-            json!({"prompt_tokens":100, "prompt_cache_hit_tokens":70}),
+            json!({"prompt_tokens":100, "completion_tokens":10, "prompt_cache_hit_tokens":70, "completion_tokens_details":{"reasoning_tokens":4}}),
             Some(70),
             None,
             Some(30),
+            Some(4),
+            Some(6),
         ),
     ] {
         let usage = response::usage(&serde_json::to_vec(&raw).unwrap())
             .unwrap()
             .unwrap();
-        assert_eq!(usage.input, Some(100));
+        assert_eq!((usage.input, usage.output), (Some(100), Some(10)));
         assert_eq!(
-            (usage.cache_read, usage.cache_write, usage.uncached_input),
-            (read, write, uncached)
+            (
+                usage.cache_read,
+                usage.cache_write,
+                usage.uncached_input,
+                usage.reasoning,
+                usage.text,
+            ),
+            (read, write, uncached, reasoning, text)
         );
     }
 }

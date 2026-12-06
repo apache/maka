@@ -134,6 +134,7 @@ pub(super) fn read(
                 at,
                 outcome,
                 usage: ModelUsage::default(),
+                model_time_ms: None,
                 diagnostic,
             }
         });
