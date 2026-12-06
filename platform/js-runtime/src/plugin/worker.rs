@@ -120,6 +120,7 @@ pub(super) async fn run(
                             target,
                             args,
                             context,
+                            timeout,
                             reply,
                         } => {
                             let Some(loaded) =
@@ -171,7 +172,22 @@ pub(super) async fn run(
                                             context,
                                         },
                                     );
-                                    pending.push(Box::pin(async move { (id, call.await) }));
+                                    match timeout {
+                                        Some(limit) => {
+                                            pending.push(Box::pin(async move {
+                                                match tokio::time::timeout(limit, call).await {
+                                                    Ok(result) => (id, result),
+                                                    Err(_) => (
+                                                        id,
+                                                        Err(failed("plugin call timed out")),
+                                                    ),
+                                                }
+                                            }));
+                                        }
+                                        None => {
+                                            pending.push(Box::pin(async move { (id, call.await) }));
+                                        }
+                                    }
                                 }
                                 Ok(None) => {
                                     drop(context);

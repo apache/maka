@@ -5895,6 +5895,7 @@ export interface InstanceSetEnabled {
   expectedRevision: number;
   instance: InstanceId;
   enabled: boolean;
+  related?: InstanceId[];
 }
 /**
  * Source document edited by one native buffer, never a second desired plan.

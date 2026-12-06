@@ -125,24 +125,41 @@ impl Drop for InflightGuard {
 }
 
 #[derive(Default)]
-struct RequestStreams {
-    subscriptions: Mutex<Vec<u64>>,
-    mutations: Mutex<Vec<u64>>,
+struct RequestStreamsState {
+    closed: bool,
+    subscriptions: Vec<u64>,
+    mutations: Vec<u64>,
 }
 
+#[derive(Default)]
+struct RequestStreams(Mutex<RequestStreamsState>);
+
 impl RequestStreams {
-    fn record_subscription(&self, id: u64) {
-        self.subscriptions.lock().unwrap().push(id);
+    fn record_subscription(&self, id: u64) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.closed {
+            return false;
+        }
+        state.subscriptions.push(id);
+        true
     }
 
-    fn record_mutation(&self, id: u64) {
-        self.mutations.lock().unwrap().push(id);
+    fn record_mutation(&self, id: u64) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.closed {
+            return false;
+        }
+        state.mutations.push(id);
+        true
     }
 
-    fn take_all(&self) -> (Vec<u64>, Vec<u64>) {
-        let subs = std::mem::take(&mut *self.subscriptions.lock().unwrap());
-        let muts = std::mem::take(&mut *self.mutations.lock().unwrap());
-        (subs, muts)
+    fn close_and_take(&self) -> (Vec<u64>, Vec<u64>) {
+        let mut state = self.0.lock().unwrap();
+        state.closed = true;
+        (
+            std::mem::take(&mut state.subscriptions),
+            std::mem::take(&mut state.mutations),
+        )
     }
 }
 
@@ -207,8 +224,9 @@ impl ActivationRuntime {
             if let Some(req) = slot.owned_request {
                 let _ = req.finish().await;
             }
+            // Active cancellation commonly makes upstream emit() return an error;
+            // only cleanup failure is an error on explicit close.
             completion.cleanup?;
-            completion.result?;
         }
         Ok(Value::Null)
     }
@@ -228,7 +246,7 @@ impl ActivationRuntime {
     }
 
     async fn cleanup_request_streams(&self, streams: &RequestStreams) {
-        let (sub_ids, mut_ids) = streams.take_all();
+        let (sub_ids, mut_ids) = streams.close_and_take();
         for id in sub_ids {
             let entry = self.subscriptions.lock().unwrap().remove(&id);
             if let Some(entry) = entry {
@@ -310,8 +328,14 @@ impl ActivationRuntime {
                         let _ = Self::finish_subscription_entry(entry).await;
                         return Err("plugin activation is closing".into());
                     }
-                    if let Some(streams) = req_streams {
-                        streams.record_subscription(id);
+                    if let Some(streams) = req_streams
+                        && !streams.record_subscription(id)
+                    {
+                        let removed = runtime.subscriptions.lock().unwrap().remove(&id);
+                        if let Some(entry) = removed {
+                            let _ = Self::finish_subscription_entry(entry).await;
+                        }
+                        return Err("Host request already completed".into());
                     }
                     Ok(json!({ "subscriptionId": id }))
                 }))
@@ -464,8 +488,14 @@ impl ActivationRuntime {
                         let _ = Self::finish_mutation_entry(entry).await;
                         return Err("plugin activation is closing".into());
                     }
-                    if let Some(streams) = req_streams {
-                        streams.record_mutation(id);
+                    if let Some(streams) = req_streams
+                        && !streams.record_mutation(id)
+                    {
+                        let removed = runtime.mutations.lock().unwrap().remove(&id);
+                        if let Some(entry) = removed {
+                            let _ = Self::finish_mutation_entry(entry).await;
+                        }
+                        return Err("Host request already completed".into());
                     }
                     Ok(json!({ "mutationId": id }))
                 }))
@@ -510,8 +540,9 @@ impl ActivationRuntime {
                             let Some(slot) = guard.take() else {
                                 return Err("mutation already settled".into());
                             };
-                            runtime.mutations.lock().unwrap().remove(&mutation_id);
+                            drop(guard);
                             let completion = slot.mutation.completion().await;
+                            runtime.mutations.lock().unwrap().remove(&mutation_id);
                             if let Some(req) = slot.owned_request {
                                 let _ = req.finish().await;
                             }
@@ -882,20 +913,29 @@ impl backend::Module for Module {
         let runtime = self.runtime.lock().unwrap().take();
         let owner = self.owner.lock().unwrap().take();
         Box::pin(async move {
+            let mut hook_error: Option<String> = None;
             if let Some(runtime) = runtime {
-                // Keep the activation host handle and I/O live during the bounded
-                // JS close() hook so plugins can perform graceful remote teardown.
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    module.call_optional(vec!["close".into()], vec![]),
-                )
-                .await;
+                if let Err(error) = module
+                    .call_optional_with_timeout(
+                        vec!["close".into()],
+                        vec![],
+                        Duration::from_secs(5),
+                    )
+                    .await
+                {
+                    hook_error = Some(error.to_string());
+                }
                 drop(owner);
                 runtime.close().await;
             } else {
                 drop(owner);
             }
-            module.close().await.map_err(message)
+            let close_res = module.close().await.map_err(message);
+            match (close_res, hook_error) {
+                (Err(err), _) => Err(err),
+                (Ok(()), Some(err)) => Err(err),
+                (Ok(()), None) => Ok(()),
+            }
         })
     }
 }

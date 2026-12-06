@@ -1397,41 +1397,64 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
             .find(|i| i["path"] == json!(["community-demo"]))
             .unwrap()["instance"]
             .clone();
+        // Atomically disable Host + paired UI in one revision while agent.toolProviders keeps its wiring.
         let rev2 = edited["value"]["revision"].as_u64().unwrap();
-        let disabled_ui = call_mutation(
+        let disabled_pair = call_mutation(
             &client,
             "management",
             "setEnabled",
-            json!({"expectedRevision": rev2, "instance": ui_id, "enabled": false}),
+            json!({
+                "expectedRevision": rev2,
+                "instance": host_id,
+                "enabled": false,
+                "related": [ui_id]
+            }),
         )
         .await;
-        assert_eq!(disabled_ui["status"], json!("committed"));
-        let rev3 = disabled_ui["value"]["revision"].as_u64().unwrap();
-        let disabled_host = call_mutation(
+        assert_eq!(disabled_pair["status"], json!("committed"));
+        let rev3 = disabled_pair["value"]["revision"].as_u64().unwrap();
+        let reenabled_pair = call_mutation(
             &client,
             "management",
             "setEnabled",
-            json!({"expectedRevision": rev3, "instance": host_id, "enabled": false}),
+            json!({
+                "expectedRevision": rev3,
+                "instance": host_id,
+                "enabled": true,
+                "related": [ui_id]
+            }),
         )
         .await;
-        assert_eq!(disabled_host["status"], json!("committed"));
-        let rev4 = disabled_host["value"]["revision"].as_u64().unwrap();
-        let reenabled_host = call_mutation(
-            &client,
-            "management",
-            "setEnabled",
-            json!({"expectedRevision": rev4, "instance": host_id, "enabled": true}),
-        )
-        .await;
-        assert_eq!(reenabled_host["status"], json!("committed"));
-        client.refresh().await.unwrap();
-        let restored = call_query(
-            &client,
-            "agent",
-            "runProviderTool",
-            json!({"name": "DemoArtifact", "arguments": {"title": "after-reenable"}}),
-        )
-        .await;
+        assert_eq!(reenabled_pair["status"], json!("committed"));
+
+        // Re-enabled agent activation reconciles asynchronously; retry across BindingRetired.
+        let restored = loop {
+            client.refresh().await.unwrap();
+            let mut call = client
+                .call(
+                    "agent",
+                    "runProviderTool".into(),
+                    json!({"name": "DemoArtifact", "arguments": {"title": "after-reenable"}}),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            call.start().await.unwrap();
+            match call.receive().await.unwrap() {
+                Reply::Finished { result, cleanup } => {
+                    cleanup.unwrap();
+                    let val = result.unwrap();
+                    if val["listed"]["tools"].as_array().is_some_and(|t| !t.is_empty()) {
+                        break val;
+                    }
+                }
+                Reply::BindingRetired { cleanup, .. } => {
+                    cleanup.unwrap();
+                }
+                other => panic!("unexpected query reply: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert_eq!(
             restored["called"]["content"]["args"],
             json!({"title": "after-reenable"})
@@ -1458,6 +1481,7 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
                 methods: BTreeMap::from([
                     ("stalledStream".into(), method(MethodMode::Subscription)),
                     ("mutateOnce".into(), method(MethodMode::Mutation)),
+                    ("slowMutate".into(), method(MethodMode::Mutation)),
                 ]),
             },
         };
@@ -1468,7 +1492,9 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
             interface: Interface::Service {
                 methods: BTreeMap::from([
                     ("killNoisyProcess".into(), method(MethodMode::Query)),
+                    ("slowReadNormalExit".into(), method(MethodMode::Query)),
                     ("closeBlockedStream".into(), method(MethodMode::Query)),
+                    ("cancelProgresslessMutation".into(), method(MethodMode::Query)),
                     ("leakRequestStream".into(), method(MethodMode::Query)),
                 ]),
             },
@@ -1539,6 +1565,30 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
                     await context.invoke({{ operation: 'processKill', processId }});
                     return {{ killed: true }};
                 }},
+                async slowReadNormalExit(input, _obs, context) {{
+                    const {{ processId }} = await context.invoke({{
+                        operation: 'processSpawn',
+                        command: input.cmd,
+                        args: input.args,
+                    }});
+                    // Let the short-lived child fill stdout and exit before JS starts draining.
+                    await new Promise((r) => setTimeout(r, 120));
+                    let out = '';
+                    let exitEvent = null;
+                    while (true) {{
+                        const ev = await context.invoke({{
+                            operation: 'processRead',
+                            processId,
+                        }});
+                        if (ev.kind === 'stdout') out += ev.data;
+                        else if (ev.kind === 'exit') {{
+                            exitEvent = ev;
+                            break;
+                        }}
+                    }}
+                    const lines = out.trim().split(/\r?\n/).filter(Boolean);
+                    return {{ lineCount: lines.length, exit: exitEvent }};
+                }},
                 async closeBlockedStream(_input, _obs, context) {{
                     const {{ subscriptionId }} = await context.invoke({{
                         operation: 'subscribe',
@@ -1558,13 +1608,35 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
                     const step = await nextPromise;
                     return {{ done: step.done }};
                 }},
-                async leakRequestStream(_input, _obs, context) {{
+                async cancelProgresslessMutation(_input, _obs, context) {{
+                    const {{ mutationId }} = await context.invoke({{
+                        operation: 'beginMutation',
+                        import: 'slow',
+                        method: 'slowMutate',
+                        input: null,
+                        operationId: crypto.randomUUID(),
+                        recovery: null,
+                    }});
+                    const nextPromise = context.invoke({{
+                        operation: 'mutationNext',
+                        mutationId,
+                    }});
+                    await new Promise((r) => setTimeout(r, 40));
                     await context.invoke({{
+                        operation: 'mutationCancel',
+                        mutationId,
+                    }});
+                    const settled = await nextPromise;
+                    return {{ kind: settled.kind }};
+                }},
+                async leakRequestStream(_input, _obs, context) {{
+                    // Fire without awaiting to exercise the open-vs-return cleanup race.
+                    void context.invoke({{
                         operation: 'subscribe',
                         import: 'slow',
                         method: 'stalledStream',
                         input: null,
-                    }});
+                    }}).catch(() => {{}});
                     return {{ leaked: true }};
                 }},
             }};
@@ -1659,9 +1731,15 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
                     match method.as_str() {
                         "stalledStream" => {
                             context.scope().cancellation.cancelled().await;
-                            Ok(HandlerValue::Json(Value::Null))
+                            Err(maka_host_runtime::application::HandlerError::Returned {
+                                diagnostic: "Host request was revoked".into(),
+                            })
                         }
                         "mutateOnce" => Ok(HandlerValue::Json(json!({"mutated": true}))),
+                        "slowMutate" => {
+                            context.scope().cancellation.cancelled().await;
+                            Ok(HandlerValue::Json(json!({"cancelled": true})))
+                        }
                         other => Err(maka_host_runtime::application::HandlerError::Returned {
                             diagnostic: format!("unexpected method: {other}"),
                         }),
@@ -1775,7 +1853,7 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
                     "consumer": [gateway_key],
                     "import": "plugin",
                     "grant": {
-                        "methods": ["killNoisyProcess", "closeBlockedStream", "leakRequestStream"],
+                        "methods": ["killNoisyProcess", "slowReadNormalExit", "closeBlockedStream", "cancelProgresslessMutation", "leakRequestStream"],
                         "recovery": false
                     }
                 },
@@ -1920,12 +1998,41 @@ async fn js_host_hardening_noisy_process_kill_concurrent_subscription_close_and_
         .await;
         assert_eq!(kill_res["killed"], json!(true));
 
-        // 3. I1: Concurrent subscriptionClose must unblock an in-flight subscriptionNext immediately.
+        // 2b. Normal child exit filling >64 chunks must deliver all output and exit code 0 intact.
+        #[cfg(unix)]
+        let (exit_cmd, exit_args) = (
+            "sh",
+            vec![
+                "-c",
+                "i=0; while [ $i -lt 150 ]; do echo row-$i; i=$((i+1)); done",
+            ],
+        );
+        #[cfg(windows)]
+        let (exit_cmd, exit_args) = (
+            "cmd",
+            vec!["/C", "for /L %i in (1,1,150) do @echo row-%i"],
+        );
+        let exit_res = call_query(
+            &client,
+            "plugin",
+            "slowReadNormalExit",
+            json!({ "cmd": exit_cmd, "args": exit_args }),
+        )
+        .await;
+        assert_eq!(exit_res["lineCount"], json!(150));
+        assert_eq!(exit_res["exit"]["code"], json!(0));
+        assert_eq!(exit_res["exit"]["success"], json!(true));
+
+        // 3. Concurrent subscriptionClose unblocks subscriptionNext and ignores upstream revoke error.
         let close_res = call_query(&client, "plugin", "closeBlockedStream", Value::Null).await;
         assert_eq!(close_res["done"], json!(true));
 
-        // 4. I2: Unclosed request-scoped subscription must be cancelled when the handler returns
-        // so host shutdown completes promptly without hanging.
+        // 3b. Concurrent mutationCancel cancels a progress-less mutation while mutationNext awaits settlement.
+        let mut_res =
+            call_query(&client, "plugin", "cancelProgresslessMutation", Value::Null).await;
+        assert_eq!(mut_res["kind"], json!("finished"));
+
+        // 4. Un-awaited subscribe racing with handler return must not hang host shutdown.
         let leak_res = call_query(&client, "plugin", "leakRequestStream", Value::Null).await;
         assert_eq!(leak_res["leaked"], json!(true));
 

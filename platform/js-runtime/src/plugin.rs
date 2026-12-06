@@ -134,6 +134,7 @@ enum Command {
         target: captured::Target,
         args: Vec<Value>,
         context: Option<Arc<request::Owner>>,
+        timeout: Option<Duration>,
         reply: oneshot::Sender<Result<Value>>,
     },
     Capture {
@@ -336,7 +337,7 @@ impl Module {
 
     /// Function paths are relative to the module namespace, not globalThis.
     pub async fn call(&self, path: Vec<String>, args: Vec<Value>) -> Result<Value> {
-        self.call_inner(path, args, None, false).await
+        self.call_inner(path, args, None, false, None).await
     }
 
     /// Call a module export with a persistent context handle appended as the
@@ -350,13 +351,25 @@ impl Module {
         if self.0.vm.0.realm != Realm::Scoped {
             return Err(failed("request contexts require a scoped VM"));
         }
-        self.call_inner(path, args, Some(context.0.clone()), false)
+        self.call_inner(path, args, Some(context.0.clone()), false, None)
             .await
     }
 
     /// Call an optional module export (returns `Value::Null` when absent).
     pub async fn call_optional(&self, path: Vec<String>, args: Vec<Value>) -> Result<Value> {
-        self.call_inner(path, args, None, true).await
+        self.call_inner(path, args, None, true, None).await
+    }
+
+    /// Call an optional module export with a worker-enforced timeout so an
+    /// unsettled teardown hook releases `module.calls` and lets `close()` reclaim
+    /// the module without terminating sibling modules in a shared VM.
+    pub async fn call_optional_with_timeout(
+        &self,
+        path: Vec<String>,
+        args: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.call_inner(path, args, None, true, Some(timeout)).await
     }
 
     /// The fault domain is this module's entire VM, including shared peers.
@@ -370,6 +383,7 @@ impl Module {
         args: Vec<Value>,
         context: Option<Arc<request::Owner>>,
         optional: bool,
+        timeout: Option<Duration>,
     ) -> Result<Value> {
         self.ready().await?;
         if path.is_empty() || path.iter().any(|name| name.is_empty()) {
@@ -385,6 +399,7 @@ impl Module {
                 target: captured::Target::Path { path, optional },
                 args,
                 context,
+                timeout,
                 reply,
             })
             .map_err(|_| self.0.vm.0.health.error())?;

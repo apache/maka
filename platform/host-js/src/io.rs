@@ -514,23 +514,27 @@ impl IoState {
                 }
                 res = child.wait() => res.ok(),
             };
-            // Bound pump draining so an inherited grandchild holding stdout open
-            // cannot stall process retirement indefinitely.
             let drain = async {
                 let _ = (&mut out_task).await;
                 let _ = (&mut err_task).await;
             };
-            if tokio::time::timeout(Duration::from_secs(1), drain)
-                .await
-                .is_err()
-            {
-                out_task.abort();
-                err_task.abort();
+            tokio::select! {
+                _ = task_stop.cancelled() => {
+                    out_task.abort();
+                    err_task.abort();
+                    let _ = out_task.await;
+                    let _ = err_task.await;
+                }
+                _ = drain => {}
             }
-            let _ = tx.try_send(ProcessEvent::Exit {
+            let exit = ProcessEvent::Exit {
                 code: status.and_then(|s| s.code()),
                 success: status.is_some_and(|s| s.success()),
-            });
+            };
+            tokio::select! {
+                _ = task_stop.cancelled() => {}
+                _ = tx.send(exit) => {}
+            }
             let _ = done_tx.send(true);
         });
 
@@ -736,16 +740,5 @@ fn encode_chunk(stream: &str, bytes: Vec<u8>) -> Value {
             let encoded = base64::engine::general_purpose::STANDARD.encode(err.into_bytes());
             json!({ "kind": stream, "data": encoded, "binary": true })
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ws_tls_config_initializes_platform_verifier() {
-        let cfg = ws_tls_config().expect("rustls platform verifier config");
-        assert!(!cfg.alpn_protocols.iter().any(|p| p == b"h2"));
     }
 }

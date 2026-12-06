@@ -191,30 +191,41 @@ impl Manager {
             .map_err(|e| e.to_string())?
             .ok_or("managed source not found")?;
         let (mut source, packages, plan, _) = loaded.into_parts();
-        let Some(instance) = plan.instances().get(&request.instance) else {
-            return rejected(ManagementRejection::InstanceUnavailable);
-        };
-        if request.enabled
-            && instance
-                .parent
-                .as_ref()
-                .is_some_and(|parent| plan.instances()[parent].disabled)
-        {
-            return rejected(ManagementRejection::ParentDisabled);
+        let mut targets = Vec::with_capacity(1 + request.related.len());
+        targets.push(&request.instance);
+        for id in &request.related {
+            if !targets.contains(&id) {
+                targets.push(id);
+            }
         }
-        if instance.path.len() == 1 && source.input.instances.contains_key(&instance.path[0]) {
-            source
-                .input
-                .instances
-                .get_mut(&instance.path[0])
-                .unwrap()
-                .disabled = !request.enabled;
-        } else {
-            source
-                .input
-                .override_mut(&instance.path)
-                .map_err(|error| error.to_string())?
-                .disabled = Some(!request.enabled);
+        for target in &targets {
+            let Some(instance) = plan.instances().get(*target) else {
+                return rejected(ManagementRejection::InstanceUnavailable);
+            };
+            if request.enabled
+                && instance.parent.as_ref().is_some_and(|parent| {
+                    plan.instances()[parent].disabled && !targets.contains(&parent)
+                })
+            {
+                return rejected(ManagementRejection::ParentDisabled);
+            }
+        }
+        for target in targets {
+            let instance = &plan.instances()[target];
+            if instance.path.len() == 1 && source.input.instances.contains_key(&instance.path[0]) {
+                source
+                    .input
+                    .instances
+                    .get_mut(&instance.path[0])
+                    .unwrap()
+                    .disabled = !request.enabled;
+            } else {
+                source
+                    .input
+                    .override_mut(&instance.path)
+                    .map_err(|error| error.to_string())?
+                    .disabled = Some(!request.enabled);
+            }
         }
         // Effective disabled may come from an ancestor. Persist the user's own
         // explicit intent even when that effective projection already matches.

@@ -101,6 +101,7 @@ impl Captured {
                 },
                 args,
                 context,
+                timeout: None,
                 reply,
             })
             .map_err(|_| module.0.vm.0.health.error())?;

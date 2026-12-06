@@ -258,7 +258,20 @@ async fn shared_worker_isolates_panics_and_releases_contexts_on_actual_completio
 }
 
 #[tokio::test]
-async fn shared_vm_module_close_cancels_own_timers_and_isolates_unhandled_rejections() {
+async fn shared_vm_module_close_cancels_async_timers_isolates_rejections_and_bounds_close_hook() {
+    struct DelayedBridge;
+    impl RequestBridge for DelayedBridge {
+        fn invoke(
+            &self,
+            input: Value,
+        ) -> futures_util::future::BoxFuture<'static, Result<Value, Error>> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                Ok(input)
+            })
+        }
+    }
+
     tokio::time::timeout(Duration::from_secs(15), async {
         let vm = Vm::scoped(Limits::default()).unwrap();
         let mod_a = vm
@@ -267,24 +280,17 @@ async fn shared_vm_module_close_cancels_own_timers_and_isolates_unhandled_reject
                 r#"
                 globalThis.__aTicks = 0;
                 globalThis.__bTicks = 0;
-                export const service = {
-                    startTimer() {
-                        setInterval(() => {
-                            globalThis.__aTicks += 1;
-                        }, 15);
-                        return globalThis.__aTicks;
-                    },
-                    triggerUnhandledRejection() {
-                        Promise.reject(new Error('background boom'));
-                        setTimeout(async () => {
-                            throw new Error('async timer boom');
-                        }, 5);
-                        return 'triggered';
-                    },
-                    ticks() {
-                        return globalThis.__aTicks;
-                    },
-                };
+                export async function startAfterAwait(host) {
+                    await host.invoke({ step: 'init' });
+                    setInterval(() => {
+                        globalThis.__aTicks += 1;
+                    }, 15);
+                    Promise.reject(new Error('background boom'));
+                    setTimeout(async () => {
+                        throw new Error('async timer boom');
+                    }, 5);
+                    return 'started';
+                }
                 "#
                 .into(),
             )
@@ -308,18 +314,26 @@ async fn shared_vm_module_close_cancels_own_timers_and_isolates_unhandled_reject
                 .into(),
             )
             .unwrap();
-
-        let a = mod_a
-            .capture(
-                vec!["service".into()],
-                vec![
-                    "startTimer".into(),
-                    "triggerUnhandledRejection".into(),
-                    "ticks".into(),
-                ],
+        let mod_c = vm
+            .load(
+                "mod-c.mjs".into(),
+                r#"
+                export function close() {
+                    return new Promise(() => {});
+                }
+                "#
+                .into(),
             )
-            .await
             .unwrap();
+
+        let owner_a = maka_js_runtime::plugin::ContextOwner::new(Arc::new(DelayedBridge));
+        assert_eq!(
+            mod_a
+                .call_with_context(vec!["startAfterAwait".into()], vec![], &owner_a)
+                .await
+                .unwrap(),
+            json!("started")
+        );
         let b = mod_b
             .capture(
                 vec!["service".into()],
@@ -327,11 +341,8 @@ async fn shared_vm_module_close_cancels_own_timers_and_isolates_unhandled_reject
             )
             .await
             .unwrap();
-
-        a.call("startTimer", vec![]).await.unwrap();
         b.call("startTimer", vec![]).await.unwrap();
-        a.call("triggerUnhandledRejection", vec![]).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::sleep(Duration::from_millis(70)).await;
 
         assert!(
             !vm.is_terminated(),
@@ -341,7 +352,8 @@ async fn shared_vm_module_close_cancels_own_timers_and_isolates_unhandled_reject
         assert!(before["a"].as_u64().unwrap() >= 1);
         assert!(before["b"].as_u64().unwrap() >= 1);
 
-        // Closing module A stops A's interval without affecting B's interval.
+        // Closing module A stops even intervals created after an async await, leaving B alive.
+        drop(owner_a);
         mod_a.close().await.unwrap();
         let after_close_a = b.call("ping", vec![]).await.unwrap()["a"].as_u64().unwrap();
         let after_close_b = b.call("ping", vec![]).await.unwrap()["b"].as_u64().unwrap();
@@ -350,12 +362,22 @@ async fn shared_vm_module_close_cancels_own_timers_and_isolates_unhandled_reject
         assert_eq!(
             later["a"].as_u64().unwrap(),
             after_close_a,
-            "module A interval must stop after module A closes"
+            "module A async-created interval must stop after module A closes"
         );
         assert!(
             later["b"].as_u64().unwrap() > after_close_b,
             "module B interval must stay alive after module A closes"
         );
+
+        // A hung close() hook times out in the worker, releases module.calls so
+        // mod_c.close() completes promptly, and does not poison sibling module B.
+        let timed_out = mod_c
+            .call_optional_with_timeout(vec!["close".into()], vec![], Duration::from_millis(100))
+            .await;
+        assert!(timed_out.is_err(), "hung close() hook must report timeout");
+        mod_c.close().await.unwrap();
+        assert!(!vm.is_terminated());
+        assert!(b.call("ping", vec![]).await.is_ok());
 
         mod_b.close().await.unwrap();
         vm.shutdown().await;

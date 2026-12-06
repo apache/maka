@@ -28,7 +28,6 @@ import type {
   InstanceId,
   InstanceSettingsPage,
   InstanceSettingsRead,
-  ManagedExport,
   ManagedInstance,
   PackageRef,
   PackageUse,
@@ -312,7 +311,7 @@ export function createPluginSettings(
         source: DeploymentRef,
         pkg: PackageRef,
         usePackage: PackageUse,
-        localProvider?: { name: string; exports: ManagedExport[] },
+        localHostName?: string,
       ) => {
         const page = await host.query('management', 'packageSettings', {
           source,
@@ -323,36 +322,47 @@ export function createPluginSettings(
         });
         const bindings: Record<string, Target[]> = {};
         for (const imp of page.imports) {
-          const targets: Target[] = [];
-          if (localProvider) {
-            for (const exp of localProvider.exports) {
-              if (exp.contract === imp.contract && exp.version === imp.version) {
-                targets.push({ kind: 'instance', path: [localProvider.name], export: exp.name });
+          const localTargets: Target[] = [];
+          const boundTargets: Target[] = [];
+          let after: string | undefined;
+          for (;;) {
+            const candidates = await host.query('management', 'bindingCandidates', {
+              source,
+              consumer: { kind: 'package', package: pkg, usePackage },
+              import: imp.name,
+              includePackages: Boolean(localHostName),
+              ...(after ? { after } : {}),
+            });
+            for (const candidate of candidates.candidates) {
+              if (localHostName && candidate.kind === 'package' && same(candidate.package, pkg)) {
+                const target: Target = {
+                  kind: 'instance',
+                  path: [localHostName],
+                  export: candidate.export,
+                };
+                if (!localTargets.some((existing) => same(existing, target))) {
+                  localTargets.push(target);
+                }
+              } else if (
+                candidate.kind === 'bound' &&
+                !boundTargets.some((existing) => same(existing, candidate.target))
+              ) {
+                boundTargets.push(candidate.target);
               }
             }
+            if (
+              !candidates.next ||
+              (imp.cardinality.kind !== 'many' &&
+                (localTargets.length > 0 || (!localHostName && boundTargets.length > 0)))
+            ) {
+              break;
+            }
+            after = candidates.next;
           }
-          if (targets.length === 0 || imp.cardinality.kind === 'many') {
-            let after: string | undefined;
-            for (;;) {
-              const candidates = await host.query('management', 'bindingCandidates', {
-                source,
-                consumer: { kind: 'package', package: pkg, usePackage },
-                import: imp.name,
-                includePackages: false,
-                ...(after ? { after } : {}),
-              });
-              for (const candidate of candidates.candidates) {
-                if (
-                  candidate.kind === 'bound' &&
-                  !targets.some((existing) => same(existing, candidate.target))
-                ) {
-                  targets.push(candidate.target);
-                }
-              }
-              if (!candidates.next || (imp.cardinality.kind !== 'many' && targets.length > 0)) {
-                break;
-              }
-              after = candidates.next;
+          const targets = [...localTargets];
+          for (const target of boundTargets) {
+            if (!targets.some((existing) => same(existing, target))) {
+              targets.push(target);
             }
           }
           if (imp.cardinality.kind === 'one' || imp.cardinality.kind === 'optional') {
@@ -363,7 +373,7 @@ export function createPluginSettings(
             if (limited.length > 0) bindings[imp.name] = limited;
           }
         }
-        return { bindings, exports: page.exports ?? [] };
+        return bindings;
       };
       return operations.run(
         async () => {
@@ -389,39 +399,37 @@ export function createPluginSettings(
               const hasUi = entries ? Boolean(entries.ui) : true;
               const edits: CompositionChange[] = [];
               let hostName: string | null = null;
-              let hostExports: ManagedExport[] = [];
 
               if (hasComposition) {
-                const resolved = await resolveEntryBindings(source, pkg, 'composition');
+                const bindings = await resolveEntryBindings(source, pkg, 'composition');
                 edits.push({
                   kind: 'insert',
                   name: baseName,
                   package: pkg,
                   usePackage: 'composition',
                   settings: [],
-                  bindings: resolved.bindings,
+                  bindings,
                 });
               } else {
                 if (hasHost) {
                   hostName = baseName;
-                  const resolved = await resolveEntryBindings(source, pkg, 'host');
-                  hostExports = resolved.exports;
+                  const bindings = await resolveEntryBindings(source, pkg, 'host');
                   edits.push({
                     kind: 'insert',
                     name: hostName,
                     package: pkg,
                     usePackage: 'host',
                     settings: [],
-                    bindings: resolved.bindings,
+                    bindings,
                   });
                 }
                 if (hasUi) {
                   const uiName = hostName ? baseName + '-ui' : baseName;
-                  const resolved = await resolveEntryBindings(
+                  const bindings = await resolveEntryBindings(
                     source,
                     pkg,
                     'ui',
-                    hostName ? { name: hostName, exports: hostExports } : undefined,
+                    hostName ?? undefined,
                   );
                   edits.push({
                     kind: 'insert',
@@ -429,7 +437,7 @@ export function createPluginSettings(
                     package: pkg,
                     usePackage: 'ui',
                     settings: [],
-                    bindings: resolved.bindings,
+                    bindings,
                   });
                 }
               }
@@ -437,13 +445,10 @@ export function createPluginSettings(
                 throw new Error('Plugin package declares no host, UI, or composition entry.');
               }
 
-              const toolProviderExports = hostExports.filter(
-                (exp) => exp.contract === 'maka.agent.ToolProvider' && exp.version === 1,
-              );
               const agentInstance = current.instances.find(
                 (item) => item.path.length === 1 && item.path[0] === 'agent',
               );
-              if (hostName && toolProviderExports.length > 0 && agentInstance) {
+              if (hostName && agentInstance) {
                 const agentSettings = await host.query('management', 'packageSettings', {
                   source,
                   package: agentInstance.package,
@@ -451,36 +456,48 @@ export function createPluginSettings(
                   path: [],
                   changes: [],
                 });
-                const supportsToolProviders = agentSettings.imports.some(
-                  (imp) =>
-                    imp.name === 'toolProviders' &&
-                    imp.contract === 'maka.agent.ToolProvider' &&
-                    imp.version === 1,
-                );
-                if (supportsToolProviders) {
-                  const agentProviders = await host.query('management', 'bindingCandidates', {
-                    source,
-                    consumer: { kind: 'root', name: 'agent' },
-                    import: 'toolProviders',
-                    includePackages: false,
-                  });
-                  const nextTargets: Target[] = [...agentProviders.current];
-                  for (const exp of toolProviderExports) {
-                    const target: Target = {
-                      kind: 'instance',
-                      path: [hostName],
-                      export: exp.name,
-                    };
-                    if (!nextTargets.some((existing) => same(existing, target))) {
-                      nextTargets.push(target);
+                if (agentSettings.imports.some((imp) => imp.name === 'toolProviders')) {
+                  let currentTargets: Target[] | null = null;
+                  const matchedTargets: Target[] = [];
+                  let after: string | undefined;
+                  for (;;) {
+                    const page = await host.query('management', 'bindingCandidates', {
+                      source,
+                      consumer: { kind: 'root', name: 'agent' },
+                      import: 'toolProviders',
+                      includePackages: true,
+                      ...(after ? { after } : {}),
+                    });
+                    if (currentTargets === null) currentTargets = [...page.current];
+                    for (const candidate of page.candidates) {
+                      if (candidate.kind === 'package' && same(candidate.package, pkg)) {
+                        const target: Target = {
+                          kind: 'instance',
+                          path: [hostName],
+                          export: candidate.export,
+                        };
+                        if (!matchedTargets.some((existing) => same(existing, target))) {
+                          matchedTargets.push(target);
+                        }
+                      }
                     }
+                    if (!page.next) break;
+                    after = page.next;
                   }
-                  edits.push({
-                    kind: 'update',
-                    name: 'agent',
-                    configuration: {},
-                    bindings: { toolProviders: nextTargets },
-                  });
+                  if (matchedTargets.length > 0 && currentTargets !== null) {
+                    const nextTargets: Target[] = [...currentTargets];
+                    for (const target of matchedTargets) {
+                      if (!nextTargets.some((existing) => same(existing, target))) {
+                        nextTargets.push(target);
+                      }
+                    }
+                    edits.push({
+                      kind: 'update',
+                      name: 'agent',
+                      configuration: {},
+                      bindings: { toolProviders: nextTargets },
+                    });
+                  }
                 }
               }
 
@@ -668,11 +685,11 @@ export function createPluginSettings(
         return;
       return operations.run(async () => {
         if (!current(request)) return;
-        let expectedRevision = request.revision;
         const all = inventory()?.instances ?? [];
+        let related: InstanceId[] | undefined;
         if (instance.path.length === 1) {
           const name = instance.path[0];
-          const prerequisite = !next
+          const paired = !next
             ? all.find(
                 (item) =>
                   item.path.length === 1 &&
@@ -689,24 +706,14 @@ export function createPluginSettings(
                     item.disabled,
                 )
               : undefined;
-          if (prerequisite) {
-            const first = await operations.mutate('management', 'setEnabled', {
-              expectedRevision,
-              instance: prerequisite.instance,
-              enabled: next,
-            });
-            if (first.status !== 'committed') {
-              await settle(first);
-              return;
-            }
-            expectedRevision = first.value.revision;
-          }
+          if (paired) related = [paired.instance];
         }
         await settle(
           await operations.mutate('management', 'setEnabled', {
-            expectedRevision,
+            expectedRevision: request.revision,
             instance: instance.instance,
             enabled: next,
+            ...(related ? { related } : {}),
           }),
         );
       });

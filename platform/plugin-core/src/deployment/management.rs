@@ -195,6 +195,8 @@ pub struct InstanceSetEnabled {
     pub expected_revision: u64,
     pub instance: InstanceId,
     pub enabled: bool,
+    #[serde(default)]
+    pub related: Vec<InstanceId>,
 }
 
 /// Committed desired source and available immutable packages, not runtime readiness.

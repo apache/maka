@@ -34,10 +34,10 @@ use maka_agent_facts::{
     },
 };
 use maka_host_runtime::application::{Attachments, NativeRequest, NativeServices};
-use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt};
+use maka_plugin_core::operation::{OperationOutcome, OperationReply, OperationResult, Receipt};
 use maka_tool_catalog::input::Projection;
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -197,7 +197,6 @@ impl ToolPreparer for RunProviderTool {
         })
     }
 }
-
 async fn dispatch_call(
     request: NativeRequest,
     provider_index: usize,
@@ -205,7 +204,7 @@ async fn dispatch_call(
     operation: Uuid,
 ) -> Result<ToolSuccess, ToolError> {
     let payload = serde_json::to_value(call_input).map_err(|e| ToolError::Failed(e.to_string()))?;
-    let fut = match request.mutate(
+    let observer = match request.begin_mutation(
         IMPORT,
         provider_index,
         "callTool".into(),
@@ -222,35 +221,48 @@ async fn dispatch_call(
             return Err(ToolError::Failed(error));
         }
     };
-    let reply = fut.await;
-    let cleanup = request.finish().await;
-    let reply = match reply {
-        Ok(reply) => reply,
+    let mutation = match observer.await {
+        Ok(mutation) => mutation,
         Err(error) => {
-            if let Err(cleanup) = cleanup {
+            if let Err(cleanup) = request.finish().await {
                 return Err(ToolError::CleanupUnconfirmed(cleanup));
             }
             return Err(ToolError::Failed(error));
         }
     };
-    if let Err(message) = cleanup {
+    let reference = mutation.reference.clone();
+    let completion = mutation.completion().await;
+    let reply = completion.reply;
+    let request_cleanup = request.finish().await;
+    if reply.reference != reference {
+        return Err(ToolError::OutcomeUnknown(
+            "Host mutation completion differs from its original reference".into(),
+        ));
+    }
+    if let Err(message) = completion.cleanup {
         return Err(ToolError::OperationCleanupUnconfirmed {
             message,
             observation: Box::new(reply),
         });
     }
-    decode_receipt(reply.receipt)
+    if let Err(message) = request_cleanup {
+        return Err(ToolError::OperationCleanupUnconfirmed {
+            message,
+            observation: Box::new(reply),
+        });
+    }
+    decode_reply(reply)
 }
 
-fn decode_receipt(receipt: Receipt) -> Result<ToolSuccess, ToolError> {
-    match receipt {
+fn decode_reply(reply: OperationReply) -> Result<ToolSuccess, ToolError> {
+    match &reply.receipt {
         Receipt::Recorded {
             outcome: OperationOutcome::Returned { result },
             ..
         } => match result {
             OperationResult::Success { value } => {
-                let out: CallToolOutput =
-                    serde_json::from_value(value).map_err(|e| ToolError::Failed(e.to_string()))?;
+                let out: CallToolOutput = serde_json::from_value(value.clone())
+                    .map_err(|e| ToolError::Failed(e.to_string()))?;
                 if out.is_error {
                     let message = out
                         .content
@@ -262,7 +274,7 @@ fn decode_receipt(receipt: Receipt) -> Result<ToolSuccess, ToolError> {
                     Ok(ToolSuccess::from(out.content))
                 }
             }
-            OperationResult::Failure { diagnostic } => Err(ToolError::Failed(diagnostic)),
+            OperationResult::Failure { diagnostic } => Err(ToolError::Failed(diagnostic.clone())),
         },
         Receipt::Recorded {
             outcome: OperationOutcome::NotExecuted { .. },
@@ -273,24 +285,36 @@ fn decode_receipt(receipt: Receipt) -> Result<ToolSuccess, ToolError> {
         Receipt::Recorded {
             outcome: OperationOutcome::Unresolved,
             ..
-        } => Err(ToolError::OutcomeUnknown(
-            "plugin tool call outcome is unresolved".into(),
-        )),
+        } => Err(ToolError::OperationUnknown {
+            message: "plugin tool call outcome is unresolved".into(),
+            observation: Box::new(reply),
+        }),
         Receipt::Recorded {
             outcome: OperationOutcome::Unknown { diagnostic },
             ..
-        } => Err(ToolError::OutcomeUnknown(diagnostic)),
-        Receipt::NotRecorded => Err(ToolError::OutcomeUnknown(
-            "plugin tool call receipt was not recorded".into(),
-        )),
-        Receipt::Unavailable { diagnostic } => Err(ToolError::OutcomeUnknown(diagnostic)),
+        } => Err(ToolError::OperationUnknown {
+            message: diagnostic.clone(),
+            observation: Box::new(reply),
+        }),
+        Receipt::NotRecorded => Err(ToolError::OperationUnknown {
+            message: "plugin tool call receipt was not recorded".into(),
+            observation: Box::new(reply),
+        }),
+        Receipt::Unavailable { diagnostic } => Err(ToolError::OperationUnknown {
+            message: diagnostic.clone(),
+            observation: Box::new(reply),
+        }),
     }
 }
 
 pub(super) async fn load(
     services: &NativeServices,
     catalog: &mut crate::tools::Declarations,
-) -> (Registry, Vec<ToolDefinition>) {
+) -> (
+    Registry,
+    Vec<ToolDefinition>,
+    BTreeMap<String, Option<String>>,
+) {
     load_with_timeout(services, catalog, DISCOVERY_TIMEOUT).await
 }
 
@@ -298,17 +322,38 @@ async fn load_with_timeout(
     services: &NativeServices,
     catalog: &mut crate::tools::Declarations,
     timeout: Duration,
-) -> (Registry, Vec<ToolDefinition>) {
+) -> (
+    Registry,
+    Vec<ToolDefinition>,
+    BTreeMap<String, Option<String>>,
+) {
     let mut definitions = Vec::new();
     let mut bindings = Vec::new();
+    let mut internal_bindings = BTreeMap::new();
 
-    let count = services
+    let provider_identities: Vec<String> = services
         .imports()
         .find(|(name, _)| *name == IMPORT)
-        .map(|(_, bindings)| bindings.len())
-        .unwrap_or(0);
+        .map(|(_, bound)| {
+            bound
+                .iter()
+                .map(|binding| {
+                    format!(
+                        "tool_provider:{}:{}:{}",
+                        serde_json::to_string(binding.provider().instance())
+                            .expect("instance identity"),
+                        binding.export(),
+                        binding
+                            .provider()
+                            .remote_target()
+                            .map_or("local", |target| target.deployment.as_str()),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
-    for provider_index in 0..count {
+    for (provider_index, provider_identity) in provider_identities.into_iter().enumerate() {
         let cancel = CancellationToken::new();
         let Ok(request) =
             services.request(maka_capabilities::call::Identity::Native, cancel.clone())
@@ -411,6 +456,7 @@ async fn load_with_timeout(
                 Ok(next) => {
                     *catalog = next;
                     definitions.push(definition);
+                    internal_bindings.insert(tool.name.clone(), Some(provider_identity.clone()));
                     bindings.push(ProviderBinding {
                         provider_index,
                         tool_name: tool.name,
@@ -436,6 +482,7 @@ async fn load_with_timeout(
             bindings,
         },
         definitions,
+        internal_bindings,
     )
 }
 
@@ -598,15 +645,43 @@ mod tests {
             })
             .is_err()
         );
+        let sample_ref = maka_plugin_core::operation::RecoveryRef {
+            source: maka_plugin_core::deployment::DeploymentRef {
+                state_domain: "domain".into(),
+                deployment: Uuid::new_v4(),
+                revision: 1,
+            },
+            namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::new_v4()]),
+            export: "tools".into(),
+            method: "callTool".into(),
+            operation: Uuid::new_v4(),
+            fingerprint: "fp".into(),
+            contract: maka_plugin_core::operation::RecoveryContract::for_method(
+                &contract(),
+                "callTool",
+            )
+            .unwrap(),
+            recovery: maka_plugin_core::operation::RecoveryProtocol::JournalV1,
+        };
+        let not_recorded = decode_reply(OperationReply {
+            reference: sample_ref.clone(),
+            receipt: Receipt::NotRecorded,
+        });
         assert!(matches!(
-            decode_receipt(Receipt::NotRecorded),
-            Err(ToolError::OutcomeUnknown(_))
+            not_recorded,
+            Err(ToolError::OperationUnknown { ref observation, .. })
+                if observation.reference == sample_ref
         ));
-        assert!(matches!(
-            decode_receipt(Receipt::Unavailable {
+        let unavailable = decode_reply(OperationReply {
+            reference: sample_ref.clone(),
+            receipt: Receipt::Unavailable {
                 diagnostic: "journal unavailable".into(),
-            }),
-            Err(ToolError::OutcomeUnknown(_))
+            },
+        });
+        assert!(matches!(
+            unavailable,
+            Err(ToolError::OperationUnknown { ref observation, .. })
+                if observation.reference == sample_ref
         ));
     }
 
@@ -892,7 +967,7 @@ mod tests {
         let mut catalog = crate::tools::Declarations::from_catalog(
             maka_tools::ToolCatalog::new(std::iter::once(builtin_read)).unwrap(),
         );
-        let (registry, defs) =
+        let (registry, defs, frozen_bindings) =
             load_with_timeout(&services, &mut catalog, Duration::from_millis(120)).await;
 
         assert_eq!(defs.len(), 1);
@@ -901,6 +976,14 @@ mod tests {
         assert!(!catalog.as_catalog().contains("BadSchemaTool"));
         assert!(!catalog.as_catalog().contains("exec"));
         assert_eq!(registry.bindings.len(), 1);
+        let bound_id = frozen_bindings
+            .get("ArtifactCreate")
+            .and_then(|v| v.as_deref())
+            .expect("plugin tool must freeze stable provider identity");
+        assert!(
+            bound_id.starts_with("tool_provider:") && bound_id.ends_with(":tools:local"),
+            "unexpected frozen provider identity: {bound_id}"
+        );
 
         let execution = ExecutionIdentity {
             session_id: "session-42".into(),

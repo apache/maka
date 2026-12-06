@@ -94731,6 +94731,13 @@ export const contracts: {
               enabled: {
                 type: 'boolean',
               },
+              related: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/InstanceId',
+                },
+                default: [],
+              },
             },
             additionalProperties: false,
             required: ['expectedRevision', 'instance', 'enabled'],

@@ -691,9 +691,10 @@ impl Owner {
                 stop.clone(),
             )),
         };
-        let (tool_providers, plugin_tool_definitions) =
+        let (tool_providers, plugin_tool_definitions, mut plugin_tool_bindings) =
             tool_providers::load(&context.services(), &mut tools).await;
         internal_tools.extend(plugin_tool_definitions);
+        internal_bindings.append(&mut plugin_tool_bindings);
         let mcp_projects = Arc::new(crate::mcp::Projects::new(
             crate::mcp::Catalog {
                 revision: None,

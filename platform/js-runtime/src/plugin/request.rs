@@ -261,6 +261,29 @@ pub(super) fn initialize(runtime: &mut JsRuntime, stop: CancellationToken) -> Re
                 });
             }
 
+            // Propagate owning module identity across async/await continuations
+            // so timers created after an await still cancel when their module closes.
+            const promiseModules = new WeakMap();
+            const moduleStack = [];
+            if (typeof core.setPromiseHooks === 'function') {
+                core.setPromiseHooks(
+                    (promise, parent) => {
+                        const owner =
+                            currentModuleOp() ||
+                            (parent ? (promiseModules.get(parent) ?? 0) : 0);
+                        if (owner) promiseModules.set(promise, owner);
+                    },
+                    (promise) => {
+                        moduleStack.push(currentModuleOp());
+                        setModuleOp(promiseModules.get(promise) ?? 0);
+                    },
+                    () => {
+                        setModuleOp(moduleStack.length > 0 ? moduleStack.pop() : 0);
+                    },
+                    null,
+                );
+            }
+
             let nextTimerId = 1;
             const timers = new Map();
             const runTimer = (ownerModule, fn, args) => {
