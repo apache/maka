@@ -24,11 +24,13 @@ use crate::contract::{SessionListInput, SessionReadInput, SessionToolScope};
 use crate::mcp::LiveBinding;
 use futures_util::future::BoxFuture;
 use maka_agent_facts::tools::{ToolError, ToolExecutor, ToolFuture};
+use maka_capabilities::call::Attachments;
 use maka_capabilities::call::{Identity, Scope};
 use maka_capabilities::http::Error as HttpError;
 use maka_code_runtime::ToolMetadata;
 use maka_fs_tools::{
-    EDIT_NAME, MutationExecutor, PATCH_NAME, READ_NAME, ReadExecutor, WRITE_NAME, WriteCoordinator,
+    EDIT_NAME, MutationExecutor, PATCH_NAME, READ_NAME, ReadExecutor, ReadScope, WRITE_NAME,
+    WriteCoordinator, WriteScope,
 };
 use maka_host_runtime::http::{Authority, Http, Worker};
 use maka_host_runtime::shell::request::Execute as ShellExecute;
@@ -107,12 +109,14 @@ impl AutomationTools {
                 .as_deref()
                 .is_none_or(|tools| tools.iter().any(|allowed| allowed == name))
         };
-        let service_preapproved = |name: &str| {
-            in_admitted(name)
-                && owner
-                    .tool_basis
-                    .iter()
-                    .any(|tool| tool.name() == name && tool.is_preapproved())
+        let service_preapproved = |name: &str, method: &str| {
+            if !in_admitted(name) {
+                return None;
+            }
+            owner
+                .tool_basis
+                .iter()
+                .find(|tool| tool.matches_preapproved(name, method))
         };
         let builtin_allowed = |name: &str| in_admitted(name) && owner.tools.contains(name);
 
@@ -130,14 +134,20 @@ impl AutomationTools {
 
         let mut metadata = Vec::new();
 
-        let read = if service_preapproved(READ_NAME) {
+        let read = if service_preapproved(READ_NAME, "read").is_some() {
             let cwd = path.clone();
-            let dir = directory.try_clone().map_err(failed)?;
-            let policy = fs_policy.clone();
-            let executor =
-                tokio::task::spawn_blocking(move || ReadExecutor::from_directory(cwd, dir, policy))
+            let executor = if let Some(policy) = fs_policy.clone() {
+                let dir = directory.try_clone().map_err(failed)?;
+                tokio::task::spawn_blocking(move || {
+                    ReadExecutor::from_directory(cwd, dir, Some(policy))
+                })
+                .await
+                .map_err(failed)??
+            } else {
+                tokio::task::spawn_blocking(move || ReadExecutor::new(cwd, ReadScope::Unrestricted))
                     .await
-                    .map_err(failed)??;
+                    .map_err(failed)??
+            };
             metadata.push(ToolMetadata {
                 name: READ_NAME.into(),
                 description: "Read UTF-8 files under the conversation workspace permissions."
@@ -149,18 +159,31 @@ impl AutomationTools {
         };
 
         let can_write = config.permissions.access != WorkspaceAccess::ReadOnly;
-        let allow_write = can_write && service_preapproved(WRITE_NAME);
-        let allow_edit = can_write && service_preapproved(EDIT_NAME);
-        let allow_apply_patch = can_write && service_preapproved(APPLY_PATCH_NAME);
+        let allow_write = can_write && service_preapproved(WRITE_NAME, "write").is_some();
+        let allow_edit = can_write && service_preapproved(EDIT_NAME, "edit").is_some();
+        let allow_apply_patch =
+            can_write && service_preapproved(APPLY_PATCH_NAME, "applyPatch").is_some();
         let mutation = if allow_write || allow_edit || allow_apply_patch {
             let cwd = path.clone();
-            let dir = directory.try_clone().map_err(failed)?;
-            let policy = fs_policy.clone();
-            let executor = tokio::task::spawn_blocking(move || {
-                MutationExecutor::from_directory(cwd, dir, WriteCoordinator::shared(), policy)
-            })
-            .await
-            .map_err(failed)??;
+            let executor = if let Some(policy) = fs_policy.clone() {
+                let dir = directory.try_clone().map_err(failed)?;
+                tokio::task::spawn_blocking(move || {
+                    MutationExecutor::from_directory(
+                        cwd,
+                        dir,
+                        WriteCoordinator::shared(),
+                        Some(policy),
+                    )
+                })
+                .await
+                .map_err(failed)??
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    MutationExecutor::new(cwd, WriteScope::Unrestricted, WriteCoordinator::shared())
+                })
+                .await
+                .map_err(failed)??
+            };
             if allow_write {
                 metadata.push(ToolMetadata {
                     name: WRITE_NAME.into(),
@@ -190,7 +213,7 @@ impl AutomationTools {
             None
         };
 
-        let shell = if service_preapproved(SHELL_NAME) {
+        let shell = if service_preapproved(SHELL_NAME, "execute").is_some() {
             let shell_policy = owner
                 .configuration
                 .runtime_policy()
@@ -242,7 +265,11 @@ impl AutomationTools {
             None
         };
 
-        let allow_web_fetch = service_preapproved(WEB_FETCH_NAME);
+        let allow_web_fetch = if let Some(web_tool) = service_preapproved(WEB_FETCH_NAME, "fetch") {
+            web_fetch_enabled(owner, web_tool.target(), cancellation).await
+        } else {
+            false
+        };
         if allow_web_fetch {
             metadata.push(ToolMetadata {
                 name: WEB_FETCH_NAME.into(),
@@ -250,7 +277,7 @@ impl AutomationTools {
             });
         }
 
-        let allow_session_list = builtin_allowed(SESSION_LIST_NAME);
+        let allow_session_list = service_preapproved(SESSION_LIST_NAME, "sessionList").is_some();
         if allow_session_list {
             metadata.push(ToolMetadata {
                 name: SESSION_LIST_NAME.into(),
@@ -258,7 +285,7 @@ impl AutomationTools {
             });
         }
 
-        let allow_session_read = builtin_allowed(SESSION_READ_NAME);
+        let allow_session_read = service_preapproved(SESSION_READ_NAME, "sessionRead").is_some();
         if allow_session_read {
             metadata.push(ToolMetadata {
                 name: SESSION_READ_NAME.into(),
@@ -740,6 +767,38 @@ impl Authority for AutomationHttpAuthority {
         });
         Ok(())
     }
+}
+
+async fn web_fetch_enabled(
+    owner: &Arc<Owner>,
+    target: &maka_host_runtime::application::ServiceTarget,
+    cancellation: &CancellationToken,
+) -> bool {
+    let Ok(services) = owner.services.select_method(target, "capture") else {
+        return false;
+    };
+    let Ok(request) = services.request(Identity::Native, cancellation.child_token()) else {
+        return false;
+    };
+    let captured = match request.call_target(
+        target,
+        "capture".into(),
+        serde_json::json!({}),
+        Attachments::default(),
+    ) {
+        Ok(call) => call.await,
+        Err(_) => {
+            let _ = request.finish().await;
+            return false;
+        }
+    };
+    if request.finish().await.is_err() {
+        return false;
+    }
+    captured
+        .ok()
+        .and_then(|value| serde_json::from_value::<maka_web_api::contract::Capture>(value).ok())
+        .is_some_and(|capture| capture.available)
 }
 
 fn failed(error: impl std::fmt::Display) -> ToolError {

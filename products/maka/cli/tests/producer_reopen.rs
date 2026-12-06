@@ -1668,8 +1668,8 @@ async fn automation_delivery(
                 && let Some(error) = denied["task"]["lastError"].as_str()
             {
                 assert!(
-                    error.to_ascii_lowercase().contains("denied") || error.contains("WebFetch"),
-                    "expected WebFetch network denial error, got: {error}"
+                    error.contains("HTTP call authority is retired or denied"),
+                    "expected WebFetch network policy denial, got: {error}"
                 );
                 assert_eq!(queued["task"]["fireCount"], 0);
                 assert_eq!(checked["task"]["fireCount"], 0);
