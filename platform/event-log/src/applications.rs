@@ -21,6 +21,7 @@
 mod changes;
 pub(crate) mod migrate_v65;
 pub(crate) mod migrate_v79;
+pub(crate) mod migrate_v81;
 mod source;
 pub use source::SourceSnapshot;
 pub mod intents;

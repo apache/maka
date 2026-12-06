@@ -2651,6 +2651,12 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         }
 
 
+        let notes = call(&client, "notes", "list", json!({}), Attachments::new()).await;
+        assert!(
+            notes["notes"].is_array(),
+            "upgraded Host must publish the built-in notes endpoint: {notes}"
+        );
+
         verify_queued_after_upgrade(&queued_before);
         for (db, ids) in &v78_external_before {
             let conn = Connection::open(db).unwrap();

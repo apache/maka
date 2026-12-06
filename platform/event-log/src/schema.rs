@@ -86,6 +86,13 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
         configure: Some(crate::content::register_sql_functions),
         data: Some(crate::applications::migrate_v79::migrate_ui_contribution_panel_to_stage),
     },
+    crate::migration::Migration {
+        version: 81,
+        description: "publish notes endpoint on upgraded product roots",
+        sql: include_str!("../migrations/0081_publish_notes_endpoint.sql"),
+        configure: Some(crate::content::register_sql_functions),
+        data: Some(crate::applications::migrate_v81::migrate_publish_notes_endpoint),
+    },
 ];
 
 pub(crate) fn initialize_connection(
