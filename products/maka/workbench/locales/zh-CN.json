@@ -2908,6 +2908,7 @@
   "Select attachment": "选择附件",
   "Select base branch": "选择基准分支",
   "Select commit": "选择提交",
+  "Select ink color {color}": "选择画笔颜色 {color}",
   "Select pull request": "选择 Pull Request",
   "Select skills to install": "选择要安装的技能",
   "Selected file": "所选文件",

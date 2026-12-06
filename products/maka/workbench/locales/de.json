@@ -2908,6 +2908,7 @@
   "Select attachment": "Anhang auswählen",
   "Select base branch": "Basis-Branch auswählen",
   "Select commit": "Commit auswählen",
+  "Select ink color {color}": "Stiftfarbe auswählen {color}",
   "Select pull request": "Pull Request auswählen",
   "Select skills to install": "Zu installierende Fähigkeiten auswählen",
   "Selected file": "Ausgewählte Datei",

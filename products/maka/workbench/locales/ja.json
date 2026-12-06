@@ -2908,6 +2908,7 @@
   "Select attachment": "添付ファイルを選択",
   "Select base branch": "ベースブランチを選択",
   "Select commit": "コミットを選択",
+  "Select ink color {color}": "インク色を選択 {color}",
   "Select pull request": "Pull Request を選択",
   "Select skills to install": "インストールするスキルを選択",
   "Selected file": "選択されたファイル",
