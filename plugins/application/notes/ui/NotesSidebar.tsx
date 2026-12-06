@@ -19,6 +19,7 @@
 
 import { Scroll, Text, View } from 'nsh';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
+import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
   Button,
   C,
@@ -55,10 +56,10 @@ export function NotesDocList(props: NotesDocListProps) {
           }}
         >
           <Text style={{ ...captionTextStyle, color: C.muted, fontWeight: fontWeights.medium }}>
-            Notes
+            {tr('Notes')}
           </Text>
           <Button
-            accessibilityLabel="New note"
+            accessibilityLabel={tr('New note')}
             onPress={props.onCreateNew}
             style={{
               width: 24,
@@ -119,7 +120,7 @@ export function NotesDocList(props: NotesDocListProps) {
               paddingVertical: 4,
             }}
           >
-            Workspace Markdown
+            {tr('Workspace Markdown')}
           </Text>
           <Each of={props.workspaceDocs()} key={(f) => f.label}>
             {(file) => {
@@ -203,12 +204,12 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
                 paddingVertical: 4,
               }}
             >
-              Outline
+              {tr('Outline')}
             </Text>
             <Each of={props.outline()} key={(h) => `${h.index}:${h.text}`}>
               {(heading) => (
                 <Button
-                  accessibilityLabel={`Jump to ${heading().text}`}
+                  accessibilityLabel={tr('Jump to {heading}', { heading: heading().text })}
                   onPress={() => props.onJumpToHeading(heading())}
                   style={{
                     minHeight: 26,
@@ -239,12 +240,12 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
                 paddingVertical: 4,
               }}
             >
-              Linked Pages
+              {tr('Linked Pages')}
             </Text>
             <Each of={props.outgoingLinks()} key={(target) => target}>
               {(target) => (
                 <Button
-                  accessibilityLabel={`Open linked page ${target()}`}
+                  accessibilityLabel={tr('Open linked page {title}', { title: target() })}
                   onPress={() => props.onOpenWikiLink(target())}
                   style={{
                     minHeight: 28,
@@ -281,12 +282,12 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
                 paddingVertical: 4,
               }}
             >
-              Backlinks
+              {tr('Backlinks')}
             </Text>
             <Each of={props.backlinks()} key={(item) => item.key}>
               {(item) => (
                 <Button
-                  accessibilityLabel={`Open backlink ${item().title}`}
+                  accessibilityLabel={tr('Open backlink {title}', { title: item().title })}
                   onPress={() => props.onOpenBacklink(item())}
                   style={{
                     minHeight: 28,

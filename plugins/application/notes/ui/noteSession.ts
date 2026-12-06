@@ -211,14 +211,42 @@ export interface NotesSessionSnapshot {
   readonly openError: string | null;
 }
 
+export type NotesSessionMessage =
+  | 'Untitled'
+  | 'File not found: {title}'
+  | 'Cannot edit {title} ({reason}).'
+  | 'Unable to read Markdown file.'
+  | 'This note no longer exists.'
+  | 'Unable to open note.'
+  | 'Unable to create note.'
+  | 'Unable to delete note.'
+  | 'This note was deleted.'
+  | 'Note no longer exists on Host.'
+  | 'Unable to save note.'
+  | 'Unable to save Markdown file.';
+
+export type NotesSessionTranslate = (
+  key: NotesSessionMessage,
+  values?: Readonly<Record<string, string | number>>,
+) => string;
+
+const defaultSessionTranslate: NotesSessionTranslate = (key, values) => {
+  if (!values) return key;
+  return key.replace(/\{(\w+)\}/g, (_, name: string) =>
+    values[name] !== undefined ? String(values[name]) : `{${name}}`,
+  );
+};
+
 export function createNotesDocSession(options: {
   backend: NotesSessionBackend;
   editor: NotesEditorBridge;
   onChange: (snapshot: NotesSessionSnapshot) => void;
   autosaveDelayMs?: number;
+  translate?: NotesSessionTranslate;
 }) {
   const { backend, editor, onChange } = options;
   const autosaveDelayMs = options.autosaveDelayMs ?? 500;
+  const t = options.translate ?? defaultSessionTranslate;
 
   let alive = true;
   let current: LoadedDoc | null = null;
@@ -404,7 +432,7 @@ export function createNotesDocSession(options: {
         return false;
       }
 
-      const msg = 'Note no longer exists on Host.';
+      const msg = t('Note no longer exists on Host.');
       recordFailedDraft(false, msg);
       if (alive && current === doc) {
         doc.error = msg;
@@ -417,8 +445,8 @@ export function createNotesDocSession(options: {
         reason instanceof Error
           ? reason.message
           : doc.target.kind === 'personal'
-            ? 'Unable to save note.'
-            : 'Unable to save Markdown file.';
+            ? t('Unable to save note.')
+            : t('Unable to save Markdown file.');
       recordFailedDraft(false, msg);
       if (alive && current === doc) {
         doc.error = msg;
@@ -539,14 +567,14 @@ export function createNotesDocSession(options: {
       opening = null;
       openError =
         view.kind === 'absent'
-          ? `File not found: ${target.title}`
-          : `Cannot edit ${target.title} (${view.label}).`;
+          ? t('File not found: {title}', { title: target.title })
+          : t('Cannot edit {title} ({reason}).', { title: target.title, reason: view.label });
       emit();
       return false;
     } catch (reason) {
       if (alive && opening === attempt) {
         opening = null;
-        openError = reason instanceof Error ? reason.message : 'Unable to read Markdown file.';
+        openError = reason instanceof Error ? reason.message : t('Unable to read Markdown file.');
         emit();
       }
       return false;
@@ -575,7 +603,7 @@ export function createNotesDocSession(options: {
         if (!doc) {
           backend.vault().clear(docKeyOf({ kind: 'personal', id: explicitId }));
           opening = null;
-          openError = 'This note no longer exists.';
+          openError = t('This note no longer exists.');
           emit();
           return false;
         }
@@ -590,14 +618,16 @@ export function createNotesDocSession(options: {
           content = doc.content;
           revision = doc.revision;
         } else {
-          const created = await backend.createPersonal('Untitled', '# Untitled\n\n');
+          const untitled = t('Untitled');
+          const created = await backend.createPersonal(untitled, `# ${untitled}\n\n`);
           if (!alive || opening !== attempt) return false;
           resolvedId = created.id;
           content = created.content;
           revision = created.revision;
         }
       } else {
-        const created = await backend.createPersonal('Untitled', '# Untitled\n\n');
+        const untitled = t('Untitled');
+        const created = await backend.createPersonal(untitled, `# ${untitled}\n\n`);
         if (!alive || opening !== attempt) return false;
         resolvedId = created.id;
         content = created.content;
@@ -614,14 +644,14 @@ export function createNotesDocSession(options: {
     } catch (reason) {
       if (alive && opening === attempt) {
         opening = null;
-        openError = reason instanceof Error ? reason.message : 'Unable to open note.';
+        openError = reason instanceof Error ? reason.message : t('Unable to open note.');
         emit();
       }
       return false;
     }
   };
 
-  const createPersonal = async (title = 'Untitled'): Promise<boolean> => {
+  const createPersonal = async (title = t('Untitled')): Promise<boolean> => {
     if (!(await flushSave())) return false;
     if (!alive) return false;
     try {
@@ -630,7 +660,7 @@ export function createNotesDocSession(options: {
       return await openPersonal(created.id);
     } catch (reason) {
       if (alive) {
-        openError = reason instanceof Error ? reason.message : 'Unable to create note.';
+        openError = reason instanceof Error ? reason.message : t('Unable to create note.');
         emit();
       }
       return false;
@@ -660,7 +690,7 @@ export function createNotesDocSession(options: {
       return true;
     } catch (reason) {
       if (alive && current === doc) {
-        doc.error = reason instanceof Error ? reason.message : 'Unable to delete note.';
+        doc.error = reason instanceof Error ? reason.message : t('Unable to delete note.');
         emit();
       }
       return false;
@@ -690,7 +720,7 @@ export function createNotesDocSession(options: {
     let changed = false;
     if (opening?.target?.kind === 'personal' && opening.target.id === id) {
       opening = null;
-      openError = 'This note was deleted.';
+      openError = t('This note was deleted.');
       changed = true;
     }
     const doc = current;
@@ -699,7 +729,7 @@ export function createNotesDocSession(options: {
       doc.stopWatch();
       current = null;
       pendingExternal = null;
-      openError = 'This note was deleted.';
+      openError = t('This note was deleted.');
       editor.paintHighlights(null);
       editor.clear();
       changed = true;

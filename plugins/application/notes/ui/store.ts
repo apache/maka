@@ -35,9 +35,7 @@ import {
   extractDocumentTitle,
   extractWikiLinks,
   parseFrontmatterMeta,
-  updateFrontmatterStatus,
   type NoteFrontmatterMeta,
-  type NoteStatus,
 } from './markdownCodec';
 import { createDraftVault, type DraftVault } from './noteSession.ts';
 
@@ -45,9 +43,7 @@ export interface PersonalNote {
   id: string;
   title: string;
   uri: string;
-  status: NoteStatus;
   tags: string[];
-  priority?: string;
   links: string[];
   revision: string;
   updatedAt: number;
@@ -59,22 +55,10 @@ export interface CollectionDocSummary {
   scope: 'personal' | 'workspace';
   title: string;
   subtitle: string;
-  meta: NoteFrontmatterMeta;
   links: string[];
   personalId?: string;
   workspacePath?: WorkspacePath;
   workspaceLabel?: string;
-}
-
-function toNoteStatus(raw: string): NoteStatus {
-  if (raw === 'done') return 'done';
-  if (raw === 'in-progress') return 'in-progress';
-  return 'todo';
-}
-
-function toPriority(raw: string | null | undefined): 'low' | 'medium' | 'high' | undefined {
-  if (raw === 'low' || raw === 'medium' || raw === 'high') return raw;
-  return undefined;
 }
 
 function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote {
@@ -82,9 +66,7 @@ function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote
     id: s.id,
     title: s.title,
     uri: s.uri,
-    status: toNoteStatus(s.status),
     tags: [...s.tags],
-    priority: toPriority(s.priority),
     links: [...s.links],
     revision: s.revision,
     updatedAt: s.updatedAt,
@@ -98,9 +80,7 @@ function docToPersonal(doc: NoteDocument): PersonalNote {
     id: doc.id,
     title: doc.title,
     uri: doc.uri,
-    status: meta.status,
     tags: meta.tags,
-    priority: meta.priority,
     links: extractWikiLinks(doc.content),
     revision: doc.revision,
     updatedAt: doc.updatedAt,
@@ -263,13 +243,6 @@ export function createPersonalNotesStore(host: Host) {
     return out;
   };
 
-  const setNoteStatus = async (id: string, status: NoteStatus): Promise<void> => {
-    const doc = await readNote(id);
-    if (!doc) return;
-    const next = updateFrontmatterStatus(doc.content, status);
-    await editNote(id, next, doc.revision);
-  };
-
   const deleteNote = async (id: string): Promise<void> => {
     const attempt = await host.settingsMutation('notes', 'delete', { id });
     const out = unwrapMutationReply<{ deleted?: boolean }>(attempt);
@@ -365,7 +338,6 @@ export function createPersonalNotesStore(host: Host) {
     readNote,
     createNote,
     editNote,
-    setNoteStatus,
     deleteNote,
     storeAsset,
     importAsset,
@@ -497,20 +469,14 @@ export async function listWorkspaceMarkdownFiles(
   host: Host,
   sessionId: string,
   query = '',
-  options?: { force?: boolean },
 ): Promise<WorkspaceMarkdownFile[]> {
   const now = Date.now();
   let entry = workspaceMarkdownCache.get(sessionId);
   let files: WorkspaceMarkdownFile[];
 
-  if (
-    entry &&
-    !options?.force &&
-    now - entry.fetchedAt < WORKSPACE_CACHE_TTL_MS &&
-    !entry.inflight
-  ) {
+  if (entry && now - entry.fetchedAt < WORKSPACE_CACHE_TTL_MS && !entry.inflight) {
     files = entry.files;
-  } else if (entry?.inflight && !options?.force) {
+  } else if (entry?.inflight) {
     files = await entry.inflight;
   } else {
     const inflight = scanWorkspaceMarkdownFiles(host, sessionId);
