@@ -907,6 +907,675 @@ impl CassetteReplayer {
     }
 }
 
+/// Single wire-format or protocol drift detected while calibrating a recorded cassette.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalibrationDrift {
+    pub exchange_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<Protocol>,
+    pub path: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+/// Differential calibration summary comparing a real-provider NDJSON cassette against `mock-ai`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalibrationReport {
+    pub cassette: String,
+    pub total_exchanges: usize,
+    pub calibrated: usize,
+    pub skipped_non_inference: usize,
+    pub drifts: Vec<CalibrationDrift>,
+}
+
+impl CalibrationReport {
+    pub fn passed(&self) -> bool {
+        self.drifts.is_empty()
+    }
+}
+
+/// Validate a recorded upstream NDJSON cassette against `mock-ai`'s protocol parser and
+/// SSE/JSON/WebSocket framing expectations to detect Sim-to-Real drift.
+pub fn calibrate_cassette(path: &Path) -> Result<CalibrationReport, String> {
+    let exchanges = load_ndjson(path)?;
+    Ok(calibrate_exchanges(path.display().to_string(), &exchanges))
+}
+
+struct StreamInspection {
+    good_events: usize,
+    saw_terminal_finish: bool,
+    error: Option<String>,
+}
+
+fn inspect_output_events(events: &[maka_provider_protocol::output::Event]) -> StreamInspection {
+    let mut out = StreamInspection {
+        good_events: 0,
+        saw_terminal_finish: false,
+        error: None,
+    };
+    for ev in events {
+        match ev {
+            maka_provider_protocol::output::Event::Error(err) => {
+                out.error = Some(format!("decoder emitted Event::Error({err:?})"));
+                return out;
+            }
+            maka_provider_protocol::output::Event::ProviderError { error, .. } => {
+                out.error = Some(format!("decoder emitted ProviderError({error:?})"));
+                return out;
+            }
+            maka_provider_protocol::output::Event::Finish(finish)
+                if matches!(
+                    finish.reason,
+                    maka_provider_protocol::output::Stop::Error
+                        | maka_provider_protocol::output::Stop::Interrupted
+                ) =>
+            {
+                out.error = Some(format!(
+                    "decoder emitted non-clean terminal Finish({:?}, raw={:?})",
+                    finish.reason, finish.raw_reason
+                ));
+                return out;
+            }
+            maka_provider_protocol::output::Event::Finish(_) => {
+                out.good_events += 1;
+                out.saw_terminal_finish = true;
+            }
+            _ => out.good_events += 1,
+        }
+    }
+    out
+}
+
+fn inspect_responses_events(
+    events: &[maka_provider_protocol::responses::Event],
+) -> StreamInspection {
+    let mut out = StreamInspection {
+        good_events: 0,
+        saw_terminal_finish: false,
+        error: None,
+    };
+    for ev in events {
+        match ev {
+            maka_provider_protocol::responses::Event::Finished {
+                reason:
+                    reason @ (maka_provider_protocol::output::Stop::Error
+                    | maka_provider_protocol::output::Stop::Interrupted),
+                ..
+            } => {
+                out.error = Some(format!(
+                    "Responses decoder emitted non-clean Finished({reason:?})"
+                ));
+                return out;
+            }
+            maka_provider_protocol::responses::Event::Finished { .. } => {
+                out.good_events += 1;
+                out.saw_terminal_finish = true;
+            }
+            _ => out.good_events += 1,
+        }
+    }
+    out
+}
+
+pub fn calibrate_exchanges(
+    cassette: impl Into<String>,
+    exchanges: &[RecordedExchange],
+) -> CalibrationReport {
+    let mut drifts = Vec::new();
+    let mut calibrated = 0usize;
+    let mut skipped_non_inference = 0usize;
+
+    for (idx, ex) in exchanges.iter().enumerate() {
+        let Some(protocol) = ex.protocol else {
+            skipped_non_inference += 1;
+            continue;
+        };
+        calibrated += 1;
+
+        let transport = match ex.kind {
+            ExchangeKind::Http => crate::protocol::Transport::Http,
+            ExchangeKind::WebSocketTurn => crate::protocol::Transport::WebSocket {
+                connection_id: 1,
+                turn_on_connection: idx + 1,
+            },
+        };
+        let wire_bytes = Bytes::from(serde_json::to_vec(&ex.request_body).unwrap_or_default());
+        let normalized = crate::protocol::normalize_request(
+            (idx + 1) as u64,
+            protocol,
+            transport,
+            ex.path.clone(),
+            ex.request_headers.clone(),
+            wire_bytes,
+            ex.request_body.clone(),
+        );
+        if !ex.model.is_empty()
+            && ex
+                .request_body
+                .get("model")
+                .and_then(Value::as_str)
+                .is_some()
+            && normalized.model != ex.model
+        {
+            drifts.push(CalibrationDrift {
+                exchange_index: idx,
+                protocol: Some(protocol),
+                path: ex.path.clone(),
+                kind: "request_model_mismatch".into(),
+                detail: format!(
+                    "Recorded model '{}' disagreed with normalize_request '{}'",
+                    ex.model, normalized.model
+                ),
+            });
+        }
+
+        if ex.kind == ExchangeKind::WebSocketTurn {
+            let mut decoder = maka_provider_protocol::responses::decode::Decoder::new(
+                maka_provider_protocol::responses::ReasoningMode::Encrypted,
+                None,
+            );
+            let mut had_error = false;
+            let mut ws_decoded_events = 0usize;
+            let mut ws_saw_finish = false;
+            for (frame_idx, chunk) in ex.chunks.iter().enumerate() {
+                if chunk.is_binary {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(&chunk.data) {
+                    Ok(v) if v.get("type").and_then(Value::as_str).is_some() => {
+                        match decoder.push(v) {
+                            Ok(events) => {
+                                let inspected = inspect_responses_events(&events);
+                                ws_decoded_events += inspected.good_events;
+                                ws_saw_finish |= inspected.saw_terminal_finish;
+                                if let Some(err) = inspected.error {
+                                    drifts.push(CalibrationDrift {
+                                        exchange_index: idx,
+                                        protocol: Some(protocol),
+                                        path: ex.path.clone(),
+                                        kind: "ws_protocol_error_event".into(),
+                                        detail: format!("WS frame {frame_idx}: {err}"),
+                                    });
+                                    had_error = true;
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                drifts.push(CalibrationDrift {
+                                    exchange_index: idx,
+                                    protocol: Some(protocol),
+                                    path: ex.path.clone(),
+                                    kind: "ws_protocol_decode_drift".into(),
+                                    detail: format!(
+                                        "WS frame {frame_idx} rejected by Responses decoder: {err:?}"
+                                    ),
+                                });
+                                had_error = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: "ws_frame_missing_type".into(),
+                            detail: format!(
+                                "WS frame {frame_idx} JSON object missing string 'type'"
+                            ),
+                        });
+                        had_error = true;
+                        break;
+                    }
+                    Err(err) => {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: "ws_frame_invalid_json".into(),
+                            detail: format!("WS frame {frame_idx} failed JSON parse: {err}"),
+                        });
+                        had_error = true;
+                        break;
+                    }
+                }
+            }
+            if !had_error && ex.outcome == ExchangeOutcome::Completed {
+                if let Err(err) = decoder.end() {
+                    drifts.push(CalibrationDrift {
+                        exchange_index: idx,
+                        protocol: Some(protocol),
+                        path: ex.path.clone(),
+                        kind: "ws_protocol_truncated".into(),
+                        detail: format!(
+                            "Completed WS exchange did not finish Responses decoder: {err:?}"
+                        ),
+                    });
+                } else if ws_decoded_events == 0 {
+                    drifts.push(CalibrationDrift {
+                        exchange_index: idx,
+                        protocol: Some(protocol),
+                        path: ex.path.clone(),
+                        kind: "ws_protocol_zero_events".into(),
+                        detail: "Responses WS decoder produced zero events for completed turn"
+                            .into(),
+                    });
+                } else if !ws_saw_finish {
+                    drifts.push(CalibrationDrift {
+                        exchange_index: idx,
+                        protocol: Some(protocol),
+                        path: ex.path.clone(),
+                        kind: "ws_protocol_missing_finish".into(),
+                        detail:
+                            "Completed Responses WS turn ended without a terminal Finished event"
+                                .into(),
+                    });
+                }
+            }
+            continue;
+        }
+
+        let content_type = ex
+            .response_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let mut combined = Vec::new();
+        for chunk in &ex.chunks {
+            combined.extend_from_slice(&chunk.to_bytes());
+        }
+
+        if ex.outcome != ExchangeOutcome::Completed {
+            continue;
+        }
+
+        // Non-2xx completed JSON error responses are also calibrated against expected error envelopes.
+        if !(200..300).contains(&ex.status) {
+            if content_type.contains("application/json") && !combined.is_empty() {
+                match serde_json::from_slice::<Value>(&combined) {
+                    Ok(v) => {
+                        let envelope_ok = v.get("error").is_some()
+                            || v.get("message").and_then(Value::as_str).is_some()
+                            || v.get("type").and_then(Value::as_str) == Some("error");
+                        if !envelope_ok {
+                            drifts.push(CalibrationDrift {
+                                exchange_index: idx,
+                                protocol: Some(protocol),
+                                path: ex.path.clone(),
+                                kind: "error_response_shape_drift".into(),
+                                detail: format!(
+                                    "HTTP {} JSON error body missed expected error envelope fields",
+                                    ex.status
+                                ),
+                            });
+                        }
+                    }
+                    Err(err) => drifts.push(CalibrationDrift {
+                        exchange_index: idx,
+                        protocol: Some(protocol),
+                        path: ex.path.clone(),
+                        kind: "error_response_invalid_json".into(),
+                        detail: format!("HTTP {} JSON error body failed parse: {err}", ex.status),
+                    }),
+                }
+            }
+            continue;
+        }
+
+        if content_type.contains("text/event-stream") {
+            // 1. Parse multi-line SSE frames using Maka's real SSE decoder.
+            let mut sse = maka_provider_protocol::sse::Decoder::default();
+            let mut frames = Vec::new();
+            let mut sse_failed = false;
+            for chunk in &ex.chunks {
+                match sse.push(&chunk.to_bytes()) {
+                    Ok(parsed) => frames.extend(parsed),
+                    Err(err) => {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: "sse_framing_error".into(),
+                            detail: format!("Real SSE decoder rejected stream framing: {err:?}"),
+                        });
+                        sse_failed = true;
+                        break;
+                    }
+                }
+            }
+            if sse_failed {
+                continue;
+            }
+
+            let mut saw_payload = false;
+            let mut shape_failed = false;
+            for frame in &frames {
+                let payload = frame.trim();
+                if payload.is_empty() || payload == "[DONE]" {
+                    continue;
+                }
+                saw_payload = true;
+                match serde_json::from_str::<Value>(payload) {
+                    Ok(v) => {
+                        let shape_ok = match protocol {
+                            Protocol::OpenaiChatCompletions => {
+                                v.get("choices").is_some() || v.get("usage").is_some()
+                            }
+                            Protocol::OpenaiResponsesHttp | Protocol::OpenaiResponsesWs => {
+                                v.get("type").and_then(Value::as_str).is_some()
+                            }
+                            Protocol::AnthropicMessages => {
+                                v.get("type").and_then(Value::as_str).is_some()
+                            }
+                        };
+                        if !shape_ok {
+                            drifts.push(CalibrationDrift {
+                                exchange_index: idx,
+                                protocol: Some(protocol),
+                                path: ex.path.clone(),
+                                kind: "sse_event_shape_drift".into(),
+                                detail: format!(
+                                    "SSE JSON payload did not match expected {:?} shape: {}",
+                                    protocol,
+                                    payload.chars().take(120).collect::<String>()
+                                ),
+                            });
+                            shape_failed = true;
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: "sse_invalid_json".into(),
+                            detail: format!("SSE data payload failed JSON parse: {err}"),
+                        });
+                        shape_failed = true;
+                        break;
+                    }
+                }
+            }
+            if shape_failed {
+                continue;
+            }
+            if !saw_payload {
+                drifts.push(CalibrationDrift {
+                    exchange_index: idx,
+                    protocol: Some(protocol),
+                    path: ex.path.clone(),
+                    kind: "sse_empty_stream".into(),
+                    detail: "Completed 2xx text/event-stream exchange contained zero data payloads"
+                        .into(),
+                });
+                continue;
+            }
+
+            // 2. Drive Maka's real protocol stream decoder over the exact recorded byte chunks.
+            let mut seq = 0u64;
+            let mut next_id = || {
+                seq += 1;
+                format!("cal-{seq}")
+            };
+            match protocol {
+                Protocol::OpenaiChatCompletions => {
+                    let mut stream =
+                        maka_provider_protocol::chat_completions::Stream::new("calibrate".into());
+                    let mut err_kind = "sse_protocol_decode_drift";
+                    let mut err_msg = None;
+                    let mut decoded_events = 0usize;
+                    let mut saw_terminal_finish = false;
+                    for chunk in &ex.chunks {
+                        match stream.push(&chunk.to_bytes(), &mut next_id) {
+                            Ok(events) => {
+                                let inspected = inspect_output_events(&events);
+                                decoded_events += inspected.good_events;
+                                saw_terminal_finish |= inspected.saw_terminal_finish;
+                                if let Some(err) = inspected.error {
+                                    err_kind = "sse_protocol_error_event";
+                                    err_msg = Some(err);
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                err_msg = Some(format!("{err:?}"));
+                                break;
+                            }
+                        }
+                    }
+                    if err_msg.is_none() {
+                        match stream.finish(&mut next_id) {
+                            Ok(events) => {
+                                let inspected = inspect_output_events(&events);
+                                decoded_events += inspected.good_events;
+                                saw_terminal_finish |= inspected.saw_terminal_finish;
+                                if let Some(err) = inspected.error {
+                                    err_kind = "sse_protocol_error_event";
+                                    err_msg = Some(err);
+                                }
+                            }
+                            Err(err) => err_msg = Some(format!("{err:?}")),
+                        }
+                    }
+                    if let Some(err) = err_msg {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: err_kind.into(),
+                            detail: format!("Chat Completions decoder rejected SSE stream: {err}"),
+                        });
+                    } else if decoded_events == 0 {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: "sse_protocol_zero_events".into(),
+                            detail: "Chat Completions decoder produced zero events for completed 2xx SSE stream".into(),
+                        });
+                    } else if !saw_terminal_finish {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: "sse_protocol_missing_finish".into(),
+                            detail: "Completed Chat Completions SSE stream ended without a valid terminal Finish event".into(),
+                        });
+                    }
+                }
+                Protocol::AnthropicMessages => {
+                    let mut stream = maka_provider_protocol::anthropic::stream::Stream::new(
+                        maka_provider_protocol::anthropic::response::Options::default(),
+                    );
+                    let mut err_kind = "sse_protocol_decode_drift";
+                    let mut err_msg = None;
+                    let mut decoded_events = 0usize;
+                    let mut saw_terminal_finish = false;
+                    for chunk in &ex.chunks {
+                        match stream.push(&chunk.to_bytes(), &mut next_id, |_| {}) {
+                            Ok(events) => {
+                                let inspected = inspect_output_events(&events);
+                                decoded_events += inspected.good_events;
+                                saw_terminal_finish |= inspected.saw_terminal_finish;
+                                if let Some(err) = inspected.error {
+                                    err_kind = "sse_protocol_error_event";
+                                    err_msg = Some(err);
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                err_msg = Some(format!("{err:?}"));
+                                break;
+                            }
+                        }
+                    }
+                    if err_msg.is_none() {
+                        let finish_events = stream.finish();
+                        let inspected = inspect_output_events(&finish_events);
+                        decoded_events += inspected.good_events;
+                        saw_terminal_finish |= inspected.saw_terminal_finish;
+                        if let Some(err) = inspected.error {
+                            err_kind = "sse_protocol_error_event";
+                            err_msg = Some(err);
+                        }
+                    }
+                    if let Some(err) = err_msg {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: err_kind.into(),
+                            detail: format!("Anthropic decoder rejected SSE stream: {err}"),
+                        });
+                    } else if decoded_events == 0 {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: "sse_protocol_zero_events".into(),
+                            detail: "Anthropic decoder produced zero events for completed 2xx SSE stream".into(),
+                        });
+                    } else if !saw_terminal_finish {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: "sse_protocol_missing_finish".into(),
+                            detail: "Completed Anthropic SSE stream ended without a valid terminal Finish event".into(),
+                        });
+                    }
+                }
+                Protocol::OpenaiResponsesHttp | Protocol::OpenaiResponsesWs => {
+                    let mut rsse = maka_provider_protocol::responses::sse::Sse::default();
+                    let mut decoder = maka_provider_protocol::responses::decode::Decoder::new(
+                        maka_provider_protocol::responses::ReasoningMode::Encrypted,
+                        None,
+                    );
+                    let mut err_kind = "sse_protocol_decode_drift";
+                    let mut err_msg = None;
+                    let mut decoded_events = 0usize;
+                    let mut saw_terminal_finish = false;
+                    'bytes: for chunk in &ex.chunks {
+                        for &b in &chunk.to_bytes() {
+                            match rsse.push(b) {
+                                Ok(Some(value)) => match decoder.push(value) {
+                                    Ok(events) => {
+                                        let inspected = inspect_responses_events(&events);
+                                        decoded_events += inspected.good_events;
+                                        saw_terminal_finish |= inspected.saw_terminal_finish;
+                                        if let Some(err) = inspected.error {
+                                            err_kind = "sse_protocol_error_event";
+                                            err_msg = Some(err);
+                                            break 'bytes;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        err_msg = Some(format!("{err:?}"));
+                                        break 'bytes;
+                                    }
+                                },
+                                Ok(None) => {}
+                                Err(err) => {
+                                    err_msg = Some(format!("{err:?}"));
+                                    break 'bytes;
+                                }
+                            }
+                        }
+                    }
+                    if err_msg.is_none()
+                        && let Err(err) = decoder.end()
+                    {
+                        err_msg = Some(format!("{err:?}"));
+                    }
+                    if let Some(err) = err_msg {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: err_kind.into(),
+                            detail: format!("Responses decoder rejected SSE stream: {err}"),
+                        });
+                    } else if decoded_events == 0 {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: "sse_protocol_zero_events".into(),
+                            detail: "Responses decoder produced zero events for completed 2xx SSE stream".into(),
+                        });
+                    } else if !saw_terminal_finish {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: "sse_protocol_missing_finish".into(),
+                            detail: "Completed Responses SSE stream ended without a valid terminal Finished event".into(),
+                        });
+                    }
+                }
+            }
+        } else if content_type.contains("application/json") {
+            match serde_json::from_slice::<Value>(&combined) {
+                Ok(v) => {
+                    let shape_ok = match protocol {
+                        Protocol::OpenaiChatCompletions => v.get("choices").is_some(),
+                        Protocol::OpenaiResponsesHttp | Protocol::OpenaiResponsesWs => {
+                            v.get("id").is_some() || v.get("output").is_some()
+                        }
+                        Protocol::AnthropicMessages => {
+                            v.get("content").is_some() && v.get("role").is_some()
+                        }
+                    };
+                    if !shape_ok {
+                        drifts.push(CalibrationDrift {
+                            exchange_index: idx,
+                            protocol: Some(protocol),
+                            path: ex.path.clone(),
+                            kind: "json_response_shape_drift".into(),
+                            detail: format!(
+                                "JSON response body missed expected {:?} top-level fields",
+                                protocol
+                            ),
+                        });
+                    }
+                }
+                Err(err) => drifts.push(CalibrationDrift {
+                    exchange_index: idx,
+                    protocol: Some(protocol),
+                    path: ex.path.clone(),
+                    kind: "json_response_invalid".into(),
+                    detail: format!("JSON response failed parse: {err}"),
+                }),
+            }
+        } else {
+            drifts.push(CalibrationDrift {
+                exchange_index: idx,
+                protocol: Some(protocol),
+                path: ex.path.clone(),
+                kind: "unsupported_response_content_type".into(),
+                detail: format!(
+                    "Completed HTTP {} inference response had unsupported Content-Type {:?} (expected text/event-stream or application/json)",
+                    ex.status, content_type
+                ),
+            });
+        }
+    }
+
+    CalibrationReport {
+        cassette: cassette.into(),
+        total_exchanges: exchanges.len(),
+        calibrated,
+        skipped_non_inference,
+        drifts,
+    }
+}
+
 pub fn load_ndjson(path: &Path) -> Result<Vec<RecordedExchange>, String> {
     read_ndjson(path, false)
 }
@@ -1506,396 +2175,4 @@ fn is_ws_terminal_frame(txt: &str) -> bool {
                 | "error"
         )
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn fingerprint_follows_provider_path_query_semantics_and_logical_lane() {
-        let body = json!({"messages":[{"role":"user","content":"hello"}], "stream":true});
-        let lane = LogicalLane("stable-lane".into());
-        let fingerprint = |path, body: &Value, lane| {
-            compute_fingerprint_for_lane(ExchangeKind::Http, "POST", path, "model", body, lane)
-        };
-        let first = fingerprint(
-            "/s/run1/a/v1/chat/completions?version=1",
-            &body,
-            Some(&lane),
-        );
-        assert_eq!(
-            first,
-            fingerprint(
-                "/s/run2/b/v1/chat/completions?version=1",
-                &body,
-                Some(&lane)
-            )
-        );
-        assert_ne!(
-            first,
-            fingerprint("/v1/chat/completions?version=2", &body, Some(&lane))
-        );
-        assert_ne!(
-            first,
-            fingerprint("/v1/chat/completions?version=1", &body, None)
-        );
-        for (option, value) in [
-            ("stream", json!(false)),
-            ("tool_choice", json!("none")),
-            ("parallel_tool_calls", json!(false)),
-            ("reasoning", json!({"effort":"low"})),
-            ("include", json!(["reasoning.encrypted_content"])),
-        ] {
-            let mut changed = body.clone();
-            changed[option] = value;
-            assert_ne!(
-                first,
-                fingerprint("/v1/chat/completions?version=1", &changed, Some(&lane)),
-                "{option}"
-            );
-        }
-    }
-
-    fn recording(fingerprint: &str, outcome: ExchangeOutcome) -> RecordedExchange {
-        RecordedExchange {
-            kind: ExchangeKind::Http,
-            fingerprint: fingerprint.into(),
-            fingerprint_version: FINGERPRINT_VERSION,
-            method: "POST".into(),
-            path: "/v1/responses".into(),
-            protocol: Some(Protocol::OpenaiResponsesHttp),
-            scope_lane: None,
-            model: "model".into(),
-            request_headers: BTreeMap::new(),
-            request_body: json!({"input":"fixture"}),
-            status: 200,
-            outcome,
-            response_headers: BTreeMap::new(),
-            chunks: vec![TimedChunk::from_bytes(0, b"prefix")],
-        }
-    }
-
-    #[tokio::test]
-    async fn strict_replay_distinguishes_response_formats_and_provider_headers() {
-        let path = std::env::temp_dir().join(format!(
-            "maka-mock-ai-{}-{}.ndjson",
-            std::process::id(),
-            fastrand::u64(..),
-        ));
-        let upstream = crate::MockAiBuilder::new()
-            .custom_route(Arc::new(|_, path, headers, body| {
-                let body: Value = serde_json::from_slice(body).unwrap();
-                let format = match path {
-                    "/v1/chat/completions" => body["response_format"]["type"].as_str(),
-                    "/v1/responses" => body["text"]["format"]["type"].as_str(),
-                    "/v1/messages" => headers.get("anthropic-beta").map(String::as_str),
-                    _ => return None,
-                };
-                Some(crate::control::CustomResponse::text(
-                    200,
-                    format.unwrap().to_string(),
-                ))
-            }))
-            .start()
-            .await
-            .unwrap();
-        let recorder = crate::MockAiBuilder::new()
-            .proxy_record(ProxyRecordConfig::new(upstream.origin_url(), &path))
-            .unwrap()
-            .start()
-            .await
-            .unwrap();
-        let cases = [
-            (
-                "/chat/completions",
-                json!({"model":"model", "messages":[{"role":"user","content":"hi"}],
-                       "response_format":{"type":"text"}}),
-                None,
-                "text",
-            ),
-            (
-                "/chat/completions",
-                json!({"model":"model", "messages":[{"role":"user","content":"hi"}],
-                       "response_format":{"type":"json_object"}}),
-                None,
-                "json_object",
-            ),
-            (
-                "/responses",
-                json!({"model":"model", "input":"hi", "text":{"format":{"type":"text"}}}),
-                None,
-                "text",
-            ),
-            (
-                "/responses",
-                json!({"model":"model", "input":"hi", "text":{"format":{"type":"json_object"}}}),
-                None,
-                "json_object",
-            ),
-            (
-                "/messages",
-                json!({"model":"model", "messages":[{"role":"user","content":"hi"}], "max_tokens":8}),
-                Some("first-beta"),
-                "first-beta",
-            ),
-            (
-                "/messages",
-                json!({"model":"model", "messages":[{"role":"user","content":"hi"}], "max_tokens":8}),
-                Some("second-beta"),
-                "second-beta",
-            ),
-        ];
-        let client = reqwest::Client::new();
-        let send = |base: String, (path, body, beta, _): &(&str, Value, Option<&str>, &str)| {
-            let mut request = client
-                .post(format!("{base}{path}?variant=1"))
-                .header(SCOPE_LANE_HEADER, "fixture-lane")
-                .header("content-type", "application/json")
-                .body(body.to_string());
-            if let Some(beta) = beta {
-                request = request.header("anthropic-beta", *beta);
-            }
-            request
-        };
-        for case in &cases {
-            let response = send(recorder.base_url(), case).send().await.unwrap();
-            assert_eq!(response.status(), 200);
-            assert_eq!(response.text().await.unwrap(), case.3);
-        }
-        recorder.shutdown().await;
-        upstream.shutdown().await;
-
-        let exchanges = load_ndjson(&path).unwrap();
-        assert_eq!(exchanges.len(), cases.len());
-        assert!(exchanges.iter().all(|exchange| {
-            exchange.fingerprint_version == 2
-                && exchange
-                    .scope_lane
-                    .as_ref()
-                    .is_some_and(|lane| lane.0 == "fixture-lane")
-        }));
-        let replay = crate::MockAiBuilder::new()
-            .replay(
-                ReplayConfig::new(&path)
-                    .with_match_mode(ReplayMatchMode::Fingerprint)
-                    .with_strict_replay(),
-            )
-            .unwrap()
-            .start()
-            .await
-            .unwrap();
-        std::fs::remove_file(path).unwrap();
-        for case in cases.iter().rev() {
-            let response = send(replay.base_url(), case).send().await.unwrap();
-            let status = response.status();
-            let body = response.text().await.unwrap();
-            assert_eq!(status, 200, "{body}");
-            assert_eq!(body, case.3);
-        }
-        replay.shutdown().await;
-    }
-
-    #[test]
-    fn replay_rebuilds_legacy_fingerprints_from_captured_requests() {
-        let path = std::env::temp_dir().join(format!(
-            "maka-mock-ai-{}-{}.ndjson",
-            std::process::id(),
-            fastrand::u64(..),
-        ));
-        let mut text = json!({
-            "kind":"http", "fingerprint":"444b7668ab871a1b",
-            "method":"POST", "path":"/v1/responses", "model":"model",
-            "requestHeaders":{},
-            "requestBody":{"model":"model", "input":"fixture", "text":{"format":{"type":"text"}}},
-            "status":200, "chunks":[{"delayMs":0, "data":"plain text"}]
-        });
-        let plain_body = text["requestBody"].clone();
-        let mut object = text.clone();
-        object["fingerprintVersion"] = json!(1);
-        object["requestBody"]["text"]["format"]["type"] = json!("json_object");
-        object["chunks"][0]["data"] = json!("JSON object");
-        std::fs::write(&path, format!("{text}\n{object}")).unwrap();
-        let config = ReplayConfig::new(&path)
-            .with_match_mode(ReplayMatchMode::Fingerprint)
-            .with_strict_replay();
-        let replay = CassetteReplayer::load(config.clone()).unwrap();
-        let fingerprint =
-            |body| compute_fingerprint(ExchangeKind::Http, "POST", "/v1/responses", "model", body);
-        for (body, expected) in [
-            (&object["requestBody"], "JSON object"),
-            (&plain_body, "plain text"),
-        ] {
-            let exchange = replay.try_next_http(&fingerprint(body)).unwrap();
-            assert_eq!(exchange.chunks[0].data, expected);
-        }
-
-        for legacy_key in [
-            "740f6f69133b0227", // The recorder stripped a lane that it hashed.
-            "d100b0c6244cef32", // The earliest recorder always discarded query.
-        ] {
-            text["fingerprint"] = json!(legacy_key);
-            std::fs::write(&path, text.to_string()).unwrap();
-            let error = CassetteReplayer::load(config.clone()).err().unwrap();
-            assert!(error.contains("cassette incompatible at line 1"), "{error}");
-            assert!(error.contains("cannot be reconstructed"), "{error}");
-        }
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn fingerprint_and_strict_load_reject_incomplete_legacy_requests() {
-        let path = std::env::temp_dir().join(format!(
-            "maka-mock-ai-{}-{}.ndjson",
-            std::process::id(),
-            fastrand::u64(..),
-        ));
-        let mut legacy =
-            serde_json::to_value(recording("d100b0c6244cef32", ExchangeOutcome::Completed))
-                .unwrap();
-        legacy["fingerprintVersion"] = json!(0);
-        for missing in ["requestHeaders", "requestBody"] {
-            let mut incomplete = legacy.clone();
-            incomplete.as_object_mut().unwrap().remove(missing);
-            std::fs::write(&path, incomplete.to_string()).unwrap();
-            for config in [
-                ReplayConfig::new(&path).with_match_mode(ReplayMatchMode::Fingerprint),
-                ReplayConfig::new(&path).with_strict_replay(),
-            ] {
-                let error = CassetteReplayer::load(config).err().unwrap();
-                assert!(error.contains("cassette incompatible at line 1"), "{error}");
-                assert!(error.contains(missing), "{error}");
-            }
-            let sequential = CassetteReplayer::load(ReplayConfig::new(&path)).unwrap();
-            let exchange = sequential.try_next_http("anything").unwrap();
-            assert_eq!(exchange.chunks[0].data, "prefix");
-        }
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn strict_replay_never_falls_back_wraps_or_accepts_truncation() {
-        let path = std::env::temp_dir().join(format!(
-            "maka-mock-ai-{}-{}.ndjson",
-            std::process::id(),
-            fastrand::u64(..),
-        ));
-        let first = "a".repeat(64);
-        let second = "b".repeat(64);
-        let lines = [
-            recording(&first, ExchangeOutcome::Completed),
-            recording(&second, ExchangeOutcome::Truncated),
-        ]
-        .map(|exchange| serde_json::to_string(&exchange).unwrap())
-        .join("\n");
-        std::fs::write(&path, lines).unwrap();
-        let replay = CassetteReplayer::load(
-            ReplayConfig::new(&path)
-                .with_match_mode(ReplayMatchMode::Fingerprint)
-                .with_strict_replay(),
-        );
-        std::fs::remove_file(path).unwrap();
-        let replay = replay.unwrap();
-
-        assert_eq!(
-            replay.try_next_http("missing").unwrap_err(),
-            ReplayError::Miss
-        );
-        assert_eq!(replay.try_next_http(&first).unwrap().fingerprint, first);
-        assert_eq!(
-            replay.try_next_http(&first).unwrap_err(),
-            ReplayError::Exhausted
-        );
-        assert_eq!(
-            replay.try_next_http(&second).unwrap_err(),
-            ReplayError::Truncated
-        );
-    }
-
-    #[tokio::test]
-    async fn scoped_http_preserves_provider_query_and_headers() {
-        let upstream = crate::MockAiBuilder::new().start().await.unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "maka-mock-ai-{}-{}.ndjson",
-            std::process::id(),
-            fastrand::u64(..),
-        ));
-        let proxy =
-            ProxyRecorder::new(ProxyRecordConfig::new(upstream.origin_url(), &path)).unwrap();
-        let headers = BTreeMap::from([
-            ("x-maka-bench-session".into(), "fixture-session".into()),
-            ("x-maka-session-id".into(), "fixture-session".into()),
-            ("openai-beta".into(), "responses=experimental".into()),
-        ]);
-        let mut response = proxy
-            .forward_http(
-                "GET",
-                "/s/run/session/v1/models?client_version=1",
-                None,
-                &headers,
-                Bytes::new(),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status, 200);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.rx.recv().await {
-            bytes.extend(chunk.unwrap());
-        }
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["models"][0]["slug"], "mock-model");
-        let recorded = upstream.control_plane_requests();
-        assert_eq!(recorded[0].path, "/v1/models");
-        assert_eq!(recorded[0].query.as_deref(), Some("client_version=1"));
-        assert_eq!(recorded[0].headers["openai-beta"], "responses=experimental");
-        assert!(!recorded[0].headers.contains_key("x-maka-bench-session"));
-        assert!(!recorded[0].headers.contains_key("x-maka-session-id"));
-
-        for path in ["/s/run/session/metrics", "/s/run/session/v1/%2e%2e/metrics"] {
-            let result = proxy
-                .forward_http(
-                    "GET",
-                    path,
-                    None,
-                    &headers,
-                    Bytes::new(),
-                    CancellationToken::new(),
-                )
-                .await;
-            assert_eq!(result.err().as_deref(), Some(SCOPED_CONTROL_ERROR));
-        }
-
-        proxy.flush().await;
-        let recorded = load_ndjson(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        assert_eq!(recorded[0].path, "/v1/models?client_version=1");
-        upstream.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn http_replay_emits_recorded_prefix_and_then_clean_eof_or_body_error() {
-        for (outcome, terminal_error) in [
-            (ExchangeOutcome::Completed, None),
-            (ExchangeOutcome::Truncated, Some(ReplayBodyError::Truncated)),
-            (
-                ExchangeOutcome::UpstreamError,
-                Some(ReplayBodyError::UpstreamError),
-            ),
-            (
-                ExchangeOutcome::ClientDisconnected,
-                Some(ReplayBodyError::ClientDisconnected),
-            ),
-        ] {
-            let config = ReplayConfig::new("unused").with_speed(0.0);
-            let replay = recording("http", outcome).replay_http_body(config);
-            let mut replay = std::pin::pin!(replay);
-            assert_eq!(replay.next().await, Some(Ok(Bytes::from_static(b"prefix"))));
-            assert_eq!(replay.next().await, terminal_error.map(Err));
-            if terminal_error.is_some() {
-                assert_eq!(replay.next().await, None);
-            }
-        }
-    }
 }

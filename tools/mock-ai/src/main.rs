@@ -154,6 +154,10 @@ struct Cli {
     #[arg(long)]
     replay: Option<PathBuf>,
 
+    /// Differentially calibrate a recorded NDJSON cassette against mock-ai codecs and exit.
+    #[arg(long)]
+    calibrate: Option<PathBuf>,
+
     /// Playback speed multiplier for --replay (1.0 = recorded speed, 10.0 = 10x faster, 0.0 = instant).
     #[arg(long, default_value_t = 1.0)]
     replay_speed: f64,
@@ -202,6 +206,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    if let Some(cassette) = &cli.calibrate {
+        let report = maka_mock_ai::proxy::calibrate_cassette(cassette)
+            .map_err(|e| std::io::Error::other(e))?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report.passed() {
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
     let tuning = ServerTuning {
         ws_read_buffer_size: cli.ws_read_buffer_bytes,
         http_keep_alive: true,
