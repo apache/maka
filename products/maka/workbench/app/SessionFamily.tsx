@@ -140,7 +140,7 @@ function FamilyPopover(props: {
               activeStyle={quietActiveStyle()}
               focusStyle={quietFocusStyle()}
             >
-              <Icon name="send" size={13} color={C.muted} />
+              <Icon name="send" size={13} color={C.secondary} />
               <Text
                 style={[
                   { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },

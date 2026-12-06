@@ -421,7 +421,7 @@ function Field(props: {
             }}
             focusStyle={controlFocusStyle()}
           >
-            <Icon name="terminal" size={14} color={C.muted} />
+            <Icon name="terminal" size={14} color={C.secondary} />
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('View terminal')}</Text>
           </Button>
         </If>

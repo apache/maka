@@ -79,7 +79,7 @@ export function PersonalTerminals(props: {
                     selectedStyle={selectedRowStyle()}
                     focusStyle={quietFocusStyle()}
                   >
-                    <Icon name="terminal" size={14} color={C.muted} />
+                    <Icon name="terminal" size={14} color={C.secondary} />
                     <Text style={{ ...captionTextStyle, color: C.text }}>
                       {tr('Shell {number}', { number: String(index() + 1) })}
                     </Text>
@@ -190,7 +190,7 @@ export function AgentTerminals(props: {
                       }}
                       focusStyle={quietFocusStyle()}
                     >
-                      <Icon name={expanded() ? 'down' : 'right'} size={14} color={C.muted} />
+                      <Icon name={expanded() ? 'down' : 'right'} size={14} color={C.secondary} />
                       <Text style={{ ...captionTextStyle, color: C.text }}>
                         {tr('Finished commands')}
                       </Text>
@@ -232,7 +232,7 @@ function AgentTerminalRow(props: { entry: ResourceUpdate; open(entry: ResourceUp
       }}
       focusStyle={quietFocusStyle()}
     >
-      <Icon name="terminal" size={16} color={C.muted} />
+      <Icon name="terminal" size={16} color={C.secondary} />
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
         <Text style={[{ ...codeTextStyle, color: C.text }, { numberOfLines: 1 }]}>{title()}</Text>
         <Text

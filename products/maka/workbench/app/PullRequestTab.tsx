@@ -597,7 +597,7 @@ export function PullRequestTab(props: {
                         <Icon
                           name={reviewEvent() === ev().id ? 'statusRecorded' : 'statusPending'}
                           size={14}
-                          color={reviewEvent() === ev().id ? C.accentText : C.muted}
+                          color={reviewEvent() === ev().id ? C.accentText : C.secondary}
                         />
                         <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
                           {ev().label}
@@ -938,7 +938,7 @@ export function PullRequestTab(props: {
                         gap: 8,
                       }}
                     >
-                      <Icon name="user" size={13} color={C.muted} />
+                      <Icon name="user" size={13} color={C.secondary} />
                       <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
                         {detail()!.author}
                       </Text>
@@ -1001,7 +1001,7 @@ export function PullRequestTab(props: {
                               }}
                             >
                               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                                <Icon name="user" size={13} color={C.muted} />
+                                <Icon name="user" size={13} color={C.secondary} />
                                 <Text
                                   style={{
                                     ...menuDetailTextStyle,

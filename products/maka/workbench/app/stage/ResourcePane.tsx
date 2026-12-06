@@ -369,7 +369,11 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                       activeStyle={{ opacity: 0.78 }}
                       focusStyle={{ backgroundColor: C.pressed }}
                     >
-                      <Icon name={meta().icon} size={13} color={selected() ? C.text : C.muted} />
+                      <Icon
+                        name={meta().icon}
+                        size={13}
+                        color={selected() ? C.text : C.secondary}
+                      />
                       <Text
                         style={[
                           {
@@ -463,7 +467,9 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                       <Icon
                         name={tabIcon(tab())}
                         size={13}
-                        color={tab().kind === 'pr' ? C.accentText : selected() ? C.text : C.muted}
+                        color={
+                          tab().kind === 'pr' ? C.accentText : selected() ? C.text : C.secondary
+                        }
                       />
                       <Text
                         style={[
@@ -701,7 +707,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             }}
             focusStyle={quietFocusStyle()}
           >
-            <Icon name="bot" size={14} color={agent() ? C.text : C.muted} />
+            <Icon name="bot" size={14} color={agent() ? C.text : C.secondary} />
             <Text
               style={{
                 ...captionTextStyle,

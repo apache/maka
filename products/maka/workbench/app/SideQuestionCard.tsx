@@ -252,7 +252,7 @@ export function SideHeader(props: { title(): string; expand?(): void; close(): v
         borderBottomColor: C.lineSoft,
       }}
     >
-      <Icon name="ask" color={C.muted} size={14} />
+      <Icon name="ask" color={C.secondary} size={14} />
       <Text
         style={[
           {

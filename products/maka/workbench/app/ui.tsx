@@ -1000,7 +1000,7 @@ export function Disclosure(props: {
       >
         <If when={leading() === 'mark'}>{props.mark?.()}</If>
         <If when={leading() === 'icon'}>
-          <Icon name={props.icon!} color={C.muted} />
+          <Icon name={props.icon!} color={C.secondary} />
         </If>
         <If when={leading() === 'chevron'}>
           <DisclosureChevron open={props.open} />
