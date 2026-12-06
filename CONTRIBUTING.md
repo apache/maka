@@ -45,8 +45,8 @@ cargo nextest run -p <crate> --lib
 
 ## Engineering conventions
 
-- Use `name.rs` + `name/` for submodules (avoid `mod.rs` in new code). Keep unit tests next to the implementation and integration tests under `tests/`.
-- Test observable behavior and real failure boundaries—avoid brittle source-text assertions, redundant fixtures, and fixed sleeps.
+- Use `name.rs` + `name/` for submodules (avoid `mod.rs` in new code). Follow [docs/testing-architecture.md](docs/testing-architecture.md): prefer pure-core property/state-machine invariants and real-boundary black-box checks over white-box mocked unit tests, and discard ephemeral reproduction scripts instead of committing test clutter.
+- Respect the protected oracle manifest ([oracles/manifest.json](oracles/manifest.json)) and keep comments hazard-only (verified by zero-compile `node scripts/ci.mjs check pr`).
 - Validate inputs at system boundaries and trust typed internal contracts. Represent closed state machines with enums and derive wire schemas with `schemars`.
 - Keep domain policy in plugins; the Host owns admission, capabilities, and resource cleanup.
 - Evolve persisted state via forward, append-only `maka_event_log::migration::Migration` steps (locked by `scripts/rust/migrations.lock.json`). Rewrite old SQLite rows or JSON payloads in place inside a migration (`Migration::with_data`) rather than accumulating legacy read branches or external migration scripts; derived indexes (such as Recall/FTS) may be dropped and rebuilt. Update `products/maka/cli/tests/upgrade_compat.rs` whenever persisted features or formats change.

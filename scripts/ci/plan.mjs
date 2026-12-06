@@ -34,6 +34,7 @@ const shared = [
   'package-lock.json',
   'justfile',
   'biome.jsonc',
+  'oracles',
   'scripts/ci.mjs',
   'scripts/ci',
 ];

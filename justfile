@@ -48,13 +48,23 @@ product *args: setup
 
 # Check the root workspace, product, tooling and terminal; setup runs once.
 [group('Checks')]
-check: setup fmt-check typecheck test-js test test-termina licenses migrations i18n
+check: setup fmt-check typecheck test-js test test-termina licenses migrations i18n oracles comments
 
 # Format Rust, JavaScript, TypeScript and project metadata.
 [group('Checks')]
 fmt: setup
     cargo fmt --all
     node node_modules/@biomejs/biome/bin/biome format --write .
+
+# Verify protected oracle manifest and diff rules.
+[group('Checks')]
+oracles:
+    node scripts/ci/oracle-guard.mjs check
+
+# Verify comment hygiene across tracked source files.
+[group('Checks')]
+comments:
+    node scripts/ci/comment-hygiene.mjs check
 
 # Verify formatting without rewriting files.
 [group('Checks')]

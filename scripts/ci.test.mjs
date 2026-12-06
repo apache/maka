@@ -1205,17 +1205,24 @@ test('every root suite package reference matches a real workspace crate', () => 
   assert.deepEqual(missing, []);
 });
 
-test('fast PR check runs formatting, ASF headers, migration lock, and i18n without npm dependencies', async () => {
+test('fast PR check runs formatting, ASF headers, migration lock, i18n, oracle guard, comment hygiene, and zero-dep script tests without npm dependencies', async () => {
   const calls = [];
   const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
   await exec.check('pr');
-  assert.deepEqual(calls, [
+  assert.deepEqual(calls.slice(0, 7), [
     { exe: 'cargo', args: ['fmt', '--all', '--', '--check'] },
     { exe: 'rustfmt', args: ['--check', '--edition', '2024', 'scripts/ci/archive-lock.rs'] },
     { exe: process.execPath, args: ['scripts/asf-license-headers.mjs', 'check'] },
     { exe: process.execPath, args: ['scripts/rust/migration-lock.mjs', 'check'] },
     { exe: process.execPath, args: ['scripts/i18n/check.mjs'] },
+    { exe: process.execPath, args: ['scripts/ci/oracle-guard.mjs', 'check'] },
+    { exe: process.execPath, args: ['scripts/ci/comment-hygiene.mjs', 'check'] },
   ]);
+  assert.equal(calls.length, 8);
+  assert.equal(calls[7].exe, process.execPath);
+  assert.equal(calls[7].args[0], '--test');
+  assert.ok(calls[7].args.includes('scripts/ci/oracle-guard.test.mjs'));
+  assert.ok(calls[7].args.includes('scripts/ci/comment-hygiene.test.mjs'));
 });
 
 test('scheduled CI events plan full validation across all maintained workers', async () => {
