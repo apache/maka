@@ -220,6 +220,18 @@ export function installation(
     'NoteEdit',
     'Update a Host-managed personal Note with full Markdown content; pass expectedRevision for optimistic concurrency.',
   );
+  add(
+    'notes',
+    'patch',
+    'NotePatch',
+    'Apply a targeted exact string replacement (oldString -> newString) inside a personal Note without rewriting the entire file; pass expectedRevision for optimistic concurrency.',
+  );
+  add(
+    'notes',
+    'moveNote',
+    'NoteMove',
+    'Move or rename a personal Note to a new folder/id path (for example "specs/overview").',
+  );
   for (const [method, name, description] of [
     [
       'models',

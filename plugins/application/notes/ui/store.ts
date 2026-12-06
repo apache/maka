@@ -34,12 +34,7 @@ type NotesDeleteAssetsOutput = ServiceMethods['notes']['deleteAssets']['output']
 type NotesWatchEvent = ServiceMethods['notes']['watch']['output'];
 import type { Host } from '../../../../products/maka/workbench/app/host';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
-import {
-  extractDocumentTitle,
-  extractWikiLinks,
-  parseFrontmatterMeta,
-  type NoteFrontmatterMeta,
-} from './markdownCodec';
+import { extractWikiLinks, parseFrontmatterMeta, type NoteFrontmatterMeta } from './markdownCodec';
 import { createDraftVault, type DraftVault } from './noteSession.ts';
 
 export interface PersonalNote {
@@ -108,6 +103,7 @@ const draftVaultsByRoot = new Map<string, DraftVault>();
 
 export function createPersonalNotesStore(host: Host) {
   const notes = signal<readonly PersonalNote[]>([]);
+  const folders = signal<readonly string[]>([]);
   const loaded = signal(false);
   const contentCache = new Map<string, { revision: string; content: string }>();
   const assetDataUriCache = new Map<string, string>();
@@ -144,6 +140,7 @@ export function createPersonalNotesStore(host: Host) {
         );
       });
       notes.set(list);
+      folders.set([...(res?.folders ?? [])].sort());
       loaded.set(true);
       return list;
     } catch {
@@ -212,8 +209,17 @@ export function createPersonalNotesStore(host: Host) {
     return doc;
   };
 
-  const createNote = async (title = 'Untitled', content?: string): Promise<PersonalNote> => {
+  const createNote = async (
+    title = 'Untitled',
+    content?: string,
+    folder?: string,
+  ): Promise<PersonalNote> => {
+    const cleanFolder = folder?.trim().replace(/^\/+|\/+$/g, '');
+    const id = cleanFolder
+      ? `${cleanFolder}/n-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+      : undefined;
     const attempt = await host.settingsMutation('notes', 'create', {
+      ...(id ? { id } : {}),
       title,
       ...(content !== undefined ? { content } : {}),
     });
@@ -223,7 +229,45 @@ export function createPersonalNotesStore(host: Host) {
     contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
     const created = docToPersonal(doc);
     notes.set([created, ...notes().filter((n) => n.id !== doc.id)]);
+    if (cleanFolder && !folders().includes(cleanFolder)) {
+      folders.set([...folders(), cleanFolder].sort());
+    }
     return created;
+  };
+
+  const createFolder = async (path: string): Promise<string> => {
+    const attempt = await host.settingsMutation('notes', 'createFolder', { path });
+    const out = unwrapMutationReply<ServiceMethods['notes']['createFolder']['output']>(attempt);
+    if (!out?.path) throw new Error('Unable to create note folder on Host.');
+    const next = new Set(folders());
+    const parts = out.path.split('/');
+    for (let i = 1; i <= parts.length; i += 1) {
+      next.add(parts.slice(0, i).join('/'));
+    }
+    folders.set([...next].sort());
+    return out.path;
+  };
+
+  const deleteFolder = async (path: string): Promise<boolean> => {
+    const attempt = await host.settingsMutation('notes', 'deleteFolder', { path });
+    const out = unwrapMutationReply<ServiceMethods['notes']['deleteFolder']['output']>(attempt);
+    if (out?.deleted) {
+      folders.set(folders().filter((f) => f !== path));
+      return true;
+    }
+    return false;
+  };
+
+  const moveNote = async (id: string, targetId: string): Promise<PersonalNote> => {
+    const attempt = await host.settingsMutation('notes', 'moveNote', { id, targetId });
+    const out = unwrapMutationReply<ServiceMethods['notes']['moveNote']['output']>(attempt);
+    if (!out?.note) throw new Error('Unable to move note on Host.');
+    contentCache.delete(id);
+    contentCache.set(out.note.id, { revision: out.note.revision, content: out.note.content });
+    const moved = docToPersonal(out.note);
+    notes.set([moved, ...notes().filter((n) => n.id !== id && n.id !== moved.id)]);
+    void refresh();
+    return moved;
   };
 
   const editNote = async (
@@ -505,12 +549,16 @@ export function createPersonalNotesStore(host: Host) {
 
   return {
     notes,
+    folders,
     loaded,
     ready,
     refresh,
     onWatch,
     readNote,
     createNote,
+    createFolder,
+    deleteFolder,
+    moveNote,
     editNote,
     deleteNote,
     storeAsset,
@@ -552,90 +600,57 @@ export function invalidateWorkspaceMarkdownCache(sessionId?: string | null) {
   else workspaceMarkdownCache.clear();
 }
 
-async function listDirectoryOnce(
-  host: Host,
-  sessionId: string,
-  directory: WorkspacePath | null,
-): Promise<AgentFileEntry[]> {
-  let sub: Awaited<ReturnType<typeof host.subscribe>> | null = null;
-  try {
-    sub = await host.subscribe('agent', 'fileCandidates', {
-      target: { kind: 'session', sessionId },
-      directory,
-      query: '',
-    });
-    const next = await sub.next();
-    return ((next?.entries ?? []) as AgentFileEntry[]) || [];
-  } catch {
-    return [];
-  } finally {
-    void sub?.close().catch(() => undefined);
-  }
+function titleFromMarkdownPath(label: string): string {
+  const filename = label.split(/[\\/]/).at(-1) || label;
+  return filename.replace(MD_EXT_RE, '') || filename;
 }
 
+/**
+ * Stream the entire workspace's Markdown files via `agent.fileCandidates`
+ * (which already respects `.gitignore` and streams every batch without capping
+ * directory depth or file count). Titles derive instantaneously from filenames
+ * so large monorepos index in milliseconds without opening every file.
+ */
 async function scanWorkspaceMarkdownFiles(
   host: Host,
   sessionId: string,
 ): Promise<WorkspaceMarkdownFile[]> {
   const seen = new Map<string, WorkspacePath>();
-  const rootEntries = await listDirectoryOnce(host, sessionId, null);
-  const dirsToScan: WorkspacePath[] = [];
-  for (const entry of rootEntries) {
-    const label = host.pathLabel(entry.path);
-    if (entry.kind === 'file' && MD_EXT_RE.test(label)) {
-      seen.set(label, entry.path);
-    } else if (
-      entry.kind === 'directory' &&
-      !label.startsWith('.') &&
-      label !== 'node_modules' &&
-      label !== 'target'
-    ) {
-      dirsToScan.push(entry.path);
-    } else if (entry.kind === 'directory' && label === '.maka') {
-      dirsToScan.push(entry.path);
-    }
-  }
-
-  const nestedBatches = await Promise.all(
-    dirsToScan.slice(0, 10).map((dir) => listDirectoryOnce(host, sessionId, dir)),
-  );
-  for (const entries of nestedBatches) {
-    for (const entry of entries) {
-      const label = host.pathLabel(entry.path);
-      if (entry.kind === 'file' && MD_EXT_RE.test(label)) {
-        seen.set(label, entry.path);
+  let sub: Awaited<ReturnType<typeof host.subscribe>> | null = null;
+  try {
+    sub = await host.subscribe('agent', 'fileCandidates', {
+      target: { kind: 'session', sessionId },
+      directory: null,
+      query: '',
+    });
+    while (true) {
+      const batch = await sub.next();
+      if (!batch) break;
+      const entries = (batch.entries ?? []) as AgentFileEntry[];
+      for (const entry of entries) {
+        if (entry.kind !== 'file') continue;
+        const label = host.pathLabel(entry.path);
+        if (MD_EXT_RE.test(label) && !seen.has(label)) {
+          seen.set(label, entry.path);
+        }
       }
     }
+  } catch {
+    // Return any files collected before stream error.
+  } finally {
+    void sub?.close().catch(() => undefined);
   }
 
   const results: WorkspaceMarkdownFile[] = [];
-  const entriesList = [...seen.entries()].slice(0, 30);
-
-  await Promise.all(
-    entriesList.map(async ([label, path]) => {
-      let title = label.split('/').at(-1) || label;
-      let meta: NoteFrontmatterMeta = { status: 'todo', tags: [] };
-      let links: string[] = [];
-      try {
-        const sub = await host.readFile({ sessionId, path });
-        try {
-          const view = await sub.readFile();
-          if (view.kind === 'text') {
-            const raw = view.rows.originalText();
-            title = extractDocumentTitle(raw, title);
-            meta = parseFrontmatterMeta(raw);
-            links = extractWikiLinks(raw);
-          }
-        } finally {
-          await sub.close().catch(() => undefined);
-        }
-      } catch {
-        // Keep filename fallback if unreadable.
-      }
-      results.push({ path, label, title, meta, links });
-    }),
-  );
-
+  for (const [label, path] of seen.entries()) {
+    results.push({
+      path,
+      label,
+      title: titleFromMarkdownPath(label),
+      meta: { status: 'todo', tags: [] },
+      links: [],
+    });
+  }
   return results.sort((a, b) => a.label.localeCompare(b.label));
 }
 

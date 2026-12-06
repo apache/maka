@@ -215,6 +215,7 @@ export interface NotesSessionBackend {
   createPersonal(
     title: string,
     content: string,
+    folder?: string,
   ): Promise<{ id: string; content: string; revision: string }>;
   savePersonal(id: string, content: string, expectedRevision: string): Promise<SaveResult>;
   deletePersonal(id: string): Promise<void>;
@@ -698,11 +699,11 @@ export function createNotesDocSession(options: {
     }
   };
 
-  const createPersonal = async (title = t('Untitled')): Promise<boolean> => {
+  const createPersonal = async (title = t('Untitled'), folder?: string): Promise<boolean> => {
     if (!(await flushSave())) return false;
     if (!alive) return false;
     try {
-      const created = await backend.createPersonal(title, `# ${title}\n\n`);
+      const created = await backend.createPersonal(title, `# ${title}\n\n`, folder);
       if (!alive) return false;
       return await openPersonal(created.id);
     } catch (reason) {

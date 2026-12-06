@@ -92,6 +92,8 @@ pub struct ListInput {
 #[schemars(rename = "NotesListOutput")]
 pub struct ListOutput {
     pub notes: Vec<NoteSummary>,
+    #[serde(default)]
+    pub folders: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_id: Option<String>,
 }
@@ -146,6 +148,62 @@ pub enum EditOutput {
     Updated { note: NoteDocument },
     Conflict { current: NoteDocument },
     NotFound,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesPatchInput")]
+pub struct PatchInput {
+    pub id: String,
+    pub old_string: String,
+    pub new_string: String,
+    #[serde(default)]
+    pub replace_all: bool,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesMoveInput")]
+pub struct MoveInput {
+    pub id: String,
+    pub target_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesMoveOutput")]
+pub struct MoveOutput {
+    pub note: NoteDocument,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesCreateFolderInput")]
+pub struct CreateFolderInput {
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesCreateFolderOutput")]
+pub struct CreateFolderOutput {
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesDeleteFolderInput")]
+pub struct DeleteFolderInput {
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesDeleteFolderOutput")]
+pub struct DeleteFolderOutput {
+    pub deleted: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -427,6 +485,22 @@ pub fn contract() -> Contract {
         (
             "edit".into(),
             method::<EditInput, EditOutput>(MethodMode::Mutation),
+        ),
+        (
+            "patch".into(),
+            method::<PatchInput, EditOutput>(MethodMode::Mutation),
+        ),
+        (
+            "moveNote".into(),
+            method::<MoveInput, MoveOutput>(MethodMode::Mutation),
+        ),
+        (
+            "createFolder".into(),
+            method::<CreateFolderInput, CreateFolderOutput>(MethodMode::Mutation),
+        ),
+        (
+            "deleteFolder".into(),
+            method::<DeleteFolderInput, DeleteFolderOutput>(MethodMode::Mutation),
         ),
         (
             "delete".into(),

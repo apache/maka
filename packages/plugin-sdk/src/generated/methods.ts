@@ -7235,6 +7235,15 @@ export interface ServiceMethods {
         note: NotesCreateOutput_NoteDocument;
       };
     };
+    createFolder: {
+      mode: 'mutation';
+      input: {
+        path: string;
+      };
+      output: {
+        path: string;
+      };
+    };
     delete: {
       mode: 'mutation';
       input: {
@@ -7253,6 +7262,15 @@ export interface ServiceMethods {
       output: {
         deletedIds: string[];
         reclaimedBytes: number;
+      };
+    };
+    deleteFolder: {
+      mode: 'mutation';
+      input: {
+        path: string;
+      };
+      output: {
+        deleted: boolean;
       };
     };
     edit: {
@@ -7311,6 +7329,7 @@ export interface ServiceMethods {
       };
       output: {
         notes: NotesListOutput_NoteSummary[];
+        folders?: string[];
         rootId?: string | null;
       };
     };
@@ -7323,6 +7342,38 @@ export interface ServiceMethods {
         unreferencedBytes: number;
         unreferencedCount: number;
       };
+    };
+    moveNote: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        targetId: string;
+      };
+      output: {
+        note: NotesMoveNoteOutput_NoteDocument;
+      };
+    };
+    patch: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        oldString: string;
+        newString: string;
+        replaceAll?: boolean;
+        expectedRevision?: string | null;
+      };
+      output:
+        | {
+            kind: 'updated';
+            note: NotesPatchOutput_NoteDocument;
+          }
+        | {
+            kind: 'conflict';
+            current: NotesPatchOutput_NoteDocument;
+          }
+        | {
+            kind: 'not_found';
+          };
     };
     read: {
       mode: 'query';
@@ -10247,6 +10298,22 @@ export interface NotesListAssetsOutput_NotesAssetInfo {
 export interface NotesListAssetsOutput_NotesAssetRef {
   id: string;
   title: string;
+}
+export interface NotesMoveNoteOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesPatchOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
 }
 export interface NotesReadOutput_NoteDocument {
   id: string;
