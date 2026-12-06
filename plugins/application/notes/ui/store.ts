@@ -530,6 +530,57 @@ export function createPersonalNotesStore(host: Host) {
     return out;
   };
 
+  const readAssetAsDataUri = async (uri: string): Promise<string> => {
+    if (!uri.startsWith('note-asset://')) return uri;
+    const cached = assetDataUriCache.get(uri);
+    if (cached && cached.startsWith('data:')) return cached;
+    const id = uri.slice('note-asset://'.length);
+    try {
+      const res = await host.query('notes', 'readAsset', { id });
+      const asset = res?.asset;
+      if (asset) {
+        const dataUri = `data:${asset.mimeType};base64,${asset.dataBase64}`;
+        assetDataUriCache.set(uri, dataUri);
+        return dataUri;
+      }
+      throw new Error(`Missing note attachment: ${id}`);
+    } catch (reason) {
+      if (reason instanceof Error && reason.message.startsWith('Missing note attachment:')) {
+        throw reason;
+      }
+      // Stream large (> 10 MiB) assets via readAssetChunk so exports never drop images.
+      const parts: Uint8Array[] = [];
+      let totalBytes = 0;
+      let mimeType = 'application/octet-stream';
+      let offset = 0;
+      while (true) {
+        const chunk = await host.query('notes', 'readAssetChunk', {
+          id,
+          offset,
+          length: STREAM_UPLOAD_CHUNK_BYTES,
+        });
+        mimeType = chunk.mimeType || mimeType;
+        if (chunk.dataBase64) {
+          const bytes = base64ToBytes(chunk.dataBase64);
+          parts.push(bytes);
+          totalBytes += bytes.byteLength;
+          offset += bytes.byteLength;
+        }
+        if (chunk.eof || !chunk.dataBase64) break;
+      }
+      if (totalBytes === 0) {
+        throw new Error(`Unable to read note attachment: ${id}`);
+      }
+      const merged = new Uint8Array(totalBytes);
+      let pos = 0;
+      for (const part of parts) {
+        merged.set(part, pos);
+        pos += part.byteLength;
+      }
+      return `data:${mimeType};base64,${bytesToBase64(merged)}`;
+    }
+  };
+
   const resolveAssetDataUri = async (uri: string): Promise<string | null> => {
     if (!uri.startsWith('note-asset://')) return uri;
     if (VIDEO_ASSET_EXT_RE.test(uri)) return null;
@@ -596,6 +647,7 @@ export function createPersonalNotesStore(host: Host) {
     listAssets,
     deleteAssets,
     resolveAssetPlaybackUrl,
+    readAssetAsDataUri,
     resolveAssetDataUri,
     searchPersonal,
     vault,

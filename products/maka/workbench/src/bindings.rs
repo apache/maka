@@ -2069,6 +2069,17 @@ impl ApplicationHost {
         .await
     }
 
+    /// Export a compiled Note HTML document to .html or .pdf via the native Save dialog.
+    pub async fn export_note_document(
+        this: Instance<Self>,
+        format: String,
+        suggested_title: String,
+        html: String,
+    ) -> Result<JsonValue, String> {
+        drop(this);
+        note_assets::export_note_document(format, suggested_title, html).await
+    }
+
     /// Confirm one Settings mutation with an optional request-local secret resource.
     pub async fn settings_mutation(
         this: Instance<Self>,

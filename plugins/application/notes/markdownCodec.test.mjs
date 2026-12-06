@@ -19,6 +19,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+
+import { buildNoteExportHtml, extractExportImageAssetUris } from './ui/noteExport.ts';
 import {
   computeIncomingDiffHighlights,
   dehydrateLiveBlocks,
@@ -29,6 +31,7 @@ import {
   hydrateLiveBlocks,
   joinFrontmatter,
   parseFrontmatterMeta,
+  preprocessDisplayMathMarkdown,
   serializeDocToMarkdown,
   splitFrontmatter,
   updateFrontmatterPriority,
@@ -398,5 +401,360 @@ test('serializeDocToMarkdown escapes pipes in table cells exactly once', () => {
   };
   const md = serializeDocToMarkdown(doc);
   assert.ok(md.includes('| A\\|B | `x\\|y` |'), md);
+});
+
+test('preprocessDisplayMathMarkdown and hydrateLiveBlocks preserve inline code and list schema', () => {
+  const raw = [
+    '`$$inline_code$$`',
+    '',
+    '- First:',
+    '',
+    '  $$indented_in_list$$',
+    '',
+    '  Still in list.',
+    '',
+    '$$',
+    '\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}',
+    '$$',
+    '',
+    '```math',
+    '\\sum_{i=1}^n i^2',
+    '```',
+  ].join('\n');
+  const pre = preprocessDisplayMathMarkdown(raw);
+  assert.ok(pre.includes('`$$inline_code$$`'), pre);
+  assert.ok(pre.includes('  $$indented_in_list$$'), pre);
+
+  // Code examples inside blockquoted fences or 4-space indented code blocks stay untouched
+  const codeWithMath = [
+    '> ```python',
+    '> expr = r"$\\alpha_i$"',
+    '> ```',
+    '',
+    '    expr = r"$\\alpha_i$"',
+  ].join('\n');
+  assert.equal(preprocessDisplayMathMarkdown(codeWithMath), codeWithMath);
+  assert.ok(!pre.includes('```maka-math-dollar\nindented_in_list'), pre);
+  assert.ok(
+    pre.includes('```maka-math-dollar\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n```'),
+    pre,
+  );
+
+  const doc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'codeBlock',
+        attrs: { language: 'mermaid' },
+        content: [{ type: 'text', text: 'flowchart LR\n  A --> B' }],
+      },
+      {
+        type: 'paragraph',
+        content: [{ type: 'text', text: '$$x$$', marks: [{ type: 'code' }] }],
+      },
+      {
+        type: 'listItem',
+        content: [{ type: 'paragraph', content: [{ type: 'text', text: '$$x$$' }] }],
+      },
+      {
+        type: 'codeBlock',
+        attrs: { language: 'maka-math-dollar' },
+        content: [{ type: 'text', text: '\\frac{a+b}{c}' }],
+      },
+      {
+        type: 'codeBlock',
+        attrs: { language: 'latex' },
+        content: [{ type: 'text', text: '\\sum_{i=1}^n i^2' }],
+      },
+    ],
+  };
+  const hydrated = hydrateLiveBlocks(doc);
+  assert.deepEqual(
+    hydrated.content.map((n) => n.type),
+    ['makaMermaid', 'paragraph', 'listItem', 'makaMath', 'makaMath'],
+  );
+  assert.equal(hydrated.content[2].content[0].type, 'paragraph');
+  assert.equal(hydrated.content[3].attrs.delimiter, 'dollar');
+  assert.equal(hydrated.content[4].attrs.delimiter, 'fence');
+
+  const md = serializeDocToMarkdown(hydrated);
+  assert.ok(md.includes('$$\n\\frac{a+b}{c}\n$$'), md);
+  assert.ok(md.includes('```math\n\\sum_{i=1}^n i^2\n```'), md);
+});
+
+test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and safe href protocols', () => {
+  const md = [
+    '# Technical Spec',
+    '',
+    '$$ unclosed formula line',
+    '',
+    'Visit [docs](https://example.org/?a=1&b=2) and [bad](javascript:alert(1)).',
+    '',
+    'Energy is $E = mc^2$ and see [[Design]].',
+    '',
+    '$$',
+    '\\int_0^\\infty e^{-x^2} dx = \\frac{\\sqrt{\\pi}}{2}',
+    '$$',
+    '',
+    '```mermaid',
+    'flowchart LR',
+    '  A --> B',
+    '```',
+    '',
+    '```maka-web',
+    '{"url":"javascript:alert(2)","title":"Blocked"}',
+    '```',
+    '',
+    '![diagram](note-asset://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png)',
+    '',
+    '| Col A | Col B |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+  ].join('\n');
+
+  const html = buildNoteExportHtml({
+    markdown: md,
+    assetDataUris: new Map([
+      [
+        'note-asset://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png',
+        'data:image/png;base64,AAAA',
+      ],
+    ]),
+    renderMermaidSvg: () => '<svg class="mock-mermaid"></svg>',
+    renderMathSvg: (tex) => `<svg data-tex="${tex.length}"></svg>`,
+  });
+  assert.ok(html.includes('href="https://example.org/?a=1&amp;b=2"'), html);
+  assert.ok(!html.includes('&amp;amp;'), html);
+  assert.ok(!html.includes('javascript:'), html);
+  assert.ok(html.includes('$$ unclosed formula line'), html);
+
+  // Code fence (including inside blockquote) must not be collected, while callout image IS collected
+  const withCodeAsset = [
+    '```md',
+    '![example](note-asset://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png)',
+    '```',
+    '> ````md',
+    '> ```',
+    '>     ````',
+    '> ![quoted-code](note-asset://cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.png)',
+    '> ```',
+    '> ````',
+    '```maka-callout',
+    '{"tone":"info","text":"See ![callout](note-asset://dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.png)"}',
+    '```',
+    '![real](note-asset://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png)',
+  ].join('\n');
+  assert.deepEqual(extractExportImageAssetUris(withCodeAsset).sort(), [
+    'note-asset://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png',
+    'note-asset://dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.png',
+  ]);
+
+  // Inline TeX escapes ($\{x\}$ and $\alpha_i$) round-trip through CommonMark escaping and export cleanly
+  const inlineMathDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: 'Set $\\{x\\}$, $\\alpha_i$, $a|b$, $x<y$, and $\\|v\\|$ with ' },
+          { type: 'text', text: 'italics', marks: [{ type: 'italic' }] },
+        ],
+      },
+    ],
+  };
+  const serializedInline = serializeDocToMarkdown(inlineMathDoc);
+  // Standard CommonMark unescape restores exact editor text on reopen
+  const cmarkUnescaped = serializedInline.replace(/\\([\\*_`\[\]~<>|])/g, '$1');
+  assert.ok(
+    cmarkUnescaped.includes('Set $\\{x\\}$, $\\alpha_i$, $a|b$, $x<y$, and $\\|v\\|$'),
+    cmarkUnescaped,
+  );
+  const seenTex = [];
+  const inlineHtml = buildNoteExportHtml({
+    markdown: serializedInline,
+    renderMathSvg: (tex) => {
+      seenTex.push(tex);
+      return '<svg class="inline-ok"></svg>';
+    },
+  });
+  assert.deepEqual(seenTex, ['\\{x\\}', '\\alpha_i', 'a|b', 'x<y', '\\|v\\|']);
+
+  // Multiline math fence inside a list item keeps body lines indented to preserve list structure
+  const listMathDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'bulletList',
+        content: [
+          {
+            type: 'listItem',
+            content: [
+              { type: 'paragraph', content: [{ type: 'text', text: 'Derivation:' }] },
+              {
+                type: 'makaMath',
+                attrs: { source: 'x + y\na + b', delimiter: 'fence' },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const listMathMd = serializeDocToMarkdown(listMathDoc);
+  assert.equal(listMathMd, '- Derivation:\n  ```math\n  x + y\n  a + b\n  ```\n');
+  const listMathBlocks = [];
+  const listMathHtml = buildNoteExportHtml({
+    markdown: listMathMd,
+    renderMathSvg: (tex, display) => {
+      if (display) listMathBlocks.push(tex.trim());
+      return '<svg class="list-math-ok"></svg>';
+    },
+  });
+  assert.ok(
+    listMathHtml.includes(
+      '<ul><li>Derivation:<div class="math-block"><svg class="list-math-ok"></svg></div></li></ul>',
+    ),
+    listMathHtml,
+  );
+  assert.deepEqual(listMathBlocks, ['x + y\na + b']);
+
+  // 4-space-indented closing fence inside a 4-backtick fence must NOT terminate the fence in preprocessDisplayMathMarkdown
+  const indentedFenceCode = ['````md', '    ````', '$$x$$', '````'].join('\n');
+  assert.equal(preprocessDisplayMathMarkdown(indentedFenceCode), indentedFenceCode);
+
+  // Two-digit ordered list item uses exact marker-width indent (4 spaces for "10. ") and exports as one <ol start="10">
+  const olMathDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'orderedList',
+        attrs: { start: 10 },
+        content: [
+          {
+            type: 'listItem',
+            content: [
+              { type: 'paragraph', content: [{ type: 'text', text: 'First' }] },
+              { type: 'makaMath', attrs: { source: 'x + y\na + b', delimiter: 'fence' } },
+            ],
+          },
+          {
+            type: 'listItem',
+            content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Next' }] }],
+          },
+        ],
+      },
+    ],
+  };
+  const olMathMd = serializeDocToMarkdown(olMathDoc);
+  assert.equal(olMathMd, '10. First\n    ```math\n    x + y\n    a + b\n    ```\n11. Next\n');
+  const olSeen = [];
+  const olHtml = buildNoteExportHtml({
+    markdown: olMathMd,
+    renderMathSvg: (tex, display) => {
+      if (display) olSeen.push(tex);
+      return '<svg class="ol-math"></svg>';
+    },
+  });
+  assert.deepEqual(olSeen, ['x + y\na + b']);
+  assert.ok(
+    olHtml.includes(
+      '<ol start="10"><li>First<div class="math-block"><svg class="ol-math"></svg></div></li><li>Next</li></ol>',
+    ),
+    olHtml,
+  );
+
+  // Inline matrix ampersands (&) and row breaks (\\) survive serialize -> export symmetrically
+  const matrixDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [{ type: 'text', text: '$\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}$' }],
+      },
+    ],
+  };
+  const matrixSeen = [];
+  buildNoteExportHtml({
+    markdown: serializeDocToMarkdown(matrixDoc),
+    renderMathSvg: (tex) => {
+      matrixSeen.push(tex);
+      return '<svg />';
+    },
+  });
+  assert.deepEqual(matrixSeen, ['\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}']);
+
+  // Default dollar-delimited makaMath inside a list item serializes as a standard math fence so reopen preserves it
+  const listDollarMathDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'bulletList',
+        content: [
+          {
+            type: 'listItem',
+            content: [
+              { type: 'paragraph', content: [{ type: 'text', text: 'First' }] },
+              { type: 'makaMath', attrs: { source: 'E = mc^2', delimiter: 'dollar' } },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  assert.equal(
+    serializeDocToMarkdown(listDollarMathDoc),
+    '- First\n  ```math\n  E = mc^2\n  ```\n',
+  );
+
+  // Blockquote containing a math fence renders the SVG inside <blockquote>
+  const quoteMathDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'blockquote',
+        content: [{ type: 'makaMath', attrs: { source: 'E = mc^2', delimiter: 'dollar' } }],
+      },
+    ],
+  };
+  const quoteMathMd = serializeDocToMarkdown(quoteMathDoc);
+  const quoteMathSeen = [];
+  const quoteMathHtml = buildNoteExportHtml({
+    markdown: quoteMathMd,
+    renderMathSvg: (tex, display) => {
+      if (display) quoteMathSeen.push(tex);
+      return '<svg class="quote-math"></svg>';
+    },
+  });
+  assert.deepEqual(quoteMathSeen, ['E = mc^2']);
+  assert.ok(
+    quoteMathHtml.includes(
+      '<blockquote><div class="math-block"><svg class="quote-math"></svg></div></blockquote>',
+    ),
+    quoteMathHtml,
+  );
+
+  // Deeply nested lists (14 levels) preserve text past the recursion cap without parsing code examples as assets
+  const deepListLines = Array.from(
+    { length: 14 },
+    (_, idx) => `${'  '.repeat(idx)}- Level ${idx + 1}`,
+  );
+  const deepIndent = '  '.repeat(14);
+  deepListLines.push(
+    `${deepIndent}${'```md'}`,
+    `${deepIndent}![deep-example](note-asset://eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.png)`,
+    `${deepIndent}${'```'}`,
+  );
+  const deepListMd = deepListLines.join('\n');
+  const deepHtml = buildNoteExportHtml({ markdown: deepListMd });
+  assert.ok(deepHtml.includes('Level 14'), deepHtml);
+  assert.deepEqual(extractExportImageAssetUris(deepListMd), []);
+  assert.ok(inlineHtml.includes('<em>italics</em>'), inlineHtml);
+
+  assert.ok(html.includes('<h1>Technical Spec</h1>'));
+  assert.ok(html.includes('class="inline-math"'));
+  assert.ok(html.includes('class="math-block"'));
+  assert.ok(html.includes('class="mock-mermaid"'));
+  assert.ok(html.includes('src="data:image/png;base64,AAAA"'));
+  assert.ok(html.includes('<table><thead><tr><th>Col A</th><th>Col B</th></tr></thead>'));
   assert.ok(!md.includes('\\\\|'), md);
 });

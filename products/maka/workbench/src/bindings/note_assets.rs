@@ -431,3 +431,208 @@ pub(super) async fn materialize_note_asset(
 
     Ok(file_url_for_path(&final_path))
 }
+
+fn find_headless_browser() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        for p in [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ] {
+            candidates.push(PathBuf::from(p));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for p in [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/microsoft-edge",
+        ] {
+            candidates.push(PathBuf::from(p));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Some(root) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+                let base = PathBuf::from(root);
+                candidates.push(
+                    base.join("Google")
+                        .join("Chrome")
+                        .join("Application")
+                        .join("chrome.exe"),
+                );
+                candidates.push(
+                    base.join("Microsoft")
+                        .join("Edge")
+                        .join("Application")
+                        .join("msedge.exe"),
+                );
+            }
+        }
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn sweep_stale_export_previews(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(60 * 60))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("html") {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.is_file()
+            && meta.modified().is_ok_and(|m| m < cutoff)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn sanitize_export_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c == '/'
+                || c == '\\'
+                || c == ':'
+                || c == '*'
+                || c == '?'
+                || c == '"'
+                || c == '<'
+                || c == '>'
+                || c == '|'
+                || c.is_control()
+            {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "note".to_owned()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+/// Export a compiled self-contained Note HTML document as either `.html` or `.pdf`
+/// using the native OS Save dialog.
+pub(super) async fn export_note_document(
+    format: String,
+    suggested_title: String,
+    html: String,
+) -> Result<Value, String> {
+    use nsh_core::file_dialog::{FileFilter, SaveDialog};
+
+    let stem = sanitize_export_stem(&suggested_title);
+    let is_pdf = format.eq_ignore_ascii_case("pdf");
+    let ext = if is_pdf { "pdf" } else { "html" };
+    let filter_name = if is_pdf {
+        "PDF Document"
+    } else {
+        "HTML Document"
+    };
+
+    let chosen = nsh_core::element::pick_save_path(
+        SaveDialog::new()
+            .file_name(format!("{stem}.{ext}"))
+            .filter(FileFilter::new(filter_name, [ext])),
+    )
+    .await?;
+
+    let Some(target_path) = chosen else {
+        return Ok(json!({ "saved": false }));
+    };
+
+    if !is_pdf {
+        let out_path = target_path.clone();
+        tokio::task::spawn_blocking(move || {
+            fs::write(&out_path, html.as_bytes()).map_err(|e| format!("Write HTML export: {e}"))
+        })
+        .await
+        .map_err(|_| "HTML export task failed".to_owned())??;
+        return Ok(json!({
+            "saved": true,
+            "path": target_path.to_string_lossy(),
+            "mode": "html",
+        }));
+    }
+
+    let browser = find_headless_browser();
+    let export_dir = cache_dir()?.join("exports");
+    let tmp_html = export_dir.join(format!("maka-export-{}.html", Uuid::now_v7().simple()));
+    let tmp_write = tmp_html.clone();
+    let export_dir_write = export_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        ensure_private_dir(&export_dir_write)?;
+        sweep_stale_export_previews(&export_dir_write);
+        let mut f = create_private_file(&tmp_write)?;
+        f.write_all(html.as_bytes())
+            .map_err(|e| format!("Write temporary HTML: {e}"))
+    })
+    .await
+    .map_err(|_| "Prepare PDF export failed".to_owned())??;
+
+    if let Some(chrome) = browser {
+        let _cleanup = TempFileGuard(Some(tmp_html.clone()));
+        let pdf_arg = format!("--print-to-pdf={}", target_path.to_string_lossy());
+        let url_arg = file_url_for_path(&tmp_html);
+        let status = tokio::process::Command::new(&chrome)
+            .args([
+                "--headless=new",
+                "--disable-gpu",
+                "--no-pdf-header-footer",
+                &pdf_arg,
+                &url_arg,
+            ])
+            .status()
+            .await
+            .map_err(|e| format!("Run headless PDF renderer: {e}"))?;
+        if !status.success() {
+            return Err("PDF rendering failed".into());
+        }
+        return Ok(json!({
+            "saved": true,
+            "path": target_path.to_string_lossy(),
+            "mode": "pdf",
+        }));
+    }
+
+    // Fallback when no headless Chromium/Edge binary is installed: open print-ready HTML in default browser.
+    if let Err(err) = open::that(&tmp_html) {
+        let _ = fs::remove_file(&tmp_html);
+        return Err(format!("Open print preview in browser: {err}"));
+    }
+    Ok(json!({
+        "saved": false,
+        "openedPrintPreview": true,
+        "path": tmp_html.to_string_lossy(),
+        "mode": "browser_print",
+    }))
+}
