@@ -26,5 +26,8 @@ publish.workspace = true
 [lib]
 test = false
 
+[dev-dependencies]
+proptest.workspace = true
+
 [dependencies]
 thiserror.workspace = true
