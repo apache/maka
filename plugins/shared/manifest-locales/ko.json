@@ -29,7 +29,7 @@
   "pkg.maka.agent.skills.displayName": "스킬 저장소",
   "pkg.maka.agent.workspace-computer.description": "세션 승인을 거쳐 선택한 데스크톱과 사용 가능한 브라우저를 관찰하고 제어합니다.",
   "pkg.maka.agent.workspace-computer.displayName": "컴퓨터 제어",
-  "pkg.maka.agent.workspace-decisions-api.description": "JEV 또는 OpenAI Decisions로 구조화된 질문을 평가합니다.",
+  "pkg.maka.agent.workspace-decisions-api.description": "JEV, OpenAI 또는 Gemini Decisions로 구조화된 질문을 평가합니다.",
   "pkg.maka.agent.workspace-decisions-api.displayName": "Decisions API",
   "pkg.maka.agent.workspace-files.description": "허용된 워크스페이스 범위 내에서 파일을 읽고 수정합니다.",
   "pkg.maka.agent.workspace-files.displayName": "워크스페이스 파일",

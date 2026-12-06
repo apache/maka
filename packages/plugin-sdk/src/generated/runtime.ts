@@ -734,7 +734,7 @@ export type Network =
         destinations: Destination[];
       };
     };
-export type DecisionsProtocol = 'jev' | 'openai_decisions';
+export type DecisionsProtocol = 'jev' | 'openai_decisions' | 'gemini_decisions';
 export type DecisionsApiCredentialTarget =
   | {
       kind: 'api_key';

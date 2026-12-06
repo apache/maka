@@ -98736,7 +98736,7 @@ export const contracts: {
               },
               DecisionsProtocol: {
                 type: 'string',
-                enum: ['jev', 'openai_decisions'],
+                enum: ['jev', 'openai_decisions', 'gemini_decisions'],
               },
             },
           },
@@ -99103,7 +99103,7 @@ export const contracts: {
               },
               DecisionsProtocol: {
                 type: 'string',
-                enum: ['jev', 'openai_decisions'],
+                enum: ['jev', 'openai_decisions', 'gemini_decisions'],
               },
             },
           },
@@ -99206,7 +99206,7 @@ export const contracts: {
               },
               DecisionsProtocol: {
                 type: 'string',
-                enum: ['jev', 'openai_decisions'],
+                enum: ['jev', 'openai_decisions', 'gemini_decisions'],
               },
             },
           },
@@ -99277,7 +99277,7 @@ export const contracts: {
               },
               DecisionsProtocol: {
                 type: 'string',
-                enum: ['jev', 'openai_decisions'],
+                enum: ['jev', 'openai_decisions', 'gemini_decisions'],
               },
             },
           },
