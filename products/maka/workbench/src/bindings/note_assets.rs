@@ -431,3 +431,153 @@ pub(super) async fn materialize_note_asset(
 
     Ok(file_url_for_path(&final_path))
 }
+
+fn find_headless_browser() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &[
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    ];
+    #[cfg(target_os = "linux")]
+    let candidates: &[&str] = &[
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/microsoft-edge",
+    ];
+    #[cfg(target_os = "windows")]
+    let candidates: &[&str] = &[
+        r"C:Program FilesGoogleChromeApplicationchrome.exe",
+        r"C:Program Files (x86)GoogleChromeApplicationchrome.exe",
+        r"C:Program Files (x86)MicrosoftEdgeApplicationmsedge.exe",
+        r"C:Program FilesMicrosoftEdgeApplicationmsedge.exe",
+    ];
+    for candidate in candidates {
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn sanitize_export_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c == '/'
+                || c == '\\'
+                || c == ':'
+                || c == '*'
+                || c == '?'
+                || c == '"'
+                || c == '<'
+                || c == '>'
+                || c == '|'
+                || c.is_control()
+            {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "note".to_owned()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+/// Export a compiled self-contained Note HTML document as either `.html` or `.pdf`
+/// using the native OS Save dialog.
+pub(super) async fn export_note_document(
+    format: String,
+    suggested_title: String,
+    html: String,
+) -> Result<Value, String> {
+    use nsh_core::file_dialog::{FileFilter, SaveDialog};
+
+    let stem = sanitize_export_stem(&suggested_title);
+    let is_pdf = format.eq_ignore_ascii_case("pdf");
+    let ext = if is_pdf { "pdf" } else { "html" };
+    let filter_name = if is_pdf {
+        "PDF Document"
+    } else {
+        "HTML Document"
+    };
+
+    let chosen = nsh_core::element::pick_save_path(
+        SaveDialog::new()
+            .file_name(format!("{stem}.{ext}"))
+            .filter(FileFilter::new(filter_name, [ext])),
+    )
+    .await?;
+
+    let Some(target_path) = chosen else {
+        return Ok(json!({ "saved": false }));
+    };
+
+    if !is_pdf {
+        let out_path = target_path.clone();
+        tokio::task::spawn_blocking(move || {
+            fs::write(&out_path, html.as_bytes()).map_err(|e| format!("Write HTML export: {e}"))
+        })
+        .await
+        .map_err(|_| "HTML export task failed".to_owned())??;
+        return Ok(json!({
+            "saved": true,
+            "path": target_path.to_string_lossy(),
+            "mode": "html",
+        }));
+    }
+
+    let browser = find_headless_browser();
+    let tmp_html =
+        std::env::temp_dir().join(format!("maka-export-{}.html", Uuid::now_v7().simple()));
+    let tmp_write = tmp_html.clone();
+    tokio::task::spawn_blocking(move || {
+        fs::write(&tmp_write, html.as_bytes()).map_err(|e| format!("Write temporary HTML: {e}"))
+    })
+    .await
+    .map_err(|_| "Prepare PDF export failed".to_owned())??;
+
+    if let Some(chrome) = browser {
+        let pdf_arg = format!("--print-to-pdf={}", target_path.to_string_lossy());
+        let url_arg = file_url_for_path(&tmp_html);
+        let status = tokio::process::Command::new(&chrome)
+            .args([
+                "--headless=new",
+                "--disable-gpu",
+                "--no-pdf-header-footer",
+                &pdf_arg,
+                &url_arg,
+            ])
+            .status()
+            .await
+            .map_err(|e| format!("Run headless PDF renderer: {e}"))?;
+        let _ = fs::remove_file(&tmp_html);
+        if !status.success() {
+            return Err("PDF rendering failed".into());
+        }
+        return Ok(json!({
+            "saved": true,
+            "path": target_path.to_string_lossy(),
+            "mode": "pdf",
+        }));
+    }
+
+    // Fallback when no headless Chromium/Edge binary is installed: open print-ready HTML in default browser.
+    let _ = open::that(&tmp_html);
+    Ok(json!({
+        "saved": false,
+        "openedPrintPreview": true,
+        "path": tmp_html.to_string_lossy(),
+        "mode": "browser_print",
+    }))
+}

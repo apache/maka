@@ -21,6 +21,7 @@ import {
   cleanup,
   computed,
   effect,
+  importModule,
   keymap,
   platform,
   Scroll,
@@ -81,6 +82,9 @@ import {
   type OutlineHeading,
   type RichDocNode,
 } from './markdownCodec';
+import { toast } from '../../../../products/maka/workbench/app/toastStore';
+import type { diagramSvg as DiagramSvgFn } from '../../../../products/maka/workbench/app/mermaid';
+import { buildNoteExportHtml } from './noteExport';
 import { NotesDocList, NotesFullscreenSidebar } from './NotesSidebar';
 import {
   createNotesDocSession,
@@ -163,6 +167,8 @@ export function NotesStageView(props: {
 
   const switcherOpen = signal(false);
   const linksPopoverOpen = signal(false);
+  const exportMenuOpen = signal(false);
+  const exporting = signal(false);
   const sidebarOpen = signal(true);
   const workspaceDocs = signal<readonly WorkspaceMarkdownFile[]>([]);
   const outline = signal<readonly OutlineHeading[]>([]);
@@ -366,6 +372,22 @@ export function NotesStageView(props: {
         quoteToSession({
           label: `${path}:${startLine}-${endLine}`,
           text: snippet,
+        });
+      },
+    },
+    mermaid: {
+      quoteDiagram(source) {
+        quoteToSession({
+          label: tr('Mermaid Diagram'),
+          text: `\`\`\`mermaid\n${source}\n\`\`\``,
+        });
+      },
+    },
+    math: {
+      quoteFormula(source) {
+        quoteToSession({
+          label: tr('Math Formula'),
+          text: `$$\n${source}\n$$`,
         });
       },
     },
@@ -728,6 +750,127 @@ export function NotesStageView(props: {
       openCollectionItem(match);
     } else {
       void createNewPersonalNote(targetName.trim());
+    }
+  };
+
+  const exportCurrentNote = async (format: 'html' | 'pdf') => {
+    exportMenuOpen.set(false);
+    if (exporting() || !sessionState().doc) return;
+    exporting.set(true);
+    try {
+      const markdown = docSession.serializeCurrentMarkdown();
+      const title = currentTitle();
+      const assetDataUris = new Map<string, string>();
+      const matches = [...markdown.matchAll(NOTE_ASSET_URI_RE)];
+      const uniqueUris = new Set(matches.map((m) => m[0]));
+      await Promise.all(
+        [...uniqueUris].map(async (assetUri) => {
+          if (VIDEO_ASSET_EXT_RE.test(assetUri)) return;
+          const resolved = await store.resolveAssetDataUri(assetUri);
+          if (resolved && resolved.startsWith('data:')) {
+            assetDataUris.set(assetUri, resolved);
+          }
+        }),
+      );
+
+      let renderMermaidSvg: ((src: string) => string | null) | undefined;
+      if (/^(`{3,}|~{3,})\s*mermaid\b/im.test(markdown)) {
+        try {
+          const mod = await importModule<{ diagramSvg: typeof DiagramSvgFn }>('maka-mermaid.js');
+          renderMermaidSvg = (src: string) => {
+            try {
+              const out = mod.diagramSvg(
+                src,
+                {
+                  background: '#ffffff',
+                  text: '#1f2328',
+                  muted: '#57606a',
+                  secondary: '#57606a',
+                  surface: '#f6f8fa',
+                  raised: '#ffffff',
+                  line: '#d0d7de',
+                  accent: '#0969da',
+                  danger: '#cf222e',
+                },
+                760,
+              );
+              return out.svg;
+            } catch {
+              return null;
+            }
+          };
+        } catch {
+          // Export falls back to literal Mermaid code block when diagram chunk is unavailable.
+        }
+      }
+
+      const html = buildNoteExportHtml({
+        markdown,
+        title,
+        assetDataUris,
+        renderMermaidSvg,
+      });
+
+      if (host.exportNoteDocument) {
+        const res = await host.exportNoteDocument(format, title, html);
+        if (!alive) return;
+        if (res.saved) {
+          toast.show({
+            tone: 'info',
+            message:
+              format === 'pdf'
+                ? tr('Exported PDF to {path}', { path: res.path ?? '' })
+                : tr('Exported HTML to {path}', { path: res.path ?? '' }),
+          });
+        } else if (res.openedPrintPreview) {
+          toast.show({
+            tone: 'info',
+            message: tr('Opened print-ready HTML in browser — use Print to save as PDF.'),
+          });
+        }
+      } else if (typeof Blob !== 'undefined') {
+        const g = globalThis as unknown as {
+          document?: {
+            createElement: (tag: string) => { href: string; download: string; click: () => void };
+          };
+          window?: {
+            open: (
+              u: string,
+              t: string,
+            ) => {
+              document: { write: (s: string) => void; close: () => void };
+              focus: () => void;
+              print: () => void;
+            } | null;
+          };
+        };
+        if (format === 'html' && g.document) {
+          const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = g.document.createElement('a');
+          a.href = url;
+          a.download = `${title || 'note'}.html`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          toast.show({ tone: 'info', message: tr('Exported HTML file.') });
+        } else if (g.window) {
+          const popup = g.window.open('', '_blank');
+          if (popup) {
+            popup.document.write(html);
+            popup.document.close();
+            popup.focus();
+            popup.print();
+          }
+        }
+      }
+    } catch (reason) {
+      if (alive) {
+        docSession.setError(
+          reason instanceof Error ? reason.message : tr('Unable to export note.'),
+        );
+      }
+    } finally {
+      if (alive) exporting.set(false);
     }
   };
 
@@ -1355,6 +1498,28 @@ export function NotesStageView(props: {
           <Icon name="squarePen" size={14} color={C.secondary} />
         </Button>
 
+        <If when={sessionState().doc !== null}>
+          <Button
+            accessibilityLabel={tr('Export note')}
+            tooltip={textTooltip(() => tr('Export HTML / PDF'))}
+            onPress={() => {
+              switcherOpen.set(false);
+              linksPopoverOpen.set(false);
+              exportMenuOpen.set(!exportMenuOpen());
+            }}
+            style={{
+              width: 26,
+              height: 26,
+              borderRadius: radius(6),
+              backgroundColor: exportMenuOpen() ? stateLayer('selected') : 'transparent',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="download" size={14} color={C.secondary} />
+          </Button>
+        </If>
+
         <Button
           accessibilityLabel={tr('Quote to Session')}
           tooltip={textTooltip(() => tr('Quote to Session · ⌘L'))}
@@ -1957,6 +2122,55 @@ export function NotesStageView(props: {
                 }
               />
             </Scroll>
+          </View>
+        </If>
+
+        {/* Export HTML / PDF Popover */}
+        <If when={exportMenuOpen()}>
+          <View
+            style={{
+              ...sheetStyle(10),
+              position: 'absolute',
+              top: 8,
+              right: 10,
+              width: 184,
+              padding: 6,
+              gap: 2,
+              zIndex: 22,
+            }}
+          >
+            <Button
+              accessibilityLabel={tr('Export as HTML')}
+              disabled={exporting()}
+              onPress={() => void exportCurrentNote('html')}
+              style={{
+                minHeight: 30,
+                paddingHorizontal: 10,
+                borderRadius: radius(6),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <Icon name="globe" size={13} color={C.secondary} />
+              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Export as HTML')}</Text>
+            </Button>
+            <Button
+              accessibilityLabel={tr('Export as PDF')}
+              disabled={exporting()}
+              onPress={() => void exportCurrentNote('pdf')}
+              style={{
+                minHeight: 30,
+                paddingHorizontal: 10,
+                borderRadius: radius(6),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <Icon name="file" size={13} color={C.secondary} />
+              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Export as PDF')}</Text>
+            </Button>
           </View>
         </If>
 

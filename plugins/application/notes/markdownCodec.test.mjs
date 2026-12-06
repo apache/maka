@@ -19,6 +19,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { renderLatexToSvg } from './ui/latexMath.ts';
+import { buildNoteExportHtml } from './ui/noteExport.ts';
 import {
   computeIncomingDiffHighlights,
   dehydrateLiveBlocks,
@@ -398,5 +400,90 @@ test('serializeDocToMarkdown escapes pipes in table cells exactly once', () => {
   };
   const md = serializeDocToMarkdown(doc);
   assert.ok(md.includes('| A\\|B | `x\\|y` |'), md);
+});
+
+test('hydrateLiveBlocks and dehydrateLiveBlocks round-trip Mermaid and LaTeX math blocks', () => {
+  const doc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'codeBlock',
+        attrs: { language: 'mermaid' },
+        content: [{ type: 'text', text: 'flowchart LR\n  A --> B' }],
+      },
+      {
+        type: 'paragraph',
+        content: [{ type: 'text', text: '$$\\frac{a+b}{c}$$' }],
+      },
+      {
+        type: 'codeBlock',
+        attrs: { language: 'latex' },
+        content: [{ type: 'text', text: '\\sum_{i=1}^n i^2' }],
+      },
+    ],
+  };
+  const hydrated = hydrateLiveBlocks(doc);
+  assert.deepEqual(
+    hydrated.content.map((n) => n.type),
+    ['makaMermaid', 'makaMath', 'makaMath'],
+  );
+  assert.equal(hydrated.content[0].attrs.source, 'flowchart LR\n  A --> B');
+  assert.equal(hydrated.content[1].attrs.source, '\\frac{a+b}{c}');
+  const dehydrated = dehydrateLiveBlocks(hydrated);
+  assert.equal(dehydrated.content[0].attrs.language, 'mermaid');
+  assert.equal(dehydrated.content[1].attrs.language, 'math');
+});
+
+test('renderLatexToSvg renders fractions, roots, Greek symbols, scripts, and matrices', () => {
+  const res = renderLatexToSvg('\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}');
+  assert.ok(res.svg.startsWith('<svg '), res.svg);
+  assert.ok(res.svg.includes('<line '), res.svg);
+  assert.ok(res.svg.includes('<path '), res.svg);
+  assert.ok(res.svg.includes('±'), res.svg);
+  assert.ok(res.width > 40 && res.height > 30);
+
+  const matrix = renderLatexToSvg('\\begin{pmatrix} \\alpha & 0 \\\\ 0 & \\beta \\end{pmatrix}');
+  assert.ok(matrix.svg.includes('α') && matrix.svg.includes('β'), matrix.svg);
+});
+
+test('buildNoteExportHtml compiles Markdown, inline/block math, Mermaid, and embedded assets', () => {
+  const md = [
+    '# Technical Spec',
+    '',
+    'Energy is $E = mc^2$ and see [[Design]].',
+    '',
+    '$$',
+    '\\int_0^\\infty e^{-x^2} dx = \\frac{\\sqrt{\\pi}}{2}',
+    '$$',
+    '',
+    '```mermaid',
+    'flowchart LR',
+    '  A --> B',
+    '```',
+    '',
+    '![diagram](note-asset://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png)',
+    '',
+    '| Col A | Col B |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+  ].join('\n');
+
+  const html = buildNoteExportHtml({
+    markdown: md,
+    assetDataUris: new Map([
+      [
+        'note-asset://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png',
+        'data:image/png;base64,AAAA',
+      ],
+    ]),
+    renderMermaidSvg: () => '<svg class="mock-mermaid"></svg>',
+  });
+
+  assert.ok(html.includes('<h1>Technical Spec</h1>'));
+  assert.ok(html.includes('class="inline-math"'));
+  assert.ok(html.includes('class="math-block"'));
+  assert.ok(html.includes('class="mock-mermaid"'));
+  assert.ok(html.includes('src="data:image/png;base64,AAAA"'));
+  assert.ok(html.includes('<table><thead><tr><th>Col A</th><th>Col B</th></tr></thead>'));
   assert.ok(!md.includes('\\\\|'), md);
 });

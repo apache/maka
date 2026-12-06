@@ -202,6 +202,9 @@ export function createHost(application: UiHost) {
   const hasMaterializeNoteAsset =
     typeof (nativeHost as unknown as { materializeNoteAsset?: unknown }).materializeNoteAsset ===
     'function';
+  const hasExportNoteDocument =
+    typeof (nativeHost as unknown as { exportNoteDocument?: unknown }).exportNoteDocument ===
+    'function';
 
   // Local journal methods serialize these actual Rust DTOs. Their receipt business
   // values remain unknown and continue through the application's existing guards.
@@ -225,6 +228,23 @@ export function createHost(application: UiHost) {
               materializeNoteAsset(assetId: string): Promise<string>;
             }
           ).materializeNoteAsset(assetId)
+      : undefined,
+    exportNoteDocument: hasExportNoteDocument
+      ? (format: 'html' | 'pdf', suggestedTitle: string, html: string) =>
+          (
+            nativeHost as unknown as {
+              exportNoteDocument(
+                format: 'html' | 'pdf',
+                suggestedTitle: string,
+                html: string,
+              ): Promise<{
+                saved: boolean;
+                path?: string;
+                openedPrintPreview?: boolean;
+                mode?: string;
+              }>;
+            }
+          ).exportNoteDocument(format, suggestedTitle, html)
       : undefined,
     markdownSource,
     revealWorkspaceFile: (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>

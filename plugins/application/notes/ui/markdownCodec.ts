@@ -58,6 +58,7 @@ export interface CodeRefBlockData {
 
 export interface CanvasStroke {
   color: string;
+  width?: number;
   points: [number, number][];
 }
 
@@ -438,7 +439,34 @@ export function hydrateLiveBlocks(doc: RichDocNode): RichDocNode {
           };
         }
       }
+
+      if (lang === 'mermaid') {
+        return {
+          type: 'makaMermaid',
+          attrs: { source: raw },
+        };
+      }
+
+      if (lang === 'math' || lang === 'latex') {
+        return {
+          type: 'makaMath',
+          attrs: { source: raw },
+        };
+      }
     }
+
+    // Hydrate standard display-math paragraphs ($$ ... $$) into live Math blocks.
+    if (node.type === 'paragraph') {
+      const rawText = nodeText(node).trim();
+      const displayMatch = rawText.match(/^\$\$([\s\S]+?)\$\$$/);
+      if (displayMatch && displayMatch[1]!.trim().length > 0) {
+        return {
+          type: 'makaMath',
+          attrs: { source: displayMatch[1]!.trim() },
+        };
+      }
+    }
+
     if (Array.isArray(node.content)) {
       return { ...node, content: hydrateLiveBlocks(node).content };
     }
@@ -527,6 +555,22 @@ export function dehydrateLiveBlocks(doc: RichDocNode): RichDocNode {
         type: 'codeBlock',
         attrs: { language: 'maka-web' },
         content: [{ type: 'text', text: JSON.stringify(payload) }],
+      };
+    }
+
+    if (node.type === 'makaMermaid') {
+      return {
+        type: 'codeBlock',
+        attrs: { language: 'mermaid' },
+        content: [{ type: 'text', text: String(node.attrs?.source ?? '') }],
+      };
+    }
+
+    if (node.type === 'makaMath') {
+      return {
+        type: 'codeBlock',
+        attrs: { language: 'math' },
+        content: [{ type: 'text', text: String(node.attrs?.source ?? '') }],
       };
     }
 
@@ -773,6 +817,12 @@ function serializeBlock(node: RichDocNode, indent = ''): string {
     }
     case 'table':
       return serializeTable(node);
+    case 'makaMath': {
+      const tex = String(node.attrs?.source ?? '').trim();
+      return `${indent}$$
+${tex}
+${indent}$$`;
+    }
     default:
       return (node.content ?? []).map((child) => serializeBlock(child, indent)).join('\n\n');
   }
