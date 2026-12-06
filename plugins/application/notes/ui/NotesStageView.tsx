@@ -1028,9 +1028,11 @@ export function NotesStageView(props: {
     const needsList =
       switcherOpen() || linksPopoverOpen() || stageProps.fullscreen() || wikiQuery() !== null;
     if (!sid || !needsList) return;
-    void listWorkspaceMarkdownFiles(host, sid).then((files) => {
-      if (alive) workspaceDocs.set(files);
-    });
+    void listWorkspaceMarkdownFiles(host, sid)
+      .then((files) => {
+        if (alive) workspaceDocs.set(files);
+      })
+      .catch(() => undefined);
   });
 
   cleanup(

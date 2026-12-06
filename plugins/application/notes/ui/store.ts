@@ -181,6 +181,7 @@ export function createPersonalNotesStore(host: Host) {
           if (event.kind === 'deleted') {
             contentCache.delete(event.id);
           } else if (event.kind === 'moved') {
+            activeVault.migratePersonalId(event.fromId, event.toId);
             const prev = contentCache.get(event.fromId);
             contentCache.delete(event.fromId);
             if (prev && prev.revision === event.revision) {
@@ -638,7 +639,7 @@ function titleFromMarkdownPath(label: string): string {
  * directory depth or file count). Titles derive instantaneously from filenames
  * so large monorepos index in milliseconds without opening every file.
  */
-const SKIPPED_WORKSPACE_DIRS = new Set(['.git', 'node_modules', 'target', 'dist', 'build']);
+const SKIPPED_WORKSPACE_DIRS = new Set(['.git']);
 const WORKSPACE_WALK_CONCURRENCY = 6;
 const WORKSPACE_META_CONCURRENCY = 8;
 
@@ -669,9 +670,8 @@ async function listDirectoryAll(
 function shouldDescendWorkspaceDir(label: string): boolean {
   const leaf = label.split(/[\\/]/).at(-1) ?? label;
   if (!leaf) return false;
-  if (SKIPPED_WORKSPACE_DIRS.has(leaf)) return false;
-  if (leaf.startsWith('.') && leaf !== '.maka') return false;
-  return true;
+  // Defer gitignore/exclusion filtering to Host's fileCandidates stream; only guard .git.
+  return !SKIPPED_WORKSPACE_DIRS.has(leaf);
 }
 
 async function scanWorkspaceMarkdownFiles(
@@ -759,16 +759,19 @@ export async function listWorkspaceMarkdownFiles(
   } else if (entry?.inflight) {
     files = await entry.inflight;
   } else {
-    const inflight = scanWorkspaceMarkdownFiles(host, sessionId);
+    const inflight = scanWorkspaceMarkdownFiles(host, sessionId).then(
+      (scanned) => {
+        workspaceMarkdownCache.set(sessionId, { fetchedAt: Date.now(), files: scanned });
+        return scanned;
+      },
+      (err) => {
+        workspaceMarkdownCache.delete(sessionId);
+        throw err;
+      },
+    );
     entry = { fetchedAt: now, files: entry?.files ?? [], inflight };
     workspaceMarkdownCache.set(sessionId, entry);
-    try {
-      files = await inflight;
-      workspaceMarkdownCache.set(sessionId, { fetchedAt: Date.now(), files });
-    } catch {
-      workspaceMarkdownCache.delete(sessionId);
-      files = [];
-    }
+    files = await inflight;
   }
 
   const q = query.trim().toLowerCase();

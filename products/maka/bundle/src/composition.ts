@@ -586,7 +586,7 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
         'create',
         'edit',
         'patch',
-        'move',
+        'moveNote',
         'createFolder',
         'deleteFolder',
         'delete',

@@ -69,6 +69,7 @@ export interface DraftVault {
   getTab(tabKey: string): RememberedTabEntry | undefined;
   setTab(tabKey: string, entry: RememberedTabEntry): void;
   deleteTab(tabKey: string): void;
+  migratePersonalId(fromId: string, toId: string): void;
   mergeInto(other: DraftVault): void;
 }
 
@@ -140,6 +141,23 @@ export function createDraftVault(): DraftVault {
     rememberedTabs.delete(tabKey);
   };
 
+  const migratePersonalId = (fromId: string, toId: string): void => {
+    if (fromId === toId) return;
+    const oldKey = docKeyOf({ kind: 'personal', id: fromId });
+    const newTarget: DocTarget = { kind: 'personal', id: toId };
+    const newKey = docKeyOf(newTarget);
+    const existing = drafts.get(oldKey);
+    if (existing) {
+      save(newKey, existing);
+      clear(oldKey);
+    }
+    for (const [tabKey, entry] of rememberedTabs) {
+      if (entry.target.kind === 'personal' && entry.target.id === fromId) {
+        rememberedTabs.set(tabKey, { ...entry, target: newTarget });
+      }
+    }
+  };
+
   const mergeInto = (other: DraftVault): void => {
     for (const [key, floor] of discardedThrough) {
       other.clear(key, floor);
@@ -169,6 +187,7 @@ export function createDraftVault(): DraftVault {
     getTab,
     setTab,
     deleteTab,
+    migratePersonalId,
     mergeInto,
   };
 }
@@ -771,31 +790,31 @@ export function createNotesDocSession(options: {
 
   const handlePersonalWatchMoved = (fromId: string, toId: string, revision: string) => {
     if (fromId === toId) return;
-    const oldKey = docKeyOf({ kind: 'personal', id: fromId });
     const newTarget: DocTarget = { kind: 'personal', id: toId };
     const newKey = docKeyOf(newTarget);
-    const vault = backend.vault();
-    const existingDraft = vault.get(oldKey);
-    if (existingDraft) {
-      vault.save(newKey, existingDraft);
-      vault.clear(oldKey);
-    }
+    backend.vault().migratePersonalId(fromId, toId);
     if (!alive) return;
-    let changed = false;
     if (opening?.target?.kind === 'personal' && opening.target.id === fromId) {
-      opening = { ...opening, target: newTarget };
-      changed = true;
+      opening = null;
+      void openPersonal(toId);
+      return;
     }
     const doc = current;
-    if (doc && doc.target.kind === 'personal' && doc.target.id === fromId) {
-      doc.target = newTarget;
-      doc.docKey = newKey;
-      if (doc.save.kind === 'clean' || revision === doc.version) {
-        doc.version = revision;
-      }
-      changed = true;
+    if (!doc || doc.target.kind !== 'personal' || doc.target.id !== fromId) return;
+    doc.target = newTarget;
+    doc.docKey = newKey;
+    if (doc.error === t('Note no longer exists on Host.')) {
+      doc.error = null;
     }
-    if (changed) emit();
+    if (doc.save.kind === 'dirty') {
+      scheduleSave();
+    }
+    emit();
+    // Never advance doc.version without reading the moved body; if a patch preceded
+    // the move, fetch the new revision from toId so clean-reload or conflict runs.
+    if (revision !== doc.version) {
+      handlePersonalWatchChanged(toId, revision);
+    }
   };
 
   const handlePersonalWatchDeleted = (id: string) => {
