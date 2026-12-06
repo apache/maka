@@ -156,7 +156,7 @@ function renderInlineMarkdown(
       // Unescape CommonMark punctuation escapes written by serializeDocToMarkdown
       // (while leaving raw TeX escapes like \alpha or \{ intact).
       const rawTex = match[11] ?? '';
-      const tex = rawTex.replace(/\\([\\*_`\[\]~])/g, '$1');
+      const tex = rawTex.replace(/\\([\\*_`\[\]~<>|])/g, '$1');
       const svg = renderMathSvg?.(tex, false) ?? null;
       if (svg) {
         out += `<span class="inline-math">${svg}</span>`;
@@ -255,13 +255,14 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
     }
 
     // Fenced code blocks & live blocks
-    const fence = line.match(/^(`{3,}|~{3,})\s*([^\s]*)/);
+    const fence = line.match(/^ {0,3}(`{3,}|~{3,})\s*([^\s]*)/);
     if (fence) {
       const marker = fence[1]!;
       const lang = (fence[2] ?? '').trim().toLowerCase();
+      const closeRe = new RegExp(`^ {0,3}${marker[0]!}{${marker.length},}[ \\t]*$`);
       const codeLines: string[] = [];
       i += 1;
-      while (i < lines.length && !lines[i]!.trim().startsWith(marker[0]!.repeat(marker.length))) {
+      while (i < lines.length && !closeRe.test(lines[i]!)) {
         codeLines.push(lines[i]!);
         i += 1;
       }
@@ -385,11 +386,10 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
       let quoteFence: { ch: string; len: number } | null = null;
       const renderedQuoteLines: string[] = [];
       for (const ql of qLines) {
-        const trimmed = ql.trim();
         if (quoteFence) {
           renderedQuoteLines.push(`<code>${escHtml(ql)}</code>`);
-          const closeRe = new RegExp(`^${quoteFence.ch}{${quoteFence.len},}\\s*$`);
-          if (closeRe.test(trimmed)) quoteFence = null;
+          const closeRe = new RegExp(`^ {0,3}${quoteFence.ch}{${quoteFence.len},}[ \\t]*$`);
+          if (closeRe.test(ql)) quoteFence = null;
         } else {
           const open = ql.match(/^ {0,3}(`{3,}|~{3,})/);
           if (open) {

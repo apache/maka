@@ -840,11 +840,18 @@ function serializeBlock(node: RichDocNode, indent = ''): string {
     case 'codeBlock': {
       const lang = String(node.attrs?.language ?? '').trim();
       const raw = nodeText(node);
+      const indentLines = (text: string): string =>
+        indent.length === 0
+          ? text
+          : text
+              .split('\n')
+              .map((line) => (line.length > 0 ? `${indent}${line}` : ''))
+              .join('\n');
       if (lang === 'maka-math-dollar') {
-        return `${indent}$$\n${raw.trim()}\n${indent}$$`;
+        return `${indent}$$\n${indentLines(raw.trim())}\n${indent}$$`;
       }
       const fence = raw.includes('```') ? '````' : '```';
-      return `${indent}${fence}${lang}\n${raw}\n${indent}${fence}`;
+      return `${indent}${fence}${lang}\n${indentLines(raw)}\n${indent}${fence}`;
     }
     case 'blockquote': {
       const inner = (node.content ?? []).map((child) => serializeBlock(child)).join('\n\n');

@@ -535,6 +535,7 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
     '```',
     '> ````md',
     '> ```',
+    '>     ````',
     '> ![quoted-code](note-asset://cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.png)',
     '> ```',
     '> ````',
@@ -555,7 +556,7 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
       {
         type: 'paragraph',
         content: [
-          { type: 'text', text: 'Set $\\{x\\}$ and $\\alpha_i$ with ' },
+          { type: 'text', text: 'Set $\\{x\\}$, $\\alpha_i$, $a|b$, $x<y$, and $\\|v\\|$ with ' },
           { type: 'text', text: 'italics', marks: [{ type: 'italic' }] },
         ],
       },
@@ -563,8 +564,11 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
   };
   const serializedInline = serializeDocToMarkdown(inlineMathDoc);
   // Standard CommonMark unescape restores exact editor text on reopen
-  const cmarkUnescaped = serializedInline.replace(/\\([\\*_`\[\]~])/g, '$1');
-  assert.ok(cmarkUnescaped.includes('Set $\\{x\\}$ and $\\alpha_i$'), cmarkUnescaped);
+  const cmarkUnescaped = serializedInline.replace(/\\([\\*_`\[\]~<>|])/g, '$1');
+  assert.ok(
+    cmarkUnescaped.includes('Set $\\{x\\}$, $\\alpha_i$, $a|b$, $x<y$, and $\\|v\\|$'),
+    cmarkUnescaped,
+  );
   const seenTex = [];
   const inlineHtml = buildNoteExportHtml({
     markdown: serializedInline,
@@ -573,7 +577,41 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
       return '<svg class="inline-ok"></svg>';
     },
   });
-  assert.deepEqual(seenTex, ['\\{x\\}', '\\alpha_i']);
+  assert.deepEqual(seenTex, ['\\{x\\}', '\\alpha_i', 'a|b', 'x<y', '\\|v\\|']);
+
+  // Multiline math fence inside a list item keeps body lines indented to preserve list structure
+  const listMathDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'bulletList',
+        content: [
+          {
+            type: 'listItem',
+            content: [
+              { type: 'paragraph', content: [{ type: 'text', text: 'Derivation:' }] },
+              {
+                type: 'makaMath',
+                attrs: { source: 'x + y\na + b', delimiter: 'fence' },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const listMathMd = serializeDocToMarkdown(listMathDoc);
+  assert.equal(listMathMd, '- Derivation:\n  ```math\n  x + y\n  a + b\n  ```\n');
+  const listMathBlocks = [];
+  const listMathHtml = buildNoteExportHtml({
+    markdown: listMathMd,
+    renderMathSvg: (tex, display) => {
+      if (display) listMathBlocks.push(tex.trim());
+      return '<svg class="list-math-ok"></svg>';
+    },
+  });
+  assert.ok(listMathHtml.includes('list-math-ok'), listMathHtml);
+  assert.equal(listMathBlocks.length, 1);
   assert.ok(inlineHtml.includes('<em>italics</em>'), inlineHtml);
 
   assert.ok(html.includes('<h1>Technical Spec</h1>'));
