@@ -412,32 +412,11 @@ export function preprocessDisplayMathMarkdown(markdown: string): string {
       }
     }
 
-    out.push(escapeInlineMathForCommonMark(line));
+    out.push(line);
     i += 1;
   }
 
   return out.join('\n');
-}
-
-/**
- * Protect inline `$...$` TeX spans outside backtick code spans so GFM/CommonMark
- * parsing does not consume TeX backslashes (e.g. `\{`, `\alpha`) or `_`/`*`/`~`.
- */
-function escapeInlineMathForCommonMark(line: string): string {
-  if (!line.includes('$')) return line;
-  const parts = line.split(/(`+[^`]*`+)/g);
-  return parts
-    .map((part) => {
-      if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) return part;
-      return part.replace(
-        /(?<!\\)(\$\$?)([^\s$\r\n](?:[^$\r\n]*?[^\s$\r\n])?)\1/g,
-        (_full, delim: string, tex: string) => {
-          const protectedTex = tex.replace(/[\\*_~\[\]<>]/g, (ch) => `\\${ch}`);
-          return `${delim}${protectedTex}${delim}`;
-        },
-      );
-    })
-    .join('');
 }
 
 export function hydrateLiveBlocks(doc: RichDocNode): RichDocNode {
@@ -705,9 +684,7 @@ function normalizeSpanMarks(
   return { isCode, spans };
 }
 
-// Preserve [[WikiLinks]] and $inline math$ verbatim so TeX backslashes/subscripts are not mangled.
-const WIKILINK_TOKEN_RE =
-  /\[\[[^\[\]\r\n]+\]\]|(?<!\\)\$(?!\$)[^\s$\r\n](?:[^$\r\n]*?[^\s$\r\n])?\$/g;
+const WIKILINK_TOKEN_RE = /\[\[[^\[\]\r\n]+\]\]/g;
 
 /**
  * Escapes literal Markdown syntax characters matching nsh-base's markdown writer

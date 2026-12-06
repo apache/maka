@@ -153,7 +153,10 @@ function renderInlineMarkdown(
       const label = target.split('|').at(-1)?.trim() ?? target;
       out += `<span class="wikilink">${escHtml(label)}</span>`;
     } else if (match[10]) {
-      const tex = match[11] ?? '';
+      // Unescape CommonMark punctuation escapes written by serializeDocToMarkdown
+      // (while leaving raw TeX escapes like \alpha or \{ intact).
+      const rawTex = match[11] ?? '';
+      const tex = rawTex.replace(/\\([\\*_`\[\]~])/g, '$1');
       const svg = renderMathSvg?.(tex, false) ?? null;
       if (svg) {
         out += `<span class="inline-math">${svg}</span>`;
@@ -377,19 +380,27 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
         qLines.push(lines[i]!.replace(/^\s*>\s?/, ''));
         i += 1;
       }
-      // Filter out fenced code blocks inside blockquotes so code examples do not emit images.
-      let inQuoteFence = false;
+      // Track matching fence char/length inside blockquotes so 4-backtick outer fences
+      // containing 3-backtick examples stay inside code and do not emit example images.
+      let quoteFence: { ch: string; len: number } | null = null;
       const renderedQuoteLines: string[] = [];
       for (const ql of qLines) {
-        if (/^ {0,3}(`{3,}|~{3,})/.test(ql)) {
-          inQuoteFence = !inQuoteFence;
+        const trimmed = ql.trim();
+        if (quoteFence) {
           renderedQuoteLines.push(`<code>${escHtml(ql)}</code>`);
-        } else if (inQuoteFence) {
-          renderedQuoteLines.push(`<code>${escHtml(ql)}</code>`);
+          const closeRe = new RegExp(`^${quoteFence.ch}{${quoteFence.len},}\\s*$`);
+          if (closeRe.test(trimmed)) quoteFence = null;
         } else {
-          renderedQuoteLines.push(
-            renderInlineMarkdown(ql, assets, options.renderMathSvg, options.onImageAssetUri),
-          );
+          const open = ql.match(/^ {0,3}(`{3,}|~{3,})/);
+          if (open) {
+            const marker = open[1]!;
+            quoteFence = { ch: marker[0]!, len: marker.length };
+            renderedQuoteLines.push(`<code>${escHtml(ql)}</code>`);
+          } else {
+            renderedQuoteLines.push(
+              renderInlineMarkdown(ql, assets, options.renderMathSvg, options.onImageAssetUri),
+            );
+          }
         }
       }
       htmlParts.push(`<blockquote>${renderedQuoteLines.join('<br />')}</blockquote>`);

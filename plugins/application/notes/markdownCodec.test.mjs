@@ -423,8 +423,17 @@ test('preprocessDisplayMathMarkdown and hydrateLiveBlocks preserve inline code a
   ].join('\n');
   const pre = preprocessDisplayMathMarkdown(raw);
   assert.ok(pre.includes('`$$inline_code$$`'), pre);
-  assert.ok(pre.includes('  $$indented\\_in\\_list$$'), pre);
-  assert.ok(pre.replace(/\\([\\*_~\[\]<>])/g, '$1').includes('  $$indented_in_list$$'), pre);
+  assert.ok(pre.includes('  $$indented_in_list$$'), pre);
+
+  // Code examples inside blockquoted fences or 4-space indented code blocks stay untouched
+  const codeWithMath = [
+    '> ```python',
+    '> expr = r"$\\alpha_i$"',
+    '> ```',
+    '',
+    '    expr = r"$\\alpha_i$"',
+  ].join('\n');
+  assert.equal(preprocessDisplayMathMarkdown(codeWithMath), codeWithMath);
   assert.ok(!pre.includes('```maka-math-dollar\nindented_in_list'), pre);
   assert.ok(
     pre.includes('```maka-math-dollar\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n```'),
@@ -524,9 +533,11 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
     '```md',
     '![example](note-asset://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png)',
     '```',
-    '> ```md',
+    '> ````md',
+    '> ```',
     '> ![quoted-code](note-asset://cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.png)',
     '> ```',
+    '> ````',
     '```maka-callout',
     '{"tone":"info","text":"See ![callout](note-asset://dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.png)"}',
     '```',
@@ -537,31 +548,23 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
     'note-asset://dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.png',
   ]);
 
-  // Inline TeX escapes (e.g. $\{x\}$) survive save -> preprocessDisplayMathMarkdown -> CommonMark unescape -> re-save
-  const rawSetMath = 'Set $\\{x\\}$ and $\\alpha_i$ with `$\\{code\\}$`';
-  const preInline = preprocessDisplayMathMarkdown(rawSetMath);
-  assert.ok(preInline.includes('$\\\\{x\\\\}$'), preInline);
-  assert.ok(preInline.includes('`$\\{code\\}$`'), preInline);
-  // Simulate CommonMark backslash unescaping on the preprocessed paragraph text
-  const afterCmark = preInline.replace(/\\([\\*_~\[\]<>])/g, '$1');
-  assert.equal(afterCmark, rawSetMath);
-
-  // Inline math survives serializeDocToMarkdown -> buildNoteExportHtml without backslash/underscore escaping
+  // Inline TeX escapes ($\{x\}$ and $\alpha_i$) round-trip through CommonMark escaping and export cleanly
   const inlineMathDoc = {
     type: 'doc',
     content: [
       {
         type: 'paragraph',
         content: [
-          { type: 'text', text: 'Formula ' },
-          { type: 'text', text: '$\\alpha_i$ and ' },
+          { type: 'text', text: 'Set $\\{x\\}$ and $\\alpha_i$ with ' },
           { type: 'text', text: 'italics', marks: [{ type: 'italic' }] },
         ],
       },
     ],
   };
   const serializedInline = serializeDocToMarkdown(inlineMathDoc);
-  assert.ok(serializedInline.includes('$\\alpha_i$'), serializedInline);
+  // Standard CommonMark unescape restores exact editor text on reopen
+  const cmarkUnescaped = serializedInline.replace(/\\([\\*_`\[\]~])/g, '$1');
+  assert.ok(cmarkUnescaped.includes('Set $\\{x\\}$ and $\\alpha_i$'), cmarkUnescaped);
   const seenTex = [];
   const inlineHtml = buildNoteExportHtml({
     markdown: serializedInline,
@@ -570,7 +573,7 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
       return '<svg class="inline-ok"></svg>';
     },
   });
-  assert.deepEqual(seenTex, ['\\alpha_i']);
+  assert.deepEqual(seenTex, ['\\{x\\}', '\\alpha_i']);
   assert.ok(inlineHtml.includes('<em>italics</em>'), inlineHtml);
 
   assert.ok(html.includes('<h1>Technical Spec</h1>'));
