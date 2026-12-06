@@ -29,7 +29,7 @@
   "pkg.maka.agent.skills.displayName": "Armazenamento de habilidades",
   "pkg.maka.agent.workspace-computer.description": "Observe e controle a área de trabalho selecionada e navegadores disponíveis com aprovação da sessão.",
   "pkg.maka.agent.workspace-computer.displayName": "Controle do computador",
-  "pkg.maka.agent.workspace-decisions-api.description": "Avalie perguntas estruturadas com JEV ou OpenAI Decisions.",
+  "pkg.maka.agent.workspace-decisions-api.description": "Avalie perguntas estruturadas com JEV, OpenAI ou Gemini Decisions.",
   "pkg.maka.agent.workspace-decisions-api.displayName": "API Decisions",
   "pkg.maka.agent.workspace-files.description": "Leia e modifique arquivos dentro do acesso concedido ao workspace.",
   "pkg.maka.agent.workspace-files.displayName": "Arquivos do workspace",
