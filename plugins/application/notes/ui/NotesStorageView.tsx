@@ -490,7 +490,7 @@ export function NotesStorageView(props: {
                               }}
                             >
                               <If when={checked()}>
-                                <Icon name="check" size={12} color={C.surface} />
+                                <Icon name="check" size={12} color={C.onAccent} />
                               </If>
                             </Button>
                             <Icon name={assetIcon(asset().mimeType)} size={16} color={C.muted} />

@@ -56,6 +56,7 @@ import {
   layered,
   lineWidth,
   menuDetailTextStyle,
+  menuLabelStyle,
   menuRowStyle,
   PILL,
   quietActiveStyle,
@@ -638,7 +639,11 @@ export function SettingsSelect(props: {
           minWidth: 200,
           maxHeight: Math.min(360, Math.max(0, windowSize().height - 16)),
         }}
-        groupStyle={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 4 }}
+        renderGroup={(group) => (
+          <Text style={[menuLabelStyle(), { numberOfLines: 1, textOverflow: 'ellipsis' }]}>
+            {group.title}
+          </Text>
+        )}
         style={{ flexShrink: 1, minWidth: 0, maxWidth: '60%' }}
         trigger={
           <View

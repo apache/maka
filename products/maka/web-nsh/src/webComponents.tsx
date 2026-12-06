@@ -40,7 +40,7 @@ import { preserveLineEndings } from './lib/contentDigest';
 import { randomUuid } from './lib/webRpc';
 import { pickBrowserFiles, type PickedBrowserFile } from './webBridge';
 
-import { Button } from '../../workbench/app/ui';
+import { Button, C } from '../../workbench/app/ui';
 
 const MAX_COMPOSER_HEIGHT = 176;
 
@@ -453,7 +453,7 @@ export function AttachmentPicker(props: {
           justifyContent: 'center',
         }}
       >
-        <Text style={[{ fontSize: 13 }, props.textStyle]}>
+        <Text style={[{ fontSize: 13, color: C.secondary }, props.textStyle]}>
           {busy()
             ? (props.uploadingLabel ?? 'Uploading…')
             : (props.uploadLabel ?? props.label ?? '+')}
@@ -544,7 +544,9 @@ export function MarkdownFileEditor(props: {
 export function TerminalGrid(props: { text?: string; style?: StyleProp<ViewStyle> }) {
   return (
     <Scroll style={[{ flex: 1, minHeight: 0 }, props.style]}>
-      <Text style={{ fontFamily: 'monospace', fontSize: 12 }}>{props.text ?? ''}</Text>
+      <Text style={{ fontFamily: 'monospace', fontSize: 12, color: C.text }}>
+        {props.text ?? ''}
+      </Text>
     </Scroll>
   );
 }
