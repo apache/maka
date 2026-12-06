@@ -219,12 +219,6 @@ export function NotesStageView(props: {
       scope: 'personal',
       title: note.title,
       subtitle: tr('Personal note'),
-      meta: {
-        title: note.title,
-        status: note.status,
-        tags: note.tags,
-        priority: note.priority,
-      },
       links: note.links,
       personalId: note.id,
     }));
@@ -233,7 +227,6 @@ export function NotesStageView(props: {
       scope: 'workspace',
       title: file.title,
       subtitle: file.label,
-      meta: file.meta,
       links: file.links,
       workspacePath: file.path,
       workspaceLabel: file.label,
@@ -292,7 +285,7 @@ export function NotesStageView(props: {
       .slice(0, 8)
       .map((item) => ({ title: item.title, subtitle: item.subtitle }));
     if (raw && !matches.some((m) => m.title.toLowerCase() === q)) {
-      return [...matches, { title: raw, subtitle: tr('Create new note'), isNew: true }];
+      return [...matches, { title: raw, subtitle: tr('Insert link'), isNew: true }];
     }
     return matches;
   });
@@ -548,7 +541,15 @@ export function NotesStageView(props: {
             return { kind: 'text', text: view.rows.originalText(), version: view.version };
           }
           if (view.kind === 'absent') return { kind: 'absent' };
-          return { kind: 'unsupported', label: view.kind };
+          const label =
+            view.kind === 'binary'
+              ? tr('binary file')
+              : view.kind === 'image'
+                ? tr('image file')
+                : view.kind === 'changed'
+                  ? tr('file changed while reading')
+                  : tr('unsupported file');
+          return { kind: 'unsupported', label };
         } finally {
           await sub.close().catch(() => undefined);
         }
@@ -1531,7 +1532,6 @@ export function NotesStageView(props: {
                 scope: 'workspace',
                 title: file.title,
                 subtitle: file.label,
-                meta: file.meta,
                 links: file.links,
                 workspacePath: file.path,
                 workspaceLabel: file.label,
@@ -1825,8 +1825,8 @@ export function NotesStageView(props: {
                     if (entry.status === 'tooLarge') {
                       docSession.setError(
                         entry.name
-                          ? `${entry.name} is too large to drop directly.`
-                          : 'Dropped file is too large.',
+                          ? tr('{name} is too large to drop directly.', { name: entry.name })
+                          : tr('Dropped file is too large.'),
                       );
                       continue;
                     }
@@ -1843,7 +1843,7 @@ export function NotesStageView(props: {
                           docSession.setError(
                             reason instanceof Error
                               ? reason.message
-                              : 'Unable to read dropped file.',
+                              : tr('Unable to read dropped file.'),
                           );
                         }
                       }
@@ -1942,7 +1942,6 @@ export function NotesStageView(props: {
                     scope: 'workspace',
                     title: file.title,
                     subtitle: file.label,
-                    meta: file.meta,
                     links: file.links,
                     workspacePath: file.path,
                     workspaceLabel: file.label,

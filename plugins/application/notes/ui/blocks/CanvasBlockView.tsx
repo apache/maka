@@ -95,7 +95,7 @@ export function CanvasBlockView(props: RichNodeViewProps) {
       ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('Drag to sketch', size.width / 2, size.height / 2);
+      ctx.fillText(tr('Drag to sketch'), size.width / 2, size.height / 2);
       return;
     }
     for (const stroke of all) {

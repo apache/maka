@@ -80,7 +80,7 @@ export function WebEmbedBlockView(props: RichNodeViewProps) {
               }}
             >
               <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
-                Embed
+                {tr('Embed')}
               </Text>
             </Button>
             <Button

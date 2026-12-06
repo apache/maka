@@ -58,7 +58,6 @@ export interface CollectionDocSummary {
   scope: 'personal' | 'workspace';
   title: string;
   subtitle: string;
-  meta: NoteFrontmatterMeta;
   links: string[];
   personalId?: string;
   workspacePath?: WorkspacePath;
@@ -488,20 +487,14 @@ export async function listWorkspaceMarkdownFiles(
   host: Host,
   sessionId: string,
   query = '',
-  options?: { force?: boolean },
 ): Promise<WorkspaceMarkdownFile[]> {
   const now = Date.now();
   let entry = workspaceMarkdownCache.get(sessionId);
   let files: WorkspaceMarkdownFile[];
 
-  if (
-    entry &&
-    !options?.force &&
-    now - entry.fetchedAt < WORKSPACE_CACHE_TTL_MS &&
-    !entry.inflight
-  ) {
+  if (entry && now - entry.fetchedAt < WORKSPACE_CACHE_TTL_MS && !entry.inflight) {
     files = entry.files;
-  } else if (entry?.inflight && !options?.force) {
+  } else if (entry?.inflight) {
     files = await entry.inflight;
   } else {
     const inflight = scanWorkspaceMarkdownFiles(host, sessionId);
