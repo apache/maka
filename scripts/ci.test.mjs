@@ -314,7 +314,12 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     root: {
       packages,
       workspace_members: packages.map((pkg) => pkg.id),
-      resolve: { nodes: packages.map((pkg) => ({ id: pkg.id, deps: [] })) },
+      resolve: {
+        nodes: packages.map((pkg) => ({
+          id: pkg.id,
+          deps: pkg.id === 'maka-cli' ? [{ pkg: 'maka-agent-native' }] : [],
+        })),
+      },
     },
   };
   for (const path of [
@@ -357,7 +362,6 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     for (const pkg of [
       'maka-process',
       'maka-cli',
-      'maka-agent-native',
       'maka-settings-native',
       'maka-host-runtime',
       'maka-sandbox',
