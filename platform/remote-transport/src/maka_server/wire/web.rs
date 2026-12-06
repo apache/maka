@@ -128,5 +128,6 @@ pub struct WebAsset {
     pub path: &'static str,
     pub content_type: &'static str,
     pub bytes: &'static [u8],
+    pub gzipped: bool,
     pub immutable: bool,
 }
