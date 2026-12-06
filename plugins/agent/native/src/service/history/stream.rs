@@ -25,7 +25,8 @@ use maka_agent_facts::model::prompt_source::source::{
     json::{self, JsonKind, JsonValue},
 };
 use maka_agent_state::session_history::tool_result_source::{
-    ToolProjectionSource, ToolResultFields, ToolResultReader, ToolResultSource,
+    OperationOutcomeDisplay, ToolProjectionSource, ToolResultFields, ToolResultReader,
+    ToolResultSource,
 };
 use std::{io, sync::Arc};
 use tokio_util::sync::CancellationToken;
@@ -194,6 +195,25 @@ pub(super) async fn result_value(
         .value(budget.clone())
         .await
         .map_err(|error| error.to_string())
+}
+
+async fn operation_outcome_source(
+    data: &data::DataSource,
+    run: RunId,
+    reply: &maka_agent_facts::operation::RecordedOperationReply,
+    stop: &CancellationToken,
+    budget: &Arc<dyn SourceBudget>,
+) -> Result<FieldSource, String> {
+    match data::tool_reader(data, run, stop)
+        .operation_outcome_display(reply, budget.clone())
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        OperationOutcomeDisplay::Json(source) => selected_json(source, None, budget).await,
+        OperationOutcomeDisplay::Text(bytes) => {
+            Ok(FieldSource::new(wire::SourceFormat::Text, bytes))
+        }
+    }
 }
 
 async fn selected_json(
@@ -609,6 +629,13 @@ async fn field_source(
 ) -> Result<FieldSource, String> {
     use maka_agent_state::session_history::source_tree::SourceItem;
     match (field, item, data) {
+        (
+            projection::Field::Receipt(reply) | projection::Field::CellChildReceipt { reply, .. },
+            SourceItem::Canonical(item),
+            _,
+        ) if display => {
+            operation_outcome_source(data, item.recorded.run, reply, stop, budget).await
+        }
         (projection::Field::Receipt(reply), SourceItem::Canonical(item), _) => {
             let receipt = data::tool_reader(data, item.recorded.run, stop)
                 .operation_reply(reply, budget.clone())

@@ -159,6 +159,43 @@ impl Query for Header {
     }
 }
 
+fn decode_fact_entry(
+    c: &Connection,
+    snapshot: &Snapshot,
+    raw: &str,
+) -> Result<HistoryItem, StoreError> {
+    let Entry::Fact {
+        run,
+        sequence,
+        admission_sequence,
+        revision,
+        step,
+        attempt,
+        id,
+        body,
+        ..
+    } = serde_json::from_str(raw)?
+    else {
+        return Err(invalid("snapshot fact index has another entry kind"));
+    };
+    let recorded: RecordedFact = decode_registered(c, snapshot.id, &body, Some(run))?;
+    if recorded.run != run
+        || recorded.id != id
+        || recorded.revision != revision
+        || recorded.schema_version != SCHEMA_VERSION
+    {
+        return Err(invalid(
+            "snapshot original fact identity differs from its index",
+        ));
+    }
+    Ok(HistoryItem {
+        sequence,
+        admission_sequence,
+        scope: HistoryScope { step, attempt },
+        recorded,
+    })
+}
+
 fn records(
     c: &Connection,
     snapshot: &Snapshot,
@@ -194,36 +231,7 @@ fn records(
     let more = raw.len() > size as usize;
     let mut items = Vec::with_capacity(size as usize);
     for raw in raw.into_iter().take(size as usize) {
-        let Entry::Fact {
-            run,
-            sequence,
-            admission_sequence,
-            revision,
-            step,
-            attempt,
-            id,
-            body,
-            ..
-        } = serde_json::from_str(&raw)?
-        else {
-            return Err(invalid("snapshot fact index has another entry kind"));
-        };
-        let recorded: RecordedFact = decode(c, snapshot, &body, Some(run))?;
-        if recorded.run != run
-            || recorded.id != id
-            || recorded.revision != revision
-            || recorded.schema_version != SCHEMA_VERSION
-        {
-            return Err(invalid(
-                "snapshot original fact identity differs from its index",
-            ));
-        }
-        items.push(HistoryItem {
-            sequence,
-            admission_sequence,
-            scope: HistoryScope { step, attempt },
-            recorded,
-        });
+        items.push(decode_fact_entry(c, snapshot, &raw)?);
     }
     let next = if more {
         items.last().map(|item| {
@@ -978,6 +986,38 @@ impl<'c> TransactionSnapshot<'c> {
     }
 }
 
+pub(super) struct Items(pub Snapshot, pub Vec<u64>);
+impl Query for Items {
+    type Output = std::collections::BTreeMap<u64, HistoryItem>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        authorize(c, &self.0)?;
+        let mut seqs: Vec<i64> = self
+            .1
+            .into_iter()
+            .filter(|&seq| seq > 0)
+            .map(bind_u64)
+            .collect::<Result<_, _>>()?;
+        seqs.sort_unstable();
+        seqs.dedup();
+        if seqs.is_empty() {
+            return Ok(Default::default());
+        }
+        let encoded = serde_json::to_string(&seqs)?;
+        let raw: Vec<String> = c
+            .prepare_cached(
+                "SELECT e.entry_json FROM json_each(?2) s CROSS JOIN agent_history_snapshot_entries e INDEXED BY agent_history_snapshot_fact ON e.snapshot=?1 AND e.kind='fact' AND e.sequence=s.value",
+            )?
+            .query_map(params![self.0.id.to_string(), encoded], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut out = std::collections::BTreeMap::new();
+        for entry in raw {
+            let item = decode_fact_entry(c, &self.0, &entry)?;
+            out.insert(item.sequence, item);
+        }
+        Ok(out)
+    }
+}
+
 pub(super) struct Item(pub Snapshot, pub u64);
 impl Query for Item {
     type Output = Option<HistoryItem>;
@@ -1194,6 +1234,52 @@ impl Query for ToolPositions {
                 },
             )
             .collect()
+    }
+}
+
+pub(super) struct ToolPositionsBatch(pub Snapshot, pub Vec<String>, pub u64);
+impl Query for ToolPositionsBatch {
+    type Output = std::collections::BTreeMap<
+        String,
+        Vec<maka_agent_facts::history_snapshot::SnapshotPosition>,
+    >;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let manifest = Header(self.0.clone()).execute(c)?;
+        let Origin::Canonical { cut } = manifest.origin else {
+            return Ok(Default::default());
+        };
+        let mut ids = self.1;
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let encoded = serde_json::to_string(&ids)?;
+        let rows: Vec<(String, String, u64, u64, String, u64, bool)> = c
+            .prepare_cached(
+                "SELECT ids.value,p.run,p.major,p.admission_sequence,p.fact,p.minor,p.internal FROM json_each(?2) ids CROSS JOIN agent_history_snapshot_entries e INDEXED BY agent_history_snapshot_tool_source ON e.snapshot=?1 AND e.kind='fact' AND json_extract(e.entry_json,'$.tool_use_id')=ids.value CROSS JOIN agent_history_snapshot_positions p ON p.snapshot=e.snapshot AND p.kind='canonical' AND p.major=e.sequence WHERE p.admission_sequence>?3 AND p.major<=?4",
+            )?
+            .query_map(
+                params![
+                    self.0.id.to_string(),
+                    encoded,
+                    bind_u64(self.2)?,
+                    bind_u64(cut.through_sequence)?
+                ],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        read_u64(r, 2)?,
+                        read_u64(r, 3)?,
+                        r.get(4)?,
+                        read_u64(r, 5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )?
+            .collect::<Result<_, _>>()?;
+        super::super::group_canonical_tool_positions(rows)
     }
 }
 

@@ -249,6 +249,56 @@ impl Query for LiveToolPositions {
     }
 }
 
+pub(super) struct LiveToolPositionsBatch(
+    pub(super) HistoryNamespace,
+    pub(super) HistoryCut,
+    pub(super) Vec<String>,
+    pub(super) u64,
+);
+impl Query for LiveToolPositionsBatch {
+    type Output = std::collections::BTreeMap<String, Vec<SnapshotPosition>>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        crate::recall::checked_source_cut(c, &self.0.owner, &self.1)?;
+        let mut ids = self.2;
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let Some(namespace_id) =
+            crate::namespace::find_owner_id(c, &self.0.owner, &self.0.session)?
+        else {
+            return Ok(Default::default());
+        };
+        let encoded = serde_json::to_string(&ids)?;
+        let rows: Vec<(String, String, u64, u64, String, u64, bool)> = c
+            .prepare_cached(
+                "SELECT h.tool_use_id,d.run,d.sequence,h.admission_sequence,h.fact_id,d.ordinal,d.internal FROM json_each(?2) ids CROSS JOIN agent_session_history h INDEXED BY agent_session_history_tool ON h.namespace_id=?1 AND h.tool_use_id=ids.value CROSS JOIN agent_recall_messages d ON d.namespace_id=h.namespace_id AND d.sequence=h.sequence WHERE h.sequence<=?3 AND h.admission_sequence>?4",
+            )?
+            .query_map(
+                params![
+                    namespace_id,
+                    encoded,
+                    sql::bind_u64(self.1.through_sequence)?,
+                    sql::bind_u64(self.3)?
+                ],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        sql::read_u64(r, 2)?,
+                        sql::read_u64(r, 3)?,
+                        r.get(4)?,
+                        sql::read_u64(r, 5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )?
+            .collect::<Result<_, _>>()?;
+        super::super::group_canonical_tool_positions(rows)
+    }
+}
+
 pub(super) struct EventExists(
     pub(super) HistoryNamespace,
     pub(super) HistoryCut,

@@ -29,7 +29,7 @@ use maka_agent_facts::{
     history_snapshot::{ImportedMessage, SnapshotId, SnapshotPosition},
 };
 pub(crate) use queries::TRANSCRIPT_CELL_SQL;
-use queries::{Latest, LivePositions, LiveToolPositions, RequestAt};
+use queries::{Latest, LivePositions, LiveToolPositions, LiveToolPositionsBatch, RequestAt};
 use rusqlite::{OptionalExtension, params};
 use snapshot::{Snapshot, SnapshotSources, Source};
 
@@ -330,6 +330,30 @@ impl SourceTree {
                 })
             }
         }
+    }
+    pub async fn segment_tool_positions_batch(
+        &self,
+        path: &[RunId],
+        snapshot: Option<SnapshotId>,
+        tool_use_ids: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<QualifiedRow>>, StoreError> {
+        let section = &self.segments[self.section(path, snapshot)?];
+        if tool_use_ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let grouped = section
+            .source
+            .tool_positions_batch(tool_use_ids, section.after_admission)
+            .await?;
+        let mut out = std::collections::BTreeMap::new();
+        for (id, rows) in grouped {
+            let mut qualified = Vec::with_capacity(rows.len());
+            for row in rows {
+                qualified.push(qualify(section, &row)?);
+            }
+            out.insert(id, qualified);
+        }
+        Ok(out)
     }
     pub async fn tool_positions(
         &self,

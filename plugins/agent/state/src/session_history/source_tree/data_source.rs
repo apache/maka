@@ -286,6 +286,26 @@ impl HistoryDataSource {
             }
         }
     }
+    pub(super) async fn tool_positions_batch(
+        &self,
+        ids: Vec<String>,
+        min_admission: u64,
+    ) -> Result<std::collections::BTreeMap<String, Vec<SnapshotPosition>>, StoreError> {
+        match self {
+            Self::Snapshot(source) => source.tool_positions_batch(ids, min_admission).await,
+            Self::Live { history, cut } => {
+                history
+                    .data
+                    .query(LiveToolPositionsBatch(
+                        history.namespace.clone(),
+                        cut.clone(),
+                        ids,
+                        min_admission,
+                    ))
+                    .await
+            }
+        }
+    }
     pub(super) async fn tool_positions(
         &self,
         id: &str,

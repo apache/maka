@@ -474,6 +474,12 @@ async fn tree_window(
                 anchor.position = first.clone();
                 resolved_anchor = Some(first);
             } else if selected.row.visible
+                && let Some(winner) =
+                    source::superseded_tool_result(tree, &selected, &mut cache, stop).await?
+            {
+                anchor.position = winner.clone();
+                resolved_anchor = Some(winner);
+            } else if selected.row.visible
                 && matches!(
                     &selected.item,
                     SourceItem::Canonical(item)
@@ -490,10 +496,16 @@ async fn tree_window(
             } else if !selected.row.visible {
                 reverse = true;
             }
-        } else if matches!(&position, Position::RowEnd { .. } | Position::Event { .. })
-            && !selected.row.visible
-        {
-            reverse = true;
+        } else if matches!(&position, Position::Event { .. } | Position::RowEnd { .. }) {
+            if !selected.row.visible {
+                reverse = true;
+            } else if let Some(winner) =
+                source::superseded_tool_result(tree, &selected, &mut cache, stop).await?
+                && (!matches!(&position, Position::RowEnd { .. })
+                    || source::is_later_position(&winner, &anchor.position))
+            {
+                anchor.position = winner;
+            }
         }
         if view == wire::HistoryView::Chat
             && matches!(&position, Position::After { .. })
@@ -1118,6 +1130,9 @@ pub(crate) async fn readable_context_into(
             advanced = true;
             let selected = source::selected(&tree, &qualified.address, &mut cache, stop).await?;
             if matches!(&selected.item, SourceItem::Canonical(item) if matches!(item.recorded.fact, Fact::Cell { .. }))
+                || source::superseded_tool_result(&tree, &selected, &mut cache, stop)
+                    .await?
+                    .is_some()
             {
                 continue;
             }
