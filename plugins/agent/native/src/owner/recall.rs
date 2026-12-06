@@ -423,6 +423,74 @@ enum Input {
     More(search::More),
 }
 impl Recall {
+    pub(super) async fn invoke_background(
+        self: &Arc<Self>,
+        name: &str,
+        input: Value,
+        cancellation: CancellationToken,
+    ) -> Result<Value, ToolError> {
+        if !self.enabled {
+            return Err(failed("Recall access is disabled"));
+        }
+        if cancellation.is_cancelled() || self.stop.is_cancelled() {
+            return Err(failed("Recall cancelled"));
+        }
+        let parsed = match name {
+            "Recall" => {
+                let value: search::ToolQuery =
+                    serde_json::from_value(input).map_err(|e| failed(e.to_string()))?;
+                let (query, before, after) =
+                    value.into_parts().map_err(|e| failed(e.to_string()))?;
+                Input::Search {
+                    query,
+                    before,
+                    after,
+                }
+            }
+            "RecallMore" => {
+                let value: search::More =
+                    serde_json::from_value(input).map_err(|e| failed(e.to_string()))?;
+                value.validate().map_err(|e| failed(e.to_string()))?;
+                Input::More(value)
+            }
+            _ => return Err(failed(format!("unsupported Recall tool: {name}"))),
+        };
+        let request = self
+            .services
+            .request(maka_capabilities::call::Identity::Native, cancellation)
+            .map_err(failed)?;
+        let call = request.scope();
+        let result = async {
+            self.check(call).await?;
+            let found = match parsed {
+                Input::Search {
+                    query,
+                    before,
+                    after,
+                } => self.search_result(call, &query, before, after).await?,
+                Input::More(more) => self.more_result(call, more).await?,
+            };
+            self.check(call).await?;
+            let stop = call.cancellation.child_token();
+            let _guard = stop.clone().drop_guard();
+            self.worker(call, async move {
+                tokio::task::spawn_blocking(move || {
+                    let found = preview::tool_passages(found, &stop).map_err(failed)?;
+                    serde_json::to_value(found).map_err(failed)
+                })
+                .await
+                .map_err(failed)?
+            })
+            .await
+        }
+        .await;
+        request
+            .finish()
+            .await
+            .map_err(ToolError::CleanupUnconfirmed)?;
+        result
+    }
+
     pub(super) async fn prepare_native(
         self: &Arc<Self>,
         name: String,

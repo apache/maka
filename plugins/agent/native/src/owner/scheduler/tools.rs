@@ -85,9 +85,9 @@ impl Scheduler {
                 description: concat!(
                     "Manage this conversation's automations. Creation activates the rule immediately. When it triggers, intentBody is sent to the agent as the message body. ",
                     "For a model connection, the default is steering. Choose followup to wait for the next turn, or agent_run for a new conversation. To wake this conversation later, create an automation with the message you want to receive, then end the current turn. For external agents, the trigger starts a new turn in the same conversation. ",
-                    "Use a time schedule or a sandboxed Deno script. Scripts run JavaScript or TypeScript in the conversation workspace, support npm:, jsr:, and node: imports, and default to 60-second checks. ",
-                    "Print true, false, or JSON.stringify({trigger, dedupeKey, summary, data, state}) on the last non-empty stdout line. Only the boolean trigger is required in an object. Boolean checks fire on the first true and rearm on false. A true keyed check fires when its key differs from the last fired key, even across false checks. Summary and data accompany the message. ",
-                    "Read previous JSON state from MAKA_AUTOMATION_STATE. Omit state to keep it or return null to clear it. Preview with mode test_script, source and optional state (executes once without saving a task). ",
+                    "Use a time schedule or a Code Mode script. Scripts run async JavaScript with the conversation's sandboxed tools (tools.Read, tools.Write, tools.Edit, tools.ApplyPatch, tools.Shell, tools.WebFetch, tools.SessionList, tools.SessionRead, tools.Recall, tools.RecallMore, and permitted tools.mcp__* listed in ALL_TOOLS) and default to 60-second checks. ",
+                    "Return true, false, or {trigger, dedupeKey, summary, data, state}. Only the boolean trigger is required in an object. Boolean checks fire on the first true and rearm on false. A true keyed check fires when its key differs from the last fired key, even across false checks. Summary and data accompany the message. Use text(...) for diagnostic output. ",
+                    "Read previous JSON state with load(\"state\"). Update it via the returned state field or store(\"state\", value); omit state to keep it or pass null to clear it. Preview with mode test_script, source and optional state (executes once without saving a task). ",
                     "A new discovery plan waits for user approval. While handling an approved discovery's report, the Bot can schedule a one-time follow-up using the same tool profile and authority. Set workerTools when requesting a specific profile. Check approved in the result. If false, ask the user to approve the plan in Proactive Discovery. Keep successful background scheduling confirmations internal and share material findings separately. Only the user can resume a discovery plan they paused. ",
                     "Times are Unix milliseconds and timezone is an IANA name. List returns tasks and revisions.",
                 ).into(),
@@ -303,7 +303,7 @@ impl Owner {
     }
 
     async fn scheduled_tool(
-        &self,
+        self: &Arc<Self>,
         input: Input,
         context: ToolCallContext,
         cancellation: CancellationToken,
@@ -665,7 +665,7 @@ mod tests {
 
         assert!(
             serde_json::from_value::<ToolRequest<Input>>(json!({
-                "request": { "mode": "test_script", "source": "console.log(true)" }
+                "request": { "mode": "test_script", "source": "return true" }
             }))
             .is_ok()
         );

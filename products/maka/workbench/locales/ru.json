@@ -2604,7 +2604,7 @@
   "Scheduled start": "Время начала",
   "Scope": "Область действия",
   "Screen & System Audio Recording": "Запись экрана и системного аудио",
-  "Script check guidance": "Выполняйте JavaScript или TypeScript во встроенной среде Deno в Maka. Выведите true или false в последней строке. Срабатывает, когда результат меняется на true.",
+  "Script check guidance": "Выполняйте асинхронный JavaScript в Code Mode с инструментами диалога. Верните true, false или объект результата. Срабатывает, когда результат меняется на true.",
   "Script condition": "Условие скрипта",
   "Script finished without text output": "Скрипт завершился без текстового вывода",
   "Script interrupted": "Скрипт прерван",

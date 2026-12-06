@@ -144,6 +144,34 @@ impl ToolSuccess {
         self.operation_binding_confirmed
     }
 
+    pub fn into_json(self) -> Result<Value, String> {
+        let output = match self.value {
+            ToolSuccessValue::Output(output)
+            | ToolSuccessValue::Projected { output, .. }
+            | ToolSuccessValue::Content { output, .. } => output,
+            ToolSuccessValue::Image { .. } => {
+                return Err("image tool output requires a durable conversation Run".into());
+            }
+        };
+        match output {
+            ToolOutput::Json(value) => Ok(value),
+            ToolOutput::Mcp(result) => {
+                serde_json::to_value(result).map_err(|error| error.to_string())
+            }
+            ToolOutput::Operation(reply) => {
+                serde_json::to_value(reply).map_err(|error| error.to_string())
+            }
+            ToolOutput::Image(image) => {
+                serde_json::to_value(image).map_err(|error| error.to_string())
+            }
+            ToolOutput::Text(text) => Ok(Value::String(text)),
+            ToolOutput::Model(model) => {
+                serde_json::to_value(model).map_err(|error| error.to_string())
+            }
+            ToolOutput::Cell(cell) => serde_json::to_value(cell).map_err(|error| error.to_string()),
+        }
+    }
+
     /// The executor owns authorization and image-header/dimension validation.
     /// Core normalizes the MIME before accepting pending media.
     pub fn image(

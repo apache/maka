@@ -2074,10 +2074,14 @@ async fn produce_capsule(
         let script = call(&client, "agent", "schedule", json!({"kind":"create","input":{
             "timezone":"UTC","misfire":"skip","task":{"title":"Compat script cursor","intentBody":"Report a match",
                 "schedule":{"kind":"script","everySeconds":1,"startAt":0,
-                    "source":format!(r#"const prior = Deno.env.get("MAKA_AUTOMATION_STATE");
-                        if (prior === undefined) console.log(JSON.stringify({{trigger:false,state:await Deno.readTextFile("compat-script-seed")}}));
-                        else if (JSON.parse(prior) === "{nonce}") console.log(false);
-                        else throw Error("Wrong persisted script cursor");"#)},
+                    "source":format!(r#"const prior = load("state");
+                        if (prior === undefined) {{
+                            const file = await tools.Read({{ path: "compat-script-seed" }});
+                            if (file.kind !== "completed") throw Error(file.message);
+                            return {{ trigger: false, state: file.value.content }};
+                        }}
+                        if (prior === "{nonce}") return false;
+                        throw Error("Wrong persisted script cursor");"#)},
                 "effect":{"kind":"session","target":{"sessionId":primary_session_id,
                     "workspace":session["workspace"],"permissions":session["permissions"],
                     "binding":session["binding"],"boundaryRevision":session["boundaryRevision"]},
@@ -2687,7 +2691,29 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
 
         // Stage 2: Exhaustive read/deserialization sweep across every persisted domain.
         if let Some(id) = &manifest.script_task_id {
-            wait_successful_script_check(&client, id).await;
+            let sealed_with_codemode = manifest
+                .migrations
+                .values()
+                .any(|versions| versions.contains(&79));
+            if sealed_with_codemode {
+                wait_successful_script_check(&client, id).await;
+            } else {
+                let detail = call(
+                    &client,
+                    "agent",
+                    "scheduleDetail",
+                    json!({ "taskId": id }),
+                    Attachments::new(),
+                )
+                .await;
+                assert_eq!(detail["task"]["status"], "paused", "{detail}");
+                assert!(
+                    detail["task"]["lastError"]
+                        .as_str()
+                        .is_some_and(|msg| msg.contains("Code Mode")),
+                    "legacy Deno script task should be paused with upgrade notice: {detail}"
+                );
+            }
         }
         let catalog = call(
             &client,

@@ -2604,7 +2604,7 @@
   "Scheduled start": "開始時刻",
   "Scope": "スコープ",
   "Screen & System Audio Recording": "画面収録とシステムオーディオ録音",
-  "Script check guidance": "Maka 組み込みの Deno ランタイムで JavaScript または TypeScript を実行します。最後の行に true または false を出力してください。結果が true に変わるとトリガーされます。",
+  "Script check guidance": "Code Mode で会話ツールを使って非同期 JavaScript を実行します。true、false、またはトリガー結果オブジェクトを返してください。結果が true に変わるとトリガーされます。",
   "Script condition": "スクリプト条件",
   "Script finished without text output": "スクリプトはテキスト出力なしで終了しました",
   "Script interrupted": "スクリプトが中断されました",

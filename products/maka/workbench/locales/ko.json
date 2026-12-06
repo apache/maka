@@ -2604,7 +2604,7 @@
   "Scheduled start": "시작 시간",
   "Scope": "범위",
   "Screen & System Audio Recording": "화면 및 시스템 오디오 기록",
-  "Script check guidance": "Maka의 내장 Deno 런타임으로 JavaScript 또는 TypeScript를 실행합니다. 마지막 줄에 true 또는 false를 출력하세요. 결과가 true로 바뀔 때 트리거됩니다.",
+  "Script check guidance": "Code Mode에서 대화 도구를 사용해 비동기 JavaScript를 실행합니다. true, false 또는 트리거 결과 객체를 반환하세요. 결과가 true로 바뀔 때 트리거됩니다.",
   "Script condition": "스크립트 조건",
   "Script finished without text output": "텍스트 출력 없이 스크립트가 종료되었습니다",
   "Script interrupted": "스크립트가 중단되었습니다",

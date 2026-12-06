@@ -20,6 +20,7 @@
 //! Task timing owns durable plans; Agent remains the only execution owner.
 mod dispatch;
 pub(in crate::owner) use dispatch::Retry;
+mod automation_tools;
 mod repository;
 mod scripts;
 mod tools;
@@ -657,7 +658,7 @@ impl Owner {
         }
     }
     pub async fn test_schedule_script(
-        &self,
+        self: &Arc<Self>,
         input: ScheduleScriptTest,
         scope: &maka_capabilities::call::Scope,
     ) -> Result<ScheduleScriptTestResult, String> {

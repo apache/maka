@@ -2604,7 +2604,7 @@
   "Scheduled start": "開始時間",
   "Scope": "範圍",
   "Screen & System Audio Recording": "螢幕與系統錄音",
-  "Script check guidance": "使用 Maka 內嵌的 Deno 執行 JavaScript 或 TypeScript。最後一行輸出 true 或 false，結果變為 true 時觸發。",
+  "Script check guidance": "在 Code Mode 中執行非同步 JavaScript，可呼叫對話工具。回傳 true、false 或觸發結果物件，結果變為 true 時觸發。",
   "Script condition": "指令碼條件",
   "Script finished without text output": "腳本已結束，沒有文字輸出",
   "Script interrupted": "腳本已中斷",

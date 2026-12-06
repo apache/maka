@@ -2604,7 +2604,7 @@
   "Scheduled start": "Start time",
   "Scope": "Scope",
   "Screen & System Audio Recording": "Screen & System Audio Recording",
-  "Script check guidance": "Run JavaScript or TypeScript with Maka’s embedded Deno runtime. Print true or false on the last line. Triggers when the result changes to true.",
+  "Script check guidance": "Run async JavaScript in Code Mode with conversation tools. Return true, false, or a trigger result object. Triggers when the result changes to true.",
   "Script condition": "Script condition",
   "Script finished without text output": "Script finished without text output",
   "Script interrupted": "Script interrupted",

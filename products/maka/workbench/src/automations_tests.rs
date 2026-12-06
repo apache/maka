@@ -128,7 +128,7 @@ fn automations_workspace_renders_master_detail_triggers_run_now_clears_finished_
 
     // Script test uses dedicated mutation control('testScheduleScript') and invalidates stale output when source changes.
     app.press("role:tab[Script condition]").unwrap();
-    app.type_text("label:Script condition", "console.log(true);")
+    app.type_text("label:Script condition", "return true;")
         .unwrap();
     app.press("role:button[Test script]").unwrap();
     app.wait_for("text:control:testScheduleScript:session-release")
