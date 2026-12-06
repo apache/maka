@@ -2604,7 +2604,7 @@
   "Scheduled start": "Hora de inicio",
   "Scope": "Alcance",
   "Screen & System Audio Recording": "Grabación de pantalla y audio del sistema",
-  "Script check guidance": "Ejecuta JavaScript o TypeScript con el entorno Deno integrado en Maka. Imprime true o false en la última línea. Se activa cuando el resultado cambia a true.",
+  "Script check guidance": "Ejecuta JavaScript asíncrono en Code Mode con las herramientas de la conversación. Devuelve true, false o un objeto de resultado. Se activa cuando el resultado cambia a true.",
   "Script condition": "Condición de script",
   "Script finished without text output": "El script finalizó sin salida de texto",
   "Script interrupted": "Script interrumpido",

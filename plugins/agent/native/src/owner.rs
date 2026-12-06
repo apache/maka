@@ -227,7 +227,7 @@ fn cap_permissions(
     }
 }
 
-fn intersect_tools(
+pub(super) fn intersect_tools(
     requested: Option<Vec<String>>,
     ceiling: Option<Vec<String>>,
 ) -> Option<Vec<String>> {

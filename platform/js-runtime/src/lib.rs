@@ -17,7 +17,6 @@
  * under the License.
  */
 
-pub mod automation;
 mod bridge;
 mod embedded;
 mod evaluate;

@@ -1461,7 +1461,7 @@ async fn scheduler_dry_run_rejects_oversize_state_without_saving_a_task() {
         turn,
         "ScheduledTask",
         json!({"request":{"mode":"test_script",
-        "source":"console.log(true)", "state":"x".repeat(65_535)}}),
+        "source":"return true", "state":"x".repeat(65_535)}}),
     );
     let (turn, body) = next(&mut server).await;
     let preview = output(&body);
@@ -1971,7 +1971,7 @@ async fn schedules_read_grant_cannot_run_test_schedule_script_and_mutation_enfor
         .test_schedule_script(
             maka_agent_api::contract::ScheduleScriptTest {
                 session_id: f.bot.clone(),
-                source: "console.log(true);".into(),
+                source: "return true;".into(),
                 task_id: None,
             },
             &agent_scope,

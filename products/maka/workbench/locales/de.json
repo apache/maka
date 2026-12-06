@@ -2604,7 +2604,7 @@
   "Scheduled start": "Startzeit",
   "Scope": "Geltungsbereich",
   "Screen & System Audio Recording": "Bildschirm- & Systemaudioaufnahme",
-  "Script check guidance": "Führen Sie JavaScript oder TypeScript mit der integrierten Deno-Laufzeit von Maka aus. Geben Sie true oder false in der letzten Zeile aus. Löst aus, wenn das Ergebnis zu true wechselt.",
+  "Script check guidance": "Führen Sie asynchrones JavaScript im Code Mode mit Unterhaltungstools aus. Geben Sie true, false oder ein Trigger-Ergebnisobjekt zurück. Löst aus, wenn das Ergebnis zu true wechselt.",
   "Script condition": "Skriptbedingung",
   "Script finished without text output": "Skript endete ohne Textausgabe",
   "Script interrupted": "Skript unterbrochen",
