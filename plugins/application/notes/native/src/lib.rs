@@ -171,9 +171,27 @@ fn drop_uploads_off_thread(uploads: Vec<Arc<Mutex<ActiveUpload>>>) {
 
 impl Drop for ActiveUpload {
     fn drop(&mut self) {
-        self.file.take();
-        if !self.committed {
-            let _ = fs::remove_file(&self.tmp_path);
+        let file = self.file.take();
+        let unlink_path = (!self.committed).then(|| std::mem::take(&mut self.tmp_path));
+        if file.is_none() && unlink_path.is_none() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                drop(file);
+                if let Some(path) = unlink_path
+                    && !path.as_os_str().is_empty()
+                {
+                    let _ = fs::remove_file(path);
+                }
+            });
+        } else {
+            drop(file);
+            if let Some(path) = unlink_path
+                && !path.as_os_str().is_empty()
+            {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
@@ -603,7 +621,9 @@ impl NotesStore {
                     entry
                         .try_lock()
                         .ok()
-                        .filter(|u| now.saturating_duration_since(u.last_activity) >= UPLOAD_IDLE_TTL)
+                        .filter(|u| {
+                            now.saturating_duration_since(u.last_activity) >= UPLOAD_IDLE_TTL
+                        })
                         .map(|_| id.clone())
                 })
                 .collect();
@@ -777,11 +797,26 @@ impl NotesStore {
                 .map_err(|_| "notes_uploads_lock_poisoned".to_owned())?;
             guard.remove(upload_id)
         };
-        let aborted = removed.is_some();
-        if let Some(entry) = removed {
-            let _ = tokio::task::spawn_blocking(move || drop(entry)).await;
-        }
-        Ok(AbortAssetUploadOutput { aborted })
+        let Some(entry) = removed else {
+            return Ok(AbortAssetUploadOutput { aborted: false });
+        };
+        let (file, unlink_path) = {
+            let mut guard = entry.lock().await;
+            let file = guard.file.take();
+            let path = (!guard.committed).then(|| std::mem::take(&mut guard.tmp_path));
+            guard.committed = true;
+            (file, path)
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(file);
+            if let Some(path) = unlink_path
+                && !path.as_os_str().is_empty()
+            {
+                let _ = fs::remove_file(path);
+            }
+        })
+        .await;
+        Ok(AbortAssetUploadOutput { aborted: true })
     }
 
     async fn read_asset(&self, id: &str) -> Result<ReadAssetOutput, String> {

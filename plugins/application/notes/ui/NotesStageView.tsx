@@ -294,12 +294,7 @@ export function NotesStageView(props: {
     video: {
       resolveAssetSrc: async (assetUri: string) => {
         if (!assetUri.startsWith('note-asset://')) return assetUri;
-        const resolved = await store.resolveAssetPlaybackUrl(assetUri);
-        if (resolved) {
-          if (resolved.startsWith('blob:')) ownedBlobUrls.add(resolved);
-          runtimeUrlToAssetUri.set(resolved, assetUri);
-        }
-        return resolved;
+        return store.resolveAssetPlaybackUrl(assetUri);
       },
       quoteVideo: ({ src, time, duration, markers, frame }) => {
         const canonicalSrc =

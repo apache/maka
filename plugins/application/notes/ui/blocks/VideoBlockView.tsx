@@ -135,9 +135,26 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
     const capturedFrame = signal<CapturedVideoFrame | null>(null);
     const resolvedAsset = signal<{ uri: string; url: string } | null>(null);
     const resolvingAsset = signal(false);
+    let ownedLazyBlobUrl: string | null = null;
     let alive = true;
+    const revokeBlob = (url: string | null) => {
+      if (
+        url &&
+        url.startsWith('blob:') &&
+        typeof URL !== 'undefined' &&
+        typeof URL.revokeObjectURL === 'function'
+      ) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Non-fatal if browser already revoked the URL.
+        }
+      }
+    };
     cleanup(() => {
       alive = false;
+      revokeBlob(ownedLazyBlobUrl);
+      ownedLazyBlobUrl = null;
     });
 
     const src = () => (typeof props.node.attrs.src === 'string' ? props.node.attrs.src : '');
@@ -164,8 +181,13 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
       void callbacks
         .resolveAssetSrc(targetUri)
         .then((url) => {
-          if (!alive || src() !== targetUri) return;
+          if (!alive || src() !== targetUri) {
+            revokeBlob(url);
+            return;
+          }
           if (url) {
+            if (ownedLazyBlobUrl && ownedLazyBlobUrl !== url) revokeBlob(ownedLazyBlobUrl);
+            ownedLazyBlobUrl = url.startsWith('blob:') ? url : null;
             resolvedAsset.set({ uri: targetUri, url });
             paused.set(false);
           } else {
@@ -540,7 +562,13 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
             >
               <Button
                 accessibilityLabel={paused() ? tr('Play') : tr('Pause')}
-                onPress={() => paused.set(!paused())}
+                onPress={() => {
+                  if (needsOnDemandLoad()) {
+                    loadAssetOnDemand();
+                    return;
+                  }
+                  paused.set(!paused());
+                }}
                 style={{
                   width: 26,
                   height: 26,
