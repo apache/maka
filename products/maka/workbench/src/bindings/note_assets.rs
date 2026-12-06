@@ -238,6 +238,11 @@ pub(super) async fn upload_local_note_asset(
             .await?;
             offset = offset.saturating_add(chunk_len);
         }
+        if offset != total_len {
+            return Err(format!(
+                "Source file changed during upload: expected {total_len} bytes, read {offset}"
+            ));
+        }
         notes_mutation(
             client,
             "finishAssetUpload",
@@ -260,12 +265,60 @@ pub(super) async fn upload_local_note_asset(
     stream_res
 }
 
-fn cache_dir() -> PathBuf {
-    std::env::temp_dir().join("maka-note-assets")
+fn cache_dir() -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home).join("Library/Caches/maka/note-assets"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(xdg).join("maka/note-assets"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(home).join(".cache/maka/note-assets"));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(local).join("maka").join("note-assets"));
+    }
+    Err("User cache directory unavailable".into())
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(dir)
+            .map_err(|e| format!("Create asset cache dir: {e}"))?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Secure asset cache dir: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir).map_err(|e| format!("Create asset cache dir: {e}"))?;
+    }
+    Ok(())
+}
+
+fn create_private_file(path: &Path) -> Result<fs::File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .map_err(|e| format!("Create cached asset temp file: {e}"))
 }
 
 /// Stream a content-addressed Note asset from any Host (local or remote) into
-/// a local immutable cache file and return its native `file://` URL for media playback.
+/// a local user-private immutable cache file and return its native `file://` URL for media playback.
 pub(super) async fn materialize_note_asset(
     client: &Client,
     raw_id: String,
@@ -277,7 +330,8 @@ pub(super) async fn materialize_note_asset(
         .to_owned();
     validate_asset_id(&clean)?;
 
-    let final_path = cache_dir().join(&clean);
+    let dir = cache_dir()?;
+    let final_path = dir.join(&clean);
     if fs::metadata(&final_path).is_ok_and(|m| m.is_file() && m.len() > 0) {
         return Ok(file_url_for_path(&final_path));
     }
@@ -288,14 +342,13 @@ pub(super) async fn materialize_note_asset(
         &client.describe(NOTES_ENDPOINT).await?.contract,
     )?;
 
-    let dir = cache_dir();
     let tmp_path = dir.join(format!(".dl-{}.tmp", Uuid::now_v7().simple()));
     let tmp_for_create = tmp_path.clone();
+    let dir_for_create = dir.clone();
     let mut file = Some(
         tokio::task::spawn_blocking(move || {
-            fs::create_dir_all(&dir).map_err(|e| format!("Create asset cache dir: {e}"))?;
-            fs::File::create(&tmp_for_create)
-                .map_err(|e| format!("Create cached asset temp file: {e}"))
+            ensure_private_dir(&dir_for_create)?;
+            create_private_file(&tmp_for_create)
         })
         .await
         .map_err(|_| "Asset cache init task failed".to_owned())??,

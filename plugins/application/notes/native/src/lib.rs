@@ -48,7 +48,7 @@ use std::{
     io::{Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
@@ -145,6 +145,8 @@ struct CachedSummary {
 
 type SummaryCache = Arc<std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>>;
 
+const UPLOAD_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
 struct ActiveUpload {
     tmp_path: PathBuf,
     file: Option<fs::File>,
@@ -152,7 +154,19 @@ struct ActiveUpload {
     ext: String,
     hasher: Sha256,
     bytes_written: u64,
+    last_activity: Instant,
     committed: bool,
+}
+
+fn drop_uploads_off_thread(uploads: Vec<Arc<Mutex<ActiveUpload>>>) {
+    if uploads.is_empty() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || drop(uploads));
+    } else {
+        drop(uploads);
+    }
 }
 
 impl Drop for ActiveUpload {
@@ -183,9 +197,13 @@ impl NativeOwner for Service {
 
     fn close(&self) -> BoxFuture<'static, Result<(), String>> {
         self.0.stopping.cancel();
-        if let Ok(mut guard) = self.0.active_uploads.lock() {
-            guard.clear();
-        }
+        let drained: Vec<Arc<Mutex<ActiveUpload>>> = self
+            .0
+            .active_uploads
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard).into_values().collect())
+            .unwrap_or_default();
+        drop_uploads_off_thread(drained);
         Box::pin(async { Ok(()) })
     }
 }
@@ -562,6 +580,7 @@ impl NotesStore {
         .await
         .map_err(|_| "notes_begin_upload_join_failed".to_owned())??;
 
+        let now = Instant::now();
         let upload = Arc::new(Mutex::new(ActiveUpload {
             tmp_path,
             file: Some(file),
@@ -569,17 +588,41 @@ impl NotesStore {
             ext,
             hasher: Sha256::new(),
             bytes_written: 0,
+            last_activity: now,
             committed: false,
         }));
-        {
+        let mut evicted = Vec::new();
+        let insert_res: Result<(), (String, Arc<Mutex<ActiveUpload>>)> = {
             let mut guard = self
                 .active_uploads
                 .lock()
                 .map_err(|_| "notes_uploads_lock_poisoned".to_owned())?;
-            if guard.len() >= MAX_ACTIVE_UPLOADS {
-                return Err("notes_too_many_active_uploads".into());
+            let expired_ids: Vec<String> = guard
+                .iter()
+                .filter_map(|(id, entry)| {
+                    entry
+                        .try_lock()
+                        .ok()
+                        .filter(|u| now.saturating_duration_since(u.last_activity) >= UPLOAD_IDLE_TTL)
+                        .map(|_| id.clone())
+                })
+                .collect();
+            for id in expired_ids {
+                if let Some(stale) = guard.remove(&id) {
+                    evicted.push(stale);
+                }
             }
-            guard.insert(upload_id.clone(), upload);
+            if guard.len() >= MAX_ACTIVE_UPLOADS {
+                Err(("notes_too_many_active_uploads".into(), upload))
+            } else {
+                guard.insert(upload_id.clone(), upload);
+                Ok(())
+            }
+        };
+        drop_uploads_off_thread(evicted);
+        if let Err((err, rejected)) = insert_res {
+            drop_uploads_off_thread(vec![rejected]);
+            return Err(err);
         }
         Ok(BeginAssetUploadOutput {
             upload_id,
@@ -642,9 +685,25 @@ impl NotesStore {
             }
             (f, r)
         })?;
+        if let Err(err) = write_res {
+            // Invalidate the upload so a partial write can never be appended to or committed.
+            let removed = self
+                .active_uploads
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&input.upload_id));
+            drop(guard);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    drop(file);
+                    drop(removed);
+                });
+            }
+            return Err(err);
+        }
         guard.file = Some(file);
-        write_res?;
         guard.bytes_written = guard.bytes_written.saturating_add(chunk_len);
+        guard.last_activity = Instant::now();
         Ok(AppendAssetChunkOutput {
             upload_id: input.upload_id,
             received_bytes: guard.bytes_written,
@@ -718,10 +777,11 @@ impl NotesStore {
                 .map_err(|_| "notes_uploads_lock_poisoned".to_owned())?;
             guard.remove(upload_id)
         };
-        // Dropping ActiveUpload closes and removes the temp file cleanly.
-        Ok(AbortAssetUploadOutput {
-            aborted: removed.is_some(),
-        })
+        let aborted = removed.is_some();
+        if let Some(entry) = removed {
+            let _ = tokio::task::spawn_blocking(move || drop(entry)).await;
+        }
+        Ok(AbortAssetUploadOutput { aborted })
     }
 
     async fn read_asset(&self, id: &str) -> Result<ReadAssetOutput, String> {

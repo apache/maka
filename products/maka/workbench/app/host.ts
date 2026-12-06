@@ -196,14 +196,12 @@ export function createHost(application: UiHost) {
   const nativeResolveImageUri = (
     nativeHost as unknown as { resolveImageUri?: (uri: string) => Promise<string> }
   ).resolveImageUri;
-  const nativeUploadLocalNoteAsset = (
-    nativeHost as unknown as {
-      uploadLocalNoteAsset?: (path: string) => Promise<Output<'notes', 'storeAsset'>>;
-    }
-  ).uploadLocalNoteAsset;
-  const nativeMaterializeNoteAsset = (
-    nativeHost as unknown as { materializeNoteAsset?: (assetId: string) => Promise<string> }
-  ).materializeNoteAsset;
+  const hasUploadLocalNoteAsset =
+    typeof (nativeHost as unknown as { uploadLocalNoteAsset?: unknown }).uploadLocalNoteAsset ===
+    'function';
+  const hasMaterializeNoteAsset =
+    typeof (nativeHost as unknown as { materializeNoteAsset?: unknown }).materializeNoteAsset ===
+    'function';
 
   // Local journal methods serialize these actual Rust DTOs. Their receipt business
   // values remain unknown and continue through the application's existing guards.
@@ -212,11 +210,21 @@ export function createHost(application: UiHost) {
     resolveImageUri: nativeResolveImageUri
       ? (uri: string) => nativeResolveImageUri(uri)
       : undefined,
-    uploadLocalNoteAsset: nativeUploadLocalNoteAsset
-      ? (path: string) => nativeUploadLocalNoteAsset(path)
+    uploadLocalNoteAsset: hasUploadLocalNoteAsset
+      ? (path: string) =>
+          (
+            nativeHost as unknown as {
+              uploadLocalNoteAsset(path: string): Promise<Output<'notes', 'storeAsset'>>;
+            }
+          ).uploadLocalNoteAsset(path)
       : undefined,
-    materializeNoteAsset: nativeMaterializeNoteAsset
-      ? (assetId: string) => nativeMaterializeNoteAsset(assetId)
+    materializeNoteAsset: hasMaterializeNoteAsset
+      ? (assetId: string) =>
+          (
+            nativeHost as unknown as {
+              materializeNoteAsset(assetId: string): Promise<string>;
+            }
+          ).materializeNoteAsset(assetId)
       : undefined,
     markdownSource,
     revealWorkspaceFile: (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>

@@ -292,6 +292,15 @@ export function NotesStageView(props: {
 
   const editorConfig = buildNotesEditorConfig({
     video: {
+      resolveAssetSrc: async (assetUri: string) => {
+        if (!assetUri.startsWith('note-asset://')) return assetUri;
+        const resolved = await store.resolveAssetPlaybackUrl(assetUri);
+        if (resolved) {
+          if (resolved.startsWith('blob:')) ownedBlobUrls.add(resolved);
+          runtimeUrlToAssetUri.set(resolved, assetUri);
+        }
+        return resolved;
+      },
       quoteVideo: ({ src, time, duration, markers, frame }) => {
         const canonicalSrc =
           runtimeUrlToAssetUri.get(src) ?? (src.startsWith('data:') ? 'embedded-video' : src);
@@ -429,6 +438,9 @@ export function NotesStageView(props: {
     await Promise.all(
       [...uniqueUris].map(async (assetUri) => {
         const isVideo = VIDEO_ASSET_EXT_RE.test(assetUri);
+        // On Web, keep note-asset:// videos unhydrated during open so large videos
+        // load on demand inside VideoBlockView rather than blocking note open and RAM.
+        if (isVideo && platform.os === 'web') return;
         const resolved = isVideo
           ? await store.resolveAssetPlaybackUrl(assetUri)
           : await store.resolveAssetDataUri(assetUri);
@@ -844,6 +856,7 @@ export function NotesStageView(props: {
             playable = blobUrl;
           } else {
             playable = await store.resolveAssetPlaybackUrl(stored.uri);
+            if (!docSession.isCurrent(targetDoc)) return;
           }
           const finalSrc = playable ?? stored.uri;
           if (finalSrc !== stored.uri) runtimeUrlToAssetUri.set(finalSrc, stored.uri);
