@@ -459,17 +459,22 @@ impl AutomationTools {
         Box::pin(async move {
             let input: maka_web_api::contract::Fetch =
                 serde_json::from_value(input).map_err(failed)?;
-            let request = owner
-                .services
-                .request(Identity::Native, cancellation)
-                .map_err(failed)?
-                .with_sandbox_floor(&sandbox)
-                .map_err(failed)?;
+            let request = Arc::new(
+                owner
+                    .services
+                    .select_method(&web.target, "capture")
+                    .map_err(failed)?
+                    .request(Identity::Native, cancellation)
+                    .map_err(failed)?
+                    .with_sandbox_floor(&sandbox)
+                    .map_err(failed)?,
+            );
             let scope = request.scope().clone();
             let authority = Arc::new(AutomationHttpAuthority {
                 owner: owner.clone(),
                 sandbox,
                 web,
+                request: request.clone(),
             });
             let client = Arc::new(Http::new(authority));
             let fetched = maka_web::fetch::Fetcher::new(client)
@@ -716,6 +721,7 @@ struct AutomationHttpAuthority {
     owner: Arc<Owner>,
     sandbox: Sandbox,
     web: WebFetchBinding,
+    request: Arc<maka_host_runtime::application::NativeRequest>,
 }
 
 impl Authority for AutomationHttpAuthority {
@@ -762,12 +768,9 @@ impl Authority for AutomationHttpAuthority {
             if !sandbox_allows_destination(&effective, destination) {
                 return Err(HttpError::Denied);
             }
-            let capture = web_capture(&self.owner, &self.web.target, &call.cancellation)
+            let capture = web_capture_on_request(&self.request, &self.web.target)
                 .await
-                .map_err(|error| match error {
-                    ToolError::CleanupUnconfirmed(_) => HttpError::CleanupUnconfirmed,
-                    other => HttpError::Failed(other.to_string()),
-                })?;
+                .map_err(|error| HttpError::Failed(error.to_string()))?;
             if !capture.available || capture.basis.revision != self.web.basis.revision {
                 return Err(HttpError::Denied);
             }
@@ -794,6 +797,23 @@ impl Authority for AutomationHttpAuthority {
     }
 }
 
+async fn web_capture_on_request(
+    request: &maka_host_runtime::application::NativeRequest,
+    target: &maka_host_runtime::application::ServiceTarget,
+) -> Result<maka_web_api::contract::Capture, ToolError> {
+    let value = request
+        .call_target(
+            target,
+            "capture".into(),
+            serde_json::json!({}),
+            Attachments::default(),
+        )
+        .map_err(failed)?
+        .await
+        .map_err(failed)?;
+    serde_json::from_value::<maka_web_api::contract::Capture>(value).map_err(failed)
+}
+
 async fn web_capture(
     owner: &Arc<Owner>,
     target: &maka_host_runtime::application::ServiceTarget,
@@ -806,27 +826,12 @@ async fn web_capture(
     let request = services
         .request(Identity::Native, cancellation.child_token())
         .map_err(failed)?;
-    let captured = match request.call_target(
-        target,
-        "capture".into(),
-        serde_json::json!({}),
-        Attachments::default(),
-    ) {
-        Ok(call) => call.await,
-        Err(error) => {
-            request
-                .finish()
-                .await
-                .map_err(ToolError::CleanupUnconfirmed)?;
-            return Err(failed(error));
-        }
-    };
+    let captured = web_capture_on_request(&request, target).await;
     request
         .finish()
         .await
         .map_err(ToolError::CleanupUnconfirmed)?;
-    let value = captured.map_err(failed)?;
-    serde_json::from_value::<maka_web_api::contract::Capture>(value).map_err(failed)
+    captured
 }
 
 fn failed(error: impl std::fmt::Display) -> ToolError {

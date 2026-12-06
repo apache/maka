@@ -101,6 +101,11 @@ impl Owner {
                 )
                 .await
             }
+            Err(
+                error @ (ToolError::CleanupUnconfirmed(_)
+                | ToolError::OutcomeUnknown(_)
+                | ToolError::Persistence(_)),
+            ) => Err(error),
             Err(_) if timed_out.load(Ordering::Acquire) => Ok(ScriptExecution {
                 result: Err("Script check timed out".into()),
                 stdout: String::new(),
