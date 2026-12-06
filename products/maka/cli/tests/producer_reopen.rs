@@ -17,10 +17,7 @@
  * under the License.
  */
 
-#![cfg(unix)]
-
-#[path = "support/host.rs"]
-pub mod host;
+use crate::host_support as host;
 
 use futures_util::FutureExt;
 use host::{Host, Result, Sandbox};
