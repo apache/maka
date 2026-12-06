@@ -210,27 +210,9 @@ export function installation(
   );
   add(
     'notes',
-    'create',
-    'NoteCreate',
-    'Create a new Host-managed personal Note in Markdown (supports YAML frontmatter and fenced live blocks).',
-  );
-  add(
-    'notes',
-    'edit',
-    'NoteEdit',
-    'Update a Host-managed personal Note with full Markdown content; pass expectedRevision for optimistic concurrency.',
-  );
-  add(
-    'notes',
-    'patch',
-    'NotePatch',
-    'Apply a targeted exact string replacement (oldString -> newString) inside a personal Note without rewriting the entire file; pass expectedRevision for optimistic concurrency.',
-  );
-  add(
-    'notes',
-    'moveNote',
-    'NoteMove',
-    'Move or rename a personal Note to a new folder/id path (for example "specs/overview").',
+    'write',
+    'NoteWrite',
+    'Create, overwrite, patch, or move a Host-managed personal Note in Markdown (supports YAML frontmatter and fenced live blocks). Use action="write" (default) with content to create a new note or overwrite an existing note (including empty notes), action="patch" with oldString/newString for targeted edits without rewriting the whole note, or action="move" with id and targetId to rename/move into a folder path (e.g. "specs/overview"). Pass expectedRevision from NoteRead/NoteList for optimistic concurrency.',
   );
   for (const [method, name, description] of [
     [

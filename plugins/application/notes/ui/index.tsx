@@ -27,11 +27,13 @@ import {
   type UiActivation,
   type UiContext,
   type UiHost,
+  type UiToolProps,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { NotesStageView, type NotesRouteParams } from './NotesStageView';
 import { NotesStorageView } from './NotesStorageView';
+import { NotesToolCard, type NotesToolMethod } from './NotesToolCard';
 import { createPersonalNotesStore, formatNoteUri, listWorkspaceMarkdownFiles } from './store';
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
@@ -101,7 +103,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
       'open-notes': {
         kind: 'command',
         run() {
-          context.runtime.openStage(stageTarget);
+          context.openStage('notes');
         },
       },
       storage: {
@@ -115,6 +117,37 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
           );
         },
       },
+      ...Object.fromEntries(
+        (
+          [
+            ['note-list', 'list'],
+            ['note-read', 'read'],
+            ['note-write', 'write'],
+            ['note-create', 'create'],
+            ['note-edit', 'edit'],
+            ['note-patch', 'patch'],
+            ['note-move', 'moveNote'],
+          ] as const
+        ).map(([id, method]: readonly [string, NotesToolMethod]) => [
+          id,
+          {
+            kind: 'tool_renderer' as const,
+            render: (props: UiToolProps) => (
+              <NotesToolCard
+                {...props}
+                method={method}
+                openNote={(uri, sessionId) => {
+                  context.openStage('notes', {
+                    tabKey: uri,
+                    params: { uri },
+                    sessionId,
+                  });
+                }}
+              />
+            ),
+          },
+        ]),
+      ),
     },
   };
 }

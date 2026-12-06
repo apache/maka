@@ -39,7 +39,8 @@ use maka_notes_api::{
     ListAssetsOutput, ListInput, ListOutput, MoveInput, MoveOutput, NoteAsset, NoteAssetInfo,
     NoteAssetRef, NoteDocument, NoteSummary, PatchInput, ReadAssetChunkInput, ReadAssetChunkOutput,
     ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput, ResolveAssetInput, ResolveAssetOutput,
-    ResolvedAsset, StoreAssetInput, StoreAssetOutput, WatchEvent, WatchInput, contract,
+    ResolvedAsset, StoreAssetInput, StoreAssetOutput, WatchEvent, WatchInput, WriteAction,
+    WriteInput, WriteOutput, contract,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -298,6 +299,12 @@ impl Handler for Service {
                     let output = store.move_note(input).await.map_err(HandlerError::from)?;
                     encode(output)
                 }
+                "write" => {
+                    let input: WriteInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_write_invalid: {e}")))?;
+                    let output = store.write(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
                 "createFolder" => {
                     let input: CreateFolderInput = serde_json::from_value(input).map_err(|e| {
                         HandlerError::from(format!("notes_create_folder_invalid: {e}"))
@@ -501,7 +508,7 @@ impl NotesStore {
             ensure_dirs(&dir)?;
             if note_path(&dir, &id_clone).exists() {
                 return Err(format!(
-                    "notes_already_exists: note `{id_clone}` already exists; use NoteEdit with expectedRevision"
+                    "notes_already_exists: note `{id_clone}` already exists; use NoteWrite with expectedRevision"
                 ));
             }
             write_note_sync(&dir, &id_clone, &content)
@@ -681,6 +688,163 @@ impl NotesStore {
             });
         }
         Ok(MoveOutput { note })
+    }
+
+    async fn write(&self, input: WriteInput) -> Result<WriteOutput, String> {
+        match input.action {
+            WriteAction::Write => {
+                if input.old_string.is_some()
+                    || input.new_string.is_some()
+                    || input.target_id.is_some()
+                    || input.replace_all
+                {
+                    return Err(
+                        "notes_write_unexpected_fields: use action='patch' for oldString/newString or action='move' for targetId"
+                            .into(),
+                    );
+                }
+                let raw_id = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                if raw_id.is_none() {
+                    if input.expected_revision.is_some() {
+                        return Err("notes_write_id_required_for_expected_revision".into());
+                    }
+                    let created = self
+                        .create(CreateInput {
+                            id: None,
+                            title: input.title,
+                            content: input.content,
+                        })
+                        .await?;
+                    return Ok(WriteOutput::Created { note: created.note });
+                }
+                let id = raw_id.unwrap().to_owned();
+                validate_id(&id)?;
+                if let Some(ref content) = input.content
+                    && content.len() > MAX_NOTE_BYTES
+                {
+                    return Err("notes_content_too_large".into());
+                }
+                let _guard = self.write_lock.lock().await;
+                let dir = self.notes_dir.clone();
+                let id_clone = id.clone();
+                let title = input.title;
+                let content = input.content;
+                let expected = input.expected_revision;
+                let outcome = tokio::task::spawn_blocking(move || {
+                    ensure_dirs(&dir)?;
+                    if let Some(current) = read_sync(&dir, &id_clone)?.note {
+                        if let Some(exp) = expected
+                            && exp != current.revision
+                        {
+                            return Ok::<_, String>(WriteOutput::Conflict { current });
+                        }
+                        let Some(next_content) = content else {
+                            return Err("notes_write_content_required".into());
+                        };
+                        let updated = write_note_sync(&dir, &id_clone, &next_content)?;
+                        Ok(WriteOutput::Updated { note: updated })
+                    } else {
+                        if expected.is_some() {
+                            return Ok(WriteOutput::NotFound);
+                        }
+                        let fallback_title = title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Untitled");
+                        let initial = content.unwrap_or_else(|| {
+                            format!(
+                                "# {fallback_title}
+
+"
+                            )
+                        });
+                        if initial.len() > MAX_NOTE_BYTES {
+                            return Err("notes_content_too_large".into());
+                        }
+                        let created = write_note_sync(&dir, &id_clone, &initial)?;
+                        Ok(WriteOutput::Created { note: created })
+                    }
+                })
+                .await
+                .map_err(|_| "notes_write_join_failed".to_owned())??;
+                if let WriteOutput::Created { ref note } | WriteOutput::Updated { ref note } =
+                    outcome
+                {
+                    self.invalidate_summary(&note.id);
+                    let _ = self.events.send(WatchEvent::Changed {
+                        id: note.id.clone(),
+                        revision: note.revision.clone(),
+                    });
+                }
+                Ok(outcome)
+            }
+            WriteAction::Patch => {
+                if input.content.is_some() || input.title.is_some() || input.target_id.is_some() {
+                    return Err(
+                        "notes_patch_unexpected_fields: action='patch' only accepts id, oldString, newString, replaceAll, and expectedRevision"
+                            .into(),
+                    );
+                }
+                let id = input
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "notes_patch_id_required".to_owned())?
+                    .to_owned();
+                let old_string = input
+                    .old_string
+                    .ok_or_else(|| "notes_patch_old_string_required".to_owned())?;
+                let new_string = input
+                    .new_string
+                    .ok_or_else(|| "notes_patch_new_string_required".to_owned())?;
+                let out = self
+                    .patch(PatchInput {
+                        id,
+                        old_string,
+                        new_string,
+                        replace_all: input.replace_all,
+                        expected_revision: input.expected_revision,
+                    })
+                    .await?;
+                Ok(match out {
+                    EditOutput::Updated { note } => WriteOutput::Patched { note },
+                    EditOutput::Conflict { current } => WriteOutput::Conflict { current },
+                    EditOutput::NotFound => WriteOutput::NotFound,
+                })
+            }
+            WriteAction::Move => {
+                if input.content.is_some()
+                    || input.title.is_some()
+                    || input.old_string.is_some()
+                    || input.new_string.is_some()
+                    || input.replace_all
+                    || input.expected_revision.is_some()
+                {
+                    return Err(
+                        "notes_move_unexpected_fields: action='move' only accepts id and targetId"
+                            .into(),
+                    );
+                }
+                let id = input
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "notes_move_id_required".to_owned())?
+                    .to_owned();
+                let target_id = input
+                    .target_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "notes_move_target_id_required".to_owned())?
+                    .to_owned();
+                let out = self.move_note(MoveInput { id, target_id }).await?;
+                Ok(WriteOutput::Moved { note: out.note })
+            }
+        }
     }
 
     async fn create_folder(&self, input: CreateFolderInput) -> Result<CreateFolderOutput, String> {
@@ -2265,4 +2429,141 @@ fn extract_wikilinks(raw: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_store() -> (TempDirGuard, NotesStore) {
+        let dir =
+            std::env::temp_dir().join(format!("maka-notes-test-{}", uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let (events, _) = broadcast::channel(16);
+        let store = NotesStore {
+            root_id: "test-root".to_owned(),
+            notes_dir: dir.clone(),
+            write_lock: Mutex::new(()),
+            summary_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            active_uploads: std::sync::Mutex::new(BTreeMap::new()),
+            events,
+            stopping: CancellationToken::new(),
+        };
+        (TempDirGuard(dir), store)
+    }
+
+    #[tokio::test]
+    async fn unified_write_covers_create_empty_overwrite_patch_move_and_guards() {
+        let (_guard, store) = test_store();
+
+        let created = store
+            .write(WriteInput {
+                id: Some("drafts/empty".into()),
+                content: Some(String::new()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let rev0 = match created {
+            WriteOutput::Created { note } => {
+                assert_eq!(note.id, "drafts/empty");
+                assert_eq!(note.content, "");
+                note.revision
+            }
+            other => panic!("expected Created, got {other:?}"),
+        };
+
+        let updated = store
+            .write(WriteInput {
+                id: Some("drafts/empty".into()),
+                content: Some("# Spec\nalpha beta alpha\n".into()),
+                expected_revision: Some(rev0.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let rev1 = match updated {
+            WriteOutput::Updated { note } => {
+                assert_eq!(note.title, "Spec");
+                note.revision
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        };
+
+        let conflict = store
+            .write(WriteInput {
+                id: Some("drafts/empty".into()),
+                content: Some("stale".into()),
+                expected_revision: Some(rev0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(conflict, WriteOutput::Conflict { .. }));
+
+        let missing = store
+            .write(WriteInput {
+                id: Some("does/not/exist".into()),
+                content: Some("nope".into()),
+                expected_revision: Some(rev1.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(missing, WriteOutput::NotFound));
+
+        let patched = store
+            .write(WriteInput {
+                action: WriteAction::Patch,
+                id: Some("drafts/empty".into()),
+                old_string: Some("alpha".into()),
+                new_string: Some("gamma".into()),
+                replace_all: true,
+                expected_revision: Some(rev1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        match patched {
+            WriteOutput::Patched { note } => {
+                assert_eq!(note.content, "# Spec\ngamma beta gamma\n");
+            }
+            other => panic!("expected Patched, got {other:?}"),
+        }
+
+        let moved = store
+            .write(WriteInput {
+                action: WriteAction::Move,
+                id: Some("drafts/empty".into()),
+                target_id: Some("specs/final".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        match moved {
+            WriteOutput::Moved { note } => {
+                assert_eq!(note.id, "specs/final");
+                assert_eq!(note.uri, "note://specs/final");
+            }
+            other => panic!("expected Moved, got {other:?}"),
+        }
+
+        let err = store
+            .write(WriteInput {
+                action: WriteAction::Write,
+                id: Some("specs/final".into()),
+                old_string: Some("gamma".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("notes_write_unexpected_fields"));
+    }
 }

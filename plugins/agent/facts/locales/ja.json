@@ -167,6 +167,13 @@
     "with_target_continued": "{action} · {target} · 続き",
     "search_skills": "スキルを検索",
     "read_skill_resource": "スキルリソースを読み取る",
-    "read_skill": "スキルを読み取る"
+    "read_skill": "スキルを読み取る",
+    "search_notes": "ノートを検索",
+    "read_note": "ノートを読み取る",
+    "create_note": "ノートを作成",
+    "edit_note": "ノートを編集",
+    "patch_note": "ノートを更新",
+    "move_note": "ノートを移動",
+    "write_note": "ノートに書き込む"
   }
 }

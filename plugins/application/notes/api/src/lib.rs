@@ -178,6 +178,52 @@ pub struct MoveOutput {
     pub note: NoteDocument,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "NotesWriteAction")]
+pub enum WriteAction {
+    #[default]
+    Write,
+    Patch,
+    Move,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesWriteInput")]
+pub struct WriteInput {
+    #[serde(default)]
+    pub action: WriteAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_string: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_string: Option<String>,
+    #[serde(default)]
+    pub replace_all: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "NotesWriteOutput")]
+pub enum WriteOutput {
+    Created { note: NoteDocument },
+    Updated { note: NoteDocument },
+    Patched { note: NoteDocument },
+    Moved { note: NoteDocument },
+    Conflict { current: NoteDocument },
+    NotFound,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "NotesCreateFolderInput")]
@@ -504,6 +550,10 @@ pub fn contract() -> Contract {
         (
             "moveNote".into(),
             method::<MoveInput, MoveOutput>(MethodMode::Mutation),
+        ),
+        (
+            "write".into(),
+            method::<WriteInput, WriteOutput>(MethodMode::Mutation),
         ),
         (
             "createFolder".into(),

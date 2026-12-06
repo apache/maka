@@ -167,6 +167,13 @@
     "with_target_continued": "{action} · {target} · continua",
     "search_skills": "Cerca competenze",
     "read_skill_resource": "Leggi risorsa della competenza",
-    "read_skill": "Leggi competenza"
+    "read_skill": "Leggi competenza",
+    "search_notes": "Cerca note",
+    "read_note": "Leggi nota",
+    "create_note": "Crea nota",
+    "edit_note": "Modifica nota",
+    "patch_note": "Aggiorna nota",
+    "move_note": "Sposta nota",
+    "write_note": "Scrivi nota"
   }
 }

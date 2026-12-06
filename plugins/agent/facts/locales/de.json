@@ -167,6 +167,13 @@
     "with_target_continued": "{action} · {target} · fortgesetzt",
     "search_skills": "Fähigkeiten suchen",
     "read_skill_resource": "Fähigkeitsressource lesen",
-    "read_skill": "Fähigkeit lesen"
+    "read_skill": "Fähigkeit lesen",
+    "search_notes": "Notizen durchsuchen",
+    "read_note": "Notiz lesen",
+    "create_note": "Notiz erstellen",
+    "edit_note": "Notiz bearbeiten",
+    "patch_note": "Notiz ändern",
+    "move_note": "Notiz verschieben",
+    "write_note": "Notiz schreiben"
   }
 }

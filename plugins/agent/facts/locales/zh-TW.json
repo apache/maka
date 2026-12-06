@@ -167,6 +167,13 @@
     "with_target_continued": "{action} · {target} · 續讀",
     "search_skills": "搜尋技能",
     "read_skill_resource": "讀取技能資源",
-    "read_skill": "讀取技能"
+    "read_skill": "讀取技能",
+    "search_notes": "搜尋筆記",
+    "read_note": "讀取筆記",
+    "create_note": "建立筆記",
+    "edit_note": "編輯筆記",
+    "patch_note": "修改筆記",
+    "move_note": "移動筆記",
+    "write_note": "寫入筆記"
   }
 }
