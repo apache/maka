@@ -1200,7 +1200,7 @@ export function Launcher(props: {
           <If when={fallbacks().length > 0}>
             <Each of={fallbacks()} key={(item) => item.key}>
               {(item) => (
-                <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
+                <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center', flexShrink: 0 }}>
                   <Button
                     accessibilityLabel={item().fallback.title}
                     onPress={() => runFallback(item())}
@@ -1614,9 +1614,7 @@ function QuickToolPanel(props: {
   viewId: string;
   params?: unknown;
   back(): void;
-  close(): void;
   enter(entryId: string, query?: string): void;
-  openSettings(): void;
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
 }) {
   // Fallback Escape binding: plugin panels mounted underneath win in LIFO order.
@@ -1629,9 +1627,7 @@ function QuickToolPanel(props: {
         {
           params: props.params,
           back: props.back,
-          close: props.close,
           enter: props.enter,
-          openSettings: props.openSettings,
           openSession: props.openSession,
         },
       )}
@@ -2015,19 +2011,27 @@ export function QuickLauncher(
     options?: QuickOpenSessionOptions,
   ): Promise<boolean> => {
     const id = sessionId.trim();
-    if (!id || !quick.enabled() || !hasActiveTool(target)) return false;
-    if (options?.target === 'main') {
-      return props.openMainSession(id);
+    if (creating || !id || !quick.enabled() || !hasActiveTool(target)) return false;
+    creating = true;
+    try {
+      if (options?.target === 'main') {
+        return await props.openMainSession(id);
+      }
+      if (!props.opened() || props.conversing()) return false;
+      if (!(await props.vacate(id))) return false;
+      if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
+        return false;
+      let opened = false;
+      batch(() => {
+        if (!props.open(id, options?.initialMessage)) return;
+        back();
+        page.set(null);
+        opened = true;
+      });
+      return opened;
+    } finally {
+      creating = false;
     }
-    if (!props.opened() || props.conversing()) return false;
-    if (!(await props.vacate(id))) return false;
-    if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
-      return false;
-    batch(() => {
-      back();
-      page.set(null);
-    });
-    return props.open(id, options?.initialMessage);
   };
   function renderPanel(current: Panel) {
     if ('editor' in current) return <QuickEditor editor={current.editor} back={back} />;
@@ -2038,14 +2042,12 @@ export function QuickLauncher(
         viewId={current.viewId}
         params={current.params}
         back={back}
-        close={() => void props.close()}
         enter={(id, text) =>
           batch(() => {
             back();
             enterToolEntry(current.tool, id, text);
           })
         }
-        openSettings={() => openToolSettings(current.tool)}
         openSession={(sessionId, options) => openToolSession(current.tool, sessionId, options)}
       />
     );
