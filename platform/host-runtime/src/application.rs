@@ -1053,9 +1053,7 @@ impl Client {
             if let Some(error) = snapshot.startup_error {
                 return Err(error);
             }
-            if snapshot.starting
-                && let Some(error) = snapshot.cleanup_error
-            {
+            if let Some(error) = snapshot.cleanup_error {
                 return Err(error);
             }
             if snapshot.closing {

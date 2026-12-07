@@ -537,6 +537,24 @@ impl Client {
             }
         }
         if self.phase == Phase::Lost {
+            if !self.target.is_remote() {
+                match self
+                    .target
+                    .owner_control(
+                        self.connected.epoch,
+                        Request::CloseSession {
+                            session: self.connected.session,
+                        },
+                    )
+                    .await?
+                {
+                    Response::Closed => {
+                        self.phase = Phase::Closed;
+                        return Ok(());
+                    }
+                    _ => return Err("Host session cleanup remains unconfirmed".into()),
+                }
+            }
             self.anchor
                 .inner
                 .shutdown()

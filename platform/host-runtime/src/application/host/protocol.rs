@@ -151,6 +151,9 @@ pub enum Request {
         #[serde(default)]
         ephemeral_only: bool,
     },
+    CloseSession {
+        session: Uuid,
+    },
     /// Current-account owner only. Source/packages remain a separate CAS operation.
     Configure {
         source: DeploymentRef,

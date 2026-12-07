@@ -846,9 +846,6 @@ impl NativeDriver {
     pub(super) async fn join_original_workers(&self) -> Result<(), RunError> {
         self.workers.close();
         self.workers.wait().await;
-        if let Some(cells) = self.run_cells() {
-            cells.join_original_workers().await;
-        }
         match &self.backend {
             NativeBackend::Model { model, .. } => model.original_worker_join().await?,
             NativeBackend::Executor(executor) => {
@@ -871,9 +868,6 @@ impl NativeDriver {
             signals.push(Box::pin(async move {
                 workers.wait().await;
             }));
-            if let Some(cells) = self.run_cells() {
-                signals.extend(cells.original_cleanup_signals());
-            }
             match &self.backend {
                 NativeBackend::Model { model, .. } => {
                     signals.extend(model.original_cleanup_signals());
@@ -885,6 +879,12 @@ impl NativeDriver {
             }
         }
         signals
+    }
+    pub(super) fn is_cleanup_unrecoverable(&self) -> bool {
+        match &self.backend {
+            NativeBackend::Model { model, .. } => model.is_cleanup_unrecoverable(),
+            NativeBackend::Executor(_) => false,
+        }
     }
     pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
         self.prepared.lock().await.clear();

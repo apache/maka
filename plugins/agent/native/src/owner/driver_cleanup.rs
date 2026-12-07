@@ -139,6 +139,23 @@ impl OriginalScope {
             _ => Vec::new(),
         }
     }
+    fn is_unrecoverable(&self) -> bool {
+        match self {
+            Self::Driver {
+                driver: Some(driver),
+                ..
+            } => driver.is_cleanup_unrecoverable(),
+            Self::Driver {
+                driver: None,
+                cells: None,
+                pending: None,
+                ..
+            } => true,
+            Self::Preparation(Some(model)) => model.is_cleanup_unrecoverable(),
+            Self::Preparation(None) => true,
+            _ => false,
+        }
+    }
     async fn confirmed(&self) -> Result<bool, RunError> {
         match self {
             Self::Driver {
@@ -350,7 +367,7 @@ impl RetainedScope {
                 };
                 let close_round = retained.close_requested.is_cancelled()
                     && !retained.close_checked.is_cancelled();
-                let confirmed = std::panic::AssertUnwindSafe(async {
+                let probe = std::panic::AssertUnwindSafe(async {
                     if close_round {
                         // Only owned joins are drained. Effect signals remain wakeups,
                         // so an unconfirmed external fence cannot block shutdown.
@@ -371,10 +388,15 @@ impl RetainedScope {
                     confirmed
                 })
                 .catch_unwind()
-                .await
-                .unwrap_or_else(|_| {
-                    Err(RunError::Internal("original cleanup probe panicked".into()))
-                });
+                .await;
+                let (panicked, confirmed) = match probe {
+                    Ok(confirmed) => (false, confirmed),
+                    Err(_) => (
+                        true,
+                        Err(RunError::Internal("original cleanup probe panicked".into())),
+                    ),
+                };
+                let unrecoverable = panicked || original.is_unrecoverable();
                 drop(original);
                 if matches!(&confirmed, Ok(true)) {
                     physical.clear();
@@ -387,9 +409,17 @@ impl RetainedScope {
                     Ok(false) => {}
                     Err(error) => tracing::error!(%error, "original cleanup remains unconfirmed"),
                 }
+                if unrecoverable {
+                    retained
+                        .observer_exited
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
                 if close_round {
                     // Report the failed close probe without losing late original ACKs.
                     retained.close_checked.cancel();
+                }
+                if unrecoverable {
+                    return;
                 }
                 tokio::select! {
                     biased;

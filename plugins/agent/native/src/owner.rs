@@ -307,7 +307,7 @@ pub(crate) struct Owner {
     lsp_pool: maka_fs_tools::symbols::LspPool,
     github: github::GitHubHub,
     producer_gate: Arc<Mutex<()>>,
-    unrecoverable_close: std::sync::atomic::AtomicBool,
+    recoverable_close: std::sync::atomic::AtomicBool,
     stop: CancellationToken,
 }
 impl Owner {
@@ -793,7 +793,7 @@ impl Owner {
             lsp_pool: maka_fs_tools::symbols::LspPool::new(),
             github: github::GitHubHub::default(),
             producer_gate: Arc::default(),
-            unrecoverable_close: std::sync::atomic::AtomicBool::new(false),
+            recoverable_close: std::sync::atomic::AtomicBool::new(false),
             stop,
         });
         if let Err(error) = owner.durable.ensure_diagnostics(owner.run_owner()).await {
@@ -1727,9 +1727,13 @@ impl Owner {
                 .flatten()
                 .any(|scope| scope.observer_exited());
             drop(runs);
-            if component_result.is_err() || preparing_pending || observer_exited {
+            if component_result.is_ok()
+                && !preparing_pending
+                && retained_pending
+                && !observer_exited
+            {
                 owner
-                    .unrecoverable_close
+                    .recoverable_close
                     .store(true, std::sync::atomic::Ordering::Release);
             }
             if retained_pending || preparing_pending {
@@ -1739,8 +1743,8 @@ impl Owner {
         })
     }
     pub fn cleanup_recovery(self: &Arc<Self>) -> Option<BoxFuture<'static, Result<(), String>>> {
-        if self
-            .unrecoverable_close
+        if !self
+            .recoverable_close
             .load(std::sync::atomic::Ordering::Acquire)
         {
             return None;

@@ -888,13 +888,7 @@ impl Host {
                 ephemeral_only,
             } => {
                 authority.local()?;
-                let session = self.sessions.lock().unwrap().get(&id).cloned();
-                if let Some(session) = session {
-                    session.peer.replace(vec![])?;
-                    session.transport.request_close();
-                    self.close_ui_children(id).await?;
-                    session.transport.close().await?;
-                }
+                self.close_session_by_id(id).await?;
                 let stop = {
                     // Admission and the last-session decision share the same gate.
                     let _gate = self.access_gate.lock().await;
@@ -911,6 +905,15 @@ impl Host {
                 };
                 if stop {
                     self.shutdown().await?;
+                }
+                wire::write(&mut output, &Response::Closed).await
+            }
+            Request::CloseSession { session: id } => {
+                authority.local()?;
+                self.close_session_by_id(id).await?;
+                {
+                    let _gate = self.access_gate.lock().await;
+                    self.sessions.lock().unwrap().remove(&id);
                 }
                 wire::write(&mut output, &Response::Closed).await
             }
@@ -1146,17 +1149,31 @@ impl Host {
                             break Ok(true);
                         }
                         let response = if matches!(command, SessionControl::Refresh) {
-                            let result = async {
-                                let SessionMode::Owned { selections } = &session.mode else {
-                                    return Err("Peer sessions require captured approval".into());
-                                };
-                                let application = self.application.client();
-                                let endpoints = tokio::select! {
+                            let SessionMode::Owned { selections } = &session.mode else {
+                                let response = Response::Refreshed(Err(
+                                    "Peer sessions require captured approval".into(),
+                                ));
+                                tokio::select! {
                                     biased;
-                                    () = self.stop.cancelled() => return Err("Host is closing".into()),
-                                    () = session.transport.wait_for_close() => return Err("Host session is closing".into()),
-                                    endpoints = Endpoints::start(&application, selections) => endpoints?,
-                                };
+                                    () = self.stop.cancelled() => break Ok(false),
+                                    () = session.transport.wait_for_close() => break Ok(false),
+                                    result = wire::write(&mut output, &response) => result?,
+                                }
+                                continue;
+                            };
+                            let application = self.application.client();
+                            let endpoints = tokio::select! {
+                                biased;
+                                () = self.stop.cancelled() => break Ok(false),
+                                () = session.transport.wait_for_close() => break Ok(false),
+                                next = input.read::<SessionControl>() => match next {
+                                    Ok(SessionControl::Close) => break Ok(true),
+                                    Ok(_) => break Err("unexpected Host control frame during refresh".into()),
+                                    Err(_) => break Ok(false),
+                                },
+                                endpoints = Endpoints::start(&application, selections) => endpoints,
+                            };
+                            let result = endpoints.and_then(|endpoints| {
                                 let catalogue = Catalogue::captured(&endpoints);
                                 wire::encode_bounded(
                                     &Response::Refreshed(Ok(catalogue.clone())),
@@ -1164,8 +1181,7 @@ impl Host {
                                 )?;
                                 session.transport.replace_endpoints(endpoints)?;
                                 Ok(catalogue)
-                            }
-                            .await;
+                            });
                             Response::Refreshed(result)
                         } else {
                             let SessionMode::Peer {
@@ -1399,6 +1415,17 @@ impl Host {
         }
         Ok(())
     }
+    async fn close_session_by_id(&self, id: Uuid) -> Result<()> {
+        let session = self.sessions.lock().unwrap().get(&id).cloned();
+        if let Some(session) = session {
+            session.peer.replace(vec![])?;
+            session.transport.request_close();
+            self.close_ui_children(id).await?;
+            session.transport.close().await?;
+        }
+        Ok(())
+    }
+
     /// Physical transport cleanup precedes Application cleanup and SQL drain.
     /// Errors retain this Host and its original Root for the embedding to hold.
     pub async fn shutdown(&self) -> Result<()> {

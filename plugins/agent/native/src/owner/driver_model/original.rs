@@ -170,6 +170,7 @@ impl OriginalModelCleanup {
     }
     pub(super) fn retain_failure(&self, error: maka_model::StreamCleanupError) {
         self.failures.lock().unwrap().push(error);
+        self.changes.0.send_replace(());
     }
     pub(super) fn follow(
         &self,
@@ -188,7 +189,14 @@ impl OriginalModelCleanup {
             .expect("original model follow belongs to its admitted worker")
             .worker
             .token();
+        struct NotifyOnDrop(CleanupChanges);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                self.0.0.send_replace(());
+            }
+        }
         let job = tokio::spawn(async move {
+            let _notify = NotifyOnDrop(original.changes.clone());
             if let Err(error) = observer.wait().await {
                 original.retain_failure(error);
                 original.physical.observe(&RunError::CleanupUnconfirmed);
@@ -490,30 +498,21 @@ impl DriverModel {
     ) -> BoxFuture<'static, Result<(), RunError>> {
         self.workers.close();
         let workers = self.workers.clone();
-        let original = self.original_cleanup.clone();
         let conversation = self.conversation.clone();
         async move {
-            // Only tracked main workers register follow-ups; draining seals this set.
+            // Drain owned local workers only; external adapter continuations notify
+            // via model_changes so an unconfirmed remote ACK cannot block close().
             workers.wait().await;
             let session = conversation.lock().unwrap().as_ref().cloned();
             if let Some(session) = session {
                 session.retire();
             }
-            let continuations = original.continuations.lock().unwrap().clone();
-            for (_, continuation) in continuations {
-                continuation.await.map_err(|error| {
-                    RunError::ReconciliationRequired(format!(
-                        "original model cleanup observer failed: {error}"
-                    ))
-                })?;
-            }
-            workers.wait().await;
             Ok(())
         }
         .boxed()
     }
     pub(in crate::owner) fn original_cleanup_signals(&self) -> Vec<BoxFuture<'static, ()>> {
-        vec![
+        let mut signals = vec![
             self.original_worker_join()
                 .map(|result| {
                     if let Err(error) = result {
@@ -521,7 +520,36 @@ impl DriverModel {
                     }
                 })
                 .boxed(),
-        ]
+        ];
+        let continuations = self.original_cleanup.continuations.lock().unwrap().clone();
+        for (_, continuation) in continuations {
+            signals.push(
+                async move {
+                    if let Err(error) = continuation.await {
+                        tracing::error!(%error, "Original model cleanup observer failed to join");
+                    }
+                }
+                .boxed(),
+            );
+        }
+        signals
+    }
+    pub(in crate::owner) fn is_cleanup_unrecoverable(&self) -> bool {
+        !self.original_cleanup.physical.confirmed()
+            || self
+                .original_cleanup
+                .runtime
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|observer| observer.status().is_err())
+            || self
+                .original_cleanup
+                .continuations
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, continuation)| matches!(continuation.peek(), Some(Err(_))))
     }
     pub(in crate::owner) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
         self.workers.close();

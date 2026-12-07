@@ -695,6 +695,13 @@ impl<T> Runtime<T> {
     }
 
     /// Finish children and confirm all work/resources before replacing an owner.
+    pub fn parent(&self, activation: &Activation) -> Option<&InstanceId> {
+        self.owner(activation)
+            .ok()
+            .and_then(|live| live.plan.as_ref())
+            .and_then(|plan| plan.parent.as_ref())
+    }
+
     pub fn finish_cleanup(&mut self, activation: &Activation) -> Result<(), Error> {
         let live = self.owner(activation)?;
         if live.phase != Phase::Retiring {

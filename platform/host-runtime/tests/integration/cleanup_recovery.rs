@@ -116,6 +116,10 @@ enum CloseBehavior {
         error: String,
         closed: Arc<Notify>,
     },
+    PanickingWithFakeRecovery {
+        closed: Arc<Notify>,
+        recovery_called: Arc<std::sync::atomic::AtomicBool>,
+    },
     ImmediateOk,
 }
 
@@ -135,6 +139,13 @@ impl NativeOwner for ControlledOwner {
                     Err(error)
                 })
             }
+            CloseBehavior::PanickingWithFakeRecovery { closed, .. } => {
+                let closed = closed.clone();
+                Box::pin(async move {
+                    closed.notify_waiters();
+                    panic!("boom during close");
+                })
+            }
             CloseBehavior::ImmediateOk => Box::pin(async { Ok(()) }),
         }
     }
@@ -147,6 +158,12 @@ impl NativeOwner for ControlledOwner {
                     rx.await
                         .unwrap_or_else(|_| Err("recovery channel dropped".into()))
                 }))
+            }
+            CloseBehavior::PanickingWithFakeRecovery {
+                recovery_called, ..
+            } => {
+                recovery_called.store(true, Ordering::SeqCst);
+                Some(Box::pin(async { Ok(()) }))
             }
             CloseBehavior::Unrecoverable { .. } | CloseBehavior::ImmediateOk => None,
         }
@@ -506,4 +523,559 @@ async fn unrecoverable_cleanup_unconfirmed_fails_refresh_fast_without_wedging() 
         .expect("host shutdown must not hang");
     assert!(shutdown.is_err());
     harness.serve_task.abort();
+}
+
+#[tokio::test]
+async fn close_panic_never_enters_recovery_and_stays_fenced() {
+    let closed = Arc::new(Notify::new());
+    let recovery_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let harness = Harness::start(CloseBehavior::PanickingWithFakeRecovery {
+        closed: closed.clone(),
+        recovery_called: recovery_called.clone(),
+    })
+    .await;
+
+    let mut client = harness.connect().await;
+    assert_eq!(ping(&client).await, "v1");
+
+    let closed_wait = closed.notified();
+    harness.commit_generation(1, "v2").await;
+    tokio::time::timeout(Duration::from_secs(5), closed_wait)
+        .await
+        .expect("old activation close must run");
+
+    tokio::time::timeout(Duration::from_secs(5), client.refresh())
+        .await
+        .expect("refresh must converge promptly after close panic")
+        .expect("refresh should finish with degraded catalogue");
+
+    assert!(
+        !recovery_called.load(Ordering::SeqCst),
+        "panicked close must never invoke cleanup_recovery"
+    );
+    assert_eq!(
+        harness.starts.load(Ordering::SeqCst),
+        1,
+        "replacement must stay fenced after close panic"
+    );
+    let cleanup_error = harness
+        .host
+        .status()
+        .cleanup_error
+        .expect("panicked close must record cleanup_error");
+    assert!(
+        cleanup_error.contains("panicked"),
+        "unexpected cleanup_error: {cleanup_error}"
+    );
+
+    client.close().await.unwrap();
+    let shutdown = tokio::time::timeout(Duration::from_secs(5), harness.host.shutdown())
+        .await
+        .expect("host shutdown must not hang");
+    assert!(shutdown.is_err());
+    harness.serve_task.abort();
+}
+
+#[tokio::test]
+async fn second_adoption_during_recovery_starts_latest_revision() {
+    use maka_host_runtime::application::{Application, transport::PeerPolicy};
+
+    let dir = tempfile::tempdir().unwrap();
+    private_directory(dir.path()).unwrap();
+    let root = Arc::new(
+        RootOwner::create(
+            &dir.path().join("root"),
+            &RootNamespaces {
+                ownership: dir.path().join("ownership"),
+                control: dir.path().join("control"),
+            },
+        )
+        .unwrap(),
+    );
+    let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+    let contract = test_contract();
+    let pkg = package(
+        "test.cleanup.service",
+        json!({
+            "implementation": {"kind": "native", "implementation": TEST_SERVICE_IMPL},
+            "configuration": {"type": "object", "required": ["generation"], "properties": {"generation": {"type": "string"}}},
+            "imports": {},
+            "exports": {"Ping": {"contract": contract, "availability": "required"}}
+        }),
+    );
+    let service_key = Uuid::new_v4();
+    let deployment = Uuid::new_v4();
+    let commit = |expected: u64, generation: &str| {
+        let store = store.clone();
+        let pkg = pkg.clone();
+        let generation = generation.to_string();
+        async move {
+            store
+                .commit_application(
+                    deployment,
+                    expected,
+                    serde_json::from_value(json!({
+                        "instances": {
+                            "service": {
+                                "key": service_key,
+                                "package": {"source": "pinned", "package": pkg.application_ref()},
+                                "usePackage": "host",
+                                "configuration": {"values": {"generation": generation}}
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                    vec![],
+                    vec![pkg],
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let _rev1 = commit(0, "v1").await;
+
+    let closed = Arc::new(Notify::new());
+    let (release_tx, release_rx) = oneshot::channel();
+    let started_generations = Arc::new(Mutex::new(Vec::<String>::new()));
+    let first_close = Arc::new(Mutex::new(Some(CloseBehavior::Recoverable {
+        error: "agent_cleanup_unconfirmed".into(),
+        closed: closed.clone(),
+        recovery: Mutex::new(Some(release_rx)),
+    })));
+    let started_for_factory = started_generations.clone();
+    let mut native = NativeRegistry::default();
+    native
+        .insert(
+            TEST_SERVICE_IMPL.into(),
+            Arc::new(move |_context: NativeContext, config: Value| {
+                let first_close = first_close.clone();
+                let started = started_for_factory.clone();
+                Box::pin(async move {
+                    let generation = config["generation"].as_str().unwrap().to_string();
+                    started.lock().unwrap().push(generation.clone());
+                    let behavior = first_close
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or(CloseBehavior::ImmediateOk);
+                    let handler: Arc<dyn Handler> = Arc::new(PingHandler { generation });
+                    NativeActivation {
+                        exports: Ok(BTreeMap::from([(
+                            "Ping".into(),
+                            Published {
+                                contract: test_contract(),
+                                value: handler,
+                            },
+                        )])),
+                        owner: Arc::new(ControlledOwner { behavior }),
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+    let loaded = store.load_application(deployment).await.unwrap().unwrap();
+    let policy = Arc::new(PeerPolicy::default());
+    let application =
+        Application::start_loaded(store.clone(), loaded, native, policy.issuer(), policy, None)
+            .unwrap();
+    application.ready().await.unwrap();
+    assert_eq!(*started_generations.lock().unwrap(), vec!["v1"]);
+
+    let closed_wait = closed.notified();
+    let rev2 = commit(1, "v2").await;
+    application.adopt_committed(rev2).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), closed_wait)
+        .await
+        .expect("v1 close must run");
+
+    // Synchronously adopt rev3 while v1 is still Recovering.
+    let rev3 = commit(2, "v3").await;
+    application.adopt_committed(rev3).await.unwrap();
+    assert_eq!(*started_generations.lock().unwrap(), vec!["v1"]);
+
+    release_tx.send(Ok(())).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), application.ready())
+        .await
+        .expect("ready() must complete after recovery")
+        .expect("ready() must succeed");
+
+    assert_eq!(*started_generations.lock().unwrap(), vec!["v1", "v3"]);
+    assert!(application.client().snapshot().cleanup_error.is_none());
+    application.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn client_close_unblocks_in_flight_refresh_without_stopping_host_or_peer() {
+    let closed = Arc::new(Notify::new());
+    let (release_tx, release_rx) = oneshot::channel();
+    let harness = Harness::start(CloseBehavior::Recoverable {
+        error: "agent_cleanup_unconfirmed".into(),
+        closed: closed.clone(),
+        recovery: Mutex::new(Some(release_rx)),
+    })
+    .await;
+
+    let mut client_a = harness.connect().await;
+    let mut client_b = harness.connect().await;
+    assert_eq!(ping(&client_a).await, "v1");
+    assert_eq!(ping(&client_b).await, "v1");
+
+    let closed_wait = closed.notified();
+    harness.commit_generation(1, "v2").await;
+    tokio::time::timeout(Duration::from_secs(5), closed_wait)
+        .await
+        .expect("old activation close must run");
+
+    // Start client_a.refresh() against the real Host while v1 is held in Recovering,
+    // then cancel it (leaving client_a in Phase::Lost) and close client_a.
+    let cancelled = tokio::time::timeout(Duration::from_millis(50), client_a.refresh()).await;
+    assert!(
+        cancelled.is_err(),
+        "refresh must remain blocked while recovery is pending"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), client_a.close())
+        .await
+        .expect("client_a.close() must not deadlock on in-flight refresh")
+        .expect("client_a.close() must receive real Closed acknowledgement");
+
+    let status = harness.host.status();
+    assert!(!status.closing && !status.closed, "Host must remain alive");
+
+    // Releasing recovery lets client_b refresh and reach v2 on the still-live Host.
+    release_tx.send(Ok(())).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), client_b.refresh())
+        .await
+        .expect("client_b.refresh() must complete after recovery")
+        .expect("client_b.refresh() must succeed");
+    assert_eq!(ping(&client_b).await, "v2");
+
+    client_b.close().await.unwrap();
+    harness.host.shutdown().await.unwrap();
+    harness.serve_task.abort();
+}
+
+#[tokio::test]
+async fn removing_instance_with_unrecoverable_cleanup_fails_global_ready_but_keeps_healthy_active()
+{
+    use maka_host_runtime::application::{Application, transport::PeerPolicy};
+    use maka_plugin_core::composition::InstanceId;
+
+    let dir = tempfile::tempdir().unwrap();
+    private_directory(dir.path()).unwrap();
+    let root = Arc::new(
+        RootOwner::create(
+            &dir.path().join("root"),
+            &RootNamespaces {
+                ownership: dir.path().join("ownership"),
+                control: dir.path().join("control"),
+            },
+        )
+        .unwrap(),
+    );
+    let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+    let contract = test_contract();
+    let pkg = package(
+        "test.cleanup.service",
+        json!({
+            "implementation": {"kind": "native", "implementation": TEST_SERVICE_IMPL},
+            "configuration": {"type": "object", "required": ["generation"], "properties": {"generation": {"type": "string"}}},
+            "imports": {},
+            "exports": {"Ping": {"contract": contract, "availability": "required"}}
+        }),
+    );
+    let removable_key = Uuid::new_v4();
+    let healthy_key = Uuid::new_v4();
+    let deployment = Uuid::new_v4();
+    let _rev1 = store
+        .commit_application(
+            deployment,
+            0,
+            serde_json::from_value(json!({
+                "instances": {
+                    "removable": {
+                        "key": removable_key,
+                        "package": {"source": "pinned", "package": pkg.application_ref()},
+                        "usePackage": "host",
+                        "configuration": {"values": {"generation": "removable"}}
+                    },
+                    "healthy": {
+                        "key": healthy_key,
+                        "package": {"source": "pinned", "package": pkg.application_ref()},
+                        "usePackage": "host",
+                        "configuration": {"values": {"generation": "healthy"}}
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![pkg.clone()],
+        )
+        .await
+        .unwrap();
+
+    let closed = Arc::new(Notify::new());
+    let closed_for_factory = closed.clone();
+    let mut native = NativeRegistry::default();
+    native
+        .insert(
+            TEST_SERVICE_IMPL.into(),
+            Arc::new(move |_context: NativeContext, config: Value| {
+                let closed = closed_for_factory.clone();
+                Box::pin(async move {
+                    let generation = config["generation"].as_str().unwrap().to_string();
+                    let behavior = if generation == "removable" {
+                        CloseBehavior::Unrecoverable {
+                            error: "fatal_remove_cleanup".into(),
+                            closed,
+                        }
+                    } else {
+                        CloseBehavior::ImmediateOk
+                    };
+                    let handler: Arc<dyn Handler> = Arc::new(PingHandler { generation });
+                    NativeActivation {
+                        exports: Ok(BTreeMap::from([(
+                            "Ping".into(),
+                            Published {
+                                contract: test_contract(),
+                                value: handler,
+                            },
+                        )])),
+                        owner: Arc::new(ControlledOwner { behavior }),
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+    let loaded = store.load_application(deployment).await.unwrap().unwrap();
+    let policy = Arc::new(PeerPolicy::default());
+    let application =
+        Application::start_loaded(store.clone(), loaded, native, policy.issuer(), policy, None)
+            .unwrap();
+    application.ready().await.unwrap();
+
+    // Commit rev 2 removing "removable"; pending is empty, healthy stays active.
+    let closed_wait = closed.notified();
+    let rev2 = store
+        .commit_application(
+            deployment,
+            1,
+            serde_json::from_value(json!({
+                "instances": {
+                    "healthy": {
+                        "key": healthy_key,
+                        "package": {"source": "pinned", "package": pkg.application_ref()},
+                        "usePackage": "host",
+                        "configuration": {"values": {"generation": "healthy"}}
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![pkg.clone()],
+        )
+        .await
+        .unwrap();
+    application.adopt_committed(rev2).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), closed_wait)
+        .await
+        .expect("removed instance close must run");
+
+    let ready_err = tokio::time::timeout(Duration::from_secs(5), application.ready())
+        .await
+        .expect("global ready() must settle")
+        .expect_err("global ready() must not return Ok when removed instance cleanup failed");
+    assert!(
+        ready_err.contains("fatal_remove_cleanup"),
+        "unexpected ready() error: {ready_err}"
+    );
+
+    let healthy_id: InstanceId = serde_json::from_value(json!([healthy_key])).unwrap();
+    application
+        .client()
+        .ready_instance(&healthy_id)
+        .await
+        .expect("healthy active instance must remain readable");
+
+    let shutdown = tokio::time::timeout(Duration::from_secs(5), application.shutdown())
+        .await
+        .expect("application shutdown must not hang");
+    assert!(shutdown.is_err());
+}
+
+#[tokio::test]
+async fn stalled_instance_fails_fast_even_while_unrelated_instance_is_recovering() {
+    use maka_host_runtime::application::{Application, transport::PeerPolicy};
+    use maka_plugin_core::composition::InstanceId;
+
+    let dir = tempfile::tempdir().unwrap();
+    private_directory(dir.path()).unwrap();
+    let root = Arc::new(
+        RootOwner::create(
+            &dir.path().join("root"),
+            &RootNamespaces {
+                ownership: dir.path().join("ownership"),
+                control: dir.path().join("control"),
+            },
+        )
+        .unwrap(),
+    );
+    let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+    let contract = test_contract();
+    let pkg = package(
+        "test.cleanup.service",
+        json!({
+            "implementation": {"kind": "native", "implementation": TEST_SERVICE_IMPL},
+            "configuration": {"type": "object", "required": ["generation"], "properties": {"generation": {"type": "string"}}},
+            "imports": {},
+            "exports": {"Ping": {"contract": contract, "availability": "required"}}
+        }),
+    );
+    let stalled_key = Uuid::new_v4();
+    let recovering_key = Uuid::new_v4();
+    let deployment = Uuid::new_v4();
+    let _rev1 = store
+        .commit_application(
+            deployment,
+            0,
+            serde_json::from_value(json!({
+                "instances": {
+                    "stalled": {
+                        "key": stalled_key,
+                        "package": {"source": "pinned", "package": pkg.application_ref()},
+                        "usePackage": "host",
+                        "configuration": {"values": {"generation": "stalled-v1"}}
+                    },
+                    "recovering": {
+                        "key": recovering_key,
+                        "package": {"source": "pinned", "package": pkg.application_ref()},
+                        "usePackage": "host",
+                        "configuration": {"values": {"generation": "recovering-v1"}}
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![pkg.clone()],
+        )
+        .await
+        .unwrap();
+
+    let stalled_closed = Arc::new(Notify::new());
+    let recovering_closed = Arc::new(Notify::new());
+    let (release_tx, release_rx) = oneshot::channel();
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let stalled_closed_f = stalled_closed.clone();
+    let recovering_closed_f = recovering_closed.clone();
+    let mut native = NativeRegistry::default();
+    native
+        .insert(
+            TEST_SERVICE_IMPL.into(),
+            Arc::new(move |_context: NativeContext, config: Value| {
+                let stalled_closed = stalled_closed_f.clone();
+                let recovering_closed = recovering_closed_f.clone();
+                let release_rx = release_rx.clone();
+                Box::pin(async move {
+                    let generation = config["generation"].as_str().unwrap().to_string();
+                    let behavior = if generation == "stalled-v1" {
+                        CloseBehavior::Unrecoverable {
+                            error: "stalled_instance_error".into(),
+                            closed: stalled_closed,
+                        }
+                    } else if generation == "recovering-v1" {
+                        CloseBehavior::Recoverable {
+                            error: "recovering_instance_pending".into(),
+                            closed: recovering_closed,
+                            recovery: Mutex::new(release_rx.lock().unwrap().take()),
+                        }
+                    } else {
+                        CloseBehavior::ImmediateOk
+                    };
+                    let handler: Arc<dyn Handler> = Arc::new(PingHandler { generation });
+                    NativeActivation {
+                        exports: Ok(BTreeMap::from([(
+                            "Ping".into(),
+                            Published {
+                                contract: test_contract(),
+                                value: handler,
+                            },
+                        )])),
+                        owner: Arc::new(ControlledOwner { behavior }),
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+    let loaded = store.load_application(deployment).await.unwrap().unwrap();
+    let policy = Arc::new(PeerPolicy::default());
+    let application =
+        Application::start_loaded(store.clone(), loaded, native, policy.issuer(), policy, None)
+            .unwrap();
+    application.ready().await.unwrap();
+
+    let stalled_wait = stalled_closed.notified();
+    let recovering_wait = recovering_closed.notified();
+    let rev2 = store
+        .commit_application(
+            deployment,
+            1,
+            serde_json::from_value(json!({
+                "instances": {
+                    "stalled": {
+                        "key": stalled_key,
+                        "package": {"source": "pinned", "package": pkg.application_ref()},
+                        "usePackage": "host",
+                        "configuration": {"values": {"generation": "stalled-v2"}}
+                    },
+                    "recovering": {
+                        "key": recovering_key,
+                        "package": {"source": "pinned", "package": pkg.application_ref()},
+                        "usePackage": "host",
+                        "configuration": {"values": {"generation": "recovering-v2"}}
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![pkg.clone()],
+        )
+        .await
+        .unwrap();
+    application.adopt_committed(rev2).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), stalled_wait)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), recovering_wait)
+        .await
+        .unwrap();
+
+    // Even while recovering-v1 has NOT released yet, ready_instance(stalled) must fail fast!
+    let stalled_id: InstanceId = serde_json::from_value(json!([stalled_key])).unwrap();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        application.client().ready_instance(&stalled_id),
+    )
+    .await
+    .expect("stalled instance must fail fast without waiting on unrelated recovery")
+    .expect_err("stalled instance must fail");
+    assert!(err.contains("stalled_instance_error"), "unexpected: {err}");
+
+    // Now release recovering-v1 and verify recovering-v2 still activates cleanly!
+    release_tx.send(Ok(())).unwrap();
+    let recovering_id: InstanceId = serde_json::from_value(json!([recovering_key])).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        application.client().ready_instance(&recovering_id),
+    )
+    .await
+    .expect("recovering instance must activate after recovery confirms")
+    .expect("recovering instance must become active");
+
+    let shutdown = tokio::time::timeout(Duration::from_secs(5), application.shutdown())
+        .await
+        .expect("shutdown must not hang");
+    assert!(shutdown.is_err());
 }
