@@ -27,16 +27,68 @@ use crate::StoreError;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use maka_packages::Package;
 use maka_plugin_core::{
-    composition::Input,
+    composition::{Input, InstanceId},
+    deployment::DeploymentRef,
     package::{PackageRef, PackageSelection},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
+use uuid::Uuid;
 
 const BASELINE_ID: &str = "maka.product.installation";
 const BASELINE_METADATA_PATH: &str = "installation.json";
+const SETTINGS_DATABASE: &str = "configuration-rust.sqlite";
+
+// Exact pre-v82 Host Configuration wire layout (preserving field declaration order)
+// so sha256(&(source, legacy_configuration)) reproduces legacy application.owner:*
+// peer grants stored in configuration-rust.sqlite and upgrades them in place.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyGrant {
+    methods: BTreeSet<String>,
+    recovery: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyHostEndpoint {
+    consumer: InstanceId,
+    import: String,
+    grant: LegacyGrant,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyNativeGrant {
+    origin: InstanceId,
+    consumer: InstanceId,
+    provider: InstanceId,
+    export: String,
+    methods: BTreeSet<String>,
+    recovery: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum LegacyConfiguration {
+    PublicHost {
+        endpoints: BTreeMap<String, LegacyHostEndpoint>,
+        native: Vec<LegacyNativeGrant>,
+        #[serde(
+            default,
+            rename = "productMethods",
+            skip_serializing_if = "BTreeSet::is_empty"
+        )]
+        product_methods: BTreeSet<String>,
+    },
+}
 
 type RevisionMap = BTreeMap<(String, String), String>;
 
@@ -71,11 +123,17 @@ pub(crate) fn migrate_remove_native_grants(c: &Connection) -> Result<(), StoreEr
 }
 
 fn migrate_launch_configuration(c: &Connection) -> Result<(), StoreError> {
-    let Some(config_raw) = c
+    let Some((deployment_str, config_raw, pending)) = c
         .query_row(
-            "SELECT configuration FROM application_launch WHERE singleton = 1",
+            "SELECT deployment, configuration, pending FROM application_launch WHERE singleton = 1",
             [],
-            |row| row.get::<_, String>(0),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            },
         )
         .optional()?
     else {
@@ -88,12 +146,98 @@ fn migrate_launch_configuration(c: &Connection) -> Result<(), StoreError> {
     if obj.get("kind").and_then(Value::as_str) == Some("public_host")
         && obj.remove("native").is_some()
     {
+        // Upgrade matching legacy application.owner:* peer grants in configuration-rust.sqlite
+        // in place before stripping "native" from application_launch.configuration, so runtime
+        // Host code never needs pre-v82 deserialization branches.
+        upgrade_legacy_peer_grants_in_place(c, &deployment_str, &config_raw, pending.as_deref())?;
         let updated = serde_json::to_string(&config)?;
         c.execute(
             "UPDATE application_launch SET configuration = ?1 WHERE singleton = 1",
             params![updated],
         )?;
     }
+    Ok(())
+}
+
+fn upgrade_legacy_peer_grants_in_place(
+    c: &Connection,
+    deployment_str: &str,
+    config_raw: &str,
+    pending: Option<&[u8]>,
+) -> Result<(), StoreError> {
+    let Some(db_path) = c.path().filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    let Some(root_dir) = Path::new(db_path).parent() else {
+        return Ok(());
+    };
+    let cfg_path = root_dir.join(SETTINGS_DATABASE);
+    match std::fs::symlink_metadata(&cfg_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Err(invalid("settings database path is not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let Some(current_revision) = c
+        .query_row(
+            "SELECT revision FROM application_deployments WHERE id = ?1",
+            params![deployment_str],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let current_revision =
+        u64::try_from(current_revision).map_err(|_| invalid("negative deployment revision"))?;
+    let deployment = Uuid::parse_str(deployment_str)
+        .map_err(|_| invalid("invalid application_launch deployment id"))?;
+    let resolved = crate::root::resolve(root_dir)?;
+    let legacy_config: LegacyConfiguration = serde_json::from_str(config_raw)?;
+
+    let mut revisions = vec![current_revision];
+    if let Some(pending_bytes) = pending
+        && let Ok(pending_val) = serde_json::from_slice::<Value>(pending_bytes)
+        && let Some(expected_rev) = pending_val.get("expected_revision").and_then(Value::as_u64)
+        && !revisions.contains(&expected_rev)
+    {
+        revisions.push(expected_rev);
+    }
+
+    let device_grant = format!("host.peer.v1:{}:{deployment}", resolved.root_id());
+    let mut legacy_grants = Vec::with_capacity(revisions.len());
+    for revision in revisions {
+        let source = DeploymentRef {
+            state_domain: resolved.root_id().to_owned(),
+            deployment,
+            revision,
+        };
+        let publication = serde_json::to_vec(&(&source, &legacy_config))?;
+        legacy_grants.push(format!(
+            "application.owner:{}",
+            hex::encode(Sha256::digest(publication))
+        ));
+    }
+
+    let mut settings = Connection::open_with_flags(
+        &cfg_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    settings.busy_timeout(Duration::from_secs(5))?;
+    let tx = settings.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let has_table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'host_peer_access')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_table {
+        let mut update =
+            tx.prepare_cached("UPDATE host_peer_access SET host_grant = ?1 WHERE host_grant = ?2")?;
+        for legacy_grant in &legacy_grants {
+            update.execute(params![&device_grant, legacy_grant])?;
+        }
+    }
+    tx.commit().map_err(StoreError::CommitUnknown)?;
     Ok(())
 }
 

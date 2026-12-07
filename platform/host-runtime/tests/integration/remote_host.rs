@@ -1329,3 +1329,173 @@ async fn status_queries_unblock_when_bootstrap_aborts_or_host_closes() {
         wait_for_server(server).await;
     }
 }
+
+#[tokio::test]
+async fn pre_v82_legacy_peer_pairing_is_upgraded_in_place_by_v82_migration() {
+    use maka_host_runtime::application::host::migrate_host_peer_grants;
+    use sha2::Digest;
+
+    #[derive(serde::Serialize)]
+    struct PreV82NativeGrant {
+        origin: Vec<Uuid>,
+        consumer: Vec<Uuid>,
+        provider: Vec<Uuid>,
+        export: String,
+        methods: BTreeSet<String>,
+        recovery: bool,
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum PreV82Configuration {
+        PublicHost {
+            endpoints: BTreeMap<String, maka_host_runtime::application::transport::HostEndpoint>,
+            native: Vec<PreV82NativeGrant>,
+        },
+    }
+
+    for via_explicit_migrate in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        private_directory(dir.path()).unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let pre_v82: Vec<_> = ROOT_MIGRATIONS
+            .iter()
+            .filter(|m| m.version < 82)
+            .copied()
+            .collect();
+        let store = Arc::new(RootStore::open(root.clone(), &pre_v82).await.unwrap());
+        let contract = logs::contract();
+        let logs_pkg = package(
+            "test.logs",
+            json!({
+                "implementation":{"kind":"native","implementation":logs::HOST_LOGS},
+                "configuration":{"type":"object"},"imports":{},
+                "exports":{"HostLogs":{"contract":contract,"availability":"required"}}
+            }),
+        );
+        let gateway_pkg = package(
+            "test.gateway",
+            json!({
+                "implementation":{"kind":"native","implementation":GATEWAY},
+                "configuration":{"type":"object"},"exports":{},
+                "imports":{"hostLogs":{"contract":contract,"cardinality":{"kind":"one"}}}
+            }),
+        );
+        let consumer = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({"instances":{
+                    "logs":{"key":Uuid::new_v4(),"package":{"source":"pinned","package":logs_pkg.application_ref()},"usePackage":"host"},
+                    "gateway":{"key":consumer,"package":{"source":"pinned","package":gateway_pkg.application_ref()},"usePackage":"host",
+                        "bindings":{"hostLogs":[{"kind":"instance","path":["logs"],"export":"HostLogs"}]}}
+                }}))
+                .unwrap(),
+                vec![],
+                vec![logs_pkg, gateway_pkg],
+            )
+            .await
+            .unwrap();
+
+        let endpoints: BTreeMap<String, maka_host_runtime::application::transport::HostEndpoint> =
+            serde_json::from_value(json!({
+                "hostLogs":{"consumer":[consumer],"import":"hostLogs","grant":{"methods":["read","watch"],"recovery":false}}
+            }))
+            .unwrap();
+        let legacy_config = PreV82Configuration::PublicHost {
+            endpoints,
+            native: vec![PreV82NativeGrant {
+                origin: vec![consumer],
+                consumer: vec![consumer],
+                provider: vec![Uuid::new_v4()],
+                export: "HostLogs".into(),
+                methods: BTreeSet::from(["read".into()]),
+                recovery: false,
+            }],
+        };
+        let legacy_grant = format!(
+            "application.owner:{}",
+            hex::encode(sha2::Sha256::digest(
+                serde_json::to_vec(&(&source, &legacy_config)).unwrap()
+            ))
+        );
+        store
+            .select_committed_application_launch(
+                source.clone(),
+                serde_json::to_value(&legacy_config).unwrap(),
+            )
+            .await
+            .unwrap();
+        store.drain().await;
+
+        let valid_peer = PeerId::new("valid-legacy-peer".into()).unwrap();
+        let obsolete_peer = PeerId::new("obsolete-legacy-peer".into()).unwrap();
+        let settings = maka_config::ConfigurationStore::for_root(root.clone())
+            .await
+            .unwrap();
+        settings
+            .grant_host_peer_access(valid_peer.clone(), legacy_grant)
+            .await
+            .unwrap();
+        settings
+            .grant_host_peer_access(
+                obsolete_peer.clone(),
+                format!("application.owner:{}", "0".repeat(64)),
+            )
+            .await
+            .unwrap();
+        settings.close().await.unwrap();
+
+        // Cold upgrade to current schema (v82 upgrades host_peer_access in place).
+        let upgraded = Arc::new(
+            RootStore::open(root.clone(), ROOT_MIGRATIONS)
+                .await
+                .unwrap(),
+        );
+        let launch = upgraded.application_launch().await.unwrap().unwrap();
+        assert!(launch.configuration.get("native").is_none());
+        let current_config: Configuration = serde_json::from_value(launch.configuration).unwrap();
+
+        if via_explicit_migrate {
+            migrate_host_peer_grants(&upgraded, &source, &current_config)
+                .await
+                .unwrap();
+        }
+
+        let host = Host::open_with_options(
+            upgraded.clone(),
+            deployment,
+            Default::default(),
+            None,
+            current_config,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Options::default()
+            },
+        )
+        .await
+        .unwrap();
+        let devices = host.list_peer_access().await.unwrap();
+        assert_eq!(
+            devices
+                .iter()
+                .map(|d| d.peer_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![valid_peer.as_str()],
+            "valid legacy pairing must be upgraded in place by v82 while obsolete pairings are pruned (via_explicit_migrate={via_explicit_migrate})"
+        );
+        host.shutdown().await.unwrap();
+        upgraded.drain().await;
+    }
+}
