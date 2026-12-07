@@ -50,6 +50,8 @@ export function SessionMenuItems(props: {
   session: SessionActionTarget;
   childrenAvailable?: boolean;
   besideAvailable?: boolean;
+  onMarkRead?: (() => void) | undefined;
+  markReadDisabled?: boolean;
   select(action: SessionMenuAction): void;
 }) {
   const session = props.session;
@@ -109,6 +111,22 @@ export function SessionMenuItems(props: {
       </If>
       <If when={props.childrenAvailable || props.besideAvailable || !!session.appliedRole}>
         <MenuSeparator style={menuSeparatorStyle()} />
+      </If>
+      <If when={Boolean(props.onMarkRead)}>
+        <MenuItem
+          accessibilityLabel={tr('Mark conversation as read')}
+          disabled={session.archived || Boolean(props.markReadDisabled)}
+          onSelect={() => props.onMarkRead?.()}
+          style={{ ...menuRowStyle(), minWidth: 220 }}
+          hoverStyle={menuRowHoverStyle()}
+          focusStyle={menuRowHoverStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="check" color={C.secondary} />
+          <Text accessibilityElementsHidden style={{ ...captionTextStyle, color: C.text }}>
+            {tr('Mark as read')}
+          </Text>
+        </MenuItem>
       </If>
       <Item
         action={session.pinned ? 'unpin' : 'pin'}

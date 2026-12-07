@@ -25,10 +25,17 @@ import { ownTitleBar } from './chrome';
 import { tr } from './locale';
 import { sessionStatusCaption } from './sessionStatus';
 
+import {
+  collectUnread as collectUnreadCore,
+  type UnreadSummary as GenericUnreadSummary,
+} from './unread';
+
 export type BotHead = Pick<
   Output<'agent', 'watchBotOutbox'>,
   'sessionId' | 'through' | 'readThrough' | 'preview' | 'enabled' | 'isBot'
 >;
+export type UnreadSummary = GenericUnreadSummary<BrowserSession>;
+export const collectUnread = collectUnreadCore;
 export type SessionDetail = Output<'agent', 'sessionRead'>;
 type InteractionRecord = NonNullable<SessionDetail['pendingInteractions']>[number];
 
@@ -253,13 +260,11 @@ export function watchNotifications(props: {
     seen = sessions ? new Map(sessions.map((row) => [row.id, row])) : null;
     pending = new Map();
     if (!sessions) cancelInFlight();
-    let unread = 0;
     for (const session of sessions ?? []) {
       const { id, activity, hasUnread, tailMessageId } = session;
       if (id === head.sessionId || session.archived) continue;
       const priorRow = previous?.get(id);
       const before = priorRow && !priorRow.archived ? priorRow : undefined;
-      if (hasUnread) unread++;
       if (props.viewing(id)) continue;
       const waitingChild = !before && previous && (session.branch?.side || session.parentSessionId);
       if (activity === 'waiting' && (waitingChild || (before && before.activity !== activity))) {
@@ -306,8 +311,9 @@ export function watchNotifications(props: {
     const prior = lastBot && lastBot.sessionId === head.sessionId ? lastBot : null;
     const through = Math.max(prior?.through ?? 0, head.through);
     const readThrough = Math.max(prior?.readThrough ?? 0, head.readThrough);
+    const botState = { ...head, through, readThrough };
+    const { count: unread } = collectUnread(sessions, botState);
     if (head.isBot && head.sessionId && through > readThrough) {
-      unread++;
       if (head.enabled && !props.viewing(head.sessionId)) {
         if (connected && head.through > (prior?.through ?? 0)) {
           pending.set(head.sessionId, {
@@ -321,7 +327,7 @@ export function watchNotifications(props: {
       }
     }
     connected = true;
-    lastBot = { ...head, through, readThrough };
+    lastBot = botState;
     if (sessions && badge !== unread) {
       badge = unread;
       void Notifications.setBadge(unread).catch((reason) =>
