@@ -35,6 +35,7 @@ pub struct PreparedPrompt {
     media_view: Option<Arc<media::MediaView>>,
     resources: Option<maka_model::ModelPreparationResources>,
     arena: Option<crate::history::capture_arena::CaptureArena>,
+    media_arena: Option<crate::history::capture_arena::CaptureArena>,
     resident_bytes: usize,
     preparation: Option<Arc<crate::history::preparation::RequestPreparation>>,
     wire: Option<maka_agent_facts::model::prompt_source::PreparedWire>,
@@ -54,6 +55,7 @@ impl PreparedPrompt {
             media_view: None,
             resources: None,
             arena: None,
+            media_arena: None,
             resident_bytes: 0,
             preparation: None,
             wire: None,
@@ -69,6 +71,7 @@ impl PreparedPrompt {
     pub(crate) fn from_canonical(
         body: Prompt,
         arena: crate::history::capture_arena::CaptureArena,
+        media_arena: Option<crate::history::capture_arena::CaptureArena>,
         resources: maka_model::ModelPreparationResources,
         preparation: Arc<crate::history::preparation::RequestPreparation>,
         resident_bytes: usize,
@@ -78,6 +81,7 @@ impl PreparedPrompt {
         prompt.resident_bytes = resident_bytes;
         prompt.preparation = Some(preparation);
         prompt.arena = Some(arena);
+        prompt.media_arena = media_arena;
         prompt
     }
 
@@ -175,15 +179,30 @@ impl PreparedPrompt {
         self.arena = Some(arena);
         self
     }
+    pub fn has_rewritten_media(&self) -> bool {
+        self.media_view
+            .as_ref()
+            .is_some_and(|view| view.has_transforms())
+    }
+
     pub fn cleanup(&self) -> Arc<dyn maka_capabilities::http::UploadCleanup> {
-        Arc::new(MaterializationCleanup(self.arena.clone()))
+        Arc::new(MaterializationCleanup(
+            self.arena.clone(),
+            self.media_arena.clone(),
+        ))
     }
 
     pub async fn close(&self) -> std::io::Result<()> {
-        if let Some(arena) = &self.arena {
-            arena.close().await?;
-        }
-        Ok(())
+        let main = match &self.arena {
+            Some(arena) => arena.close().await,
+            None => Ok(()),
+        };
+        let media = match &self.media_arena {
+            Some(arena) => arena.close().await,
+            None => Ok(()),
+        };
+        main?;
+        media
     }
 
     pub fn overlay_plan_bytes(system: bool, checkpoint: bool, suffixes: usize) -> usize {
@@ -308,6 +327,11 @@ impl PreparedPrompt {
         prior: Option<maka_model::ChatWirePrefix>,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<maka_model::ChatWirePrefix>, crate::RunError> {
+        // Any active MediaView may need decode/resize promotion (or later fit_image_request
+        // promotion) beyond this prefix's try_promote envelope.
+        if self.media_view.is_some() {
+            return Ok(None);
+        }
         let recipes = self
             .recipes()
             .expect("shared snapshot has canonical recipes");
@@ -681,20 +705,28 @@ impl PromptCursor for Cursor {
     }
 }
 
-struct MaterializationCleanup(Option<crate::history::capture_arena::CaptureArena>);
+struct MaterializationCleanup(
+    Option<crate::history::capture_arena::CaptureArena>,
+    Option<crate::history::capture_arena::CaptureArena>,
+);
 impl maka_capabilities::http::UploadCleanup for MaterializationCleanup {
     fn close(
         &self,
     ) -> futures_util::future::BoxFuture<'_, Result<(), maka_capabilities::http::Error>> {
         Box::pin(async move {
-            if let Some(arena) = &self.0 {
-                arena.close().await.map_err(|error| {
-                    maka_capabilities::http::Error::Failed(format!(
-                        "materialization close failed: {error}"
-                    ))
-                })?;
-            }
-            Ok(())
+            let main = match &self.0 {
+                Some(arena) => arena.close().await,
+                None => Ok(()),
+            };
+            let media = match &self.1 {
+                Some(arena) => arena.close().await,
+                None => Ok(()),
+            };
+            main.and(media).map_err(|error| {
+                maka_capabilities::http::Error::Failed(format!(
+                    "materialization close failed: {error}"
+                ))
+            })
         })
     }
 }

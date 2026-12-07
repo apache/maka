@@ -28,7 +28,7 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 use tokio::sync::OwnedSemaphorePermit;
-use wire::source::{MessageMetadata, MessageSource, RecipeCursor, SourceBudget};
+use wire::source::{MessageMetadata, MessageRecipe, MessageSource, RecipeCursor, SourceBudget};
 
 const SLICE_BYTES: usize = 32 * 1024;
 
@@ -198,12 +198,16 @@ impl ChatWirePrefix {
             _ => None,
         };
         let mut tail = Log::default();
+        let mut next_recipe = cursor.next().await.map_err(error)?;
         for message in prefix.messages..recipes.len() {
             tokio::task::coop::consume_budget().await;
-            let recipe =
-                cursor.next().await.map_err(error)?.ok_or_else(|| {
-                    ModelError::Adapter("truncated message recipe directory".into())
-                })?;
+            let recipe = next_recipe
+                .ok_or_else(|| ModelError::Adapter("truncated message recipe directory".into()))?;
+            next_recipe = if message + 1 < recipes.len() {
+                cursor.next().await.map_err(error)?
+            } else {
+                None
+            };
             if !tail.messages.reserve(&resources, 1) {
                 return Ok(None);
             }
@@ -211,12 +215,13 @@ impl ChatWirePrefix {
             prefix.hash.update([MESSAGE_BEGIN]);
             match encoding.options.as_ref() {
                 WireOptions::Chat(_) => {
-                    // With no media there is nothing deferred to the following role.
-                    let mut encoded = chat_compiler.as_mut().expect("Chat compiler").open(
-                        recipe,
-                        true,
-                        budget.clone(),
-                    );
+                    // A Tool message followed by a non-Tool message is permanently closed in
+                    // append-only prefixes; otherwise defer and bail if media is buffered.
+                    let last_tool = next_recipe
+                        .as_ref()
+                        .is_some_and(|next| !matches!(next, MessageRecipe::Tool { .. }));
+                    let compiler = chat_compiler.as_mut().expect("Chat compiler");
+                    let mut encoded = compiler.open(recipe, last_tool, budget.clone());
                     while let Some(item) = encoded.next().await? {
                         if !push_item(
                             &mut tail,
@@ -231,6 +236,10 @@ impl ChatWirePrefix {
                         {
                             return Ok(None);
                         }
+                    }
+                    drop(encoded);
+                    if compiler.has_deferred_media() {
+                        return Ok(None);
                     }
                     if start == prefix.items + tail.items.values.len() {
                         if !tail.items.reserve(&resources, 1) {

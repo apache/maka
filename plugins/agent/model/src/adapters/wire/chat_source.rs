@@ -992,6 +992,9 @@ impl Compiler {
             ..Self::new(options, language)
         }
     }
+    pub(super) fn has_deferred_media(&self) -> bool {
+        !self.media.is_empty()
+    }
     async fn flush(
         &mut self,
         budget: Arc<dyn SourceBudget>,
