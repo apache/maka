@@ -269,9 +269,9 @@ export function projectUnreadSessions<
     workspace: { projectId?: string | null; path: string };
   },
 >(group: ConversationGroup<{ reference: { id: string } }>, candidates: readonly T[]): T[] {
-  const groupIds = new Set(group.sessions);
   const projectId = group.project?.reference.id ?? null;
   const path = group.key.startsWith('path:') ? group.path : null;
+  if (projectId === null && path === null) return [];
   const seen = new Set<string>();
   const matched: T[] = [];
   for (const session of candidates) {
@@ -279,7 +279,6 @@ export function projectUnreadSessions<
       continue;
     }
     const belongs =
-      groupIds.has(session.id) ||
       (projectId !== null && session.workspace.projectId === projectId) ||
       (path !== null && !session.workspace.projectId && session.workspace.path === path);
     if (belongs) {

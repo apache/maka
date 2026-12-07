@@ -221,20 +221,33 @@ test('projectUnreadSessions includes pinned unread sessions owned by the project
       workspace: { projectId: null, path: '/work/scratch' },
     }),
   ];
-  const groups = desktopSidebarGroups(sessions, projects, [], {
+  const crossProjectChild = makeSession('p2-child-under-p1', {
+    parentSessionId: 'p1-regular',
+    hasUnread: true,
+    tailMessageId: 'm-5',
+    workspace: { projectId: 'proj-2', path: '/work/proj-2' },
+  });
+  const groups = desktopSidebarGroups(sessions, projects, [crossProjectChild], {
     byTime: false,
     withEmpty: false,
-    attachBubbles: false,
+    attachBubbles: true,
   });
   const proj1Group = groups.find((g) => g.key === 'project:proj-1');
+  const proj2Group = groups.find((g) => g.key === 'project:proj-2');
   const pathGroup = groups.find((g) => g.key === 'path:/work/scratch');
+  const allCandidates = [...sessions, crossProjectChild];
 
+  assert.equal(proj1Group.nested.has('p2-child-under-p1'), true);
   assert.deepEqual(
-    projectUnreadSessions(proj1Group, sessions).map((s) => s.id),
+    projectUnreadSessions(proj1Group, allCandidates).map((s) => s.id),
     ['p1-pinned', 'p1-regular'],
   );
   assert.deepEqual(
-    projectUnreadSessions(pathGroup, sessions).map((s) => s.id),
+    projectUnreadSessions(proj2Group, allCandidates).map((s) => s.id),
+    ['p2-unread', 'p2-child-under-p1'],
+  );
+  assert.deepEqual(
+    projectUnreadSessions(pathGroup, allCandidates).map((s) => s.id),
     ['path-unread'],
   );
 });
