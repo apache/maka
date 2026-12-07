@@ -33,12 +33,12 @@ import {
 } from 'nsh/base';
 import type { IconName } from '../../../../products/maka/workbench/app/Icon';
 import { tr, type MessageKey } from '../../../../products/maka/workbench/app/locale';
-import { CalloutBlockView } from './blocks/CalloutBlockView';
+import { createCalloutBlockView, type CalloutBlockCallbacks } from './blocks/CalloutBlockView';
 import { createCanvasBlockView, type CanvasBlockCallbacks } from './blocks/CanvasBlockView';
 import { createCodeRefBlockView, type CodeRefCallbacks } from './blocks/CodeRefBlockView';
 import { createMathBlockView, type MathBlockCallbacks } from './blocks/MathBlockView';
 import { createMermaidBlockView, type MermaidBlockCallbacks } from './blocks/MermaidBlockView';
-import { SpecBlockView } from './blocks/SpecBlockView';
+import { createSpecBlockView, type SpecBlockCallbacks } from './blocks/SpecBlockView';
 import { createVideoBlockView, type VideoBlockCallbacks } from './blocks/VideoBlockView';
 import { createWebEmbedBlockView, type WebEmbedCallbacks } from './blocks/WebEmbedBlockView';
 
@@ -276,6 +276,8 @@ export function buildNotesEditorConfig(callbacks: {
   math?: MathBlockCallbacks;
   canvas?: CanvasBlockCallbacks;
   webEmbed?: WebEmbedCallbacks;
+  spec?: SpecBlockCallbacks;
+  callout?: CalloutBlockCallbacks;
 }): {
   extensions: (RichExtension | RichExtensionClass)[];
   plugins: (RichPluginSpec | RichEditorPlugin)[];
@@ -286,6 +288,8 @@ export function buildNotesEditorConfig(callbacks: {
   const MathNodeView = createMathBlockView(callbacks.math);
   const CanvasNodeView = createCanvasBlockView(callbacks.canvas);
   const WebEmbedNodeView = createWebEmbedBlockView(callbacks.webEmbed);
+  const SpecNodeView = createSpecBlockView(callbacks.spec);
+  const CalloutNodeView = createCalloutBlockView(callbacks.callout);
 
   const MakaVideoExtension = defineExtension({
     name: 'makaVideo',
@@ -313,7 +317,7 @@ export function buildNotesEditorConfig(callbacks: {
         source: { default: DEFAULT_SPEC_TEMPLATE },
       },
     },
-    addNodeView: () => SpecBlockView,
+    addNodeView: () => SpecNodeView,
   });
 
   const MakaCalloutExtension = defineExtension({
@@ -327,7 +331,7 @@ export function buildNotesEditorConfig(callbacks: {
         text: { default: '' },
       },
     },
-    addNodeView: () => CalloutBlockView,
+    addNodeView: () => CalloutNodeView,
   });
 
   const MakaCodeRefExtension = defineExtension({
