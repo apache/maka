@@ -770,6 +770,11 @@ impl Owner {
             }
         };
         if let (Some(model), Some(decisions_policy)) = (&basis.model, decisions_policy) {
+            let initial_interrupt_target = match &followup {
+                Some(Followup::Interrupt { run, .. }) => Some(*run),
+                Some(Followup::Resume(handoff)) => Some(handoff.interrupted()),
+                _ => None,
+            };
             let selected = self.selected_tools(&id, &basis, model.editing_tools).ok();
             let catalog = selected
                 .as_ref()
@@ -852,7 +857,9 @@ impl Owner {
                     if handoff.is_some()
                         || matches!(active_delivery, ActiveDelivery::InterruptResume) =>
                 {
-                    if matches!(&view.spec.backend, BackendSpec::Executor { .. }) {
+                    if matches!(&view.spec.backend, BackendSpec::Executor { .. })
+                        && initial_interrupt_target != Some(view.run)
+                    {
                         return Err("agent_admission_failed".into());
                     }
                     if let Some(handoff) = handoff {
