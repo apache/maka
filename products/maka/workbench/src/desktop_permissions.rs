@@ -19,8 +19,9 @@
 
 //! macOS TCC privacy probes for the desktop process.
 //!
-//! macOS caches negative `CGPreflightScreenCaptureAccess()` and
-//! `AXIsProcessTrusted()` results per process: once a resident process observes
+//! macOS caches negative `CGPreflightScreenCaptureAccess()`,
+//! `CGPreflightListenEventAccess()`, and `AXIsProcessTrusted()` results per
+//! process: once a resident process observes
 //! `false`, later grants in System Settings stay invisible until relaunch.
 //! Status checks and permission requests therefore run in short-lived child
 //! processes that inherit the desktop's responsible-process identity; the
@@ -39,6 +40,7 @@ pub const PROBE_ARG: &str = "__maka-desktop-permission-probe";
 pub enum DesktopGrant {
     Accessibility,
     ScreenRecording,
+    InputMonitoring,
 }
 
 impl DesktopGrant {
@@ -46,6 +48,7 @@ impl DesktopGrant {
         match value {
             "accessibility" => Some(Self::Accessibility),
             "screen_recording" => Some(Self::ScreenRecording),
+            "input_monitoring" => Some(Self::InputMonitoring),
             _ => None,
         }
     }
@@ -54,6 +57,7 @@ impl DesktopGrant {
         match self {
             Self::Accessibility => "accessibility",
             Self::ScreenRecording => "screen_recording",
+            Self::InputMonitoring => "input_monitoring",
         }
     }
 }
@@ -70,6 +74,7 @@ pub enum DesktopGrantState {
 pub struct DesktopGrantStates {
     pub accessibility: DesktopGrantState,
     pub screen_recording: DesktopGrantState,
+    pub input_monitoring: DesktopGrantState,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -125,6 +130,8 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
 }
 
 #[cfg(target_os = "macos")]
@@ -134,6 +141,7 @@ fn raw_present(grant: DesktopGrant) -> bool {
         match grant {
             DesktopGrant::Accessibility => AXIsProcessTrusted(),
             DesktopGrant::ScreenRecording => CGPreflightScreenCaptureAccess(),
+            DesktopGrant::InputMonitoring => CGPreflightListenEventAccess(),
         }
     }
 }
@@ -156,6 +164,12 @@ fn raw_request(grant: DesktopGrant, register_screen_recording: fn()) {
                 }
             }
         }
+        DesktopGrant::InputMonitoring => {
+            if !raw_present(DesktopGrant::InputMonitoring) {
+                // SAFETY: argument-free CoreGraphics request.
+                let _ = unsafe { CGRequestListenEventAccess() };
+            }
+        }
     }
 }
 
@@ -166,6 +180,7 @@ struct ProbeSnapshot {
     responsible_pid: libc::pid_t,
     accessibility: bool,
     screen_recording: bool,
+    input_monitoring: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -174,6 +189,7 @@ impl ProbeSnapshot {
         match grant {
             DesktopGrant::Accessibility => self.accessibility,
             DesktopGrant::ScreenRecording => self.screen_recording,
+            DesktopGrant::InputMonitoring => self.input_monitoring,
         }
     }
 }
@@ -309,7 +325,7 @@ pub fn observe(grant: DesktopGrant) -> Result<DesktopGrantState, String> {
     }
 }
 
-/// Blocking observation of both desktop privacy grants in a single child probe.
+/// Blocking observation of desktop privacy grants in a single child probe.
 pub fn observe_all() -> Result<DesktopGrantStates, String> {
     #[cfg(target_os = "macos")]
     {
@@ -322,6 +338,9 @@ pub fn observe_all() -> Result<DesktopGrantStates, String> {
                 screen_recording: classify(snapshot.screen_recording, || {
                     raw_present(DesktopGrant::ScreenRecording)
                 }),
+                input_monitoring: classify(snapshot.input_monitoring, || {
+                    raw_present(DesktopGrant::InputMonitoring)
+                }),
             })
         } else {
             Ok(DesktopGrantStates {
@@ -331,6 +350,11 @@ pub fn observe_all() -> Result<DesktopGrantStates, String> {
                     DesktopGrantState::Missing
                 },
                 screen_recording: if raw_present(DesktopGrant::ScreenRecording) {
+                    DesktopGrantState::Effective
+                } else {
+                    DesktopGrantState::Missing
+                },
+                input_monitoring: if raw_present(DesktopGrant::InputMonitoring) {
                     DesktopGrantState::Effective
                 } else {
                     DesktopGrantState::Missing
@@ -379,16 +403,21 @@ pub fn run_probe(
             "desktop permission probe responsible PID mismatch: expected {expected}, got {actual}"
         ));
     }
-    let (accessibility, screen_recording) = match command {
+    let (accessibility, screen_recording, input_monitoring) = match command {
         ProbeCommand::Status(only) => (
-            only != Some(DesktopGrant::ScreenRecording) && raw_present(DesktopGrant::Accessibility),
-            only != Some(DesktopGrant::Accessibility) && raw_present(DesktopGrant::ScreenRecording),
+            only.is_none_or(|grant| grant == DesktopGrant::Accessibility)
+                && raw_present(DesktopGrant::Accessibility),
+            only.is_none_or(|grant| grant == DesktopGrant::ScreenRecording)
+                && raw_present(DesktopGrant::ScreenRecording),
+            only.is_none_or(|grant| grant == DesktopGrant::InputMonitoring)
+                && raw_present(DesktopGrant::InputMonitoring),
         ),
         ProbeCommand::Request(grant) => {
             raw_request(grant, register_screen_recording);
             (
                 raw_present(DesktopGrant::Accessibility),
                 raw_present(DesktopGrant::ScreenRecording),
+                raw_present(DesktopGrant::InputMonitoring),
             )
         }
     };
@@ -396,8 +425,47 @@ pub fn run_probe(
         responsible_pid: actual,
         accessibility,
         screen_recording,
+        input_monitoring,
     })
     .map_err(|error| error.to_string())?;
     println!("{payload}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn desktop_grant_parses_input_monitoring_and_probe_commands() {
+        assert_eq!(
+            DesktopGrant::parse("input_monitoring"),
+            Some(DesktopGrant::InputMonitoring)
+        );
+        assert_eq!(DesktopGrant::InputMonitoring.as_str(), "input_monitoring");
+        assert_eq!(
+            parse_probe_command(&[OsString::from("status"), OsString::from("input_monitoring")]),
+            Ok(ProbeCommand::Status(Some(DesktopGrant::InputMonitoring)))
+        );
+        assert_eq!(
+            parse_probe_command(&[
+                OsString::from("request"),
+                OsString::from("input_monitoring")
+            ]),
+            Ok(ProbeCommand::Request(DesktopGrant::InputMonitoring))
+        );
+    }
+
+    #[test]
+    fn classify_never_invokes_resident_preflight_when_child_probe_is_false() {
+        assert_eq!(
+            classify(false, || panic!(
+                "must not call resident preflight on negative probe"
+            )),
+            DesktopGrantState::Missing
+        );
+        assert_eq!(classify(true, || false), DesktopGrantState::PendingRestart);
+        assert_eq!(classify(true, || true), DesktopGrantState::Effective);
+    }
 }

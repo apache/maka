@@ -1659,7 +1659,10 @@ impl ApplicationHost {
             services.require_settings_page()?;
             if action == "restart" {
                 if subject != "desktop"
-                    || !matches!(grant.as_str(), "accessibility" | "screen_recording")
+                    || !matches!(
+                        grant.as_str(),
+                        "accessibility" | "screen_recording" | "input_monitoring"
+                    )
                 {
                     return Err("Invalid restart target".into());
                 }

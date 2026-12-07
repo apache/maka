@@ -195,6 +195,7 @@ fn run(
             active.send_replace(is_active);
         },
     );
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     updater_exit.wait_for_in_flight_swap();
     if !*updating_rx.borrow() {
         runtime.block_on(host::quit(bindings));
@@ -268,6 +269,7 @@ pub(crate) fn run_wsl(
     });
     // Only reached if the Direct2D UI thread failed to start; normal shutdown exits
     // inside `run_app_with_config` after `follow_wsl` completes quit + bridge cleanup.
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     let _ = closed_tx.send(true);
     let _ = runtime.block_on(following);
     runtime.shutdown_background();
@@ -479,6 +481,7 @@ async fn follow_wsl(
         bridge = Some(next.bridge);
         disconnected = next.disconnected;
     }
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     let (stopped_tx, stopped_rx) = oneshot::channel();
     with_running_view(move |view| {
         view.stop();

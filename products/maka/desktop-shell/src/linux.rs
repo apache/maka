@@ -140,6 +140,7 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
         window.present();
     });
     let result = app.run_with_args::<&str>(&[]);
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     updater_exit.wait_for_in_flight_swap();
     // Covers display initialization failures and shutdown without close-request.
     glib::MainContext::default().block_on(detach.start());

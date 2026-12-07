@@ -287,6 +287,75 @@ export interface UiSystemMetrics {
   snapshot(): Promise<UiSystemMetricsSnapshot>;
 }
 
+export type UiDesktopCapability = 'keyMapping' | 'menuBarItems';
+
+export type UiDesktopLeaseRevokeReason =
+  | 'userRevoked'
+  | 'pluginReleased'
+  | 'ownerDisposed'
+  | 'superseded'
+  | 'connectionClosed'
+  | 'shellShutdown';
+
+export interface UiDesktopLeaseRequest {
+  readonly capability: UiDesktopCapability;
+  readonly summary: string;
+  readonly details?: readonly string[];
+  readonly scopeDigest?: string;
+}
+
+export interface UiDesktopLease {
+  readonly leaseId: string;
+  readonly token: string;
+  readonly capability: UiDesktopCapability;
+  readonly summary: string;
+  readonly details: readonly string[];
+  readonly scopeDigest: string | null;
+  readonly grantedAtMs: number;
+}
+
+export type UiDesktopLeaseRequestResult =
+  | { readonly status: 'granted'; readonly lease: UiDesktopLease }
+  | {
+      readonly status: 'denied';
+      readonly reason:
+        | 'undeclared'
+        | 'userDenied'
+        | 'permissionRequired'
+        | 'busy'
+        | 'unsupported'
+        | 'disposed';
+    };
+
+export interface UiDesktopLeaseStatus {
+  readonly supported: boolean;
+  readonly declared: boolean;
+  readonly active: boolean;
+  readonly leaseId: string | null;
+  readonly summary: string | null;
+  readonly scopeDigest: string | null;
+  readonly grantedAtMs: number | null;
+}
+
+export interface UiDesktopLeaseRevokedEvent {
+  readonly leaseId: string;
+  readonly capability: UiDesktopCapability;
+  readonly reason: UiDesktopLeaseRevokeReason;
+}
+
+/**
+ * Host-brokered leases for privileged cross-application desktop capabilities.
+ * Requires matching declarations in `application.ui.desktopCapabilities`.
+ * Cooperative API-level scoping in the shared workbench JS isolate; authoritative
+ * lease state and teardown live in Rust `desktop-shell`.
+ */
+export interface UiDesktopLeases {
+  request(input: UiDesktopLeaseRequest): Promise<UiDesktopLeaseRequestResult>;
+  revoke(leaseId?: string): Promise<{ readonly revoked: boolean }>;
+  status(capability: UiDesktopCapability): Promise<UiDesktopLeaseStatus>;
+  onRevoked(listener: (event: UiDesktopLeaseRevokedEvent) => void): () => void;
+}
+
 /**
  * Optional desktop-shell capabilities exposed to UI plugins when running
  * inside a desktop host environment.
@@ -300,6 +369,11 @@ export interface UiDesktop {
   readonly statusItems?: UiStatusItems;
   /** Stateless pull-only read-only desktop system metrics snapshot. */
   readonly systemMetrics?: UiSystemMetrics;
+  /**
+   * Host-brokered leases for privileged desktop capabilities declared in
+   * `application.ui.desktopCapabilities`.
+   */
+  readonly leases?: UiDesktopLeases;
 }
 
 export interface UiContext<Host = UiHost, Element = unknown> {

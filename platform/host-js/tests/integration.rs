@@ -1184,6 +1184,7 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
                     ),
                 ]),
                 contributions: BTreeMap::new(),
+                desktop_capabilities: Vec::new(),
             }),
             composition: None,
         };
@@ -2589,6 +2590,7 @@ async fn multi_host_package_install_wires_acyclic_dag_and_toggles_atomically() {
                     ),
                 ]),
                 contributions: BTreeMap::new(),
+                desktop_capabilities: Vec::new(),
             }),
             composition: None,
         };

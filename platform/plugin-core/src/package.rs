@@ -105,6 +105,15 @@ pub struct EntryDeclaration {
     pub exports: BTreeMap<String, Export>,
 }
 
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum DesktopCapability {
+    KeyMapping,
+    MenuBarItems,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UiEntry {
@@ -113,6 +122,12 @@ pub struct UiEntry {
     #[serde(default)]
     pub imports: BTreeMap<String, Import>,
     pub contributions: BTreeMap<String, UiContribution>,
+    #[serde(
+        default,
+        rename = "desktopCapabilities",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub desktop_capabilities: Vec<DesktopCapability>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -177,6 +192,12 @@ impl UiEntry {
         }
         crate::schema(&self.configuration)?;
         validate_imports(&self.imports)?;
+        let mut seen_capabilities = std::collections::BTreeSet::new();
+        for capability in &self.desktop_capabilities {
+            if !seen_capabilities.insert(*capability) {
+                return Err(Error::Declaration("duplicate desktop capability".into()));
+            }
+        }
         for (id, contribution) in &self.contributions {
             crate::name(id)?;
             let label = match contribution {
@@ -465,5 +486,110 @@ impl NativeDefinition {
                 .map(|(name, contract)| (name.into(), contract))
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deployment::management::{ManagedInstance, UiInstance};
+    use serde_json::json;
+
+    #[test]
+    fn ui_entry_desktop_capabilities_validate_and_skip_empty_serialization() {
+        let omitted: UiEntry = serde_json::from_value(json!({
+            "module": "ui.js",
+            "configuration": { "type": "object" },
+            "contributions": {}
+        }))
+        .unwrap();
+        assert!(omitted.desktop_capabilities.is_empty());
+        omitted.validate().unwrap();
+        assert!(
+            serde_json::to_value(&omitted)
+                .unwrap()
+                .get("desktopCapabilities")
+                .is_none()
+        );
+
+        let valid: UiEntry = serde_json::from_value(json!({
+            "module": "ui.js",
+            "configuration": { "type": "object" },
+            "contributions": {},
+            "desktopCapabilities": ["keyMapping", "menuBarItems"]
+        }))
+        .unwrap();
+        valid.validate().unwrap();
+        assert_eq!(
+            valid.desktop_capabilities,
+            vec![
+                DesktopCapability::KeyMapping,
+                DesktopCapability::MenuBarItems
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&valid).unwrap()["desktopCapabilities"],
+            json!(["keyMapping", "menuBarItems"])
+        );
+
+        let duplicate: UiEntry = serde_json::from_value(json!({
+            "module": "ui.js",
+            "configuration": { "type": "object" },
+            "contributions": {},
+            "desktopCapabilities": ["menuBarItems", "menuBarItems"]
+        }))
+        .unwrap();
+        let err = duplicate.validate().unwrap_err();
+        assert!(err.to_string().contains("duplicate desktop capability"));
+
+        let unknown = serde_json::from_value::<UiEntry>(json!({
+            "module": "ui.js",
+            "configuration": { "type": "object" },
+            "contributions": {},
+            "desktopCapabilities": ["systemMetrics"]
+        }));
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn management_instances_preserve_desktop_capabilities() {
+        let managed: ManagedInstance = serde_json::from_value(json!({
+            "instance": ["00000000-0000-4000-8000-000000000001"],
+            "path": ["demo"],
+            "package": {
+                "id": "demo.plugin",
+                "revision": "sha256-0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "structural": false,
+            "disabled": true,
+            "parentDisabled": false,
+            "desktopCapabilities": ["keyMapping"]
+        }))
+        .unwrap();
+        assert_eq!(
+            managed.desktop_capabilities,
+            vec![DesktopCapability::KeyMapping]
+        );
+
+        let ui: UiInstance = serde_json::from_value(json!({
+            "instance": ["00000000-0000-4000-8000-000000000001"],
+            "path": ["demo"],
+            "package": {
+                "id": "demo.plugin",
+                "revision": "sha256-0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "configuration": {},
+            "module": "ui.js",
+            "definitionBasis": "def",
+            "bindingBasis": "bind",
+            "imports": {},
+            "contributions": {},
+            "desktopCapabilities": ["menuBarItems"]
+        }))
+        .unwrap();
+        assert_eq!(
+            ui.desktop_capabilities,
+            vec![DesktopCapability::MenuBarItems]
+        );
     }
 }

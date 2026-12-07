@@ -164,6 +164,7 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
     }
     permissions::close_all();
     status_items::clear_all();
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     quit.send_replace(true);
     runtime
         .block_on(following)
@@ -290,6 +291,7 @@ async fn follow(
             let visible_frame = visible_main_frame(host_window.as_deref());
             view.stop();
             status_items::clear_all();
+            crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
             if let (Some(frame), Some(window)) = (visible_frame, host_window.as_deref()) {
                 // Keep the host window in the main window's place while reconnecting
                 // without stealing focus from another app.

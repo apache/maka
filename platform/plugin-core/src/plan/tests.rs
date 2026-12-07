@@ -489,6 +489,7 @@ fn compositions_select_nested_or_standalone_ui_roots_without_host_execution() {
                             },
                         ),
                     ]),
+                    desktop_capabilities: Vec::new(),
                 }),
                 composition: None,
             },
@@ -1308,6 +1309,7 @@ fn named_host_entries_form_acyclic_dag_and_reject_reserved_names() {
             ),
         ]),
         contributions: BTreeMap::new(),
+        desktop_capabilities: Vec::new(),
     };
 
     let mut agent_entry = entry();

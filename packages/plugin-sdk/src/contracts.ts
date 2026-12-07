@@ -92053,6 +92053,12 @@ export const contracts: {
                   parentDisabled: {
                     type: 'boolean',
                   },
+                  desktopCapabilities: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/DesktopCapability',
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -92138,6 +92144,10 @@ export const contracts: {
                     additionalProperties: false,
                   },
                 ],
+              },
+              DesktopCapability: {
+                type: 'string',
+                enum: ['keyMapping', 'menuBarItems'],
               },
             },
           },
@@ -93793,6 +93803,12 @@ export const contracts: {
                       $ref: '#/$defs/UiContribution',
                     },
                   },
+                  desktopCapabilities: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/DesktopCapability',
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -94020,6 +94036,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['fallback'],
+              },
+              DesktopCapability: {
+                type: 'string',
+                enum: ['keyMapping', 'menuBarItems'],
               },
             },
           },
