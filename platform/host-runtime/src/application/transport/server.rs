@@ -381,7 +381,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
         };
         if endpoint.binding.registration_epoch() != open.registration_epoch {
             return self
-                .abort("original Host registration is no longer available".into())
+                .send(&Reply::BindingRetired {
+                    reason: "original Host registration is no longer available".into(),
+                    cleanup: Ok(()),
+                })
                 .await;
         }
         if owned && &open.source.consumer != endpoint.binding.consumer().instance() {

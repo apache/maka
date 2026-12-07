@@ -18,7 +18,7 @@
  */
 
 import { formatDuration } from './duration';
-import { ExecutorTokenCounts } from './TurnUsage';
+import { executorUsageSummary } from './TurnUsage';
 import { FadingText, LoadingIndicator, ThinkingMark, ThinkingPeek } from './Loading';
 import { createText, errorText } from './text';
 import { displayText, tr } from './locale';
@@ -274,8 +274,12 @@ export function TurnSummary(props: {
           ? activityCountLabel(turn.foldedWork)
           : activityCounts(props.groups(), props.row)
         : '';
+    const currentUsage = usage();
+    const tokens = currentUsage
+      ? executorUsageSummary(currentUsage, props.expanded() || !props.canFold())
+      : '';
     return (
-      [status, counts].filter(Boolean).join(' · ') ||
+      [status, counts, tokens].filter(Boolean).join(' · ') ||
       (outcome === 'failed' ? tr('Turn work details') : tr('Completed'))
     );
   };
@@ -313,32 +317,15 @@ export function TurnSummary(props: {
           open: !props.expanded(),
         })}
         trailing={
-          <View
-            style={{
-              flexDirection: 'row',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              justifyContent: 'flex-end',
-              maxWidth: '70%',
-              gap: 8,
-            }}
-          >
-            <If when={usage()}>
-              <ExecutorTokenCounts
-                usage={usage()!}
-                style={{ ...captionTextStyle, color: C.muted }}
-              />
-            </If>
-            <If when={props.images && !props.expanded() && props.images.refs().length > 0}>
-              <ToolImageStrip
-                sessionId={props.images!.sessionId}
-                through={props.images!.through}
-                images={props.images!.refs}
-                total={props.images!.total}
-                all={props.images!.all}
-              />
-            </If>
-          </View>
+          <If when={props.images && !props.expanded() && props.images.refs().length > 0}>
+            <ToolImageStrip
+              sessionId={props.images!.sessionId}
+              through={props.images!.through}
+              images={props.images!.refs}
+              total={props.images!.total}
+              all={props.images!.all}
+            />
+          </If>
         }
       >
         <If
@@ -350,7 +337,7 @@ export function TurnSummary(props: {
                   ...disclosureTitleStyle,
                   color: running() ? C.secondary : C.muted,
                 },
-                { numberOfLines: 1 },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
               {label()}

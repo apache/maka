@@ -990,6 +990,13 @@ impl Ctx {
         range: NSRange,
         replacement: Option<&NSString>,
     ) -> bool {
+        if self.surface.upgrade().is_some_and(|surface| {
+            surface.input_paused.get()
+                && !is_replaying(&surface)
+                && !surface.blurring_for_pause.get()
+        }) {
+            return false;
+        }
         let Some(input) = self.user_edit() else {
             return true;
         };
@@ -1748,6 +1755,14 @@ define_text_view!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            if self
+                .ivars()
+                .get()
+                .and_then(|cx| cx.surface.upgrade())
+                .is_some_and(|surface| surface.input_paused.get())
+            {
+                return;
+            }
             let input = self.ivars().get().and_then(|cx| cx.input.upgrade());
             if let Some(input) = &input {
                 input.track_press(event, || {
@@ -1832,6 +1847,14 @@ define_text_view!(
         /// and its text pasted as `pasteBehavior` says.
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&AnyObject>) {
+            if self
+                .ivars()
+                .get()
+                .and_then(|cx| cx.surface.upgrade())
+                .is_some_and(|surface| surface.input_paused.get() && !is_replaying(&surface))
+            {
+                return;
+            }
             if self.ivars().get().is_some_and(|cx| hold_menu_paste(cx, false)) {
                 return;
             }
@@ -1843,6 +1866,14 @@ define_text_view!(
 
         #[unsafe(method(pasteAsPlainText:))]
         fn paste_as_plain_text(&self, sender: Option<&AnyObject>) {
+            if self
+                .ivars()
+                .get()
+                .and_then(|cx| cx.surface.upgrade())
+                .is_some_and(|surface| surface.input_paused.get() && !is_replaying(&surface))
+            {
+                return;
+            }
             if self.ivars().get().is_some_and(|cx| hold_menu_paste(cx, true)) {
                 return;
             }
@@ -2170,6 +2201,12 @@ define_text_view!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            if field_ctx(self)
+                .and_then(|cx| cx.surface.upgrade())
+                .is_some_and(|surface| surface.input_paused.get())
+            {
+                return;
+            }
             let input = field_ctx(self).and_then(|cx| cx.input.upgrade());
             if let Some(input) = &input {
                 input.track_press(event, || {
@@ -2200,6 +2237,12 @@ define_text_view!(
         /// and its text pasted as `pasteBehavior` says.
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&AnyObject>) {
+            if field_ctx(self)
+                .and_then(|cx| cx.surface.upgrade())
+                .is_some_and(|surface| surface.input_paused.get() && !is_replaying(&surface))
+            {
+                return;
+            }
             if field_ctx(self).is_some_and(|cx| hold_menu_paste(&cx, false)) {
                 return;
             }
@@ -2211,6 +2254,12 @@ define_text_view!(
 
         #[unsafe(method(pasteAsPlainText:))]
         fn paste_as_plain_text(&self, sender: Option<&AnyObject>) {
+            if field_ctx(self)
+                .and_then(|cx| cx.surface.upgrade())
+                .is_some_and(|surface| surface.input_paused.get() && !is_replaying(&surface))
+            {
+                return;
+            }
             if field_ctx(self).is_some_and(|cx| hold_menu_paste(&cx, true)) {
                 return;
             }
@@ -2716,6 +2765,15 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            if self
+                .ivars()
+                .cx
+                .surface
+                .upgrade()
+                .is_some_and(|surface| surface.input_paused.get())
+            {
+                return;
+            }
             // An editor that passes the press on (up the responder chain)
             // brings it back here: it ends here then.
             if !self.ivars().forwarding.replace(true) {
@@ -5377,6 +5435,10 @@ pub(crate) fn composing_focused(surface: &Surface) -> bool {
         }
         editor.hasMarkedText() || input.composition.borrow().is_some()
     })
+}
+
+pub(crate) fn focused_id(surface: &Surface) -> Option<nsh_core::NodeId> {
+    focused_editor(surface).map(|(view, _, _)| view.id())
 }
 
 /// Whether `surface` has an editable focused input ready to accept text.

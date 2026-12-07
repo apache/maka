@@ -38,7 +38,7 @@ use nsh_engine::JsonValue;
 use nsh_platform_windows::{AppOptions, AppView, quit_app, run_app_with_config, with_running_view};
 use std::time::{Duration, Instant};
 use tokio::{
-    runtime::{Handle, Runtime},
+    runtime::Runtime,
     sync::{mpsc, oneshot, watch},
 };
 
@@ -186,16 +186,17 @@ fn run(
         .get::<UiReload>()
         .expect("the admitted workbench owns its UI reload channel")
         .take_requests();
+    let attached = shell.attach(config);
+    let reload_config = attached.clone();
+    let (quit_tx, quit_rx) = watch::channel(false);
     carry_out(requests, &runtime);
-    refuse_reloads(reloading, runtime.handle());
-    let result = run_app_with_config(
-        shell.attach(config),
-        window_options(&shell),
-        move |is_active| {
-            active.send_replace(is_active);
-        },
-    );
+    let reload_task = runtime.spawn(serve_reloads(reloading, reload_config, quit_rx));
+    let result = run_app_with_config(attached, window_options(&shell), move |is_active| {
+        active.send_replace(is_active);
+    });
     crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
+    let _ = quit_tx.send(true);
+    let _ = runtime.block_on(reload_task);
     updater_exit.wait_for_in_flight_swap();
     if !*updating_rx.borrow() {
         runtime.block_on(host::quit(bindings));
@@ -248,9 +249,9 @@ pub(crate) fn run_wsl(
         .get::<UiReload>()
         .expect("the admitted workbench owns its UI reload channel")
         .take_requests();
-    refuse_reloads(reloading, runtime.handle());
     let data_dir = config.data_dir.clone();
     let initial = shell.attach(config);
+    let reload_config = initial.clone();
     let (closed_tx, closed_rx) = watch::channel(false);
     let following = runtime.spawn(follow_wsl(
         bindings,
@@ -258,11 +259,12 @@ pub(crate) fn run_wsl(
         disconnected,
         root,
         data_dir,
+        reload_config,
+        reloading,
         target,
         shell,
         exits,
         closed_rx,
-        runtime.handle().clone(),
     ));
     let result = run_app_with_config(initial, options, move |is_active| {
         active.send_replace(is_active);
@@ -374,11 +376,12 @@ async fn follow_wsl(
     mut disconnected: oneshot::Receiver<()>,
     expected_root: String,
     mut data_dir: Option<std::path::PathBuf>,
+    mut reload_config: nsh_engine::EngineConfig,
+    mut reloading: mpsc::UnboundedReceiver<Request>,
     target: wsl_stdio::Target,
     shell: Shell,
     mut exits: mpsc::UnboundedReceiver<()>,
     mut window_closed: watch::Receiver<bool>,
-    runtime: Handle,
 ) {
     let mut bindings = Some(bindings);
     let mut bridge = Some(bridge);
@@ -386,10 +389,20 @@ async fn follow_wsl(
     let mut pause = FIRST_PAUSE;
     'connected: loop {
         let reached = Instant::now();
-        let quit = tokio::select! {
-            biased;
-            _ = wait_for_exit(&mut exits, &mut window_closed) => true,
-            _ = &mut disconnected => false,
+        let mut accepting_reloads = true;
+        let quit = loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_exit(&mut exits, &mut window_closed) => break true,
+                _ = &mut disconnected => break false,
+                request = reloading.recv(), if accepting_reloads => {
+                    if let Some(request) = request {
+                        handle_reload(request, &reload_config);
+                    } else {
+                        accepting_reloads = false;
+                    }
+                }
+            }
         };
         if quit {
             break 'connected;
@@ -456,14 +469,14 @@ async fn follow_wsl(
             bindings: next_bindings,
             config,
         } = next.connection;
-        let reloading = config
+        reloading = config
             .context
             .get::<UiReload>()
             .expect("the admitted workbench owns its UI reload channel")
             .take_requests();
-        refuse_reloads(reloading, &runtime);
         data_dir = config.data_dir.clone();
         let attached = shell.attach(config);
+        reload_config = attached.clone();
         if !run_on_view(
             &mut window_started,
             &mut exits,
@@ -544,12 +557,51 @@ pub(crate) fn choose_local_folder(call: nsh_engine::HostCall) {
     });
 }
 
-fn refuse_reloads(mut requests: tokio::sync::mpsc::UnboundedReceiver<Request>, runtime: &Handle) {
-    runtime.spawn(async move {
-        while let Some(request) = requests.recv().await {
-            if let Request::Pause(ready) = request {
-                let _ = ready.send(Err("the Direct2D window cannot reload its UI".into()));
+async fn serve_reloads(
+    mut requests: mpsc::UnboundedReceiver<Request>,
+    config: nsh_engine::EngineConfig,
+    mut quit: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = quit.changed() => break,
+            request = requests.recv() => {
+                let Some(request) = request else { break; };
+                handle_reload(request, &config);
             }
         }
-    });
+    }
+}
+
+fn handle_reload(request: Request, config: &nsh_engine::EngineConfig) {
+    match request {
+        Request::Pause(ready) => {
+            with_running_view(move |view| {
+                view.pause_input(move |result| {
+                    let _ = ready.send(result);
+                });
+            });
+        }
+        Request::Resume => {
+            with_running_view(move |view| {
+                view.resume_input();
+            });
+        }
+        Request::Reload => {
+            let config = config.clone();
+            with_running_view(move |view| {
+                let visible = view.is_window_visible("main");
+                let mut params = config.host.params();
+                if visible {
+                    params.remove("startHidden");
+                } else {
+                    params.insert("startHidden".into(), JsonValue::Bool(true));
+                }
+                config.host.set_params(params);
+                crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
+                view.load_with_config(config);
+            });
+        }
+    }
 }

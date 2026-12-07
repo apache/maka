@@ -87,7 +87,6 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
         .get::<UiReload>()
         .expect("the admitted workbench owns its UI reload channel")
         .take_requests();
-    refuse_reloads(reloading, runtime.handle());
     let Connection {
         bindings,
         endpoint,
@@ -95,6 +94,7 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
         config,
     } = first;
     let config = shell.attach(config);
+    let reload_config = config.clone();
     let permission_storage = permissions::ParentStorage::from(&config);
     // Keyboard-only navigation also works when the pointer is outside the panel.
     let events = shell.events.clone();
@@ -124,6 +124,8 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
         bindings,
         endpoint,
         epoch,
+        reload_config,
+        reloading,
         permission_storage,
         root,
         shell,
@@ -232,6 +234,8 @@ async fn follow(
     bindings: maka_workbench::bindings::Bindings,
     mut endpoint: std::path::PathBuf,
     mut epoch: uuid::Uuid,
+    mut reload_config: nsh_engine::EngineConfig,
+    mut reloading: mpsc::UnboundedReceiver<Request>,
     mut permission_storage: permissions::ParentStorage,
     root: Root,
     shell: Shell,
@@ -248,6 +252,7 @@ async fn follow(
         let stopped = host::stopped(endpoint.clone(), epoch);
         tokio::pin!(stopped);
         let mut accepting_windows = true;
+        let mut accepting_reloads = true;
         loop {
             tokio::select! {
                 biased;
@@ -256,6 +261,13 @@ async fn follow(
                     break 'connected;
                 }
                 _ = &mut stopped => break,
+                request = reloading.recv(), if accepting_reloads => {
+                    if let Some(request) = request {
+                        handle_reload(request, &reload_config, &alive);
+                    } else {
+                        accepting_reloads = false;
+                    }
+                }
                 request = windows.recv(), if accepting_windows => {
                     if let Some(request) = request {
                         let alive = alive.clone();
@@ -362,13 +374,13 @@ async fn follow(
         if wait_while_updating(&mut updating, &mut quit).await {
             break;
         }
-        let reloading = config
+        reloading = config
             .context
             .get::<UiReload>()
             .expect("the admitted workbench owns its UI reload channel")
             .take_requests();
-        refuse_reloads(reloading, &tokio::runtime::Handle::current());
         let config = shell.attach(config);
+        reload_config = config.clone();
         permission_storage = permissions::ParentStorage::from(&config);
         if !was_shown {
             let mut params = config.host.params();
@@ -428,17 +440,50 @@ fn carry_out(requests: Requests, runtime: &Runtime) {
     });
 }
 
-fn refuse_reloads(
-    mut reloading: tokio::sync::mpsc::UnboundedReceiver<Request>,
-    runtime: &tokio::runtime::Handle,
-) {
-    runtime.spawn(async move {
-        while let Some(request) = reloading.recv().await {
-            if let Request::Pause(ready) = request {
-                let _ = ready.send(Err("the AppKit window cannot reload its UI".into()));
-            }
+fn handle_reload(request: Request, config: &nsh_engine::EngineConfig, alive: &Arc<AtomicBool>) {
+    match request {
+        Request::Pause(ready) => {
+            let alive = Arc::clone(alive);
+            with_running_view(move |view| {
+                if !alive.load(Ordering::Acquire) {
+                    let _ = ready.send(Err("the AppKit window is reconnecting".into()));
+                    return;
+                }
+                view.pause_input(move |result| {
+                    let _ = ready.send(result);
+                });
+            });
         }
-    });
+        Request::Resume => {
+            let alive = Arc::clone(alive);
+            with_running_view(move |view| {
+                if alive.load(Ordering::Acquire) {
+                    view.resume_input();
+                }
+            });
+        }
+        Request::Reload => {
+            let config = config.clone();
+            let alive = Arc::clone(alive);
+            with_running_view(move |view| {
+                if !alive.load(Ordering::Acquire) {
+                    return;
+                }
+                let visible = visible_main_frame(view.view().window().as_deref()).is_some();
+                let mut params = config.host.params();
+                if visible {
+                    params.remove("startHidden");
+                } else {
+                    params.insert("startHidden".into(), JsonValue::Bool(true));
+                }
+                config.host.set_params(params);
+                view.stop();
+                status_items::clear_all();
+                crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
+                view.load_with_config(config);
+            });
+        }
+    }
 }
 
 pub(crate) fn command_only(flags: objc2_app_kit::NSEventModifierFlags) -> bool {

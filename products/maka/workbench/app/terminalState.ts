@@ -179,7 +179,15 @@ export function createTerminals(
               for (;;) {
                 const outcome = await opened.next();
                 if (!current()) return;
-                if (!outcome) throw new UiError('The Host closed the terminal list.');
+                if (!outcome) {
+                  if (reconnects < 5) {
+                    reconnects += 1;
+                    if (reconnects > 1)
+                      await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                    break;
+                  }
+                  throw new UiError('The Host closed the terminal list.');
+                }
                 reconnects = 0;
                 const page = completed(outcome);
                 const resources = [...page.resources];
@@ -202,7 +210,7 @@ export function createTerminals(
             }
           } catch (reason) {
             if (!current()) return;
-            if (isObservationCancelled(reason) && reconnects < 3) {
+            if (isObservationCancelled(reason) && reconnects < 5) {
               reconnects += 1;
               if (reconnects > 1)
                 await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
@@ -480,24 +488,46 @@ function createTerminal(
     const run: Watch<unknown> = { closed: false, stream: null };
     observing = run;
     void (async () => {
+      let reconnects = 0;
       try {
-        const opened = await host.subscribe('terminal', 'watch', target);
-        if (!alive || !active || observing !== run) {
-          await opened.close();
-          return;
-        }
-        run.stream = opened;
-        for (;;) {
-          const value = await opened.next();
-          if (!alive || !active || run.closed || observing !== run) return;
-          if (!value) throw new UiError('The Host closed the terminal resource observation.');
-          entry.set(completed(value));
-          if (state() === 'unavailable' && !terminalRunning(entry())) snapshot();
-        }
-      } catch (reason) {
-        if (!run.closed && alive && active) {
-          console.warn('Could not read terminal output:', reason);
-          fail(new UiError('Could not read terminal output. Try reconnecting.'));
+        while (alive && active && !run.closed && observing === run) {
+          let opened: Awaited<ReturnType<typeof host.subscribe<'terminal', 'watch'>>> | null = null;
+          let retry = false;
+          try {
+            opened = await host.subscribe('terminal', 'watch', target);
+            if (!alive || !active || run.closed || observing !== run) return;
+            run.stream = opened;
+            for (;;) {
+              const value = await opened.next();
+              if (!alive || !active || run.closed || observing !== run) return;
+              if (!value) {
+                if (reconnects < 5) {
+                  retry = true;
+                  break;
+                }
+                throw new UiError('The Host closed the terminal resource observation.');
+              }
+              reconnects = 0;
+              entry.set(completed(value));
+              if (state() === 'unavailable' && !terminalRunning(entry())) snapshot();
+            }
+          } catch (reason) {
+            if (run.closed || !alive || !active || observing !== run) return;
+            if (isObservationCancelled(reason) && reconnects < 5) {
+              retry = true;
+            } else {
+              console.warn('Could not read terminal output:', reason);
+              fail(new UiError('Could not read terminal output. Try reconnecting.'));
+              return;
+            }
+          } finally {
+            if (run.stream === opened) run.stream = null;
+            await opened?.close().catch(() => {});
+          }
+          if (!retry) return;
+          const delay = 250 * 2 ** reconnects;
+          reconnects += 1;
+          await new Promise((resolve) => setTimeout(resolve, delay));
         }
       } finally {
         stop(run);
@@ -522,38 +552,61 @@ function createTerminal(
     state.set('loading');
     error.set('');
     void (async () => {
+      let reconnects = 0;
       try {
-        const opened = await host.subscribe('terminal', 'watchOutput', { target, after });
-        if (!alive || !active || reading !== run) {
-          await opened.close();
-          return;
-        }
-        run.stream = opened;
-        for (;;) {
-          const value = await opened.next();
-          if (!alive || !active || run.closed || reading !== run) return;
-          if (!value) throw new UiError('The Host closed output without an end marker.');
-          const event = completed(value);
-          const applied = grid.apply(event) as { after: number; status: string };
-          after = applied.after;
-          version.set(version() + 1);
-          if (event.kind === 'unavailable') {
-            state.set('unavailable');
-            release();
-            if (!observing) observe();
-            snapshot();
-            break;
+        while (alive && active && !run.closed && reading === run) {
+          let opened: Awaited<ReturnType<typeof host.subscribe<'terminal', 'watchOutput'>>> | null =
+            null;
+          let retry = false;
+          try {
+            opened = await host.subscribe('terminal', 'watchOutput', { target, after });
+            if (!alive || !active || run.closed || reading !== run) return;
+            run.stream = opened;
+            for (;;) {
+              const value = await opened.next();
+              if (!alive || !active || run.closed || reading !== run) return;
+              if (!value) {
+                if (reconnects < 5) {
+                  retry = true;
+                  break;
+                }
+                throw new UiError('The Host closed output without an end marker.');
+              }
+              reconnects = 0;
+              const event = completed(value);
+              const applied = grid.apply(event) as { after: number; status: string };
+              after = applied.after;
+              version.set(version() + 1);
+              if (event.kind === 'unavailable') {
+                state.set('unavailable');
+                release();
+                if (!observing) observe();
+                snapshot();
+                return;
+              }
+              state.set(event.kind === 'closed' ? 'closed' : 'live');
+              if (event.kind === 'closed') {
+                release();
+                return;
+              }
+            }
+          } catch (reason) {
+            if (run.closed || !alive || !active || reading !== run) return;
+            if (isObservationCancelled(reason) && reconnects < 5) {
+              retry = true;
+            } else {
+              console.warn('Could not read terminal output:', reason);
+              fail(new UiError('Could not read terminal output. Try reconnecting.'));
+              return;
+            }
+          } finally {
+            if (run.stream === opened) run.stream = null;
+            await opened?.close().catch(() => {});
           }
-          state.set(event.kind === 'closed' ? 'closed' : 'live');
-          if (event.kind === 'closed') {
-            release();
-            break;
-          }
-        }
-      } catch (reason) {
-        if (!run.closed && alive && active) {
-          console.warn('Could not read terminal output:', reason);
-          fail(new UiError('Could not read terminal output. Try reconnecting.'));
+          if (!retry) return;
+          const delay = 250 * 2 ** reconnects;
+          reconnects += 1;
+          await new Promise((resolve) => setTimeout(resolve, delay));
         }
       } finally {
         stop(run);
