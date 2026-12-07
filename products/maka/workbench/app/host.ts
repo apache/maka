@@ -49,6 +49,7 @@ type Services = {
   setup: ServiceMethods['settingsSetup'];
   management: ServiceMethods['deploymentManager'];
   web: ServiceMethods['workspaceWeb'];
+  notes: ServiceMethods['notes'];
   terminal: ServiceMethods['terminal'];
 };
 type Endpoint = keyof Services;
@@ -192,11 +193,67 @@ export function createHost(application: UiHost) {
     };
   }
 
+  const nativeResolveImageUri = (
+    nativeHost as unknown as { resolveImageUri?: (uri: string) => Promise<string> }
+  ).resolveImageUri;
+  const hasUploadLocalNoteAsset =
+    typeof (nativeHost as unknown as { uploadLocalNoteAsset?: unknown }).uploadLocalNoteAsset ===
+    'function';
+  const hasMaterializeNoteAsset =
+    typeof (nativeHost as unknown as { materializeNoteAsset?: unknown }).materializeNoteAsset ===
+    'function';
+  const hasExportNoteDocument =
+    typeof (nativeHost as unknown as { exportNoteDocument?: unknown }).exportNoteDocument ===
+    'function';
+
   // Local journal methods serialize these actual Rust DTOs. Their receipt business
   // values remain unknown and continue through the application's existing guards.
   return {
     assetUri: (uri: string) => nativeHost.assetUri(uri),
+    resolveImageUri: nativeResolveImageUri
+      ? (uri: string) => nativeResolveImageUri(uri)
+      : undefined,
+    uploadLocalNoteAsset: hasUploadLocalNoteAsset
+      ? (path: string) =>
+          (
+            nativeHost as unknown as {
+              uploadLocalNoteAsset(path: string): Promise<Output<'notes', 'storeAsset'>>;
+            }
+          ).uploadLocalNoteAsset(path)
+      : undefined,
+    materializeNoteAsset: hasMaterializeNoteAsset
+      ? (assetId: string) =>
+          (
+            nativeHost as unknown as {
+              materializeNoteAsset(assetId: string): Promise<string>;
+            }
+          ).materializeNoteAsset(assetId)
+      : undefined,
+    exportNoteDocument: hasExportNoteDocument
+      ? (format: 'html' | 'pdf', suggestedTitle: string, html: string) =>
+          (
+            nativeHost as unknown as {
+              exportNoteDocument(
+                format: 'html' | 'pdf',
+                suggestedTitle: string,
+                html: string,
+              ): Promise<{
+                saved: boolean;
+                path?: string;
+                openedPrintPreview?: boolean;
+                mode?: string;
+              }>;
+            }
+          ).exportNoteDocument(format, suggestedTitle, html)
+      : undefined,
     markdownSource,
+    revealWorkspaceFile: (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>
+      nativeHost.revealWorkspaceFile(sessionId, path),
+    openWorkspaceFile:
+      typeof nativeHost.openWorkspaceFile === 'function'
+        ? (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>
+            nativeHost.openWorkspaceFile(sessionId, path)
+        : undefined,
     openBrowser: (target: string) => nativeHost.openBrowser(target),
     async openLink(target: string, sessionId: string) {
       const source = await markdownSource(sessionId, target);
@@ -204,16 +261,15 @@ export function createHost(application: UiHost) {
         await nativeHost.openBrowser(source.uri);
         return null;
       }
-      if (source.kind === 'image') return source;
-      if ('absolute' in source.path) {
-        const stream = await readFile({ sessionId, path: source.path });
-        try {
-          const file = await stream.readFile();
-          if (file.kind !== 'image') throw new UiError('This file is not a supported image.');
-          return { kind: 'image' as const, uri: file.uri };
-        } finally {
-          await stream.close();
+      if (source.kind === 'image') {
+        if (
+          nativeResolveImageUri &&
+          (source.uri.startsWith('asset:/tool-image/') ||
+            source.uri.startsWith('asset:/attachment-image/'))
+        ) {
+          source.uri = await nativeResolveImageUri(source.uri);
         }
+        return source;
       }
       return {
         path: source.path,
@@ -225,6 +281,9 @@ export function createHost(application: UiHost) {
     query,
     get systemPermissionWindow() {
       return nativeHost.systemPermissionWindow;
+    },
+    get rootId() {
+      return nativeHost.rootId;
     },
     get localFolderPicker() {
       return nativeHost.localFolderPicker;
@@ -317,7 +376,11 @@ export function createHost(application: UiHost) {
 }
 
 export type Host = ReturnType<typeof createHost>;
-export async function searchSessions(host: Host, kind: AgentSessionKind, query: string) {
+export async function searchSessions(
+  host: Pick<Host, 'query'>,
+  kind: AgentSessionKind,
+  query: string,
+) {
   const page = await host.query('agent', 'list', {
     kind,
     filter: 'all',
@@ -328,7 +391,11 @@ export async function searchSessions(host: Host, kind: AgentSessionKind, query: 
   return page.sessions;
 }
 
-const hostContext = context<Host | null>(null);
+// Independent UI bundles share the context key so embedded plugin views (such as
+// composer's attachment thumbnails/viewer) inherit their enclosing HostProvider.
+const HOST_CONTEXT = Symbol.for('maka.hostContext');
+const sharedHost = globalThis as { [HOST_CONTEXT]?: ReturnType<typeof context<Host | null>> };
+const hostContext = (sharedHost[HOST_CONTEXT] ??= context<Host | null>(null));
 export const HostProvider = hostContext.Provider;
 export function useHost(): Host {
   const host = hostContext();

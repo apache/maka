@@ -356,19 +356,23 @@ impl Desktop {
     }
 
     async fn copy_input(&self) -> String {
-        self.target_after(None).await;
         let _ = self.platform.take_clipboard_write();
+        let mut focused = None::<std::time::Instant>;
         let mut acted = None::<std::time::Instant>;
         self.until("the selected draft was not copied", || {
             if let Some(copied) = self.platform.take_clipboard_write() {
                 return Some(copied);
             }
-            if acted.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-                if self.platform.text_input_target().is_none()
+            if self.platform.text_input_target().is_none() {
+                if focused.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
                     && let [composer] = self.controls("Focus message composer").as_slice()
                 {
                     self.press_at(composer.center());
+                    focused = Some(std::time::Instant::now());
                 }
+                return None;
+            }
+            if acted.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                 self.key("a", true);
                 self.key("c", true);
                 acted = Some(std::time::Instant::now());
@@ -415,15 +419,15 @@ impl Desktop {
     /// Enter does nothing until the typed draft can be sent.
     async fn submit(&self) {
         self.control("Send message").await;
-        self.target_after(None).await;
         self.retry(
             "the typed draft was not submitted",
             || self.controls("Send message").is_empty(),
             || {
-                if self.platform.text_input_target().is_none()
-                    && let [composer] = self.controls("Focus message composer").as_slice()
-                {
-                    self.press_at(composer.center());
+                if self.platform.text_input_target().is_none() {
+                    if let [composer] = self.controls("Focus message composer").as_slice() {
+                        self.press_at(composer.center());
+                    }
+                    return;
                 }
                 self.key("enter", false);
             },
@@ -1791,8 +1795,15 @@ async fn desktop_quotes_a_message_into_the_current_session() {
         .await;
     let copy_token_user = desktop
         .until("the token user message action row did not appear", || {
-            let controls = desktop.controls("Copy user message");
-            (controls.len() >= 3).then(|| *controls.last().unwrap())
+            let replies = desktop.controls("Copy message");
+            let prev_reply = replies.iter().rev().nth(1)?;
+            let last_reply = replies.last()?;
+            desktop
+                .controls("Copy user message")
+                .into_iter()
+                .find(|bounds| {
+                    bounds.top() > prev_reply.bottom() && bounds.bottom() < last_reply.top()
+                })
         })
         .await;
     let _ = copy_token_user;
@@ -3177,17 +3188,29 @@ async fn desktop_external_agent_satisfies_new_session_connection_prompt() {
     desktop.new_draft().await;
     desktop.control("Add a model connection").await;
 
+    // Disabled external agents are offered as a connection method of their
+    // vendor: Antigravity under Google Gemini.
     desktop.press("Add a model connection").await;
+    desktop.press("Connect Google Gemini").await;
     desktop.press("Antigravity").await;
+    // The Connection method tab and the runtime's switch below it share its name.
+    let switch = desktop
+        .until("no Antigravity switch below its tab", || {
+            let [tab, switch] = desktop.controls("Antigravity")[..] else {
+                return None;
+            };
+            (switch.origin.y > tab.origin.y).then_some(switch)
+        })
+        .await;
+    desktop.press_at(switch.center());
     desktop
         .press("I understand and accept the external agent permissions")
         .await;
     desktop.press("Confirm permissions and enable").await;
-    // The switch keeps its name in both states. Refresh appears for enabled agents.
-    desktop.control("Refresh").await;
 
-    desktop.press("Back to app").await;
-    desktop.control("Focus message composer").await;
+    desktop
+        .press_until("Back to app", "Focus message composer")
+        .await;
     desktop
         .until(
             "enabled external agent did not clear the missing-connection prompt",
@@ -3200,17 +3223,22 @@ async fn desktop_external_agent_satisfies_new_session_connection_prompt() {
         )
         .await;
 
+    // Settings reopens on the Gemini connection form; the Models page also
+    // lists the enabled agent, with Refresh.
     desktop.press("Open settings").await;
-    desktop.control("Refresh").await;
-    desktop.press("Antigravity").await;
-    desktop
-        .until("the last enabled external agent did not turn off", || {
-            (desktop.controls("Antigravity").len() == 1 && desktop.controls("Refresh").is_empty())
-                .then_some(())
+    let switch = desktop
+        .until("no Antigravity switch in settings", || {
+            match desktop.controls("Antigravity")[..] {
+                [tab, switch] if switch.origin.y > tab.origin.y => Some(switch),
+                [switch] if !desktop.controls("Refresh").is_empty() => Some(switch),
+                _ => None,
+            }
         })
         .await;
-
-    desktop.press("Back to app").await;
+    desktop.press_at(switch.center());
+    desktop
+        .press_until("Back to app", "Focus message composer")
+        .await;
     desktop.control("Add a model connection").await;
 
     // Enabling an external agent from another client on the same Host updates
@@ -3516,8 +3544,18 @@ async fn desktop_spaces_adjacent_folded_bot_turns() {
         rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
         <[_; 3]>::try_from(rows).ok()
     };
-    let reply = desktop.control("▸ Release notes").await;
-    let [first, second, third] = desktop.until("three completed Bot turns", summaries).await;
+    // Read together once the reply sits between its turn and the next: rows
+    // above it may still be mounting when the reply first shows.
+    let ([first, second, third], reply) = desktop
+        .until("three completed Bot turns around the reply", || {
+            let rows = summaries()?;
+            let [reply] = desktop.controls("▸ Release notes")[..] else {
+                return None;
+            };
+            (rows[1].bottom() <= reply.top() && reply.bottom() <= rows[2].top())
+                .then_some((rows, reply))
+        })
+        .await;
     let gap = second.top() - first.bottom();
     desktop.artifact("adjacent-folded-bot-turns");
     assert_eq!(reply.top() - second.bottom(), px(8.));
@@ -3960,7 +3998,7 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
 
     // Re-sync Turn 2 back to Section 48 so the native TOC List sits at the bottom offset,
     // pause follow while viewing Section 48, add a second 48-section turn, then scroll into
-    // Second 01: the reused TOC List must scroll back to Second 01 instead of staying at 34..48.
+    // Second 01: the new turn's TOC must show Second 01 instead of inheriting the bottom offset.
     desktop.press("Jump to section: Section 01").await;
     desktop.control("▸ Section 01 Start").await;
     desktop.hover_at(point(px(900.), px(260.)));

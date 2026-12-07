@@ -46,6 +46,11 @@ impl Subscription {
         self.items.recv().await
     }
 
+    /// Shared cancellation handle for signalling stop without holding `&mut self`.
+    pub fn stop_token(&self) -> CancellationToken {
+        self.items.shared.stop.clone()
+    }
+
     /// Requests stop and closes demand. It does not acknowledge executor cleanup.
     pub fn cancel(&mut self) {
         self.items.cancel();

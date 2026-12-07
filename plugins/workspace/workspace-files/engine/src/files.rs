@@ -132,11 +132,13 @@ pub struct Directory {
     managed: bool,
 }
 impl Directory {
-    /// Interpret Markdown paths on the Host that owns the workspace.
+    /// Interpret user-activated Markdown paths on the Host that owns the workspace.
+    /// Paths inside the editable workspace resolve to WorkspacePath; paths outside it
+    /// (including .git or Host-local paths outside the workspace) resolve to read-only External.
     pub fn resolve_link(
         &self,
         bytes: Vec<u8>,
-        policy: Option<&maka_sandbox::filesystem::Compiled>,
+        home: Option<&Path>,
     ) -> io::Result<crate::path::FileReadPath> {
         use crate::path::FileReadPath;
         #[cfg(windows)]
@@ -145,93 +147,268 @@ impl Directory {
         } else {
             bytes
         };
-        let input = gix::path::from_bstring(bytes).map_err(|_| error("files_invalid_path"))?;
-        let path = gix::path::normalize(self.root_path().join(input).into(), self.root_path())
-            .ok_or_else(|| error("files_invalid_path"))?;
-        let path = path.as_ref();
-        if !path.is_absolute()
-            || path.components().any(|p| {
+        let input = if let Some(home) = home {
+            if bytes == b"~" {
+                home.to_path_buf()
+            } else if let Some(rest) = bytes.strip_prefix(b"~/") {
+                home.join(
+                    gix::path::from_bstring(rest.to_vec())
+                        .map_err(|_| error("files_invalid_path"))?,
+                )
+            } else {
+                #[cfg(windows)]
+                if let Some(rest) = bytes.strip_prefix(b"~\\") {
+                    home.join(
+                        gix::path::from_bstring(rest.to_vec())
+                            .map_err(|_| error("files_invalid_path"))?,
+                    )
+                } else {
+                    gix::path::from_bstring(bytes).map_err(|_| error("files_invalid_path"))?
+                }
+                #[cfg(not(windows))]
+                {
+                    gix::path::from_bstring(bytes).map_err(|_| error("files_invalid_path"))?
+                }
+            }
+        } else {
+            gix::path::from_bstring(bytes).map_err(|_| error("files_invalid_path"))?
+        };
+        let normalized =
+            gix::path::normalize(self.root_path().join(input).into(), self.root_path())
+                .ok_or_else(|| error("files_invalid_path"))?;
+        let path = normalized.as_ref();
+        if !path.is_absolute() {
+            return Err(error("files_invalid_path"));
+        }
+        let has_git_segment = |candidate: &Path| {
+            candidate.components().any(|p| {
                 p.as_os_str()
                     .as_encoded_bytes()
                     .eq_ignore_ascii_case(b".git")
             })
-        {
-            return Err(error("files_invalid_path"));
-        }
-        let workspace = |path: &Path| -> io::Result<Option<FileReadPath>> {
-            if self.excluded(path) || policy.is_some_and(|p| !p.access(path).can_read()) {
-                return Err(error("files_private"));
+        };
+        let workspace = |candidate: &Path| -> io::Result<Option<FileReadPath>> {
+            if self.excluded(candidate) || has_git_segment(candidate) {
+                return Ok(None);
             }
-            path.strip_prefix(self.root_path())
+            candidate
+                .strip_prefix(self.root_path())
                 .ok()
-                .map(|p| WorkspacePath::from_path(p).map(FileReadPath::Workspace))
+                .and_then(|rel| {
+                    if rel.as_os_str().is_empty() {
+                        None
+                    } else {
+                        Some(WorkspacePath::from_path(rel).map(FileReadPath::Workspace))
+                    }
+                })
                 .transpose()
         };
         if let Some(relative) = workspace(path)? {
             return Ok(relative);
         }
-        // Resolve parent aliases (e.g. /tmp on macOS), keeping the final entry no-follow.
-        let parent =
-            dunce::canonicalize(path.parent().ok_or_else(|| error("files_invalid_path"))?)?;
-        let path = parent.join(
-            path.file_name()
-                .ok_or_else(|| error("files_invalid_path"))?,
-        );
-        if let Some(relative) = workspace(&path)? {
+        // Resolve existing parent aliases (e.g. /tmp -> /private/tmp on macOS) so workspace
+        // aliases map back into the workspace; keep missing or root external paths intact so
+        // preview/reveal can surface accurate Absent or Directory states instead of failing early.
+        let resolved = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => match dunce::canonicalize(parent) {
+                Ok(canonical_parent) => canonical_parent.join(name),
+                Err(_) => path.to_path_buf(),
+            },
+            _ => dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        };
+        if let Some(relative) = workspace(&resolved)? {
             return Ok(relative);
         }
         Ok(FileReadPath::External {
-            absolute: path
+            absolute: resolved
                 .to_str()
                 .ok_or_else(|| error("files_invalid_path"))?
                 .to_owned(),
         })
     }
 
-    pub fn read_external_image(
-        &self,
+    /// Read a Host-local file outside the workspace for read-only user preview.
+    /// Follows valid symlinks to files, reports directories/dangling links cleanly,
+    /// and short-circuits non-image binary files on the first chunk to avoid buffering huge binaries.
+    pub fn read_external_file(
         path: &Path,
-        policy: Option<&maka_sandbox::filesystem::Compiled>,
-        version: Option<&str>,
+        expected_version: Option<&str>,
+        image_only: bool,
         cancel: &AtomicBool,
     ) -> io::Result<FileCapture> {
-        if !path.is_absolute()
-            || self.excluded(path)
-            || path.components().any(|p| {
-                p.as_os_str()
-                    .as_encoded_bytes()
-                    .eq_ignore_ascii_case(b".git")
-            })
-            || policy.is_some_and(|p| !p.access(path).can_read())
-        {
-            return Err(error("files_private"));
+        use maka_agent_facts::artifact::content_digest;
+        use std::io::Read;
+
+        interrupted(cancel)?;
+        if !path.is_absolute() {
+            return Err(error("files_invalid_path"));
         }
-        let parent = path.parent().ok_or_else(|| error("files_invalid_path"))?;
-        let (canonical, identity) = crate::directory::capture(parent)?;
-        if canonical != parent {
-            return Err(error("files_changed"));
-        }
-        let directory = Self::open(
-            parent,
-            &identity,
-            &self.private_root,
-            &self.control,
-            None,
-            None,
-            cancel,
-        )?;
-        let name = WorkspacePath::from_path(Path::new(
-            path.file_name()
-                .ok_or_else(|| error("files_invalid_path"))?,
-        ))?;
-        match directory.read_file(&name, version, cancel)? {
-            FileCapture::Ready(file) if !matches!(file.content, FileContent::Image { .. }) => {
-                Ok(FileCapture::Binary {
-                    bytes: file.data.len() as u64,
-                })
+        let link_meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(FileCapture::Absent),
+            Err(err) => return Err(err),
+        };
+        let target_path = if link_meta.file_type().is_symlink() {
+            match std::fs::metadata(path) {
+                Ok(meta) if meta.is_dir() => {
+                    return Ok(FileCapture::Unsupported {
+                        file_kind: FileKind::Directory,
+                    });
+                }
+                Ok(meta) if meta.is_file() => match dunce::canonicalize(path) {
+                    Ok(canonical) => canonical,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        return Ok(FileCapture::Unsupported {
+                            file_kind: FileKind::Symlink,
+                        });
+                    }
+                    Err(err) => return Err(err),
+                },
+                Ok(_) => {
+                    return Ok(FileCapture::Unsupported {
+                        file_kind: FileKind::Other,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Ok(FileCapture::Unsupported {
+                        file_kind: FileKind::Symlink,
+                    });
+                }
+                Err(err) => return Err(err),
             }
-            capture => Ok(capture),
+        } else if link_meta.is_dir() {
+            return Ok(FileCapture::Unsupported {
+                file_kind: FileKind::Directory,
+            });
+        } else if link_meta.is_file() {
+            dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            return Ok(FileCapture::Unsupported {
+                file_kind: FileKind::Other,
+            });
+        };
+
+        let mut file = match std::fs::File::open(&target_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(FileCapture::Absent),
+            Err(err) => return Err(err),
+        };
+        let before = file.metadata()?;
+        if !before.is_file() {
+            return Ok(FileCapture::Unsupported {
+                file_kind: if before.is_dir() {
+                    FileKind::Directory
+                } else {
+                    FileKind::Other
+                },
+            });
         }
+
+        if image_only && before.len() == 0 {
+            return Ok(FileCapture::Binary { bytes: 0 });
+        }
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 8192];
+        let mut reader = (&mut file).take(before.len());
+        let mut checked_prefix = false;
+        while reader.limit() != 0 {
+            interrupted(cancel)?;
+            let count = reader.read(&mut buffer)?;
+            if count == 0 {
+                return Ok(FileCapture::Changed);
+            }
+            let chunk = &buffer[..count];
+            if !checked_prefix {
+                checked_prefix = true;
+                let is_image_header = matches!(
+                    maka_agent_facts::attachment::sniff_binary_mime(chunk),
+                    Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+                );
+                if (image_only && !is_image_header) || (chunk.contains(&0) && !is_image_header) {
+                    return Ok(FileCapture::Binary {
+                        bytes: before.len(),
+                    });
+                }
+            }
+            bytes.extend_from_slice(chunk);
+        }
+        interrupted(cancel)?;
+        let after = file.metadata()?;
+        let same_std_time = |left: io::Result<std::time::SystemTime>,
+                             right: io::Result<std::time::SystemTime>| {
+            match (left, right) {
+                (Ok(a), Ok(b)) => a == b,
+                (Err(_), Err(_)) => true,
+                _ => false,
+            }
+        };
+        if !after.is_file()
+            || after.len() != before.len()
+            || bytes.len() as u64 != before.len()
+            || !same_std_time(before.modified(), after.modified())
+            || !same_std_time(before.created(), after.created())
+        {
+            return Ok(FileCapture::Changed);
+        }
+
+        let digest = content_digest(&bytes);
+        let std_time = |value: Option<std::time::SystemTime>| {
+            value
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+        };
+        let version = content_digest(
+            &serde_json::to_vec(&(
+                target_path.to_string_lossy(),
+                before.len(),
+                std_time(before.created().ok()),
+                std_time(before.modified().ok()),
+                &digest,
+            ))
+            .map_err(io::Error::other)?,
+        );
+        if expected_version.is_some_and(|expected| expected != version) {
+            return Ok(FileCapture::Changed);
+        }
+        let content = if let Ok(mime_type) = crate::image::validate(&bytes) {
+            FileContent::Image {
+                mime_type: mime_type.into(),
+            }
+        } else if !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok() {
+            FileContent::Text
+        } else {
+            return Ok(FileCapture::Binary {
+                bytes: bytes.len() as u64,
+            });
+        };
+        interrupted(cancel)?;
+        Ok(FileCapture::Ready(FileSnapshot {
+            version,
+            digest,
+            content,
+            data: bytes,
+        }))
+    }
+
+    /// Resolve an existing Host-local path outside the workspace for native reveal/open.
+    pub fn reveal_external_target(path: &Path) -> io::Result<PathBuf> {
+        if !path.is_absolute() {
+            return Err(error("files_invalid_path"));
+        }
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            if let Ok(canonical) = dunce::canonicalize(path) {
+                return Ok(canonical);
+            }
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                return Ok(dunce::canonicalize(parent)?.join(name));
+            }
+            return Ok(path.to_path_buf());
+        }
+        if !(meta.is_file() || meta.is_dir()) {
+            return Err(error("files_invalid_path"));
+        }
+        dunce::canonicalize(path)
     }
 
     /// Canonical path of the bound workspace root.
@@ -542,6 +719,3 @@ fn interrupted(cancel: &AtomicBool) -> io::Result<()> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;

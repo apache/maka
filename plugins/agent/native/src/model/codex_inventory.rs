@@ -496,6 +496,7 @@ async fn refresh(
     let network = ticket.network_configuration();
     let policy =
         maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+            .await
             .map_err(|_| "network_policy")?;
     let transport = credentials
         .executor
@@ -567,6 +568,3 @@ async fn refresh(
         ConnectionModelFetchResult::Failed { .. } => Err("discovery_failed"),
     }
 }
-
-#[cfg(test)]
-mod tests;

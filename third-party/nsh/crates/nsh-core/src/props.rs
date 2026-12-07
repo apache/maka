@@ -462,6 +462,14 @@ pub struct Ripple {
 pub struct ViewProps {
     /// Resolved overlay placement for native grid projection; ordinary views have none.
     pub overlay_anchor: Option<crate::overlay::PlacedAnchor>,
+    /// An anchored overlay the platform shows beyond its root view, in the
+    /// area it gave for that root view's overlays
+    /// ([`crate::Core::set_root_overlay_area`]): a desktop draws it in a
+    /// popup window of its own over its frame, which it keeps in the root
+    /// view's coordinates. Set by the core; the view stays in its root view's
+    /// tree for focus, keys, hit testing and accessibility.
+    #[doc(hidden)]
+    pub beyond_root: bool,
     /// A shown overlay's place in the Tab order: right after this view
     /// and before its children, where the app put the overlay (a popover's
     /// content follows its trigger), not at the end of the root view its

@@ -20,7 +20,7 @@
 import { activityTitle } from './toolActivityPresentation';
 import { computed, inputAction, PanResponder, platform, Scroll, signal, Text, View } from 'nsh';
 import type { JSX, ViewRef } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { formatDuration } from './duration';
 import { TokenCount } from './TokenCount';
 import type { Row } from './history';
@@ -38,13 +38,16 @@ import {
   trajectoryZoom,
 } from './trajectory';
 import {
+  Button,
   C,
   captionTextStyle,
   controlStyle,
   Disclosure,
   IconButton,
   inputTextStyle,
+  layered,
   lineWidth,
+  quietFocusStyle,
   radius,
   textTooltip,
 } from './ui';
@@ -117,7 +120,7 @@ export function TrajectoryToolbar(props: {
         paddingHorizontal: 16,
         paddingVertical: 4,
         borderBottomWidth: 1,
-        borderBottomColor: C.line,
+        borderBottomColor: C.lineSoft,
       }}
     >
       <Input
@@ -247,6 +250,7 @@ function TimelineLane(props: {
                 borderRadius: radius(2),
               }}
               hoverStyle={{ opacity: 0.65 }}
+              activeStyle={{ opacity: 0.45 }}
               focusStyle={{ backgroundColor: C.text }}
             >
               <If when={latency() !== undefined}>
@@ -526,17 +530,18 @@ export function TrajectoryRequest(props: {
       onPress={props.select}
       style={{
         ...controlStyle(),
-        backgroundColor: props.selected() ? C.raised : C.surface,
+        backgroundColor: props.selected() ? layered(C.surface, 'selected') : C.surface,
         width: '100%',
         borderRadius: 0,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
         borderBottomWidth: 1,
-        borderBottomColor: C.line,
+        borderBottomColor: C.lineSoft,
       }}
-      hoverStyle={{ backgroundColor: C.card }}
-      focusStyle={{ backgroundColor: C.raised }}
+      surface="filled"
+      fill={C.surface}
+      focusStyle={quietFocusStyle()}
     >
       <Icon name="bot" color={C.muted} />
       <Text style={{ ...captionTextStyle, color: C.muted }}>{requestLabel(props.request())}</Text>
@@ -563,7 +568,7 @@ function Inspector(props: {
           gap: 8,
           paddingHorizontal: 8,
           borderBottomWidth: 1,
-          borderBottomColor: C.line,
+          borderBottomColor: C.lineSoft,
         }}
       >
         <Text style={{ ...captionTextStyle, ...ellipsis, color: C.text, flex: 1, minWidth: 0 }}>
@@ -676,7 +681,7 @@ export function TrajectoryRecord(props: {
         flexDirection: 'row',
         alignItems: 'center',
         borderBottomWidth: 1,
-        borderBottomColor: C.line,
+        borderBottomColor: C.lineSoft,
       }}
     >
       <Button
@@ -688,7 +693,7 @@ export function TrajectoryRecord(props: {
         onPress={props.select}
         style={{
           ...controlStyle(),
-          backgroundColor: props.selected() ? C.raised : C.background,
+          backgroundColor: props.selected() ? layered(C.background, 'selected') : C.background,
           flex: 1,
           minWidth: 0,
           borderRadius: 0,
@@ -698,8 +703,9 @@ export function TrajectoryRecord(props: {
           alignItems: 'center',
           gap: 8,
         }}
-        hoverStyle={{ backgroundColor: C.surface }}
-        focusStyle={{ backgroundColor: C.raised }}
+        surface="filled"
+        fill={C.background}
+        focusStyle={quietFocusStyle()}
       >
         <Text
           style={{

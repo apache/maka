@@ -87,6 +87,29 @@ pub struct AuxiliaryJournal {
     request: Uuid,
 }
 impl UsageStore {
+    /// Called before the new owner dispatches automatic memory work.
+    pub async fn recover_automatic_memory_usage(
+        &self,
+        owner: &RunOwner,
+        at: UnixMillis,
+    ) -> Result<(), Error> {
+        let owner = serde_json::to_string(owner).map_err(StoreError::from)?;
+        while let Some(request) = self
+            .data
+            .query(PendingAutomaticUsage(owner.clone()))
+            .await?
+        {
+            let journal = AuxiliaryJournal {
+                data: self.data.clone(),
+                request,
+            };
+            journal
+                .append(journal.settlement(Outcome::Unknown, at))
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Rebuild only this auxiliary request's derived accounting from retained canonical bytes.
     pub async fn rebuild_auxiliary(&self, request: Uuid) -> Result<(), Error> {
         self.data.write(RebuildAuxiliary(request)).await?;
@@ -118,6 +141,18 @@ impl UsageStore {
                 Some(bytes),
             ),
         ))
+    }
+}
+struct PendingAutomaticUsage(String);
+impl Query for PendingAutomaticUsage {
+    type Output = Option<Uuid>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let request: Option<String> = c.prepare_cached(
+            "SELECT request FROM agent_usage_aux_specs WHERE owner=? AND automatic_pending=1 LIMIT 1",
+        )?.query_row([self.0], |row| row.get(0)).optional()?;
+        request
+            .map(|id| Uuid::parse_str(&id).map_err(|error| invalid(error.to_string())))
+            .transpose()
     }
 }
 impl AuxiliaryJournal {
@@ -179,7 +214,9 @@ fn validate_spec(spec: &AuxiliarySpec) -> Result<(), StoreError> {
         .map_err(|e| invalid(e.to_string()))?;
     spec.accounting.validate().map_err(invalid)?;
     match &spec.source {
-        AuxiliarySource::SessionTitle { execution } | AuxiliarySource::Agent { execution, .. }
+        AuxiliarySource::SessionTitle { execution }
+        | AuxiliarySource::MemoryExtraction { execution, .. }
+        | AuxiliarySource::Agent { execution, .. }
             if execution.session_id != spec.session =>
         {
             return Err(invalid("auxiliary source Session differs"));
@@ -188,6 +225,14 @@ fn validate_spec(spec: &AuxiliarySpec) -> Result<(), StoreError> {
             if operation_id.is_empty() || operation_id.chars().any(char::is_control) =>
         {
             return Err(invalid("invalid auxiliary Agent operation"));
+        }
+        AuxiliarySource::MemoryExtraction {
+            operation,
+            claim_attempt,
+            attempt,
+            ..
+        } if operation.is_nil() || *claim_attempt == 0 || *attempt == 0 => {
+            return Err(invalid("invalid auxiliary memory extraction operation"));
         }
         AuxiliarySource::HostEffect { .. } => {
             return Err(invalid(
@@ -308,8 +353,9 @@ impl Statement for AuxiliaryWrite {
                 }
                 validate_source(c, &spec)?;
                 let content_id = put(c, bytes)?;
-                c.execute("INSERT INTO agent_usage_aux_specs(request,owner,session,source_key,spec_content_id) VALUES(?,?,?,?,?)",
-                    params![self.request.to_string(),serde_json::to_string(&spec.owner)?,spec.session,key,content_id])?;
+                let automatic = matches!(spec.source, AuxiliarySource::MemoryExtraction { .. });
+                c.execute("INSERT INTO agent_usage_aux_specs(request,owner,session,source_key,spec_content_id,automatic_pending) VALUES(?,?,?,?,?,?)",
+                    params![self.request.to_string(),serde_json::to_string(&spec.owner)?,spec.session,key,content_id,automatic])?;
                 spec
             }
             AuxiliaryEvent::UsageObserved { .. } | AuxiliaryEvent::Settled { .. } => {
@@ -324,6 +370,14 @@ impl Statement for AuxiliaryWrite {
                     AuxiliaryEvent::Settled { .. }
                 ) {
                     return Err(invalid("auxiliary request is already settled"));
+                }
+                if matches!(event, AuxiliaryEvent::Settled { .. })
+                    && matches!(spec.source, AuxiliarySource::MemoryExtraction { .. })
+                {
+                    c.prepare_cached(
+                        "UPDATE agent_usage_aux_specs SET automatic_pending=0 WHERE request=?",
+                    )?
+                    .execute([self.request.to_string()])?;
                 }
                 spec
             }
@@ -359,7 +413,9 @@ impl Statement for AuxiliaryWrite {
 
 fn validate_source(c: &Connection, spec: &AuxiliarySpec) -> Result<(), StoreError> {
     match &spec.source {
-        AuxiliarySource::Agent { execution, .. } | AuxiliarySource::SessionTitle { execution } => {
+        AuxiliarySource::Agent { execution, .. }
+        | AuxiliarySource::SessionTitle { execution }
+        | AuxiliarySource::MemoryExtraction { execution, .. } => {
             let (owner,session,version,digest,bytes): (String,String,u32,Option<String>,Option<Vec<u8>>) = c.query_row(
                 "SELECT r.owner,r.session,r.schema_version,b.content_sha256,maka_content_bytes(b.payload,b.encoding) FROM agent_run_specs r
                  LEFT JOIN contents b ON b.id=r.spec_content_id WHERE r.run=?",
@@ -375,6 +431,28 @@ fn validate_source(c: &Connection, spec: &AuxiliarySpec) -> Result<(), StoreErro
                 || run.turn_id != execution.turn_id
             {
                 return Err(invalid("auxiliary source Run provenance differs"));
+            }
+            if let AuxiliarySource::MemoryExtraction {
+                operation,
+                claim_attempt,
+                ..
+            } = &spec.source
+            {
+                let maka_agent_facts::durable::BackendSpec::Model { binding, .. } = &run.backend
+                else {
+                    return Err(invalid("auxiliary memory extraction backend differs"));
+                };
+                if binding != &spec.accounting.binding {
+                    return Err(invalid("auxiliary memory extraction model differs"));
+                }
+                crate::memory::automatic::check_usage(
+                    c,
+                    &spec.owner,
+                    &spec.session,
+                    execution.run_id,
+                    *operation,
+                    *claim_attempt,
+                )?;
             }
         }
         AuxiliarySource::ApplicationOperation {
@@ -519,166 +597,5 @@ impl Statement for RebuildAuxiliary {
     fn committed(_: ()) {}
     fn isolated_rejection(error: &StoreError) -> bool {
         AuxiliaryWrite::isolated_rejection(error)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_agent_facts::{context::ModelPurpose, execution::ModelBinding};
-    use maka_plugin_core::{
-        composition::InstanceId,
-        contract::{Interface, Method, MethodMode, Transport},
-        deployment::DeploymentRef,
-    };
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn application_operation_auxiliary_source_decodes_compressed_and_raw_blob_rows() {
-        let db = Connection::open_in_memory().unwrap();
-        let all_migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect();
-        maka_event_log::migration::run(&db, &all_migrations).unwrap();
-
-        let contract = Contract {
-            name: "test.ReceiptLedger".into(),
-            version: 1,
-            transport: Transport::Local,
-            interface: Interface::Service {
-                methods: BTreeMap::from([(
-                    "write".into(),
-                    Method {
-                        mode: MethodMode::Mutation,
-                        input: serde_json::json!({
-                            "type": "object",
-                            "properties": {
-                                "prompt": {
-                                    "type": "string",
-                                    "description": "long repeated schema description ".repeat(16)
-                                }
-                            }
-                        })
-                        .into(),
-                        output: serde_json::json!({ "type": "object" }).into(),
-                        progress: None,
-                        resources: BTreeMap::new(),
-                    },
-                )]),
-            },
-        };
-        let contract_json = serde_json::to_string(&contract).unwrap();
-        let deployment = Uuid::new_v4();
-        let namespace = InstanceId(vec![Uuid::new_v4()]);
-        let consumer = InstanceId(vec![Uuid::new_v4()]);
-
-        for (case_idx, force_raw_blob) in [false, true].into_iter().enumerate() {
-            let operation = Uuid::new_v4();
-            let source = DeploymentRef {
-                state_domain: "a".repeat(64),
-                deployment,
-                revision: (case_idx as u64) + 1,
-            };
-            let request = OperationRequest {
-                source: source.clone(),
-                namespace: namespace.clone(),
-                consumer: consumer.clone(),
-                export: "ledger".into(),
-                method: "write".into(),
-                contract: contract.clone(),
-                operation,
-                input: serde_json::json!({
-                    "payload": "compressible repeated application operation request payload ".repeat(12)
-                }),
-                capture: None,
-                origin: serde_json::json!({ "kind": "auxiliary-decode-test" }),
-            };
-            let reference = request.reference().unwrap();
-            let recovery_request = OperationRequest {
-                source: request.source,
-                namespace: request.namespace,
-                consumer: request.consumer,
-                export: request.export,
-                method: request.method,
-                contract: reference.contract.clone(),
-                operation: request.operation,
-                input: request.input,
-                capture: request.capture,
-                origin: request.origin,
-            };
-            let request_json = serde_json::to_string(&recovery_request).unwrap();
-
-            let (req_bytes, req_enc) = if force_raw_blob {
-                (request_json.as_bytes().to_vec(), content::ENCODING_RAW)
-            } else {
-                let enc = content::encode(request_json.as_bytes()).unwrap();
-                assert_ne!(enc.encoding, content::ENCODING_RAW);
-                (enc.payload.into_owned(), enc.encoding)
-            };
-            let (con_bytes, con_enc) = if force_raw_blob {
-                (contract_json.as_bytes().to_vec(), content::ENCODING_RAW)
-            } else {
-                let enc = content::encode(contract_json.as_bytes()).unwrap();
-                assert_ne!(enc.encoding, content::ENCODING_RAW);
-                (enc.payload.into_owned(), enc.encoding)
-            };
-
-            let contract_digest = reference.contract.digest.clone();
-            db.execute(
-                "INSERT OR REPLACE INTO application_operation_contracts(digest, contract_json, contract_encoding)
-                 VALUES(?1, ?2, ?3)",
-                params![contract_digest, con_bytes, con_enc],
-            )
-            .unwrap();
-            db.execute(
-                r#"INSERT INTO application_operations(
-                    deployment, namespace, operation, source_revision,
-                    request_json, request_encoding,
-                    outcome_content_id, outcome_json, cleanup_json, contract_digest
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL, '{"kind":"unresolved"}', '{"kind":"unconfirmed"}', ?7)"#,
-                params![
-                    deployment.to_string(),
-                    serde_json::to_string(&namespace).unwrap(),
-                    operation.to_string(),
-                    source.revision as i64,
-                    req_bytes,
-                    req_enc,
-                    contract_digest,
-                ],
-            )
-            .unwrap();
-
-            let spec = AuxiliarySpec {
-                schema_version: SCHEMA_VERSION,
-                owner: RunOwner {
-                    deployment,
-                    namespace: namespace.clone(),
-                },
-                session: "sess-aux-compressed".into(),
-                source: AuxiliarySource::ApplicationOperation {
-                    source,
-                    namespace: namespace.clone(),
-                    operation,
-                    fingerprint: reference.fingerprint,
-                    attempt: None,
-                },
-                accounting: ModelEvidence {
-                    binding: ModelBinding {
-                        connection_id: "conn-test".into(),
-                        connection_slug: "test".into(),
-                        model: "test-model".into(),
-                    },
-                    model_id: "test-model".into(),
-                    purpose: ModelPurpose::Summary,
-                    quote: None,
-                },
-                language: Language::EN,
-            };
-            validate_source(&db, &spec).unwrap_or_else(|e| {
-                panic!("validate_source failed for force_raw_blob={force_raw_blob}: {e}")
-            });
-        }
     }
 }

@@ -18,7 +18,7 @@
  */
 
 import { tr, type MessageKey } from './locale';
-import { record, type ToolSection } from './toolCards';
+import { record, type ToolProjection, type ToolSection } from './toolCards';
 import type { ActivityPresentation } from './toolActivityPresentation';
 
 function section(label: MessageKey, value: unknown, style?: ToolSection['style']): ToolSection[] {
@@ -288,4 +288,148 @@ export const serviceToolPresentations: Record<string, ActivityPresentation> = {
     icon: 'app',
     result: (value) => computerOutput(value, true),
   },
+  'maka.notes.Notes@1/list': {
+    title: () => tr('List notes'),
+    icon: 'note',
+    arguments: (value) => section('Search query', record(value)?.query),
+    result: noteListResult,
+  },
+  'maka.notes.Notes@1/read': {
+    title: () => tr('Read note'),
+    icon: 'note',
+    arguments: (value, { returned }) =>
+      returned ? [] : section('Note', record(value)?.id, 'code'),
+    result: noteReadResult,
+  },
+  'maka.notes.Notes@1/write': {
+    title: () => tr('Write note'),
+    icon: 'note',
+    arguments: noteWriteArguments,
+    result: noteWriteResult,
+  },
 };
+
+function noteLabel(doc: Record<string, unknown>): string {
+  const title = typeof doc.title === 'string' && doc.title.trim() ? doc.title.trim() : '';
+  const id = typeof doc.id === 'string' ? doc.id : '';
+  return title && id && title !== id ? `${title} (${id})` : title || id;
+}
+
+function noteListResult(value: unknown): ToolSection[] | null {
+  const result = record(value);
+  if (!Array.isArray(result?.notes)) return null;
+  const rows = result.notes.flatMap((item: unknown) => {
+    const note = record(item);
+    if (!note || typeof note.id !== 'string') return [];
+    const label = noteLabel(note);
+    const meta = [
+      typeof note.status === 'string' && note.status ? note.status : '',
+      Array.isArray(note.tags) && note.tags.length
+        ? note.tags
+            .filter((t): t is string => typeof t === 'string')
+            .map((t) => `#${t}`)
+            .join(' ')
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    return [meta ? `${label} — ${meta}` : label];
+  });
+  if (rows.length === 0) return [{ label: tr('Notes'), text: tr('No matching notes') }];
+  return [{ label: tr('{count} notes', { count: rows.length }), text: rows.join('\n') }];
+}
+
+function noteReadResult(value: unknown): ToolSection[] | null {
+  const result = record(value);
+  if (!result || !('note' in result)) return null;
+  if (result.note === null)
+    return [{ label: tr('Note'), text: tr('Note not found'), tone: 'warning' }];
+  return noteDocResult(result.note, null, true);
+}
+
+function noteDocResult(
+  raw: unknown,
+  statusKey: MessageKey | null,
+  includeContent: boolean,
+): ToolSection[] | null {
+  const doc = record(raw);
+  if (!doc || typeof doc.id !== 'string') return null;
+  const sections: ToolSection[] = [
+    {
+      label: statusKey ? tr(statusKey) : tr('Note'),
+      text: noteLabel(doc),
+    },
+  ];
+  if (includeContent && typeof doc.content === 'string') {
+    sections.push({
+      label: tr('Notes'),
+      text: doc.content || tr('Empty note.'),
+      style: doc.content ? 'code' : undefined,
+    });
+  }
+  return sections;
+}
+
+function noteEditResult(value: unknown, includeContent: boolean): ToolSection[] | null {
+  const result = record(value);
+  if (result?.kind === 'updated') return noteDocResult(result.note, 'Note updated', includeContent);
+  if (result?.kind === 'conflict') {
+    const current = record(result.current);
+    return [
+      {
+        label: tr('Status'),
+        text: current
+          ? `${tr('Note revision conflict')} · ${noteLabel(current)}`
+          : tr('Note revision conflict'),
+        tone: 'warning',
+      },
+    ];
+  }
+  if (result?.kind === 'not_found')
+    return [{ label: tr('Status'), text: tr('Note not found'), tone: 'warning' }];
+  return null;
+}
+
+function notePatchArguments(value: unknown): ToolProjection | null {
+  const input = record(value);
+  if (
+    typeof input?.id !== 'string' ||
+    typeof input.oldString !== 'string' ||
+    typeof input.newString !== 'string'
+  )
+    return null;
+  return {
+    kind: 'change',
+    value: {
+      phase: 'requested',
+      operation: 'edit',
+      path: input.id,
+      before: input.oldString,
+      after: input.newString,
+    },
+  };
+}
+
+function noteWriteArguments(
+  value: unknown,
+  context: { returned: boolean },
+): ToolSection[] | ToolProjection | null {
+  const input = record(value);
+  if (!input) return null;
+  if (input.action === 'patch') return notePatchArguments(input);
+  if (input.action === 'move') {
+    if (typeof input.id !== 'string' || typeof input.targetId !== 'string') return null;
+    return [{ label: tr('Move note'), text: `${input.id} → ${input.targetId}`, style: 'code' }];
+  }
+  if (context.returned) return [];
+  return [...section('Note', input.title ?? input.id), ...section('Notes', input.content, 'code')];
+}
+
+function noteWriteResult(value: unknown): ToolSection[] | null {
+  const result = record(value);
+  if (result?.kind === 'created') return noteDocResult(result.note, 'Note created', true);
+  if (result?.kind === 'updated') return noteDocResult(result.note, 'Note updated', true);
+  if (result?.kind === 'patched') return noteDocResult(result.note, 'Note updated', false);
+  if (result?.kind === 'moved') return noteDocResult(result.note, 'Note moved', false);
+  return noteEditResult(value, false);
+}

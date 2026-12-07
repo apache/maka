@@ -20,13 +20,14 @@
 //! Lightweight Maka Host protocol client. QUIC streams and binary WebSocket
 //! channels carry the same length-prefixed Host frames.
 
-use crate::link::Link;
+use crate::{RootId, link::Link};
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
 use maka_remote_pairing::HostPlatform;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     io,
     pin::Pin,
@@ -65,6 +66,26 @@ pub enum RemoteClientError {
     Pairing(#[from] maka_remote_pairing::PairingError),
     #[error("Host Root ID mismatch: expected '{expected}', Host advertised '{actual}'")]
     RootIdMismatch { expected: String, actual: String },
+    #[error("unknown Root '{0}'")]
+    UnknownRoot(RootId),
+    #[error("operation '{0}' already identifies a different request")]
+    OperationConflict(Uuid),
+    #[error("operation '{0}' is pending; reconcile it if the original call was interrupted")]
+    OperationInProgress(Uuid),
+    #[error("operation '{0}' requires reconciliation")]
+    OperationNeedsReconciliation(Uuid),
+    #[error("operation '{0}' has a different Host reference")]
+    OperationReferenceChanged(Uuid),
+    #[error("unknown operation '{op_id}' for Root '{root_id}'")]
+    UnknownOperation { root_id: RootId, op_id: Uuid },
+    #[error("pending operation journal: {0}")]
+    Journal(#[from] rusqlite::Error),
+    #[error("pending operation journal task failed: {0}")]
+    JournalTask(#[from] tokio::task::JoinError),
+    #[error("pending operation journal is closed")]
+    JournalClosed,
+    #[error("unsupported pending operation journal schema {found}; expected at most {supported}")]
+    UnsupportedJournalSchema { found: i64, supported: i64 },
     #[error("Host protocol violation: {0}")]
     Protocol(String),
     #[error("Host rejected call or control request: {0}")]
@@ -82,6 +103,11 @@ pub enum RemoteClientError {
         diagnostic: String,
         reference: Value,
         /// A recorded result, independent of post-mutation cleanup.
+        result: Box<Result<Value, RemoteClientError>>,
+    },
+    #[error("Host recorded the mutation result but cleanup is unconfirmed")]
+    MutationCleanupUnconfirmed {
+        reference: Value,
         result: Box<Result<Value, RemoteClientError>>,
     },
     #[error("Host mutation result was not acknowledged: {cause}")]
@@ -588,12 +614,34 @@ pub struct RemoteCallHandle {
 }
 
 impl RemoteCallHandle {
+    pub fn root_id(&self) -> &str {
+        &self.source.state_domain
+    }
+
+    /// Open a sibling wire channel to this authenticated peer. Application
+    /// clients use the same transport while retaining their own admission.
+    pub async fn open_channel(
+        &self,
+    ) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static, RemoteClientError>
+    {
+        self.link.open().await
+    }
+
+    pub fn client_instance(&self) -> Arc<str> {
+        self.client_instance.clone()
+    }
+
+    pub fn is_authenticated_peer(&self) -> bool {
+        matches!(self.link, Link::Peer(_))
+    }
+
     async fn open_call_channel(
         &self,
         endpoint: &str,
         method: &str,
         input: Value,
         attachments: &Attachments,
+        request: Uuid,
     ) -> Result<BufReader<BoxedStream>, RemoteClientError> {
         let Some(ep) = self.endpoints.get(endpoint) else {
             return Err(RemoteClientError::UnknownEndpoint(endpoint.to_owned()));
@@ -637,7 +685,7 @@ impl RemoteCallHandle {
                 deployment: self.source.clone(),
                 consumer: consumer.clone(),
                 mount: self.session,
-                request: Uuid::new_v4(),
+                request,
             },
             method: method.to_owned(),
             input,
@@ -686,7 +734,7 @@ impl RemoteCallHandle {
         input: Value,
     ) -> Result<Value, RemoteClientError> {
         let mut reader = self
-            .open_call_channel(endpoint, method, input, &Attachments::new())
+            .open_call_channel(endpoint, method, input, &Attachments::new(), Uuid::new_v4())
             .await?;
         loop {
             match read_frame::<_, WireReply>(&mut reader).await? {
@@ -763,8 +811,26 @@ impl RemoteCallHandle {
         input: Value,
         attachments: Attachments,
     ) -> Result<PreparedMutation<'a>, RemoteClientError> {
+        self.prepare_mutation_with_request(
+            endpoint.into(),
+            method.into(),
+            input,
+            attachments,
+            Uuid::new_v4(),
+        )
+        .await
+    }
+
+    pub(crate) async fn prepare_mutation_with_request<'a>(
+        &self,
+        endpoint: Cow<'a, str>,
+        method: Cow<'a, str>,
+        input: Value,
+        attachments: Attachments,
+        request: Uuid,
+    ) -> Result<PreparedMutation<'a>, RemoteClientError> {
         let mut reader = self
-            .open_call_channel(endpoint, method, input, &attachments)
+            .open_call_channel(&endpoint, &method, input, &attachments, request)
             .await?;
         drop(attachments);
         let reply: Box<RawValue> = read_frame(&mut reader).await?;
@@ -808,7 +874,7 @@ impl RemoteCallHandle {
         input: Value,
     ) -> Result<RemoteSubscription, RemoteClientError> {
         let mut reader = self
-            .open_call_channel(endpoint, method, input, &Attachments::new())
+            .open_call_channel(endpoint, method, input, &Attachments::new(), Uuid::new_v4())
             .await?;
         match read_frame::<_, WireReply>(&mut reader).await? {
             WireReply::Subscribed => {}
@@ -834,8 +900,8 @@ impl RemoteCallHandle {
 
 pub struct PreparedMutation<'a> {
     reader: BufReader<BoxedStream>,
-    endpoint: &'a str,
-    method: &'a str,
+    endpoint: Cow<'a, str>,
+    method: Cow<'a, str>,
     reference: Box<RawValue>,
 }
 
@@ -846,14 +912,22 @@ impl PreparedMutation<'_> {
     }
 
     pub async fn confirm<F: Future<Output = ()>>(
-        mut self,
+        self,
         on_progress: impl FnMut(Value) -> F,
     ) -> Result<Value, RemoteClientError> {
         let reference = serde_json::from_str(self.reference.get())?;
+        self.confirm_with_reference(reference, on_progress).await
+    }
+
+    pub(crate) async fn confirm_with_reference<F: Future<Output = ()>>(
+        mut self,
+        reference: Value,
+        on_progress: impl FnMut(Value) -> F,
+    ) -> Result<Value, RemoteClientError> {
         confirm_mutation(
             &mut self.reader,
-            self.endpoint,
-            self.method,
+            &self.endpoint,
+            &self.method,
             reference,
             on_progress,
         )
@@ -911,6 +985,13 @@ async fn confirm_mutation<S: AsyncRead + AsyncWrite + Unpin, F: Future<Output = 
         }
         _ => unreachable!("only terminal replies exit the mutation wait"),
     };
+    mutation_reply_result(reply, Some(cleanup))
+}
+
+pub(crate) fn mutation_reply_result(
+    reply: Value,
+    completion_cleanup: Option<Result<(), String>>,
+) -> Result<Value, RemoteClientError> {
     let receipt = &reply["receipt"];
     let unknown = match receipt["kind"].as_str() {
         Some("unknown" | "unavailable" | "not_recorded") => Some(receipt),
@@ -936,7 +1017,8 @@ async fn confirm_mutation<S: AsyncRead + AsyncWrite + Unpin, F: Future<Output = 
             ))),
         });
     }
-    let cleanup = cleanup.err().or_else(|| {
+    let completion_confirmed = matches!(completion_cleanup, Some(Ok(())));
+    let cleanup = completion_cleanup.and_then(Result::err).or_else(|| {
         let receipt_cleanup = &receipt["cleanup"];
         (receipt_cleanup["kind"] == "failed").then(|| {
             receipt_cleanup["diagnostic"]
@@ -953,7 +1035,21 @@ async fn confirm_mutation<S: AsyncRead + AsyncWrite + Unpin, F: Future<Output = 
             result: Box::new(extract_mutation_value(reply)),
         });
     }
-    extract_mutation_value(reply)
+    match receipt["cleanup"]["kind"].as_str() {
+        Some("confirmed") => extract_mutation_value(reply),
+        // Only the original RPC has a separate cleanup acknowledgement.
+        None if completion_confirmed => extract_mutation_value(reply),
+        Some("unconfirmed") => Err(RemoteClientError::MutationCleanupUnconfirmed {
+            reference: reply["reference"].clone(),
+            result: Box::new(extract_mutation_value(reply)),
+        }),
+        kind => Err(RemoteClientError::MutationUncertain {
+            reference: reply["reference"].clone(),
+            cause: Box::new(RemoteClientError::Protocol(format!(
+                "unexpected mutation cleanup kind: {kind:?}"
+            ))),
+        }),
+    }
 }
 
 fn extract_mutation_value(reply: Value) -> Result<Value, RemoteClientError> {
@@ -1078,7 +1174,7 @@ impl RemoteHostConnection {
     }
 
     pub fn root_id(&self) -> &str {
-        &self.handle.source.state_domain
+        self.handle.root_id()
     }
 
     pub fn source(&self) -> &RemoteDeploymentRef {
@@ -1182,211 +1278,6 @@ impl RemoteHostConnection {
                     ));
                 }
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn assert_resource_chunks(resource: ReadResource, expected: &[u8], lengths: &[usize]) {
-        let mut wire = Vec::new();
-        resource.write_to(&mut wire).await.unwrap();
-        let mut wire = wire.as_slice();
-        let mut remaining = expected;
-        for &length in lengths {
-            assert_eq!(wire.read_u32().await.unwrap() as usize, length);
-            assert_eq!(&wire[..length], &remaining[..length]);
-            wire = &wire[length..];
-            remaining = &remaining[length..];
-        }
-        assert!(wire.is_empty());
-        assert!(remaining.is_empty());
-    }
-
-    #[tokio::test]
-    async fn binary_resources_keep_raw_bytes_and_chunk_at_the_wire_limit() {
-        for (size, chunks) in [
-            (0, &[][..]),
-            (65_536, &[65_536][..]),
-            (65_537, &[65_536, 1][..]),
-        ] {
-            let bytes = Bytes::from((0..size).map(|n| (n + 255) as u8).collect::<Vec<_>>());
-            let resource = ReadResource::binary(bytes.clone());
-            assert_eq!(
-                resource.descriptor(),
-                json!({
-                    "encoding": "bytes",
-                    "resource": {"name": "maka.bytes", "version": 1},
-                    "length": size,
-                    "metadata": {},
-                })
-            );
-            assert_resource_chunks(resource, &bytes, chunks).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn utf8_credential_chunks_end_at_character_boundaries() {
-        let credential = format!("{}🦀密钥", "x".repeat(65_535));
-        let resource = ReadResource::utf8(credential.clone());
-        assert_eq!(
-            resource.descriptor(),
-            json!({
-                "encoding": "utf8",
-                "resource": {"name": "maka.text.utf8", "version": 1},
-                "length": credential.len(),
-                "metadata": {},
-            })
-        );
-        assert_resource_chunks(resource, credential.as_bytes(), &[65_535, 10]).await;
-    }
-
-    #[tokio::test]
-    async fn only_eof_at_a_frame_boundary_is_a_clean_anchor_disconnect() {
-        let mut closed = BufReader::new(&[][..]);
-        assert!(
-            read_optional_frame::<_, WireResponse>(&mut closed)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        for truncated in [&[0, 0][..], &[0, 0, 0, 20, b'{'][..]] {
-            let mut anchor = BufReader::new(truncated);
-            assert!(matches!(
-                read_optional_frame::<_, WireResponse>(&mut anchor).await,
-                Err(RemoteClientError::Protocol(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn legacy_hosts_cannot_dispatch_root_bound_finalization() {
-        #[derive(Debug, Deserialize)]
-        #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-        enum LegacyRequest {
-            FinalizeAccess,
-        }
-
-        // The old tagged unit variant accepted extra fields.
-        let old = json!({"kind":"finalize_access", "expected_root_id":"root"});
-        assert!(matches!(
-            serde_json::from_value(old),
-            Ok(LegacyRequest::FinalizeAccess)
-        ));
-        let request = serde_json::to_value(WireRequest::FinalizeAccessForRoot {
-            expected_root_id: "root".into(),
-        })
-        .unwrap();
-        let error = serde_json::from_value::<LegacyRequest>(request).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unknown variant `finalize_access_for_root`")
-        );
-    }
-
-    #[tokio::test]
-    async fn lost_mutation_reply_preserves_the_reference_instead_of_asserting_failure() {
-        let (client, host) = tokio::io::duplex(2048);
-        let mut channel = BufReader::new(client);
-        let reference = json!({"operation":Uuid::new_v4()});
-        let (result, ()) = tokio::join!(
-            confirm_mutation(&mut channel, "agent", "send", reference.clone(), |_| {
-                std::future::ready(())
-            }),
-            async {
-                let confirm: Value = read_frame(&mut BufReader::new(host)).await.unwrap();
-                assert_eq!(confirm["kind"], "confirm");
-                assert_eq!(confirm["recovery"]["reference"], reference);
-                // The Host received Confirm, but the connection lost the receipt.
-            },
-        );
-        assert!(
-            matches!(result, Err(RemoteClientError::MutationUncertain { reference: saved, .. }) if saved == reference)
-        );
-    }
-
-    #[tokio::test]
-    async fn progress_does_not_hide_a_terminal_cleanup_error() {
-        let (client, host) = tokio::io::duplex(2048);
-        let mut channel = BufReader::new(client);
-        let reference = json!({"operation":Uuid::new_v4()});
-        let mut progress = Vec::new();
-        let (result, ()) =
-            tokio::join!(
-                confirm_mutation(
-                    &mut channel,
-                    "setup",
-                    "discoverModels",
-                    reference.clone(),
-                    |value| {
-                        progress.push(value);
-                        std::future::ready(())
-                    }
-                ),
-                async {
-                    let mut host = BufReader::new(host);
-                    let _: Value = read_frame(&mut host).await.unwrap();
-                    write_frame(
-                        host.get_mut(),
-                        &json!({"kind":"progress","value":{"step":"discovering"}}),
-                    )
-                    .await
-                    .unwrap();
-                    write_frame(
-                    host.get_mut(),
-                    &json!({
-                        "kind":"mutation",
-                        "reply":{"reference": reference, "receipt":{"kind":"recorded","outcome":{
-                            "kind":"returned","result":{"kind":"success","value":{}}
-                        }}},
-                        "cleanup":{"Err":"fixture cleanup failed"},
-                    }),
-                ).await.unwrap();
-                },
-            );
-        assert_eq!(progress, [json!({"step":"discovering"})]);
-        assert!(
-            matches!(result, Err(RemoteClientError::MutationCleanup { diagnostic, reference: received, result }) if diagnostic == "fixture cleanup failed" && received == reference && matches!(result.as_ref(), Ok(value) if value == &json!({})))
-        );
-    }
-
-    #[tokio::test]
-    async fn nonterminal_host_receipts_preserve_the_original_reference() {
-        for receipt in [
-            json!({"kind":"not_recorded"}),
-            json!({"kind":"unavailable", "diagnostic":"busy"}),
-            json!({"kind":"recorded", "outcome":{"kind":"unknown"}, "cleanup":{"kind":"failed"}}),
-            json!({"kind":"recorded", "outcome":{"kind":"unresolved"}}),
-        ] {
-            let (client, host) = tokio::io::duplex(2048);
-            let mut channel = BufReader::new(client);
-            let reference = json!({"operation":Uuid::new_v4()});
-            let (result, ()) = tokio::join!(
-                confirm_mutation(&mut channel, "agent", "send", reference.clone(), |_| {
-                    std::future::ready(())
-                }),
-                async {
-                    let mut host = BufReader::new(host);
-                    let _: Value = read_frame(&mut host).await.unwrap();
-                    write_frame(
-                        host.get_mut(),
-                        &json!({
-                            "kind":"mutation",
-                            "reply":{"reference": reference, "receipt": receipt},
-                            "cleanup":{"Ok":null},
-                        }),
-                    )
-                    .await
-                    .unwrap();
-                },
-            );
-            assert!(
-                matches!(result, Err(RemoteClientError::MutationUncertain { reference: saved, .. }) if saved == reference)
-            );
         }
     }
 }

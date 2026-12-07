@@ -72,7 +72,7 @@ use nsh_core::{
     platform::InputModality,
     tailwind::state::{FOCUSED, HOVERED, PRESSED},
 };
-use objc2::{AnyThread, ClassType, Message, rc::Retained, sel};
+use objc2::{AnyThread, ClassType, rc::Retained, sel};
 use objc2_app_kit::{
     NSCursor, NSCursorFrameResizeDirections, NSCursorFrameResizePosition, NSEvent, NSEventMask,
     NSEventModifierFlags, NSEventPhase, NSEventTrackingRunLoopMode, NSEventType, NSImage, NSView,
@@ -173,6 +173,10 @@ pub(crate) struct Input {
     /// Views that are hovered now (innermost first). Those listening hear
     /// `onMouseMove`: a move needs no hit test past the hover's.
     hovered: RefCell<Vec<NshView>>,
+    /// The innermost view the pointer hit when [`Self::hovered`] was set.
+    /// Kept separately so scroll steps can verify the actual hit target (for
+    /// example, a non-hoverable child inside a `BoxNone` hover wrapper).
+    hover_target: RefCell<Option<NshView>>,
     /// The link of a text the mouse is over, with its text view
     /// ([`hover_link`]).
     link_hovered: RefCell<Option<(NshView, nsh_core::TextLink)>>,
@@ -306,9 +310,8 @@ struct Pointer {
 struct Wheel {
     /// The scroll view it moves (none until a delta finds one).
     view: Option<NshView>,
-    /// Accumulated deltas, for the velocity.
-    total: (f32, f32),
-    velocity: VelocityTracker,
+    /// The fingers' speed, as AppKit measures it.
+    speed: crate::scroll::GestureSpeed,
     /// Began with fingers resting (`MayBegin`) and has not scrolled yet.
     held: bool,
 }
@@ -335,6 +338,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.pinch_listener.borrow_mut().clear();
     input.hover_tracked.borrow_mut().clear();
     input.hovered.borrow_mut().clear();
+    input.hover_target.borrow_mut().take();
     input.link_hovered.borrow_mut().take();
     input.last.set(None);
     input.cursor.set(None);
@@ -386,6 +390,9 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
 /// handlers must not run.
 pub(crate) fn removed(surface: &Surface, view: &NshView) {
     let input = &surface.input;
+    if view.state().style.cursor == Cursor::Grabbing {
+        input.cursor_dirty.set(true);
+    }
     let inside = |v: &NshView| v.is_within(view.ns());
     if !input.hovered.borrow().is_empty() {
         let left: Vec<NshView> = input
@@ -397,6 +404,9 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
             set_state(surface, v, HOVERED, false);
         }
     }
+    if input.hover_target.borrow().as_ref().is_some_and(inside) {
+        input.hover_target.borrow_mut().take();
+    }
     if input
         .link_hovered
         .borrow()
@@ -405,15 +415,15 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
     {
         input.link_hovered.borrow_mut().take();
     }
-    let Some(window) = view.ns().window() else {
+    let Some(window) = view.key_window() else {
         return;
     };
-    let Some(responder) = window.firstResponder() else {
+    let Some(responder) = crate::popup::focus_window(&window).firstResponder() else {
         return;
     };
     if !responder
         .downcast_ref::<NSView>()
-        .is_some_and(|r| r.isDescendantOf(view.ns()))
+        .is_some_and(|r| crate::view::is_descendant(r, view.ns()))
     {
         return;
     }
@@ -427,7 +437,7 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
         Some(focused) => set_state(surface, &focused, FOCUSED, false),
         None => crate::text_input::taken_out(&window),
     }
-    window.makeFirstResponder(None);
+    crate::popup::make_first_responder(&window, None);
     // Then the root, as when the view hides or is blurred (the page's body
     // in a browser): left on the window, the focus reaches no responder of
     // the root's keys and actions (Copy of a page selection, Escape,
@@ -435,8 +445,29 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
     // Not when the root leaves with the view (its window closes).
     let root = root_in(surface, &window);
     if !root.ns().isDescendantOf(view.ns()) {
-        window.makeFirstResponder(Some(root.ns()));
+        crate::popup::make_first_responder(&window, Some(root.ns()));
     }
+}
+
+/// The view `id` is deleted: what tracks it by id goes with it. Node ids are
+/// never reused and the core sends nothing for a deleted node, so an entry
+/// left here is never replaced and nothing else would remove it (a recycled
+/// list adds one per row it ever made). A view that only leaves its window
+/// ([`removed`]) is kept: it can come back.
+pub(crate) fn deleted(surface: &Surface, id: NodeId) {
+    surface.input.hover_tracked.borrow_mut().remove(&id);
+    surface.input.gestures.borrow_mut().remove(&id);
+}
+
+/// How many views the surface tracks for hover and for native gestures, for
+/// the checks of what a deleted view leaves behind.
+#[cfg(feature = "dev")]
+pub(crate) fn tracked_counts(surface: &Surface) -> (usize, usize) {
+    let input = &surface.input;
+    (
+        input.hover_tracked.borrow().len(),
+        input.gestures.borrow().len(),
+    )
 }
 
 /// Sets or clears interaction state `bit` of `view` and reports the
@@ -492,22 +523,16 @@ fn release_invalid_control_focus(surface: &Surface, view: &NshView) {
     let Some(window) = view.ns().window() else {
         return;
     };
-    let Some(responder) = window
+    let focused = crate::popup::focus_window(&window)
         .firstResponder()
-        .and_then(|r| r.downcast::<objc2_app_kit::NSView>().ok())
-    else {
-        return;
-    };
-    let root = root_in(surface, &window);
-    if &*responder == root.ns() || !responder.isDescendantOf(view.ns()) {
-        return;
-    }
-    let valid = match NshView::from_ns(&responder) {
-        Some(focused) => is_key_stop(&focused),
-        None => crate::view::enclosing(&responder).is_some_and(|owner| owner.can_reach()),
-    };
-    if !valid {
-        crate::text_input::to_root(&window, surface);
+        .is_some_and(|responder| {
+            responder
+                .downcast_ref::<objc2_app_kit::NSView>()
+                .and_then(NshView::from_ns)
+                .is_some_and(|focused| focused == *view)
+        });
+    if focused && view.id() != ROOT_ID {
+        crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
     }
 }
 
@@ -522,13 +547,13 @@ pub(crate) fn release_hidden_focus(surface: &Surface) {
         let Some(window) = root.ns().window() else {
             continue;
         };
-        let Some(mut at) = window
+        let Some(mut at) = crate::popup::focus_window(&window)
             .firstResponder()
             .and_then(|responder| responder.downcast::<objc2_app_kit::NSView>().ok())
         else {
             continue;
         };
-        if !at.isDescendantOf(root.ns()) {
+        if !crate::view::is_descendant(&at, root.ns()) {
             continue;
         }
         // The stop itself, or the view of ours holding the field (a field
@@ -546,7 +571,7 @@ pub(crate) fn release_hidden_focus(surface: &Surface) {
             && view != root
             && !view.seen_by_keys()
         {
-            window.makeFirstResponder(Some(root.ns()));
+            crate::popup::make_first_responder(&window, Some(root.ns()));
         }
     }
 }
@@ -707,7 +732,16 @@ fn over_link(surface: &Surface, view: &NshView, x: f32, y: f32) -> bool {
 /// (it may bring another app's cursor) and a press's end set it always.
 fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool) {
     if surface.input.pointer.borrow().is_some() {
-        // A drag keeps the cursor it began with.
+        // A drag keeps the cursor it began with unless a JS responder's
+        // drag preview explicitly shows a closed hand.
+        if surface.input.js_block.get()
+            && pick(root, x, y).is_some_and(|hit| cursor_at(&hit) == Cursor::Grabbing)
+            && let Some(cursor) =
+                cursor_to_set(always, surface.input.cursor.get(), Cursor::Grabbing)
+        {
+            ns_cursor(cursor).set();
+            surface.input.cursor.set(Some(cursor));
+        }
         return;
     }
     let hit = pick(root, x, y);
@@ -763,14 +797,28 @@ fn hover_link(surface: &Surface, view: Option<&NshView>, x: f32, y: f32) {
     let input = &surface.input;
     let same = input.link_hovered.borrow().as_ref().map(|(_, l)| l.node)
         == link.as_ref().map(|(_, l)| l.node);
-    if same {
-        return;
-    }
     let mouse = Mouse::now();
-    let old = input.link_hovered.replace(link.clone());
-    for (kind, hovered) in [(EventKind::MouseLeave, old), (EventKind::MouseEnter, link)] {
+    let moved = same.then_some(EventKind::MouseMove);
+    let old = if same {
+        None
+    } else {
+        input.link_hovered.replace(link.clone())
+    };
+    for (kind, hovered) in [
+        (EventKind::MouseLeave, old),
+        (moved.unwrap_or(EventKind::MouseEnter), link),
+    ] {
+        // A move tells a link that hears the pointer coming (its hint
+        // follows the pointer while it waits).
+        let listens = |l: &nsh_core::TextLink| {
+            l.events.contains(if kind == EventKind::MouseMove {
+                EventKind::MouseEnter
+            } else {
+                kind
+            })
+        };
         if let Some((v, l)) = hovered
-            && l.events.contains(kind)
+            && listens(&l)
         {
             let (lx, ly) = local(surface, &v, x, y);
             let event = MouseEvent::new(
@@ -796,33 +844,76 @@ fn remember_pointer(surface: &Surface, position: PointerPosition, event: &NSEven
     if let Some(previous) = surface.input.last.get()
         && previous.root != position.root
     {
-        leave_pointer_root(surface, previous.root, Mouse::of(event));
+        leave_pointer_root(surface, previous.root, Mouse::of(event), false);
     }
     surface.input.last.set(Some(position));
 }
 
-fn leave_pointer_root(surface: &Surface, root: NodeId, mouse: Mouse) {
+fn leave_pointer_root(surface: &Surface, root: NodeId, mouse: Mouse, keep_drag_hover: bool) {
     let input = &surface.input;
     let Some(previous) = input.last.get().filter(|p| p.root == root) else {
         return;
     };
     input.last.set(None);
     input.cursor.set(None);
-    set_hovered(surface, Vec::new(), previous.x, previous.y, mouse);
-    hover_link(surface, None, previous.x, previous.y);
+    if !keep_drag_hover || input.pointer.borrow().is_none() {
+        set_hovered(surface, Vec::new(), previous.x, previous.y, mouse);
+        hover_link(surface, None, previous.x, previous.y);
+    }
 }
 
-/// A hidden, minimized or removed window no longer owns the pointer.
+/// Clears pointer ownership and any retained hover/link state inside `root`,
+/// including hover kept alive after a drag exit while a pointer capture was active.
+fn clear_root_pointer(surface: &Surface, root: &NshView) {
+    let input = &surface.input;
+    let id = root.id();
+    let owned = input.last.get().filter(|p| p.root == id);
+    let inside = |view: &NshView| view.is_within(root.ns());
+    let leaves_hover = input.hovered.borrow().first().is_some_and(inside);
+    let leaves_link = input
+        .link_hovered
+        .borrow()
+        .as_ref()
+        .is_some_and(|(view, _)| inside(view));
+    if owned.is_none() && !leaves_hover && !leaves_link {
+        return;
+    }
+    if owned.is_some() {
+        input.last.set(None);
+        input.cursor.set(None);
+    }
+    if leaves_hover || leaves_link {
+        let (x, y) = owned.map(|p| (p.x, p.y)).unwrap_or_else(|| {
+            root.ns().window().map_or((0.0, 0.0), |window| {
+                let p = root
+                    .ns()
+                    .convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+                (p.x as f32, p.y as f32)
+            })
+        });
+        if leaves_hover {
+            set_hovered(surface, Vec::new(), x, y, Mouse::now());
+        }
+        if leaves_link {
+            hover_link(surface, None, x, y);
+        }
+    }
+}
+
+/// A hidden or minimized window no longer owns the pointer or retained hover.
 pub(crate) fn window_hidden(surface: &Surface, root: NodeId) {
-    leave_pointer_root(surface, root, Mouse::now());
+    if let Some(view) = crate::window::root_view(surface, root) {
+        clear_root_pointer(surface, &view);
+    }
 }
 
 fn pointer_root(surface: &Surface) -> Option<(PointerPosition, NshView)> {
     let position = surface.input.last.get()?;
     let root = crate::window::root_view(surface, position.root)?;
-    // The terminal surface deliberately renders in a hidden window.
     let window = root.ns().window()?;
-    if !surface.terminal.get() && (!window.isVisible() || window.isMiniaturized()) {
+    if !surface.terminal.get()
+        && (!window.isVisible() || window.isMiniaturized() || window.ignoresMouseEvents())
+    {
         return None;
     }
     Some((position, root))
@@ -838,21 +929,29 @@ fn refresh_cursor(surface: &Surface) {
 /// AppKit asks the view under the mouse for its cursor (`cursorUpdate:`,
 /// after views moved or were added, or the pointer left a window edge's
 /// resize cursor): NSH's, which AppKit's default (the arrow, set again on
-/// every update) would replace. Only the root that owns the pointer may use it.
+/// every update) would replace. Only the root that owns the pointer may use it:
+/// over its window or a panel of one of its overlays ([`crate::popup`]).
 pub(crate) fn cursor_update(surface: &Surface, root: &NshView, event: Option<&NSEvent>) {
     let position = event
-        .filter(|e| {
-            e.window(surface.mtm)
-                .is_some_and(|w| root.ns().window().as_deref() == Some(&*w))
+        .filter(|e| e.window(surface.mtm).is_some())
+        .and_then(|e| {
+            let p = crate::popup::event_point(root, e)?;
+            let from_popup = root.ns().window().as_deref() != e.window(surface.mtm).as_deref();
+            let bounds = root.ns().bounds();
+            let inside = from_popup
+                || (p.x >= bounds.origin.x
+                    && p.y >= bounds.origin.y
+                    && p.x <= bounds.origin.x + bounds.size.width
+                    && p.y <= bounds.origin.y + bounds.size.height);
+            inside.then_some((p, e))
         })
-        .map(|e| {
-            let p = root.ns().convertPoint_fromView(e.locationInWindow(), None);
+        .map(|(p, e)| {
             let pos = PointerPosition {
                 root: root.id(),
                 x: p.x as f32,
                 y: p.y as f32,
             };
-            surface.input.last.set(Some(pos));
+            remember_pointer(surface, pos, e);
             pos
         })
         .or_else(|| surface.input.last.get().filter(|p| p.root == root.id()));
@@ -873,21 +972,72 @@ const REPICK_MS: f64 = 120.0;
 /// wait a frame.
 pub(crate) fn content_moved(surface: &Surface, scrolled: Option<&NshView>) {
     let input = &surface.input;
-    let Some(position) = input.last.get() else {
+    let Some((position, root)) = pointer_root(surface) else {
         input.cursor_dirty.set(false);
         return;
     };
-    if let Some(scroll) = scrolled {
+    let (x, y) = (position.x, position.y);
+    if let Some(scroll) = scrolled
+        && scroll.is_within(root.ns())
+    {
+        let mut traced: Option<(NshView, Option<(f32, f32)>)> = None;
         let kept = {
             let hovered = input.hovered.borrow();
-            let moved = hovered
-                .iter()
-                .take_while(|view| *view != scroll && view.ns().isDescendantOf(scroll.ns()))
-                .count();
-            (moved > 0).then(|| hovered[moved..].to_vec())
+            let in_scroll = |v: &NshView| v != scroll && v.is_within(scroll.ns());
+            if hovered.first().is_some_and(in_scroll) {
+                let target = input.hover_target.borrow().clone();
+                let leaf = target
+                    .as_ref()
+                    .filter(|t| t.is_within(hovered[0].ns()))
+                    .unwrap_or(&hovered[0]);
+                let has_target = target.as_ref().is_some_and(|t| std::ptr::eq(leaf, t));
+                let (views, in_bounds, direct) = trace_hit(leaf, x, y);
+                traced = Some((leaf.clone(), direct));
+                let moved = if has_target && direct.is_some() {
+                    0
+                } else {
+                    let mut idx = 0;
+                    hovered
+                        .iter()
+                        .take_while(|view| {
+                            if !in_scroll(view) {
+                                return false;
+                            }
+                            while idx < views.len() && &views[idx] != *view {
+                                idx += 1;
+                            }
+                            !in_bounds.get(idx).copied().unwrap_or(false)
+                        })
+                        .count()
+                };
+                (moved > 0).then(|| hovered[moved..].to_vec())
+            } else {
+                None
+            }
         };
         if let Some(kept) = kept {
-            set_hovered(surface, kept, position.x, position.y, Mouse::now());
+            input.hover_target.borrow_mut().take();
+            set_hovered(surface, kept, x, y, Mouse::now());
+        }
+        let leaves_link = input
+            .link_hovered
+            .borrow()
+            .as_ref()
+            .is_some_and(|(view, link)| {
+                if view == scroll || !view.is_within(scroll.ns()) {
+                    return false;
+                }
+                let direct = match &traced {
+                    Some((leaf, direct)) if leaf == view => *direct,
+                    _ => trace_hit(view, x, y).2,
+                };
+                !direct.is_some_and(|(lx, ly)| {
+                    crate::text::link_at(&view.state(), lx, ly)
+                        .is_some_and(|hit| hit.node == link.node)
+                })
+            });
+        if leaves_link {
+            hover_link(surface, None, x, y);
         }
     }
     let t = crate::scroll::now();
@@ -935,6 +1085,26 @@ fn repick(key: u64) {
     }
 }
 
+/// Ends hover when the window starts letting the pointer through, even
+/// if AppKit sends no exit.
+pub(crate) fn set_ignores_mouse_events(
+    surface: &Surface,
+    id: NodeId,
+    window: &NSWindow,
+    ignores: bool,
+) {
+    if window.ignoresMouseEvents() == ignores {
+        return;
+    }
+    window.setIgnoresMouseEvents(ignores);
+    if !ignores {
+        return;
+    }
+    if let Some(root) = crate::window::root_view(surface, id) {
+        clear_root_pointer(surface, &root);
+    }
+}
+
 /// An event reaches `surface` through `window`'s root view: a window of
 /// the app's own (`Window.open`), or `None` for the surface's root. What it
 /// picks, converts and focuses is in that window until the next event.
@@ -948,6 +1118,7 @@ pub(crate) fn enter(surface: &Surface, window: Option<NshView>) -> Option<NshVie
 /// input's, the input goes back to the surface's root, so a repick never
 /// picks in a detached root.
 pub(crate) fn window_closed(surface: &Surface, root: &NshView) {
+    clear_root_pointer(surface, root);
     let mut window_root = surface.input.window_root.borrow_mut();
     if window_root.as_ref() == Some(root) {
         *window_root = None;
@@ -959,6 +1130,10 @@ pub(crate) fn window_closed(surface: &Surface, root: &NshView) {
 /// leaving) finds the root by the window, never by [`event_root`], which
 /// is the last event's.
 pub(crate) fn root_in(surface: &Surface, window: &objc2_app_kit::NSWindow) -> NshView {
+    // A panel of one of a root's overlays ([`crate::popup`]).
+    if let Some(root) = crate::popup::root_of_window(window) {
+        return root;
+    }
     crate::window::roots(surface)
         .into_iter()
         .find(|root| root.ns().window().as_deref() == Some(window))
@@ -980,13 +1155,13 @@ pub(crate) fn event_root(surface: &Surface) -> NshView {
 
 /// A mouse, wheel or trackpad event over the root view.
 pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
-    surface.control(|control| control.set_focus_path(focus_path(surface)));
     let ty = event.r#type();
     pen_sample(event, ty);
     let root = event_root(surface);
-    let p = root
-        .ns()
-        .convertPoint_fromView(event.locationInWindow(), None);
+    let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
+        root.ns()
+            .convertPoint_fromView(event.locationInWindow(), None)
+    });
     let (x, y) = (p.x as f32, p.y as f32);
     let position = PointerPosition {
         root: root.id(),
@@ -1087,8 +1262,7 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
             set_cursor_at(surface, &root, x, y, true);
             let control = input.window_control.borrow_mut().take();
             if let Some((view, control)) = control
-                && pick(&event_root(surface), x, y)
-                    .is_some_and(|hit| chain(&hit.view).contains(&view))
+                && pick(&root, x, y).is_some_and(|hit| chain(&hit.view).contains(&view))
             {
                 crate::window::control(surface, control, event);
             }
@@ -1116,7 +1290,7 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
             set_cursor_at(surface, &root, x, y, ty == NSEventType::MouseEntered);
         }
         NSEventType::MouseExited => {
-            leave_pointer_root(surface, root.id(), Mouse::of(event));
+            leave_pointer_root(surface, root.id(), Mouse::of(event), true);
         }
         NSEventType::OtherMouseDown if event.buttonNumber() == BACK_BUTTON => {
             crate::navigation::go_back(surface);
@@ -1150,7 +1324,10 @@ fn context_menu(surface: &Surface, x: f32, y: f32, flags: NSEventModifierFlags) 
     let Some(hit) = pick(&event_root(surface), x, y) else {
         return;
     };
-    if hit.native.is_none() {
+    let views = chain(&hit.view);
+    let hops: Vec<_> = views.iter().map(|v| context_menu_hop(&v.state())).collect();
+    let target = input::context_menu_target(&hops);
+    if hit.native.is_none() && !matches!(target, Some(ContextMenuTarget::Dismiss(_))) {
         let (lx, ly) = local(surface, &hit.view, x, y);
         let span = {
             let state = hit.view.state();
@@ -1176,9 +1353,7 @@ fn context_menu(surface: &Surface, x: f32, y: f32, flags: NSEventModifierFlags) 
             return;
         }
     }
-    let views = chain(&hit.view);
-    let hops: Vec<_> = views.iter().map(|v| context_menu_hop(&v.state())).collect();
-    match input::context_menu_target(&hops) {
+    match target {
         Some(ContextMenuTarget::Listener(i)) => {
             let v = &views[i];
             let (location_x, location_y) = local(surface, v, x, y);
@@ -1198,8 +1373,27 @@ fn context_menu(surface: &Surface, x: f32, y: f32, flags: NSEventModifierFlags) 
             let area = crate::selectable_view::area_of(&views[i]);
             crate::text::context_menu(surface, area.as_ref());
         }
+        Some(ContextMenuTarget::Dismiss(i)) => dismiss(surface, &views[i], x, y, flags),
         Some(ContextMenuTarget::Field(_)) | None => {}
     }
+}
+
+/// A secondary click outside the open overlays of root view `root`
+/// ([`ContextMenuTarget::Dismiss`]): reported as a context menu on the
+/// root, which only closes them.
+fn dismiss(surface: &Surface, root: &NshView, x: f32, y: f32, flags: NSEventModifierFlags) {
+    let at = point(Points(x), Points(y));
+    let event = nsh_core::ContextMenuEvent::new(
+        at,
+        at,
+        modifiers(flags),
+        Some(nsh_core::PointerType::Mouse),
+    );
+    surface.event(
+        root.id(),
+        EventKind::ContextMenu,
+        EventPayload::ContextMenu(event),
+    );
 }
 
 /// What `state`'s view is to a secondary click's menu.
@@ -1209,6 +1403,7 @@ fn context_menu_hop(state: &crate::view::ViewState) -> input::ContextMenuHop {
         field: state.kind == ViewKind::Input,
         selectable_text: crate::text::selectable(state),
         selectable_view: state.props.selectable_view,
+        press_outside: state.events.contains(EventKind::PressOutside),
     }
 }
 
@@ -1226,14 +1421,6 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &NSEvent, down: bool) -> bool {
     if down {
         surface.control(|c| c.set_input_modality(InputModality::Keyboard));
     }
-    let path = event
-        .window(surface.mtm)
-        .and_then(|window| {
-            crate::window::root_in(surface, &window)
-                .map(|root| focus_path_in(surface, &root, &window))
-        })
-        .unwrap_or_else(|| focus_path(surface));
-    surface.control(|control| control.set_focus_path(path));
     if let Some(view) = control_activation_target(surface, event) {
         if down && !event.isARepeat() {
             activate(surface, view.id(), view.state().events, "keyboard");
@@ -1276,7 +1463,10 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &NSEvent, down: bool) -> bool {
         return false;
     };
     let root = &event_root(surface);
-    let focus = root.ns().window().and_then(|w| w.firstResponder());
+    let focus = root
+        .ns()
+        .window()
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder());
     let from_focus = match &focus {
         Some(r) => match r.downcast_ref::<ViewObj>() {
             Some(obj) => {
@@ -1338,75 +1528,6 @@ pub(crate) fn is_key_control(view: &NshView) -> bool {
             .is_some_and(|s| s.events.contains(EventKind::Press))
 }
 
-/// Current AppKit keyboard focus, from the responder through its native
-/// ancestors. No mounter borrow: native callbacks may run during a mount.
-pub(crate) fn focus_path(surface: &Surface) -> Vec<NodeId> {
-    let root = if surface.terminal.get() {
-        // A terminal surface is embedded in a hidden AppKit window.
-        surface.root.clone()
-    } else {
-        let Some(root) = crate::window::key_window_root(surface) else {
-            return Vec::new();
-        };
-        root
-    };
-    let Some(window) = root.ns().window() else {
-        return Vec::new();
-    };
-    focus_path_in(surface, &root, &window)
-}
-
-/// AppKit keyboard focus path inside `root` / `window`, used when an event
-/// already identifies its window (such as a non-activating popup while the app
-/// is inactive).
-pub(crate) fn focus_path_in(
-    surface: &Surface,
-    root: &NshView,
-    window: &objc2_app_kit::NSWindow,
-) -> Vec<NodeId> {
-    let root = root.ns();
-    // AppKit can host its shared field editor outside the input's own subtree.
-    let mut view = if let Some(input) = crate::text_input::focused_input_view(surface, window) {
-        input.ns().retain()
-    } else {
-        let Some(view) = window
-            .firstResponder()
-            .and_then(|responder| responder.downcast::<objc2_app_kit::NSView>().ok())
-        else {
-            return Vec::new();
-        };
-        view
-    };
-    if !view.isDescendantOf(root) {
-        return Vec::new();
-    }
-    let mut path = Vec::new();
-    loop {
-        if let Some(node) = NshView::from_ns(&view) {
-            if path.is_empty() {
-                if &*view != root && !node.can_reach() {
-                    return Vec::new();
-                }
-            } else if !node.can_target()
-                || node
-                    .try_state()
-                    .is_none_or(|s| s.props.pointer_events == PointerEvents::BoxOnly)
-            {
-                return Vec::new();
-            }
-            path.push(node.id());
-        }
-        if &*view == root {
-            break;
-        }
-        let Some(parent) = crate::view::superview(&view) else {
-            break;
-        };
-        view = parent;
-    }
-    path
-}
-
 /// `focus()` on a view that is not an input: the keyboard focus moves to
 /// it as Tab moves it there (its `becomeFirstResponder` sets `focus:` and
 /// reports `onFocus`), if it is a stop of Tab ([`is_key_stop`]).
@@ -1417,32 +1538,31 @@ pub(crate) fn focus_control(surface: &Surface, view: &NshView) {
     {
         return;
     }
-    let Some(window) = view.ns().window() else {
+    let Some(window) = view.key_window() else {
         return;
     };
     // A field that edits keeps the focus while a click is handled (the
     // view refuses it then): the window takes it first, as `blur()` does.
     if crate::text_input::editing_in(&root_in(surface, &window)) {
-        window.makeFirstResponder(None);
+        crate::popup::make_first_responder(&window, None);
     }
-    window.makeFirstResponder(Some(view.ns()));
+    crate::popup::make_first_responder(&window, Some(view.ns()));
 }
 
 /// `blur()` on a view that is not an input and has the keyboard focus:
 /// the surface's root takes it, as when an input is blurred.
 pub(crate) fn blur_control(surface: &Surface, view: &NshView) {
-    if let Some(window) = view.ns().window()
+    if let Some(window) = view.key_window()
         && has_key_focus(view)
     {
-        window.makeFirstResponder(Some(root_in(surface, &window).ns()));
+        crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
     }
 }
 
 /// Whether `view` itself is its window's first responder.
 fn has_key_focus(view: &NshView) -> bool {
-    view.ns()
-        .window()
-        .and_then(|window| window.firstResponder())
+    view.key_window()
+        .and_then(|window| crate::popup::focus_window(&window).firstResponder())
         .is_some_and(|responder| {
             responder
                 .downcast_ref::<objc2_app_kit::NSView>()
@@ -1464,9 +1584,10 @@ pub(crate) fn control_activation_target(surface: &Surface, event: &NSEvent) -> O
     {
         return None;
     }
-    let responder = event_root(surface).ns().window()?.firstResponder()?;
+    let responder =
+        crate::popup::focus_window(&*event_root(surface).ns().window()?).firstResponder()?;
     let native = responder.downcast_ref::<objc2_app_kit::NSView>()?;
-    if !native.isDescendantOf(&crate::navigation::focus_scope(surface)) {
+    if !crate::view::is_descendant(native, &crate::navigation::focus_scope(surface)) {
         return None;
     }
     NshView::from_ns(native).filter(is_key_control)
@@ -1478,14 +1599,18 @@ pub(crate) fn control_activation_target(surface: &Surface, event: &NSEvent) -> O
 /// no keys ([`nsh_core::keymap::KeyFocus::covered`]).
 pub(crate) fn focus_covered(surface: &Surface) -> bool {
     let root = event_root(surface);
-    let Some(responder) = root.ns().window().and_then(|w| w.firstResponder()) else {
+    let Some(responder) = root
+        .ns()
+        .window()
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
+    else {
         return false;
     };
     let Some(native) = responder.downcast_ref::<objc2_app_kit::NSView>() else {
         return false;
     };
-    native.isDescendantOf(root.ns())
-        && !native.isDescendantOf(&crate::navigation::focus_scope(surface))
+    crate::view::is_descendant(native, root.ns())
+        && !crate::view::is_descendant(native, &crate::navigation::focus_scope(surface))
 }
 
 /// Presses `view` with no pointer to report, as Return and Space press a
@@ -1505,25 +1630,39 @@ fn activate(surface: &Surface, node: nsh_core::NodeId, events: nsh_core::EventMa
 /// Space need ([`control_activation_target`]). Other views do not offer
 /// the action.
 pub(crate) fn takes_accessibility_press(surface: &Surface, view: &NshView) -> bool {
-    let (window_control, pressable) = view.try_state().map_or((false, false), |s| {
-        let enabled = !s.props.accessibility.state.disabled && !s.props.accessibility.hidden;
-        (
-            enabled && s.props.window_control.is_some(),
-            enabled && s.events.contains(EventKind::Press),
-        )
-    });
-    (window_control || pressable)
-        && view.can_reach()
-        && !crate::access::hidden_in_subtree(view)
-        && crate::navigation::in_focus_scope(surface, view.ns())
+    {
+        let s = view.state();
+        if s.props.window_control.is_some() && !s.props.accessibility.state.disabled {
+            return true;
+        }
+        if s.props.accessibility.state.disabled {
+            return false;
+        }
+        // An `activate` action takes the press, as it does on the other
+        // platforms.
+        let activate = s
+            .props
+            .accessibility
+            .actions
+            .iter()
+            .any(|action| &*action.name == "activate");
+        if !s.events.contains(EventKind::Press) && !activate {
+            return false;
+        }
+    }
+    view.can_target() && view.is_within(&crate::navigation::focus_scope(surface))
 }
 
 /// `AXPress` from an accessibility client (VoiceOver's VO-Space, UI
-/// automation): presses a view [`takes_accessibility_press`] allows, as
-/// Return does when it has the keyboard focus. Returns whether it did.
+/// automation): performs a view's `activate` action, else presses a view
+/// [`takes_accessibility_press`] allows, as Return does when it has the
+/// keyboard focus. Returns whether it did.
 pub(crate) fn accessibility_press(surface: &Surface, view: &NshView) -> bool {
     if !takes_accessibility_press(surface, view) {
         return false;
+    }
+    if crate::access::perform_named(view, "activate") {
+        return true;
     }
     // A view standing for a window button acts as that button.
     let control = view.state().props.window_control;
@@ -1545,11 +1684,7 @@ pub(crate) fn accessibility_span_events(
     view: &NshView,
     node: nsh_core::NodeId,
 ) -> Option<nsh_core::EventMask> {
-    if !view.can_target()
-        || !view
-            .ns()
-            .isDescendantOf(&crate::navigation::focus_scope(surface))
-    {
+    if !view.can_target() || !view.is_within(&crate::navigation::focus_scope(surface)) {
         return None;
     }
     let state = view.try_state()?;
@@ -1584,7 +1719,7 @@ pub(crate) fn accessibility_span_press(
 /// offer the action.
 pub(crate) fn takes_accessibility_show_menu(surface: &Surface, view: &NshView) -> bool {
     view.state().events.contains(EventKind::ContextMenu)
-        && crate::navigation::in_focus_scope(surface, view.ns())
+        && view.is_within(&crate::navigation::focus_scope(surface))
 }
 
 /// `AXShowMenu` on `view`: it hears `onContextMenu` with no pointer, at its
@@ -1637,7 +1772,7 @@ fn tab(surface: &Surface, event: &NSEvent) -> bool {
     let responder = event_root(surface)
         .ns()
         .window()
-        .and_then(|window| window.firstResponder());
+        .and_then(|window| crate::popup::focus_window(&window).firstResponder());
     let root = event_root(surface);
     let from = responder
         .as_ref()
@@ -1710,10 +1845,17 @@ pub(crate) fn us_typing_key(c: char) -> Option<(u16, bool)> {
 
 /// Where keys look for a scroll view: the mouse, or the middle.
 fn input_point(surface: &Surface) -> (f32, f32) {
-    pointer_location(surface).unwrap_or_else(|| {
-        let f = event_root(surface).state().frame;
-        (f.size.width.0 / 2.0, f.size.height.0 / 2.0)
-    })
+    let root = event_root(surface);
+    surface
+        .input
+        .last
+        .get()
+        .filter(|p| p.root == root.id())
+        .map(|p| (p.x, p.y))
+        .unwrap_or_else(|| {
+            let f = root.state().frame;
+            (f.size.width.0 / 2.0, f.size.height.0 / 2.0)
+        })
 }
 
 // --- Hit testing --------------------------------------------------------------------
@@ -1736,9 +1878,62 @@ pub(crate) fn takes_pointer(root: &NshView, x: f32, y: f32) -> bool {
     pick(root, x, y).is_some_and(|hit| hit.native.is_some() || hit.view.id() != root.id())
 }
 
-/// The innermost view at `(x, y)` (root coordinates).
+/// The innermost view at `(x, y)` (root coordinates): in the overlays
+/// shown in panels of their own first ([`crate::popup`]), which are over
+/// the root's views and no longer among its subviews.
 fn pick(root: &NshView, x: f32, y: f32) -> Option<Hit> {
+    if crate::popup::any_open() {
+        for overlay in crate::popup::overlays_of(root).iter().rev() {
+            // A pad raised directly above the overlay, in its panel
+            // (`NshView::set_raised`), is over it.
+            if let Some(hit) = raised_above(root, overlay, (x, y)) {
+                return Some(hit);
+            }
+            if let Some(hit) = into_child(overlay, (x, y)).and_then(|cp| pick_in(overlay, cp)) {
+                return Some(hit);
+            }
+        }
+    }
     pick_in(root, (x, y))
+}
+
+/// A native of `root` raised directly above `overlay` at `p` (root
+/// coordinates), as its picking finds it.
+fn raised_above(root: &NshView, overlay: &NshView, p: (f32, f32)) -> Option<Hit> {
+    let sub = root
+        .state()
+        .natives
+        .iter()
+        .rev()
+        .find(|n| {
+            n.above
+                .as_deref()
+                .is_some_and(|a| std::ptr::eq(a, overlay.ns()))
+                && native_contains(n, p)
+        })
+        .map(|n| n.view.clone())?;
+    Some(Hit {
+        view: crate::text_input::pad_owner(&sub).unwrap_or_else(|| root.clone()),
+        native: Some(sub),
+    })
+}
+
+/// Evaluates `view`'s hit area and pointer-events policy at local point `p`.
+fn view_hit(view: &NshView, p: (f32, f32)) -> (PointerEvents, bool, bool) {
+    let s = view.state();
+    let at = point(Points(p.0), Points(p.1));
+    let HitArea {
+        in_slop, children, ..
+    } = input::hit_area(
+        at,
+        s.frame.size,
+        s.props.hit_slop,
+        s.overflow,
+        s.clips(),
+        laid_out(s.kind, s.id),
+    )
+    .clipped(s.style.clip_path(), at, s.frame.size);
+    (s.props.pointer_events, in_slop, children)
 }
 
 fn pick_in(view: &NshView, p: (f32, f32)) -> Option<Hit> {
@@ -1747,22 +1942,7 @@ fn pick_in(view: &NshView, p: (f32, f32)) -> Option<Hit> {
     if !view.can_target() {
         return None;
     }
-    let (pe, in_slop, children) = {
-        let s = view.state();
-        let at = point(Points(p.0), Points(p.1));
-        let HitArea {
-            in_slop, children, ..
-        } = input::hit_area(
-            at,
-            s.frame.size,
-            s.props.hit_slop,
-            s.overflow,
-            s.clips(),
-            laid_out(s.kind, s.id),
-        )
-        .clipped(s.style.clip_path(), at, s.frame.size);
-        (s.props.pointer_events, in_slop, children)
-    };
+    let (pe, in_slop, children) = view_hit(view, p);
     let own = || {
         (pe != PointerEvents::BoxNone && in_slop).then(|| Hit {
             view: view.clone(),
@@ -1804,6 +1984,14 @@ fn pick_in(view: &NshView, p: (f32, f32)) -> Option<Hit> {
 /// pad, which stacks there rather than over the whole view).
 fn pick_children(view: &NshView, p: (f32, f32)) -> Option<Hit> {
     let cp = into_container(view, p);
+    // Leaves among child views (cells in a row, #3807): all of them, in
+    // their order, not the leaves alone.
+    if let Some(all) = view.mixed_children() {
+        return all
+            .iter()
+            .rev()
+            .find_map(|child| into_child(child, cp).and_then(|c| pick_in(child, c)));
+    }
     let leaves = view.leaf_children();
     if !leaves.is_empty() {
         return leaves
@@ -1873,14 +2061,61 @@ fn into_container(view: &NshView, p: (f32, f32)) -> (f32, f32) {
 }
 
 /// A point in the coordinates of `child`'s parent's container in
-/// `child`'s: its frame's origin and its transform, inverted.
+/// `child`'s: its live layer origin (including any uncommitted sticky shift)
+/// and its transform, inverted.
 fn into_child(child: &NshView, p: (f32, f32)) -> Option<(f32, f32)> {
-    let origin = child.ns().frame().origin;
+    let origin = child.layer_origin();
     let d = (p.0 - origin.x as f32, p.1 - origin.y as f32);
     match child.state().transform() {
         Some(m) => unproject(&m, d),
         None => Some(d),
     }
+}
+
+/// Walks `chain(leaf)` once from root to `leaf` under live scroll offsets,
+/// sticky layer shifts, transforms, and clipping. Returns the chain (innermost
+/// first), whether `(x, y)` still reaches each view or its unclipped subtree
+/// (`may_hit`, including overflow bounds), and `leaf`'s local coordinates when
+/// `leaf` itself still takes a direct hit (`pe != PointerEvents::BoxNone`).
+fn trace_hit(leaf: &NshView, x: f32, y: f32) -> (Vec<NshView>, Vec<bool>, Option<(f32, f32)>) {
+    let views = chain(leaf);
+    let mut may_hit = vec![false; views.len()];
+    let mut p = (x, y);
+    for (i, node) in views.iter().enumerate().rev() {
+        if !node.can_target() {
+            return (views, may_hit, None);
+        }
+        let (pe, in_slop, children) = view_hit(node, p);
+        may_hit[i] = match pe {
+            PointerEvents::Auto => in_slop || children,
+            PointerEvents::BoxNone => children,
+            PointerEvents::BoxOnly => in_slop,
+            PointerEvents::None => false,
+        };
+        if i == 0 {
+            let direct = (pe != PointerEvents::BoxNone && in_slop).then_some(p);
+            return (views, may_hit, direct);
+        }
+        if !children || pe == PointerEvents::BoxOnly {
+            return (views, may_hit, None);
+        }
+        let child = &views[i - 1];
+        let in_container = node.container_view().is_some_and(|c| {
+            // SAFETY: `child` is a mounted `NshView` on the main thread;
+            // reading its superview only checks container membership.
+            child.is_leaf_layer() || unsafe { child.ns().superview() }.as_deref() == Some(&*c)
+        });
+        let cp = if in_container {
+            into_container(node, p)
+        } else {
+            p
+        };
+        let Some(next) = into_child(child, cp) else {
+            return (views, may_hit, None);
+        };
+        p = next;
+    }
+    (views, may_hit, None)
 }
 
 /// The point of a view's plane (z = 0) that row-vector transform `m`
@@ -2046,18 +2281,38 @@ fn down(
     // other desktops' widgets and browsers do. A control, a view that
     // takes presses (a button, a select's trigger, a slider), takes no
     // focus from a pointer, as AppKit's and Safari's do, so Return and
-    // Space stay the app's shortcuts. A field that edits keeps the focus
-    // (the root refuses the first responder during a press,
-    // `NshView::acceptsFirstResponder`), and a press on a view that is not
-    // focusable leaves it where it is.
+    // Space stay the app's shortcuts.
+    //
+    // A press anywhere else in the window ends the editing of a field, as
+    // a click outside a field does on Windows and in browsers: a list's
+    // keys then reach the list, not the field. A press that starts a text
+    // selection keeps the field (Cmd+C copies the selection around a
+    // chat's composer), and so does a press in a `focusable={false}` view
+    // (a completion list, a format toolbar).
     if hit.native.is_none()
-        && let Some(window) = hit.view.ns().window()
-        && let Some(target) = chain(&hit.view)
-            .into_iter()
-            .take_while(|view| !view.state().events.contains(EventKind::Press))
-            .find(explicitly_focusable)
+        && let Some(window) = event_root(surface).ns().window()
     {
-        window.makeFirstResponder(Some(target.ns()));
+        let views = chain(&hit.view);
+        let target = views
+            .iter()
+            .take_while(|view| !view.state().events.contains(EventKind::Press))
+            .find(|view| explicitly_focusable(view));
+        let leaves_field = crate::text_input::editing(surface)
+            && selecting.is_none()
+            && !views.iter().any(|view| {
+                let state = view.state();
+                state.kind == ViewKind::Input || state.props.focusable == Some(false)
+            });
+        if leaves_field {
+            // The window first: a focusable view under an editing field
+            // would refuse it (`NshView::acceptsFirstResponder`).
+            crate::popup::make_first_responder(&window, None);
+        }
+        if let Some(target) = target {
+            crate::popup::make_first_responder(&window, Some(target.ns()));
+        } else if leaves_field {
+            crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
+        }
     }
     let input = &surface.input;
     input.js_block.set(false);
@@ -2598,7 +2853,7 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
 /// The button pressed on selecting `view` (an area's or a text's) went
 /// up. True if it ended a selecting drag.
 fn selection_up(surface: &Surface, view: &NshView) -> bool {
-    if crate::selectable_view::is_area(view) {
+    if crate::selectable_view::is_area(view) || surface.selection.area.is(view) {
         crate::selectable_view::up(surface)
     } else {
         crate::text::selection_up(view)
@@ -3281,10 +3536,14 @@ fn hover(surface: &Surface, root: &NshView, x: f32, y: f32, mouse: Mouse) {
     if input.hover_tracked.borrow().is_empty() && input.hovered.borrow().is_empty() {
         return;
     }
-    let views = match pick(root, x, y) {
-        Some(hit) => chain(&hit.view).into_iter().filter(hoverable).collect(),
-        None => Vec::new(),
+    let (target, views) = match pick(root, x, y) {
+        Some(hit) => {
+            let views = chain(&hit.view).into_iter().filter(hoverable).collect();
+            (Some(hit.view), views)
+        }
+        None => (None, Vec::new()),
     };
+    *input.hover_target.borrow_mut() = target;
     set_hovered(surface, views, x, y, mouse);
 }
 
@@ -3305,6 +3564,9 @@ fn reveal_indicators(surface: &Rc<Surface>, x: f32, y: f32) {
 /// those it came over from the outside in, as with the DOM's `mouseleave`
 /// / `mouseenter`.
 fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32, mouse: Mouse) {
+    if views.is_empty() {
+        surface.input.hover_target.borrow_mut().take();
+    }
     let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
     let (left, entered) = input::hover_changes(&old, &views);
     for v in left {
@@ -3461,7 +3723,8 @@ fn hosted_mouse(surface: &Rc<Surface>, raw: &NSEvent) {
                 return;
             }
             let root = window_root.clone().unwrap_or_else(|| surface.root.clone());
-            let p = root.ns().convertPoint_fromView(e.locationInWindow(), None);
+            let p = crate::popup::event_point(&root, e)
+                .unwrap_or_else(|| root.ns().convertPoint_fromView(e.locationInWindow(), None));
             if native_at(&root, p.x as f32, p.y as f32).is_none() {
                 surface.input.hosted_left_down.set(false);
                 return;
@@ -3579,16 +3842,20 @@ fn modifiers_changed(surface: &Surface, event: &NSEvent) {
     if input.pointer.borrow().is_some() || held_button().is_some() {
         return;
     }
-    if let Some(position) = input.last.get()
-        && let Some(window) = crate::window::window_of(surface, position.root)
-        && event.window(surface.mtm).as_deref() == Some(&*window)
-    {
-        let mouse = Mouse {
-            modifiers: modifiers(event.modifierFlags()),
-            pressed: None,
-        };
-        mouse_moved(surface, position.x, position.y, mouse);
+    let Some((position, root)) = pointer_root(surface) else {
+        return;
+    };
+    let Some(window) = root.ns().window() else {
+        return;
+    };
+    if event.window(surface.mtm).as_deref() != Some(&*window) {
+        return;
     }
+    let mouse = Mouse {
+        modifiers: modifiers(event.modifierFlags()),
+        pressed: None,
+    };
+    mouse_moved(surface, position.x, position.y, mouse);
 }
 
 /// `onMouseEnter`, `onMouseMove` or `onMouseLeave` of `view`, if it
@@ -3733,7 +4000,7 @@ fn wheel_event(
         if let Some(w) = input.wheel.borrow_mut().take()
             && let Some(held) = w.view
         {
-            crate::scroll::wheel_end(surface, &held, 0.0, 0.0);
+            crate::scroll::wheel_end(surface, &held, crate::scroll::Offset::default(), time);
         }
     }
     if moved {
@@ -3782,9 +4049,10 @@ pub(crate) fn forwards_scroll(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         // The root of the window the scroll came to: the app's own, or
         // one of the windows it opened.
         let root = event_root(surface);
-        let p = root
-            .ns()
-            .convertPoint_fromView(event.locationInWindow(), None);
+        let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
+            root.ns()
+                .convertPoint_fromView(event.locationInWindow(), None)
+        });
         let forward = embedded(root.ns())
             && !pick(&root, p.x as f32, p.y as f32).is_some_and(|hit| {
                 chain(&hit.view)
@@ -3844,9 +4112,11 @@ pub(crate) fn forward_scroll(surface: &Rc<Surface>, ns_event: &NSEvent) {
 /// it), for a gesture that began on a hosted view which then passed it on:
 /// the surface sees a begin before the changes, as for its own gestures.
 pub(crate) fn begin_gesture(surface: &Rc<Surface>, ns_event: &NSEvent) {
-    let p = event_root(surface)
-        .ns()
-        .convertPoint_fromView(ns_event.locationInWindow(), None);
+    let root = event_root(surface);
+    let p = crate::popup::event_point(&root, ns_event).unwrap_or_else(|| {
+        root.ns()
+            .convertPoint_fromView(ns_event.locationInWindow(), None)
+    });
     let time = ns_event.timestamp() * 1000.0;
     gesture_event(
         surface,
@@ -3880,7 +4150,7 @@ fn scroll_event(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
         return;
     }
     if !momentum.is_empty() {
-        return momentum_event(surface, momentum, dx, dy, time);
+        return momentum_event(surface, momentum, time);
     }
     if phase.is_empty() {
         if !precise {
@@ -3933,12 +4203,9 @@ fn wheel_step(surface: &Rc<Surface>, x: f32, y: f32, dx: f32, dy: f32, notched: 
 }
 
 fn new_wheel(view: Option<NshView>, time: f64) -> Wheel {
-    let mut velocity = VelocityTracker::default();
-    velocity.add(time, point(Points(0.0), Points(0.0)));
     Wheel {
         view,
-        total: (0.0, 0.0),
-        velocity,
+        speed: crate::scroll::GestureSpeed::began(time),
         held: false,
     }
 }
@@ -3961,7 +4228,7 @@ fn gesture_event(
         if let Some(w) = input.wheel.borrow_mut().take()
             && let Some(view) = w.view
         {
-            crate::scroll::wheel_end(surface, &view, 0.0, 0.0);
+            crate::scroll::wheel_end(surface, &view, crate::scroll::Offset::default(), time);
         }
         let scroll = pick(&event_root(surface), x, y).and_then(|hit| {
             chain(&hit.view)
@@ -3983,9 +4250,13 @@ fn gesture_event(
             if let Some(w) = input.wheel.borrow_mut().take()
                 && let Some(view) = w.view
             {
-                crate::scroll::wheel_end(surface, &view, 0.0, 0.0);
+                crate::scroll::wheel_end(surface, &view, crate::scroll::Offset::default(), time);
             }
             *input.wheel.borrow_mut() = Some(new_wheel(None, time));
+        }
+        // From the begin, after fingers resting too.
+        if let Some(w) = input.wheel.borrow_mut().as_mut() {
+            w.speed = crate::scroll::GestureSpeed::began(time);
         }
     }
     if phase.intersects(NSEventPhase::Began | NSEventPhase::Changed) {
@@ -3993,6 +4264,12 @@ fn gesture_event(
             // Changes without a begin (synthesized events): steps.
             wheel_step(surface, x, y, dx, dy, false, time);
             return;
+        }
+        if phase.contains(NSEventPhase::Changed)
+            && let Some(w) = input.wheel.borrow_mut().as_mut()
+        {
+            // Resting fingers' events, which move by 0, count too.
+            w.speed.add(time, dx, dy);
         }
         if dx == 0.0 && dy == 0.0 {
             return;
@@ -4010,7 +4287,7 @@ fn gesture_event(
                     w.held = false;
                 }
             } else {
-                crate::scroll::wheel_end(surface, &held, 0.0, 0.0);
+                crate::scroll::wheel_end(surface, &held, crate::scroll::Offset::default(), time);
                 *input.wheel.borrow_mut() = Some(new_wheel(None, time));
             }
         }
@@ -4028,35 +4305,27 @@ fn gesture_event(
                 w.view = Some(view);
             }
         }
-        let view = {
-            let mut wheel = input.wheel.borrow_mut();
-            let Some(w) = wheel.as_mut() else { return };
-            w.total.0 += dx;
-            w.total.1 += dy;
-            w.velocity
-                .add(time, point(Points(w.total.0), Points(w.total.1)));
-            w.view.clone()
-        };
+        let view = input.wheel.borrow().as_ref().and_then(|w| w.view.clone());
         if let Some(view) = view {
             crate::scroll::wheel(surface, &view, dx, dy, false, time);
         }
     }
     if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
-        let Some(mut w) = input.wheel.borrow_mut().take() else {
+        let Some(w) = input.wheel.borrow_mut().take() else {
             return;
         };
-        let Some(view) = w.view.take() else { return };
-        w.velocity
-            .add(time, point(Points(w.total.0), Points(w.total.1)));
-        let (vx, vy) = w.velocity.velocity();
-        crate::scroll::wheel_end(surface, &view, vx, vy);
+        let Some(view) = w.view else { return };
+        crate::scroll::wheel_end(surface, &view, w.speed.get(), time);
         *input.momentum.borrow_mut() = Some(view);
         input.momentum_last.set(time);
     }
 }
 
-/// The system's momentum after a gesture: it goes to the gesture's view.
-fn momentum_event(surface: &Rc<Surface>, phase: NSEventPhase, dx: f32, dy: f32, time: f64) {
+/// The system's momentum after a gesture, which goes to the gesture's
+/// view: the view glides as `NSScrollView` does from when it begins
+/// ([`crate::scroll::momentum_begin`]) until it ends, and its events move
+/// nothing.
+fn momentum_event(surface: &Rc<Surface>, phase: NSEventPhase, time: f64) {
     let input = &surface.input;
     let Some(view) = input.momentum.borrow().clone() else {
         return;
@@ -4067,10 +4336,10 @@ fn momentum_event(surface: &Rc<Surface>, phase: NSEventPhase, dx: f32, dy: f32, 
         input.momentum.borrow_mut().take();
         return;
     }
-    if phase.intersects(NSEventPhase::Began | NSEventPhase::Changed) && (dx != 0.0 || dy != 0.0) {
-        crate::scroll::momentum(surface, &view, dx, dy, time);
-    }
     if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
+        // `NSScrollView`'s glide ends with the momentum, whether it ran out
+        // or fingers touched the trackpad: fingers that rest there send
+        // nothing else.
         end_momentum(surface);
     }
 }

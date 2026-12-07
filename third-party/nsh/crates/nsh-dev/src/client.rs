@@ -62,6 +62,13 @@ pub enum DevEvent {
     Root,
     /// A rebuild started.
     Building,
+    /// A build is ready and the host asks before applying it
+    /// ([`HostInfo::reload_prompt`]): show the developer an update prompt,
+    /// and call [`DevClient::reload`] when they choose to reload. The
+    /// client keeps the updates until then, the latest build of several;
+    /// when the app's Rust code changed, the server starts the session
+    /// again instead. Comes again for each later build while one waits.
+    UpdateReady,
     /// The build failed.
     BuildFailed(String),
     /// The host cannot run the app (see [`ServerMessage::CannotRun`]): no
@@ -139,6 +146,11 @@ pub struct HostInfo {
     /// It takes steps in a development session too, from `nsh test
     /// --attach` ([`DevEvent::Attachable`]).
     pub attach: bool,
+    /// It asks the developer before applying a build
+    /// ([`DevEvent::UpdateReady`]): the client keeps each build after the
+    /// first until [`DevClient::reload`]. A test session's builds, and the
+    /// ones before an attached session's steps, apply as they come.
+    pub reload_prompt: bool,
 }
 
 impl HostInfo {
@@ -152,6 +164,7 @@ impl HostInfo {
             ui_sets: Vec::new(),
             tests: false,
             attach: false,
+            reload_prompt: false,
         }
     }
 }
@@ -162,6 +175,8 @@ pub struct DevClient {
     logs: SyncSender<ClientMessage>,
     /// Steps' outcomes, which are never dropped.
     replies: mpsc::Sender<ClientMessage>,
+    /// The developer's requests to apply the kept build.
+    reloads: mpsc::Sender<()>,
 }
 
 /// How long a read may block before pending log lines are flushed.
@@ -178,6 +193,7 @@ impl DevClient {
     ) -> std::io::Result<DevClient> {
         let (logs, log_rx) = mpsc::sync_channel(LOG_QUEUE);
         let (replies, reply_rx) = mpsc::channel();
+        let (reloads, reload_rx) = mpsc::channel();
         let mut hello = ClientMessage::Hello {
             protocol: PROTOCOL_VERSION,
             bytecode_version: host.bytecode_version,
@@ -187,12 +203,14 @@ impl DevClient {
             tests: host.tests,
             attach: host.attach,
             running: None,
+            reload_prompt: host.reload_prompt,
         };
         // The build the app reached, across reconnects. Hosts check each
         // patch's base themselves, so a patch the app could not apply only
         // makes the server's catch-up patches fall through to the bundle.
         let mut running: Option<RunningBuild> = None;
         let attach = host.attach;
+        let reload_prompt = host.reload_prompt;
         thread::Builder::new()
             .name("nsh-dev-client".into())
             .spawn(move || {
@@ -224,8 +242,10 @@ impl DevClient {
                                 &hello,
                                 &log_rx,
                                 &reply_rx,
+                                &reload_rx,
                                 &mut running,
                                 attach,
+                                reload_prompt,
                                 &mut on_event,
                             );
                             let error = match end {
@@ -257,7 +277,19 @@ impl DevClient {
                     thread::sleep(backoff);
                 }
             })?;
-        Ok(DevClient { logs, replies })
+        Ok(DevClient {
+            logs,
+            replies,
+            reloads,
+        })
+    }
+
+    /// Applies the build the client keeps ([`DevEvent::UpdateReady`]): its
+    /// hot updates when they apply to what the app runs, else its bundle;
+    /// after a change to the app's Rust code, asks the server to start the
+    /// session again. Nothing when no build waits.
+    pub fn reload(&self) {
+        let _ = self.reloads.send(());
     }
 
     /// Forwards the app's request `id` to the test, which answers with
@@ -310,13 +342,86 @@ enum SessionEnd {
     Shutdown,
 }
 
+/// What a host that asks before reloading has not applied yet
+/// ([`DevEvent::UpdateReady`]).
+#[derive(Default)]
+struct Held {
+    /// Hot updates, in order: each applies to the build before it.
+    patches: Vec<DevEvent>,
+    /// The latest bundle, for an app the updates do not reach.
+    bundle: Option<DevEvent>,
+    /// The app's Rust code changed: the server starts again on reload.
+    restart: bool,
+}
+
+impl Held {
+    fn is_empty(&self) -> bool {
+        self.patches.is_empty() && self.bundle.is_none() && !self.restart
+    }
+}
+
+/// Hands a patch or bundle to the host, tracking the build the app reaches.
+fn deliver(
+    event: DevEvent,
+    running: &mut Option<RunningBuild>,
+    on_event: &mut impl FnMut(DevEvent),
+) {
+    match &event {
+        DevEvent::Patch {
+            session,
+            version,
+            base,
+            ..
+        } => {
+            let from = RunningBuild {
+                session: *session,
+                version: *base,
+            };
+            if *running == Some(from) {
+                *running = Some(RunningBuild {
+                    session: *session,
+                    version: *version,
+                });
+            }
+        }
+        DevEvent::Bundle {
+            session, version, ..
+        } => {
+            *running = Some(RunningBuild {
+                session: *session,
+                version: *version,
+            });
+        }
+        _ => {}
+    }
+    on_event(event);
+}
+
+/// Applies what `held` keeps: its hot updates, then its latest bundle,
+/// which the host skips when the updates reached it.
+fn apply_held(
+    held: &mut Held,
+    running: &mut Option<RunningBuild>,
+    on_event: &mut impl FnMut(DevEvent),
+) {
+    for patch in held.patches.drain(..) {
+        deliver(patch, running, on_event);
+    }
+    if let Some(bundle) = held.bundle.take() {
+        deliver(bundle, running, on_event);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn session(
     mut socket: WebSocket<MaybeTlsStream<TcpStream>>,
     hello: &ClientMessage,
     logs: &Receiver<ClientMessage>,
     replies: &Receiver<ClientMessage>,
+    reloads: &Receiver<()>,
     running: &mut Option<RunningBuild>,
     attach: bool,
+    reload_prompt: bool,
     on_event: &mut impl FnMut(DevEvent),
 ) -> Result<(), SessionEnd> {
     if let MaybeTlsStream::Plain(stream) = socket.get_mut() {
@@ -342,7 +447,20 @@ fn session(
     }
     let mut pending: Option<Pending> = None;
     let mut server_session = 0;
+    // A test session applies each build as it comes.
+    let mut asks = reload_prompt;
+    let mut held = Held::default();
+    // Requests from before this connection apply to nothing it holds.
+    while reloads.try_recv().is_ok() {}
     loop {
+        while reloads.try_recv().is_ok() {
+            if held.restart {
+                held = Held::default();
+                send(&mut socket, &ClientMessage::Reload)?;
+            } else {
+                apply_held(&mut held, running, on_event);
+            }
+        }
         loop {
             match logs.try_recv() {
                 Ok(msg) => send(&mut socket, &msg)?,
@@ -372,12 +490,17 @@ fn session(
                 }) => {
                     server_session = session;
                     if test {
+                        asks = false;
                         on_event(DevEvent::Testing);
                     } else if attachable && attach {
                         on_event(DevEvent::Attachable);
                     }
                 }
-                Ok(ServerMessage::Step { id, step }) => on_event(DevEvent::Step { id, step }),
+                Ok(ServerMessage::Step { id, step }) => {
+                    // An attached session's step sees the latest build.
+                    apply_held(&mut held, running, on_event);
+                    on_event(DevEvent::Step { id, step })
+                }
                 Ok(ServerMessage::TestSetup {
                     storage,
                     trace,
@@ -392,9 +515,21 @@ fn session(
                     *running = None;
                     on_event(DevEvent::Root)
                 }
+                // The update prompt stays while a build waits.
+                Ok(ServerMessage::Building) if !held.is_empty() => {}
                 Ok(ServerMessage::Building) => on_event(DevEvent::Building),
                 Ok(ServerMessage::BuildFailed { message }) => {
-                    on_event(DevEvent::BuildFailed(message))
+                    on_event(DevEvent::BuildFailed(message));
+                    // The build before it still waits.
+                    if !held.is_empty() {
+                        on_event(DevEvent::UpdateReady);
+                    }
+                }
+                Ok(ServerMessage::RestartReady) => {
+                    if asks {
+                        held.restart = true;
+                        on_event(DevEvent::UpdateReady);
+                    }
                 }
                 Ok(ServerMessage::CannotRun { missing, message }) => {
                     on_event(DevEvent::CannotRun { missing, message })
@@ -459,47 +594,51 @@ fn session(
                     None => (frame.to_vec(), None),
                     Some(bytes) => (bytes, String::from_utf8(frame.to_vec()).ok()),
                 };
-                match p.base {
+                let event = match p.base {
                     Some(base) => match String::from_utf8(bytes) {
-                        Ok(code) => {
-                            let from = RunningBuild {
-                                session: server_session,
-                                version: base,
-                            };
-                            if *running == Some(from) {
-                                *running = Some(RunningBuild {
-                                    session: server_session,
-                                    version: p.version,
-                                });
-                            }
-                            on_event(DevEvent::Patch {
-                                session: server_session,
-                                version: p.version,
-                                base,
-                                code,
-                                source_map,
-                            })
-                        }
-                        Err(_) => log::warn!("dev server sent a non-UTF-8 patch"),
-                    },
-                    None => {
-                        *running = Some(RunningBuild {
+                        Ok(code) => DevEvent::Patch {
                             session: server_session,
                             version: p.version,
-                        });
-                        on_event(DevEvent::Bundle {
-                            session: server_session,
-                            version: p.version,
-                            format: p.format,
-                            bytes,
+                            base,
+                            code,
                             source_map,
-                            capabilities: p.capabilities,
-                            app_id: p.app_id,
-                            url_schemes: p.url_schemes,
-                            window: p.window,
-                            application: p.application,
-                            limits: p.limits,
-                        })
+                        },
+                        Err(_) => {
+                            log::warn!("dev server sent a non-UTF-8 patch");
+                            continue;
+                        }
+                    },
+                    None => DevEvent::Bundle {
+                        session: server_session,
+                        version: p.version,
+                        format: p.format,
+                        bytes,
+                        source_map,
+                        capabilities: p.capabilities,
+                        app_id: p.app_id,
+                        url_schemes: p.url_schemes,
+                        window: p.window,
+                        application: p.application,
+                        limits: p.limits,
+                    },
+                };
+                // The first build runs as it comes; later ones wait for
+                // the developer, when the host asks.
+                let reached = matches!(
+                    &event,
+                    DevEvent::Bundle { session, version, .. }
+                        if *running == Some(RunningBuild { session: *session, version: *version })
+                );
+                if !asks || running.is_none() || reached {
+                    deliver(event, running, on_event);
+                    continue;
+                }
+                match event {
+                    DevEvent::Patch { .. } => held.patches.push(event),
+                    _ => {
+                        // Bundles of the builds the patches reach.
+                        held.bundle = Some(event);
+                        on_event(DevEvent::UpdateReady);
                     }
                 }
             }

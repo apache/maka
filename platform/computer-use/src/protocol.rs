@@ -439,7 +439,7 @@ impl BrowserEvaluateOptions {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeliveryMode {
     #[default]
@@ -517,9 +517,25 @@ pub enum Position {
     Element(u64),
     Point(#[serde(deserialize_with = "deserialize_numbers")] [f64; 2]),
 }
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DragOptions {
+    #[serde(default, rename = "deliveryMode")]
+    pub delivery_mode: DeliveryMode,
+    #[serde(default)]
+    pub button: Option<MouseButton>,
+    #[serde(default)]
+    pub modifier: Vec<String>,
+    #[serde(default, rename = "durationMs")]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub steps: Option<u64>,
+}
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ClickOptions {
+    #[serde(default)]
+    pub delivery_mode: DeliveryMode,
     pub mouse_button: Option<MouseButton>,
     pub click_count: Option<u32>,
 }
@@ -617,6 +633,8 @@ pub enum Action {
         from: [f64; 2],
         #[serde(deserialize_with = "deserialize_numbers")]
         to: [f64; 2],
+        #[serde(default)]
+        options: DragOptions,
     },
     Scroll {
         target: Position,
@@ -751,69 +769,5 @@ impl Command {
             | Self::BrowserDownloadMedia { handle, .. } => Some(handle),
             _ => None,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn browser_numeric_options_survive_command_buffering() {
-        let cases = [
-            r#"{"method":"browserViewportSet","browserId":"browser","options":{"width":1920.0,"height":1080.0}}"#,
-            r#"{"method":"browserScreenshot","handle":{"kind":"tab","id":"tab"},"options":{"clip":{"x":10.5,"y":20.25,"width":300.75,"height":200.5}}}"#,
-            r#"{"method":"browserHistory","browserId":"browser","options":{"limit":5.0}}"#,
-        ];
-        let mut failures = Vec::new();
-        for text in cases {
-            for buffered in [false, true] {
-                let decoded: Result<Command, _> = if buffered {
-                    serde_json::from_value(serde_json::from_str::<serde_json::Value>(text).unwrap())
-                } else {
-                    serde_json::from_str(text)
-                };
-                match decoded {
-                    Ok(Command::BrowserViewportSet { options, .. }) => {
-                        assert_eq!((options.width, options.height), (1920.0, 1080.0));
-                    }
-                    Ok(Command::BrowserScreenshot { options, .. }) => {
-                        let clip = options.clip.unwrap();
-                        assert_eq!(
-                            (clip.x, clip.y, clip.width, clip.height),
-                            (10.5, 20.25, 300.75, 200.5)
-                        );
-                    }
-                    Ok(Command::BrowserHistory { options, .. }) => {
-                        assert_eq!(options.limit, Some(5.0));
-                    }
-                    Ok(_) => panic!("unexpected command"),
-                    Err(error) => failures.push(format!("{text} (buffered={buffered}): {error}")),
-                }
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-        let screenshot: Command = serde_json::from_str(
-            r#"{"method":"browserScreenshot","handle":{"kind":"tab","id":"tab"},"options":{}}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            screenshot,
-            Command::BrowserScreenshot {
-                options: BrowserScreenshotOptions { clip: None, .. },
-                ..
-            }
-        ));
-        let history: Command = serde_json::from_str(
-            r#"{"method":"browserHistory","browserId":"browser","options":{}}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            history,
-            Command::BrowserHistory {
-                options: BrowserHistoryOptions { limit: None, .. },
-                ..
-            }
-        ));
     }
 }

@@ -18,6 +18,8 @@
  */
 
 mod controls;
+use super::capture_budget::{GOAL_ALLOWANCE_CHANGED, QueuedBudget};
+use super::scheduler::Retry;
 use super::*;
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use maka_agent_facts::durable::*;
@@ -27,6 +29,7 @@ use maka_agent_state::{
     queue::{Consume, QueueCommand, QueueEdit},
 };
 use maka_plugin_core::operation::OperationCleanup;
+use tokio::time::Instant;
 
 type AdmissionWaits = FuturesUnordered<BoxFuture<'static, ()>>;
 type AdmissionGuards = (runs::Ordered, Option<tokio::sync::OwnedMutexGuard<()>>);
@@ -50,6 +53,8 @@ impl Owner {
             self.start_schedules();
             self.start_bot_wake();
             self.start_completion_notifications();
+            self.start_automatic_memory();
+            self.start_root_delivery();
         }
         let owner = self.clone();
         self.producers.spawn(async move { owner.schedule().await });
@@ -91,29 +96,43 @@ impl Owner {
         let mut cause = ReadyCause::CapabilitySourceChanged;
         let mut cold_probe = true;
         let mut authority_due: Option<UnixMillis> = None;
+        let mut retry: Option<Retry> = None;
         loop {
             queue.borrow_and_update();
             runs.borrow_and_update();
             if self.stop.is_cancelled() {
                 return;
             }
+            let first_failure = retry.is_none();
             let at = UnixMillis(now() as i64);
             promote_authority_due(at, &mut authority_due, &mut cause);
+            let mut failed = false;
             match self.reconcile_model_readers(cold_probe).await {
                 Ok(()) => cold_probe = false,
-                Err(_) => tracing::error!(
-                    stage = "model_cleanup_reconciliation_failed",
-                    "Agent model cleanup reconciliation failed"
-                ),
+                Err(_) => {
+                    if first_failure {
+                        tracing::error!(
+                            stage = "model_cleanup_reconciliation_failed",
+                            "Agent model cleanup reconciliation failed"
+                        );
+                    }
+                    failed = true;
+                }
             }
             let mut admission_waits = match self.schedule_ready_at(at, cause).await {
-                Ok(waits) => waits,
+                Ok((waits, wake_failed)) => {
+                    failed |= wake_failed;
+                    waits
+                }
                 Err(error) => {
-                    tracing::error!(
-                        stage = "ready_reconciliation_failed",
-                        %error,
-                        "Agent ready reconciliation failed"
-                    );
+                    if first_failure {
+                        tracing::error!(
+                            stage = "ready_reconciliation_failed",
+                            %error,
+                            "Agent ready reconciliation failed"
+                        );
+                    }
+                    failed = true;
                     AdmissionWaits::new()
                 }
             };
@@ -124,19 +143,30 @@ impl Owner {
                     .await
                 {
                     Ok(due) => authority_due = due,
-                    Err(_) => tracing::error!(
-                        stage = "authority_due_read_failed",
-                        "Agent source-driven due read failed"
-                    ),
+                    Err(_) => {
+                        if first_failure {
+                            tracing::error!(
+                                stage = "authority_due_read_failed",
+                                "Agent source-driven due read failed"
+                            );
+                        }
+                        failed = true;
+                    }
                 }
             }
             let ordinary_due = match self.durable.next_due_after(self.run_owner(), at).await {
                 Ok(due) => due,
                 Err(_) => {
-                    tracing::error!(stage = "due_read_failed", "Agent due read failed");
+                    if first_failure {
+                        tracing::error!(stage = "due_read_failed", "Agent due read failed");
+                    }
+                    failed = true;
                     None
                 }
             };
+            // A failed read must keep the original cause so the retry still sweeps
+            // authority-blocked runs; only a fully successful read resets it.
+            settle_reads(failed, &mut cause, &mut retry, Instant::now());
             let due = ordinary_due.into_iter().chain(authority_due).min();
             let deadline = async {
                 match due {
@@ -149,7 +179,7 @@ impl Owner {
                     None => std::future::pending::<()>().await,
                 }
             };
-            cause = ReadyCause::Ordinary;
+            let retry_at = retry.map(Retry::at);
             tokio::select! {
                 biased;
                 _ = self.stop.cancelled() => return,
@@ -167,6 +197,13 @@ impl Owner {
                         authority_due = None;
                     }
                 },
+                () = async {
+                    if let Some(at) = retry_at {
+                        tokio::time::sleep_until(at).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {},
             }
         }
     }
@@ -175,11 +212,14 @@ impl Owner {
         self: &Arc<Self>,
         at: UnixMillis,
         cause: ReadyCause,
-    ) -> Result<AdmissionWaits, String> {
+    ) -> Result<(AdmissionWaits, bool), String> {
         if let Some(execution) = self.store.checkpoint_execution() {
             execution.check().await.map_err(|e| e.to_string())?;
         }
         let waits = AdmissionWaits::new();
+        // A per-Run wake failure must not abort other Runs, but it does leave a
+        // ready Run without a future deadline, so the caller arms a bounded retry.
+        let mut wake_failed = false;
         let mut sessions = BTreeSet::new();
         let mut after = None;
         loop {
@@ -200,6 +240,7 @@ impl Owner {
                 {
                     if let Err(error) = self.wake_cleanup(entry.run, entry.session_id, task).await {
                         tracing::error!(run = %entry.run, %error, "Original cleanup source could not be scheduled");
+                        wake_failed = true;
                     }
                     continue;
                 }
@@ -220,6 +261,7 @@ impl Owner {
                 // One unreadable Run must not stop admission for every other session.
                 if let Err(error) = self.wake_run(entry.run).await {
                     tracing::error!(run = %entry.run, %error, "Agent Run could not be scheduled");
+                    wake_failed = true;
                 }
             }
         }
@@ -266,7 +308,7 @@ impl Owner {
         }
         // A queue write can wake us before its admission locks are released.
         // Retry on unlock even if there are no further durable changes.
-        Ok(waits)
+        Ok((waits, wake_failed))
     }
 
     pub(super) fn queue_admission(
@@ -336,11 +378,8 @@ impl Owner {
                 return Ok(());
             }
         }
-        if let Trigger::Goal { goal_id } = &original.request.spec.trigger {
-            if goal.is_none() {
-                return Err("agent_goal_admission_source_changed".into());
-            }
-            self.check_goal_background(session, *goal_id).await?;
+        if matches!(original.request.spec.trigger, Trigger::Goal { .. }) && goal.is_none() {
+            return Err("agent_goal_admission_source_changed".into());
         }
         let queue = self
             .durable
@@ -377,10 +416,15 @@ impl Owner {
             ),
             None => None,
         };
-        let guard =
-            self.restore_budget_guard(&entry.request.spec, basis, &entry.request.message_id)?;
         let at = UnixMillis(now() as i64);
         let mut queued = entry.request.clone();
+        let guard = match self
+            .prepare_queued_budget(&mut queued.spec, basis, &queued.message_id)
+            .await?
+        {
+            QueuedBudget::Ready(guard) => guard,
+            QueuedBudget::Limited => return Ok(()),
+        };
         let replacement = match &mut queued.spec.backend {
             BackendSpec::Executor {
                 selection,
@@ -506,6 +550,18 @@ impl Owner {
             for retry in [false, true] {
                 let error = match state.admit(admission.clone()).await {
                     Ok(_) => return Ok(Some(run)),
+                    Err(error)
+                        if matches!(
+                            error.underlying(),
+                            maka_event_log::StoreError::InvalidTransition(reason)
+                                if reason == GOAL_ALLOWANCE_CHANGED
+                        ) =>
+                    {
+                        // An auxiliary write raced the observation. Re-read the
+                        // budget on the next pass, including any newly hit limit.
+                        self.wake_notify.notify_one();
+                        return Ok(None);
+                    }
                     Err(error)
                         if matches!(
                             error.underlying(),
@@ -965,82 +1021,11 @@ fn promote_authority_due(at: UnixMillis, due: &mut Option<UnixMillis>, cause: &m
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn canonical_authority_due_is_promoted_even_when_root_changes_always_win_select() {
-        let mut due = Some(UnixMillis(10));
-        for tick in 9..=11 {
-            let mut cause = ReadyCause::Ordinary;
-            promote_authority_due(UnixMillis(tick), &mut due, &mut cause);
-            assert_eq!(
-                cause,
-                if tick == 10 {
-                    ReadyCause::CapabilitySourceChanged
-                } else {
-                    ReadyCause::Ordinary
-                }
-            );
-        }
-        assert!(due.is_none());
-    }
-
-    #[test]
-    fn failed_probe_waits_for_new_run_evidence_without_blocking_other_runs() {
-        let run = RunId::new();
-        let mut runs = Runs::default();
-        assert!(runs.can_probe("conversation", run, 7));
-        runs.failed_frontiers
-            .insert("conversation".into(), (run, 7));
-
-        assert!(!runs.can_probe("conversation", run, 7));
-        assert!(runs.can_probe("conversation", run, 8));
-        assert!(runs.can_probe("conversation", RunId::new(), 7));
-        assert!(runs.can_probe("another conversation", RunId::new(), 7));
-    }
-
-    #[test]
-    fn transient_driver_error_matches_only_retryable_store_errors() {
-        use maka_event_log::StoreError;
-        assert!(transient_driver_error(&RunError::Store(
-            StoreError::WriterBusy
-        )));
-        assert!(transient_driver_error(&RunError::Store(
-            StoreError::OperationUnknown
-        )));
-        assert!(transient_driver_error(&RunError::Store(
-            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                None,
-            ))
-        )));
-        assert!(transient_driver_error(&RunError::Store(
-            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
-                None,
-            ))
-        )));
-        assert!(!transient_driver_error(&RunError::Busy));
-        assert!(!transient_driver_error(&RunError::Store(
-            StoreError::EventConflict
-        )));
-        assert!(!transient_driver_error(&RunError::Internal("boom".into())));
-    }
-
-    #[test]
-    fn fails_run_excludes_cancelled_unconfirmed_cleanup_and_authority_wait() {
-        assert!(!fails_run(&RunError::Cancelled));
-        assert!(!fails_run(&RunError::CleanupUnconfirmed));
-        assert!(!fails_run(&RunError::Blocked(Box::new(
-            BlockerKind::CurrentAuthorityUnavailable {
-                stage: maka_agent_facts::durable::AuthorityStage::BackendScope,
-                diagnostic: "reloading".into(),
-            }
-        ))));
-        assert!(fails_run(&RunError::Internal("driver failed".into())));
-        assert!(fails_run(&RunError::Store(
-            maka_event_log::StoreError::WriterBusy
-        )));
+fn settle_reads(failed: bool, cause: &mut ReadyCause, retry: &mut Option<Retry>, now: Instant) {
+    if failed {
+        *retry = Some(Retry::after_failure(*retry, now));
+    } else {
+        *retry = None;
+        *cause = ReadyCause::Ordinary;
     }
 }

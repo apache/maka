@@ -2,9 +2,53 @@
 // only app render closures and their reactive owners, as the QuickJS host does.
 export const itemsProps = ["each", "children", "keyExtractor", "stickyHeaderIndices", "initialScrollIndex", "initialScrollAtEnd", "onViewableItemsChange", "viewabilityConfig", "refreshing", "onRefresh", "onLoadMore", "loadMoreThreshold", "header", "footer", "empty"];
 const own = new Set([...itemsProps.filter(k => !["stickyHeaderIndices", "viewabilityConfig", "refreshing", "onRefresh", "onLoadMore"].includes(k)), "ref", "estimatedItemSize", "loadMoreAtStartThreshold", "separator"]);
+// Cap indexed snapshots at 2^22 (~4.19M rows, ~50 MiB of dense per-row geometry
+// in nsh-core) so a constant-sized JS snapshot cannot trigger multi-GiB native allocations.
+const MAX_SOURCE_LENGTH = 4194304;
+const isObject = value => value !== null && (typeof value === "object" || typeof value === "function");
+const sourceLength = source => {
+  if (Array.isArray(source)) {
+    const count = source.length;
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > 0xffffffff) {
+      throw new RangeError("List array length must be an integer between 0 and 4294967295");
+    }
+    return count;
+  }
+  if (!isObject(source)) return 0;
+  if (typeof source.at !== "function") throw new TypeError("List source requires an at(index) method");
+  const count = source.length;
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > MAX_SOURCE_LENGTH) {
+    throw new RangeError("List source length must be an integer between 0 and 4194304");
+  }
+  return count;
+};
+const sourceSpliceFn = source => {
+  if (Array.isArray(source) || !isObject(source)) return undefined;
+  const diff = source.spliceFrom;
+  if (diff !== undefined && typeof diff !== "function") {
+    throw new TypeError("List source spliceFrom must be a function");
+  }
+  return diff;
+};
+const sourceItem = (source, index) => Array.isArray(source) ? source[index] : source.at(index);
+const indexedSplice = (old, next, spliceFn, oldLen, nextLen) => {
+  if (spliceFn) {
+    const result = Reflect.apply(spliceFn, next, [old]);
+    if (result !== undefined) {
+      if (Array.isArray(result) && result.length === 3) {
+        const at = result[0], removed = result[1], inserted = result[2];
+        const valid = n => typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
+        if (valid(at) && valid(removed) && valid(inserted) && at + removed <= oldLen && oldLen - removed + inserted === nextLen) {
+          return [at, removed, inserted];
+        }
+      }
+      throw new RangeError("Invalid indexed list splice");
+    }
+  }
+  return [0, oldLen, nextLen];
+};
 export function createLists(invoke, values, reactive, dom, live, wake) {
   const lists = new Map(), rt = dom.rt;
-  const itemAt = (source, index) => Array.isArray(source) ? source[index] : source.at(index);
   // `<If>` and `<Each>` are memos, the insert's to track (as QuickJS's `slot`).
   const slot = value => typeof value === "function" && !values.signals.has(value) && !values.memos.has(value) ? reactive.untracked(() => value({})) : value;
   const remove = (parent, entry) => { invoke(306, [parent, entry.node]); entry.dispose(); };
@@ -24,36 +68,38 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
     // Cells move with their items before their item memos read the new data, as the core moves them
     // (Rust lists' `move_rows`): otherwise each shows the item now at its old index until it is bound again.
     state.items = reactive.computed(previous => {
-      const next = props.each ?? [], old = previous ?? [];
-      if (old.length && old !== next) {
-        let start, removed, inserted;
+      const next = props.each, old = previous;
+      if (old === next) return next;
+      const nextLen = sourceLength(next);
+      const spliceFn = sourceSpliceFn(next);
+      const oldLen = sourceLength(old);
+      if (oldLen > 0) {
+        let at, removed, inserted;
         if (Array.isArray(old) && Array.isArray(next)) {
-          let end = old.length, nextEnd = next.length;
-          start = 0;
+          let start = 0, end = oldLen, nextEnd = nextLen;
           while (start < end && start < nextEnd && old[start] === next[start]) start++;
           while (end > start && nextEnd > start && old[end - 1] === next[nextEnd - 1]) { end--; nextEnd--; }
-          removed = end - start;
-          inserted = nextEnd - start;
+          at = start; removed = end - start; inserted = nextEnd - start;
         } else {
-          const span = next.spliceFrom?.(old) ?? [0, old.length, next.length];
-          if (!Array.isArray(span) || span.length !== 3 ||
-              !span.every(n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff) ||
-              span[0] + span[1] > old.length || old.length - span[1] + span[2] !== next.length)
-            throw new RangeError("Invalid indexed list splice");
-          [start, removed, inserted] = span;
+          [at, removed, inserted] = reactive.untracked(() => indexedSplice(old, next, spliceFn, oldLen, nextLen));
         }
-        if (removed || inserted) {
-          splices.push([start, removed, inserted]);
-          reactive.untracked(() => { for (const cell of state.cells.values()) { const i = cell.index(); if (i >= start + removed) cell.index.set(i + inserted - removed); } });
+        if (removed !== 0 || inserted !== 0) {
+          splices.push([at, removed, inserted]);
+          const tail = at + removed, shift = inserted - removed;
+          reactive.untracked(() => { for (const cell of state.cells.values()) { const i = cell.index(); if (i >= tail) cell.index.set(i + shift); } });
         }
       }
       return next;
     });
+    if (!live() || lists.get(id) !== state) return node;
     reactive.renderEffect(() => {
       const next = state.items();
+      const len = sourceLength(next);
+      if (!live() || lists.get(id) !== state) return;
       for (const splice of splices.splice(0)) rt.prop(node, "splice", splice);
-      rt.prop(node, "count", next.length);
+      rt.prop(node, "count", len);
     });
+    if (!live() || lists.get(id) !== state) return node;
     const previous = new Map();
     reactive.renderEffect(() => {
       const keys = ["viewport", ...Object.keys(props).filter(k => k !== "viewport" && !own.has(k))];
@@ -70,13 +116,25 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
       catch (error) { try { dispose(); } catch {} throw error; }
       return { node: cell, dispose };
     }));
-    for (const role of ["header", "footer"]) if (role in props) state.extras.push(extra(role));
+    for (const role of ["header", "footer"]) if (role in props) {
+      const made = extra(role);
+      if (!live() || lists.get(id) !== state) { remove(node, made); return node; }
+      state.extras.push(made);
+    }
     if ("empty" in props) {
       let empty;
       reactive.renderEffect(() => {
-        if (!(state.items()?.length)) { if (!empty) { empty = extra("empty"); state.extras.push(empty); } }
-        else if (empty) { remove(node, empty); state.extras.splice(state.extras.indexOf(empty), 1); empty = null; }
+        const len = sourceLength(state.items());
+        if (!live() || lists.get(id) !== state) return;
+        if (len === 0) {
+          if (!empty) {
+            const made = extra("empty");
+            if (!live() || lists.get(id) !== state) { remove(node, made); return; }
+            empty = made; state.extras.push(empty);
+          }
+        } else if (empty) { remove(node, empty); state.extras.splice(state.extras.indexOf(empty), 1); empty = null; }
       });
+      if (!live() || lists.get(id) !== state) return node;
     }
     const report = () => {
       state.timer = null;
@@ -84,16 +142,24 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
       reactive.untracked(() => {
         const [first, last] = state.latest, [before, after] = state.reported;
         if (first === before && last === after) return;
-        state.reported = state.latest;
-        const each = state.items() ?? [], viewableItems = [], changed = [];
-        const token = (index, isViewable) => {
-          const item = itemAt(each, index);
-          const key = typeof props.keyExtractor === "function" ? props.keyExtractor(item, index) : String(item?.key ?? item?.id ?? index);
+        const each = state.items(), len = sourceLength(each);
+        const keyExtractor = typeof props.keyExtractor === "function" ? props.keyExtractor : null;
+        const viewableItems = [], changed = [];
+        const readToken = (index, isViewable) => {
+          const item = sourceItem(each, index);
+          const key = keyExtractor ? Reflect.apply(keyExtractor, props, [item, index]) : String(item?.key ?? item?.id ?? index);
           return { item, key, index, isViewable };
         };
-        if (first >= 0) for (let i = first; i <= Math.min(last, each.length - 1); i++) { viewableItems.push(token(i, true)); if (i < before || i > after) changed.push(token(i, true)); }
-        if (before >= 0) for (let i = before; i <= Math.min(after, each.length - 1); i++) if (i < first || i > last) changed.push(token(i, false));
-        if (typeof props.onViewableItemsChange === "function") props.onViewableItemsChange({ viewableItems, changed });
+        if (first >= 0) for (let i = first; i <= Math.min(last, len - 1); i++) {
+          const tok = readToken(i, true);
+          viewableItems.push(tok);
+          if (i < before || i > after) changed.push({ item: tok.item, key: tok.key, index: tok.index, isViewable: true });
+        }
+        if (before >= 0) for (let i = before; i <= Math.min(after, len - 1); i++) if (i < first || i > last) changed.push(readToken(i, false));
+        const handler = props.onViewableItemsChange;
+        if (!live() || lists.get(id) !== state) return;
+        state.reported = [first, last];
+        if (typeof handler === "function") Reflect.apply(handler, props, [{ viewableItems, changed }]);
       });
     };
     if ("onViewableItemsChange" in props) dom.listen(node, "onViewableItemsChange", ({ first, last }) => {
@@ -116,26 +182,47 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
         try {
         const existing = state.cells.get(slotId);
         if (existing) { existing.index.set(first); continue; }
+        const len = reactive.untracked(() => sourceLength(state.items()));
+        if (lists.get(id) !== state) break;
+        if (first >= len) continue;
         const entry = reactive.runWithOwner(state.owner, () => reactive.root(dispose => {
+          let alive = true;
+          reactive.cleanup(() => { alive = false; });
           const index = reactive.signal(first);
           let previous;
-          const item = reactive.computed(() => { const i = index(), items = state.items(); if (i < items.length) previous = itemAt(items, i); return previous; });
+          const item = reactive.computed(() => {
+            const i = index(), items = state.items(), count = sourceLength(items);
+            if (i >= 0 && i < count) previous = sourceItem(items, i);
+            return previous;
+          });
+          if (!live() || !alive || lists.get(id) !== state) { dispose(); return null; }
           const cell = rt.element("cell");
           try {
             rt.prop(cell, "slot", slotId); rt.append(state.node, cell);
             const content = reactive.untracked(() => state.props.children(item, index));
+            if (!live() || !alive || lists.get(id) !== state) { dispose(); invoke(306, [state.node, cell]); return null; }
             if ("separator" in state.props) {
               let separator, made = false;
               const owner = reactive.getOwner();
               rt.insert(cell, () => {
-                if (index() >= (state.items()?.length ?? 0) - 1) return content;
-                if (!made) { separator = reactive.runWithOwner(owner, () => slot(state.props.separator)); made = true; }
+                const i = index(), len = sourceLength(state.items());
+                if (!live() || !alive || lists.get(id) !== state) return;
+                if (i >= len - 1) return content;
+                if (!made) {
+                  separator = reactive.runWithOwner(owner, () => {
+                    const sep = state.props.separator;
+                    return !live() || !alive || lists.get(id) !== state ? undefined : slot(sep);
+                  });
+                  made = true;
+                }
+                if (!live() || !alive || lists.get(id) !== state) return;
                 return state.props.inverted ? [separator, content] : [content, separator];
               });
             } else rt.insert(cell, content);
           } catch (error) { try { dispose(); } catch {} try { invoke(306, [state.node, cell]); } catch {} throw error; }
           return { node: cell, index, dispose };
         }));
+        if (!entry) break;
         if (lists.get(id) === state) state.cells.set(slotId, entry); else remove(state.node, entry);
         } catch (error) { failure ??= { error }; }
       }

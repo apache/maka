@@ -16,6 +16,7 @@ use nsh_core::{
     BorderStyle, Borders, Color, CornerRadii, ObjectPosition, ResizeMode, ViewStyle,
     geometry::{px, size},
 };
+use nsh_platform_apple::border_parts::parts_path;
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained, runtime::AnyObject};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGImage, CGMutablePath};
@@ -621,7 +622,8 @@ impl Decor {
     }
 
     /// Draws borders with differing sides: the ring between the outer and
-    /// the inner edge, one layer per side color, each masked to its side.
+    /// the inner edge, one layer per color, masked to its sides' parts of
+    /// the box (`nsh_platform_apple::border_parts`).
     fn set_ring(
         &mut self,
         layer: &CALayer,
@@ -653,39 +655,28 @@ impl Decor {
             self.ring.push(r);
         }
         let (w, h) = (local.size.width, local.size.height);
+        let widths = [top, right, bottom, left];
         for (i, r) in self.ring.iter().enumerate() {
             r.setZPosition(if behind { BORDER_BEHIND } else { IN_FRONT });
             r.setFrame(local);
             r.setPath(Some(&ring));
             r.setFillColor(cg_color(b.colors[i]).as_deref());
             if count == 1 {
+                r.setHidden(false);
                 // SAFETY: clearing the mask.
                 unsafe { r.setMask(None) };
                 continue;
             }
-            // The side's trapezoid, from the outer to the inner corners.
-            let points = match i {
-                0 => [(0.0, 0.0), (w, 0.0), (w - right, top), (left, top)],
-                1 => [(w, 0.0), (w, h), (w - right, h - bottom), (w - right, top)],
-                2 => [
-                    (w, h),
-                    (0.0, h),
-                    (left, h - bottom),
-                    (w - right, h - bottom),
-                ],
-                _ => [(0.0, h), (0.0, 0.0), (left, top), (left, h - bottom)],
-            };
-            let path = CGMutablePath::new();
-            let p = Some(&*path);
-            let m = std::ptr::null();
-            // SAFETY: a valid mutable path and a null transform.
-            unsafe {
-                CGMutablePath::move_to_point(p, m, points[0].0, points[0].1);
-                for &(x, y) in &points[1..] {
-                    CGMutablePath::add_line_to_point(p, m, x, y);
-                }
-                CGMutablePath::close_subpath(p);
+            // The sides of one color share the layer of the first: no seam
+            // where they meet.
+            let color = b.colors[i];
+            let first = (0..i).all(|k| b.colors[k] != color);
+            r.setHidden(!first);
+            if !first {
+                continue;
             }
+            let sides = (i..4).filter(|&j| b.colors[j] == color);
+            let path = parts_path(w, h, widths, sides);
             let mask = CAShapeLayer::new();
             mask.setFrame(local);
             mask.setPath(Some(&path));

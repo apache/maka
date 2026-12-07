@@ -9,12 +9,14 @@ import java.io.FileInputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Consumer;
 
 /**
  * Loads images off the UI thread, decoded at (about) their display size,
@@ -139,19 +141,23 @@ final class Images {
     private final HashMap<String, Download> downloads = new HashMap<>();
 
     private static final class Inflight {
+        final String key;
         final String uri;
         final int maxPx, blurPx;
+        boolean cacheable;
         final List<Callback> waiters = new ArrayList<>();
 
-        Inflight(String uri, int maxPx, int blurPx) {
+        Inflight(String key, String uri, int maxPx, int blurPx, boolean cacheable) {
+            this.key = key;
             this.uri = uri;
             this.maxPx = maxPx;
             this.blurPx = blurPx;
+            this.cacheable = cacheable;
         }
     }
 
     private static final class Download {
-        final List<String> keys = new ArrayList<>();
+        final List<Inflight> requests = new ArrayList<>();
         final List<InfoCallback> infos = new ArrayList<>();
         Future<?> task;
     }
@@ -159,6 +165,33 @@ final class Images {
     Images(AssetReader assets) {
         this.assets = assets;
     }
+
+    /** Fits SVG documents in a square icon slot on the image threads. */
+    Future<?> loadSvgIcons(String[] documents, int size, Consumer<Bitmap[]> done) {
+        return POOL.submit(() -> {
+            Bitmap[] icons = new Bitmap[documents.length];
+            int[] dimensions = new int[2 * documents.length];
+            try {
+                byte[][] rasters = Native.svgIcons(documents, size, dimensions);
+                if (rasters != null) {
+                    for (int i = 0; i < rasters.length; i++) {
+                        if (rasters[i] != null) {
+                            icons[i] = bitmapFromRgba(rasters[i], dimensions[2 * i], dimensions[2 * i + 1]);
+                        }
+                    }
+                }
+            } catch (OutOfMemoryError e) {
+                // An icon that cannot be decoded falls back to the platform drawable.
+            }
+            main.post(() -> done.accept(icons));
+        });
+    }
+
+    /**
+     * The size requested for a view that has none yet (an app sizing it from {@code onLoad}'s natural size): an SVG
+     * drawn at its intrinsic size, a bitmap decoded to at most the display's longer side.
+     */
+    static final int UNSIZED = -1;
 
     static String key(String uri, int maxPx, int blurPx) {
         return blurPx > 0 ? maxPx + "@" + blurPx + "@" + uri : maxPx + "@" + uri;
@@ -170,18 +203,25 @@ final class Images {
      * Animated images are not cached (each view plays its own).
      */
     Image request(String uri, int maxPx, int blurPx, Callback callback) {
+        return request(uri, maxPx, blurPx, true, callback);
+    }
+
+    Image request(String uri, int maxPx, int blurPx, boolean cacheable, Callback callback) {
         String key = key(uri, maxPx, blurPx);
-        Image cached = CACHE.get(key);
-        if (cached != null) return cached;
+        if (cacheable) {
+            Image cached = CACHE.get(key);
+            if (cached != null) return cached;
+        }
         Inflight existing = inflight.get(key);
         if (existing != null) {
+            existing.cacheable &= cacheable;
             existing.waiters.add(callback);
             return null;
         }
-        Inflight request = new Inflight(uri, maxPx, blurPx);
+        Inflight request = new Inflight(key, uri, maxPx, blurPx, cacheable);
         request.waiters.add(callback);
         inflight.put(key, request);
-        fetch(uri, key, null);
+        fetch(uri, request, null);
         return null;
     }
 
@@ -190,11 +230,11 @@ final class Images {
         fetch(uri, null, callback);
     }
 
-    /** Gets the bytes of `uri` to decode `key` or answer `info`. */
-    private void fetch(String uri, String key, InfoCallback info) {
+    /** Gets the bytes of `uri` to decode `request` or answer `info`. */
+    private void fetch(String uri, Inflight request, InfoCallback info) {
         byte[] data = DATA.get(uri);
         if (data != null) {
-            serve(uri, data, key, info);
+            serve(uri, data, request, info);
             return;
         }
         Download download = downloads.get(uri);
@@ -215,7 +255,7 @@ final class Images {
                 main.post(() -> bytesReady(uri, started, result, message));
             });
         }
-        if (key != null) download.keys.add(key);
+        if (request != null) download.requests.add(request);
         if (info != null) download.infos.add(info);
     }
 
@@ -223,9 +263,9 @@ final class Images {
         if (downloads.get(uri) != download) return;
         downloads.remove(uri);
         if (bytes != null && !download.infos.isEmpty()) DATA.put(uri, bytes);
-        for (String key : download.keys) {
-            if (bytes != null) serve(uri, bytes, key, null);
-            else finish(key, null, error);
+        for (Inflight request : download.requests) {
+            if (bytes != null) serve(uri, bytes, request, null);
+            else finish(request, null, error);
         }
         for (InfoCallback info : download.infos) {
             if (bytes != null) serve(uri, bytes, null, info);
@@ -233,8 +273,8 @@ final class Images {
         }
     }
 
-    /** Decodes `bytes` for `key` (off the UI thread), or reads their size for `info`. */
-    private void serve(String uri, byte[] bytes, String key, InfoCallback info) {
+    /** Decodes `bytes` for `request` (off the UI thread), or reads their size for `info`. */
+    private void serve(String uri, byte[] bytes, Inflight request, InfoCallback info) {
         if (info != null) {
             if (maybeSvg(bytes)) {
                 // An SVG's size takes parsing it: measured on the image threads.
@@ -258,14 +298,15 @@ final class Images {
             infoOfBitmap(uri, bytes, info);
             return;
         }
-        Inflight request = inflight.get(key);
-        if (request == null) return;
-        int maxPx = request.maxPx, blurPx = request.blurPx;
+        if (request == null || inflight.get(request.key) != request) return;
+        boolean unsized = request.maxPx == UNSIZED;
+        int svgPx = unsized ? 0 : request.maxPx, blurPx = request.blurPx;
+        int maxPx = unsized ? displayPx() : request.maxPx;
         POOL.submit(() -> {
             Image image = null;
             String error = null;
             try {
-                image = maybeSvg(bytes) ? decodeSvg(bytes, maxPx, blurPx) : null;
+                image = maybeSvg(bytes) ? decodeSvg(bytes, svgPx, blurPx) : null;
                 if (image == null && animated(bytes)) image = decodeAnimated(bytes, maxPx);
                 if (image == null) image = decode(bytes, maxPx, blurPx);
                 if (image == null) error = "cannot decode " + uri;
@@ -274,7 +315,7 @@ final class Images {
             }
             Image result = image;
             String message = error;
-            main.post(() -> finish(key, result, message));
+            main.post(() -> finish(request, result, message));
         });
     }
 
@@ -289,9 +330,8 @@ final class Images {
 
     /** Download progress for the views waiting for `download`'s decodes. */
     private void progress(Download download, long loaded, long total) {
-        for (String key : download.keys) {
-            Inflight request = inflight.get(key);
-            if (request == null) continue;
+        for (Inflight request : download.requests) {
+            if (inflight.get(request.key) != request) continue;
             for (Callback c : request.waiters) c.progress(loaded, total);
         }
     }
@@ -317,10 +357,15 @@ final class Images {
         float[] intrinsic = new float[2];
         byte[] pixels = Native.svg(bytes, maxPx, density, size, intrinsic);
         if (pixels == null) return null;
-        Bitmap bitmap = Bitmap.createBitmap(size[0], size[1], Bitmap.Config.ARGB_8888);
-        bitmap.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(pixels));
+        Bitmap bitmap = bitmapFromRgba(pixels, size[0], size[1]);
         if (blurPx > 0) bitmap = Blur.blurred(bitmap, blurPx);
         return new Image(bitmap, size[2], size[3], true, intrinsic[0], intrinsic[1]);
+    }
+
+    private static Bitmap bitmapFromRgba(byte[] pixels, int width, int height) {
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(pixels));
+        return bitmap;
     }
 
     /** GIF, animated WebP (VP8X with the animation flag) or APNG (acTL). */
@@ -498,17 +543,19 @@ final class Images {
         inflight.remove(key);
         Download download = downloads.get(uri);
         if (download == null) return;
-        download.keys.remove(key);
-        if (download.keys.isEmpty() && download.infos.isEmpty()) {
+        download.requests.remove(request);
+        if (download.requests.isEmpty() && download.infos.isEmpty()) {
             download.task.cancel(true);
             downloads.remove(uri);
         }
     }
 
-    private void finish(String key, Image image, String error) {
-        Inflight request = inflight.remove(key);
-        if (image != null && image.content instanceof Bitmap && !key.contains(";nsh-live=1;")) CACHE.put(key, image);
-        if (request == null) return;
+    private void finish(Inflight request, Image image, String error) {
+        if (inflight.get(request.key) != request) return;
+        inflight.remove(request.key);
+        if (request.cacheable && image != null && image.content instanceof Bitmap) {
+            CACHE.put(request.key, image);
+        }
         // Shown now: the encoded bytes are not needed any more.
         if (image != null) DATA.remove(request.uri);
         for (int i = 0; i < request.waiters.size(); i++) {
@@ -650,6 +697,12 @@ final class Images {
             }
         }
         return pairs.toArray(new String[0]);
+    }
+
+    /** The display's longer side, in pixels. */
+    private static int displayPx() {
+        android.util.DisplayMetrics metrics = android.content.res.Resources.getSystem().getDisplayMetrics();
+        return Math.max(1, Math.max(metrics.widthPixels, metrics.heightPixels));
     }
 
     private static Image decode(byte[] bytes, int maxPx, int blurPx) {

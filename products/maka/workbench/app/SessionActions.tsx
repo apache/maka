@@ -28,7 +28,7 @@ import type { SessionAction, SessionActionTarget } from './sessionLifecycle';
 import { C, inputBorderRadius, inputTextStyle, lineWidth } from './ui';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
-import { AppliedPresetDialog } from './AppliedPresetDetails';
+import { AppliedRoleDialog } from './AppliedRoleDetails';
 import { SessionTree } from './SessionTree';
 import { SessionCompactionPrompt } from './SessionCompactionPrompt';
 
@@ -151,11 +151,11 @@ export function SessionActions(props: {
           }}
         />
       </If>
-      <If when={page() === 'preset' && !!session().appliedPreset}>
-        <AppliedPresetDialog
-          preset={session().appliedPreset!}
+      <If when={page() === 'role' && !!session().appliedRole}>
+        <AppliedRoleDialog
+          role={session().appliedRole!}
           backend={session().backend}
-          close={() => back('preset')}
+          close={() => back('role')}
         />
       </If>
       <If when={page() === 'compaction_prompt'}>

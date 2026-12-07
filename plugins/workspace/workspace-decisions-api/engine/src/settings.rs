@@ -34,6 +34,24 @@ pub enum Protocol {
     Jev,
     #[serde(rename = "openai_decisions")]
     OpenAiDecisions,
+    #[serde(rename = "gemini_decisions")]
+    GeminiDecisions,
+}
+impl Protocol {
+    pub fn api_key_header_name(self) -> &'static str {
+        match self {
+            Self::Jev | Self::OpenAiDecisions => "Authorization",
+            Self::GeminiDecisions => "x-goog-api-key",
+        }
+    }
+    fn api_key_header(self, key: &str) -> (&'static str, String) {
+        match self {
+            Self::Jev | Self::OpenAiDecisions => {
+                (self.api_key_header_name(), format!("Bearer {key}"))
+            }
+            Self::GeminiDecisions => (self.api_key_header_name(), key.to_string()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
@@ -190,15 +208,28 @@ impl Secrets {
                         | "content-type"
                         | "proxy-authorization"
                 )
-                || (lower == "authorization" && self.api_key.is_some())
             {
                 return Err(invalid_headers());
             }
         }
         Ok(())
     }
-    pub fn request_headers(&self) -> Result<Vec<(String, String)>, storage::StoreError> {
+    pub fn auth_header_conflict(&self, protocol: Protocol) -> Option<&'static str> {
+        self.api_key.as_ref()?;
+        let name = protocol.api_key_header_name();
+        self.headers
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+            .then_some(name)
+    }
+    pub fn request_headers(
+        &self,
+        protocol: Protocol,
+    ) -> Result<Vec<(String, String)>, storage::StoreError> {
         self.validate()?;
+        if self.auth_header_conflict(protocol).is_some() {
+            return Err(invalid_headers());
+        }
         let mut headers: Vec<_> = self
             .headers
             .iter()
@@ -206,7 +237,8 @@ impl Secrets {
             .collect();
         headers.push(("Content-Type".into(), "application/json".into()));
         if let Some(key) = &self.api_key {
-            headers.push(("Authorization".into(), format!("Bearer {key}")));
+            let (name, value) = protocol.api_key_header(key);
+            headers.push((name.into(), value));
         }
         Ok(headers)
     }

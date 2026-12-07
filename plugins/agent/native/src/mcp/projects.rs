@@ -158,10 +158,13 @@ impl Catalog {
         let mut bindings = BTreeMap::new();
         self.collect_bindings(&mut bindings);
         names.into_iter().find(|name| {
-            self.bindings.contains_key(*name)
-                && !bindings
-                    .get(*name)
-                    .is_some_and(|binding| binding.available())
+            self.bindings.get(*name).is_some_and(|generation| {
+                generation
+                    .as_deref()
+                    .is_none_or(|id| id.starts_with("mcp:"))
+            }) && !bindings
+                .get(*name)
+                .is_some_and(|binding| binding.available())
         })
     }
     pub(crate) fn for_run(
@@ -197,6 +200,29 @@ impl Catalog {
         for binding in &self.live_bindings {
             bindings.insert(binding.name(), binding);
         }
+    }
+    /// Collect effective bindings across all layers while excluding session-only
+    /// client MCP tools (and never falling back to shadowed lower-layer tools).
+    pub(crate) fn effective_background_bindings(&self) -> Vec<super::LiveBinding> {
+        let mut bindings = BTreeMap::new();
+        self.collect_bindings(&mut bindings);
+        let mut client_names = std::collections::BTreeSet::new();
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            if layer.client_mcp.is_some() {
+                for binding in &layer.live_bindings {
+                    client_names.insert(binding.name());
+                }
+            }
+            cursor = layer._parent.as_deref();
+        }
+        bindings
+            .into_values()
+            .filter(|binding| {
+                self.tools.contains(binding.name()) && !client_names.contains(binding.name())
+            })
+            .cloned()
+            .collect()
     }
     pub(crate) fn mcp_server_tools_by_origin(
         &self,

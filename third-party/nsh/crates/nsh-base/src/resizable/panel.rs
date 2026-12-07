@@ -72,7 +72,7 @@ pub enum ResizablePanelGroupEvent {
     /// panel along the axis, in the order they are laid out (left to
     /// right, top to bottom). Pass them back as the panels' `size` to keep the layout
     /// (when the app makes the group again, saved with its settings).
-    /// Changing the group's bounds also ends an active drag and reports
+    /// A main-axis resize of the group also ends an active drag and reports
     /// its last applied sizes, so the app retains the user's preference.
     #[args(sizes)]
     Resize(Vec<Points>),
@@ -115,7 +115,13 @@ pub fn ResizablePanelGroup(
         effect(move || {
             let axis = props.axis.get();
             group.edit(|m| {
-                m.axis = axis;
+                if m.axis != axis {
+                    // Handles are keyed by `(axis, index)` and drag snapshots
+                    // belong to the old axis, so drop them when switching axes.
+                    m.axis = axis;
+                    m.drag = None;
+                    m.expected = None;
+                }
                 m.sync();
             });
         });
@@ -152,11 +158,16 @@ pub fn ResizablePanelGroup(
         .on_layout({
             let group = group.clone();
             move |frame: &Bounds<Points>| {
-                if let Some((sizes, panels)) = group.edit(|m| m.set_container(*frame)) {
-                    for (emit, size) in panels {
-                        emit(size);
+                if let Some(ended) = group.edit(|m| m.set_container(*frame)) {
+                    if let Some(handle) = ended.handle {
+                        handle.set(ResizeHandleState::Idle);
                     }
-                    cx.emit(ResizablePanelGroupEvent::Resize(sizes));
+                    if let Some((sizes, panels)) = ended.report {
+                        for (emit, size) in panels {
+                            emit(size);
+                        }
+                        cx.emit(ResizablePanelGroupEvent::Resize(sizes));
+                    }
                 }
             }
         })
@@ -178,7 +189,7 @@ pub fn ResizablePanelGroup(
                 };
                 let (dragged, stepped, read) = (group.clone(), group.clone(), group.clone());
                 band(axis, None, props.disabled, state, move |drag| match drag {
-                    Drag::Start => dragged.edit(|m| m.start_drag(index)),
+                    Drag::Start => dragged.edit(|m| m.start_drag(index, Some(state))),
                     Drag::Move(by) => dragged.edit(|m| m.drag(by)),
                     Drag::End(_) => report(dragged.edit(Model::end_drag)),
                 })
@@ -451,10 +462,19 @@ impl Entry {
 /// and each panel it resized with its report and its new size.
 type Report = (Vec<Points>, Vec<(Rc<dyn Fn(Points)>, Points)>);
 
+/// What ending an active drag produces: the handle's state signal to reset
+/// (when the drag was interrupted externally) and any changed sizes to report.
+struct EndedDrag {
+    handle: Option<Signal<ResizeHandleState>>,
+    report: Option<Report>,
+}
+
 /// A drag of a handle going on.
 struct DragState {
     /// The panel before the handle.
     ix: usize,
+    /// The handle's visual/interaction state signal, if started from a handle band.
+    handle: Option<Signal<ResizeHandleState>>,
     /// Its size when the drag started.
     from: Points,
     /// Every panel's then.
@@ -543,14 +563,17 @@ impl Model {
         self.sync();
     }
 
-    fn set_container(&mut self, frame: Bounds<Points>) -> Option<Report> {
-        if self.container == Some(frame) {
+    fn set_container(&mut self, frame: Bounds<Points>) -> Option<EndedDrag> {
+        let prev = self.container;
+        self.container = Some(frame);
+        let main_axis_changed =
+            prev.is_some_and(|old| old.size.along(self.axis) != frame.size.along(self.axis));
+        if !main_axis_changed {
             return None;
         }
-        let ended = self.end_drag();
-        // The captured offsets and expected sizes belong to the old frame.
+        let ended = self.end_drag_with_handle();
+        // The captured offsets and expected sizes belong to the old main-axis extent.
         self.expected = None;
-        self.container = Some(frame);
         ended
     }
 
@@ -741,13 +764,13 @@ impl Model {
     /// The handle after panel `ix` moved by `by` at once, as a whole drag
     /// (a screen reader's increment or decrement): what it changed.
     fn step(&mut self, ix: usize, by: Points) -> Option<Report> {
-        self.start_drag(ix);
+        self.start_drag(ix, None);
         self.drag(by);
         self.end_drag()
     }
 
     /// A drag of the handle after panel `ix` begins, from the sizes now.
-    fn start_drag(&mut self, ix: usize) {
+    fn start_drag(&mut self, ix: usize, handle: Option<Signal<ResizeHandleState>>) {
         if ix + 1 >= self.ids.len() {
             return;
         }
@@ -777,6 +800,7 @@ impl Model {
             .collect();
         self.drag = Some(DragState {
             ix,
+            handle,
             from: sizes[ix],
             before: sizes,
             held,
@@ -810,6 +834,10 @@ impl Model {
     /// The drag ended: every visible panel's size, and the panels whose
     /// size it changed with their new one; nothing when it changed none.
     fn end_drag(&mut self) -> Option<Report> {
+        self.end_drag_with_handle().and_then(|ended| ended.report)
+    }
+
+    fn end_drag_with_handle(&mut self) -> Option<EndedDrag> {
         let drag = self.drag.take()?;
         let sizes = self.expected.clone().unwrap_or_else(|| drag.before.clone());
         let changed = self
@@ -820,8 +848,13 @@ impl Model {
             .filter(|((_, now), before)| now != before)
             .filter_map(|((&id, &now), _)| self.entry(id).map(|e| (e.emit.clone(), now)))
             .collect::<Vec<_>>();
-        // A press that moved nothing reports nothing.
-        (!changed.is_empty()).then_some((sizes, changed))
+        // A press that moved nothing reports nothing, though an active handle
+        // still returns to Idle if the drag was interrupted externally.
+        let report = (!changed.is_empty()).then_some((sizes, changed));
+        Some(EndedDrag {
+            handle: drag.handle,
+            report,
+        })
     }
 }
 
@@ -970,7 +1003,7 @@ mod tests {
         let mut m = inspector();
         let at = |m: &Model| m.handles()[0].at + HANDLE_PADDING;
         assert_eq!(at(&m), px(600.0));
-        m.start_drag(0);
+        m.start_drag(0, None);
         // 400 to the left: the inspector stops at 480, and so does the
         // handle, at 900 - 480, not under the pointer at 200.
         m.drag(px(-400.0));
@@ -983,7 +1016,7 @@ mod tests {
     #[test]
     fn a_drag_back_to_the_size_at_the_press_lays_the_panel_out_there() {
         let mut m = model();
-        m.start_drag(0);
+        m.start_drag(0, None);
         m.drag(px(50.0));
         assert_eq!(m.flex(0).basis, Some(px(250.0)));
         // Back past its minimum: clamped to 200, its size at the press.
@@ -1005,10 +1038,41 @@ mod tests {
             1,
             Bounds::new(point(px(300.0), px(0.0)), size(px(300.0), px(100.0))),
         );
-        m.start_drag(0);
+        m.start_drag(0, None);
         m.drag(px(50.0));
         m.drag(px(0.0));
         assert_eq!(m.flex(0).basis, Some(px(300.0)));
         assert!(m.end_drag().is_none());
+    }
+
+    #[test]
+    fn resizing_the_container_ends_an_active_drag_and_reports_sizes() {
+        let mut m = model();
+        m.start_drag(0, None);
+        m.drag(px(60.0));
+        // Identical bounds and cross-axis-only resizes leave the drag active.
+        let same = m.container.unwrap();
+        assert!(m.set_container(same).is_none());
+        assert!(
+            m.set_container(Bounds::new(
+                point(px(12.0), px(24.0)),
+                size(px(600.0), px(220.0))
+            ))
+            .is_none()
+        );
+        assert!(m.expected.is_some());
+        // A main-axis resize ends the drag and returns the last applied sizes.
+        let ended = m
+            .set_container(Bounds::new(
+                point(px(12.0), px(24.0)),
+                size(px(800.0), px(220.0)),
+            ))
+            .expect("main-axis container resize should end active drag");
+        let (sizes, _) = ended
+            .report
+            .expect("drag moved panels before resize interrupted it");
+        assert_eq!(sizes, [px(260.0), px(340.0)]);
+        assert!(m.end_drag().is_none());
+        assert!(m.expected.is_none());
     }
 }

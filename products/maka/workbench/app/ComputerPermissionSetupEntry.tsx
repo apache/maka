@@ -32,12 +32,18 @@ import {
   systemPermissionName,
 } from './ComputerPermissionSetup';
 import type { SystemPermissionRequest } from './computerPermissionSetupState';
-import { C, captionTextStyle } from './ui';
+import { C, captionTextStyle, fontWeights, fontSizes } from './ui';
 
 function ComputerPermissionSetupEntry() {
   const params = shell.params as {
     settingsGuide?: { application: string; grant: Parameters<typeof systemPermissionName>[0] };
-    systemPermission?: { sessionId: string; requestId: string; request: SystemPermissionRequest };
+    systemPermission?: {
+      sessionId: string;
+      requestId: string;
+      request: SystemPermissionRequest;
+      remote: boolean;
+      computer?: string | null;
+    };
     nativeApplicationDrag?: boolean;
     languagePreference: {
       preference: LanguagePreference;
@@ -69,7 +75,9 @@ function ComputerPermissionSetupEntry() {
         titleBar={{ style: 'hidden', height: 0 }}
       >
         <View class="flex-1 p-3 gap-1" style={{ backgroundColor: C.surface }}>
-          <Text style={{ fontSize: 15, fontWeight: '600', color: C.text }}>
+          <Text
+            style={{ fontSize: fontSizes.title, fontWeight: fontWeights.semibold, color: C.text }}
+          >
             {systemPermissionName(grant) + ' · ' + application}
           </Text>
           <View class="flex-row items-center gap-3">
@@ -127,6 +135,8 @@ function ComputerPermissionSetupEntry() {
             client={computerPermissionClient(host, owner.sessionId, owner.requestId)}
             request={owner.request}
             presentation="window"
+            remote={owner.remote}
+            remoteComputer={owner.computer ?? undefined}
             nativeApplicationDrag={params.nativeApplicationDrag === true}
             onClose={async () => {
               await shell.call('computerPermissions.close');

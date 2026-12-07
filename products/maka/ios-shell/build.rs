@@ -28,10 +28,7 @@ fn main() {
         .parent()
         .unwrap();
     let compiler = maka_ui_build::compiler_identity().expect("UI build script identity");
-    let mut entries = vec![("app/Entry.tsx", "ios-shell")];
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("ios") {
-        entries.push(("tests/fixtures/parse-diff.ts", "parse-diff"));
-    }
+    let entries = [("app/Entry.tsx", "ios-shell")];
     for (entry, name) in entries {
         println!("cargo:rerun-if-changed={entry}");
         let module = maka_ui_build::compile_cached_with_modules(

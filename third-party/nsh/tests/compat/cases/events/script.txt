@@ -367,3 +367,10 @@ expect phase=dropped
 expect ends=1
 expect taps=0
 covers [events] onLongPress
+
+# events-multi-touch: one finger through the responder here; nsh/test's
+# multi-finger `touch` step is exercised by MultiTouch.test.tsx alongside it.
+tap id:case-events-multi-touch
+touch start id:plot 100 50
+touch end
+expect ask n=1 x0=100; grant; start 1/1; end 1/; release

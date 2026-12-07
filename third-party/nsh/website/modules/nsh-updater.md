@@ -48,7 +48,8 @@ Checks for a newer version as [`checkForUpdate`](#checkforupdate) does (`channel
 asks the user in NSH's built-in prompt, as macOS apps' Sparkle does: the new version, its release notes, "Skip This
 Version", "Remind Me Later" and "Install Update", then the download's progress and "Install and Relaunch" or "Install on
 Quit". On the desktops it is a small window of its own; on iOS and Android, where `canInstall` is false, it is the
-system's alert, and "Update" opens the update's `url`. Its look is fixed.
+system's alert, and "Update" opens the update's `url`. Its look is fixed. The window is NSH's, not the app's: it needs
+no `capabilities.windows` in `nsh.json` and does not count toward its `max`.
 
 The prompt keeps the user's "Skip This Version" and "Automatically download and install updates in the future" in the
 app's data directory. With `quiet: true`, for a check at startup or in the background, nothing shows when the app is up
@@ -70,6 +71,7 @@ The prompt's text is English. The app's name comes from `nsh.json`'s `"name"`.
 function checkForUpdate(options?: UpdateCheckOptions | null): Promise<AppUpdate | null>;
 
 interface UpdateCheckOptions {
+  url?: string | null;
   channel?: string | null;
   locale?: string | null;
 }
@@ -104,6 +106,10 @@ update, so a stale manifest cannot downgrade the app.
 `channel` checks one of the [channels](#channels) `nsh.json` names instead of the default source. It is a name, never
 an address: a name the package does not declare rejects before any request. `downloadUpdate` and `installAndRestart`
 use what the last check found, whichever source it read.
+
+`url` checks a [runtime feed](../docs/app-updates.md#a-feed-chosen-at-run-time) when the app ships
+`"updater": { "source": "runtime" }`. Omit `channel` when passing a URL. Without a packaged default or a channel,
+pass the runtime URL at each check.
 
 `locale` is the language the app shows, a BCP 47 tag such as `zh-TW`, which may differ from the system's. When the
 manifest has notes in it (`nsh update-manifest --notes zh-TW=<file>`), or in its base language (`zh`), `notes` is
@@ -213,7 +219,7 @@ running one (the running package's, else the build the app shipped with) and thi
 when there is none, the app trusts no package roots, or it runs where apps do not update (the web, `nsh run`). It
 rejects as `checkForUpdate` does.
 
-`url` checks that manifest instead, for an app built with `"packages": { "source": "runtime" }`
+`url` checks that manifest instead, for an app built with `updater.source` or `updater.packages.source` set to `"runtime"`
 ([A feed chosen at run time](../docs/ota-updates.md#a-feed-chosen-at-run-time)). The signatures are checked against the
 keys in `nsh.json` as for any source, and `downloadPackage` downloads what this check found. It rejects for an app
 without `"source": "runtime"`, for a URL that is not HTTPS (or plain HTTP with `"allowHttp": true`), and for a URL with
@@ -349,15 +355,16 @@ file; with it, unsigned manifests are refused. `channels` names other manifests 
 | --- | --- | --- |
 | `github` | string | `owner/repo`: the manifest is the asset `latest.json` of its latest release. Drafts and prereleases are skipped |
 | `url` | string | The manifest's HTTPS URL on your own host; archives' relative URLs resolve next to it |
+| `source` | `"runtime"` | The app names the manifest in `checkForUpdate({ url })` or `checkForPackage({ url })`. Requires `publicKey` |
+| `allowHttp` | boolean | Allows plain HTTP for runtime feeds named by `source: "runtime"` |
 | `channels` | object | Channel name (letters, digits, `-`, `_`, `.`) to the HTTPS URL of its manifest, for `checkForUpdate({ channel })`. Requires `publicKey` |
 | `publicKey` | string | The Ed25519 key that signs the manifests (`latest.json.sig`). Required with `url` and `channels` |
 | `packages.roots` | string[] | Root public keys (`nsh keygen`'s `root.pub`) whose certified release keys sign the app's [OTA packages](#ota-updates). Without it the app runs no packages |
 | `packages.source` | `"runtime"` | The app's code names the package manifest at each check: `checkForPackage({ url })`. Requires `publicKey`; `github` and `url` become optional |
-| `packages.allowHttp` | boolean | With `source: "runtime"`: the feed may be plain HTTP. Its signature, notes, package and redirects stay on its origin |
+| `packages.allowHttp` | boolean | With `source: "runtime"`: the feed may be plain HTTP. Its signature, notes and package stay on its origin when served over plain HTTP |
 
-`nsh package` checks the keys and adds them, with the app's `build`, to the package, so the source is fixed when the
-app is built. `version` must be
-semver. `nsh update-manifest` writes `latest.json` and its signature for one release's archives and package
+`nsh package` checks the keys and writes the source settings and the app's `build` into the package.
+`version` must be semver. `nsh update-manifest` writes `latest.json` and its signature for one release's archives and package
 ([CLI](../docs/cli.md#nsh-update-manifest)).
 
 ## Rust

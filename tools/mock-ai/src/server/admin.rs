@@ -17,16 +17,20 @@
  * under the License.
  */
 
-use super::{BoxBody, ServerState, full_json};
+use super::{BoxBody, ServerState, SessionActivity, full_json};
+use crate::metrics::compute_attribution;
 use crate::pacing::{RuntimeProfile, ScenarioSchedule};
 use crate::ratelimit::RateLimitConfig;
+use crate::routing::{SessionId, SessionRegistration};
 #[cfg(feature = "rules")]
 use crate::rules::RuleSpec;
+use crate::scenario::{CompletionProof, RunnerObservation};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::json;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub(super) async fn handle_admin(
     method: Method,
@@ -37,14 +41,35 @@ pub(super) async fn handle_admin(
     match (method, path) {
         (Method::GET, "/admin/health") => full_json(StatusCode::OK, &json!({ "ok": true })),
         (Method::GET, "/admin/metrics") => {
-            full_json(StatusCode::OK, &json!(state.metrics.snapshot()))
+            let mut snapshot = json!(state.metrics.snapshot());
+            snapshot["unknownRoutes"] = json!(state.unknown_routes.load(Ordering::Relaxed));
+            full_json(StatusCode::OK, &snapshot)
         }
         (Method::GET, "/admin/requests") => {
             full_json(StatusCode::OK, &json!(state.recorder.snapshot()))
         }
         (Method::POST, "/admin/reset") => {
-            state.reset();
-            full_json(StatusCode::OK, &json!({ "reset": true }))
+            if state.reset() {
+                full_json(StatusCode::OK, &json!({ "reset": true }))
+            } else {
+                problem(
+                    StatusCode::CONFLICT,
+                    "export and delete benchmark sessions before resetting",
+                )
+            }
+        }
+        (Method::POST, "/admin/sessions") => register_session(req, &state).await,
+        (Method::GET, "/admin/sessions") => match SessionQuery::parse(req.uri().query()) {
+            Ok(query) => {
+                let page = state
+                    .telemetry
+                    .list_sessions(query.run, query.cursor, query.limit());
+                full_json(StatusCode::OK, &json!(page))
+            }
+            Err(error) => problem(StatusCode::BAD_REQUEST, error),
+        },
+        (method, path) if path.starts_with("/admin/sessions/") => {
+            session_route(method, &path["/admin/sessions/".len()..], req, &state).await
         }
         #[cfg(feature = "rules")]
         (Method::GET, "/admin/rules") => {
@@ -169,7 +194,7 @@ pub(super) async fn handle_admin(
             full_json(StatusCode::OK, &json!(state.watchdog.snapshot()))
         }
         (Method::DELETE, "/admin/violations") => {
-            state.watchdog.clear();
+            state.watchdog.clear_violations();
             full_json(StatusCode::OK, &json!({ "cleared": true }))
         }
         _ => full_json(
@@ -177,4 +202,363 @@ pub(super) async fn handle_admin(
             &json!({ "error": format!("unknown admin route: {path}") }),
         ),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct RegisterSession {
+    #[serde(flatten)]
+    registration: SessionRegistration,
+    workspace: Option<std::path::PathBuf>,
+}
+
+#[derive(Default)]
+struct SessionQuery<'a> {
+    run: Option<&'a str>,
+    cursor: Option<u64>,
+    after: Option<u64>,
+    limit: Option<usize>,
+}
+
+impl<'a> SessionQuery<'a> {
+    fn parse(query: Option<&'a str>) -> Result<Self, &'static str> {
+        let mut parsed = Self::default();
+        for pair in query.into_iter().flat_map(|q| q.split('&')) {
+            let (key, value) = pair
+                .split_once('=')
+                .ok_or("expected key=value query parameters")?;
+            match key {
+                "run" => parsed.run = Some(value),
+                "cursor" => parsed.cursor = Some(value.parse().map_err(|_| "invalid cursor")?),
+                "after" | "through" => {
+                    parsed.after = Some(value.parse().map_err(|_| "invalid after cursor")?)
+                }
+                "limit" => {
+                    let limit = value.parse().map_err(|_| "invalid limit")?;
+                    if !(1..=1000).contains(&limit) {
+                        return Err("limit must be between 1 and 1000");
+                    }
+                    parsed.limit = Some(limit);
+                }
+                _ => return Err("unrecognized query parameter"),
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn limit(&self) -> usize {
+        self.limit.unwrap_or(100)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FinalizeProof {
+    response_id: String,
+    observed_markers: std::collections::BTreeSet<String>,
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(req: Request<Incoming>) -> Result<T, String> {
+    let bytes = read_admin_body(req).await?;
+    serde_json::from_slice(&bytes).map_err(|error| format!("invalid JSON body: {error}"))
+}
+
+async fn read_admin_body(req: Request<Incoming>) -> Result<bytes::Bytes, String> {
+    Limited::new(req.into_body(), 1024 * 1024)
+        .collect()
+        .await
+        .map(|body| body.to_bytes())
+        .map_err(|error| format!("body read failed: {error}"))
+}
+
+fn problem(status: StatusCode, message: impl std::fmt::Display) -> Response<BoxBody> {
+    full_json(status, &json!({"error": message.to_string()}))
+}
+
+async fn register_session(req: Request<Incoming>, state: &ServerState) -> Response<BoxBody> {
+    let RegisterSession {
+        registration,
+        workspace,
+    } = match read_json(req).await {
+        Ok(data) => data,
+        Err(error) => return problem(StatusCode::BAD_REQUEST, error),
+    };
+    let id = registration.session_id.clone();
+    let run = registration.run_id.clone();
+    let lane = registration.logical_lane.clone();
+    if lane.0.trim().is_empty()
+        || registration.harness.trim().is_empty()
+        || registration.scenario.trim().is_empty()
+    {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "harness, logical_lane and scenario are required",
+        );
+    }
+    if let Some(scenario) = &state.scenario {
+        if registration.scenario != scenario.spec().scenario {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "registration scenario does not match server scenario",
+            );
+        }
+        if workspace
+            .as_ref()
+            .is_none_or(|path| !path.is_absolute() || path.to_str().is_none())
+        {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "scenario sessions require an absolute workspace path",
+            );
+        }
+    }
+    let mut routing = state.benchmark.write().unwrap();
+    if let Err(error) = routing.registry.register(registration) {
+        return problem(StatusCode::CONFLICT, error);
+    }
+    if let Some(scenario) = &state.scenario
+        && let Err(error) = scenario.register_session(&id.0, lane.0, workspace.unwrap())
+    {
+        routing.registry.remove_session(&id);
+        return problem(StatusCode::UNPROCESSABLE_ENTITY, error);
+    }
+    if let Err(error) = state.telemetry.register_session(&run, &id) {
+        routing.registry.remove_session(&id);
+        if let Some(scenario) = &state.scenario {
+            scenario.remove_session(&id.0);
+        }
+        return problem(StatusCode::CONFLICT, error);
+    }
+    let now = state.clock.elapsed_ns();
+    let (run_start, count) = routing.runs.entry(run.clone()).or_insert((now, 0));
+    *count += 1;
+    let run_start_ns = *run_start;
+    routing.sessions.insert(
+        id.clone(),
+        Arc::new(SessionActivity {
+            attempts: AtomicUsize::new(0),
+            run_start_ns,
+            registered_ns: now - run_start_ns,
+            finalized_ns: AtomicU64::new(u64::MAX),
+        }),
+    );
+    full_json(StatusCode::CREATED, &json!({"runId": run, "sessionId": id}))
+}
+
+async fn session_route(
+    method: Method,
+    suffix: &str,
+    req: Request<Incoming>,
+    state: &ServerState,
+) -> Response<BoxBody> {
+    let (id, action) = suffix.split_once('/').unwrap_or((suffix, ""));
+    if id.is_empty() {
+        return problem(StatusCode::NOT_FOUND, "session ID is required");
+    }
+    let id = SessionId(id.into());
+    match (method, action) {
+        (Method::GET, "") => {
+            let query = match SessionQuery::parse(req.uri().query()) {
+                Ok(query) => query,
+                Err(error) => return problem(StatusCode::BAD_REQUEST, error),
+            };
+            session_detail(state, &id, query)
+        }
+        (Method::POST, "observations") => {
+            let observation = match read_json::<RunnerObservation>(req).await {
+                Ok(observation) => observation,
+                Err(error) => return problem(StatusCode::BAD_REQUEST, error),
+            };
+            let routing = state.benchmark.read().unwrap();
+            let Some(record) = routing.registry.get(&id) else {
+                return problem(StatusCode::NOT_FOUND, "unknown session");
+            };
+            if !record.active {
+                return problem(StatusCode::CONFLICT, "session is finalized");
+            }
+            let Some(scenario) = &state.scenario else {
+                return problem(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "runner observation requires a configured scenario",
+                );
+            };
+            match scenario.record_runner_observation(&id.0, observation) {
+                Ok(()) => full_json(StatusCode::OK, &json!({"recorded": true})),
+                Err(error) => problem(StatusCode::UNPROCESSABLE_ENTITY, error),
+            }
+        }
+        (Method::POST, "finalize") => {
+            let body = match read_admin_body(req).await {
+                Ok(body) => body,
+                Err(error) => return problem(StatusCode::BAD_REQUEST, error),
+            };
+            let proof = if body.is_empty() {
+                None
+            } else {
+                match serde_json::from_slice::<Option<FinalizeProof>>(&body) {
+                    Ok(proof) => proof,
+                    Err(error) => return problem(StatusCode::BAD_REQUEST, error),
+                }
+            };
+            let mut routing = state.benchmark.write().unwrap();
+            let Some(activity) = routing.sessions.get(&id) else {
+                return problem(StatusCode::NOT_FOUND, "unknown session");
+            };
+            if activity.attempts.load(Ordering::Acquire) != 0 {
+                return problem(StatusCode::CONFLICT, "session still has in-flight attempts");
+            }
+            if let Some(proof) = proof {
+                let Some(scenario) = &state.scenario else {
+                    return problem(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "completion proof requires a configured scenario",
+                    );
+                };
+                if let Err(error) = scenario.verify_completion(
+                    &id.0,
+                    CompletionProof {
+                        response_id: proof.response_id,
+                        observed_markers: proof.observed_markers,
+                    },
+                ) {
+                    return problem(StatusCode::UNPROCESSABLE_ENTITY, error);
+                }
+            }
+            let _ = activity.finalized_ns.compare_exchange(
+                u64::MAX,
+                state.clock.elapsed_ns() - activity.run_start_ns,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            routing.registry.finalize(&id);
+            let summary = state
+                .telemetry
+                .finalize(&id.0)
+                .expect("registered telemetry");
+            full_json(StatusCode::OK, &json!(summary))
+        }
+        (Method::DELETE, "") => {
+            let query = match SessionQuery::parse(req.uri().query()) {
+                Ok(query) => query,
+                Err(error) => return problem(StatusCode::BAD_REQUEST, error),
+            };
+            let mut routing = state.benchmark.write().unwrap();
+            let Some(record) = routing.registry.get(&id) else {
+                return problem(StatusCode::NOT_FOUND, "unknown session");
+            };
+            if record.active {
+                return problem(
+                    StatusCode::CONFLICT,
+                    "finalize the session before deleting it",
+                );
+            }
+            let Some((cursor, through)) = query.cursor.zip(query.after) else {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "export acknowledgement requires cursor and after",
+                );
+            };
+            let run = record.run_id.clone();
+            if !state.telemetry.acknowledge_export(&id.0, cursor, through) {
+                return problem(
+                    StatusCode::CONFLICT,
+                    "acknowledge the finalized session and its final attempt cursor",
+                );
+            }
+            routing.registry.remove_session(&id);
+            let activity = routing.sessions.remove(&id);
+            routing.lineage.remove_owner(&id);
+            if let Some((_, count)) = routing.runs.get_mut(&run) {
+                *count -= 1;
+                if *count == 0 {
+                    routing.runs.remove(&run);
+                }
+            }
+            let retired = routing.responses.remove(&id);
+            state.watchdog.remove_session(&id.0);
+            state.sessions.remove(&id.0);
+            if let Some(scenario) = &state.scenario {
+                scenario.remove_session(&id.0);
+            }
+            drop(routing);
+            drop((retired, activity));
+            full_json(StatusCode::OK, &json!({"deleted": true}))
+        }
+        _ => problem(StatusCode::NOT_FOUND, "unknown session route"),
+    }
+}
+
+fn session_detail(
+    state: &ServerState,
+    id: &SessionId,
+    query: SessionQuery<'_>,
+) -> Response<BoxBody> {
+    let (activity, metadata) = {
+        let routing = state.benchmark.read().unwrap();
+        let Some(activity) = routing.sessions.get(id) else {
+            return problem(StatusCode::NOT_FOUND, "unknown session");
+        };
+        let record = routing.registry.get(id).expect("registered session");
+        (
+            activity.clone(),
+            json!({
+                "harness": record.harness, "logicalLane": record.logical_lane,
+                "scenario": record.scenario, "launchMode": record.launch_mode,
+            }),
+        )
+    };
+    let Some(mut detail) = state.telemetry.session_detail(&id.0, None, usize::MAX) else {
+        return problem(StatusCode::NOT_FOUND, "unknown session");
+    };
+    let after = query.after.unwrap_or(0);
+    let all_items = std::mem::take(&mut detail.items);
+    let compactions: Vec<_> = all_items.iter().filter(|item| item.span.checkpoint_id.is_some() || item.span.adopted_checkpoint_id.is_some())
+        .map(|item| json!({
+            "cursor":item.cursor, "checkpointId":item.span.checkpoint_id,
+                "adoptedCheckpointId":item.span.adopted_checkpoint_id, "purpose":item.span.purpose,
+            "outcome":item.span.outcome, "effectiveContextBytes":item.span.effective_context_bytes,
+        })).collect();
+    let spans: Vec<_> = all_items.iter().map(|item| item.span.clone()).collect();
+    let end = activity
+        .finalized_ns
+        .load(Ordering::Relaxed)
+        .min(state.clock.elapsed_ns() - activity.run_start_ns);
+    let attribution = compute_attribution(activity.registered_ns, end, &spans);
+    let mut items = all_items.into_iter().filter(|item| item.cursor > after);
+    detail.items = items.by_ref().take(query.limit()).collect();
+    if items.next().is_some() {
+        detail.next_cursor = detail.items.last().map_or(after, |item| item.cursor);
+    } else {
+        detail.next_cursor = after.max(detail.summary.attempts);
+    }
+    let scenario = state.scenario.as_ref();
+    let scenario_audit = scenario
+        .and_then(|scenario| scenario.session_audit(&id.0))
+        .unwrap_or_default();
+    let injected_faults: Vec<_> = scenario
+        .into_iter()
+        .flat_map(|scenario| &scenario.spec().faults)
+        .map(|fault| {
+            let mut entry = json!(fault);
+            entry["triggered_count"] = json!(
+                detail
+                    .measurements
+                    .fault_hits
+                    .get(&fault.id())
+                    .copied()
+                    .unwrap_or(0)
+            );
+            entry
+        })
+        .collect();
+    let mut response = json!(detail);
+    response["transport_retries"] = json!(scenario_audit.transport_retries);
+    response["tool_error_recoveries"] = json!(scenario_audit.tool_error_recoveries);
+    response["large_output_verified"] = json!(scenario_audit.large_output_verified);
+    response["injected_faults"] = json!(injected_faults);
+    response["registration"] = metadata;
+    response["compactions"] = json!(compactions);
+    response["attribution"] = json!(attribution);
+    response["audit"] = json!(state.watchdog.session_audit(&id.0));
+    response["violations"] = json!(state.watchdog.violations_for_session(&id.0));
+    full_json(StatusCode::OK, &response)
 }

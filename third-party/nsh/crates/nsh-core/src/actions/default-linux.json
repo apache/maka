@@ -1,0 +1,331 @@
+[
+  {
+    "context": "Editor",
+    "bindings": {
+      "left": "editor::MoveLeft",
+      "right": "editor::MoveRight",
+      "up": "editor::MoveUp",
+      "down": "editor::MoveDown",
+      "shift+left": "editor::SelectLeft",
+      "shift+right": "editor::SelectRight",
+      "shift+up": "editor::SelectUp",
+      "shift+down": "editor::SelectDown",
+      "backspace": "editor::Backspace",
+      "delete": "editor::Delete",
+      "enter": "editor::Newline",
+      "shift+enter": "editor::Newline",
+      "ctrl+enter": "editor::NewlineBelow",
+      "ctrl+shift+enter": "editor::NewlineAbove",
+      "tab": "editor::Indent",
+      "shift+tab": "editor::Outdent",
+      "ctrl+]": "editor::Indent",
+      "ctrl+[": "editor::Outdent",
+      "ctrl+z": "editor::Undo",
+      "ctrl+shift+z": "editor::Redo",
+      "ctrl+a": "editor::SelectAll",
+      "ctrl+x": "editor::Cut",
+      "ctrl+c": "editor::Copy",
+      "ctrl+v": "editor::Paste",
+      "ctrl+l": "editor::SelectLine",
+      "ctrl+d": "editor::SelectNextOccurrence",
+      "ctrl+shift+l": "editor::SelectAllOccurrences",
+      "alt+up": "editor::MoveLinesUp",
+      "alt+down": "editor::MoveLinesDown",
+      "alt+shift+up": "editor::DuplicateLinesUp",
+      "alt+shift+down": "editor::DuplicateLinesDown",
+      "ctrl+shift+k": "editor::DeleteLine",
+      "ctrl+/": "editor::ToggleComment",
+      "ctrl+shift+\\": "editor::MatchingBracket",
+      "escape": "editor::SingleSelection",
+      "shift+alt+a": "editor::ToggleBlockComment",
+      "shift+alt+i": "editor::SplitSelectionIntoLines",
+      "ctrl+f": "editor::Find",
+      "ctrl+.": "editor::ShowCodeActions",
+      "ctrl+left": "editor::WordLeft",
+      "ctrl+right": "editor::WordRight",
+      "ctrl+shift+left": "editor::SelectWordLeft",
+      "ctrl+shift+right": "editor::SelectWordRight",
+      "home": "editor::LineStart",
+      "end": "editor::LineEnd",
+      "shift+home": "editor::SelectToLineStart",
+      "shift+end": "editor::SelectToLineEnd",
+      "ctrl+home": "editor::DocumentStart",
+      "ctrl+end": "editor::DocumentEnd",
+      "ctrl+shift+home": "editor::SelectToDocumentStart",
+      "ctrl+shift+end": "editor::SelectToDocumentEnd",
+      "ctrl+backspace": "editor::DeleteWordLeft",
+      "ctrl+delete": "editor::DeleteWordRight",
+      "ctrl+shift+backspace": "editor::DeleteToLineStart",
+      "ctrl+shift+delete": "editor::DeleteToLineEnd",
+      "ctrl+alt+up": "editor::AddCaretAbove",
+      "ctrl+alt+down": "editor::AddCaretBelow",
+      "ctrl+j": "editor::JoinLines",
+      "alt+left": "editor::SubwordLeft",
+      "alt+right": "editor::SubwordRight",
+      "f3": "editor::FindNext",
+      "shift+f3": "editor::FindPrevious",
+      "ctrl+shift+[": "editor::Fold",
+      "ctrl+shift+]": "editor::Unfold",
+      "shift+alt+right": "editor::ExpandSelection",
+      "shift+alt+left": "editor::ShrinkSelection",
+      "f12": "editor::GoToDefinition",
+      "f2": "editor::Rename"
+    }
+  },
+  {
+    "context": "Editor && completing",
+    "bindings": {
+      "up": "completion::SelectPrevious",
+      "down": "completion::SelectNext",
+      "pageup": "completion::SelectPageUp",
+      "pagedown": "completion::SelectPageDown",
+      "enter": "completion::Confirm",
+      "tab": "completion::Confirm",
+      "escape": "completion::Dismiss"
+    }
+  },
+  {
+    "context": "TextField",
+    "bindings": {
+      "ctrl+z": "text::Undo",
+      "ctrl+shift+z": "text::Redo",
+      "ctrl+a": "text::SelectAll",
+      "ctrl+x": "text::Cut",
+      "ctrl+c": "text::Copy",
+      "ctrl+v": "text::Paste"
+    }
+  },
+  {
+    "context": "RichEditor",
+    "bindings": {
+      "ctrl+b": "rich_text::ToggleBold",
+      "ctrl+i": "rich_text::ToggleItalic",
+      "ctrl+u": "rich_text::ToggleUnderline",
+      "ctrl+shift+x": "rich_text::ToggleStrikethrough",
+      "ctrl+e": "rich_text::ToggleCode",
+      "ctrl+k": "rich_text::InsertLink",
+      "ctrl+z": "rich_text::Undo",
+      "ctrl+shift+z": "rich_text::Redo",
+      "tab": "rich_text::Indent",
+      "shift+tab": "rich_text::Outdent"
+    }
+  },
+  {
+    "context": "Slider",
+    "bindings": {
+      "right": "slider::Increment",
+      "up": "slider::Increment",
+      "left": "slider::Decrement",
+      "down": "slider::Decrement",
+      "pageup": "slider::PageIncrement",
+      "pagedown": "slider::PageDecrement",
+      "home": "slider::ToMin",
+      "end": "slider::ToMax"
+    }
+  },
+  {
+    "context": "NumberInput",
+    "bindings": {
+      "up": "number_input::Increment",
+      "down": "number_input::Decrement",
+      "pageup": "number_input::PageIncrement",
+      "pagedown": "number_input::PageDecrement"
+    }
+  },
+  {
+    "context": "TimeField",
+    "bindings": {
+      "up": "time_field::Increment",
+      "down": "time_field::Decrement",
+      "left": "time_field::FocusPrevious",
+      "right": "time_field::FocusNext",
+      "tab": "time_field::FocusNext",
+      "shift+tab": "time_field::FocusPrevious"
+    }
+  },
+  {
+    "context": "Tabs",
+    "bindings": {
+      "left": "tabs::SelectPrevious",
+      "right": "tabs::SelectNext",
+      "home": "tabs::SelectFirst",
+      "end": "tabs::SelectLast",
+      "ctrl+shift+tab": "tabs::SelectPrevious",
+      "ctrl+tab": "tabs::SelectNext"
+    }
+  },
+  {
+    "context": "Select",
+    "bindings": {
+      "up": "select::SelectPrevious",
+      "down": "select::SelectNext",
+      "enter": "select::Open",
+      "space": "select::Open",
+      "escape": "select::Close"
+    }
+  },
+  {
+    "context": "Combobox",
+    "bindings": {
+      "up": "combobox::SelectPrevious",
+      "down": "combobox::SelectNext",
+      "enter": "combobox::Confirm",
+      "ctrl+enter": "combobox::ConfirmInput",
+      "escape": "combobox::Close"
+    }
+  },
+  {
+    "context": "Listbox",
+    "bindings": {
+      "up": "listbox::SelectPrevious",
+      "down": "listbox::SelectNext",
+      "home": "listbox::SelectFirst",
+      "end": "listbox::SelectLast",
+      "pageup": "listbox::SelectPageUp",
+      "pagedown": "listbox::SelectPageDown",
+      "enter": "listbox::Confirm",
+      "space": "listbox::Confirm",
+      "ctrl+a": "listbox::SelectAll"
+    }
+  },
+  {
+    "context": "Tree",
+    "bindings": {
+      "up": "tree::SelectPrevious",
+      "down": "tree::SelectNext",
+      "home": "tree::SelectFirst",
+      "end": "tree::SelectLast",
+      "pageup": "tree::SelectPageUp",
+      "pagedown": "tree::SelectPageDown",
+      "enter": "tree::Confirm",
+      "space": "tree::Confirm",
+      "left": "tree::Collapse",
+      "right": "tree::Expand"
+    }
+  },
+  {
+    "context": "DataTable",
+    "bindings": {
+      "up": "data_table::SelectUp",
+      "down": "data_table::SelectDown",
+      "left": "data_table::SelectLeft",
+      "right": "data_table::SelectRight",
+      "home": "data_table::SelectRowStart",
+      "end": "data_table::SelectRowEnd",
+      "ctrl+home": "data_table::SelectFirst",
+      "ctrl+end": "data_table::SelectLast",
+      "pageup": "data_table::SelectPageUp",
+      "pagedown": "data_table::SelectPageDown",
+      "tab": "data_table::SelectNextCell",
+      "shift+tab": "data_table::SelectPreviousCell",
+      "enter": "data_table::Edit",
+      "escape": "data_table::CancelEdit",
+      "ctrl+c": "data_table::Copy",
+      "ctrl+a": "data_table::SelectAll"
+    }
+  },
+  {
+    "context": "Calendar",
+    "bindings": {
+      "left": "calendar::PreviousDay",
+      "right": "calendar::NextDay",
+      "up": "calendar::PreviousWeek",
+      "down": "calendar::NextWeek",
+      "home": "calendar::WeekStart",
+      "end": "calendar::WeekEnd",
+      "pageup": "calendar::PreviousMonth",
+      "pagedown": "calendar::NextMonth",
+      "shift+pageup": "calendar::PreviousYear",
+      "shift+pagedown": "calendar::NextYear",
+      "enter": "calendar::Confirm",
+      "space": "calendar::Confirm"
+    }
+  },
+  {
+    "context": "EmojiPicker",
+    "bindings": {
+      "left": "emoji_picker::SelectPrevious",
+      "right": "emoji_picker::SelectNext",
+      "up": "emoji_picker::SelectUp",
+      "down": "emoji_picker::SelectDown",
+      "home": "emoji_picker::SelectFirst",
+      "end": "emoji_picker::SelectLast",
+      "pageup": "emoji_picker::SelectPageUp",
+      "pagedown": "emoji_picker::SelectPageDown",
+      "enter": "emoji_picker::Confirm",
+      "space": "emoji_picker::Confirm",
+      "escape": "overlay::Dismiss"
+    }
+  },
+  {
+    "context": "Menu",
+    "bindings": {
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "home": "menu::SelectFirst",
+      "end": "menu::SelectLast",
+      "pageup": "menu::SelectPageUp",
+      "pagedown": "menu::SelectPageDown",
+      "enter": "menu::Confirm",
+      "space": "menu::Confirm",
+      "left": "menu::CloseSubmenu",
+      "right": "menu::OpenSubmenu",
+      "escape": "overlay::Dismiss"
+    }
+  },
+  {
+    "context": "MenuBar",
+    "bindings": {
+      "left": "menu_bar::SelectPrevious",
+      "right": "menu_bar::SelectNext",
+      "down": "menu_bar::Open",
+      "enter": "menu_bar::Open",
+      "space": "menu_bar::Open",
+      "escape": "overlay::Dismiss"
+    }
+  },
+  {
+    "context": "CommandPalette",
+    "bindings": {
+      "up": "command::SelectPrevious",
+      "down": "command::SelectNext",
+      "enter": "command::Confirm",
+      "escape": "overlay::Dismiss"
+    }
+  },
+  {
+    "context": "Dialog",
+    "bindings": {
+      "escape": "overlay::Dismiss"
+    }
+  },
+  {
+    "context": "Popover",
+    "bindings": {
+      "escape": "overlay::Dismiss"
+    }
+  },
+  {
+    "context": "Sheet",
+    "bindings": {
+      "escape": "overlay::Dismiss"
+    }
+  },
+  {
+    "context": "Tooltip",
+    "bindings": {
+      "escape": "overlay::Dismiss"
+    }
+  },
+  {
+    "context": "Dialog",
+    "bindings": {
+      "enter": "dialog::Confirm"
+    }
+  },
+  {
+    "bindings": {
+      "ctrl+shift+p": "command::Toggle"
+    }
+  }
+]

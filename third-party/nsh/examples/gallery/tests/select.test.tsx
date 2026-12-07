@@ -1,7 +1,7 @@
 // The Select demo: a sort order chosen with a press or the
 // keys, a font list with sections, search, an empty state and a font that
 // is not installed, and a language the organization sets (disabled); a sort
-// menu in a list header, countries with their flags, and an issue's status,
+// menu in a list header, countries with their codes, and an issue's status,
 // required team and locked priority. On a
 // phone (headless runs are touch screens) the list is a sheet; on a
 // desktop a popup, whose rows the pointer highlights and whose search field
@@ -103,10 +103,11 @@ describe("on a phone", () => {
     await app.waitFor("Downloads: Name, A to Z");
   });
 
-  test("countries show their flags and codes by region, search narrows them, and one is not shipped to", async () => {
+  test("countries show their codes by region, search narrows them, and one is not shipped to", async () => {
     await app.press("role:combobox[Country]");
     await app.waitFor("role:option[Japan]");
     expect(app.texts()).toContain("Europe");
+    expect(app.texts()).toContain("HK");
     await app.type("text:Search countries", "bra");
     await app.waitUntil(() => app.count("role:option") === 1);
     expect(app.enabled("role:option[Brazil]")).toBe(false);

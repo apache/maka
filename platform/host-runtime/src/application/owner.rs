@@ -206,6 +206,7 @@ enum Done {
         initialization: Initialization,
     },
     Called {
+        internal_caller: bool,
         parent: Option<Ticket>,
         execution: Execution<Service>,
         result: Result<Value>,
@@ -222,6 +223,7 @@ enum Done {
         confirmation: Option<Confirmation>,
     },
     IntentLookedUp {
+        internal_caller: bool,
         consumer: Activation,
         operation: Uuid,
         caller: Box<Scope>,
@@ -232,6 +234,7 @@ enum Done {
         _bytes: OwnedSemaphorePermit,
     },
     Recovered {
+        internal_caller: bool,
         consumer: Activation,
         reference: Box<RecoveryRef>,
         caller: Box<Scope>,
@@ -947,11 +950,12 @@ impl Owner {
             .exports = Arc::new(exports);
         match &entry.implementation {
             Implementation::Native { implementation } => {
-                let factory = self.native.0[implementation].clone();
+                let factory = self.native.factories[implementation].clone();
                 let configuration = instance.configuration;
                 let context = NativeContext {
                     activation: activation.clone(),
                     package: instance.package.clone(),
+                    root_router: self.native.root_router.clone(),
                     services: NativeServices {
                         selected_method: None,
                         activation: activation.clone(),
@@ -1041,18 +1045,53 @@ impl Owner {
                 })();
                 match load {
                     Ok(module) => {
+                        let instance_state = match self.persisted.as_ref() {
+                            Some((_, store)) => {
+                                let source = self.origins[activation.instance()].reference();
+                                maka_plugin_core::storage::Namespace::new(
+                                    instance.package.id.clone(),
+                                    maka_plugin_core::scope::Scope::Profile,
+                                )
+                                .map_err(|error| error.to_string())
+                                .map(|namespace| {
+                                    crate::storage::Storage::new(
+                                        store.clone(),
+                                        crate::storage::instance_prefix(
+                                            &source.state_domain,
+                                            source.deployment,
+                                            activation.instance(),
+                                        ),
+                                        namespace,
+                                    )
+                                })
+                            }
+                            None => Err("instance storage requires an owned State Root".into()),
+                        };
+                        let instance_context = backend::HostInstanceContext {
+                            services: NativeServices {
+                                selected_method: None,
+                                activation: activation.clone(),
+                                imports: self.owned[activation.instance()].imports.clone(),
+                                exports: self.owned[activation.instance()].exports.clone(),
+                                dispatch: self.dispatch.clone(),
+                                issuer: self.issuer.clone(),
+                                preparation_resources: self.preparation_resources.clone(),
+                            },
+                            state: instance_state,
+                        };
                         let close_module = module.clone();
                         let close: Close = Box::pin(async move {
                             close_module.close().await.map_err(|e| e.to_string())
                         });
                         self.jobs.push(Box::pin(async move {
-                            let exports =
-                                AssertUnwindSafe(module.activate(entry, instance.configuration))
-                                    .catch_unwind()
-                                    .await
-                                    .unwrap_or_else(|_| {
-                                        Err("JavaScript initializer panicked".into())
-                                    });
+                            let exports = AssertUnwindSafe(module.activate(
+                                entry,
+                                instance.configuration,
+                                instance_context,
+                            ))
+                            .catch_unwind()
+                            .await
+                            .unwrap_or_else(|_| Err("JavaScript initializer panicked".into()));
                             let exports = exports.and_then(|actual| {
                                 actual
                                     .into_iter()
@@ -1358,6 +1397,7 @@ impl Owner {
             }
             Command::Call(call) => {
                 let Call {
+                    internal_caller,
                     mut parent,
                     binding,
                     mut kind,
@@ -1496,6 +1536,7 @@ impl Owner {
                             }
                             let invocation = Invocation {
                                 scope: &scope,
+                                internal_caller,
                                 native_origin: self.native_origin(&scope),
                                 selected_native_method: self
                                     .issuer
@@ -1560,6 +1601,7 @@ impl Owner {
                             let _ = reply.send(Ok(PreparedMutation {
                                 reference: reference.expect("mutation reference"),
                                 invocation: Some(PreparedInvocation {
+                                    internal_caller,
                                     binding,
                                     method,
                                     input,
@@ -1722,6 +1764,7 @@ impl Owner {
                                         .map_err(|_| "Host service cleanup panicked".to_string())
                                         .and_then(|result| result.map_err(|e| e.to_string()));
                                     return Done::Called {
+                                        internal_caller,
                                         parent,
                                         execution,
                                         result: Err("Host invocation was revoked".into()),
@@ -1790,6 +1833,7 @@ impl Owner {
                                             .map_err(|_| "Host service cleanup panicked".to_string())
                                             .and_then(|result| result.map_err(|e| e.to_string()));
                                         return Done::Called {
+                                            internal_caller,
                                             parent,
                                             execution,
                                             result: Err(message),
@@ -1989,13 +2033,14 @@ impl Owner {
                                     });
                                 }
                             }
-                            Done::Called { parent, execution, result, historical, consumer, caller: Box::new(caller),
+                            Done::Called { internal_caller, parent, execution, result, historical, consumer, caller: Box::new(caller),
                                 scope: Box::new(scope), cleanup, receipt: receipt.map(Box::new), reply: output, _bytes: bytes, attachments, _resources: resources, confirmation }
                         }));
                     }
                 }
             }
             Command::LookupIntent {
+                internal_caller,
                 consumer,
                 operation,
                 scope,
@@ -2004,7 +2049,7 @@ impl Owner {
                 _bytes,
             } => {
                 let admission = self
-                    .intent_lookup_gate(&consumer, operation, &scope)
+                    .intent_lookup_gate(internal_caller, &consumer, operation, &scope)
                     .and_then(|source| {
                         let store = self
                             .persisted
@@ -2034,6 +2079,7 @@ impl Owner {
                                 .await
                                 .map_err(|e| e.to_string());
                             Done::IntentLookedUp {
+                                internal_caller,
                                 consumer,
                                 operation,
                                 caller: Box::new(scope),
@@ -2048,6 +2094,7 @@ impl Owner {
                 }
             }
             Command::Recover {
+                internal_caller,
                 consumer,
                 reference,
                 scope,
@@ -2056,7 +2103,7 @@ impl Owner {
                 _bytes,
             } => {
                 let admission = self
-                    .recovery_gate(&consumer, &reference, &scope)
+                    .recovery_gate(internal_caller, &consumer, &reference, &scope)
                     .and_then(|()| {
                         let store = self
                             .persisted
@@ -2085,6 +2132,7 @@ impl Owner {
                             .await
                             .map_err(|e| e.to_string());
                             Done::Recovered {
+                                internal_caller,
                                 consumer,
                                 reference,
                                 caller: Box::new(scope),
@@ -2109,13 +2157,13 @@ impl Owner {
         if let Some(origin) = self.issuer.evidence::<native_context::NativeOrigin>(scope) {
             let origin = &origin.activation;
             self.check_vm(origin)?;
-            if self
-                .runtime
-                .status(origin)
-                .map_err(|error| error.to_string())?
-                .phase
-                != Phase::Active
-            {
+            if !matches!(
+                self.runtime
+                    .status(origin)
+                    .map_err(|error| error.to_string())?
+                    .phase,
+                Phase::Active | Phase::Loading
+            ) {
                 return Err("native work origin is not active".into());
             }
         }
@@ -2123,6 +2171,7 @@ impl Owner {
     }
     fn intent_lookup_gate(
         &mut self,
+        internal_caller: bool,
         consumer: &Activation,
         operation: Uuid,
         scope: &Scope,
@@ -2150,6 +2199,7 @@ impl Owner {
         std::panic::catch_unwind(AssertUnwindSafe(|| {
             self.policy.lookup_intent(IntentLookupInvocation {
                 scope,
+                internal_caller,
                 native_origin: self.native_origin(scope),
                 selected_native_method: self
                     .issuer
@@ -2170,6 +2220,7 @@ impl Owner {
     }
     fn recovery_gate(
         &mut self,
+        internal_caller: bool,
         consumer: &Activation,
         reference: &RecoveryRef,
         scope: &Scope,
@@ -2191,6 +2242,7 @@ impl Owner {
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             self.policy.recover(RecoveryInvocation {
                 scope,
+                internal_caller,
                 native_origin: self.native_origin(scope),
                 selected_native_method: self
                     .issuer
@@ -2281,6 +2333,7 @@ impl Owner {
                 }
             }
             Done::Called {
+                internal_caller,
                 parent,
                 execution,
                 result,
@@ -2299,8 +2352,13 @@ impl Owner {
                 self.observations.remove(&execution.id());
                 if let Some(observation) = historical {
                     receipt = Some(Box::new(
-                        self.recovery_gate(&consumer, &observation.reference, &caller)
-                            .map(|()| *observation),
+                        self.recovery_gate(
+                            internal_caller,
+                            &consumer,
+                            &observation.reference,
+                            &caller,
+                        )
+                        .map(|()| *observation),
                     ));
                 }
                 let _ = self.check_vm(execution.provider());
@@ -2342,6 +2400,7 @@ impl Owner {
                 }
             }
             Done::IntentLookedUp {
+                internal_caller,
                 consumer,
                 operation,
                 caller,
@@ -2352,13 +2411,16 @@ impl Owner {
                 _bytes,
             } => {
                 let result = self
-                    .intent_lookup_gate(&consumer, operation, &caller)
+                    .intent_lookup_gate(internal_caller, &consumer, operation, &caller)
                     .and_then(|_| {
                         let intent = (*result)?;
                         if let Some(intent) = &intent {
-                            // Only original receipt policy may authorize disclosure of this
-                            // target and method; no current binding reconstructs the reference.
-                            self.recovery_gate(&consumer, &intent.reference, &caller)?;
+                            self.recovery_gate(
+                                internal_caller,
+                                &consumer,
+                                &intent.reference,
+                                &caller,
+                            )?;
                         }
                         Ok(intent)
                     });
@@ -2369,6 +2431,7 @@ impl Owner {
                 let _ = reply.send(result);
             }
             Done::Recovered {
+                internal_caller,
                 consumer,
                 reference,
                 caller,
@@ -2379,7 +2442,7 @@ impl Owner {
                 _bytes,
             } => {
                 let result = self
-                    .recovery_gate(&consumer, &reference, &caller)
+                    .recovery_gate(internal_caller, &consumer, &reference, &caller)
                     .and(*result);
                 self.runtime
                     .complete_resource(&resource, Ok(()))

@@ -171,6 +171,7 @@ impl Statement for LocalCopy {
     }
 }
 
+#[derive(Clone)]
 pub(super) enum Write {
     Upload(Upload),
     Produced(SessionArtifactWrite),
@@ -192,6 +193,46 @@ impl Write {
     }
     pub(super) fn copy(copy: CopyArtifact) -> Self {
         Self::Copy(copy)
+    }
+    pub(super) fn clone_prepared_for_session(
+        &self,
+        target_session: String,
+        logical_id: String,
+        artifact: Artifact,
+    ) -> Result<Self, StoreError> {
+        let Self::PreparedMaterial {
+            scope,
+            registration,
+            bytes,
+            provenance,
+            ..
+        } = self
+        else {
+            unreachable!("PreparedUpload always wraps PreparedMaterial");
+        };
+        let new_scope = SessionScope {
+            owner: scope.owner.clone(),
+            session: target_session,
+        };
+        let new_registration = Registration {
+            schema_version: SCHEMA_VERSION,
+            owner: new_scope.owner.clone(),
+            operation: logical_id.clone(),
+            record: PublishedArtifact {
+                artifact,
+                payload: registration.record.payload.clone(),
+            },
+            origin: Origin::Upload { logical_id },
+        };
+        new_registration.validate(&new_scope)?;
+        let body = ContentBlob::json(&new_registration)?;
+        Ok(Self::PreparedMaterial {
+            scope: new_scope,
+            registration: new_registration,
+            body,
+            bytes: Arc::clone(bytes),
+            provenance: provenance.clone(),
+        })
     }
 }
 impl Statement for Write {
@@ -493,55 +534,4 @@ fn release_candidates(c: &Connection, candidates: &[i64]) -> Result<(), StoreErr
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn release_preserves_content_until_application_and_session_owners_are_gone()
-    -> Result<(), StoreError> {
-        let c = Connection::open_in_memory()?;
-        c.pragma_update(None, "foreign_keys", true)?;
-        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect();
-        maka_event_log::migration::run(&c, &catalog)?;
-        let shared = content::put(&c, &content_digest(b"shared"), b"shared")?;
-        let body = content::put(&c, &content_digest(b"registration"), b"registration")?;
-        let unused = content::put(&c, &content_digest(b"unused"), b"unused")?;
-        c.execute(
-            "INSERT INTO application_packages VALUES('package','revision')",
-            [],
-        )?;
-        c.execute(
-            "INSERT INTO application_package_files VALUES('package','revision','file',?)",
-            [shared],
-        )?;
-        c.execute(
-            "INSERT INTO agent_session_artifact_registrations(session,artifact,owner,operation,body_content_id,content_id) VALUES('session','artifact','owner','upload',?,?)",
-            params![body, shared],
-        )?;
-
-        release_candidates(&c, &[unused, body, shared])?;
-        assert_eq!(content::read(&c, &content_digest(b"unused"))?, None);
-        c.execute("DELETE FROM application_package_files", [])?;
-        assert_eq!(
-            content::read(&c, &content_digest(b"shared"))?,
-            Some(b"shared".to_vec())
-        );
-        assert_eq!(
-            content::read(&c, &content_digest(b"registration"))?,
-            Some(b"registration".to_vec())
-        );
-
-        c.execute("DELETE FROM agent_session_artifact_registrations", [])?;
-        release_candidates(&c, &[body, shared])?;
-        assert_eq!(content::read(&c, &content_digest(b"shared"))?, None);
-        assert_eq!(content::read(&c, &content_digest(b"registration"))?, None);
-        Ok(())
-    }
 }

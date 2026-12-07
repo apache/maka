@@ -35,7 +35,6 @@ fn is_node(owner: u32) -> bool {
     owner < DISPOSED
 }
 
-const FAILED: u8 = 3;
 const CLEAN: u8 = 0;
 const STALE: u8 = 1;
 const PENDING: u8 = 2;
@@ -177,6 +176,11 @@ struct Node<H: Host> {
     /// Being disposed (what it owns goes, its cleanups run): until that
     /// ends, the node is the graph's, not its handle's.
     disposing: bool,
+    /// Last run of this memo failed; orthogonal to `state` so upstream
+    /// invalidation still propagates through it while direct reads retry.
+    failed: bool,
+    /// Monotonic run token of the latest started execution of this node.
+    last_run: u64,
 }
 
 impl<H: Host> Node<H> {
@@ -199,6 +203,8 @@ impl<H: Host> Node<H> {
             handle: false,
             disposed: false,
             disposing: false,
+            failed: false,
+            last_run: 0,
         }
     }
 
@@ -232,11 +238,12 @@ impl<H: Host> Held<H> {
 }
 
 /// The owner or listener that was current before a run
-/// ([`Graph::enter_owner`]), with its generation.
+/// ([`Graph::enter_owner`]), with its generation and run token.
 #[derive(Clone, Copy, Debug)]
 pub struct SavedOwner {
     id: u32,
     generation: u32,
+    last_run: u64,
 }
 
 /// The nodes and the scheduler's state.
@@ -252,10 +259,15 @@ pub struct Graph<H: Host> {
     effects: Option<Vec<u32>>,
     exec: u64,
     runs: u64,
+    /// Monotonic per-run counter used to ignore superseded failure rollbacks.
+    run_seq: u64,
     /// The generation a slot added at the end starts at: above every
     /// generation of the slots [`Graph::compact`] dropped, so a handle of a
     /// dropped node never names the node made in its place.
     floor: u32,
+    /// Roots disposed with an owner other than the one they were made
+    /// under, by that owner, each with its generation ([`dispose_with`]).
+    companions: rustc_hash::FxHashMap<u32, Vec<(u32, u32)>>,
     /// The host's own state.
     pub data: H::Data,
 }
@@ -272,7 +284,9 @@ impl<H: Host> Graph<H> {
             effects: None,
             exec: 0,
             runs: 0,
+            run_seq: 0,
             floor: 1,
+            companions: rustc_hash::FxHashMap::default(),
             data,
         }
     }
@@ -551,27 +565,30 @@ impl<H: Host> Graph<H> {
         self.owner = self.kept(saved, DISPOSED);
     }
 
-    /// `id` with its generation, to tell after a run whether its slot still
-    /// holds that node ([`Self::kept`]).
+    /// `id` with its generation and run token, to tell after a run whether
+    /// its slot still holds that same execution ([`Self::kept`]).
     fn save(&self, id: u32) -> SavedOwner {
+        let (generation, last_run) = if is_node(id) {
+            let n = &self.nodes[id as usize];
+            (n.generation, n.last_run)
+        } else {
+            (0, 0)
+        };
         SavedOwner {
             id,
-            generation: if is_node(id) {
-                self.nodes[id as usize].generation
-            } else {
-                0
-            },
+            generation,
+            last_run,
         }
     }
 
-    /// The node `saved` names, or `gone` if it was disposed since it was
-    /// saved (its slot may hold another node now).
+    /// The node `saved` names, or `gone` if it was disposed or superseded by
+    /// a newer run since it was saved.
     fn kept(&self, saved: SavedOwner, gone: u32) -> u32 {
         if !is_node(saved.id) {
             return saved.id;
         }
         let n = &self.nodes[saved.id as usize];
-        if n.generation == saved.generation && !n.disposed {
+        if n.generation == saved.generation && !n.disposed && n.last_run == saved.last_run {
             saved.id
         } else {
             gone
@@ -784,6 +801,25 @@ impl<H: Host> Graph<H> {
             n.context = None;
             n.kind = Kind::Free;
         }
+        self.companions.clear();
+    }
+
+    /// Makes live root `root` go with live owner `owner` ([`dispose_with`]).
+    fn add_companion(&mut self, root: u32, owner: u32) {
+        if !self.is_live_owner(root) || !self.is_live_owner(owner) || root == owner {
+            return;
+        }
+        let entry = (root, self.nodes[root as usize].generation);
+        let list = self.companions.entry(owner).or_default();
+        // Those that went on their own are dropped as the list grows.
+        if list.len() == list.capacity() {
+            let nodes = &self.nodes;
+            list.retain(|&(id, generation)| {
+                let n = &nodes[id as usize];
+                n.kind != Kind::Free && n.generation == generation && !n.disposed
+            });
+        }
+        list.push(entry);
     }
 }
 
@@ -944,7 +980,7 @@ fn run_top<H: Host>(h: H, id: u32) {
         if n.disposed {
             continue;
         }
-        if matches!(n.state, STALE | FAILED) {
+        if n.state == STALE {
             update_computation(h, node);
         } else if n.state == PENDING {
             let updates = g(h).updates.take();
@@ -973,7 +1009,7 @@ fn look_upstream<H: Host>(h: H, id: u32, ignore: u32) {
         if s.kind != Kind::Memo {
             continue;
         }
-        if matches!(s.state, STALE | FAILED) {
+        if s.state == STALE {
             if source != ignore && s.updated_at.is_none_or(|t| t < graph.exec) {
                 run_top(h, source);
             }
@@ -990,6 +1026,7 @@ pub fn update_computation<H: Host>(h: H, id: u32) {
         return;
     }
     let generation = g(h).nodes[id as usize].generation;
+    g(h).nodes[id as usize].failed = false;
     clean_node(h, id);
     // A cleanup let the node go: nothing runs in its slot.
     if g(h).left(id, generation) {
@@ -1008,8 +1045,16 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     };
     let prev = h.dup(&n.value);
     let generation = n.generation;
+    // Save the previous listener/owner before advancing `last_run` so a
+    // re-entrant run of `id` captures the outer run's token and restores
+    // `NONE`/`DISPOSED` when it returns.
     let listener = graph.enter_listener(id);
     let owner = graph.enter_owner(id);
+    graph.run_seq += 1;
+    let run = graph.run_seq;
+    let n = &mut graph.nodes[id as usize];
+    n.failed = false;
+    n.last_run = run;
     let result = h.call(&func, prev);
     h.free_func(func);
     let graph = g(h);
@@ -1018,23 +1063,39 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     // The run let the node go (its owner was disposed: a list letting a
     // cell's content go) and its slot was freed, maybe made another node
     // since: the result is no one's.
-    if graph.left(id, generation) {
+    // If this node was freed/reused OR a newer re-entrant execution of this
+    // same node already started while `h.call` was on the stack, discard this
+    // stale run's outcome without touching its value, `failed`, or `owned`.
+    if graph.left(id, generation) || graph.nodes[id as usize].last_run != run {
         if let Some(next) = result {
             h.free(next);
         }
         return;
     }
     let Some(next) = result else {
-        let n = &mut graph.nodes[id as usize];
-        if n.kind == Kind::Memo {
-            // Direct reads retry a failed memo, and a dependency write queues it again.
-            n.state = FAILED;
-            let owned = std::mem::take(&mut n.owned);
+        // Keep `state == CLEAN` so dependency writes and `mark_downstream`
+        // still propagate through this memo normally; `failed` separately
+        // tells direct reads to retry.
+        let is_memo = graph.nodes[id as usize].kind == Kind::Memo;
+        if is_memo {
+            let owned = std::mem::take(&mut graph.nodes[id as usize].owned);
             for c in owned {
                 dispose(h, c);
             }
         }
-        g(h).nodes[id as usize].updated_at = Some(time + 1);
+        let graph = g(h);
+        if graph.left(id, generation) {
+            return;
+        }
+        let n = &mut graph.nodes[id as usize];
+        // Only publish failure if no newer execution of this node has run
+        // during child rollback (e.g. a cleanup writing a signal and reading it).
+        if n.last_run == run {
+            if is_memo && !n.disposed {
+                n.failed = true;
+            }
+            n.updated_at = Some(time);
+        }
         return;
     };
     let n = &mut graph.nodes[id as usize];
@@ -1045,6 +1106,7 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     }
     if n.updated_at.is_none_or(|t| t <= time) {
         let notify = n.updated_at.is_some() && n.kind == Kind::Memo;
+        n.failed = false;
         n.updated_at = Some(time);
         if notify {
             write(h, id, next);
@@ -1095,7 +1157,7 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
             if graph.nodes[o as usize].disposed {
                 continue;
             }
-            if matches!(graph.nodes[o as usize].state, CLEAN | FAILED) {
+            if graph.nodes[o as usize].state == CLEAN {
                 if graph.nodes[o as usize].kind == Kind::Memo {
                     graph.queue_update(o);
                 } else {
@@ -1114,9 +1176,9 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
 /// another reference to the value.
 pub fn read<H: Host>(h: H, id: u32) -> H::Value {
     let n = &g(h).nodes[id as usize];
-    if n.kind == Kind::Memo && !n.disposed && n.state != CLEAN {
+    if n.kind == Kind::Memo && !n.disposed && (n.state != CLEAN || n.failed) {
         let (generation, last) = (n.generation, h.dup(&n.value));
-        if matches!(n.state, STALE | FAILED) {
+        if n.state == STALE || n.failed {
             update_computation(h, id);
         } else {
             let updates = g(h).updates.take();
@@ -1144,6 +1206,17 @@ pub fn read<H: Host>(h: H, id: u32) -> H::Value {
 fn clean_node<H: Host>(h: H, id: u32) {
     let generation = g(h).nodes[id as usize].generation;
     g(h).unlink_sources(id);
+    // The roots that go with it first, the last added first: what they
+    // run as they go (their cleanups) still finds what this one made.
+    if !g(h).companions.is_empty()
+        && let Some(companions) = g(h).companions.remove(&id)
+    {
+        for (c, c_generation) in companions.into_iter().rev() {
+            if !g(h).left(c, c_generation) {
+                dispose(h, c);
+            }
+        }
+    }
     // What runs here may let the node go (a cleanup disposing its owner),
     // and its slot may hold another node by the next step: that node's
     // children and cleanups are not this one's.
@@ -1330,6 +1403,14 @@ pub fn with_root_under<H: Host, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> (
     let r = with_root(h, f);
     g(h).leave_owner(previous);
     r
+}
+
+/// Disposes root `root` with owner `owner` as well, before what `owner`
+/// made: a root made under one owner, whose context it sees, that cannot
+/// outlive another. Nothing when either is gone. The root may still go
+/// first on its own.
+pub(crate) fn dispose_with<H: Host>(h: H, root: u32, owner: u32) {
+    g(h).add_companion(root, owner);
 }
 
 /// Disposes owner `id`, untracked.

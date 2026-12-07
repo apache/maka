@@ -70,6 +70,7 @@ pub struct Instance {
     pub path: Vec<String>,
     pub parent: Option<InstanceId>,
     pub package: PackageRef,
+    pub use_package: PackageUse,
     pub disabled: bool,
     pub configuration: Value,
     pub entry: Option<InstanceEntry>,
@@ -506,17 +507,28 @@ impl<'a> Builder<'a> {
                     .collect(),
             );
             let disabled = ancestor_disabled || node.disabled;
-            let (entry, imports, exports) = match node.use_package {
-                PackageUse::Host => {
+            let (entry, imports, exports) = match &node.use_package {
+                PackageUse::Host | PackageUse::HostEntry(_) => {
                     if !child_overrides.is_empty() || node.parameters != Configuration::default() {
                         return Err(Error::Composition(
                             "executable instance cannot own template parameters or child overrides"
                                 .into(),
                         ));
                     }
-                    let entry = declaration.host.as_ref().ok_or_else(|| {
-                        Error::Composition(format!("package {} has no Host entry", package.id))
-                    })?;
+                    let entry_name = node.use_package.host_entry().flatten();
+                    let entry =
+                        declaration
+                            .host_entry(entry_name)
+                            .ok_or_else(|| match entry_name {
+                                Some(name) => Error::Composition(format!(
+                                    "package {} has no Host entry '{name}'",
+                                    package.id
+                                )),
+                                None => Error::Composition(format!(
+                                    "package {} has no Host entry",
+                                    package.id
+                                )),
+                            })?;
                     crate::validate_value(&entry.configuration, &configuration)?;
                     let exports = entry
                         .exports
@@ -579,6 +591,7 @@ impl<'a> Builder<'a> {
                         path: path.clone(),
                         parent: parent.clone(),
                         package: package.clone(),
+                        use_package: node.use_package.clone(),
                         disabled,
                         configuration,
                         entry,
@@ -626,11 +639,17 @@ enum Resolving {
     Export(InstanceId, String),
 }
 
+#[derive(Clone, Default)]
+struct Resolved {
+    bindings: Vec<Binding>,
+    disabled: Vec<(Provider, Option<crate::contract::Contract>)>,
+}
+
 struct Resolver<'a> {
     nodes: &'a BTreeMap<InstanceId, Pending<'a>>,
     aliases: &'a BTreeMap<Vec<String>, InstanceId>,
     remote: &'a BTreeMap<RemoteCapability, Arc<Export>>,
-    resolved: RefCell<BTreeMap<Resolving, Vec<Binding>>>,
+    resolved: RefCell<BTreeMap<Resolving, Resolved>>,
 }
 
 impl Resolver<'_> {
@@ -667,15 +686,33 @@ impl Resolver<'_> {
                     )
                 }
                 Resolving::Export(_, _) => {
-                    if pending.instance.disabled {
-                        return Err(Error::Composition(
-                            "binding selects a disabled provider".into(),
-                        ));
-                    }
                     let export = pending
                         .exports
                         .get(name)
                         .ok_or_else(|| Error::Composition(format!("missing export: {name}")))?;
+                    if pending.instance.disabled {
+                        let contract = match export {
+                            PendingExport::Actual(declaration) => {
+                                Some(declaration.contract.clone())
+                            }
+                            PendingExport::Forward(_) => None,
+                        };
+                        let entry = (
+                            Provider::Local {
+                                instance: instance.clone(),
+                                export: name.clone(),
+                            },
+                            contract,
+                        );
+                        resolved.insert(
+                            key,
+                            Resolved {
+                                bindings: Vec::new(),
+                                disabled: vec![entry],
+                            },
+                        );
+                        continue;
+                    }
                     let targets = match export {
                         PendingExport::Actual(_) => &[][..],
                         PendingExport::Forward(target) => std::slice::from_ref(target),
@@ -700,14 +737,21 @@ impl Resolver<'_> {
                 continue;
             }
             let mut bindings = Vec::new();
+            let mut disabled = Vec::new();
             for target in targets {
-                bindings.extend(self.target_result(target, namespace, owner, &resolved)?);
+                let result = self.target_result(target, namespace, owner, &resolved)?;
+                bindings.extend(result.bindings);
+                disabled.extend(result.disabled);
             }
             match &key {
                 Resolving::Import(_, _) => {
-                    let unique: BTreeSet<_> =
-                        bindings.iter().map(|binding| &binding.provider).collect();
-                    if unique.len() != bindings.len() {
+                    let total = bindings.len() + disabled.len();
+                    let unique: BTreeSet<_> = bindings
+                        .iter()
+                        .map(|binding| &binding.provider)
+                        .chain(disabled.iter().map(|(provider, _)| provider))
+                        .collect();
+                    if unique.len() != total {
                         return Err(Error::Composition(format!(
                             "duplicate provider in binding: {name}"
                         )));
@@ -720,6 +764,15 @@ impl Resolver<'_> {
                             )));
                         }
                     }
+                    for (_, contract) in &disabled {
+                        if let Some(contract) = contract
+                            && !import.contract.accepts(contract)
+                        {
+                            return Err(Error::Contract(format!(
+                                "import {name} does not accept its bound export"
+                            )));
+                        }
+                    }
                     let guaranteed = bindings
                         .iter()
                         .filter(|binding| {
@@ -727,6 +780,11 @@ impl Resolver<'_> {
                         })
                         .count();
                     if !import.cardinality.accepts(bindings.len(), guaranteed) {
+                        if !disabled.is_empty() {
+                            return Err(Error::Composition(
+                                "binding selects a disabled provider".into(),
+                            ));
+                        }
                         return Err(Error::Contract(format!(
                             "import cardinality is not satisfied: {name}"
                         )));
@@ -741,6 +799,11 @@ impl Resolver<'_> {
                         declaration: declaration.clone(),
                     }),
                     PendingExport::Forward(_) => {
+                        if !disabled.is_empty() {
+                            return Err(Error::Composition(
+                                "binding selects a disabled provider".into(),
+                            ));
+                        }
                         if bindings.len() != 1 {
                             return Err(Error::Composition(
                                 "structural export must forward exactly one capability".into(),
@@ -750,9 +813,9 @@ impl Resolver<'_> {
                 },
             }
             active.remove(&key);
-            resolved.insert(key, bindings);
+            resolved.insert(key, Resolved { bindings, disabled });
         }
-        Ok(resolved[&root].clone())
+        Ok(resolved[&root].bindings.clone())
     }
 
     fn target_key(
@@ -785,8 +848,8 @@ impl Resolver<'_> {
         target: &Target,
         namespace: &[String],
         import_owner: Option<&InstanceId>,
-        resolved: &BTreeMap<Resolving, Vec<Binding>>,
-    ) -> Result<Vec<Binding>, Error> {
+        resolved: &BTreeMap<Resolving, Resolved>,
+    ) -> Result<Resolved, Error> {
         if let Some(key) = self.target_key(target, namespace, import_owner)? {
             return Ok(resolved[&key].clone());
         }
@@ -812,10 +875,13 @@ impl Resolver<'_> {
                 "local capability cannot cross deployments".into(),
             ));
         }
-        Ok(vec![Binding {
-            provider: Provider::Remote { capability },
-            declaration: declaration.clone(),
-        }])
+        Ok(Resolved {
+            bindings: vec![Binding {
+                provider: Provider::Remote { capability },
+                declaration: declaration.clone(),
+            }],
+            disabled: Vec::new(),
+        })
     }
 }
 

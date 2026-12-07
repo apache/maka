@@ -475,7 +475,7 @@ impl DriverModel {
                     .then(|| ContentBlob::json(&tool_contracts))
                     .transpose()?;
                 let fields=provenance.as_object_mut().ok_or_else(||unsupported("frozen-main-provenance"))?;
-                fields.insert("modelInputPolicy".into(), json!({"vision": model.supports_vision, "imageInput": model.provider.image_input}));
+                fields.insert("modelInputPolicy".into(), json!({"vision": model.allows_image_input(), "imageInput": model.provider.image_input}));
                 fields.remove("toolContracts");
                 fields.remove("notifications");
                 fields.remove("recoveredCells");
@@ -774,7 +774,7 @@ impl DriverModel {
                     &capture_reader,
                     &capture_view,
                     None,
-                    model.supports_vision,
+                    model.allows_image_input(),
                     &mut ignored_system,
                     &mut seed_builder,
                     covered_through,
@@ -827,6 +827,8 @@ impl DriverModel {
                 Some(checkpoint),
                 &recorded,
                 &allowed_attempts,
+                &None,
+                None,
             );
             let Some(reservation) = self
                 .resources
@@ -845,13 +847,17 @@ impl DriverModel {
                 baseline: Some(baseline.clone()),
                 covered_through,
                 target_digest,
-                supports_vision: model.supports_vision,
+                allows_image_input: model.allows_image_input(),
                 language: view.spec.language,
                 system,
                 previous_checkpoint_id: Some(checkpoint.to_owned()),
                 recorded,
                 allowed_attempts,
                 last_emitted_attempt: replayed_tail.last_emitted_attempt,
+                // A prefix with a baseline is never handed to the next Run.
+                last_mcp_tools: None,
+                pinned: None,
+                stable_when_sealed: false,
                 prompt: prompt_state,
             };
             Ok(reservation.commit(next_prefix))

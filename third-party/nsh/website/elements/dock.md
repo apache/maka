@@ -171,8 +171,9 @@ so space the tabs with `tabClass` (a margin), not with a `gap` on `tabBarClass`.
 actions, such as a button that adds a tab or a zoom button, as a GPUI dock panel's toolbar buttons. It gets the
 same `DockTab` as `renderTab` (`panel`, `group`, `index`, `zoomed`, ...), so a different panel shows different
 actions and the ref's `toggleZoom(tab.group)` acts on its group. It is a child of the tab bar after the tabs' scroll
-view, so it keeps its place while the tabs scroll and the bar's own layout places it (`ml-auto` on what it returns
-pushes it to the end of a `flex-row` bar). In the compact presentation the one tab bar ends with the shown tab's.
+view, so it keeps its place while the tabs scroll. It takes the room the tabs leave in the bar, and never less than
+what it returns needs: `ml-auto` on what it returns pushes it to the end of the bar, and `flex-1` fills the rest of the
+bar, for a line under it that runs to the bar's end. In the compact presentation the one tab bar ends with the shown tab's.
 
 `renderTabBarPrefix` is its counterpart at the start of the bar, before the tabs' scroll view, with the same
 `DockTab`: room or controls that stay put while the tabs scroll, such as space for window controls over the

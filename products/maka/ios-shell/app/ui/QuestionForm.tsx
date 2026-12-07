@@ -18,7 +18,7 @@
  */
 
 import { signal, Text, token, View } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import type { InteractionAnswer } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import type { AgentQuestionItem } from '../bridge';
 import { formatCount, tr } from '../locale';
@@ -28,12 +28,24 @@ import { ActionButton } from './ActionButton';
 import { Icon } from './Icon';
 import { GroupDivider } from './InsetGroup';
 
+import { Button } from './Button';
+
 type QuestionAnswer = Extract<InteractionAnswer, { kind: 'question' }>;
 
 export function questionDraft() {
   const answers = signal<Record<number, string>>({});
+  const composing = signal<ReadonlySet<number>>(new Set());
   return {
     answers,
+    canSubmit: () => composing().size === 0,
+    setComposing(index: number, active: boolean) {
+      composing.update((previous) => {
+        const next = new Set(previous);
+        if (active) next.add(index);
+        else next.delete(index);
+        return next;
+      });
+    },
     set(index: number, value: string) {
       answers.update((previous) => ({ ...previous, [index]: value }));
     },
@@ -132,6 +144,9 @@ export function QuestionFields(props: {
                 multiline
                 disabled={props.busy}
                 onChange={({ value }) => props.draft.set(index(), value)}
+                onCompositionChange={({ composing }) =>
+                  props.draft.setComposing(index(), composing)
+                }
                 style={{
                   ...type.body,
                   minHeight: spacing.rowMinHeight,
@@ -162,8 +177,10 @@ export function QuestionForm(props: {
       <ActionButton
         title={tr('Submit Answer')}
         variant="glassPrimary"
-        disabled={props.busy}
-        onPress={() => props.submit(draft.answer(props.questions.length))}
+        disabled={props.busy || !draft.canSubmit()}
+        onPress={() => {
+          if (!props.busy && draft.canSubmit()) props.submit(draft.answer(props.questions.length));
+        }}
       />
     </View>
   );

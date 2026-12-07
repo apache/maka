@@ -3,9 +3,9 @@ import { Animated, createAnimatedValue, Easing } from "nsh";
 import { fpsEnabled, platform, setFpsEnabled, windowSize } from "nsh";
 import process from "process";
 import { Window, Application, isAvailable as desktopWindows, Menu as AppMenu } from "nsh/desktop";
-import { AlertDialog, Input, Menu, MenuItem, NavPage, NavStack, Scrollbar, TitleBar as WindowTitleBar } from "nsh/base";
+import { AlertDialog, Input, Menu, MenuBar, MenuItem, NavPage, NavStack, Scrollbar, TitleBar as WindowTitleBar } from "nsh/base";
 import { keymap } from "nsh";
-import { Storage } from "nsh";
+import { appInfo, openUrl, Storage } from "nsh";
 import { Icon, LucideIcon, type LucideIconName } from "./icons";
 import { TitleBar } from "./TitleBar";
 import { Toaster } from "./toast";
@@ -22,7 +22,7 @@ import toggleSound from "./sounds/toggle.wav";
 import warningSound from "./sounds/warning.wav";
 import { type DemoEntry, nav, shownDemo } from "./nav";
 import { field, fieldLook, fieldSize, fieldText } from "../nsh-gallery-ui/demo";
-import { alpha, Appear, Banner, colors, desktop, focusedSection, focusRing, header, hovered, IconTile, isDark, lazy, Logo, menuItemLabel, menuItemLook, radius, PageHeader, Press, scrollbarTheme, SIDEBAR, sidebarOpen, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, SoundToggle, ThemeToggle, ToolButton, DirectionToggle, demoDirection, rtl, appearance, setAppearance, type Appearance, segmentedLook, menuPopup } from "./ui";
+import { alpha, Appear, Banner, colors, desktop, focusedSection, focusRing, header, hovered, IconTile, isDark, lazy, Logo, menuItemLabel, menuItemLook, radius, PageHeader, Press, scrollbarTheme, SIDEBAR, sidebarOpen, paneDocked, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, SoundToggle, ThemeToggle, ToolButton, DirectionToggle, demoDirection, rtl, appearance, setAppearance, type Appearance, segmentedLook, menuPopup } from "./ui";
 
 // Loaded once, ahead of the first press: a sound plays within a frame then.
 loadSounds({
@@ -64,6 +64,7 @@ const components: DemoEntry[] = [
   { name: "Command", detail: `A ${keymap.label("mod+k")} palette in a dialog, an inline menu, 5 000 files that filter at every keystroke, a search the server answers`, icon: "search", screen: lazy(() => import("./demos/CommandDemo").then((m) => m.CommandDemo)) },
   { name: "DataTable", detail: "A million stocks of sixty columns, their quotes ticking every 33 ms, fixed columns, sorting, selection, resized and moved columns", icon: "table", screen: lazy(() => import("./demos/DataTableDemo").then((m) => m.DataTableDemo)) },
   { name: "DatePicker", detail: "A due date on weekdays, a trip's range with presets, a meeting's day and time", icon: "select", screen: lazy(() => import("./demos/Controls").then((m) => m.DatePickerDemo)) },
+  { name: "Dialog", detail: "A deletion confirmed over a scrim, a rename with a form, the system's own alert", icon: "popover", screen: lazy(() => import("./demos/Overlays").then((m) => m.DialogDemo)) },
   { name: "DiffView", detail: "Two texts side by side or unified, changes navigated, reverted and kept, a patch", icon: "diff", screen: lazy(() => import("./demos/DiffDemo").then((m) => m.DiffDemo)) },
   { name: "Dock", detail: "A workspace of tabs dragged between groups and docks, split, closed, zoomed and resized", icon: "dock", screen: lazy(() => import("./demos/Dock").then((m) => m.Dock)) },
   { name: "Editor", detail: "Code with highlighting, several carets, folding, find and replace, a language server: diagnostics, hover, definitions, completion", icon: "code", screen: lazy(() => import("./demos/EditorDemo").then((m) => m.EditorDemo)) },
@@ -102,7 +103,7 @@ const purposes: [string, string[]][] = [
   ["Actions", ["Button", "Link", "Toggle", "Toolbar", "Command"]],
   ["Inputs", ["Input", "NumberInput", "OtpInput", "Checkbox", "Radio", "Switch", "Slider", "Select", "Combobox", "DatePicker", "ColorPicker", "EmojiPicker"]],
   ["Navigation", ["NavStack", "SplitView", "Tabs", "Pagination", "Accordion", "Collapsible", "Carousel", "Tree"]],
-  ["Overlays", ["Popover", "HoverCard", "Menu", "Tooltip", "Sheet", "Toast"]],
+  ["Overlays", ["Dialog", "Popover", "HoverCard", "Menu", "Tooltip", "Sheet", "Toast"]],
   ["Data", ["Avatar", "Progress", "DataTable", "Plot", "DiffView"]],
   ["Documents and workspaces", ["TextView", "Editor", "RichEditor", "Terminal", "Dock", "Resizable"]],
 ];
@@ -389,9 +390,9 @@ function SidebarRow(props: { demo: DemoEntry; focused: boolean; onLayout: (bound
   );
 }
 
-/** Hides or shows the desktop layout's sidebar: the content pane takes its
- * place at once, the sidebar slides away over it (or in, the pane making
- * room first), so no gap shows while it moves. */
+/** Hides or shows the desktop layout's sidebar: the sidebar stays where it
+ * is and the content pane slides over it (or off it, uncovering it), so no
+ * gap shows while it moves. */
 const toggleSidebar = () => sidebarOpen.set(!untracked(sidebarOpen));
 
 /** The button that hides and shows the sidebar: at the sidebar's top row,
@@ -403,9 +404,13 @@ function SidebarToggle() {
 /** The sidebar's search: filters the demos by name or group as you type
  * (Ctrl+K / Cmd+K focuses it, Enter opens the demo named or else the first
  * found, Escape clears it). */
+let searchInput: InputRef | undefined;
+/** Focuses the sidebar's search (Ctrl+K / Cmd+K, File › Search Demos). */
+const focusSearch = () => searchInput?.focus();
+
 function Search() {
   let input: InputRef | undefined;
-  keymap.bind("mod+k", () => input?.focus());
+  keymap.bind("mod+k", focusSearch);
   // The terminal's field is a lone input; elsewhere the input sits in the field's well beside the icon (below).
   const look = terminal
     ? field()
@@ -416,7 +421,7 @@ function Search() {
       };
   const box = (
     <Input
-      ref={(node) => (input = node)}
+      ref={(node) => (input = searchInput = node)}
       {...look}
       value={query()}
       onChange={({ value }) => query.set(value)}
@@ -555,14 +560,64 @@ function DemoList() {
 }
 
 /** The desktop layout's sidebar: the window's controls and the toggle, the
- * search, the demos by group, the app and its appearance. Its place in the
- * row changes at once (0 pt collapsed); the panel slides natively, over the
- * content pane. */
+ * search, the demos by group, the app and its appearance. It stays put at
+ * the window's start; hidden, the content pane covers it (`ContentPane`),
+ * whose edge is the line between them. */
 function Sidebar() {
-  // Hidden, it is past the window's edge at its start: the left, or the
-  // right while the demos run right to left.
-  const away = (right: boolean) => (right ? SIDEBAR : -SIDEBAR);
-  const slide = createAnimatedValue(untracked(sidebarOpen) ? 0 : away(untracked(rtl)));
+  return (
+    <View
+      style={{
+        position: "absolute",
+        top: 0,
+        bottom: 0,
+        start: 0,
+        width: SIDEBAR,
+        backgroundColor: colors.sidebar,
+      }}
+    >
+      {/* The sidebar's part of the window's title bar: it steps aside of the window's controls only where it meets them (at the left, so right to left the sidebar is clear of them). */}
+      <WindowTitleBar>
+        <View
+          style={
+            terminal
+              ? { flex: 1, height: TERMINAL_ROW, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", paddingHorizontal: TERMINAL_COLUMN, marginBottom: TERMINAL_ROW }
+              : { flex: 1, height: 44, flexDirection: "row", alignItems: "center", paddingStart: 16, paddingEnd: 10 }
+          }
+        >
+          {!terminal && <Logo size={22} />}
+          {!terminal && <Text style={{ marginStart: 8, fontSize: 15, fontWeight: "600", color: colors.text, letterSpacing: -0.2 }}>NSH</Text>}
+          <View style={{ flex: 1 }} />
+          <SidebarToggle />
+        </View>
+      </WindowTitleBar>
+      <Search />
+      <DemoList />
+      <View
+        style={[
+          { flexDirection: "row", alignItems: "center", borderTopWidth: 1, borderTopColor: colors.sidebarBorder },
+          // The rule takes a whole row in the terminal: the rest of it is padding.
+          terminal ? { gap: TERMINAL_GAP, paddingTop: TERMINAL_ROW - 1, paddingHorizontal: TERMINAL_COLUMN } : { height: 48, gap: 10, paddingStart: 16, paddingEnd: 10 },
+        ]}
+      >
+        {/* Where NSH lives, for screenshots of the gallery. */}
+        <Text style={{ flex: 1, numberOfLines: 1, fontSize: 13, fontWeight: "500", color: colors.muted }}>nsh.dev</Text>
+        <SettingsMenu />
+      </View>
+    </View>
+  );
+}
+
+/** The desktop layout's content pane, over the sidebar's side of the window.
+ * Hiding the sidebar, the pane takes the whole window at once, still where
+ * it was, and slides over the sidebar; showing it, the pane slides off the
+ * sidebar and takes its place beside it once it gets there. The sidebar
+ * never moves. */
+function ContentPane(props: { children: JSX.Element }) {
+  // How far the pane is from the window's start while it covers the
+  // sidebar's place: rightwards, or leftwards right to left.
+  const beside = (right: boolean) => (right ? -SIDEBAR : SIDEBAR);
+  paneDocked.set(untracked(sidebarOpen));
+  const slide = createAnimatedValue(0);
   let first = true;
   let wasRtl = untracked(rtl);
   effect(() => {
@@ -575,55 +630,33 @@ function Sidebar() {
     // The direction changes the side, at once: only showing and hiding slide.
     if (flipped !== wasRtl) {
       wasRtl = flipped;
-      slide.set(open ? 0 : away(flipped));
+      slide.stop();
+      slide.set(0);
+      paneDocked.set(open);
       return;
     }
-    Animated.timing(slide, { toValue: open ? 0 : away(flipped), duration: 220, easing: Easing.out(Easing.cubic) }).start();
+    const timing = { duration: 220, easing: Easing.out(Easing.cubic) };
+    if (!open) {
+      // Docked, the pane takes the whole window, moved off by the sidebar's
+      // width so it stays where it was, then slides over the sidebar.
+      if (untracked(paneDocked)) {
+        paneDocked.set(false);
+        slide.set(beside(flipped));
+      }
+      Animated.timing(slide, { ...timing, toValue: 0 }).start();
+      return;
+    }
+    Animated.timing(slide, { ...timing, toValue: beside(flipped) }).start(({ finished }) => {
+      if (!finished || !untracked(sidebarOpen)) return;
+      paneDocked.set(true);
+      slide.set(0);
+    });
   });
   return (
-    <View style={{ width: sidebarOpen() ? SIDEBAR : 0, flexShrink: 0, zIndex: 1 }}>
-      <View
-        style={{
-          position: "absolute",
-          top: 0,
-          bottom: 0,
-          start: 0,
-          width: SIDEBAR,
-          translate: [slide, 0],
-          backgroundColor: colors.sidebar,
-          borderEndWidth: 1,
-          borderEndColor: colors.sidebarBorder,
-        }}
-      >
-        {/* The sidebar's part of the window's title bar: it steps aside of the window's controls only where it meets them (at the left, so right to left the sidebar is clear of them). */}
-        <WindowTitleBar>
-          <View
-            style={
-              terminal
-                ? { flex: 1, height: TERMINAL_ROW, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", paddingHorizontal: TERMINAL_COLUMN, marginBottom: TERMINAL_ROW }
-                : { flex: 1, height: 44, flexDirection: "row", alignItems: "center", paddingStart: 16, paddingEnd: 10 }
-            }
-          >
-            {!terminal && <Logo size={22} />}
-            {!terminal && <Text style={{ marginStart: 8, fontSize: 15, fontWeight: "600", color: colors.text, letterSpacing: -0.2 }}>NSH</Text>}
-            <View style={{ flex: 1 }} />
-            <SidebarToggle />
-          </View>
-        </WindowTitleBar>
-        <Search />
-        <DemoList />
-        <View
-          style={[
-            { flexDirection: "row", alignItems: "center", borderTopWidth: 1, borderTopColor: colors.sidebarBorder },
-            // The rule takes a whole row in the terminal: the rest of it is padding.
-            terminal ? { gap: TERMINAL_GAP, paddingTop: TERMINAL_ROW - 1, paddingHorizontal: TERMINAL_COLUMN } : { height: 48, gap: 10, paddingStart: 16, paddingEnd: 10 },
-          ]}
-        >
-          {/* Where NSH lives, for screenshots of the gallery. */}
-          <Text style={{ flex: 1, numberOfLines: 1, fontSize: 13, fontWeight: "500", color: colors.muted }}>nsh.dev</Text>
-          <SettingsMenu />
-        </View>
-      </View>
+    <View style={{ flex: 1, marginStart: paneDocked() ? SIDEBAR : 0, translate: [slide, 0], backgroundColor: colors.background }}>
+      {props.children}
+      {/* The line between the sidebar and the pane, just outside the pane's start: it moves with the pane, and off the window with it once the sidebar is covered. */}
+      <View style={{ position: "absolute", top: 0, bottom: 0, start: -1, width: 1, backgroundColor: colors.sidebarBorder }} />
     </View>
   );
 }
@@ -713,7 +746,7 @@ function SettingsMenu() {
     </View>
   );
   return (
-    <Menu placement="top" align="end" offset={6} margin={8} {...menuPopup({ side: "top", minWidth: 210 })} trigger={trigger}>
+    <Menu placement="top" align="end" offset={6} {...menuPopup({ side: "top", minWidth: 210 })} trigger={trigger}>
       <SettingItem label="FPS" icon={<LucideIcon name="activity" size={16} tint={colors.muted} />} checked={fpsEnabled()} onSelect={() => setFpsEnabled(!fpsEnabled())} />
       <SettingItem label="Sounds" icon={<Icon name="volume-high" size={16} tint={colors.muted} />} checked={soundsOn()} onSelect={flipSounds} />
       <SettingItem label="RTL" icon={<LucideIcon name="pilcrow" size={16} tint={colors.muted} />} checked={rtl()} onSelect={() => rtl.set(!rtl())} />
@@ -736,19 +769,32 @@ function DemoPane() {
           style={
             terminal
               ? { flex: 1, height: TERMINAL_ROW, flexDirection: "row", alignItems: "center", gap: TERMINAL_COLUMN, paddingHorizontal: TERMINAL_COLUMN }
-              : { flex: 1, height: 43, flexDirection: "row", alignItems: "center", gap: 6, paddingStart: sidebarOpen() ? 32 : 12, paddingEnd: 16 }
+              : { flex: 1, height: 43, flexDirection: "row", alignItems: "center", gap: 6, paddingStart: sidebarOpen() && !showsMenuBar ? 32 : 12, paddingEnd: 16 }
           }
         >
+          {/* While the sidebar is hidden, its top row's logo and toggle come here. */}
           <If when={!sidebarOpen()}>
-            <View style={{ marginEnd: terminal ? TERMINAL_COLUMN : 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginEnd: terminal ? TERMINAL_COLUMN : 8 }}>
+              {!terminal && <Logo size={22} />}
               <SidebarToggle />
             </View>
           </If>
-          <Text style={{ fontSize: 13, color: colors.muted }}>{group()}</Text>
-          <If when={!terminal} else={<Text style={{ fontSize: 13, color: colors.faint }}>›</Text>}>
-            <Icon name="chevron" size={12} tint={colors.faint} />
+          {/* Windows and Linux: the menu button, which swaps where the demo is for the menu bar until pressed again. */}
+          <MenuBarToggle />
+          <If
+            when={!(showsMenuBar && menuBarShown())}
+            else={
+              <View style={{ flex: 1, flexDirection: "row" }}>
+                <AppMenuBar />
+              </View>
+            }
+          >
+            <Text style={{ fontSize: 13, color: colors.muted }}>{group()}</Text>
+            <If when={!terminal} else={<Text style={{ fontSize: 13, color: colors.faint }}>›</Text>}>
+              <Icon name="chevron" size={12} tint={colors.faint} />
+            </If>
+            <Text style={{ numberOfLines: 1, flex: 1, fontSize: 13, fontWeight: "600", color: colors.text }}>{selected().name}</Text>
           </If>
-          <Text style={{ numberOfLines: 1, flex: 1, fontSize: 13, fontWeight: "600", color: colors.text }}>{selected().name}</Text>
         </View>
         </WindowTitleBar>
       </View>
@@ -779,19 +825,21 @@ function Desktop() {
   const panes = (
     <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.background, direction: demoDirection() }}>
       <Sidebar />
-      <NavStack state={nav} style={{ flex: 1 }}>
-        {(route) => {
-          if (route.name !== "page") {
-            return (
-              <NavPage headerVisible={false}>
-                <DemoPane />
-              </NavPage>
-            );
-          }
-          const Page = route.page;
-          return <Page />;
-        }}
-      </NavStack>
+      <ContentPane>
+        <NavStack state={nav} style={{ flex: 1 }}>
+          {(route) => {
+            if (route.name !== "page") {
+              return (
+                <NavPage headerVisible={false}>
+                  <DemoPane />
+                </NavPage>
+              );
+            }
+            const Page = route.page;
+            return <Page />;
+          }}
+        </NavStack>
+      </ContentPane>
     </View>
   );
   if (!terminal) return panes;
@@ -892,32 +940,155 @@ function rememberDemo() {
 const SIDEBAR_OPEN = "sidebarOpen";
 
 /**
- * The gallery's Quit on the desktop: its own item in the application menu
- * with the quit key, which asks first, as an app with unsaved work does;
- * then `Application.quit()`. However the app quits (this item, the Dock's
- * Quit, the last window closing), `Application.on("quit")` saves whether
- * the sidebar was open, read again at the next launch.
+ * The gallery's application menu on the desktop: only its own commands.
+ * NSH adds the platform's standard menus around them (the app menu, Edit
+ * and Window on macOS; Edit and Exit on Windows and Linux), so the bar
+ * follows each platform's conventions from this one list.
+ *
+ * Quitting asks first, as an app with unsaved work does: the Quit item,
+ * the quit key and the Dock's Quit reach `quitRequest`, which confirms and
+ * then calls `Application.quit()`. However the app quits,
+ * `Application.on("quit")` saves whether the sidebar was open, read again
+ * at the next launch.
  */
-function quitWithConfirmation() {
+function applicationMenu() {
   if (!desktopWindows) return;
-  const mac = platform.os === "macos";
-  const quitItem = { label: mac ? "Quit NSH Gallery" : "Exit", shortcut: "mod+q", onSelect: () => void confirmQuit() };
-  AppMenu.setApplicationMenu([
-    mac && {
-      label: "NSH Gallery",
-      submenu: [{ role: "about" }, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { role: "showAll" }, { type: "separator" }, quitItem],
-    },
-    !mac && { label: "File", submenu: [quitItem] },
-    {
-      label: "Edit",
-      submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" }],
-    },
-    { label: "Window", submenu: [{ role: "minimize" }, { role: "zoom" }, { role: "toggleFullScreen" }, { type: "separator" }, { role: "close" }] },
-  ]);
+  effect(() => AppMenu.setApplicationMenu(appMenuItems()));
+  Application.on("quitRequest", () => void confirmQuit());
   Storage.getItem(SIDEBAR_OPEN).then((open) => {
     if (open != null) sidebarOpen.set(open === "true");
   });
   Application.on("quit", () => Storage.setItem(SIDEBAR_OPEN, String(untracked(sidebarOpen))));
+}
+
+
+/** An item of the gallery's menus: what `setApplicationMenu` takes. */
+type AppMenuEntry =
+  | { type: "separator" }
+  | {
+      label?: string;
+      role?: "toggleFullScreen" | "quit" | "about";
+      shortcut?: string;
+      checked?: boolean;
+      disabled?: boolean;
+      onSelect?: () => void;
+      submenu?: AppMenuEntry[];
+    };
+
+/** Every demo of the desktop layout, in the sidebar's order. */
+const allDemos = () => groups.flatMap((g) => g.demos);
+
+/** Shows the demo `step` places after the one shown (before, when negative). */
+const stepDemo = (step: number) => {
+  const demos = allDemos();
+  const at = demos.findIndex((d) => d.name === untracked(selected).name);
+  const demo = demos[at + step];
+  if (demo) select(demo);
+};
+
+const separator = { type: "separator" } as const;
+
+/**
+ * The gallery's own menus, one list for every desktop: macOS shows it in
+ * its menu bar, which NSH completes with the app menu (where `quit` goes),
+ * Edit and Window; Windows and Linux draw it in the title bar
+ * (`AppMenuBar`).
+ */
+function appMenuItems(): { label: string; submenu: AppMenuEntry[] }[] {
+  const demos = allDemos();
+  const at = demos.findIndex((d) => d.name === selected().name);
+  return [
+    {
+      label: "File",
+      submenu: [{ label: "Search Demos…", shortcut: "mod+k", onSelect: focusSearch }, separator, { role: "quit" }],
+    },
+    {
+      label: "View",
+      submenu: [
+        { label: "Sidebar", shortcut: "mod+b", checked: sidebarOpen(), onSelect: toggleSidebar },
+        separator,
+        {
+          label: "Theme",
+          submenu: (["system", "light", "dark"] as const).map((value) => ({
+            label: value === "system" ? "System" : value === "light" ? "Light" : "Dark",
+            checked: appearance() === value,
+            onSelect: () => setAppearance(value),
+          })),
+        },
+        { label: "Right to Left", checked: rtl(), onSelect: () => rtl.set(!untracked(rtl)) },
+        separator,
+        { label: "Frame Rate", checked: fpsEnabled(), onSelect: () => setFpsEnabled(!fpsEnabled()) },
+        { label: "Sounds", checked: soundsOn(), onSelect: () => setSoundsOn(!soundsOn()) },
+        separator,
+        { role: "toggleFullScreen" },
+      ],
+    },
+    {
+      label: "Go",
+      submenu: [
+        { label: "Previous Demo", shortcut: "mod+[", disabled: at <= 0, onSelect: () => stepDemo(-1) },
+        { label: "Next Demo", shortcut: "mod+]", disabled: at >= demos.length - 1, onSelect: () => stepDemo(1) },
+        separator,
+        ...groups.map((group) => ({
+          label: group.title,
+          submenu: group.demos.map((demo) => ({ label: demo.name, checked: demo.name === selected().name, onSelect: () => select(demo) })),
+        })),
+      ],
+    },
+    {
+      label: "Help",
+      submenu: [
+        { label: "NSH Website", onSelect: () => void openUrl("https://nsh.dev") },
+        { label: "GitHub", onSelect: () => void openUrl("https://github.com/longbridge/nsh") },
+        { label: "X (Twitter)", onSelect: () => void openUrl("https://x.com/native_shell") },
+        separator,
+        // macOS moves its About to the app menu; the drawn bar shows the gallery's.
+        platform.os === "macos" ? { role: "about" } : { label: "About", onSelect: () => void showAbout() },
+      ],
+    },
+  ];
+}
+
+/** Windows and Linux draw the menus in the title bar; macOS shows them in its menu bar. */
+const showsMenuBar = desktopWindows && platform.os !== "macos" && !terminal;
+/** The title bar shows the menu bar in place of where the demo is. */
+const menuBarShown = signal(false);
+
+/** The title bar's menu button: shows the menu bar, and hides it again. */
+function MenuBarToggle() {
+  if (!showsMenuBar) return null;
+  return <ToolButton icon="hamburger" label="Menu bar" title="Menu" on={menuBarShown()} onPress={() => menuBarShown.set(!untracked(menuBarShown))} />;
+}
+
+
+/**
+ * The application menu in the title bar on Windows and Linux: `nsh/base`'s
+ * `MenuBar` draws the same `appMenuItems` macOS shows in its menu bar, with
+ * the Edit menu and Quit NSH adds, and runs each choice as the platform's
+ * menu does. The look is the gallery's menus', as classes.
+ */
+function AppMenuBar() {
+  return (
+    <MenuBar
+      class="ms-0.5 flex-row gap-0.5"
+      titleClass="h-7 justify-center rounded-[7px] px-2.5 text-[13px] font-medium text-foreground hover:bg-foreground/6 aria-expanded:bg-accent"
+      popupClass="min-w-[220px] rounded-[10px] border border-border bg-popover p-1 shadow-lg"
+      itemClass="h-[26px] gap-2 rounded-md px-2 text-[13px] text-foreground hover:bg-accent focus:bg-accent active:bg-foreground/10 disabled:opacity-50"
+      checkClass="w-3.5 text-[12px] text-foreground"
+      shortcutClass="text-[11.5px] text-muted-foreground"
+      separatorClass="mx-1 mb-[5px] mt-1 h-px bg-border"
+    />
+  );
+}
+
+/** The About box of the drawn menu bar (macOS shows its own from the app menu). */
+async function showAbout() {
+  await AlertDialog.show({
+    title: appInfo().name,
+    description: `Version ${appInfo().version}`,
+    actions: [{ label: "OK", role: "cancel", id: "ok" }],
+    closeOnEscape: true,
+  });
 }
 
 let confirming = false;
@@ -937,6 +1108,7 @@ async function confirmQuit() {
       closeOnEscape: true,
     });
     if (action === "quit") Application.quit();
+    else Application.cancelQuitRequest();
   } finally {
     confirming = false;
   }
@@ -944,7 +1116,7 @@ async function confirmQuit() {
 
 function App() {
   rememberDemo();
-  quitWithConfirmation();
+  applicationMenu();
   // Every scroll view and list draws the gallery's bar.
   Scrollbar.setTheme(scrollbarTheme);
   return (

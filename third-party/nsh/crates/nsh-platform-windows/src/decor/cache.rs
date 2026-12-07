@@ -102,15 +102,6 @@ fn limits() -> (usize, usize) {
     LIMITS.with(Cell::get)
 }
 
-pub(super) fn clear_thread_cache() {
-    let _ = CACHE.try_with(|cell| {
-        let mut c = cell.borrow_mut();
-        c.map.clear();
-        c.bytes = 0;
-        c.generation = 0;
-    });
-}
-
 /// The bitmap kept under `key`, or the one `make` draws (then kept).
 /// `make` must not use the cache itself.
 pub(crate) fn get_or_make(key: u64, make: impl FnOnce() -> Option<Baked>) -> Option<Baked> {
@@ -171,11 +162,12 @@ pub(crate) fn reset_limits() {
     LIMITS.with(|limits| limits.set((MAX_BYTES, LOW_BYTES)));
 }
 
-#[cfg(test)]
+/// Drops every cached decoration bitmap (e.g. when trimming resources while
+/// all windows are hidden or minimized).
 pub(crate) fn clear() {
-    CACHE.with(|cell| {
+    let _ = CACHE.try_with(|cell| {
         *cell.borrow_mut() = Cache {
-            generation: crate::gfx::generation(),
+            generation: 0,
             clock: 0,
             bytes: 0,
             map: FxHashMap::default(),

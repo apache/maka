@@ -20,8 +20,10 @@
 import {
   batch,
   cleanup,
+  effect,
   computed,
   keymap,
+  platform,
   Scroll,
   signal,
   Text,
@@ -29,21 +31,27 @@ import {
   windowSize,
   type ScrollRef,
 } from 'nsh';
-import { Button, Input, Popover } from 'nsh/base';
+import { Input, Popover } from 'nsh/base';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { formatCount } from './numberFormat';
 import type { GitWorktreeEntry } from './reviewState';
 import {
+  Button,
   C,
   captionTextStyle,
   floatingStyle,
+  layered,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
-  quietFocusStyle,
+  PILL,
   radius,
+  stateLayer,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  menuDetailTextStyle,
 } from './ui';
 
 const ROW_HEIGHT = 44;
@@ -141,8 +149,8 @@ export function WorktreePicker(props: {
               justifyContent: 'flex-start',
               gap: 8,
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={quietFocusStyle()}
+            surface="filled"
+            fill={C.raised}
           >
             <Icon name="gitBranch" size={14} color={isOverridden() ? C.accentText : C.secondary} />
             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
@@ -152,7 +160,7 @@ export function WorktreePicker(props: {
                     {
                       ...captionTextStyle,
                       color: C.text,
-                      fontWeight: '500',
+                      fontWeight: fontWeights.medium,
                       flexShrink: 1,
                       minWidth: 0,
                     },
@@ -164,7 +172,7 @@ export function WorktreePicker(props: {
                 <If when={selectedEntry()?.isCurrent === true}>
                   <Text
                     style={{
-                      fontSize: 11,
+                      fontSize: fontSizes.caption,
                       lineHeight: 16,
                       color: C.muted,
                       flexShrink: 0,
@@ -176,7 +184,7 @@ export function WorktreePicker(props: {
               </View>
               <Text
                 style={[
-                  { fontSize: 12, lineHeight: 16, color: C.muted, minWidth: 0 },
+                  { ...menuDetailTextStyle, color: C.muted, minWidth: 0 },
                   { numberOfLines: 1 },
                 ]}
               >
@@ -184,7 +192,7 @@ export function WorktreePicker(props: {
               </Text>
             </View>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-              <Text style={{ fontSize: 11, lineHeight: 16, color: C.muted }}>
+              <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
                 {formatCount(ordered().length)}
               </Text>
               <Icon name="down" size={12} color={C.muted} />
@@ -199,15 +207,15 @@ export function WorktreePicker(props: {
               minWidth: 0,
               height: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(8),
+              borderRadius: radius(PILL),
               backgroundColor: C.card,
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'flex-start',
               gap: 6,
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={quietFocusStyle()}
+            surface="filled"
+            fill={C.card}
           >
             <Icon name="gitBranch" size={13} color={isOverridden() ? C.accentText : C.secondary} />
             <Text
@@ -215,7 +223,7 @@ export function WorktreePicker(props: {
                 {
                   ...captionTextStyle,
                   color: C.text,
-                  fontWeight: '500',
+                  fontWeight: fontWeights.medium,
                   flexShrink: 1,
                   minWidth: 0,
                 },
@@ -228,8 +236,7 @@ export function WorktreePicker(props: {
               <Text
                 style={[
                   {
-                    fontSize: 12,
-                    lineHeight: 16,
+                    ...menuDetailTextStyle,
                     color: C.muted,
                     flexShrink: 2,
                     minWidth: 0,
@@ -272,10 +279,16 @@ function WorktreeMenu(props: {
   const viewportHeight = signal(0);
   let searchInput: { focus(): void } | null = null;
   let scrollNode: ScrollRef | null = null;
-  let removeKeys = () => {};
+  const searchFocused = signal(false);
   let didInitialScroll = false;
 
-  cleanup(() => removeKeys());
+  effect(() => {
+    if (!searchFocused()) return;
+    cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('enter', activateHighlighted, { when: 'always' }));
+    cleanup(keymap.bind('escape', props.onClose, { when: 'always' }));
+  });
 
   const isSelected = (wt: GitWorktreeEntry) => {
     const active = props.activeWorktree();
@@ -365,17 +378,10 @@ function WorktreeMenu(props: {
         <Input
           ref={(node) => {
             searchInput = node;
-            removeKeys();
-            if (!node) return;
-            const unbind = [
-              keymap.bind('up', () => move(-1), { when: 'always', repeat: true, within: node }),
-              keymap.bind('down', () => move(1), { when: 'always', repeat: true, within: node }),
-              keymap.bind('enter', activateHighlighted, { when: 'always', within: node }),
-              keymap.bind('escape', props.onClose, { when: 'always', within: node }),
-            ];
-            removeKeys = () => unbind.forEach((u) => u());
           }}
-          autoFocus
+          onFocus={() => searchFocused.set(true)}
+          onBlur={() => searchFocused.set(false)}
+          autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
           value={query()}
           onChange={({ value }) => {
             batch(() => {
@@ -396,7 +402,9 @@ function WorktreeMenu(props: {
             placeholderColor: C.muted,
           }}
         />
-        <Text style={{ fontSize: 11, lineHeight: 16, color: C.muted, flexShrink: 0 }}>
+        <Text
+          style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted, flexShrink: 0 }}
+        >
           {query().trim().length > 0
             ? `${formatCount(filtered().length)}/${formatCount(props.entries().length)}`
             : formatCount(props.entries().length)}
@@ -421,8 +429,6 @@ function WorktreeMenu(props: {
               justifyContent: 'center',
               flexShrink: 0,
             }}
-            hoverStyle={{ backgroundColor: C.floatingRaised }}
-            focusStyle={quietFocusStyle()}
           >
             <Icon name="close" size={11} color={C.muted} />
           </Button>
@@ -435,7 +441,7 @@ function WorktreeMenu(props: {
         when={filtered().length > 0}
         else={
           <View style={{ paddingHorizontal: 12, paddingVertical: 16, alignItems: 'center' }}>
-            <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
               {tr('No matching worktrees')}
             </Text>
           </View>
@@ -492,15 +498,14 @@ function WorktreeMenu(props: {
                         minHeight: ROW_HEIGHT,
                         height: ROW_HEIGHT,
                         paddingVertical: 6,
-                        backgroundColor: focusedRow() ? C.floatingRaised : undefined,
+                        backgroundColor: focusedRow() ? stateLayer('hover') : undefined,
                       }}
-                      hoverStyle={menuRowHoverStyle()}
-                      focusStyle={menuRowHoverStyle()}
+                      focusVisibleStyle={menuRowHoverStyle()}
                     >
                       <Icon
                         name="gitBranch"
                         size={14}
-                        color={selected() ? C.accentText : C.muted}
+                        color={selected() ? C.accentText : C.secondary}
                       />
                       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                         <View
@@ -516,7 +521,7 @@ function WorktreeMenu(props: {
                               {
                                 ...captionTextStyle,
                                 color: C.text,
-                                fontWeight: '500',
+                                fontWeight: fontWeights.medium,
                                 flexShrink: 1,
                                 minWidth: 0,
                               },
@@ -528,7 +533,7 @@ function WorktreeMenu(props: {
                           <If when={wt().isCurrent}>
                             <Text
                               style={{
-                                fontSize: 11,
+                                fontSize: fontSizes.caption,
                                 lineHeight: 16,
                                 color: C.muted,
                                 flexShrink: 0,
@@ -540,7 +545,7 @@ function WorktreeMenu(props: {
                           <If when={wt().isMain && !wt().isCurrent}>
                             <Text
                               style={{
-                                fontSize: 11,
+                                fontSize: fontSizes.caption,
                                 lineHeight: 16,
                                 color: C.muted,
                                 flexShrink: 0,
@@ -552,7 +557,7 @@ function WorktreeMenu(props: {
                         </View>
                         <Text
                           style={[
-                            { fontSize: 12, lineHeight: 16, color: C.muted, minWidth: 0 },
+                            { ...menuDetailTextStyle, color: C.muted, minWidth: 0 },
                             { numberOfLines: 1 },
                           ]}
                         >

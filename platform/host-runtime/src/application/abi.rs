@@ -31,7 +31,6 @@ pub struct HostActivation {
     pub service: Vec<String>,
 }
 
-/// Actual callback observation. Neither the source nor receipt is a grant.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HostObservation {
@@ -39,7 +38,8 @@ pub struct HostObservation {
     pub operation: Option<maka_plugin_core::operation::RecoveryRef>,
 }
 
-/// Resource names select slots in the current request, not durable grants.
+/// Operations invokable through a plugin's `context.invoke` (per-request) or
+/// `host.invoke` (instance-lifetime, passed to `activate(configuration, host)`).
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
 pub enum HostRequest {
@@ -49,7 +49,11 @@ pub enum HostRequest {
     StateScan {
         query: maka_plugin_core::storage::Scan,
     },
-    /// Seal a pure write description; only the Host-JS callback bridge consumes it.
+    /// Direct namespace-scoped KV batch write for background/instance work.
+    StateWrite {
+        mutations: Vec<maka_plugin_core::storage::Mutation>,
+    },
+    /// Seal a pure write description committed atomically with a durable mutation receipt.
     CompleteState {
         mutations: Vec<maka_plugin_core::storage::Mutation>,
         value: Value,
@@ -59,20 +63,63 @@ pub enum HostRequest {
     },
     Call {
         import: String,
+        #[serde(default)]
         provider: usize,
         method: String,
         input: Value,
+        #[serde(default)]
         attachments: BTreeMap<String, String>,
     },
     Mutate {
         import: String,
+        #[serde(default)]
         provider: usize,
         method: String,
         input: Value,
         #[serde(rename = "operationId")]
         operation_id: uuid::Uuid,
+        #[serde(default)]
         recovery: Value,
+        #[serde(default)]
         attachments: BTreeMap<String, String>,
+    },
+    Subscribe {
+        import: String,
+        #[serde(default)]
+        provider: usize,
+        method: String,
+        input: Value,
+        #[serde(default)]
+        attachments: BTreeMap<String, String>,
+    },
+    SubscriptionNext {
+        #[serde(rename = "subscriptionId")]
+        subscription_id: u64,
+    },
+    SubscriptionClose {
+        #[serde(rename = "subscriptionId")]
+        subscription_id: u64,
+    },
+    BeginMutation {
+        import: String,
+        #[serde(default)]
+        provider: usize,
+        method: String,
+        input: Value,
+        #[serde(rename = "operationId")]
+        operation_id: uuid::Uuid,
+        #[serde(default)]
+        recovery: Value,
+        #[serde(default)]
+        attachments: BTreeMap<String, String>,
+    },
+    MutationNext {
+        #[serde(rename = "mutationId")]
+        mutation_id: u64,
+    },
+    MutationCancel {
+        #[serde(rename = "mutationId")]
+        mutation_id: u64,
     },
     LookupIntent {
         #[serde(rename = "operationId")]
@@ -88,6 +135,75 @@ pub enum HostRequest {
         slot: String,
         start: usize,
         end: usize,
+    },
+    /// Host-managed HTTP(S) request, cancelled cleanly on plugin retirement.
+    Fetch {
+        url: String,
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default, rename = "timeoutMs")]
+        timeout_ms: Option<u64>,
+    },
+    /// Host-managed WebSocket connection, closed cleanly on plugin retirement.
+    WebSocketConnect {
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        #[serde(default)]
+        protocols: Vec<String>,
+    },
+    WebSocketSend {
+        #[serde(rename = "socketId")]
+        socket_id: u64,
+        data: String,
+        #[serde(default)]
+        binary: bool,
+    },
+    WebSocketRecv {
+        #[serde(rename = "socketId")]
+        socket_id: u64,
+    },
+    WebSocketClose {
+        #[serde(rename = "socketId")]
+        socket_id: u64,
+        #[serde(default)]
+        code: Option<u16>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Host-managed bidirectional stdio process, killed cleanly on plugin retirement.
+    ProcessSpawn {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default, rename = "clearEnv")]
+        clear_env: bool,
+    },
+    ProcessWrite {
+        #[serde(rename = "processId")]
+        process_id: u64,
+        #[serde(default)]
+        data: Option<String>,
+        #[serde(default)]
+        binary: bool,
+        #[serde(default)]
+        close: bool,
+    },
+    ProcessRead {
+        #[serde(rename = "processId")]
+        process_id: u64,
+    },
+    ProcessKill {
+        #[serde(rename = "processId")]
+        process_id: u64,
     },
 }
 

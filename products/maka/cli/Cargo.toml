@@ -40,28 +40,8 @@ name = "maka-service"
 path = "src/service_main.rs"
 
 [[test]]
-name = "integration"
-path = "tests/integration/main.rs"
-
-[[test]]
-name = "mainline_reopen"
-path = "tests/mainline_reopen.rs"
-
-[[test]]
-name = "journal_recovery"
-path = "tests/journal_recovery.rs"
-
-[[test]]
-name = "codemode_reopen"
-path = "tests/codemode_reopen.rs"
-
-[[test]]
-name = "external_jobs"
-path = "tests/external_jobs.rs"
-
-[[test]]
-name = "producer_reopen"
-path = "tests/producer_reopen.rs"
+name = "blackbox"
+path = "tests/integration/blackbox.rs"
 
 [[test]]
 name = "upgrade_compat"
@@ -91,6 +71,7 @@ jiff.workspace = true
 maka-tools.workspace = true
 maka-code-runtime.workspace = true
 hex.workspace = true
+maka-agent-authority.workspace = true
 maka-agent-facts.workspace = true
 maka-agent-state.workspace = true
 maka-agent-ports.workspace = true
@@ -100,6 +81,7 @@ maka-providers.workspace = true
 maka-settings-native.workspace = true
 maka-schema.workspace = true
 maka-agent-api.workspace = true
+maka-skills.workspace = true
 maka-agent-native.workspace = true
 maka-host-js.workspace = true
 maka-transport.workspace = true
@@ -111,6 +93,7 @@ maka-plugin-core.workspace = true
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 base64 = "0.23.1"
 clap.workspace = true
+log = "0.4.35"
 flate2 = "1.1.11"
 reqwest.workspace = true
 semver = "1.0.28"
@@ -118,6 +101,7 @@ tar = { version = "0.4.46", default-features = false }
 maka-host-runtime.workspace = true
 maka-remote-pairing.workspace = true
 maka-remote-transport = { workspace = true, features = ["host", "relay-server"] }
+maka-server-web.workspace = true
 maka-event-log.workspace = true
 maka-js-runtime.workspace = true
 maka-process.workspace = true
@@ -156,7 +140,6 @@ maka-app-client.workspace = true
 maka-mock-ai.workspace = true
 maka-remote-client.workspace = true
 maka-workbench.workspace = true
-log = "0.4.35"
 tokio-util = { workspace = true, features = ["compat"] }
 hyper = { version = "1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
@@ -171,6 +154,7 @@ rustix = { version = "1.1.6", features = ["fs"] }
 [target.'cfg(unix)'.dev-dependencies]
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-aws-lc-rs"] }
 iroh-relay = { version = "=1.5.0", default-features = false, features = ["server", "tls-aws-lc-rs"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -31,7 +31,7 @@ use nsh_terminal::{
 };
 
 const APP: &str = r#"
-import { mount, signal, View, keymap, Clipboard } from "nsh";
+import { effect, mount, signal, View, keymap, Clipboard } from "nsh";
 import { Dialog, Input } from "nsh/base";
 function App() {
   const owner = signal(0), revision = signal(0), popup = signal(false);
@@ -42,7 +42,11 @@ function App() {
     <View style={{height: revision() % 2 + 1}} />
     <Each of={[owner()]} key={(id) => id}>{(row) => {
       const id = row();
-      return <View ref={(node) => keymap.bind("f6", () => Clipboard.writeText(`scope:${id}`), { when: "always", within: node })}>
+      const focused = signal(false);
+      effect(() => {
+        if (focused()) return keymap.bind("f6", () => Clipboard.writeText(`scope:${id}`), { when: "always" });
+      });
+      return <View onFocusIn={() => focused.set(true)} onFocusOut={() => focused.set(false)}>
         <Input autoFocus defaultValue={`editor:${id}`} style={{height: 40}} />
       </View>;
     }}</Each>
@@ -123,6 +127,8 @@ mount(App);
         .unwrap();
     clipboard(&surface, "tip shown");
 
+    // Micro-scroll keeps the hovered row under the pointer (upstream #4073):
+    // hover and its tooltip stay alive without premature leave/enter flicker.
     let mut wheel = nsh_terminal::ScrollWheelEvent::default();
     wheel.position = row.center();
     wheel.delta = nsh_terminal::ScrollDelta::Lines(nsh_terminal::point(0.0, -2.0));
@@ -135,7 +141,24 @@ mount(App);
     let moved = surface.pressable_bounds("Tool row")[0];
     assert_eq!(moved.top(), row.top() - nsh_terminal::px(20.0));
     assert!(moved.bottom() > row.center().y);
+    assert_eq!(surface.take_clipboard_write(), None);
+
+    // Scrolling the row out from under the pointer dismisses the hover tooltip immediately.
+    let mut scroll_away = nsh_terminal::ScrollWheelEvent::default();
+    scroll_away.position = row.center();
+    scroll_away.delta = nsh_terminal::ScrollDelta::Lines(nsh_terminal::point(0.0, -12.0));
+    surface
+        .dispatch_input(PlatformInput::ScrollWheel(scroll_away))
+        .unwrap();
     clipboard(&surface, "tip dismissed");
+
+    // Scrolling the row back under the pointer lets trailing repick re-show the tooltip.
+    let mut scroll_back = nsh_terminal::ScrollWheelEvent::default();
+    scroll_back.position = row.center();
+    scroll_back.delta = nsh_terminal::ScrollDelta::Lines(nsh_terminal::point(0.0, 12.0));
+    surface
+        .dispatch_input(PlatformInput::ScrollWheel(scroll_back))
+        .unwrap();
     clipboard(&surface, "tip shown");
     surface.shutdown();
 }

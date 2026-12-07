@@ -25,8 +25,8 @@ use maka_plugin_core::contract::binary_resource_type;
 use maka_plugin_core::deployment::management::{
     DeploymentDocument, DeploymentDocumentChunk, DeploymentDocumentRead, DeploymentInstances,
     DeploymentRead, DeploymentReplace, InstanceSetEnabled, ManagedInstance, ManagedInstancesPage,
-    ManagementRejection, ManagementResult, PackageBundleExport, PackageBundleRead, PackageInstall,
-    PackageInstalled, deployment_manager_contract,
+    ManagementRejection, ManagementResult, PackageBundleExport, PackageBundleRead, PackageEntries,
+    PackageInstall, PackageInstalled, deployment_manager_contract,
 };
 use serde::Deserialize;
 
@@ -117,6 +117,7 @@ impl Manager {
                     .find(|package| package.application_ref() == instance.package)
                     .map(|package| package.manifest().presentation())
                     .unwrap_or_default(),
+                use_package: instance.use_package.clone(),
                 structural: instance.entry.is_none(),
                 disabled: instance.disabled,
                 parent_disabled: instance
@@ -191,30 +192,41 @@ impl Manager {
             .map_err(|e| e.to_string())?
             .ok_or("managed source not found")?;
         let (mut source, packages, plan, _) = loaded.into_parts();
-        let Some(instance) = plan.instances().get(&request.instance) else {
-            return rejected(ManagementRejection::InstanceUnavailable);
-        };
-        if request.enabled
-            && instance
-                .parent
-                .as_ref()
-                .is_some_and(|parent| plan.instances()[parent].disabled)
-        {
-            return rejected(ManagementRejection::ParentDisabled);
+        let mut targets = Vec::with_capacity(1 + request.related.len());
+        targets.push(&request.instance);
+        for id in &request.related {
+            if !targets.contains(&id) {
+                targets.push(id);
+            }
         }
-        if instance.path.len() == 1 && source.input.instances.contains_key(&instance.path[0]) {
-            source
-                .input
-                .instances
-                .get_mut(&instance.path[0])
-                .unwrap()
-                .disabled = !request.enabled;
-        } else {
-            source
-                .input
-                .override_mut(&instance.path)
-                .map_err(|error| error.to_string())?
-                .disabled = Some(!request.enabled);
+        for target in &targets {
+            let Some(instance) = plan.instances().get(*target) else {
+                return rejected(ManagementRejection::InstanceUnavailable);
+            };
+            if request.enabled
+                && instance.parent.as_ref().is_some_and(|parent| {
+                    plan.instances()[parent].disabled && !targets.contains(&parent)
+                })
+            {
+                return rejected(ManagementRejection::ParentDisabled);
+            }
+        }
+        for target in targets {
+            let instance = &plan.instances()[target];
+            if instance.path.len() == 1 && source.input.instances.contains_key(&instance.path[0]) {
+                source
+                    .input
+                    .instances
+                    .get_mut(&instance.path[0])
+                    .unwrap()
+                    .disabled = !request.enabled;
+            } else {
+                source
+                    .input
+                    .override_mut(&instance.path)
+                    .map_err(|error| error.to_string())?
+                    .disabled = Some(!request.enabled);
+            }
         }
         // Effective disabled may come from an ancestor. Persist the user's own
         // explicit intent even when that effective projection already matches.
@@ -274,6 +286,20 @@ impl Manager {
             .await
             .map_err(|error| error.to_string())?
             .ok_or("managed source not found")?;
+        let entries = package
+            .manifest()
+            .application
+            .as_ref()
+            .map(|decl| {
+                let d = decl.declaration();
+                PackageEntries {
+                    host: d.host.is_some(),
+                    hosts: d.hosts.keys().cloned().collect(),
+                    ui: d.ui.is_some(),
+                    composition: d.composition.is_some(),
+                }
+            })
+            .unwrap_or_default();
         let (source, mut packages, _, _) = loaded.into_parts();
         if !packages
             .iter()
@@ -289,6 +315,7 @@ impl Manager {
             move |source| PackageInstalled {
                 source,
                 package: reference,
+                entries,
             },
         )
         .await

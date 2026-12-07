@@ -72,8 +72,9 @@ impl Application {
         desktop(cx, DesktopCommand::SetQuitMode(quit_mode));
     }
 
-    /// Sets the additional sources of `quitRequest` on standalone macOS
-    /// apps. `system` includes logout, restart and shutdown. Both default to
+    /// Sets the additional sources of `quitRequest` on standalone apps.
+    /// `system` includes logout, restart and shutdown, on macOS and
+    /// Windows; `mainWindowClose` is macOS's. Both default to
     /// false, and each call replaces them. `mainWindowClose` is legacy in
     /// window model v2: there is no user-closable main window, so it has no
     /// close to intercept. A window with `closeOnPress: false` keeps its own
@@ -85,11 +86,12 @@ impl Application {
         desktop(cx, DesktopCommand::SetQuitRequestOptions(options));
     }
 
-    /// Cancels the pending quit request on standalone macOS apps,
-    /// including an intercepted logout or shutdown. Call `quit()` to
-    /// approve instead. Repeated requests share the pending confirmation
-    /// until answered. An unanswered system request is cancelled after
-    /// 110 seconds, before AppKit's logout timeout. Removing the last
+    /// Cancels the pending quit request on standalone macOS, Windows and Linux
+    /// apps, including an intercepted logout or shutdown (on Windows, the
+    /// user can still end the session anyway). Call `quit()` to approve
+    /// instead. Repeated requests share the pending confirmation until
+    /// answered. An unanswered system request is cancelled after 110
+    /// seconds (on macOS, before AppKit's logout timeout). Removing the last
     /// listener also cancels it. Does nothing without a pending request
     /// or on other platforms.
     pub(crate) fn cancel_quit_request(cx: &mut ModuleCx) {
@@ -162,7 +164,7 @@ impl Application {
     /// `applicationShouldTerminate:`. While anything listens, these no
     /// longer quit: the app decides (it asks the user, saves, waits for work
     /// to finish), then calls `quit()`. The system ending the app (logging
-    /// out, shutting down) does not ask by default. On macOS,
+    /// out, shutting down) does not ask by default. On macOS and Windows,
     /// `setQuitRequestOptions` includes system requests; answer with `quit()`
     /// or `cancelQuitRequest()`. Its `mainWindowClose` option is legacy in
     /// window model v2: there is no user-closable main window.

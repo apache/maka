@@ -18,13 +18,13 @@
  */
 
 import { cleanup, inputAction, Scroll, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type { GrantScope } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ComposerComputerAccess } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { computerAppRiskMessage } from './interaction-computer-app';
 import { tr } from './locale';
 import { errorText, renderText, type UiText } from './text';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -33,6 +33,7 @@ import {
   controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  fontWeights,
 } from './ui';
 
 const applicationId = (scope: GrantScope) =>
@@ -80,7 +81,7 @@ export function createComputerAppControls(access: ComposerComputerAccess, height
                 <View style={{ gap: 4 }}>
                   <Text
                     style={[
-                      { ...bodyTextStyle, color: C.text, fontWeight: '600' },
+                      { ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium },
                       { userSelect: 'text' },
                     ]}
                   >
@@ -107,7 +108,6 @@ export function createComputerAppControls(access: ComposerComputerAccess, height
                     disabled={entry().stopped}
                     onPress={inputAction(stop, entry().activity.operationId)}
                     style={controlStyle()}
-                    hoverStyle={controlHoverStyle()}
                     focusStyle={controlFocusStyle()}
                     disabledStyle={controlDisabledStyle}
                   >

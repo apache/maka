@@ -681,7 +681,7 @@ fn a_text_the_viewport_cuts_below_ends_in_no_ellipsis_inside_a_card() {
 #[component]
 fn StickySections() -> impl IntoElement {
     view().flex_1().child(
-        virtual_list(10usize, |at| {
+        list(10usize, |at| {
             // Cells are reused, so read the index reactively.
             text(move || match at.index() {
                 0 => "head A".to_owned(),

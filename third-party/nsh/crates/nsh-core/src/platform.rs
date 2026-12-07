@@ -450,6 +450,8 @@ pub struct Environment {
     pub color_scheme: ColorScheme,
     /// Preferred text size relative to the default (1.0).
     pub font_scale: f32,
+    /// Preferred text weight offset relative to each style's weight (-200..=200; 0 is the default).
+    pub font_weight_offset: i16,
     /// The user's language is written right to left.
     pub rtl: bool,
     /// The user asked for less motion (iOS Reduce Motion, Android's
@@ -468,10 +470,6 @@ pub struct Environment {
     pub reads_active_descendants: bool,
     /// The operating system.
     pub os: Os,
-    /// The backend matches key bindings against native focus paths.
-    pub native_focus_scopes: bool,
-    /// The backend matches fallback bindings after native input handling.
-    pub fallback_key_bindings: bool,
     /// The platform's name where it is not the OS's: a platform built
     /// outside NSH, on NSH's engine (`docs/dev/platforms.md`), names itself
     /// here (`Some("miniprogram")`) and reports the OS it runs on in
@@ -580,8 +578,8 @@ pub struct Environment {
     /// "Layout in a terminal").
     pub cell: Option<Size<Points>>,
     /// The platform gives web views trusted input
-    /// ([`crate::Command::SendInput`], macOS); without it, the command
-    /// does nothing.
+    /// ([`crate::Command::SendInput`], macOS and Windows); without it, the
+    /// command does nothing.
     pub web_input: bool,
     /// The platform answers awaitable WebView evaluations
     /// ([`crate::Command::Evaluate`]); false rejects as unavailable.
@@ -664,14 +662,13 @@ impl Default for Environment {
             keyboard_duration: 250.0,
             color_scheme: ColorScheme::Light,
             font_scale: 1.0,
+            font_weight_offset: 0,
             rtl: false,
             reduce_motion: false,
             pixel_ratio: 1.0,
             screen_reader: false,
             reads_active_descendants: false,
             os: Os::default(),
-            native_focus_scopes: false,
-            fallback_key_bindings: false,
             platform: None,
             os_version: (0, 0),
             idiom: Idiom::Phone,
@@ -716,6 +713,9 @@ pub struct HostEnvironment {
     /// The text size in place of the user's ([`Environment::font_scale`]);
     /// values that are not finite and positive count as `None`.
     pub font_scale: Option<f32>,
+    /// The text weight offset in place of the default ([`Environment::font_weight_offset`]),
+    /// clamped to -200..=200.
+    pub font_weight_offset: Option<i16>,
 }
 
 impl HostEnvironment {
@@ -727,6 +727,9 @@ impl HostEnvironment {
         }
         if let Some(scale) = self.font_scale.filter(|s| s.is_finite() && *s > 0.0) {
             env.font_scale = scale;
+        }
+        if let Some(offset) = self.font_weight_offset {
+            env.font_weight_offset = offset.clamp(-200, 200);
         }
     }
 }
@@ -2151,20 +2154,36 @@ mod tests {
             ..Environment::default()
         };
         HostEnvironment::default().apply(&mut env);
-        assert_eq!((env.locale, env.font_scale), (Locale::EN_US, 1.25));
+        assert_eq!(
+            (env.locale, env.font_scale, env.font_weight_offset),
+            (Locale::EN_US, 1.25, 0)
+        );
         let zh = Locale::parse("zh-Hans-CN").unwrap();
         HostEnvironment {
             locale: Some(zh),
             font_scale: Some(f32::NAN),
+            font_weight_offset: Some(-500),
         }
         .apply(&mut env);
-        assert_eq!((env.locale, env.font_scale), (zh, 1.25));
+        assert_eq!(
+            (env.locale, env.font_scale, env.font_weight_offset),
+            (zh, 1.25, -200)
+        );
         HostEnvironment {
             locale: None,
             font_scale: Some(1.5),
+            font_weight_offset: Some(500),
         }
         .apply(&mut env);
-        assert_eq!((env.locale, env.font_scale), (zh, 1.5));
+        assert_eq!(
+            (env.locale, env.font_scale, env.font_weight_offset),
+            (zh, 1.5, 200)
+        );
+        // After a platform re-reads system defaults (resetting font_weight_offset to 0),
+        // applying `None` leaves the baseline offset at 0.
+        env.font_weight_offset = 0;
+        HostEnvironment::default().apply(&mut env);
+        assert_eq!(env.font_weight_offset, 0);
     }
 
     #[test]
@@ -2192,7 +2211,7 @@ mod tests {
         env.locale_settings.languages = system;
         HostEnvironment {
             locale: Some(ja),
-            font_scale: None,
+            ..HostEnvironment::default()
         }
         .apply(&mut env);
         assert_eq!(

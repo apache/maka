@@ -28,7 +28,6 @@ import {
   View,
   windowSize,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import type {
   ComposerSession,
   ComposerShelfStatus,
@@ -41,7 +40,7 @@ import { createGoalContent, goalStatusLabel } from './GoalDialog';
 import { LoadingIndicator } from './Loading';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { C, captionTextStyle, controlStyle, textTooltip } from './ui';
+import { Button, C, captionTextStyle, controlStyle, stateLayer, textTooltip } from './ui';
 
 // The composer card's corner radius on the desktop. The strip sits on the
 // card's straight top edge, inside its rounded corners.
@@ -230,8 +229,6 @@ export function ComposerDetails(props: {
         flexShrink: 0,
         backgroundColor: 'transparent',
       }}
-      hoverStyle={{ backgroundColor: C.cardRaised }}
-      focusStyle={{ backgroundColor: C.pressed }}
     >
       <Icon name="close" color={C.muted} />
     </Button>
@@ -267,7 +264,8 @@ export function ComposerDetails(props: {
               backgroundColor: single() && selected() === key ? C.cardRaised : 'transparent',
             }}
             hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={{ backgroundColor: C.pressed }}
+            activeStyle={{ backgroundColor: C.pressed }}
+            focusVisibleStyle={{ backgroundColor: C.pressed }}
           >
             {panels[key].mark()}
             <Text style={{ ...captionTextStyle, color: C.text }}>{labels[key]()}</Text>
@@ -296,7 +294,7 @@ export function ComposerDetails(props: {
           alignItems: 'center',
           gap: single() && hasDismiss() ? 4 : 0,
           borderRadius: controlStyle().borderRadius,
-          backgroundColor: !single() && selected() === key ? C.cardRaised : 'transparent',
+          backgroundColor: !single() && selected() === key ? stateLayer('selected') : 'transparent',
         }}
       >
         <Button
@@ -312,8 +310,6 @@ export function ComposerDetails(props: {
             alignItems: 'center',
             backgroundColor: 'transparent',
           }}
-          hoverStyle={{ backgroundColor: C.cardRaised }}
-          focusStyle={{ backgroundColor: C.pressed }}
         >
           {panels[key].mark()}
           {key === 'todo' ? (
@@ -361,7 +357,7 @@ export function ComposerDetails(props: {
             maxHeight: selected() === 'goal' ? windowSize().height / 2 : height(),
             ...(platform.idiom === 'terminal'
               ? { borderTopWidth: 1, borderTopColor: C.line }
-              : { borderBottomWidth: 1, borderBottomColor: C.line }),
+              : { borderBottomWidth: 1, borderBottomColor: C.lineSoft }),
           }}
         >
           {panels[key()].content()}

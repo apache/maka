@@ -20,9 +20,9 @@
 import { UiError, errorText, renderText, type UiText } from './text';
 import { currentLocale, tr } from './locale';
 import { formatDuration } from './duration';
+import { formatCompactCount, formatCount } from './numberFormat';
 import { TokenCount } from './TokenCount';
 import { cleanup, computed, inputAction, Scroll, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type {
   ExecutorTurnUsage,
   PromptCacheUsage,
@@ -33,7 +33,7 @@ import type {
   UsageModelAttempt,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
-import { C, controlStyle, controlHoverStyle, controlFocusStyle } from './ui';
+import { Button, C, controlStyle, controlHoverStyle, quietFocusStyle } from './ui';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 
@@ -81,6 +81,24 @@ export function cacheHitRate(cache: PromptCacheUsage): string {
   if (rate > 0 && rate < 0.001) return `<${format.format(0.001)}`;
   if (rate > 0.999 && rate < 1) return `>${format.format(0.999)}`;
   return format.format(rate);
+}
+
+function positiveCount(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+export function executorUsageSummary(usage: ExecutorTurnUsage, exact = false): string {
+  const format = exact ? formatCount : formatCompactCount;
+  const total = positiveCount(usage.totalTokens);
+  if (total !== null) return tr('{count} tokens', { count: format(total) });
+  const input = positiveCount(usage.tokens.input_tokens);
+  const output = positiveCount(usage.tokens.output_tokens);
+  return [
+    input === null ? '' : tr('{count} input tokens', { count: format(input) }),
+    output === null ? '' : tr('{count} output tokens', { count: format(output) }),
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 export function ExecutorTokenCounts(props: {
@@ -283,8 +301,7 @@ export function TurnUsage(props: {
             <Button
               accessibilityLabel={tr('Retry original turn usage')}
               style={controlStyle()}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
               onPress={inputAction(read, {
                 sessionId: props.sessionId,
                 turnId: props.turnId,

@@ -80,7 +80,12 @@ if (values.target === 'host') {
       imports: {},
       contributions: {
         root: { kind: 'root' },
-        counter: { kind: 'panel', title: { fallback: 'Counter' } },
+        counter: {
+          kind: 'stage',
+          title: { fallback: 'Counter' },
+          singleton: true,
+          launchpad: true,
+        },
         openCounter: { kind: 'command', title: { fallback: 'Open counter' } },
       },
     },

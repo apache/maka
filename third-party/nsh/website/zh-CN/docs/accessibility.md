@@ -65,6 +65,8 @@ view()
 
 给每个只有图标的控件加上标签：屏幕阅读器无法朗读一个符号或一张图片。标签保持简短，不要包含角色（写 "Play"，不要写 "Play button"）：角色会单独播报。
 
+组件（`<Switch>`、`switch()`）直接在自己的元素上接受这些属性，不用在外面再包一层视图。TSX 里它们是组件的 props，`tooltip` 和 `focusable` 也一样；Rust 里它的元素有 `.test_id(..)`、`.accessibility_label(..)`、`.accessibility_description(..)`、`.accessibility_value(..)`、`.accessibility_actions(..)` 配 `.on_accessibility_action(..)`、`.accessibility_active_descendant(..)` 和 `.accessibility_controls(..)`，还有 `.tooltip(..)` 与 `.focusable(..)`。它们落在组件作为根画出的那个元素上，覆盖组件自己给的值，组件层层嵌套时以最外层为准；动作则加在组件自己的动作之后，不设（`None`）时保留组件自己的值。角色和状态仍由组件决定：它们说明组件是什么。组件自己声明了同名 prop 时（如 `Switch` 的 `accessibilityLabel`），按那个 prop 处理：含义由组件决定，Rust 里它的 setter 先于元素上的同名方法。
+
 ### 角色
 
 角色（`.role(AccessibilityRole::Header)`、`role="header"`）告诉用户这是哪一类元素、如何操作。在 Rust 中它是 `AccessibilityRole` 的一个变体（`Button`、`Header`、`Switch` 等）；TSX 的取值有 `"none"`、`"button"`、`"link"`、`"search"`、`"textbox"`、`"image"`、`"imagebutton"`、`"keyboardkey"`、`"text"`、`"adjustable"`、`"header"`、`"summary"`、`"alert"`、`"checkbox"`、`"combobox"`、`"menu"`、`"menubar"`、`"menuitem"`、`"progressbar"`、`"radio"`、`"radiogroup"`、`"scrollbar"`、`"spinbutton"`、`"switch"`、`"tab"`、`"tablist"`、`"timer"`、`"toolbar"`、`"list"`、`"grid"`、`"table"`、`"rowgroup"`、`"row"`、`"columnheader"`、`"cell"`（[`Table`](../elements/table.md) 各部件的角色），以及 `"listbox"` 和 `"option"`（一组可供选择的选项，例如 [`Select`](../elements/select.md) 弹出的列表，及其中的选项，选中的那项由 `accessibilityState.selected` 标出），`"group"`（一组相关的元素），`"region"`（值得单独到达的一块区域，例如折叠面板的内容），`"navigation"`（在应用内跳转的一组链接，例如分页），`"tree"` 和 `"treeitem"`（可展开、收起的节点，各在自己的 `accessibilityLevel`），`"menuitemcheckbox"` 和 `"menuitemradio"`（可勾选的菜单项，单独勾选或在一组中单选），`"dialog"` 和 `"alertdialog"`（位于应用其余内容之上、以 `accessibilityLabel` 命名的对话框，以及请用户确认某件事的对话框；[`Dialog`](../elements/dialog.md) 默认是 `"dialog"`，除非它的 `role` 另有指定），`"tabpanel"`（标签列表中选中的标签页所显示的内容，标签页用 `accessibilityControls` 指向它；[`DockArea`](../elements/dock.md) 的每个组都是一个）。
@@ -277,6 +279,8 @@ function Quantity() {
 | `escape` | 双指 Z 字形擦除 | |
 
 带有 `increment` 或 `decrement` 的元素，不论角色如何都是可调整的：图表保持 `"image"` 角色，同样能用 VoiceOver 的轻扫和 TalkBack 的滚动逐个切换数据点，每一步之后读出它的 `accessibilityValue`。
+
+在 macOS 上，`activate` 是元素的按下操作，`increment` / `decrement` 是它的标准可调整操作。
 
 其他名称都成为自定义操作，以 `label`（或名称）列在 VoiceOver 的操作转子和 TalkBack 的操作菜单中。自定义操作是滑动删除之类手势的无障碍替代：
 

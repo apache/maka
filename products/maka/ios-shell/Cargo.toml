@@ -40,9 +40,11 @@ nsh-system-controls.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 
 tokio-util.workspace = true
+uuid.workspace = true
 
 [build-dependencies]
 maka-ui-build.workspace = true
@@ -70,7 +72,6 @@ nsh-platform-ios = { path = "../../../third-party/nsh/crates/nsh-platform-ios", 
 
 [target.'cfg(not(target_os = "ios"))'.dev-dependencies]
 nsh-testing = { path = "../../../third-party/nsh/crates/nsh-testing" }
-tempfile.workspace = true
 maka-agent-api.workspace = true
 maka-agent-facts.workspace = true
 maka-agent-native.workspace = true
@@ -83,7 +84,6 @@ maka-packages.workspace = true
 maka-web.workspace = true
 maka-web-api.workspace = true
 maka-remote-transport = { workspace = true, features = ["host", "relay-server"] }
-uuid.workspace = true
 maka-remote-pairing.workspace = true
 futures-util.workspace = true
 tokio-tungstenite.workspace = true

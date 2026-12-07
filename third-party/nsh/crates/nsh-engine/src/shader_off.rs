@@ -76,7 +76,8 @@ impl Renderer {
     }
 }
 
-/// How a call to [`ShaderView::set_size`] changed the view's geometry.
+/// How a call to [`ShaderView::update_size`] changed the view's geometry.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizeChange {
     /// Same size and scale as before.
@@ -126,13 +127,21 @@ impl ShaderView {
     pub fn start_transition_backwards(&mut self, _duration: Duration, _now: Instant) {}
 
     /// `false`: there is no transition.
+    #[doc(hidden)]
     pub fn has_transition(&self) -> bool {
         false
     }
 
     /// `false`: a transition ends at once.
+    #[doc(hidden)]
     pub fn is_transitioning(&self, _now: Instant) -> bool {
         false
+    }
+
+    /// `None`: there is no transition.
+    #[doc(hidden)]
+    pub fn transition_end(&self) -> Option<Instant> {
+        None
     }
 
     /// `false`: a transition ends at once.
@@ -141,6 +150,7 @@ impl ShaderView {
     }
 
     /// `false`: there is no transition to finish.
+    #[doc(hidden)]
     pub fn finish_transition(&mut self) -> bool {
         false
     }
@@ -166,6 +176,18 @@ impl ShaderView {
     /// Does nothing.
     pub fn set_size(&mut self, _size: Size<Points>, _scale: f32) -> SizeChange {
         SizeChange::Unchanged
+    }
+
+    /// Does nothing.
+    #[doc(hidden)]
+    pub fn update_size(&mut self, _size: Size<Points>, _scale: f32) -> SizeChange {
+        SizeChange::Unchanged
+    }
+
+    /// `false`: there are no frames.
+    #[doc(hidden)]
+    pub fn is_collapsed(&self) -> bool {
+        false
     }
 
     /// `false`: there are no frames.

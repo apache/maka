@@ -100,7 +100,9 @@ With `anchor`, NSH places it next to the anchor:
 - `offset` is the gap between the anchor and the overlay; `margin` the distance it keeps from the edges of the
   safe area, which it stays inside of: it slides along its side to fit. It is laid out within that room too, so
   content wider than it, such as a paragraph, wraps to fit, and its percentage sizes and insets (`w-full`,
-  `max-w-[50%]`) are against that room.
+  `max-w-[50%]`) are against that room. On the desktops the room is the screen the window is on, less the taskbar,
+  the menu bar or the Dock: an anchored overlay reaches past the window's edges, as the system's own menus do (see
+  the platform notes).
 
 An anchored overlay follows its anchor: when the anchor scrolls, moves or changes size, the overlay moves with it in
 the same frame NSH lays it out. `onPosition` tells where it went, so an arrow can point at the anchor or a long menu can
@@ -126,7 +128,8 @@ An overlay reports what usually closes a popup and leaves the decision to you:
 - `onPressOutside` fires when a finger or a mouse button goes down outside the overlay, its anchor and the overlays
   inside it. The press goes on to what is under it.
 - `onCancel` fires on Escape, the Android back button and VoiceOver's escape gesture on iOS, for the top overlay that listens to it only. It takes them
-  before the pages and `BackHandler`.
+  before the pages and `BackHandler`. A [Dialog](./dialog.md) opened above the overlay takes them first; the overlay
+  hears them again once no dialog is open above it.
 
 To block the screen behind a popup, put a second overlay under it with `class="inset-0"` and an `onPress` that closes
 both: that is how [Sheet](./sheet.md) and the phone presentation of [Popover](./popover.md) work.
@@ -139,7 +142,7 @@ both: that is how [Sheet](./sheet.md) and the phone presentation of [Popover](./
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | The side of the anchor it goes on. |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"center"` | How it lines up with the anchor along that side. |
 | `offset` | `.offset(px(..))` | `number` | `0` | The gap between the anchor and the overlay. |
-| `margin` | `.margin(px(..))` | `number` | `0` | The distance it keeps from the edges of the safe area. |
+| `margin` | `.margin(px(..))` | `number` | `0` | The distance it keeps from the edges of the safe area (on the desktops, of the screen's work area). |
 | `children` | `.child(..)` | `JSX.Element` | none | What it shows. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | Its look and, without an anchor, where it is. |
 
@@ -158,4 +161,18 @@ It also takes the [common props](./index.md#common-props) of a view.
 - Every platform shows an overlay as a native view of the window's (or the dialog's) root view, drawn and hit-tested
   as the views around it are: UIKit, Android views, AppKit, GTK, Win32, GPUI and the DOM.
 - An overlay inside a [Dialog](./dialog.md) shows in that dialog, above its content.
-- Overlays stay in their window: a menu that would reach past the window's edge slides back inside it.
+- On Windows, macOS and Linux, an anchored overlay of a window (a menu, a popover, a select's list, a tooltip)
+  shows in a popup window of its own over the window, so it reaches past the window's edges to the edges of the
+  screen, as the system's menus do. It keeps everything else of the window's: the window keeps the keyboard focus,
+  and presses, the wheel and the pointer's position are the window's at the same place. A press on the window's
+  title bar or in another app is outside it (`onPressOutside`). Its shadow and rounded corners show over what is
+  behind it, and presses on its shadow reach what is below.
+- On Linux the compositor places the popup, as it places the system's menus: NSH asks for the side and alignment
+  you gave, and the compositor flips or slides the popup to keep it on screen; `onPosition` reports where it went.
+  On an X11 desktop without a compositing manager, which cannot show a popup's see-through shadow, overlays stay
+  in their window.
+- An app embedded in another app's window shows its overlays past that window too
+  ([Windows](../docs/windows.md#embedding-in-a-win32-app), [macOS](../docs/macos.md#embedding-in-a-mac-app),
+  [Linux](../docs/linux.md#embedding-in-a-gtk-app)).
+- On the other platforms, overlays stay in their window: a menu that would reach past the window's edge slides back
+  inside it.

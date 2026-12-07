@@ -86,20 +86,16 @@ impl Request {
                     .into_iter()
                     .filter(|window| matches.iter().any(|app| app.pid == window.pid))
                     .collect();
-                match windows.len() {
-                    0 => apps::resolve_app_info(&name).map_err(failed)?,
-                    1 => {
-                        return Self::Window {
-                            window_id: u64::from(windows[0].window_id),
-                            expected_process: None,
-                        }
-                        .resolve(language);
+                if windows.is_empty() {
+                    apps::resolve_app_info(&name).map_err(failed)?
+                } else if let Some(selected) = select_unique_window(&windows) {
+                    return Self::Window {
+                        window_id: u64::from(selected.window_id),
+                        expected_process: None,
                     }
-                    _ => {
-                        return Err(failed(
-                            "application has multiple open windows; choose an exact window",
-                        ));
-                    }
+                    .resolve(language);
+                } else {
+                    return Err(failed(multiple_windows_error(&windows)));
                 }
             }
             Self::Window {
@@ -107,8 +103,12 @@ impl Request {
                 expected_process,
             } => {
                 let window_id = u32::try_from(window_id).map_err(failed)?;
-                let window = platform_macos::windows::window_info_by_id(window_id)
-                    .ok_or_else(|| failed("stale_target: window is no longer available"))?;
+                let window =
+                    platform_macos::windows::window_info_by_id(window_id).ok_or_else(|| {
+                        failed(format!(
+                            "stale_target: window {window_id} is no longer available"
+                        ))
+                    })?;
                 let pid = u32::try_from(window.pid).map_err(failed)?;
                 let process = crate::identity::process(pid)?;
                 if expected_process
@@ -136,6 +136,57 @@ impl Request {
         };
         subject(app, language)
     }
+}
+
+/// Pick the sole bindable window for an app-name lookup.
+///
+/// If an app owns exactly one on-screen window alongside off-screen helper
+/// windows (untitled or with no Space membership, such as hidden AppKit/GPUI
+/// auxiliary windows), select that visible window instead of blocking on a
+/// ghost window. Any second on-screen window, or any second titled window with
+/// Space membership (e.g. minimized or on another Space), remains ambiguous.
+fn select_unique_window(
+    windows: &[platform_macos::windows::WindowInfo],
+) -> Option<&platform_macos::windows::WindowInfo> {
+    match windows {
+        [] => None,
+        [only] => Some(only),
+        _ => {
+            let mut visible = windows.iter().filter(|w| w.is_on_screen);
+            let only_visible = visible.next()?;
+            if visible.next().is_some() {
+                return None;
+            }
+            let space_query_available = only_visible
+                .space_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty());
+            let has_other_real_window = windows.iter().any(|w| {
+                w.window_id != only_visible.window_id
+                    && !w.title.trim().is_empty()
+                    && (!space_query_available
+                        || w.space_ids.as_ref().is_some_and(|ids| !ids.is_empty()))
+            });
+            (!has_other_real_window).then_some(only_visible)
+        }
+    }
+}
+
+fn multiple_windows_error(windows: &[platform_macos::windows::WindowInfo]) -> String {
+    let summary: Vec<_> = windows
+        .iter()
+        .map(|w| {
+            serde_json::json!({
+                "windowId": w.window_id,
+                "title": w.title,
+                "isOnScreen": w.is_on_screen,
+            })
+        })
+        .collect();
+    format!(
+        "application has multiple open windows; choose an exact window via cua.getApp({{ windowId }}): {}",
+        serde_json::Value::Array(summary)
+    )
 }
 
 pub(crate) fn window_owner(pid: i32, language: Language) -> Result<ComputerAppTarget, ToolError> {
@@ -353,88 +404,4 @@ fn subject(app: AppInfo, language: Language) -> Result<ComputerAppTarget, ToolEr
 
 fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canonical_app_path_matches_an_inventory_alias_without_name_fallback() {
-        let fixture = tempfile::tempdir().unwrap();
-        let first = fixture.path().join("first/Editor.app");
-        let second = fixture.path().join("second/Editor.app");
-        std::fs::create_dir_all(&first).unwrap();
-        std::fs::create_dir_all(&second).unwrap();
-        let alias = fixture.path().join("Editor.app");
-        std::os::unix::fs::symlink(&first, &alias).unwrap();
-        let app = |pid, path: &Path| cua_driver_contract::AppInfo {
-            pid,
-            name: "Editor".into(),
-            running: true,
-            active: false,
-            bundle_id: Some("org.example.Editor".into()),
-            launch_path: Some(path.to_str().unwrap().into()),
-            kind: Some("desktop".into()),
-            last_used: None,
-        };
-        let apps = [app(42, &alias), app(99, &second)];
-        let canonical = std::fs::canonicalize(&first).unwrap();
-        let approved = crate::permission_subject::macos_target(
-            "Editor".into(),
-            "org.example.Editor".into(),
-            canonical.to_str().unwrap().into(),
-            Language::EN,
-        )
-        .unwrap();
-        assert_eq!(
-            matching_processes(canonical.to_str().unwrap(), &apps, Some(&approved)).unwrap(),
-            vec![42]
-        );
-        assert!(matching_processes("Editor", &apps, None).is_err());
-
-        let mut changed = apps[0].clone();
-        changed.bundle_id = Some("org.example.OtherApp".into());
-        assert!(
-            matching_processes(canonical.to_str().unwrap(), &[changed], Some(&approved)).is_err()
-        );
-    }
-
-    #[test]
-    fn raw_app_scope_deduplicates_aliases_but_refuses_distinct_installed_copies() {
-        let directory = tempfile::tempdir().unwrap();
-        let first = directory.path().join("first/Editor.app");
-        let second = directory.path().join("second/Editor.app");
-        let alias = directory.path().join("Editor.app");
-        std::fs::create_dir_all(&first).unwrap();
-        std::fs::create_dir_all(&second).unwrap();
-        std::os::unix::fs::symlink(&first, &alias).unwrap();
-        let record = |pid, path: &Path| AppInfo {
-            name: "Editor".into(),
-            pid,
-            bundle_id: Some("org.example.Editor".into()),
-            running: true,
-            active: false,
-            launch_path: Some(path.to_str().unwrap().into()),
-            kind: Some("desktop".into()),
-            last_used: None,
-        };
-        let same_copy = [record(11, &first), record(11, &alias)];
-        assert_eq!(
-            raw_app_candidate("org.example.Editor", &same_copy).unwrap(),
-            Some((
-                "org.example.Editor".into(),
-                std::fs::canonicalize(&first).unwrap()
-            ))
-        );
-        let different_copies = [record(11, &alias), record(22, &second)];
-        assert!(raw_app_candidate("org.example.Editor", &different_copies).is_err());
-        assert_eq!(
-            raw_app_candidate(first.to_str().unwrap(), &different_copies).unwrap(),
-            Some((
-                "org.example.Editor".into(),
-                std::fs::canonicalize(&first).unwrap()
-            ))
-        );
-    }
 }

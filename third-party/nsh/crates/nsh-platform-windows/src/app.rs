@@ -116,6 +116,23 @@ pub enum AppSource {
     DevServer(String),
 }
 
+/// Observes the modifiers of one named app window. Losing the keyboard clears them.
+#[derive(Clone)]
+pub struct WindowModifiers {
+    /// The declarative window id.
+    pub id: String,
+    /// Runs on the UI thread, without consuming the key.
+    pub changed: Arc<dyn Fn(nsh_core::keymap::Modifiers) + Send + Sync>,
+}
+
+impl std::fmt::Debug for WindowModifiers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowModifiers")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Options of an [`AppView`] and [`run_app`].
 #[derive(Debug, Clone)]
 pub struct AppOptions {
@@ -157,6 +174,8 @@ pub struct AppOptions {
     /// The native components apps can use (`nsh/native`); shared by the
     /// views made with these options. See [`AppView::register_component`].
     pub components: crate::native::Components,
+    /// The embedding app's optional window-local modifier observer.
+    pub window_modifiers: Option<WindowModifiers>,
     /// The app's appearance until it sets one (`nsh.json` `"appearance"`,
     /// which the bundle sets again when it starts): known before the
     /// first frame, the window opens in it rather than flashing the
@@ -240,6 +259,7 @@ impl Default for AppOptions {
             transparent: false,
             skip_taskbar: false,
             components: Default::default(),
+            window_modifiers: None,
             appearance: Appearance::System,
             limits: Limits::default(),
             data_dir: None,
@@ -287,9 +307,6 @@ pub struct AppView {
     surface: Rc<Surface>,
     hwnd: HWND,
     options: RefCell<AppOptions>,
-    /// The view is [`run_app`]'s: the standalone app's, not one embedded in
-    /// another app.
-    standalone: Cell<bool>,
     #[cfg(feature = "dev")]
     pub(crate) dev: RefCell<Option<crate::dev::DevSession>>,
 }
@@ -321,6 +338,9 @@ impl AppView {
         }
         register_app_components(&options.components);
         surface.native.set_components(options.components.clone());
+        if let Some(observer) = options.window_modifiers.clone() {
+            let _ = surface.window_modifiers.set(observer);
+        }
         surface.native.set_app_id(&options.app_id);
         let transparent = options.transparent && parent.is_none();
         let composed = (composed || transparent) && parent.is_none();
@@ -347,7 +367,6 @@ impl AppView {
             surface,
             hwnd,
             options: RefCell::new(options),
-            standalone: Cell::new(false),
             #[cfg(feature = "dev")]
             dev: RefCell::new(None),
         });
@@ -417,10 +436,11 @@ impl AppView {
                         }
                     }
                     (None, None) => {
-                        if let Some(content) = content
-                            && content_size(hwnd) != Some(content)
-                        {
-                            crate::window_state::size_content(hwnd, content);
+                        if let Some(content) = content {
+                            if content_size(hwnd) != Some(content) {
+                                crate::window_state::size_content(hwnd, content);
+                            }
+                            crate::window_state::open_in_work_area(hwnd, content);
                         }
                     }
                 }
@@ -490,7 +510,7 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: Default::default(),
+            context: self.root_context(),
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -500,7 +520,7 @@ impl AppView {
             login_item: self.login_item(&options),
         };
         crate::image::set_asset_base(&self.surface, options.asset_base.clone());
-        if !self.standalone.get() {
+        if !self.surface.standalone.get() {
             config.context = config.context.with(nsh_engine::EmbeddedHost);
         }
         self.surface
@@ -511,7 +531,7 @@ impl AppView {
 
     /// Loads an embedding application's engine configuration.
     pub fn load_with_config(&self, mut config: EngineConfig) {
-        if !self.standalone.get() {
+        if !self.surface.standalone.get() {
             config.context = config.context.with(nsh_engine::EmbeddedHost);
         }
         let access = match &config.app {
@@ -521,6 +541,20 @@ impl AppView {
         self.surface.native.set_access(Arc::new(access));
         self.surface.start(config);
     }
+
+    /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
+    /// as it does a Rust app and as on macOS, rather than in an implicit
+    /// `main` window of its own (#4143). The app's `<Window>`s still open
+    /// windows.
+    fn root_context(&self) -> nsh_core::element::EngineContext {
+        let context = nsh_core::element::EngineContext::default();
+        #[cfg(feature = "js")]
+        if !self.surface.standalone.get() {
+            return nsh_engine::with_inline_root(context);
+        }
+        context
+    }
+
     /// The login item of the app this view runs: the standalone app's alone
     /// ([`run_app`]'s view, not one embedded in another app, also while the
     /// standalone app runs on this thread), when its runner says.
@@ -528,7 +562,7 @@ impl AppView {
         &self,
         options: &AppOptions,
     ) -> Option<Arc<dyn nsh_core::desktop::LoginItemBackend>> {
-        (options.login_item && self.standalone.get()).then(|| {
+        (options.login_item && self.surface.standalone.get()).then(|| {
             Arc::new(crate::login_item::LoginItem::new(&options.app_id))
                 as Arc<dyn nsh_core::desktop::LoginItemBackend>
         })
@@ -567,6 +601,17 @@ impl AppView {
     pub fn set_font_scale(&self, scale: Option<f32>) {
         let mut host = self.surface.host_environment.get();
         host.font_scale = scale;
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// The embedding app's text weight offset (-200..=200; 0 is the default):
+    /// every text and input is laid out again with each span's weight shifted
+    /// and clamped to 100..=900, at once and for every app loaded later.
+    /// `None` resets to the default (0).
+    pub fn set_font_weight_offset(&self, offset: Option<i16>) {
+        let mut host = self.surface.host_environment.get();
+        host.font_weight_offset = offset;
         self.surface.host_environment.set(host);
         crate::system::host_environment_changed(&self.surface);
     }
@@ -611,8 +656,6 @@ fn initial_environment() -> Environment {
         color_scheme: ColorScheme::Light,
         os: Os::Windows,
         idiom: Idiom::Desktop,
-        native_focus_scopes: true,
-        fallback_key_bindings: true,
         // `SetClipboardData` says whether it took the write.
         clipboard_write_result: true,
         canvas_render: true,
@@ -622,6 +665,8 @@ fn initial_environment() -> Environment {
         // WebView2, in builds with it.
         web_views: cfg!(feature = "webview"),
         webview_requests: cfg!(feature = "webview"),
+        web_input: cfg!(feature = "webview"),
+        web_evaluate: cfg!(feature = "webview"),
         // wgpu, in builds with it, until it finds no GPU.
         shaders: nsh_engine::shader::LINKED,
         ..Environment::default()
@@ -641,6 +686,10 @@ fn initial_environment() -> Environment {
 /// would run inside `ExitProcess`, after the graphics DLLs and their driver
 /// threads are gone, and the process would end with a stray exit code.
 pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::ExitCode {
+    if unregistering(std::env::args_os().skip(1)) {
+        crate::notifications::unregister(&options.app_id);
+        return std::process::ExitCode::SUCCESS;
+    }
     wait_for_replaced_process();
     options.notifications = true;
     run(Start::Source(source), options, None)
@@ -731,6 +780,14 @@ fn run(
         .recv()
         .is_ok_and(|code| code == std::process::ExitCode::SUCCESS);
     std::process::exit(if succeeded { 0 } else { 1 })
+}
+
+/// Whether the app was started with
+/// [`UNREGISTER_ARG`](nsh_core::notifications::windows_registry::UNREGISTER_ARG),
+/// which an installer passes from its uninstall step: the app then removes
+/// its notification registration and exits without opening a window.
+fn unregistering(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.any(|arg| arg == nsh_core::notifications::windows_registry::UNREGISTER_ARG)
 }
 
 thread_local! {
@@ -855,7 +912,7 @@ fn run_on_this_thread(
             return std::process::ExitCode::FAILURE;
         }
     };
-    view.standalone.set(true);
+    view.surface.standalone.set(true);
     crate::linking::launch(view.surface());
     *view.surface.on_activation.borrow_mut() = on_active;
     RUNNING_VIEW.with(|running| *running.borrow_mut() = Rc::downgrade(&view));
@@ -1042,7 +1099,7 @@ mod tests {
         assert!(embedded.login_item(&options).is_none());
         // `run_app`'s own view, when its runner turns it on.
         let standalone = AppView::new(None, options.clone()).unwrap();
-        standalone.standalone.set(true);
+        standalone.surface.standalone.set(true);
         assert!(standalone.login_item(&options).is_some());
         assert!(standalone.login_item(&AppOptions::default()).is_none());
         STANDALONE.set(false);
@@ -1200,5 +1257,22 @@ mod tests {
         assert!(crate::window::shell(view.hwnd()).unwrap().attrs().taskbar);
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(view.hwnd()) };
+    }
+
+    #[test]
+    fn the_unregister_argument_is_recognised_anywhere() {
+        let args = |list: &[&str]| {
+            list.iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        assert!(unregistering(args(&["--nsh-unregister"]).into_iter()));
+        assert!(unregistering(
+            args(&["--x", "--nsh-unregister"]).into_iter()
+        ));
+        assert!(!unregistering(args(&[]).into_iter()));
+        assert!(!unregistering(
+            args(&["-ToastActivated", "--nsh-unregister=1"]).into_iter()
+        ));
     }
 }

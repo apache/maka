@@ -381,9 +381,11 @@ pub(super) enum Follow {
 const PIN_SLACK: f32 = 2.0;
 
 /// A sticky cell's range of travel, as scroll offsets along the main axis:
-/// from `start` it moves with the scroll offset, as far as `end` (by
-/// `clamp(offset - start, 0, end - start)` from where the cell is laid out;
-/// without a sticky offset, `start` is that position).
+/// from `start` it moves with the scroll offset, as far as `end`. From where
+/// the cell is laid out it moves `offset - start`, clamped between 0 and
+/// `end - start`; a `bottom` / `right` inset's range runs backwards, so it
+/// is clamped between `end - start` and 0. Without a sticky offset, `start`
+/// is that position.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct StickyRange {
     pub(super) cell: u32,
@@ -732,8 +734,23 @@ impl ListState {
             return;
         }
         self.items_changed = true;
-        // The visible content keeps its place instead.
-        if !matches!(self.pin, Some(Pin::Reading { .. })) {
+        // Preserve a reading anchor, or an active scroll-to-end pin on a list
+        // that follows its end: live streams append rows while initial scrollToEnd
+        // measurements are still settling.
+        let keep_end_pin = self.follow_end.is_some()
+            && matches!(
+                self.pin,
+                Some(
+                    Pin::Following {
+                        target: PinTarget::End,
+                        ..
+                    } | Pin::WaitingForIdle {
+                        target: PinTarget::End,
+                        ..
+                    }
+                )
+            );
+        if !keep_end_pin && !matches!(self.pin, Some(Pin::Reading { .. })) {
             self.pin = None;
         }
         self.parent_offsets_changed |= self.parent;
@@ -785,7 +802,22 @@ impl ListState {
             return;
         }
         self.items_changed = true;
-        self.pin = None;
+        let keep_end_pin = self.follow_end.is_some()
+            && matches!(
+                self.pin,
+                Some(
+                    Pin::Following {
+                        target: PinTarget::End,
+                        ..
+                    } | Pin::WaitingForIdle {
+                        target: PinTarget::End,
+                        ..
+                    }
+                )
+            );
+        if !keep_end_pin {
+            self.pin = None;
+        }
         let anchor = self.visible_anchor().and_then(|(cut, _)| {
             let (first, _) = self.reading_anchor()?;
             let top = self.natural_offset();
@@ -1059,14 +1091,20 @@ impl ListState {
     /// down is still above it. An inverted list's `content_len` already
     /// holds what this layout changed (a page spliced at its end, rows
     /// measured above the viewport) before `anchor_end` moves the offset to
-    /// match, so it counts from the end it last anchored to.
+    /// match, so it counts from the end it last anchored to. Content that
+    /// shrank under the offset ends the viewport at its new end, where the
+    /// scroll view clamps it (#3925).
     fn measuring_natural_offset(&self) -> f32 {
         if self.inverted && !self.anchored_end.is_nan() {
             self.anchored_end - self.offset - self.measured_scroll
         } else if self.inverted {
             self.natural_offset()
-        } else {
+        } else if self.parent {
             self.natural_offset() + self.measured_scroll
+        } else {
+            // Past the end the content now has (it shrank under the
+            // offset), the scroll view clamps: the viewport starts there.
+            (self.offset + self.measured_scroll).min(self.own_end()) - self.leading()
         }
     }
 
@@ -2981,6 +3019,26 @@ mod tests {
         }
     }
 
+    /// Content that shrank under the offset (a footer giving way to a new
+    /// row) ends the viewport where the scroll view clamps it: a new row
+    /// below that end is not above the viewport and does not anchor
+    /// (#3925).
+    #[test]
+    fn row_below_the_end_of_shrunk_content_does_not_anchor() {
+        let mut l = list(1, 50.0, 145.0);
+        l.add_slot_cell(CellSlot::Footer, 8);
+        l.measured_extra(ExtraKind::Footer, 235.0);
+        assert_eq!(l.measured(0, 60.0), 0.0);
+        l.offset = 150.0;
+        l.set_count(2);
+        // The footer shrinks, then the new row is measured: the content
+        // ends at 60 + 129 + 40 = 229, so the list can reach 84, above
+        // the new row's start.
+        assert_eq!(l.measured_extra(ExtraKind::Footer, 40.0), 0.0);
+        assert_eq!(l.measured(1, 129.0), 0.0);
+        assert_eq!(l.blocks().total, 229.0);
+    }
+
     #[test]
     fn measurements_shift_offsets_and_anchor_above_viewport() {
         let mut l = list(100, 50.0, 400.0);
@@ -4317,10 +4375,21 @@ mod tests {
         // The user scrolls away: the pin ends.
         l.reported(4000.0, 2);
         assert!(!l.pinned());
-        // Splices end it too.
+        // Splices end it too when the list is not following its end.
         l.pin(Some(PinTarget::End), 4650.0, false, false);
         l.splice(0, 1, 0);
         assert!(!l.pinned());
+
+        // When autoscroll-to-bottom is active, live tail splices keep an
+        // in-flight scrollToEnd pin alive until visible rows finish measuring.
+        let mut live = list(20, 50.0, 400.0);
+        live.follow_end = Some(24.0);
+        live.pin(Some(PinTarget::End), 600.0, false, false);
+        live.splice(20, 0, 2);
+        assert!(live.pinned());
+        live.measured(21, 90.0);
+        assert!(matches!(live.follow_pin(0.0), Follow::By(d) if d > 0.0));
+        assert_eq!(live.offset, live.own_end());
 
         // Forwarded relative correction shifts a running native animation's
         // destination too; the owner must not retarget that same change.

@@ -29,7 +29,6 @@ import {
   type JSX,
   type Signal,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { QuickEntry } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { tr } from './locale';
@@ -45,7 +44,17 @@ import { SettingsButton, SettingsInlineInput, SettingsRow, SettingsSection } fro
 import { SettingsAnchor } from './SettingsAnchor';
 import { createSettingsList } from './settingsList';
 import type { InputRef } from 'nsh';
-import { C, lineWidth, radius } from './ui';
+import {
+  Button,
+  C,
+  lineWidth,
+  PILL,
+  radius,
+  selectedRowStyle,
+  stateLayer,
+  fontSizes,
+  fontWeights,
+} from './ui';
 
 const KEY = 'maka.quick-launcher.commands';
 const LAUNCHER_KEY = 'maka.quick-launcher.shortcut';
@@ -165,19 +174,23 @@ function ShortcutRecorder(props: {
         style={{
           minWidth: 120,
           height: 28,
-          paddingHorizontal: 10,
-          borderRadius: radius(6),
+          paddingHorizontal: 12,
+          borderRadius: radius(PILL),
           borderWidth: lineWidth(),
           borderColor: props.recording ? C.accent : C.line,
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        hoverStyle={{ backgroundColor: C.cardRaised }}
+        selectedStyle={selectedRowStyle()}
       >
         <Text
           style={{
-            fontSize: 13,
+            fontSize: fontSizes.secondary,
             lineHeight: 18,
+            fontWeight:
+              props.recording || props.shortcut === undefined
+                ? fontWeights.regular
+                : fontWeights.medium,
             color: props.recording || props.shortcut === undefined ? C.muted : C.text,
           }}
         >
@@ -210,6 +223,11 @@ function CommandRow(props: {
 }) {
   const { item, commands } = props;
   let aliasInput: InputRef | undefined;
+  const aliasFocused = signal(false);
+  effect(() => {
+    if (aliasFocused())
+      return keymap.bind('escape', () => props.list.focus(item.key), { when: 'always' });
+  });
   const alias = signal(commands.choice(item.key)?.alias ?? '');
   const problem = signal<string | null>(null);
   const holder = (taken: (choice: CommandChoice | undefined) => boolean) =>
@@ -247,7 +265,9 @@ function CommandRow(props: {
         focusable
         ref={(node) => props.list.row(item.key, node, () => aliasInput?.focus())}
         onFocus={() => props.list.select(item.key)}
-        style={{ backgroundColor: props.list.active() === item.key ? C.raised : undefined }}
+        style={{
+          backgroundColor: props.list.active() === item.key ? stateLayer('selected') : undefined,
+        }}
       >
         <SettingsRow
           label={item.entry.title}
@@ -257,13 +277,9 @@ function CommandRow(props: {
               <SettingsInlineInput
                 ref={(node) => {
                   aliasInput = node;
-                  cleanup(
-                    keymap.bind('escape', () => props.list.focus(item.key), {
-                      within: node,
-                      when: 'always',
-                    }),
-                  );
                 }}
+                onFocus={() => aliasFocused.set(true)}
+                onBlur={() => aliasFocused.set(false)}
                 label={tr('Alias')}
                 // The first keyword is the built-in alias, until the user gives their own.
                 placeholder={item.entry.keywords[0]}
@@ -300,7 +316,7 @@ export function CommandSettings(props: {
     () => !props.recording(),
   );
   return (
-    <View ref={list.root} focusable>
+    <View ref={list.root} {...list.focusProps} focusable>
       <SettingsSection
         title={tr('Commands')}
         note={tr(

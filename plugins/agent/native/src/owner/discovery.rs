@@ -36,6 +36,7 @@ use maka_scheduler::{
     plan::Fire,
     task::{Outcome, Run},
 };
+use maka_tool_catalog::input::ToolRequest;
 use std::sync::Weak;
 pub(super) const COMPLETE: &str = "DiscoveryComplete";
 pub(super) const MEMORY: &str = "DiscoveryMemory";
@@ -175,6 +176,18 @@ fn investigation_prompt(
     prompt
 }
 
+/// Calls that do not investigate, so they are not evidence for a result.
+const NOT_EVIDENCE: &[&str] = &[
+    COMPLETE,
+    super::compaction::TOOL,
+    "AskUserQuestion",
+    maka_tools::availability::SEARCH,
+    "exec",
+    "wait",
+    "todo_read",
+    "todo_write",
+];
+
 fn report_message(
     language: Language,
     title: &str,
@@ -286,8 +299,8 @@ impl scheduler::Scheduler {
         ToolRegistration {
             definition: ToolDefinition {
                 provider: None, name: COMPLETE.into(),
-                description: "Finish this investigation. Both no_report and report accept optional notes, an array of {text, references} objects with concise new observations and source references. Use report for findings worth notifying the user about. This stores the result and ends the Turn.".into(),
-                input_schema: serde_json::to_value(schemars::schema_for!(Report)).expect("discovery schema"),
+                description: "Finish this investigation. Both no_report and report accept optional notes, an array of {text, references} objects with concise new observations and source references. Use report for findings worth notifying the user about. This stores the result and ends the Turn. It is not a first step or a placeholder: when you have other tools, call it alone after they have returned what you need.".into(),
+                input_schema: serde_json::to_value(schemars::schema_for!(ToolRequest<Report>)).expect("discovery schema"),
                 output_schema: None, freeform: None,
             },
             nesting: ToolNesting::DirectOnly,
@@ -307,10 +320,11 @@ impl scheduler::Scheduler {
             if cancellation.is_cancelled() {
                 return Err(ToolRejection::Cancelled);
             }
-            let report: Report =
-                serde_json::from_value(input).map_err(|e| ToolRejection::InvalidInput {
+            let report = serde_json::from_value::<ToolRequest<Report>>(input)
+                .map_err(|e| ToolRejection::InvalidInput {
                     message: e.to_string(),
-                })?;
+                })?
+                .request;
             let (text, notes) = match &report {
                 Report::NoReport { note, notes } => (note, notes),
                 Report::Report { text, notes } => (text, notes),
@@ -342,6 +356,38 @@ impl scheduler::Scheduler {
 }
 
 impl Owner {
+    /// A worker that can investigate must get a tool result before it submits one.
+    pub(super) async fn require_discovery_evidence(
+        &self,
+        catalog: &maka_tools::ToolCatalog,
+        context: &ToolCallContext,
+    ) -> Result<(), ToolRejection> {
+        if catalog
+            .definitions()
+            .all(|tool| NOT_EVIDENCE.contains(&tool.name.as_str()))
+        {
+            return Ok(());
+        }
+        let attempt = match &context.call.origin {
+            maka_agent_facts::tool_call::ToolOrigin::Provider { link } => Some(link.attempt),
+            _ => None,
+        };
+        let returned = self
+            .durable
+            .run_tool_returned(context.execution.run_id, attempt, NOT_EVIDENCE)
+            .await
+            .map_err(|error| ToolRejection::PreparationFailed {
+                message: error.to_string(),
+            })?;
+        if returned {
+            return Ok(());
+        }
+        Err(ToolRejection::PolicyDenied {
+            message: format!(
+                "{COMPLETE} submits the result and ends the investigation, but no investigation tool has returned anything to you in this run yet. It is not a first step or a placeholder. Investigate with your other tools first (inside exec when they are not offered as separate functions), then call {COMPLETE} alone in a later step."
+            ),
+        })
+    }
     pub(super) async fn restore_discovery(&self) -> Result<(), String> {
         let (revision, job) = self.scheduler.investigation().await?;
         let Some(mut job) = job else {
@@ -947,7 +993,7 @@ impl Owner {
                             job.approval.thinking_level,
                         )),
                         compaction_prompt: None,
-                        applied_preset: None,
+                        applied_role: None,
                         collaboration_mode: CollaborationMode::Agent,
                         tools: Some(allowed_tools.clone()),
                         title: fire.title.clone(),
@@ -964,6 +1010,7 @@ impl Owner {
                         } else {
                             permissions()
                         },
+                        native_access_before_external: None,
                         boundary_revision: 0,
                     },
                     fire.scheduled_at as u64,

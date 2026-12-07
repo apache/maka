@@ -84,7 +84,6 @@ const distributionInputs = [
   'scripts/rust/compat-capsule.mjs',
   'scripts/rust/migration-lock.mjs',
   'scripts/rust/migrations.lock.json',
-  'scripts/install-nightly.sh',
 ];
 const bundledSkillInputs = [
   'skills/maka-generative-ui',
@@ -143,6 +142,7 @@ export const suites = {
         inputs: sharedProductContractInputs,
         packages: [
           ...productConsumers,
+          'maka-server-web',
           'maka-i18n',
           'maka-agent-facts',
           'maka-computer-use',
@@ -151,7 +151,8 @@ export const suites = {
           'maka-skills-native',
         ],
       },
-      { inputs: uiProductInputs, packages: productConsumers },
+      { inputs: uiProductInputs, packages: [...productConsumers, 'maka-server-web'] },
+      { inputs: ['products/maka/web-nsh'], packages: ['maka-server-web', 'maka-cli'] },
       {
         inputs: [
           'packages/plugin-sdk',
@@ -221,6 +222,9 @@ export const suites = {
       'products/maka/ios-shell/app',
       'products/maka/ios-shell/locales',
       'products/maka/terminal-shell/tests/real_host',
+      'products/maka/web',
+      'products/maka/web-nsh',
+      'scripts/ui-button-imports.mjs',
       'skills/maka-plugin-authoring/assets',
     ],
   },
@@ -362,10 +366,22 @@ export const suites = {
   },
   'macos-desktop': {
     workspace: 'root',
-    packages: ['maka-desktop-shell'],
-    cargoArgs: ['--locked', '-p', 'maka-desktop-shell'],
-    targetArgs: ['--bin', 'maka-desktop-shell', '--test', 'open_directly'],
-    filter: 'package(=maka-desktop-shell)',
+    packages: ['maka-desktop-shell', 'maka-workbench'],
+    cargoArgs: [
+      '--locked',
+      '-p',
+      'maka-desktop-shell',
+      '-p',
+      'maka-workbench',
+      '--lib',
+      '--bin',
+      'maka-desktop-shell',
+      '--test',
+      'open_directly',
+    ],
+    targetArgs: ['--lib', '--bin', 'maka-desktop-shell', '--test', 'open_directly'],
+    filter:
+      'package(=maka-desktop-shell) | (package(=maka-workbench) & test(~bindings::app_icons::tests::))',
     extraInputs: [...productInputs, 'products/maka/cli/src/application/command_line.rs'],
   },
   'windows-desktop': {
@@ -398,7 +414,7 @@ export const suites = {
     ],
     filter:
       '(binary_id(=maka-cli::bin/maka) & test(=windows::tests::desktop_releases_only_its_private_console)) | ' +
-      'package(=maka-desktop-shell) | (package(=maka-workbench) & (test(=bindings::quick_tools::windows_history::tests::isolated_windows_history_round_trip) | test(~bindings::quick_tools::start_menu::tests::)))',
+      'package(=maka-desktop-shell) | (package(=maka-workbench) & (test(~bindings::app_icons::tests::) | test(~bindings::file_search::tests::) | test(=bindings::quick_tools::windows_history::tests::isolated_windows_history_round_trip) | test(~bindings::quick_tools::start_menu::tests::)))',
     extraInputs: productInputs,
   },
   'windows-skills': {
@@ -433,11 +449,11 @@ export const suites = {
   'macos-host': {
     workspace: 'root',
     packages: ['maka-cli', 'maka-host-shell'],
-    cargoArgs: ['--locked', '-p', 'maka-cli', '--bin', 'maka', '--test', 'integration'],
-    targetArgs: ['--bin', 'maka', '--test', 'integration'],
+    cargoArgs: ['--locked', '-p', 'maka-cli', '--bin', 'maka', '--test', 'blackbox'],
+    targetArgs: ['--bin', 'maka', '--test', 'blackbox'],
     filter:
       '(binary_id(=maka-cli::bin/maka) & test(deployment::host_identity::tests::)) | ' +
-      '(binary_id(=maka-cli::integration) & (test(terminal_shell::) | test(remote_transport::)))',
+      '(binary_id(=maka-cli::blackbox) & (test(terminal_shell::) | test(remote_transport::)))',
     extraInputs: [
       ...distributionInputs,
       'scripts/rust/build-cli.mjs',
@@ -449,16 +465,15 @@ export const suites = {
   'agent-execution': {
     workspace: 'root',
     packages: ['maka-cli'],
-    cargoArgs: ['--locked', '-p', 'maka-cli', '--test', 'external_jobs'],
-    targetArgs: ['--test', 'external_jobs'],
-    filter: 'binary_id(=maka-cli::external_jobs)',
+    cargoArgs: ['--locked', '-p', 'maka-cli', '--test', 'blackbox'],
+    targetArgs: ['--test', 'blackbox'],
+    filter: '(binary_id(=maka-cli::blackbox) & test(external_jobs::))',
     extraInputs: [...nonWorkbenchProductInputs, ...skillInputs, externalCodexFixture],
   },
   'windows-shell': {
     workspace: 'root',
     packages: [
       'maka-cli',
-      'maka-agent-native',
       'maka-process',
       'maka-processes-native',
       'maka-settings-native',
@@ -472,8 +487,6 @@ export const suites = {
       '-p',
       'maka-cli',
       '-p',
-      'maka-agent-native',
-      '-p',
       'maka-processes-native',
       '-p',
       'maka-process',
@@ -488,10 +501,9 @@ export const suites = {
       '-p',
       'maka-fs-tools',
     ],
-    targetArgs: ['--lib', '--test', 'integration'],
+    targetArgs: ['--lib', '--test', 'blackbox', '--test', 'integration'],
     filter: [
-      '(binary_id(=maka-cli::integration) & test(sandbox::isolated::))',
-      '(package(=maka-agent-native) & test(transcript_uses_the_windows_launch_directory_spelling))',
+      '(binary_id(=maka-cli::blackbox) & test(sandbox::isolated::))',
       '(package(=maka-process) & test(drained_job_with_failed_cleanup_keeps_local_resources_open))',
       '(package(=maka-processes-native) & test(managed_worktree_shell_keeps_writes_inside_its_workspace))',
       '(package(=maka-sandbox) & kind(lib) & (test(resolved_path_projection) | test(target_identity_survives_rename_and_does_not_adopt_a_replacement_or_deleted_id)))',
@@ -589,6 +601,8 @@ export const workers = [
       'maka-computer-use',
       '-p',
       'maka-python-runtime',
+      '-p',
+      'maka-workbench',
       '--features',
       'maka-cli/desktop-tests',
     ],
@@ -617,8 +631,6 @@ export const workers = [
       'maka-processes-native',
       '-p',
       'maka-cli',
-      '-p',
-      'maka-agent-native',
       '-p',
       'maka-desktop-shell',
       '-p',

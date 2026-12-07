@@ -46,5 +46,54 @@
       "weekdaysShort": ["zo", "ma", "di", "wo", "do", "vr", "za"]
     },
     "cjk": false
+  },
+  "lists": {
+    "conjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} en {1}", "pair": "{0} en {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} & {1}", "pair": "{0} & {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"}
+    },
+    "disjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} of {1}", "pair": "{0} of {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} of {1}", "pair": "{0} of {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} of {1}", "pair": "{0} of {1}"}
+    },
+    "unit": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} en {1}", "pair": "{0} en {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"}
+    }
+  },
+  "relative": {
+    "long": {
+      "second": {"past": {"one": "{0} seconde geleden", "other": "{0} seconden geleden"}, "future": {"one": "over {0} seconde", "other": "over {0} seconden"}, "relative": {"0": "nu"}},
+      "minute": {"past": {"one": "{0} minuut geleden", "other": "{0} minuten geleden"}, "future": {"one": "over {0} minuut", "other": "over {0} minuten"}, "relative": {"0": "binnen een minuut"}},
+      "hour": {"past": {"other": "{0} uur geleden"}, "future": {"other": "over {0} uur"}, "relative": {"0": "binnen een uur"}},
+      "day": {"past": {"one": "{0} dag geleden", "other": "{0} dagen geleden"}, "future": {"one": "over {0} dag", "other": "over {0} dagen"}, "relative": {"0": "vandaag", "1": "morgen", "2": "overmorgen", "-2": "eergisteren", "-1": "gisteren"}},
+      "week": {"past": {"one": "{0} week geleden", "other": "{0} weken geleden"}, "future": {"one": "over {0} week", "other": "over {0} weken"}, "relative": {"0": "deze week", "1": "volgende week", "-1": "vorige week"}},
+      "month": {"past": {"one": "{0} maand geleden", "other": "{0} maanden geleden"}, "future": {"one": "over {0} maand", "other": "over {0} maanden"}, "relative": {"0": "deze maand", "1": "volgende maand", "-1": "vorige maand"}},
+      "quarter": {"past": {"one": "{0} kwartaal geleden", "other": "{0} kwartalen geleden"}, "future": {"one": "over {0} kwartaal", "other": "over {0} kwartalen"}, "relative": {"0": "dit kwartaal", "1": "volgend kwartaal", "-1": "vorig kwartaal"}},
+      "year": {"past": {"other": "{0} jaar geleden"}, "future": {"other": "over {0} jaar"}, "relative": {"0": "dit jaar", "1": "volgend jaar", "-1": "vorig jaar"}}
+    },
+    "short": {
+      "second": {"past": {"other": "{0} sec. geleden"}, "future": {"other": "over {0} sec."}, "relative": {"0": "nu"}},
+      "minute": {"past": {"other": "{0} min. geleden"}, "future": {"other": "over {0} min."}, "relative": {"0": "binnen een minuut"}},
+      "hour": {"past": {"other": "{0} uur geleden"}, "future": {"other": "over {0} uur"}, "relative": {"0": "binnen een uur"}},
+      "day": {"past": {"one": "{0} dag geleden", "other": "{0} dgn geleden"}, "future": {"one": "over {0} dag", "other": "over {0} dgn"}, "relative": {"0": "vandaag", "1": "morgen", "2": "overmorgen", "-2": "eergisteren", "-1": "gisteren"}},
+      "week": {"past": {"one": "{0} week geleden", "other": "{0} weken geleden"}, "future": {"one": "over {0} week", "other": "over {0} weken"}, "relative": {"0": "deze week", "1": "volgende week", "-1": "vorige week"}},
+      "month": {"past": {"one": "{0} maand geleden", "other": "{0} maanden geleden"}, "future": {"one": "over {0} maand", "other": "over {0} maanden"}, "relative": {"0": "deze maand", "1": "volgende maand", "-1": "vorige maand"}},
+      "quarter": {"past": {"other": "{0} kwart. geleden"}, "future": {"other": "over {0} kwart."}, "relative": {"0": "dit kwartaal", "1": "volgend kwartaal", "-1": "vorig kwartaal"}},
+      "year": {"past": {"other": "{0} jaar geleden"}, "future": {"other": "over {0} jaar"}, "relative": {"0": "dit jaar", "1": "volgend jaar", "-1": "vorig jaar"}}
+    },
+    "narrow": {
+      "second": {"past": {"other": "{0} s geleden"}, "future": {"other": "over {0} s"}, "relative": {"0": "nu"}},
+      "minute": {"past": {"other": "{0} min. geleden"}, "future": {"other": "over {0} min."}, "relative": {"0": "binnen een minuut"}},
+      "hour": {"past": {"other": "{0} uur geleden"}, "future": {"other": "over {0} uur"}, "relative": {"0": "binnen een uur"}},
+      "day": {"past": {"one": "{0} dag geleden", "other": "{0} dgn geleden"}, "future": {"one": "over {0} dag", "other": "over {0} dgn"}, "relative": {"0": "vandaag", "1": "morgen", "2": "overmorgen", "-2": "eergisteren", "-1": "gisteren"}},
+      "week": {"past": {"one": "{0} week geleden", "other": "{0} weken geleden"}, "future": {"one": "over {0} week", "other": "over {0} weken"}, "relative": {"0": "deze week", "1": "volgende week", "-1": "vorige week"}},
+      "month": {"past": {"one": "{0} maand geleden", "other": "{0} maanden geleden"}, "future": {"one": "over {0} maand", "other": "over {0} maanden"}, "relative": {"0": "deze maand", "1": "volgende maand", "-1": "vorige maand"}},
+      "quarter": {"past": {"other": "{0} kw. geleden"}, "future": {"other": "over {0} kw."}, "relative": {"0": "dit kwartaal", "1": "volgend kwartaal", "-1": "vorig kwartaal"}},
+      "year": {"past": {"other": "{0} jaar geleden"}, "future": {"other": "over {0} jaar"}, "relative": {"0": "dit jaar", "1": "volgend jaar", "-1": "vorig jaar"}}
+    }
   }
 }

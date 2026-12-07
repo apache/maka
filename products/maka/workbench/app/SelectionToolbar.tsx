@@ -18,11 +18,20 @@
  */
 
 import { Overlay, platform, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
-import { C, captionTextStyle, floatingStyle, quietFocusStyle, quietHoverStyle, radius } from './ui';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  floatingStyle,
+  PILL,
+  quietFocusStyle,
+  quietHoverStyle,
+  radius,
+  fontWeights,
+} from './ui';
 
 function ToolbarAction(props: {
   icon: IconName;
@@ -42,17 +51,18 @@ function ToolbarAction(props: {
       style={{
         height: 26,
         paddingHorizontal: 8,
-        borderRadius: radius(6),
+        borderRadius: radius(PILL),
         flexDirection: 'row',
         alignItems: 'center',
         gap: 5,
       }}
-      hoverStyle={quietHoverStyle()}
       focusStyle={quietFocusStyle()}
       {...press}
     >
       <Icon name={props.icon} size={13} color={C.secondary} />
-      <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '500' }}>{props.label}</Text>
+      <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+        {props.label}
+      </Text>
     </Button>
   );
 }
@@ -78,6 +88,7 @@ export function SelectionToolbar(props: {
         onCancel={() => props.selection.clear()}
       >
         <View
+          focusable={false}
           style={{
             ...floatingStyle(),
             flexDirection: 'row',
@@ -85,7 +96,7 @@ export function SelectionToolbar(props: {
             gap: 2,
             paddingHorizontal: 4,
             paddingVertical: 3,
-            borderRadius: radius(9),
+            borderRadius: radius(PILL),
           }}
         >
           <If when={props.onQuote !== undefined}>

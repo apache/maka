@@ -205,5 +205,5 @@ export const appUpdater = createAppUpdater(
     on: (event, listener) => shell.on(event, listener),
     openUrl: (url) => openUrl(url),
   },
-  platform.idiom !== 'terminal',
+  platform.idiom !== 'terminal' && platform.os !== 'web',
 );

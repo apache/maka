@@ -18,7 +18,7 @@
  */
 
 import { formatDuration } from './duration';
-import { ExecutorTokenCounts } from './TurnUsage';
+import { executorUsageSummary } from './TurnUsage';
 import { FadingText, LoadingIndicator, ThinkingMark, ThinkingPeek } from './Loading';
 import { createText, errorText } from './text';
 import { displayText, tr } from './locale';
@@ -41,7 +41,13 @@ import { activityMessage, type Row } from './history';
 import { MessageRow, type MessageViewState } from './MessageRow';
 import type { MessageSenders } from './messageSenders';
 import type { ProcessGroup, TurnPresentation } from './processGroups';
-import { groupLatestIsThought, groupThought, turnOutcome, turnThought } from './processGroups';
+import {
+  groupLatestIsThought,
+  groupLatestToolPresentation,
+  groupThought,
+  turnOutcome,
+  turnThought,
+} from './processGroups';
 import {
   C,
   captionTextStyle,
@@ -268,8 +274,12 @@ export function TurnSummary(props: {
           ? activityCountLabel(turn.foldedWork)
           : activityCounts(props.groups(), props.row)
         : '';
+    const currentUsage = usage();
+    const tokens = currentUsage
+      ? executorUsageSummary(currentUsage, props.expanded() || !props.canFold())
+      : '';
     return (
-      [status, counts].filter(Boolean).join(' · ') ||
+      [status, counts, tokens].filter(Boolean).join(' · ') ||
       (outcome === 'failed' ? tr('Turn work details') : tr('Completed'))
     );
   };
@@ -307,32 +317,15 @@ export function TurnSummary(props: {
           open: !props.expanded(),
         })}
         trailing={
-          <View
-            style={{
-              flexDirection: 'row',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              justifyContent: 'flex-end',
-              maxWidth: '70%',
-              gap: 8,
-            }}
-          >
-            <If when={usage()}>
-              <ExecutorTokenCounts
-                usage={usage()!}
-                style={{ ...captionTextStyle, color: C.muted }}
-              />
-            </If>
-            <If when={props.images && !props.expanded() && props.images.refs().length > 0}>
-              <ToolImageStrip
-                sessionId={props.images!.sessionId}
-                through={props.images!.through}
-                images={props.images!.refs}
-                total={props.images!.total}
-                all={props.images!.all}
-              />
-            </If>
-          </View>
+          <If when={props.images && !props.expanded() && props.images.refs().length > 0}>
+            <ToolImageStrip
+              sessionId={props.images!.sessionId}
+              through={props.images!.through}
+              images={props.images!.refs}
+              total={props.images!.total}
+              all={props.images!.all}
+            />
+          </If>
         }
       >
         <If
@@ -344,7 +337,7 @@ export function TurnSummary(props: {
                   ...disclosureTitleStyle,
                   color: running() ? C.secondary : C.muted,
                 },
-                { numberOfLines: 1 },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
               {label()}
@@ -887,18 +880,8 @@ function GroupHeader(props: TurnPanelProps) {
   // the row above the groups, and thoughts have no icon of their own: one icon
   // down every row would be read as a pattern, not as what each group did.
   const icon = () => {
-    const group = props.group();
-    for (let at = group.rowIds.length - 1; at >= 0; at -= 1) {
-      const kind = stepKind(props.row(group.rowIds[at]));
-      if (kind?.kind === 'tool') return activityIcon(kind.presentation);
-    }
-    const work = groupWork(group, props.row);
-    if (!work) return undefined;
-    if (work.last.kind === 'tool') return activityIcon(work.last.presentation);
-    // `work.kinds` is deduplicated by first appearance, so it only names the
-    // latest tool unambiguously when the group used one tool presentation.
-    const tools = work.kinds.filter((kind) => kind.kind === 'tool');
-    return tools.length === 1 ? activityIcon(tools[0].presentation) : undefined;
+    const presentation = groupLatestToolPresentation(props.group(), props.row);
+    return presentation === undefined ? undefined : activityIcon(presentation);
   };
   if (desktop)
     return (

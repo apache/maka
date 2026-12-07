@@ -306,6 +306,64 @@ fn a_selection_area_copies_across_texts_and_keeps_wide_graphemes_whole() {
 }
 
 #[test]
+fn a_selection_area_reports_dragging_until_mouse_up() {
+    use std::sync::Arc;
+
+    use nsh_platform_tui::{AppOptions, AppView, MouseButton::Left};
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut options = AppOptions::default();
+    options.cache = nsh_platform_tui::CacheOptions::off();
+    options.wake = Some(Arc::new(move || {
+        let _ = tx.send(());
+    }));
+    let mut view = AppView::new(options);
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, View, Text } from "nsh";
+        mount(() => {
+            const log = signal("");
+            return (
+                <View>
+                    <View
+                        selectable
+                        onSelectionChange={(e) =>
+                            log.update((s) => (s ? s + ";" : "") + e.text + ":" + e.dragging)
+                        }
+                    >
+                        <Text>hello world</Text>
+                    </View>
+                    <Text>LOG={log()}</Text>
+                </View>
+            );
+        });
+    "#,
+        &[],
+    )
+    .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(60, 6)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "hello world");
+    view.handle(mouse(MouseKind::Down(Left), 0, 0));
+    view.handle(mouse(MouseKind::Move, 5, 0));
+    draw_until(&mut view, &mut terminal, &rx, ":true");
+    view.handle(mouse(MouseKind::Up(Left), 5, 0));
+    draw_until(&mut view, &mut terminal, &rx, ":false");
+    let contents: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    let log = contents.split("LOG=").nth(1).expect("LOG line").trim_end();
+    assert!(
+        log.contains(":true;") && log.ends_with(":false"),
+        "expected dragging true -> false transition in TUI, got {log:?}"
+    );
+}
+
+#[test]
 fn dragging_clears_active_styles() {
     use nsh_platform_tui::MouseButton::Left;
     let code = nsh_bundler::compile_module(

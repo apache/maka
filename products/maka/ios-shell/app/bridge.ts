@@ -22,12 +22,8 @@ import type {
   HistoryOrder,
   HistoryRowAddress,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { host } from 'nsh';
+import { host, signal, untracked } from 'nsh';
 import { tr } from './locale';
-
-export type HostViewFilter =
-  | { kind: 'all_computers' }
-  | { kind: 'single_computer'; root_id: string };
 
 export type HostPlatform = 'macOS' | 'Windows' | 'Linux';
 
@@ -38,7 +34,7 @@ export interface SavedHostItem {
   peerId: string;
   endpoints: string[];
   ephemeral?: boolean;
-  status?: HostConnectionState['status'];
+  mirrored?: boolean;
   relays?: { url: string; quicPort: number | null }[];
 }
 
@@ -78,10 +74,9 @@ export type HostConnectionState =
 export interface HostStateSnapshot {
   revision: number;
   devicePeerId: string;
-  filter: HostViewFilter;
+  serverConfigured?: boolean;
   hosts: SavedHostItem[];
-  active: ActiveHostInfo | null;
-  connections?: Record<string, HostConnectionState>;
+  connections: Record<string, HostConnectionState>;
   pendingPairUri?: string;
   disconnectReason?: string;
   disconnectedRootId?: string;
@@ -115,14 +110,14 @@ interface SubscriptionHandle {
 }
 
 interface SubscriptionItemPayload {
-  rootId?: string;
+  rootId: string;
   subscriptionId: string;
   generation: number;
   item: unknown;
 }
 
 interface SubscriptionEndedPayload {
-  rootId?: string;
+  rootId: string;
   subscriptionId: string;
   generation: number;
   error?: string;
@@ -135,8 +130,9 @@ import type {
   AgentGoalResult,
   AgentGoalView,
   AgentBackendPreference,
+  AgentSendResult,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
-export type { AgentModelChoice, AgentBackendPreference };
+export type { AgentModelChoice, AgentBackendPreference, AgentSendResult };
 
 export type {
   AgentProject,
@@ -154,7 +150,6 @@ export type {
   AgentQueueEntry,
   AgentQueueMessageResult,
   AgentQueueMutationResult,
-  AgentSendResult,
   AgentRun,
   HistoryOrder,
   HistoryPosition,
@@ -213,7 +208,7 @@ export function confirmPairing(
 }
 
 export function cancelPairing(rootId?: string): Promise<unknown> {
-  return host.call('ios.cancelPairing', { rootId });
+  return host.call('ios.cancelPairing', rootId === undefined ? {} : { rootId });
 }
 
 export function connectWebSocket(
@@ -244,7 +239,7 @@ export function connectHost(
   }) as Promise<HostStateSnapshot>;
 }
 
-export function disconnectHost(rootId?: string): Promise<HostStateSnapshot> {
+export function disconnectHost(rootId: string): Promise<HostStateSnapshot> {
   return host.call('ios.disconnectHost', { rootId }) as Promise<HostStateSnapshot>;
 }
 
@@ -260,32 +255,23 @@ export function renameHost(rootId: string, hostName: string): Promise<NameEditOu
   return host.call('ios.renameHost', { rootId, hostName }) as Promise<NameEditOutcome>;
 }
 
-export function setFilter(filter: HostViewFilter): Promise<HostStateSnapshot> {
-  return host.call('ios.setFilter', { filter }) as Promise<HostStateSnapshot>;
-}
+export const hostSnapshot = signal<HostStateSnapshot | null>(null);
 
-let hostState: HostStateSnapshot | undefined;
-
-export function setHostSnapshot(snapshot: HostStateSnapshot) {
-  hostState = snapshot;
-}
-
-function connection(rootId: string | undefined): ActiveHostInfo | undefined {
-  if (rootId === undefined) return hostState?.active ?? undefined;
-  const entry = hostState?.connections?.[rootId];
+function connection(rootId: string): ActiveHostInfo | undefined {
+  const entry = untracked(hostSnapshot)?.connections[rootId];
   return entry?.status === 'connected' ? entry.connection : undefined;
 }
 
 export async function hostQuery<T = unknown>(
   endpoint: string,
   method: string,
-  input: Record<string, unknown> = {},
-  targetAnchor = hostState?.active?.session,
-  rootId?: string,
-  generation?: number,
+  input: Record<string, unknown>,
+  rootId: string,
+  generation = connection(rootId)?.generation,
 ): Promise<T> {
+  const target = connection(rootId);
+  if (!target || target.generation !== generation) throw new Error(tr('Computer is offline'));
   const res = (await host.call('ios.hostQuery', {
-    anchorSession: rootId ? undefined : targetAnchor,
     rootId,
     generation,
     endpoint,
@@ -343,36 +329,35 @@ host.on('ios.mutationProgress', (data) => {
 });
 
 export class MutationNotSubmitted extends Error {}
+export class MutationRejected extends MutationNotSubmitted {}
 
 export async function hostMutate<T = unknown>(
   endpoint: string,
   method: string,
-  input: Record<string, unknown> = {},
+  input: Record<string, unknown>,
   {
     rootId,
     generation,
     secret,
     progressId,
     prepareMessage,
+    operationId = crypto.randomUUID(),
     onProgress,
   }: {
-    rootId?: string;
+    rootId: string;
     generation?: number;
     secret?: string;
     progressId?: string;
     prepareMessage?: 'agent' | 'room';
+    operationId?: string;
     onProgress?: ProgressListener;
-  } = {},
+  },
 ): Promise<T> {
   const target = connection(rootId);
-  if (
-    (rootId !== undefined && target?.generation === undefined) ||
-    (generation !== undefined && target?.generation !== generation)
-  )
+  if (!target || (generation !== undefined && target.generation !== generation))
     throw new MutationNotSubmitted(tr('Computer is offline'));
   let key: string | undefined;
   if (onProgress) {
-    if (!target) throw new MutationNotSubmitted(tr('Computer is offline'));
     progressId ??= 'mutation:' + String(++nextProgressId);
     key = progressKey(target.rootId, target.generation, progressId);
     if (progressListeners.has(key))
@@ -390,9 +375,9 @@ export async function hostMutate<T = unknown>(
     const res = (await host.call(
       'ios.hostMutate',
       {
-        anchorSession: rootId ? undefined : hostState?.active?.session,
         rootId,
-        generation: generation ?? target?.generation,
+        generation: target.generation,
+        operationId,
         endpoint,
         method,
         input,
@@ -401,8 +386,9 @@ export async function hostMutate<T = unknown>(
         prepareMessage,
       },
       onProgress || chatMutation ? { timeout: 0 } : undefined,
-    )) as { value: T } | { notSubmitted: string };
+    )) as { value: T } | { notSubmitted: string } | { rejected: string };
     if ('notSubmitted' in res) throw new MutationNotSubmitted(res.notSubmitted);
+    if ('rejected' in res) throw new MutationRejected(res.rejected);
     return res.value;
   } finally {
     if (key !== undefined) progressListeners.delete(key);
@@ -445,13 +431,27 @@ export function onHostState(listener: (state: HostStateSnapshot) => void): () =>
   });
 }
 
-export function onOperationRecovery(
-  listener: (status: { session: string; settled: number; pending: number }) => void,
-): () => void {
+export interface OperationRecovery {
+  rootId: string;
+  session: string;
+  settled: number;
+  pending: number;
+  error?: string;
+}
+
+export function onOperationRecovery(listener: (status: OperationRecovery) => void): () => void {
   return host.on('ios.operationRecovery', (data) => {
-    if (data && typeof data === 'object')
-      listener(data as { session: string; settled: number; pending: number });
+    if (data && typeof data === 'object') listener(data as unknown as OperationRecovery);
   });
+}
+
+type RecoveredSend = { rootId: string; sessionId: string; operationId: string } & (
+  | { value: AgentSendResult }
+  | { rejected: string }
+);
+
+export function onRecoveredSend(listener: (receipt: RecoveredSend) => void): void {
+  host.on('ios.recoveredSend', (data) => listener(data as unknown as RecoveredSend));
 }
 
 type SubscriptionEvent = SubscriptionItemPayload | SubscriptionEndedPayload;
@@ -549,7 +549,7 @@ let goalWatchSeq = 0;
 
 export const goalHost = {
   read: (rootId: string, generation: number, input: AgentGoalRead) =>
-    hostQuery<AgentGoalView>('agent', 'goal', { ...input }, undefined, rootId, generation),
+    hostQuery<AgentGoalView>('agent', 'goal', { ...input }, rootId, generation),
   watch: (
     rootId: string,
     generation: number,
@@ -569,3 +569,13 @@ export const goalHost = {
   change: (rootId: string, generation: number, input: AgentGoalChange) =>
     hostMutate<AgentGoalResult>('agent', 'changeGoal', input, { rootId, generation }),
 };
+
+export const enrollServer = (
+  input: import('../../../../plugins/shared/makaServer').ServerEnrollment,
+) => host.call('ios.enrollServer', input);
+export const refreshServer = () =>
+  host.call('ios.refreshServer', {}, { timeout: 0 }) as Promise<HostStateSnapshot>;
+export const readMirror = (input: import('../../../../plugins/shared/makaServer').MirrorRequest) =>
+  host.call('ios.readMirror', input, { timeout: 0 }) as Promise<
+    import('../../../../plugins/shared/makaServer').MirrorReply
+  >;

@@ -8,7 +8,8 @@
 - **Content extent** (`scroll_extent` in `core/mod.rs`): a scroll view's content size is its content's own extent along
   its axis, below the viewport too. A platform adds its own insets around the viewport (iOS's bars under a large
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
-  viewport's length, which the content spans.
+  viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
+  extent on both axes is what every platform centers (an image narrower than the viewport).
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
   `decelerationRate`, `scrollable`, `bounces`, `contentInset`, `scrollbarInset`, `contentOffset`, `keyboardShouldPersistTaps`
   (`never` / `handled` / `always`), `onScroll` (+ `scrollEventThrottle`; at most once per engine turn), `onScrollDragStart` /
@@ -188,5 +189,5 @@
   cells whose item moved); the rest of the overscan is bound by the engine over the following turns and frames
   within a budget. Cells assigned but not bound yet are moved out of sight like unassigned ones. Rust components'
   lists bind in the core, unpaced.
-- **Rust components**: the same props are `Scrollable`'s methods (`scroll()`, `virtual_list(..)`) and
-  `VirtualList`'s (header, footer, empty view, separators, sticky rows, viewability); `docs/dev/components.md`.
+- **Rust components**: the same props are `Scrollable`'s methods (`scroll()`, `list(..)`) and
+  `List`'s (header, footer, empty view, separators, sticky rows, viewability); `docs/dev/components.md`.

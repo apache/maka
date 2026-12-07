@@ -18,7 +18,6 @@
  */
 
 import { cleanup, effect, lifecycle, signal, Text, token, untracked, View } from 'nsh';
-import { Button } from 'nsh/base';
 import {
   createPredictionController,
   predictionTrigger,
@@ -29,7 +28,7 @@ import { tr } from '../../locale';
 import type { createConversationController } from '../../state/chat';
 import { activeHostInfo } from '../../state/hostPool';
 import { type } from '../../theme/tokens';
-import { glassSurfaceStyle, Icon } from '../../ui';
+import { Button, glassSurfaceStyle, Icon } from '../../ui';
 
 export function PredictionRow(props: {
   rootId: string;
@@ -44,8 +43,7 @@ export function PredictionRow(props: {
   const suggestion = signal<ReturnType<ComposerPrediction['current']>>(null);
   const prediction = createPredictionController({
     sessionId,
-    preferences: () =>
-      hostQuery('settings', 'assistantPreferences', {}, undefined, rootId, generation()),
+    preferences: () => hostQuery('settings', 'assistantPreferences', {}, rootId, generation()),
     generate: ctrl.generatePrediction,
     changed: suggestion.set,
     report: (cause) => console.warn('Message prediction failed:', cause),

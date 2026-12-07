@@ -19,7 +19,13 @@
 
 import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
 import type { Host } from './host';
-import type { AgentFileEntry, WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentFileEntry,
+  ServiceMethods,
+  WorkspacePath,
+} from '../../../../packages/plugin-sdk/src/index.js';
+
+type FileReadPath = ServiceMethods['agent']['readFile']['input']['path'];
 import { basenameLabel, parentPathOf } from './reviewState';
 import type { TreeItem } from 'nsh/base';
 import { pathTree } from './fileTreePaths';
@@ -34,9 +40,26 @@ export type WorkspaceFileAnchor = {
   nonce?: number;
 };
 
+export type { FileReadPath };
+
+export function isWorkspacePath(path: FileReadPath): path is WorkspacePath {
+  return 'bytesBase64' in path;
+}
+
+export function filePathKey(path: FileReadPath): string {
+  return isWorkspacePath(path) ? `ws:${path.bytesBase64}` : `ext:${path.absolute}`;
+}
+
+export function externalBasename(absolute: string): string {
+  const trimmed = absolute.replace(/[\/]+$/, '');
+  if (!trimmed) return absolute;
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  return idx >= 0 && idx < trimmed.length - 1 ? trimmed.slice(idx + 1) : trimmed;
+}
+
 export type WorkspaceFileTarget = {
   sessionId: string;
-  path: WorkspacePath;
+  path: FileReadPath;
   parent: WorkspacePath | null;
   title: string;
   anchor?: WorkspaceFileAnchor;

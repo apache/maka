@@ -24,8 +24,14 @@ use crate::composition::{PackageUse, Target};
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BindingConsumer {
-    Root { name: String },
-    Package { package: PackageRef },
+    Root {
+        name: String,
+    },
+    Package {
+        package: PackageRef,
+        #[serde(default, rename = "usePackage")]
+        use_package: Option<PackageUse>,
+    },
 }
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -52,6 +58,8 @@ pub enum BindingCandidate {
         #[serde(default)]
         presentation: crate::package::PackagePresentation,
         package: PackageRef,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "hostEntry")]
+        host_entry: Option<String>,
         export: String,
     },
 }
@@ -83,13 +91,23 @@ pub struct PackageSettingsPage {
     pub fields: Vec<SettingField>,
     pub next: Option<String>,
     pub imports: Vec<ManagedImport>,
+    #[serde(default)]
+    pub exports: Vec<ManagedExport>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedImport {
     pub name: String,
     pub contract: String,
+    pub version: u32,
     pub cardinality: crate::contract::Cardinality,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedExport {
+    pub name: String,
+    pub contract: String,
+    pub version: u32,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

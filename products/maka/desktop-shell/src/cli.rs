@@ -30,6 +30,13 @@ pub(super) fn dispatch() -> Option<ExitCode> {
     let mut arguments = std::env::args_os().skip(1).peekable();
     let mode = arguments.peek()?.to_str()?;
     let result = match mode {
+        maka_workbench::desktop_permissions::PROBE_ARG => {
+            let rest: Vec<_> = arguments.skip(1).collect();
+            maka_workbench::desktop_permissions::run_probe(&rest, register_screen_recording)
+                .map_err(|error| {
+                    eprintln!("{error}");
+                })
+        }
         "__maka-build-ui" => {
             build_ui(command_line::BuildUi::parse_from(arguments)).map_err(|error| {
                 eprintln!("{}", command_line::sanitize_diagnostic(&error.to_string()));
@@ -70,4 +77,30 @@ fn build_ui(args: command_line::BuildUi) -> Result<(), HostError> {
     let manifest = maka_ui_build::compile(&args.entry, &args.output, args.asset_root.as_deref())?;
     println!("{}", serde_json::to_string_pretty(&manifest)?);
     Ok(())
+}
+
+/// Touches ScreenCaptureKit's shareable-content query inside the finite request
+/// child so macOS 15+ reliably lists Maka under Screen & System Audio Recording
+/// even when the OS suppresses the alert.
+fn register_screen_recording() {
+    use block2::RcBlock;
+    use objc2_foundation::NSError;
+    use objc2_screen_capture_kit::SCShareableContent;
+    use std::{sync::mpsc, time::Duration};
+
+    let (tx, rx) = mpsc::channel::<()>();
+    let done = RcBlock::new(
+        move |_content: *mut SCShareableContent, _error: *mut NSError| {
+            let _ = tx.send(());
+        },
+    );
+    // SAFETY: ScreenCaptureKit invokes the completion block once with content or error.
+    unsafe {
+        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+            false,
+            true,
+            &done,
+        );
+    }
+    let _ = rx.recv_timeout(Duration::from_secs(5));
 }

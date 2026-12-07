@@ -15,8 +15,9 @@
 //! ([`Core::uncull`]). After each layout, [`Core::sync_paced`] makes the
 //! waiting views that show (their frame meets the viewport of every scroll
 //! view and list around them) at once, a level at a time down to their
-//! leaves, so nothing visible is late. The rest come in later turns,
-//! nearest the viewport first, at most [`PACE_VIEWS`] views or
+//! leaves, so nothing visible is late; while the user scrolls, where the
+//! scroll is in its next frame counts as showing. The rest come in later
+//! turns, nearest the viewport first, at most [`PACE_VIEWS`] views or
 //! [`PACE_TIME`] a turn, in the turns of display frames only
 //! ([`Core::hold_paced_mounts`]); the core asks for a display frame while some
 //! wait ([`Core::has_paced_mounts`]). A list's cell that waits has made
@@ -255,7 +256,12 @@ impl<M: TextEngine> Core<M> {
                     return far;
                 }
                 (ox, oy) = scroll.offset;
-                far = far.max(gap(r, (ox, oy, ox + w, oy + h)));
+                // Where the scroll goes in its next frames shows as soon.
+                let sight =
+                    scroll
+                        .lead(w, h, super::cull::SIGHT_STEPS)
+                        .widen((ox, oy, ox + w, oy + h));
+                far = far.max(gap(r, sight));
             }
             let (dx, dy) = (f.origin.x.0 - ox, f.origin.y.0 - oy);
             // Its own transform moves all of it, its viewport included.

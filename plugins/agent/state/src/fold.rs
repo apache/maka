@@ -34,9 +34,6 @@ use serde_json::Value;
 mod external;
 pub use external::{ExternalClosure, ExternalTask};
 
-#[cfg(test)]
-mod tests;
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RunView {

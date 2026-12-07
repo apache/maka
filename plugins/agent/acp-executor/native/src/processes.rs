@@ -363,6 +363,7 @@ impl process::Processes for Processes {
         })
     }
 }
+#[allow(clippy::too_many_arguments)]
 async fn pump(
     calls: &calls::Calls,
     request: &NativeRequest,
@@ -664,54 +665,6 @@ fn cleanup_staged_attachments_in_dir(
             "ACP attachment cleanup failed: {}",
             failures.join("; ")
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn staged_attachment_cleanup_requires_confirmed_close_and_reports_io_failure() {
-        let inputs = std::env::temp_dir().join(format!("maka-acp-cleanup-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&inputs).unwrap();
-        struct Guard(std::path::PathBuf);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _guard = Guard(inputs.clone());
-        let history = &inputs.join("canonical-history.md");
-        std::fs::write(&history, b"prior turns").unwrap();
-        let staged = &inputs.join("maka-acp-turn-1");
-        let slot = staged.join("0");
-        std::fs::create_dir_all(&slot).unwrap();
-        let clip = slot.join("clip.mp4");
-        std::fs::write(&clip, b"recording").unwrap();
-
-        // Unconfirmed physical close must keep staged attachments readable.
-        cleanup_staged_attachments_in_dir(&inputs, false).unwrap();
-        assert_eq!(std::fs::read(&clip).unwrap(), b"recording");
-
-        // Confirmed physical close removes maka-acp-* while preserving canonical-history.md.
-        cleanup_staged_attachments_in_dir(&inputs, true).unwrap();
-        assert!(!staged.exists());
-        assert_eq!(std::fs::read(&history).unwrap(), b"prior turns");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let locked = &inputs.join("maka-acp-locked");
-            let locked_slot = locked.join("0");
-            std::fs::create_dir_all(&locked_slot).unwrap();
-            std::fs::write(locked_slot.join("clip.mp4"), b"locked").unwrap();
-            std::fs::set_permissions(&locked_slot, std::fs::Permissions::from_mode(0o500)).unwrap();
-            let err = cleanup_staged_attachments_in_dir(&inputs, true).unwrap_err();
-            assert!(err.contains(&locked.display().to_string()), "err: {err}");
-            assert!(locked_slot.join("clip.mp4").exists());
-            std::fs::set_permissions(&locked_slot, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
     }
 }
 

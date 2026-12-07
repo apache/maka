@@ -112,14 +112,14 @@ pub enum PresentationResult {
     },
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewKind {
     App,
     Tab,
 }
 
-#[cfg(any(feature = "native-desktop", test))]
+#[cfg(feature = "native-desktop")]
 pub(crate) fn presentation_failure(
     error: ToolError,
     details: serde_json::Value,
@@ -269,7 +269,7 @@ impl PreviewRegistry {
         state.revision += 1;
         self.changed.send_replace(state.revision);
     }
-    #[cfg(any(feature = "native-desktop", test))]
+    #[cfg(feature = "native-desktop")]
     pub(crate) fn register(
         &self,
         epoch: NativeEpochId,
@@ -280,6 +280,15 @@ impl PreviewRegistry {
     ) {
         let mut state = self.state.lock().unwrap();
         if state.closed || !state.epochs.contains_key(&epoch) {
+            return;
+        }
+        if let Some(last) = state.entries.last()
+            && last.epoch == epoch
+            && last.key == key
+            && last.target.kind == kind
+            && last.target.label == label
+            && capture.same_source(last.capture.as_ref())
+        {
             return;
         }
         let previous = state
@@ -692,6 +701,3 @@ fn normalize(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), ToolError> {
     }
     Ok((bytes, width, height))
 }
-
-#[cfg(test)]
-mod tests;

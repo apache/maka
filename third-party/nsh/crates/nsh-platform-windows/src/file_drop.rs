@@ -147,6 +147,20 @@ pub(crate) fn invalidate(surface: &Surface, id: NodeId) {
     }
 }
 
+/// Ends the active drag target when it lives inside a removed subtree,
+/// without discarding OLE's drag offer or sibling drop destinations.
+pub(crate) fn invalidate_subtree(surface: &Surface, view: &NshView) {
+    let matches = surface
+        .file_drop
+        .target
+        .borrow()
+        .as_ref()
+        .is_some_and(|target| crate::input::holds(view, target));
+    if matches {
+        set_target(surface, None);
+    }
+}
+
 pub(crate) fn reset(surface: &Surface) {
     for hwnd in std::mem::take(&mut *surface.file_drop.registered.borrow_mut()) {
         revoke(hwnd);
@@ -450,4 +464,36 @@ pub(crate) fn terminal_drop(
         );
     }
     set_target(surface, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::ViewKind;
+
+    use super::*;
+
+    #[test]
+    fn removing_subtree_clears_active_drop_target_without_dropping_offer() {
+        let surface = Surface::new(Default::default());
+        let container = NshView::new(2, ViewKind::View);
+        container.insert_before(&surface.root, None);
+        let child = NshView::new(3, ViewKind::View);
+        child.insert_before(&container, None);
+        let sibling = NshView::new(4, ViewKind::View);
+        sibling.insert_before(&surface.root, None);
+
+        {
+            let mut destinations = surface.file_drop.destinations.borrow_mut();
+            destinations.set(child.id(), true);
+            destinations.set(sibling.id(), true);
+        }
+        surface.file_drop.offered.set(true);
+        set_target(&surface, Some(child));
+        assert!(surface.file_drop.target.borrow().is_some());
+
+        crate::input::removed(&surface, &container);
+        assert!(surface.file_drop.target.borrow().is_none());
+        assert!(surface.file_drop.offered.get());
+        assert_eq!(surface.file_drop.destinations.borrow().count(), 2);
+    }
 }

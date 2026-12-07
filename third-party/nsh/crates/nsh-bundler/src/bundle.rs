@@ -8,8 +8,8 @@ use std::{
 };
 
 use rolldown::{
-    Bundler, BundlerOptions, InputItem, OutputFormat, Platform, RawMinifyOptions, SourceMapType,
-    plugin::Pluginable,
+    Bundler, BundlerOptions, InputItem, OutputFormat, Platform, RawMinifyOptions,
+    RawMinifyOptionsDetailed, SourceMapType, plugin::Pluginable,
 };
 use rolldown_common::{ChunkFilenamesOutputOption, CodeSplittingMode, Output};
 
@@ -351,6 +351,7 @@ impl ResolveSetup {
                         ignored.push("alias: expected an object".into());
                         continue;
                     };
+                    let alias_base = bundler_path(dir);
                     for (from, to) in map {
                         let to = match to {
                             serde_json::Value::Bool(false) => None,
@@ -358,7 +359,7 @@ impl ResolveSetup {
                             serde_json::Value::String(to)
                                 if to.starts_with("./") || to.starts_with("../") =>
                             {
-                                Some(dir.join(to).to_string_lossy().into_owned())
+                                Some(alias_base.join(to).to_string_lossy().into_owned())
                             }
                             serde_json::Value::String(to) => Some(to.clone()),
                             _ => {
@@ -386,8 +387,10 @@ impl ResolveSetup {
             if self.alias.iter().any(|(from, _)| *from == specifier) {
                 continue;
             }
-            self.alias
-                .push((specifier, vec![Some(file.to_string_lossy().into_owned())]));
+            self.alias.push((
+                specifier,
+                vec![Some(bundler_path(&file).to_string_lossy().into_owned())],
+            ));
         }
         self.nshm_modules = crate::nshm::modules(dir).map_err(BundleError::other)?;
         Ok(self)
@@ -665,17 +668,24 @@ pub fn bundle(options: &BundleOptions) -> Result<Bundle, BundleError> {
         .block_on(bundle_async(options))
 }
 
-fn canonical_bundler_entry(path: &std::path::Path) -> std::io::Result<PathBuf> {
-    let entry = dunce::canonicalize(path)?;
+/// Path spelling passed into Rolldown / `oxc_resolver` (`InputItem.import`,
+/// `BundlerOptions.cwd`, and file-path aliases). Keeps NSH's own paths
+/// canonical for filesystem ownership checks (`asset_root`, `strip_prefix`),
+/// while avoiding verbatim UNC (`\\?\UNC\...`) spellings whose `?` prefix
+/// Rolldown and `oxc_resolver` misparse as a query separator once proven to
+/// name the same native filesystem target.
+fn bundler_path(path: &std::path::Path) -> PathBuf {
     #[cfg(windows)]
-    if let Some(candidate) = ordinary_unc_candidate(&entry)
-        && std::fs::canonicalize(&candidate).is_ok_and(|actual| actual == entry)
+    if let Some(candidate) = ordinary_unc_candidate(path)
+        && let (Ok(actual), Ok(expected)) = (
+            std::fs::canonicalize(&candidate),
+            std::fs::canonicalize(path),
+        )
+        && actual == expected
     {
-        // Rolldown cannot resolve the verbatim UNC spelling as an entry ID.
-        // Only change its representation after proving the same native file.
-        return Ok(candidate);
+        return candidate;
     }
-    Ok(entry)
+    path.to_path_buf()
 }
 
 #[cfg(windows)]
@@ -710,7 +720,7 @@ fn ordinary_unc_candidate(path: &std::path::Path) -> Option<PathBuf> {
 /// Bundles an app.
 pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError> {
     let start = Instant::now();
-    let entry = canonical_bundler_entry(&options.entry).map_err(|e| {
+    let entry = dunce::canonicalize(&options.entry).map_err(|e| {
         BundleError::other(format!("entry not found: {}: {e}", options.entry.display()))
     })?;
     let cwd = entry
@@ -757,18 +767,34 @@ pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError
     let plugin_error = Arc::new(Mutex::new(None));
     let assets = Arc::new(Mutex::new(Vec::new()));
     let natives = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+    let entry_import = bundler_path(&entry);
+    let bundler_cwd = bundler_path(&cwd);
     let mut bundler_options = BundlerOptions {
         input: Some(vec![InputItem {
-            import: entry.to_string_lossy().into_owned(),
+            import: entry_import.to_string_lossy().into_owned(),
             ..Default::default()
         }]),
-        cwd: Some(cwd),
+        cwd: Some(bundler_cwd),
         // Nothing is written; this only makes source map paths relative
         // to the entry directory (`App.tsx`, not `../App.tsx`).
         dir: Some(".".into()),
         // Imports of the native modules stay.
         format: Some(OutputFormat::Esm),
-        minify: Some(RawMinifyOptions::Bool(options.minify)),
+        // ASCII-only output: QuickJS reports stack columns in UTF-8
+        // bytes, source maps count UTF-16 units; with non-ASCII text
+        // earlier on a minified line they differ and a stack maps to later
+        // source. Unminified code keeps its text, its lines stay right.
+        minify: Some(if options.minify {
+            RawMinifyOptions::Object(RawMinifyOptionsDetailed {
+                mangle: Some(Default::default()),
+                mangle_properties: None,
+                compress: Some(Default::default()),
+                remove_whitespace: true,
+                ascii_only: true,
+            })
+        } else {
+            RawMinifyOptions::Bool(false)
+        }),
         // Kept out of the code; used to symbolicate stack traces.
         sourcemap: Some(SourceMapType::Hidden),
         // Split: the entry is the module every chunk imports as
@@ -789,12 +815,14 @@ pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError
         vec![Pluginable::new_shared(plugin::NshPlugin {
             split: options.split,
             root: cwd_for_errors,
+            bundler_asset_root: bundler_path(&asset_root),
             asset_root: asset_root.clone(),
             error: plugin_error.clone(),
             assets: assets.clone(),
             hot: false,
             tailwind,
             entry: entry.clone(),
+            entry_import,
             natives: natives.clone(),
             preloads: None,
             left_out: Arc::new(resolve.left_out(&modules)),
@@ -902,6 +930,7 @@ fn watch_files(bundler: &rolldown::Bundler, dir: &std::path::Path) -> Vec<PathBu
         .iter()
         .map(|path| PathBuf::from(path.key().as_str()))
         .filter(|path| path.is_file())
+        .map(|path| dunce::canonicalize(&path).unwrap_or(path))
         .collect();
     // The app's `nsh.json` itself, which may be above the entry's directory
     // (`"entry"`) and so outside what the development server watches.
@@ -1025,6 +1054,23 @@ struct HotModule {
     map: Option<rolldown_sourcemap::SourceMap>,
     /// Rolldown's runtime helpers: never replaced in place.
     embedded: bool,
+    /// Has top-level `await`: its factory is async.
+    awaits: bool,
+    /// For a module that awaits, itself or through what it imports: the
+    /// modules it imports, which the hot runtime evaluates (and waits for)
+    /// in order before it runs it.
+    waits: Option<Vec<String>>,
+}
+
+impl HotModule {
+    /// The start of its factory.
+    fn factory(&self) -> &'static str {
+        if self.awaits {
+            "async function (module, exports, require) {"
+        } else {
+            "function (module, exports, require) {"
+        }
+    }
 }
 
 /// What a rebuild means for a running development bundle.
@@ -1066,13 +1112,23 @@ impl HotBundle {
         joiner.append_source(imports);
         let start = format!("{HOT}.start({:?}, {{{map}}});", self.entry);
         for m in &self.modules {
-            let open = format!(
-                "{HOT}.define({:?}, function (module, exports, require) {{",
-                m.id
-            );
-            let close = if m.embedded { "}, true);" } else { "});" };
-            append_module(&mut joiner, m, &open, close);
+            let open = format!("{HOT}.define({:?}, {}", m.id, m.factory());
+            let close = match &m.waits {
+                Some(waits) => format!("}}, {}, {waits:?});", m.embedded),
+                None if m.embedded => "}, true);".to_owned(),
+                None => "});".to_owned(),
+            };
+            append_module(&mut joiner, m, &open, &close);
         }
+        // An entry that awaits starts once it ran, as an ES module would.
+        let start = match self
+            .modules
+            .iter()
+            .any(|m| m.id == self.entry && m.waits.is_some())
+        {
+            true => format!("await {start}"),
+            false => start,
+        };
         joiner.append_source(start);
         let (code, map) = joiner.join();
         (code, map.map(|m| m.to_json_string()))
@@ -1107,7 +1163,13 @@ impl HotBundle {
         if changed.is_empty() {
             return HotPatch::Unchanged;
         }
-        if changed.iter().any(|m| m.embedded) {
+        // The runtime knows what a module waits for from its definition.
+        if changed.iter().any(|m| {
+            m.embedded
+                || old
+                    .get(m.id.as_str())
+                    .map_or(m.waits.is_some(), |o| o.waits != m.waits)
+        }) {
             return HotPatch::Reload;
         }
         let mut joiner = rolldown_sourcemap::SourceJoiner::default();
@@ -1117,7 +1179,7 @@ impl HotBundle {
             append_module(
                 &mut joiner,
                 m,
-                &format!("{:?}: function (module, exports, require) {{", m.id),
+                &format!("{:?}: {}", m.id, m.factory()),
                 "},",
             );
         }
@@ -1170,7 +1232,7 @@ pub async fn bundle_hot_async(
     ui_sets: &[nsh_core::element::description::SetDescription],
 ) -> Result<HotBundle, BundleError> {
     let start = Instant::now();
-    let entry = canonical_bundler_entry(entry)
+    let entry = dunce::canonicalize(entry)
         .map_err(|e| BundleError::other(format!("entry not found: {}: {e}", entry.display())))?;
     let cwd = entry
         .parent()
@@ -1186,12 +1248,14 @@ pub async fn bundle_hot_async(
     let links = app_links(&app)?;
     let resolve = ResolveSetup::read(&app)?.with_nshm(&app)?;
     let modules = Arc::new(compile::NativeModules::new(ui_sets));
+    let entry_import = bundler_path(&entry);
+    let bundler_cwd = bundler_path(&cwd);
     let mut bundler_options = BundlerOptions {
         input: Some(vec![InputItem {
-            import: entry.to_string_lossy().into_owned(),
+            import: entry_import.to_string_lossy().into_owned(),
             ..Default::default()
         }]),
-        cwd: Some(cwd.clone()),
+        cwd: Some(bundler_cwd),
         dir: Some(".".into()),
         // One CommonJS chunk per module: modules can be replaced one by
         // one, and imports are read at use (`dep.name`), so a module run
@@ -1210,12 +1274,14 @@ pub async fn bundle_hot_async(
         bundler_options,
         vec![Pluginable::new_shared(plugin::NshPlugin {
             root: cwd.clone(),
+            bundler_asset_root: bundler_path(&app),
             asset_root: app.clone(),
             error: plugin_error.clone(),
             assets: assets.clone(),
             hot: true,
             tailwind,
             entry: entry.clone(),
+            entry_import,
             natives: natives.clone(),
             preloads: Some(preloads.clone()),
             left_out: Arc::new(resolve.left_out(&modules)),
@@ -1232,6 +1298,7 @@ pub async fn bundle_hot_async(
     })?;
     BundleError::unresolved(output.warnings)?;
     let mut modules = Vec::new();
+    let mut imports = std::collections::HashMap::new();
     let mut entry_id = None;
     for asset in output.assets {
         let Output::Chunk(chunk) = asset else {
@@ -1245,12 +1312,59 @@ pub async fn bundle_hot_async(
         if chunk.is_entry {
             entry_id = Some(id.clone());
         }
+        let marker = format!("{}(", crate::hot::AWAIT);
+        let awaits = chunk.code.contains(&marker);
+        // `((await (x)))`, so it binds as the `await` did (`(await x).y`);
+        // the same lengths, so the module's source map still holds.
+        let code = chunk
+            .code
+            .replace(&marker, "((await    (")
+            .replace(&format!(", {})", crate::hot::AWAIT_END), ")))            ");
+        // A marker left over (rolldown printed the call another way) would be broken JS.
+        if code.contains(crate::hot::AWAIT) {
+            return Err(BundleError::other(format!(
+                "{id}: could not restore a top-level `await` in the development bundle \
+                 (rolldown printed `{}(…, {})` in an unexpected form)",
+                crate::hot::AWAIT,
+                crate::hot::AWAIT_END
+            )));
+        }
+        let deps = chunk.imports.iter().map(|i| i.to_string());
+        imports.insert(
+            id.clone(),
+            deps.filter(|i| i.ends_with(".js") && *i != id)
+                .collect::<Vec<_>>(),
+        );
         modules.push(HotModule {
             id,
-            code: chunk.code.clone(),
+            awaits,
+            code,
             map: chunk.map.clone(),
             embedded,
+            waits: None,
         });
+    }
+    // Modules that await, themselves or through a static import.
+    let mut waiting: std::collections::HashSet<String> = modules
+        .iter()
+        .filter(|m| m.awaits)
+        .map(|m| m.id.clone())
+        .collect();
+    loop {
+        let more: Vec<String> = imports
+            .iter()
+            .filter(|(id, deps)| !waiting.contains(*id) && deps.iter().any(|d| waiting.contains(d)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        waiting.extend(more);
+    }
+    for m in &mut modules {
+        if waiting.contains(&m.id) {
+            m.waits = imports.remove(&m.id);
+        }
     }
     let mut assets: Vec<PathBuf> = std::mem::take(&mut *assets.lock().expect("assets lock"))
         .into_iter()
@@ -1324,15 +1438,18 @@ mod windows_bundler_path_tests {
     }
 
     #[test]
-    fn canonical_bundler_entry_retains_the_existing_source_file_identity() {
+    fn bundler_path_retains_the_existing_source_file_identity() {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bundle.rs");
-        let actual = std::fs::canonicalize(&source).unwrap();
-        let entry = canonical_bundler_entry(&source).unwrap();
-        assert_eq!(std::fs::canonicalize(&entry).unwrap(), actual);
-        if matches!(actual.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimUNC(..)))
+        let canonical = dunce::canonicalize(&source).unwrap();
+        let import = bundler_path(&canonical);
+        assert_eq!(
+            std::fs::canonicalize(&import).unwrap(),
+            std::fs::canonicalize(&source).unwrap()
+        );
+        if matches!(canonical.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimUNC(..)))
         {
             assert!(
-                matches!(entry.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::UNC(..)))
+                matches!(import.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::UNC(..)))
             );
         }
     }
@@ -1420,6 +1537,24 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    /// Minified code is ASCII: QuickJS reports stack columns in bytes,
+    /// source maps in UTF-16 units, and they only agree on ASCII.
+    #[test]
+    fn minified_code_is_ascii() {
+        let dir = app("ascii-only");
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { mount, signal, Text, View } from \"nsh\";\n\
+             const status = signal(\"点按钮触发错误\");\n\
+             const label = `已触发 ${status()} 错误`;\n\
+             mount(() => <View><Text>NSH 错误上报测试</Text><Text>{label}</Text></View>);\n",
+        )
+        .unwrap();
+        let bundle = bundle_app(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bundle.code.is_ascii(), "{}", bundle.code);
     }
 
     #[test]
@@ -1709,6 +1844,108 @@ mod tests {
             "{code}"
         );
         assert!(code.contains("polyfilled"), "{code}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn development_bundles_await_at_the_top_level() {
+        let dir = single(
+            "hot-await",
+            "import { mount, Text } from \"nsh\";\n\
+             import { value } from \"./store\";\n\
+             import { plain } from \"./plain\";\n\
+             const later = async () => await value;\n\
+             mount(() => <Text>{value}{plain}{later}</Text>);\n",
+        );
+        std::fs::write(
+            dir.join("store.ts"),
+            "export const value = (await Promise.resolve({ v: await 'first' })).v;\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("plain.ts"), "export const plain = 1;\n").unwrap();
+        let hot = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        let (code, _) = hot.script();
+        let store = hot.modules.iter().find(|m| m.id == "store.js").unwrap();
+        assert!(store.awaits && store.waits == Some(vec![]), "{code}");
+        // Each `await` back in its place, binding as it did.
+        assert!(!code.contains(crate::hot::AWAIT), "{code}");
+        let at = |s: &str| store.code.find(s).unwrap_or_else(|| panic!("{s}: {code}"));
+        assert!(at("((await    (Promise.resolve({") < at("((await    (\"first\")"));
+        assert!(at("\"first\")))            ") < at("}))))            .v"));
+        // The entry waits for what it imports, in order; it does not await itself.
+        let app = hot.modules.iter().find(|m| m.id == "App.js").unwrap();
+        assert!(!app.awaits, "{code}");
+        let waits = app.waits.as_deref().unwrap();
+        assert!(
+            waits.ends_with(&["store.js".to_owned(), "plain.js".to_owned()]),
+            "{waits:?}"
+        );
+        assert!(
+            code.contains("async () => await require_store.value"),
+            "{code}"
+        );
+        assert!(
+            hot.modules
+                .iter()
+                .find(|m| m.id == "plain.js")
+                .unwrap()
+                .waits
+                .is_none()
+        );
+        assert!(
+            code.contains(
+                "__nsh_hot.define(\"store.js\", async function (module, exports, require) {"
+            ),
+            "{code}"
+        );
+        assert!(code.contains("\"store.js\", \"plain.js\"]);"), "{code}");
+        assert!(code.contains("await __nsh_hot.start(\"App.js\""), "{code}");
+        // An edit keeping what a module waits for updates in place, its factory still async.
+        std::fs::write(
+            dir.join("store.ts"),
+            "export const value = await 'second';\n",
+        )
+        .unwrap();
+        let edited = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        let HotPatch::Update { code, .. } = edited.patch(&hot) else {
+            panic!("expected an update");
+        };
+        assert!(
+            code.contains("\"store.js\": async function (module, exports, require) {"),
+            "{code}"
+        );
+        // One that changes it reloads.
+        std::fs::write(dir.join("plain.ts"), "export const plain = await 1;\n").unwrap();
+        let awaiting = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        assert!(matches!(awaiting.patch(&edited), HotPatch::Reload));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn development_bundles_await_a_long_argument_spread_over_lines() {
+        let dir = single(
+            "hot-await-long",
+            "import { mount, Text } from \"nsh\";\n\
+             import { value } from \"./store\";\n\
+             mount(() => <Text>{value}</Text>);\n",
+        );
+        let fields: String = (0..40)
+            .map(|i| format!("  field_number_{i}: `a fairly long template value {i}`,\n"))
+            .collect();
+        std::fs::write(
+            dir.join("store.ts"),
+            format!(
+                "const load = (o: object, ...rest: unknown[]) => Promise.resolve([o, rest]);\n\
+                 export const value = await load(\n{{\n{fields}}},\n  \"second argument\",\n  [1, 2, 3],\n);\n"
+            ),
+        )
+        .unwrap();
+        let hot = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        let store = hot.modules.iter().find(|m| m.id == "store.js").unwrap();
+        assert!(store.awaits, "{}", store.code);
+        assert!(!store.code.contains(crate::hot::AWAIT), "{}", store.code);
+        assert!(store.code.contains("((await    (load("), "{}", store.code);
+        assert!(store.code.contains("field_number_39"), "{}", store.code);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2298,9 +2535,10 @@ mod tests {
             std::fs::create_dir_all(&work).unwrap();
             let file = dir.join("tests/a.test.tsx");
             let entry = work.join("a.test.tsx.run.js");
+            let dir_name = dir.file_name().unwrap().to_string_lossy();
             std::fs::write(
                 &entry,
-                format!("import {:?};\n", file.to_string_lossy().replace('\\', "/")),
+                format!("import '../{dir_name}/tests/a.test.tsx';\n"),
             )
             .unwrap();
             let built = bundle(&BundleOptions {
@@ -2622,6 +2860,19 @@ mod tests {
     }
 
     #[test]
+    fn named_imports_with_swapped_letters_suggest_the_export() {
+        let dir = single(
+            "missing-swapped",
+            "import { mount, Txet } from \"nsh\";\n\
+             mount(() => <Txet>hi</Txet>);\n",
+        );
+        let error = bundling(&dir).unwrap_err().plain;
+        assert!(error.contains("`nsh` has no export `Txet`"), "{error}");
+        assert!(error.contains("did you mean `Text`?"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn named_imports_of_what_a_module_exports_and_types_bundle() {
         let dir = single(
             "present",
@@ -2633,6 +2884,91 @@ mod tests {
              mount(() => <Text>{String(V)}{String(animated)}</Text>);\n",
         );
         bundling(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An `App.tsx` bundled with a module `re.ts` of `code` it imports, next
+    /// to a module `local.ts` that exports `Local`.
+    fn reexporting(name: &str, code: &str) -> (PathBuf, Result<Bundle, BundleError>) {
+        let dir = single(
+            name,
+            "import { mount } from \"nsh\";\n\
+             import * as re from \"./re\";\n\
+             mount(() => String(re));\n",
+        );
+        std::fs::write(dir.join("re.ts"), code).unwrap();
+        std::fs::write(dir.join("local.ts"), "export const Local = 1;\n").unwrap();
+        let bundle = bundling(&dir);
+        (dir, bundle)
+    }
+
+    #[test]
+    fn reexports_the_module_does_not_export_fail_the_build() {
+        let (dir, bundle) = reexporting(
+            "reexport-missing",
+            "export { Text } from \"nsh\";\nexport { Txt as T } from \"nsh\";\n",
+        );
+        let error = bundle.unwrap_err().plain;
+        assert!(error.contains("re.ts"), "{error}");
+        assert!(error.contains("`nsh` has no export `Txt`"), "{error}");
+        assert!(error.contains("2:"), "{error}");
+        assert!(error.contains("did you mean `Text`?"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+        // A type re-exported without `type` stays, and is no export.
+        let (dir, bundle) = reexporting("reexport-type", "export { NoSuchProps } from \"nsh\";\n");
+        let error = bundle.unwrap_err().plain;
+        assert!(
+            error.contains("`nsh` has no export `NoSuchProps`"),
+            "{error}"
+        );
+        assert!(
+            error.contains("if `NoSuchProps` is a type, write `export type`"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reexports_of_what_a_module_exports_and_types_bundle() {
+        let (dir, bundle) = reexporting(
+            "reexport-present",
+            "export { Text, AnimatedValue as V } from \"nsh\";\n\
+             export type { NoSuchType } from \"nsh\";\n\
+             export { type NoSuchProps, signal } from \"nsh\";\n\
+             export * from \"nsh\";\n\
+             export * as animated from \"nsh\";\n\
+             export { Local as Txet } from \"./local\";\n",
+        );
+        bundle.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A module without JSX, which the bundler compiles itself, is checked
+    /// alike: its names used as values, not its types.
+    #[test]
+    fn named_imports_of_modules_without_jsx_are_checked() {
+        let (dir, bundle) = reexporting(
+            "import-ts",
+            "import { signal, NoSuchProps, type NoSuchType } from \"nsh\";\n\
+             import { AnimatedValu } from \"nsh\";\n\
+             let props: NoSuchProps | NoSuchType | typeof AnimatedValu | undefined;\n\
+             export const count = signal(0);\n",
+        );
+        bundle.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        let (dir, bundle) = reexporting(
+            "import-ts-missing",
+            "import { signal } from \"nsh\";\n\
+             import { AnimatedValu } from \"nsh\";\n\
+             export const count = signal(AnimatedValu);\n",
+        );
+        let error = bundle.unwrap_err().plain;
+        assert!(error.contains("re.ts"), "{error}");
+        assert!(
+            error.contains("`nsh` has no export `AnimatedValu`"),
+            "{error}"
+        );
+        assert!(error.contains("did you mean `AnimatedValue`?"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

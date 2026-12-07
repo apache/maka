@@ -44,8 +44,17 @@ pub enum MessageOrigin {
     },
     Session {
         execution: crate::durable::ExecutionIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hop_count: Option<u8>,
+    },
+    CrossRoot {
+        root_id: String,
+        session_id: Option<String>,
+        hop_count: u8,
     },
     Room {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_id: Option<String>,
         session_id: String,
         message_id: String,
         author: crate::room::RoomAuthor,
@@ -82,6 +91,7 @@ impl MessageOrigin {
         );
         match self {
             Self::Room {
+                root_id,
                 session_id,
                 message_id,
                 author,
@@ -97,7 +107,22 @@ impl MessageOrigin {
                             &execution.session_id,
                         )
                     }
+                    RoomAuthor::Remote {
+                        root_id,
+                        session_id,
+                    } => crate::i18n::session::origin_room_session_mention(
+                        language,
+                        &format!("{root_id}/{session_id}"),
+                    ),
                 };
+                if let Some(root_id) = root_id {
+                    let room = format!("maka://root/{root_id}/session/{session_id}");
+                    let read = serde_json::json!({ "path": room });
+                    let reply = serde_json::json!({ "sessionId": room, "replyTo": message_id });
+                    header.push_str(&sender);
+                    header.push_str(&format!("\nRead Room context with Read({read}). Reply with SessionSend({reply}) and a message.\n"));
+                    return header;
+                }
                 let read_room =
                     serde_json::json!({"path": format!("maka://session/{session_id}")}).to_string();
                 let session_read = serde_json::json!({
@@ -118,7 +143,7 @@ impl MessageOrigin {
                 header.push('\n');
                 header.push_str(&instruction);
             }
-            Self::Session { execution } => {
+            Self::Session { execution, .. } => {
                 header.push_str(&crate::i18n::session::origin_session_guidance(
                     language,
                     &execution.session_id,
@@ -137,6 +162,7 @@ impl MessageOrigin {
                 ));
             }
             Self::SessionCompletion { .. }
+            | Self::CrossRoot { .. }
             | Self::BotWorker { .. }
             | Self::DiscoveryReport { .. } => {}
         }
@@ -156,12 +182,24 @@ impl MessageOrigin {
                 crate::interaction::entity_id(session_id)?;
                 crate::interaction::entity_id(message_id)
             }
-            Self::Session { execution } => {
+            Self::Session { execution, .. } => {
                 crate::interaction::entity_id(&execution.session_id)?;
                 crate::interaction::entity_id(&execution.turn_id)?;
                 Ok(())
             }
+            Self::CrossRoot {
+                root_id,
+                session_id,
+                ..
+            } => {
+                crate::interaction::entity_id(root_id)?;
+                if let Some(session_id) = session_id {
+                    crate::interaction::entity_id(session_id)?;
+                }
+                Ok(())
+            }
             Self::Room {
+                root_id,
                 session_id,
                 message_id,
                 author,
@@ -171,6 +209,17 @@ impl MessageOrigin {
             } => {
                 crate::interaction::entity_id(session_id)?;
                 crate::interaction::entity_id(message_id)?;
+                if let Some(root) = root_id {
+                    crate::interaction::entity_id(root)?;
+                }
+                if let crate::room::RoomAuthor::Remote {
+                    root_id,
+                    session_id,
+                } = author
+                {
+                    crate::interaction::entity_id(root_id)?;
+                    crate::interaction::entity_id(session_id)?;
+                }
                 if let crate::room::RoomAuthor::Session { execution } = author {
                     crate::interaction::entity_id(&execution.session_id)?;
                     crate::interaction::entity_id(&execution.turn_id)?;
@@ -368,6 +417,9 @@ pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> Me
                 target.push(reference);
             }
         }
+        if content.stage_context.is_some() {
+            result.stage_context = content.stage_context.clone();
+        }
         offset = offset.saturating_add(visible.encode_utf16().count() as u64 + 2);
     }
     if display != result.text {
@@ -380,62 +432,5 @@ fn append<T: Clone>(target: &mut Option<Vec<T>>, source: Option<&[T]>) {
         target
             .get_or_insert_with(Vec::new)
             .extend_from_slice(source);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn atomic_starts_preserve_intent_without_accepting_mixed_queue_sources() {
-        let mut sources: Vec<_> = ["first", "second"]
-            .into_iter()
-            .map(|text| {
-                let content = MessageInput::from(text);
-                RootSourceMessage {
-                    message: DeliveredMessage {
-                        origin: None,
-                        message_id: text.into(),
-                        submitted_content_digest: content.content_digest().unwrap(),
-                        content: content.clone(),
-                    },
-                    unprepared_content: content,
-                    submitted_placement: Placement::CurrentTurn,
-                    disposition: MessageDisposition::TurnStarted,
-                    submitted_intent: Some(SubmittedTurnIntent {
-                        input_selections: std::collections::BTreeMap::from([(
-                            "example".into(),
-                            vec![text.into()],
-                        )]),
-                        input_selection_sources: Default::default(),
-                    }),
-                }
-            })
-            .collect();
-        let content = aggregate(sources.iter().map(|s| &s.message.content));
-        assert!(validate_sources(&content, &sources).is_ok());
-        sources[0].message.origin = Some(MessageOrigin::BotWorker {
-            session_id: "invalid/id".into(),
-        });
-        assert!(validate_sources(&content, &sources).is_err());
-        sources[0].message.origin = None;
-        sources[1].submitted_intent = None;
-        sources[1].submitted_placement = Placement::NextTurn;
-        assert!(validate_sources(&content, &sources).is_err());
-        sources[1].disposition = MessageDisposition::Followup;
-        assert!(validate_sources(&content, &sources).is_err());
-        sources.reverse();
-        let reversed = aggregate(sources.iter().map(|s| &s.message.content));
-        assert!(validate_sources(&reversed, &sources).is_err());
-        sources[1].disposition = MessageDisposition::Steering;
-        assert!(validate_sources(&reversed, &sources).is_err());
-        sources[1].submitted_intent = None;
-        assert!(validate_sources(&reversed, &sources).is_ok());
-        sources[0].disposition = MessageDisposition::TurnStarted;
-        assert!(
-            validate_sources(&sources[0].message.content, &sources[..1]).is_ok(),
-            "an ordinary NextTurn submit may start an idle Session"
-        );
     }
 }

@@ -26,35 +26,106 @@ import { appUpdater } from './appUpdater';
 import { tr } from './locale';
 
 export const ownTitleBar = isAvailable && platform.desktop && platform.idiom !== 'terminal';
-/** The headers' height, which the system's window controls are centered in. */
+/** The headers' height on macOS, which the system's traffic lights are centered in. */
 export const TITLE_BAR_HEIGHT = 48;
+/** Dedicated top chrome bar height on Windows/Linux where native window controls live. */
+export const TOP_CHROME_HEIGHT = 38;
+/** Height of inner panel headers (conversation Header / Stage tab bar) below the top chrome bar. */
+export const PANEL_HEADER_HEIGHT = 36;
+/** True on Windows/Linux desktop where a dedicated top chrome bar owns the window controls strip. */
+export const topChromeBar = ownTitleBar && platform.os !== 'macos';
+/** True on macOS desktop where the window controls sit inline in the top edge of sidebar/headers. */
+export const inlineTitleBar = ownTitleBar && !topChromeBar;
+/** Native window title bar height matching the active desktop chrome layout. */
+export const windowTitleBarHeight = topChromeBar ? TOP_CHROME_HEIGHT : TITLE_BAR_HEIGHT;
 /** Minimum content size matching desktop-shell's `MIN_SIZE` (narrowest layout the sidebar folds for). */
 export const WINDOW_MIN_SIZE = { width: 640, height: 480 } as const;
 /** How far the desktop's content panel sits from the window's top, right and bottom edges. */
 export const PANEL_INSET = 8;
+/** Default top offset for the floating Toaster, clear of the top chrome bar and panel header/tabs. */
+export const TOASTER_TOP = topChromeBar
+  ? TOP_CHROME_HEIGHT + PANEL_HEADER_HEIGHT + 8
+  : PANEL_INSET + TITLE_BAR_HEIGHT + 8;
 
 /** Titles the window (Mission Control, the Dock's and the Window menu's
  * lists) with `title`, else the app's name. */
 export function windowTitle(title: () => string | null) {
   if (!ownTitleBar) return;
   const win = currentWindow();
-  effect(() => win.set({ title: title() ?? 'Maka' }));
+  let previous: string | undefined;
+  effect(() => {
+    const next = title() ?? 'Maka';
+    if (next === previous) return;
+    previous = next;
+    win.set({ title: next });
+  });
 }
 
-/** Room for the window controls at the left end of a header along the top edge. */
+/** Room for OS window controls at the left edge of a top-edge bar or fullscreen overlay. */
 export const controlsLeft = (atLeftEdge: boolean) =>
   ownTitleBar && atLeftEdge ? titleBar().left : 0;
-/** Room for the window controls at the right end (Windows and Linux). */
+/** Room for OS window controls at the right edge of a top-edge bar or fullscreen overlay. */
 export const controlsRight = (atRightEdge: boolean) =>
   ownTitleBar && atRightEdge ? titleBar().right : 0;
-/** Top inset for a card at the right edge of the content panel. */
-export const cardTopInset = (atRightEdge: boolean) =>
-  controlsRight(atRightEdge) > 0 ? Math.max(12, titleBar().height - PANEL_INSET + 4) : 12;
+/** Horizontal padding on an edge of the top chrome bar, staying clear of OS controls on that side. */
+export const topChromeEdgePadding = (controlsInset: number, base = 12) =>
+  controlsInset > 0 ? controlsInset + 8 : base;
 /** A dialog's top padding, kept clear of the window controls. */
 export const dialogTop = (padding: number) =>
-  ownTitleBar ? Math.max(padding, TITLE_BAR_HEIGHT) : padding;
+  ownTitleBar ? Math.max(padding, windowTitleBarHeight) : padding;
+/** Top padding for a full-window floating sidebar drawer `WindowDialog`. */
+export const floatingSidebarDialogTop = () => (topChromeBar ? dialogTop(0) : 0);
 /** Makes a header move the window, as the system's title bar does. */
 export const windowDrag = ownTitleBar ? { windowDrag: true } : undefined;
+/** Whether a pane `Header` renders its own `SidebarToggle` button. */
+export function headerShowsSidebarToggle(browser: {
+  close?: unknown;
+  navigationDocked: boolean;
+  expanded: boolean;
+}) {
+  if (browser.close) return false;
+  if (platform.idiom === 'terminal' || !ownTitleBar) return true;
+  if (browser.navigationDocked) return false;
+  // On Windows/Linux the global top chrome bar holds the toggle for main panes,
+  // while floating narrow-window drawers keep their own toggle/close button.
+  return !topChromeBar || browser.expanded;
+}
+
+export interface TopChromeSidebarTarget {
+  shown(): boolean;
+  toggle(): void;
+}
+
+/** Routes the global top chrome bar's sidebar toggle to the active workspace surface. */
+export function createTopChromeSidebar(options: {
+  mode(): 'conversations' | 'rooms';
+  blocked(): boolean;
+  rooms(): TopChromeSidebarTarget | null;
+  conversations(): TopChromeSidebarTarget | null;
+  computersDrawer(): TopChromeSidebarTarget | null;
+  fallback: TopChromeSidebarTarget;
+}): TopChromeSidebarTarget {
+  const target = () => {
+    if (options.mode() === 'rooms') return options.rooms() ?? options.fallback;
+    return options.computersDrawer() ?? options.conversations() ?? options.fallback;
+  };
+  return {
+    shown: () => target().shown(),
+    toggle() {
+      if (options.blocked()) return;
+      target().toggle();
+    },
+  };
+}
+
+const ROOT_CREATION = Symbol.for('maka.workbench.rootCreation');
+const windowActions = globalThis as typeof globalThis & { [ROOT_CREATION]?: () => boolean };
+export function routeRootCreation(route: () => boolean) {
+  windowActions[ROOT_CREATION] = route;
+  return () => {
+    if (windowActions[ROOT_CREATION] === route) delete windowActions[ROOT_CREATION];
+  };
+}
 
 export interface MenuActions {
   newConversation(): void;
@@ -162,7 +233,13 @@ export function applicationMenu(actions: MenuActions) {
       {
         label: tr('File'),
         submenu: [
-          { label: tr('New conversation'), shortcut: 'mod+n', onSelect: actions.newConversation },
+          {
+            label: tr('New conversation'),
+            shortcut: 'mod+n',
+            onSelect: () => {
+              if (!windowActions[ROOT_CREATION]?.()) actions.newConversation();
+            },
+          },
           { label: `${tr('Choose workspace')}…`, onSelect: actions.chooseWorkspace },
           { label: tr('Browse sessions'), onSelect: actions.sessions },
           { type: 'separator' },

@@ -76,7 +76,7 @@ nsh-engine.workspace = true
 nsh-base.workspace = true
 serde_json.workspace = true
 rustc-hash.workspace = true
-ttf-parser.workspace = true
+skrifa.workspace = true
 libc.workspace = true
 nsh-dev = { workspace = true, features = ["client"], optional = true }
 nsh-testing = { workspace = true, features = ["agent"], optional = true }

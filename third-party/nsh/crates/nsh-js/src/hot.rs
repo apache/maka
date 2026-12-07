@@ -25,6 +25,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::CString,
+    rc::Rc,
 };
 
 use rquickjs::qjs;
@@ -56,6 +57,10 @@ struct Inner {
     factories: HashMap<String, V>,
     /// Modules that never run again (rolldown's runtime).
     fixed: BTreeSet<String>,
+    /// Module id -> the modules it imports, for a module that awaits
+    /// (itself or through them): evaluated and waited for, in order,
+    /// before it runs.
+    waits: HashMap<String, Rc<[String]>>,
     modules: HashMap<String, Module>,
     /// Module id -> the ids of the modules that required it.
     importers: BTreeMap<String, BTreeSet<String>>,
@@ -104,6 +109,8 @@ struct Module {
     components: u32,
     /// Takes its own updates: everything it exports is a component.
     accepts: bool,
+    /// While and once its last run went on asynchronously: that run.
+    ready: Option<V>,
 }
 
 struct Component {
@@ -259,13 +266,26 @@ fn undo_renders(cx: Ctx, renders: Vec<Render>) {
 }
 
 native! {
-    /// `define(id, factory, fixed)`: registers a module factory; fixed
-    /// modules never run again.
+    /// `define(id, factory, fixed, waits)`: registers a module factory;
+    /// fixed modules never run again; `waits` (for a module that awaits)
+    /// lists the modules to evaluate and wait for before it runs.
     fn define(cx, _this, args) {
         let id = js::to_string(cx, args.get(0))?;
         let fixed = js::to_bool(cx, args.get(2));
+        let mut waits = None;
+        if js::is_object(args.get(3)) {
+            let mut ids = Vec::new();
+            js::for_each(cx, args.get(3), |v| {
+                ids.push(js::to_string(cx, v.raw())?);
+                Ok(())
+            })?;
+            waits = Some(Rc::from(ids));
+        }
         with(cx, |h| {
             h.factories.insert(id.clone(), V::dup(cx, args.get(1)));
+            if let Some(waits) = waits {
+                h.waits.insert(id.clone(), waits);
+            }
             if fixed {
                 h.fixed.insert(id);
             }
@@ -276,14 +296,16 @@ native! {
 
 native! {
     /// `start(entry, natives)`: runs the entry; `natives` maps the native
-    /// modules' specifiers to their namespaces.
+    /// modules' specifiers to their namespaces. An entry that awaits
+    /// returns its run (a promise).
     fn start(cx, _this, args) {
         let entry = js::to_string(cx, args.get(0))?;
         with(cx, |h| {
             h.entry = Some(entry.clone());
             h.natives = V::dup(cx, args.get(1));
         });
-        load(cx, &entry).map(|_| V::undefined())
+        load(cx, &entry)?;
+        Ok(ready(cx, &entry).unwrap_or_else(V::undefined))
     }
 }
 
@@ -309,31 +331,69 @@ native! {
         let Some(order) = with(cx, |h| affected(h, changed)) else {
             return Ok(V::bool(false));
         };
-        let mut result = Ok(());
-        for id in &order {
-            with(cx, |h| h.forced = !defined.contains(id));
-            result = run(cx, id);
-            if result.is_err() {
-                break;
-            }
+        // A module that awaits runs the rest later: what fails then is
+        // reported (the update was applied).
+        if let Some(rest) = rerun(cx, Rc::from(order), 0, Rc::new(defined))? {
+            js::upon(cx, rest.raw(), Vec::new(), |_, _, _| Ok(()), |cx, _, error| {
+                js::report(cx, V::dup(cx, error));
+                Ok(())
+            })?;
         }
-        let stale = with(cx, |h| {
-            h.forced = false;
-            let stale = std::mem::take(&mut h.stale);
-            stale
-                .iter()
-                .filter_map(|k| h.components.get(k).map(|c| c.version.clone_ref()))
-                .collect::<Vec<_>>()
-        });
-        result?;
-        crate::reactive::batch_with(cx, || {
-            for version in &stale {
-                let n = crate::reactive::peek_number(cx, version.raw()).unwrap_or(0.0);
-                crate::reactive::set_signal(cx, version.raw(), qjs::JS_NewFloat64(n + 1.0));
-            }
-        });
         Ok(V::bool(true))
     }
+}
+
+/// Runs `order[from..]` (an update's modules) in order, then renders the
+/// stale components again; a promise when one of them goes on
+/// asynchronously (the rest run once it ran).
+fn rerun(cx: Ctx, order: Rc<[String]>, from: usize, defined: Rc<BTreeSet<String>>) -> R<Option<V>> {
+    let mut result = Ok(None);
+    let mut at = from;
+    while at < order.len() {
+        let id = &order[at];
+        at += 1;
+        with(cx, |h| h.forced = !defined.contains(id));
+        result = run(cx, id);
+        if !matches!(result, Ok(None)) {
+            break;
+        }
+    }
+    if let Ok(Some(running)) = result {
+        let next = closure(cx, Vec::new(), move |cx, _, _| {
+            Ok(rerun(cx, order.clone(), at, defined.clone())?.unwrap_or_else(V::undefined))
+        })?;
+        let failed = closure(cx, Vec::new(), |cx, _, args| {
+            finish_update(cx);
+            Err(js::throw(cx, V::dup(cx, args.get(0))))
+        })?;
+        return js::then(cx, running.raw(), next.raw(), failed.raw()).map(Some);
+    }
+    let stale = finish_update(cx);
+    result?;
+    crate::reactive::batch_with(cx, || {
+        for version in &stale {
+            let n = crate::reactive::peek_number(cx, version.raw()).unwrap_or(0.0);
+            crate::reactive::set_signal(cx, version.raw(), qjs::JS_NewFloat64(n + 1.0));
+        }
+    });
+    Ok(None)
+}
+
+/// Ends an update's runs: the versions of the components to render again.
+fn finish_update(cx: Ctx) -> Vec<V> {
+    with(cx, |h| {
+        h.forced = false;
+        let stale = std::mem::take(&mut h.stale);
+        stale
+            .iter()
+            .filter_map(|k| h.components.get(k).map(|c| c.version.clone_ref()))
+            .collect::<Vec<_>>()
+    })
+}
+
+/// The run of module `id` going on asynchronously, if its last one did.
+fn ready(cx: Ctx, id: &str) -> Option<V> {
+    with(cx, |h| h.modules.get(id)?.ready.as_ref().map(V::clone_ref))
 }
 
 /// The modules to run again for `changed`, dependencies before their
@@ -389,6 +449,7 @@ fn load(cx: Ctx, id: &str) -> R<V> {
                 exports: exports.clone_ref(),
                 components: 0,
                 accepts: false,
+                ready: None,
             },
         )
     });
@@ -396,8 +457,48 @@ fn load(cx: Ctx, id: &str) -> R<V> {
     Ok(exports)
 }
 
-/// Runs module `id` (again).
-fn run(cx: Ctx, id: &str) -> R<()> {
+/// Runs module `id` (again): a promise when it goes on asynchronously (it
+/// awaits, itself or through what it imports).
+fn run(cx: Ctx, id: &str) -> R<Option<V>> {
+    let waits = with(cx, |h| h.waits.get(id).cloned());
+    let running = match waits {
+        Some(waits) => Some(after(cx, id.to_owned(), waits, 0)?),
+        None => evaluate(cx, id)?,
+    };
+    if let Some(p) = &running {
+        // Its failure reaches whoever waits for it.
+        js::mark_handled(cx, p.raw());
+    }
+    let kept = running.as_ref().map(V::clone_ref);
+    with(cx, |h| {
+        if let Some(m) = h.modules.get_mut(id) {
+            m.ready = kept;
+        }
+    });
+    Ok(running)
+}
+
+/// Evaluates `waits[from..]` in order, waiting for each one that goes on
+/// asynchronously, then evaluates `id`: a promise of all that.
+fn after(cx: Ctx, id: String, waits: Rc<[String]>, from: usize) -> R<V> {
+    for at in from..waits.len() {
+        load(cx, &waits[at])?;
+        if let Some(running) = ready(cx, &waits[at]) {
+            let (id, waits) = (id.clone(), waits.clone());
+            let next = closure(cx, Vec::new(), move |cx, _, _| {
+                after(cx, id.clone(), waits.clone(), at + 1)
+            })?;
+            return js::then(cx, running.raw(), next.raw(), UNDEFINED);
+        }
+    }
+    match evaluate(cx, &id)? {
+        Some(running) => Ok(running),
+        None => js::resolved(cx, UNDEFINED),
+    }
+}
+
+/// Runs module `id`'s factory: a promise when the factory is async.
+fn evaluate(cx: Ctx, id: &str) -> R<Option<V>> {
     let Some((factory, kept, fixed)) = with(cx, |h| {
         let factory = h.factories.get(id)?.clone_ref();
         let module = h.modules.get_mut(id)?;
@@ -432,15 +533,50 @@ fn run(cx: Ctx, id: &str) -> R<()> {
         UNDEFINED,
         &[module.raw(), exports.raw(), require.raw()],
     );
+    // An async factory stays the module running until it ran.
+    // SAFETY: a check of a live value.
+    if let Ok(running) = &ran
+        && unsafe { qjs::JS_IsPromise(running.raw()) }
+    {
+        let (id, previous) = (Rc::<str>::from(id), Rc::new(RefCell::new(previous)));
+        let ran = {
+            let (id, previous) = (id.clone(), previous.clone());
+            closure(
+                cx,
+                vec![kept.clone_ref(), exports.clone_ref()],
+                move |cx, c, _| {
+                    finish(cx, &id, previous.take(), &c[0], &c[1], true)?;
+                    Ok(V::undefined())
+                },
+            )?
+        };
+        let failed = closure(cx, vec![kept, exports], move |cx, c, args| {
+            let error = V::dup(cx, args.get(0));
+            finish(cx, &id, previous.take(), &c[0], &c[1], false)?;
+            Err(js::throw(cx, error))
+        })?;
+        return js::then(cx, running.raw(), ran.raw(), failed.raw()).map(Some);
+    }
+    let ok = ran.is_ok();
+    finish(cx, id, previous, &kept, &exports, ok)?;
+    ran.map(|_| None)
+}
+
+/// Ends module `id`'s run (`ok` when its factory did not throw): restores
+/// the module running before, undoes what it did not mount again and,
+/// when it ran, forwards its exports.
+fn finish(cx: Ctx, id: &str, previous: Option<String>, kept: &V, exports: &V, ok: bool) -> R<()> {
     with(cx, |h| h.current = previous);
     // What this run did not mount again.
     let left = with(cx, |h| h.pending.remove(id).unwrap_or_default());
     undo_renders(cx, left);
-    ran?;
-    if !js::same(exports.raw(), kept.raw()) {
-        forward(cx, &kept, &exports)?;
+    if !ok {
+        return Ok(());
     }
-    let accepts = accepts(cx, id, &kept)?;
+    if !js::same(exports.raw(), kept.raw()) {
+        forward(cx, kept, exports)?;
+    }
+    let accepts = accepts(cx, id, kept)?;
     with(cx, |h| {
         if let Some(m) = h.modules.get_mut(id) {
             m.accepts = accepts;

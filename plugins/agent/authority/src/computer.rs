@@ -96,6 +96,7 @@ pub trait NativeCallAccess: Access {
         &'a self,
         session_id: &'a str,
         through: Option<u64>,
+        before: Option<&'a str>,
         context: &'a Context,
     ) -> BoxFuture<'a, Result<(String, Option<u64>), ToolError>>;
 }

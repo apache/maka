@@ -114,8 +114,14 @@ export const desktop = computed(() => windowSize().width >= (platform.desktop ? 
  * toolbar and Ctrl+B / Cmd+B hide and show it; kept while the app runs). */
 export const sidebarOpen = signal(true);
 
+/** Whether the desktop layout's content pane sits beside the sidebar. It
+ * follows `sidebarOpen`, except that while the sidebar opens the pane keeps
+ * the whole window and slides off it, taking its place beside the sidebar
+ * once it gets there. */
+export const paneDocked = signal(true);
+
 /** The width of the desktop layout's content pane, right of the sidebar. */
-export const paneWidth = () => windowSize().width - (sidebarOpen() ? SIDEBAR : 0);
+export const paneWidth = () => windowSize().width - (paneDocked() ? SIDEBAR : 0);
 
 /** How many columns at least `min` pt wide fit in `width` (the content
  * pane by default), with `gap` between them and 32 pt gutters: 1 to `max`. */

@@ -320,8 +320,6 @@ impl AppView {
             idiom: Idiom::Terminal,
             color_scheme: options.appearance.resolve(options.capabilities.background),
             reduce_motion: false,
-            native_focus_scopes: true,
-            fallback_key_bindings: true,
             // The core lays out on the terminal's Cells: every frame here is
             // whole Cells and every border owns its own.
             cell: Some(nsh_core::Size::new(
@@ -445,8 +443,6 @@ impl AppView {
             }
         }
         config.environment.window = viewport;
-        config.environment.native_focus_scopes = true;
-        config.environment.fallback_key_bindings = true;
         config
             .environment
             .cell
@@ -730,12 +726,6 @@ impl AppView {
     }
 
     /// Current native focus ancestry from focused leaf to `ROOT_ID`.
-    pub fn focus_path(&self) -> Vec<nsh_core::NodeId> {
-        if self.tree.dialogs.is_shown() || self.tree.menus.is_open() {
-            return Vec::new();
-        }
-        self.keyboard.focus_path(&self.tree)
-    }
 
     /// Current terminal cursor position for the active minibuffer or focused editable input.
     pub fn cursor_position(&self) -> Option<Position> {
@@ -1079,7 +1069,6 @@ impl AppView {
             self.bar_drag = None;
             self.selection.clear();
             let control = self.surface.control();
-            self.keyboard.set_scope(None, &self.tree);
             if let Some(control) = &control {
                 self.keyboard.focus(None, &mut self.tree, control);
                 self.pointer.leave(&mut crate::input::PointerContext {
@@ -1274,7 +1263,13 @@ impl AppView {
                 };
                 if self.selection.handle(mouse, scene, self.pointer.clicks()) {
                     self.pointer.cancel(&mut self.tree, Some(&control));
-                    self.keyboard.focus(None, &mut self.tree, &control);
+                    if self.selection.has_selection()
+                        || (matches!(mouse.kind, crate::MouseKind::Down(_))
+                            && self.press_focus.is_none())
+                    {
+                        self.press_focus = None;
+                        self.keyboard.focus(None, &mut self.tree, &control);
+                    }
                     self.surface.wake.notify();
                     return Handled::Yes;
                 }
@@ -1395,18 +1390,6 @@ impl AppView {
                     && let Some(crate::key_scheme::Action::Quit) =
                         crate::key_scheme::terminal(stroke)
                 {
-                    if let Some(control) = self.surface.control()
-                        && self.keyboard.fallback_shortcut(
-                            &self.tree,
-                            stroke,
-                            false,
-                            self.options.capabilities.command_key,
-                            &control,
-                        )
-                    {
-                        self.surface.wake.notify();
-                        return Some(Handled::Yes);
-                    }
                     self.tree.exit = true;
                     return Some(Handled::Yes);
                 }
@@ -1453,19 +1436,6 @@ impl AppView {
                     && let Some(crate::key_scheme::Action::Quit) =
                         crate::key_scheme::terminal(stroke)
                 {
-                    if let Some(control) = self.surface.control()
-                        && self.keyboard.fallback_shortcut(
-                            &self.tree,
-                            stroke,
-                            false,
-                            self.options.capabilities.command_key,
-                            &control,
-                        )
-                    {
-                        self.tree.menus.clear();
-                        self.surface.wake.notify();
-                        return Some(Handled::Yes);
-                    }
                     self.tree.exit = true;
                     return Some(Handled::Yes);
                 }
@@ -1704,25 +1674,38 @@ impl AppView {
         self.catch_up_with_focus();
         let command_key = self.options.capabilities.command_key;
         let selecting = self.selection.is_active();
-        // The app's shortcuts and its menus' come first.
-        let field_selected = self
-            .editing_field()
+        // Bare Ctrl+C with a non-empty native selection copies before app
+        // shortcuts (such as terminal interrupt), and Escape / Ctrl+G cancels
+        // a page selection while an unselected input holds focus. Other Copy
+        // aliases check explicit app shortcuts first, then copy if unhandled.
+        let editing_field = self.editing_field();
+        let field_selected = editing_field
             .and_then(|id| self.tree.get(id)?.field.as_ref())
             .is_some_and(|f| f.model.has_selection());
         if let Some(stroke) = stroke
-            && ((self.editing_field().is_some()
-                && !field_selected
-                && self.selection.key_while_editing(
-                    key,
-                    modifiers,
-                    &self.tree,
-                    &self.geometry,
-                    self.clipboard.as_ref(),
-                ))
+            && ((field_selected && self.handle_field_copy(stroke, &control))
+                || (!field_selected
+                    && self.selection.pre_shortcut_key(
+                        key,
+                        modifiers,
+                        editing_field.is_some(),
+                        &self.tree,
+                        &self.geometry,
+                        self.clipboard.as_ref(),
+                    ))
                 || self
                     .keyboard
                     .shortcut(&self.tree, stroke, repeat, command_key, &control)
                 || self.menu_shortcut(stroke, repeat, false))
+        {
+            self.surface.wake.notify();
+            return Handled::Yes;
+        }
+        // A key no binding took types its character for the bindings of
+        // typed characters (a list's typeahead).
+        if self
+            .keyboard
+            .typed(&self.tree, key, stroke, modifiers, repeat, &control)
         {
             self.surface.wake.notify();
             return Handled::Yes;
@@ -1754,11 +1737,18 @@ impl AppView {
                 &mut self.tree,
                 &self.geometry,
                 &control,
-                modifiers,
             );
         }
         let mut handled = if let Some(stroke) = stroke
-            && (self.handle_field_key(key, stroke, &control)
+            && ((!field_selected
+                && self.selection.copy_key(
+                    key,
+                    modifiers,
+                    &self.tree,
+                    &self.geometry,
+                    self.clipboard.as_ref(),
+                ))
+                || self.handle_field_key(key, stroke, &control)
                 || self.selection.key(
                     key,
                     modifiers,
@@ -1782,36 +1772,19 @@ impl AppView {
                 .filter(|a| !matches!(a, crate::key_scheme::Action::Quit))
         {
             self.keyboard
-                .action(action, &mut self.tree, &self.geometry, &control, modifiers)
+                .action(action, &mut self.tree, &self.geometry, &control)
         } else {
             Handled::Ignored
         };
         if handled == Handled::Ignored
             && let Some(stroke) = stroke
         {
-            if self
-                .keyboard
-                .fallback_shortcut(&self.tree, stroke, repeat, command_key, &control)
-                || crate::key_scheme::arrow(stroke).is_some_and(|arrow| {
-                    self.keyboard.fallback_shortcut(
-                        &self.tree,
-                        arrow,
-                        repeat,
-                        command_key,
-                        &control,
-                    )
-                })
-            {
-                handled = Handled::Yes;
-            } else if let Some(crate::key_scheme::Action::Quit) =
-                crate::key_scheme::terminal(stroke)
-            {
+            if let Some(crate::key_scheme::Action::Quit) = crate::key_scheme::terminal(stroke) {
                 handled = self.keyboard.action(
                     crate::key_scheme::Action::Quit,
                     &mut self.tree,
                     &self.geometry,
                     &control,
-                    modifiers,
                 );
             }
         }
@@ -1951,6 +1924,47 @@ impl AppView {
             .then_some(id)
     }
 
+    fn handle_field_copy(
+        &mut self,
+        stroke: nsh_core::keymap::Keystroke,
+        control: &nsh_engine::EngineControl,
+    ) -> bool {
+        // Only bare Ctrl+C preempts app shortcuts (so active selections copy
+        // before terminal interrupt). Explicit bindings like Ctrl+Shift+C on an
+        // embedded PTY still run before native editing copy aliases.
+        let ctrl_c = stroke.key == nsh_core::keymap::Key::Char('c')
+            && stroke.modifiers.ctrl
+            && !stroke.modifiers.alt
+            && !stroke.modifiers.shift
+            && !stroke.modifiers.cmd;
+        if !ctrl_c {
+            return false;
+        }
+        let Some(id) = self.editing_field() else {
+            return false;
+        };
+        let view = self.tree.get_mut(id).unwrap();
+        let events = view.events;
+        let config = view.input.as_ref().unwrap();
+        let field = view.field.as_mut().unwrap();
+        if !field.model.has_selection() {
+            return false;
+        }
+        field.edit(
+            crate::key_scheme::EditAction::Copy,
+            false,
+            crate::text_input::EditContext {
+                config,
+                events,
+                kill: &mut self.kill,
+                clipboard: self.clipboard.as_ref(),
+                id,
+                control,
+            },
+        );
+        true
+    }
+
     fn handle_field_key(
         &mut self,
         key: &str,
@@ -1992,7 +2006,6 @@ impl AppView {
                     control,
                 },
             ) {
-                self.keyboard.set_scope(None, &self.tree);
                 self.keyboard.focus(None, &mut self.tree, control);
             }
             true
@@ -2208,14 +2221,9 @@ impl AppView {
                         .pressed_stop(hit.node, &self.tree, &self.geometry)
                 });
             self.press_focus = stop;
-            if stop.is_none() {
-                self.keyboard.set_scope(hit.map(|h| h.node), &self.tree);
-                if self.editing_field().is_some() {
-                    self.keyboard.focus(None, &mut self.tree, &control);
-                    self.surface.wake.notify();
-                }
-            } else {
-                self.keyboard.set_scope(None, &self.tree);
+            if stop.is_none() && self.editing_field().is_some() {
+                self.keyboard.focus(None, &mut self.tree, &control);
+                self.surface.wake.notify();
             }
             false
         }
@@ -2301,6 +2309,7 @@ impl AppView {
         advance_frame: bool,
     ) -> Option<String> {
         let started = self.perf.as_ref().map(|_| Instant::now());
+        let drawn = area;
         // The application menu's bar is the top row; the app has the rows
         // below it (all of them while the bar hides itself).
         let reserved = self.tree.menus.reserves_row() && area.height > 1;
@@ -2561,10 +2570,11 @@ impl AppView {
                 if let Some(nodes) = kept {
                     control.keep_rendered(nodes);
                 }
-                for (id, text, start, ends) in changes {
+                for (id, text, start, ends, dragging) in changes {
                     let mut fields = vec![
                         ("text", nsh_core::PayloadValue::Str(text)),
                         ("start", nsh_core::PayloadValue::Number(f64::from(start))),
+                        ("dragging", nsh_core::PayloadValue::Bool(dragging)),
                     ];
                     // The core places them in list items.
                     if let Some(ends) = ends {
@@ -2627,7 +2637,6 @@ impl AppView {
                         crate::keyboard::reveal_frame(&mut self.tree, &self.geometry, id, frame);
                         self.surface.wake.notify();
                     } else if !focus && self.keyboard.focused == Some(id) {
-                        self.keyboard.set_scope(None, &self.tree);
                         self.keyboard.focus(None, &mut self.tree, &control);
                         self.surface.wake.notify();
                     } else if focus
@@ -2670,6 +2679,9 @@ impl AppView {
             perf.pending.draw = drawing.elapsed();
             perf.draw(area, buffer);
         }
+        // Everything is drawn: no wide character is left cut by what was
+        // drawn over its second half (a menu's line, an overlay's frame).
+        crate::render::keep_wide_glyphs_whole(buffer, drawn);
         self.images.finish(buffer);
         let painted = if self.options.capabilities.hyperlinks {
             &self.tree.links
@@ -2784,7 +2796,6 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use nsh_base::rich_editor::view::rich_editor;
     use nsh_core::prelude::*;
     use ratatui_core::{backend::TestBackend, terminal::Terminal};
 
@@ -2851,13 +2862,12 @@ mod tests {
                     .child(text("Enable")),
             )
             .child(
-                rich_editor()
+                nsh_core::element::input()
                     .auto_focus(true)
-                    .editable(move || editable.get())
-                    .readonly_sink(true)
-                    .accessibility_label(Some(SharedString::from("Message composer")))
+                    .readonly(move || !editable.get())
+                    .label("Message composer")
                     .on_focus(move |_: &()| focused.set("composer"))
-                    .flex_1(),
+                    .h(px(16.0)),
             )
     }
 

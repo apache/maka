@@ -46,9 +46,9 @@ pub(crate) struct Selection {
     next: Option<Instant>,
     /// The scroll moved under the drag: extend it at `point` once laid out again.
     follow: bool,
-    /// The selectable view, selected text and ends last reported to its
-    /// `onSelectionChange` (kept when the selection clears).
-    reported: Option<(NodeId, String, Option<Ends>)>,
+    /// The selectable view, selected text, ends and dragging state last
+    /// reported to its `onSelectionChange` (kept when the selection clears).
+    reported: Option<(NodeId, String, Option<Ends>, bool)>,
     /// The texts of the ends' virtual list rows, kept rendered while
     /// scrolled away (kept when the selection clears, to release them).
     kept: KeptRows,
@@ -59,8 +59,8 @@ pub(crate) struct Selection {
 pub(crate) type Ends = [(u64, u32); 2];
 
 /// An `onSelectionChange` due: the selectable view, the selected text,
-/// where it starts and its ends.
-pub(crate) type Change = (NodeId, String, u32, Option<Ends>);
+/// where it starts, its ends, and whether a drag is active.
+pub(crate) type Change = (NodeId, String, u32, Option<Ends>, bool);
 
 /// How often a drag held past a scroll view's edge scrolls it, by as many
 /// Cells as the pointer is past the edge.
@@ -198,6 +198,11 @@ impl Selection {
         self.root.is_some()
     }
 
+    /// Whether the active selection area currently holds a non-empty range.
+    pub(crate) fn has_selection(&self) -> bool {
+        self.root.is_some() && !self.model.is_empty()
+    }
+
     /// `ref.clearSelection()` on view `id`: clears the selection when its
     /// selectable view is `id`, inside it or around it.
     pub(crate) fn clear_in(&mut self, tree: &Mounter, id: NodeId) {
@@ -255,33 +260,36 @@ impl Selection {
                 view.props.selectable_view && view.events.contains(EventKind::SelectionChange)
             })
         });
-        if let Some((id, text, _)) = &self.reported
+        if let Some((id, text, _, _)) = &self.reported
             && Some(*id) != current
         {
             if !text.is_empty() && tree.get(*id).is_some() {
-                out.push((*id, String::new(), 0, None));
+                out.push((*id, String::new(), 0, None, false));
             }
             self.reported = None;
         }
         if let Some(root) = current {
-            let (text, start, ends) = if self.model.is_empty() {
-                (String::new(), 0, None)
+            let (text, start, ends, dragging) = if self.model.is_empty() {
+                (String::new(), 0, None, false)
             } else {
                 let texts = Texts::new(tree, geometry, root);
+                let text = self.model.text(&texts);
+                let dragging = !text.is_empty() && self.dragging && self.taking;
                 (
-                    self.model.text(&texts),
+                    text,
                     self.model.start_offset(&texts),
                     self.model.ends(&texts),
+                    dragging,
                 )
             };
             let last = self
                 .reported
                 .as_ref()
-                .map_or(("", None), |(_, t, e)| (t.as_str(), *e));
-            if (text.as_str(), ends) != last {
-                out.push((root, text.clone(), start, ends));
+                .map_or(("", None, false), |(_, t, e, d)| (t.as_str(), *e, *d));
+            if (text.as_str(), ends, dragging) != last {
+                out.push((root, text.clone(), start, ends, dragging));
             }
-            self.reported = Some((root, text, ends));
+            self.reported = Some((root, text, ends, dragging));
         }
         out
     }
@@ -533,10 +541,39 @@ impl Selection {
         false
     }
 
-    /// While an input without its own selection holds focus, a non-empty page
-    /// selection still owns Copy and Escape; any other key clears it first so
-    /// the focused input edits cleanly.
-    pub(crate) fn key_while_editing(
+    /// Runs before app shortcuts for a non-empty page selection:
+    /// - bare Ctrl+C always copies (beating app-level `ctrl+c` interrupt),
+    /// - Escape / Ctrl+G clears the selection when an input without its own
+    ///   selection holds focus,
+    /// - other Copy aliases (Ctrl+Shift+C, Cmd+C, Ctrl+Insert, Alt+W) are left
+    ///   intact so explicit app shortcuts run first and `copy_key` copies if
+    ///   none match,
+    /// - any other key clears the selection while editing so bursts such as
+    ///   Ctrl+A -> Ctrl+C reach the editor cleanly.
+    pub(crate) fn pre_shortcut_key(
+        &mut self,
+        key: &str,
+        modifiers: crate::Modifiers,
+        editing: bool,
+        tree: &Mounter,
+        geometry: &[Geometry],
+        clipboard: &dyn nsh_core::clipboard::ClipboardBackend,
+    ) -> bool {
+        if !self.has_selection() {
+            return false;
+        }
+        if is_bare_ctrl_c(key, modifiers) || (editing && is_cancel_key(key, modifiers)) {
+            return self.key(key, modifiers, tree, geometry, clipboard);
+        }
+        if editing && !is_copy_key(key, modifiers) {
+            self.clear();
+        }
+        false
+    }
+
+    /// Copies a still-active page selection on any Copy alias after explicit
+    /// app shortcuts have had a chance to handle the keystroke.
+    pub(crate) fn copy_key(
         &mut self,
         key: &str,
         modifiers: crate::Modifiers,
@@ -544,19 +581,9 @@ impl Selection {
         geometry: &[Geometry],
         clipboard: &dyn nsh_core::clipboard::ClipboardBackend,
     ) -> bool {
-        if self.root.is_none() || self.model.is_empty() {
-            return false;
-        }
-        let copy_or_escape = key == "Escape"
-            || (modifiers.ctrl && key == "g")
-            || ((modifiers.ctrl || modifiers.cmd) && key.eq_ignore_ascii_case("c"))
-            || (modifiers.ctrl && key == "Insert")
-            || (modifiers.alt && key == "w");
-        if copy_or_escape {
-            return self.key(key, modifiers, tree, geometry, clipboard);
-        }
-        self.clear();
-        false
+        self.has_selection()
+            && is_copy_key(key, modifiers)
+            && self.key(key, modifiers, tree, geometry, clipboard)
     }
 
     pub(crate) fn draw(&mut self, scene: Scene<'_>, buffer: &mut Buffer) {
@@ -610,4 +637,29 @@ impl Selection {
             }
         }
     }
+}
+
+fn is_bare_ctrl_c(key: &str, modifiers: crate::Modifiers) -> bool {
+    modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.cmd
+        && key.eq_ignore_ascii_case("c")
+}
+
+fn is_cancel_key(key: &str, modifiers: crate::Modifiers) -> bool {
+    key == "Escape"
+        || (modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.cmd && key == "g")
+}
+
+fn is_copy_key(key: &str, modifiers: crate::Modifiers) -> bool {
+    (((modifiers.ctrl && !modifiers.cmd) || (modifiers.cmd && !modifiers.ctrl))
+        && !modifiers.alt
+        && key.eq_ignore_ascii_case("c"))
+        || (modifiers.ctrl
+            && !modifiers.shift
+            && !modifiers.alt
+            && !modifiers.cmd
+            && key == "Insert")
+        || (modifiers.alt && !modifiers.ctrl && !modifiers.shift && !modifiers.cmd && key == "w")
 }

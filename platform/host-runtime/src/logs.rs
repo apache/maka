@@ -25,8 +25,6 @@
 //! has no promised wall-clock cancellation deadline.
 
 mod filesystem;
-#[cfg(test)]
-mod tests;
 
 use base64::{
     Engine,

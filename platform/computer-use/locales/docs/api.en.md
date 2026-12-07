@@ -23,7 +23,7 @@ Entry points (selection emits initial state):
   Window entries include `pid` and `bindable`. Select a window with `bindable: true`.
   An unavailable binding includes `bindingError`. Bindable macOS entries also include
   `applicationId` and `appPath`. App consent and live identity are checked when binding.
-- `const app = await cua.getApp("Name / bundle ID / app path")` or `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` or `getApp({windowId}, {emit?})`.
   macOS launches a missing app. Windows getApp selects an already open window;
   use `await cua.computer.launch_app({app: appId})` with an ID from cua.listApps(),
   then refresh inventory and select its exact window.
@@ -72,7 +72,7 @@ and network APIs are unavailable. `cua.rewriteDocumentation()` reprints this ref
 <!-- doc: actions desktop -->
 App and Tab actions:
 - `await app.bringToFront()` persistently activates the exact bound native window. It sends no key or pointer input and reports an unknown outcome if the desktop cannot confirm activation.
-- `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y])`.
+- `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y], {deliveryMode?, button?, modifier?, durationMs?, steps?})`.
 - `scroll(index | [x,y], "up" | "down" | "left" | "right", distance?)`.
 - Native apps also accept mouse buttons `l/r/m` and directions `u/d/l/r`.
   macOS trims and ignores case for these names and also accepts buttons `0/1/2`
@@ -91,9 +91,11 @@ Tab input: `typeText(index|null, text)`, `paste(index|null, text, {format?})`,
 Use `null` for current focus. Key examples: `Return`, `Tab`, `super+a`, `shift+Left`.
 Paste formats: `text` (default), `md` (Markdown source as plain text), and `html`.
 Native Linux and Windows apps support only `text`.
-Native HTML paste is macOS-only and needs a readable editable value and selection. It temporarily
-activates the exact window, preserves its selection, and restores the prior clipboard
-unless the user copied something newer. An unchanged value is reported as uncertain.
+Native macOS paste needs a readable editable value and selection. Plain-text paste tries
+background accessibility replacement first; clipboard paste tries background delivery to the
+exact window before temporarily activating it, preserves its selection, and restores the prior
+clipboard unless the user copied something newer. Native HTML paste is macOS-only. An unchanged
+value is reported as uncertain.
 Browser HTML paste requires an observed contenteditable element.
 
 Navigation supports HTTP(S) and about:blank and waits for an observable document.
@@ -117,12 +119,10 @@ target. On macOS, indexed clicks (`app.click(index, {mouseButton?, clickCount?})
 A successful input dispatch does not establish the resulting application state.
 Browser coordinate actions use CSS viewport coordinates and require no screenshot.
 Screenshots do not scale these coordinates.
-Linux window-local coordinates can be used without taking a screenshot. Native
-Linux/Windows screenshot mappings survive input actions until another observation
-replaces them; an AX-only observation clears the image mapping. Windows coordinate
-input then requires another screenshot. A window geometry change invalidates a
-stored mapping. macOS coordinate input currently requires a fresh screenshot after
-an action.
+Linux window-local coordinates can be used without taking a screenshot. Native screenshot mappings (macOS, Linux, and Windows) survive input actions until
+another observation replaces them or the window geometry/scale changes; an AX-only
+observation clears the image mapping, while screenshot-only observation preserves
+retained macOS accessibility elements and prints pixel dimensions (`Screenshot: WxH px`).
 Native semantic actions use retained accessibility elements. Application menus
 are scoped to their owning process and the exact bound window; closed menu
 contents are omitted until the menu is opened. Menu interaction may activate the
@@ -131,12 +131,14 @@ Native coordinate and keyboard input defaults to background delivery to the exac
 bound window. Unsupported background delivery is reported; input is not automatically
 replayed in the foreground. Unverified effects may already have been delivered.
 Prefer browser Tab operations for websites: they avoid desktop focus and pointer
-input. For native text entry prefer `typeText` or `setValue`; macOS `paste` uses the
-system clipboard and foreground keyboard input. Native menus may activate their
-window. Some coordinate routes can move the system pointer; delivery metadata
-reports the actual route. Native `app.pressKey(key, {deliveryMode:"foreground"})`
-and `app.typeText(text, {deliveryMode:"foreground"})` explicitly request a foreground
-route when needed; the default is `"background"`. Do not retry an unverified input
+input. For native text entry prefer `typeText` or `setValue`; macOS `paste` prefers
+background delivery and falls back to foreground clipboard paste only when needed.
+Native menus may activate their window. Some coordinate routes can move the system
+pointer; delivery metadata reports the actual route. Native
+`app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})` (macOS/Windows), `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})`,
+and `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})`
+explicitly request a foreground route when needed (such as titlebar moves, window
+resizes, or cross-window drags); the default is `"background"`. Do not retry an unverified input
 automatically or silently switch modes.
 <!-- /doc -->
 

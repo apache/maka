@@ -47,11 +47,6 @@ pub(super) struct RetainedScope {
 }
 
 impl RetainedScope {
-    #[cfg(test)]
-    pub(super) fn close_request(&self) -> CancellationToken {
-        self.close_requested.clone()
-    }
-
     async fn release(self: &Arc<Self>, owner: &Arc<Owner>, session: &str) {
         let mut runs = owner.runs.state().await;
         if let Some(material) = self.material.lock().unwrap().take() {

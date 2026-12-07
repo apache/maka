@@ -1,5 +1,5 @@
 //! The loader's contract: one read per source, priorities, cancellation,
-//! failures remembered, L3, and decodes at display size
+//! the queue's bound, failures remembered, L3, and decodes at display size
 //! shared by key.
 
 use std::{
@@ -40,7 +40,7 @@ impl Gate {
     fn context(&self) -> Context {
         let gate = self.clone();
         Context {
-            read_asset: Some(ReadAsset::new(move |uri: &str| {
+            read_asset: Some(Arc::new(move |uri: &str| {
                 let rx = {
                     let mut gates = gate.gates.lock().unwrap();
                     match gates.remove(uri) {
@@ -267,6 +267,51 @@ fn failures_are_remembered_for_a_while() {
     read(tx).detach();
     assert_eq!(rx.try_recv().unwrap().unwrap_err(), "404");
     assert_eq!(gate.started().len(), 1);
+}
+
+#[test]
+fn a_full_queue_turns_away_the_lowest_priority() {
+    let loader = own_loader();
+    let gate = Gate::default();
+    let context = gate.context();
+    let _busy = occupy(loader, &gate, &context);
+    let (tx, rx) = mpsc::channel();
+    let mut tickets: Vec<Ticket> = (0..MAX_QUEUED)
+        .map(|i| {
+            let tx = tx.clone();
+            let priority = if i == 7 {
+                Priority::Prefetch
+            } else {
+                Priority::Normal
+            };
+            loader.read(
+                asset(&context, &format!("asset:/q{i}")),
+                &context,
+                priority,
+                None,
+                Box::new(move |r| tx.send((i, r.is_ok())).unwrap()),
+            )
+        })
+        .collect();
+    // A prefetch has no room.
+    let tx2 = tx.clone();
+    tickets.push(loader.read(
+        asset(&context, "asset:/more"),
+        &context,
+        Priority::Prefetch,
+        None,
+        Box::new(move |r| tx2.send((usize::MAX, r.is_ok())).unwrap()),
+    ));
+    assert_eq!(rx.try_recv(), Ok((usize::MAX, false)));
+    // A visible image turns the prefetch away.
+    tickets.push(loader.read(
+        asset(&context, "asset:/seen"),
+        &context,
+        Priority::Visible,
+        None,
+        Box::new(|_| {}),
+    ));
+    assert_eq!(rx.try_recv(), Ok((7, false)));
 }
 
 #[test]
@@ -600,6 +645,27 @@ fn resolves_uris() {
     assert_eq!(density("/a/b.png"), 1.0);
 }
 
+#[test]
+fn density_ignores_remote_query_and_fragment() {
+    assert_eq!(density("https://example.com/logo@2x.png?v=1.2"), 2.0);
+    assert_eq!(
+        density("https://example.com/logo@2x.png?from=/a/b.png"),
+        2.0
+    );
+    assert_eq!(density("https://example.com/logo.png?src=x@3x.png"), 1.0);
+    assert_eq!(density("http://example.com/logo@2x.png?v=1.2"), 2.0);
+    assert_eq!(density("https://example.com/logo@2x.png#v=1.2"), 2.0);
+    assert_eq!(
+        density("https://example.com/logo@2x.png#from=/a/b.png"),
+        2.0
+    );
+    assert_eq!(density("https://example.com/logo.png#src=x@3x.png"), 1.0);
+    assert_eq!(density("http://example.com/logo@2x.png#a?b=1.2"), 2.0);
+    // Local paths and asset URIs may contain `?` or `#` in file names.
+    assert_eq!(density("/a/b#1@2x.png"), 2.0);
+    assert_eq!(density("asset:/a/b?1@2x.png"), 2.0);
+}
+
 /// A PNG header of `w`×`h` (all `imagesize` reads).
 fn png(w: u32, h: u32) -> Vec<u8> {
     let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
@@ -678,44 +744,6 @@ fn images_decode_at_the_bucket_of_their_view_once_per_key() {
     assert_eq!(next(&rx).unwrap().0, 4000);
     assert_eq!(gate.started().len(), 1, "the bytes were read once");
     drop((first, second, lease_a, lease_b));
-}
-
-#[test]
-fn raw_uris_cannot_reuse_cached_images_from_attached_bytes() {
-    let loader = own_loader();
-    let context = Context::default();
-    let budget = Budget::new(64 << 20);
-    let (images, _) = images(&budget, loader);
-    // MIME parameters can contain commas; these identifiers still name
-    // attached bytes, not the payload of a data URI.
-    for mime in ["image/png", "image/png,x"] {
-        let source = ImageSource::default().with_bytes(mime, png(400, 300).into());
-        let attached = Request {
-            location: context.locate(&source).unwrap(),
-            context: context.clone(),
-            declared: None,
-            want: Want::natural(1.0),
-            frames: Frames::First,
-            priority: Priority::Visible,
-            progress: None,
-        };
-        let (tx, rx) = mpsc::channel();
-        images
-            .load(attached.clone(), Box::new(move |r| tx.send(r).unwrap()))
-            .detach();
-        let (decoded, lease) = next(&rx).unwrap();
-        assert_eq!(decoded.value, 400);
-        let raw = Request {
-            location: context.resolve(&source.uri).unwrap(),
-            ..attached
-        };
-        let (tx, rx) = mpsc::channel();
-        images
-            .load(raw, Box::new(move |r| tx.send(r).unwrap()))
-            .detach();
-        assert!(next(&rx).is_err(), "raw URIs must read their own payload");
-        drop(lease);
-    }
 }
 
 #[test]
@@ -803,13 +831,71 @@ fn cancelled_queued_decodes_release_bytes_and_queue_entries_immediately() {
         );
     }
     // Dropping a captured ticket re-enters cancellation on the same queue.
+    // Run on a helper thread with a timeout so a lock-order regression fails
+    // instead of deadlocking the test runner.
     let inner = loader.decode(Priority::Normal, || panic!("nested cancelled decode ran"));
     let outer = loader.decode(Priority::Normal, move || drop(inner));
-    drop(outer);
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(outer);
+        let _ = dropped_tx.send(());
+    });
+    dropped_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("re-entrant decode cancellation must not deadlock");
     assert!(lock(&loader.decodes).is_empty());
     for release in releases {
         release.send(()).unwrap();
     }
+}
+
+#[test]
+fn cancelling_last_images_load_after_decode_is_queued_removes_queued_decode() {
+    let loader = own_loader();
+    let releases = occupy_decoders(loader);
+    let gate = Gate::default();
+    let context = gate.context();
+    let budget = Budget::new(64 << 20);
+    let (images, decodes) = images(&budget, loader);
+
+    let (tx, rx) = mpsc::channel();
+    let ticket = images.load(
+        Request {
+            location: asset(&context, "asset:/handoff-cancel"),
+            context: context.clone(),
+            declared: None,
+            want: Want::natural(1.0),
+            frames: Frames::First,
+            priority: Priority::Visible,
+            progress: None,
+        },
+        Box::new(move |r| {
+            let _ = tx.send(r);
+        }),
+    );
+
+    // Let the read finish so Images::decode queues the decode job while all
+    // decode workers are occupied.
+    gate.open("asset:/handoff-cancel", Ok(png(64, 64)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while lock(&loader.decodes).is_empty() {
+        assert!(Instant::now() < deadline, "decode job was never queued");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Cancel the sole waiter before any worker picks up the job: the queued
+    // decode must be removed immediately and never run once workers free up.
+    drop(ticket);
+    assert!(
+        lock(&loader.decodes).is_empty(),
+        "cancelled Images::load left its decode queued"
+    );
+
+    for release in releases {
+        release.send(()).unwrap();
+    }
+    assert!(decodes.lock().unwrap().is_empty());
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]

@@ -274,6 +274,104 @@ fn a_sheet_goes_once_its_motion_ends_on_a_manual_clock() {
         .unwrap();
 }
 
+/// When [`ClosingScreen`]'s sheet closes, after it opened with the app.
+const CLOSE_AT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A sheet open from the start that closes by itself at [`CLOSE_AT`]: its
+/// close needs no step, which would run its motion to the end at once.
+#[component]
+fn ClosingScreen() -> impl IntoElement {
+    let open = signal(true);
+    set_timeout(CLOSE_AT, move || open.set(false));
+    view().child(
+        sheet()
+            .open(move || Some(open.get()))
+            .child(view().h(px(200.0)).child(text("Sheet body"))),
+    )
+}
+
+/// A [`ClosingScreen`] on a manual clock, its sheet in, and the app's time
+/// when it closes.
+fn closing_app() -> (Headless, std::time::Duration) {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ClosingScreen>())
+    })
+    .unwrap();
+    let opened = app.clock().now();
+    app.first_render().unwrap();
+    assert!(app.shows("Sheet body"), "the sheet is in");
+    let elapsed = app.clock().now() - opened;
+    assert!(
+        elapsed < CLOSE_AT,
+        "it came in before it closes: {elapsed:?}"
+    );
+    (app, CLOSE_AT - elapsed)
+}
+
+/// Moves the engine's manual clock by `by` (its timers run) and applies
+/// its batches, taking no display frame: the native animations do not
+/// move, as on a platform that has not run its next frame yet.
+fn engine_time(app: &mut Headless, by: std::time::Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.engine().control().advance_clock(by, move || {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the engine moves its clock");
+    while app.next_batch(std::time::Duration::ZERO).is_some() {}
+}
+
+#[test]
+fn a_sheet_stays_until_its_slide_out_ends_when_the_platform_starts_it_late() {
+    use std::time::Duration;
+
+    const FRAME: Duration = Duration::from_micros(16_667);
+    // How long the slide-out takes, and how much later than the batch
+    // asking for it the platform's first frame of it comes.
+    const OUT: Duration = Duration::from_millis(200);
+    const LATE: Duration = Duration::from_millis(50);
+
+    let (mut app, until_close) = closing_app();
+    engine_time(&mut app, until_close);
+    assert!(app.shows("Sheet body"), "it slides out");
+    engine_time(&mut app, LATE);
+    // The platform's frames from here: the motion starts on the first.
+    let mut ran = Duration::ZERO;
+    app.catch_up();
+    while ran + FRAME < OUT {
+        engine_time(&mut app, FRAME);
+        app.catch_up();
+        ran += FRAME;
+        assert!(
+            app.shows("Sheet body"),
+            "still sliding out {ran:?} into its motion, {:?} after it was asked for",
+            ran + LATE
+        );
+    }
+    // Its end, reported on the frame that reaches it, takes it away.
+    for _ in 0..3 {
+        engine_time(&mut app, FRAME);
+        app.catch_up();
+    }
+    engine_time(&mut app, Duration::ZERO);
+    assert!(!app.shows("Sheet body"), "gone once its slide-out ended");
+}
+
+#[test]
+fn a_sheet_goes_even_when_the_platform_reports_no_end_for_its_slide_out() {
+    use std::time::Duration;
+
+    let (mut app, until_close) = closing_app();
+    engine_time(&mut app, until_close);
+    // No display frame ever comes: its motion neither runs nor ends.
+    engine_time(&mut app, Duration::from_millis(1000));
+    assert!(app.shows("Sheet body"), "waits for its end a while");
+    engine_time(&mut app, Duration::from_millis(1100));
+    assert!(!app.shows("Sheet body"), "and goes without one at last");
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct GrowingProps {
     swipe: bool,
@@ -969,6 +1067,16 @@ fn a_menu_sheet_opened_with_the_keyboard_up_is_above_it() {
 /// and a stop after it all, logging the focus they take.
 #[component]
 fn FocusSheet() -> impl IntoElement {
+    settings_sheet(true)
+}
+
+/// [`FocusSheet`] focusing nothing as it opens.
+#[component]
+fn QuietFocusSheet() -> impl IntoElement {
+    settings_sheet(false)
+}
+
+fn settings_sheet(auto_focus: bool) -> impl IntoElement {
     let open = signal(false);
     let closes = signal(0);
     let log = signal(String::from("focus"));
@@ -988,6 +1096,7 @@ fn FocusSheet() -> impl IntoElement {
         .child(
             sheet()
                 .open(move || Some(open.get()))
+                .auto_focus(auto_focus)
                 .accessibility_label("Settings")
                 .on_open_change(move |e: &nsh_base::SheetEvent| {
                     if let nsh_base::SheetEvent::OpenChange(next, _) = e {
@@ -1052,12 +1161,15 @@ fn a_sheet_keeps_the_keyboard_focus_while_it_shows_and_gives_it_back() {
         let mut app = start_on::<FocusSheet>(os);
         app.press_key("tab").unwrap();
         app.wait_for("text:focus open").unwrap();
-        // Opened from the keyboard: the focus leaves the button under it,
-        // and Tab goes round the panel's stops, never out to the rest.
+        // Opened from the keyboard: the focus goes from the button under it
+        // to the panel's first stop, as a dialog's does, and Tab goes round
+        // the panel's stops, never out to the rest.
         app.press_key("enter").unwrap();
         app.wait_for("first").unwrap();
+        app.wait_for("text:focus open first")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         app.wait(std::time::Duration::from_millis(400)).unwrap();
-        for _ in 0..3 {
+        for _ in 0..2 {
             app.press_key("tab").unwrap();
         }
         app.wait_for("text:focus open first second first")
@@ -1070,6 +1182,35 @@ fn a_sheet_keeps_the_keyboard_focus_while_it_shows_and_gives_it_back() {
             .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         // Escape asked to close it once.
         app.wait_for("text:closes:1")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+    }
+}
+
+#[test]
+fn a_sheet_without_auto_focus_waits_for_tab_and_gives_the_focus_back() {
+    use nsh_core::platform::Os;
+
+    for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+        let mut app = start_on::<QuietFocusSheet>(os);
+        app.press_key("tab").unwrap();
+        app.wait_for("text:focus open").unwrap();
+        // Opened from the keyboard: no stop of the panel takes the focus
+        // until Tab, which goes round the panel's stops, never out to the
+        // rest.
+        app.press_key("enter").unwrap();
+        app.wait_for("first").unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        assert_eq!(app.screen().count("text:focus open"), Ok(1), "{os:?}");
+        for _ in 0..3 {
+            app.press_key("tab").unwrap();
+        }
+        app.wait_for("text:focus open first second first")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+        // Escape closes it, and the focus is the button's again.
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("first", std::time::Duration::from_secs(2))
+            .unwrap();
+        app.wait_for("text:focus open first second first open")
             .unwrap_or_else(|e| panic!("{os:?}: {e}"));
     }
 }
@@ -1387,6 +1528,66 @@ fn the_grabber_changes_the_detent_for_screen_readers_and_presses() {
     app.press("label:Resize").unwrap();
     app.wait_for("text:picked:Large").unwrap();
     app.press("label:Resize").unwrap();
+    app.wait_for("text:picked:Medium").unwrap();
+}
+
+#[test]
+fn grabber_content_renders_inside_the_grabber_and_keeps_press_cycling() {
+    use nsh_base::SheetDetent;
+
+    #[component]
+    fn CustomGrabberSheet() -> impl IntoElement {
+        let picked = signal(String::from("none"));
+        view()
+            .child(text(move || format!("picked:{}", picked.get())))
+            .child(
+                sheet()
+                    .default_open(true)
+                    .detents(vec![SheetDetent::Medium, SheetDetent::Large])
+                    .on_detent_change(move |detent: &SheetDetent| picked.set(format!("{detent:?}")))
+                    .grabber(true)
+                    .grabber_style(|s| s.h(px(28.0)).items_center().justify_center())
+                    .grabber_accessibility_label("Resize")
+                    .grabber_content(view().test_id("grabber-pill").w(px(36.0)).h(px(4.0)))
+                    .child(view().h(px(60.0)).child(text("Sheet body"))),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<CustomGrabberSheet>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+
+    // The decoration mounts inside the grabber node and keeps its own smaller bounds.
+    let grabber_id = app
+        .screen()
+        .press_target("label:Resize")
+        .unwrap()
+        .expect("grabber");
+    let nodes = app.screen().layout_nodes();
+    let grabber = nodes
+        .iter()
+        .find(|n| n.id == grabber_id)
+        .expect("grabber node");
+    let pill = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("grabber-pill"))
+        .expect("grabber-pill");
+    assert_eq!(pill.parent, grabber.id);
+    assert!(
+        pill.bounds.size.height < grabber.bounds.size.height,
+        "decoration height ({}) should stay separate from grabber touch frame ({})",
+        pill.bounds.size.height.0,
+        grabber.bounds.size.height.0
+    );
+
+    // Pressing the decoration inside the grabber still cycles the detent.
+    app.press("id:grabber-pill").unwrap();
+    app.wait_for("text:picked:Large").unwrap();
+    app.press("id:grabber-pill").unwrap();
     app.wait_for("text:picked:Medium").unwrap();
 }
 

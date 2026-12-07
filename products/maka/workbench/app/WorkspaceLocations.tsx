@@ -17,11 +17,10 @@
  * under the License.
  */
 
-import { DialogHeader, dialogCardStyle } from './ModalDialog';
+import { DialogFooter, DialogHeader, dialogCardStyle } from './ModalDialog';
 import { LoadingIndicator } from './Loading';
-import { cleanup, inputAction, List, signal, Text, View } from 'nsh';
+import { cleanup, inputAction, keymap, List, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
-import { Button } from 'nsh/base';
 import { windowSize } from 'nsh';
 import type {
   DirectoryRootSpec,
@@ -33,12 +32,17 @@ import { createSettingsOperations } from './settingsOperations';
 import { UiError } from './text';
 import { createPendingRecovery } from './pendingRecovery';
 import {
+  ActionButton,
+  Button,
   C,
   controlStyle,
   controlHoverStyle,
   controlFocusStyle,
   controlDisabledStyle,
   inputBorderRadius,
+  lineWidth,
+  fontSizes,
+  menuDetailTextStyle,
 } from './ui';
 
 type SettingsWorkspaceLocations = NonNullable<
@@ -124,13 +128,9 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
   });
   const button = () => ({
     style: controlStyle(),
-    get hoverStyle() {
-      return controlHoverStyle();
-    },
     get focusStyle() {
       return controlFocusStyle();
     },
-    disabledStyle: controlDisabledStyle,
   });
   const inputStyle = () => ({
     height: 36,
@@ -138,9 +138,20 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
     color: C.text,
     placeholderColor: C.muted,
     backgroundColor: C.background,
+    borderWidth: lineWidth(),
+    borderColor: C.line,
     borderRadius: inputBorderRadius(),
-    fontSize: 14,
+    fontSize: fontSizes.body,
   });
+  cleanup(
+    keymap.bind(
+      'escape',
+      () => {
+        if (!operations.busy()) props.close(null);
+      },
+      { when: 'always' },
+    ),
+  );
   void load();
   return (
     <View
@@ -156,7 +167,7 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
       }}
     >
       <DialogHeader title={tr('Manage workspace locations')} />
-      <Text style={{ color: C.muted, fontSize: 13 }}>
+      <Text style={{ color: C.muted, fontSize: fontSizes.secondary }}>
         {tr(
           'Add absolute folder paths on this Host. Removing a location does not delete its files.',
         )}
@@ -174,12 +185,17 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
         {(root) => (
           <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center', paddingVertical: 8 }}>
             <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-              <Text style={[{ color: C.text, fontSize: 14, lineHeight: 18 }, { numberOfLines: 1 }]}>
+              <Text
+                style={[
+                  { color: C.text, fontSize: fontSizes.body, lineHeight: 18 },
+                  { numberOfLines: 1 },
+                ]}
+              >
                 {root().label}
               </Text>
               <Text
                 style={[
-                  { color: C.muted, fontSize: 12, lineHeight: 16 },
+                  { color: C.muted, ...menuDetailTextStyle },
                   { userSelect: 'text', numberOfLines: 1 },
                 ]}
               >
@@ -192,7 +208,9 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
               accessibilityLabel={tr('Remove location {name}', { name: root().label })}
               onPress={inputAction(remove, root().index)}
             >
-              <Text style={{ color: C.secondary, fontSize: 13 }}>{tr('Remove')}</Text>
+              <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>
+                {tr('Remove')}
+              </Text>
             </Button>
           </View>
         )}
@@ -204,6 +222,7 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
         accessibilityLabel={tr('Workspace location name')}
         placeholder={tr('Location name')}
         style={inputStyle()}
+        focusStyle={{ borderColor: C.accent }}
       />
       <Input
         value={path()}
@@ -212,6 +231,7 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
         accessibilityLabel={tr('Workspace location path')}
         placeholder={tr('Absolute folder path on this Host')}
         style={inputStyle()}
+        focusStyle={{ borderColor: C.accent }}
       />
       <Button
         {...button()}
@@ -219,37 +239,39 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
         accessibilityLabel={tr('Add workspace location')}
         onPress={inputAction(add, null)}
       >
-        <Text style={{ color: C.accentText, fontSize: 13 }}>{tr('Add location')}</Text>
+        <Text style={{ color: C.accentText, fontSize: fontSizes.secondary }}>
+          {tr('Add location')}
+        </Text>
       </Button>
       <If when={operations.error() || operations.pending().length > 0}>
         <Text
           style={[
-            { color: operations.error() ? C.danger : C.muted, fontSize: 13 },
+            { color: operations.error() ? C.danger : C.muted, fontSize: fontSizes.secondary },
             { userSelect: 'text' },
           ]}
         >
           {operations.error() || tr('Checking whether workspace locations were saved…')}
         </Text>
       </If>
-      <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
-        <Button
-          {...button()}
-          disabled={locked()}
+      <DialogFooter>
+        <ActionButton
+          label={tr('Reload')}
           accessibilityLabel={tr('Reload')}
+          tone="quiet"
+          disabled={locked()}
           onPress={inputAction(() => void load(), null)}
-        >
-          <Text style={{ color: C.secondary, fontSize: 13 }}>{tr('Reload')}</Text>
-        </Button>
-        <Button
-          {...button()}
-          disabled={operations.busy()}
+        />
+        <ActionButton
+          label={tr('Back')}
           accessibilityLabel={tr('Back')}
+          tone="quiet"
+          disabled={operations.busy()}
           onPress={inputAction(props.close, null)}
-        >
-          <Text style={{ color: C.secondary, fontSize: 13 }}>{tr('Back')}</Text>
-        </Button>
-        <Button
-          {...button()}
+        />
+        <ActionButton
+          label={operations.busy() ? tr('Saving…') : tr('Save locations')}
+          accessibilityLabel={tr('Save workspace locations')}
+          tone="primary"
           disabled={
             locked() ||
             !snapshot() ||
@@ -258,14 +280,9 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
             !!label().trim() ||
             !!path().trim()
           }
-          accessibilityLabel={tr('Save workspace locations')}
           onPress={inputAction(save, null)}
-        >
-          <Text style={{ color: C.accentText, fontSize: 13 }}>
-            {operations.busy() ? tr('Saving…') : tr('Save locations')}
-          </Text>
-        </Button>
-      </View>
+        />
+      </DialogFooter>
     </View>
   );
 }

@@ -15,7 +15,7 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DataTableClasses`, `DataTableStyles` and `DataTablePart` |
 | `data.rs` | `DataTableRows`: the rows from JS (arrays, or objects by the columns' keys) or from Rust a typed column at a time (`new`, `texts`, `numbers`, `bools`, as the core's `Rows::from_columns`), each field as a `Cell` |
 | `axis.rs` | `Axis`: one axis's real extent against the extent the scroll views get (see "Huge tables") |
-| `columns.rs` | `Columns`: the columns' order, widths and prefix sums, the fixed ones, finding the column at an x, resizing, moving |
+| `columns.rs` | `Columns`: the columns' order (a hidden column keeps its place), widths and prefix sums, the fixed ones, finding the column at an x, resizing, moving |
 | `selection.rs` | `Selection`, `Selectable` (gpui-component's `rowSelectable`, `columnSelectable`, `cellSelectable`), and `Nav`: what a key moves the selection to |
 | `controller.rs` | `Dt` and `State`: props and the ref's work, revisions bindings subscribe to, presses, keys, resizing, moving, fitting, copying |
 | `view.rs` | The view, in layers (below) |
@@ -104,12 +104,27 @@ and no longer grows. `autoFit` (`Dt::auto_fit`, run when the columns or the rows
 and sets the base without settling or reporting, once per column; `Columns::updated` carries the bases, the settled
 and the fitted columns over by key, as it does the widths the user dragged.
 
+## Hidden columns
+
+`DataTableColumn.hidden` leaves a column out of the layout: no title, cells or width, so it cannot be pressed,
+selected, resized or moved, and dumps and copies leave it out. `Columns` keeps every definition in a model order
+(`all`, `columns.rs`) and shows the visible ones in display order, so a hidden column keeps its base width, settled
+state and place and comes back where it was when shown again; `columnWidths` still reports its width, by definition
+index. Hidden columns are not counted in the table's width or the room that `grow` shares, so hiding one widens
+those that grow. A selection whose column hides is cleared, and the table rejects a ref `select` that names a
+hidden column, logged as a `DataTable.select` warning. Group spans count the columns shown, so an app that hides a
+column inside a group adjusts that group's `span`.
+
 ## Data
 
 The app holds as many rows as it likes: `rowCount` is the table's length and `data` holds the rows from `dataStart`.
 `onVisibleRowsChange` reports the rows in view, so the app serves the page around them; rows outside `data` show as
 empty until it arrives. The demo in the gallery (`DataTableDemo.tsx`) serves a million stocks of sixty columns in pages
 of 120 rows, formatting only the rows a new page brings.
+
+A range copy reads the supplied rows directly in display column order and writes empty fields for unloaded values.
+A rectangle uses the same 100,000-row limit as a column copy. It copies every selected column in each of the
+first 100,000 rows of the range.
 
 ## Live data
 
@@ -140,8 +155,13 @@ frame, and scrolling while they tick holds 143 of 144 frames, ~3 ms a frame.
 The table is one stop of Tab, as gpui-component's (a `tab_stop` focus handle): its hit layer's content box, whose
 `onFocus` / `onBlur` set the table's focus (`Dt::set_focus`), which binds its keys; its rows, titles and sort buttons
 are `focusable(false)`, and so are its columns' resize handles in a terminal, where a lone `ResizeHandle` is a stop
-(`PointerOnly`, provided around them: resizing is the mouse's, as gpui-component's). While it has the keyboard Tab moves the selection, as gpui-component's, and Escape gives it
-back; Enter / Return activates the selection's row (`onRowActivate`), bound like a list's (`for_focus`) and not while a
+(`PointerOnly`, provided around them: resizing is the mouse's, as gpui-component's). While it has the keyboard Tab and Shift+Tab move the selection when cells select, along the row and on to the next
+(or previous) row as a spreadsheet's (`Nav::tab`, which `loopSelection` does not wrap); past the last cell, before the
+first, and with only rows or columns selectable they are not bound (`Dt::tab_edges`) and move the focus out,
+WAI-ARIA's grid. Escape clears the selection, then gives the keyboard back and blurs the hit layer, so
+`focus-within:` styles follow; Enter /
+Return activates the selection's row (`onRowActivate`), or sorts a selected sortable column as its sort button does
+(Space too), bound like a list's (`for_focus`) and not while a
 text input edits or a control inside the table has the focus; a terminal binds them the same (`docs/dev/tui.md`
 "Interaction"). A press,
 `focus()` and `blur()` set the same flag. Tab stops at pressables and `focusable(true)` views on macOS and the web
@@ -170,6 +190,8 @@ methods the ref's. Deliberate differences:
   on a row, a cell or a title. `cellClasses` paints one cell by its data row and column index, after the part's
   classes and the column's `cellClass`, and the text stays the table's. A column's `headerClass` and `cellClass`
   paint that column. `rowClasses`, data beside `data`, is the per-row look without a call into JS per row.
+- A column's `hidden` leaves it out of the table while keeping its definition, width and place; gpui-component has
+  no column visibility.
 - A fit measures the cells' texts natively; `fitPadding` adds what the app's drawing adds to them (gpui-component
   asks its delegate to measure).
 

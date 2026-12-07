@@ -180,14 +180,8 @@ fn reasoning(row: &Value, model: &mut ModelInfo) -> Result<(), String> {
 }
 
 pub(super) fn effort(effort: &str) -> Option<ThinkingLevel> {
-    Some(match effort {
-        "none" => ThinkingLevel::Off,
-        "minimal" => ThinkingLevel::Minimal,
-        "low" => ThinkingLevel::Low,
-        "medium" => ThinkingLevel::Medium,
-        "high" => ThinkingLevel::High,
-        "xhigh" => ThinkingLevel::Xhigh,
-        "max" => ThinkingLevel::Max,
-        _ => return None,
-    })
+    if matches!(effort, "off" | "ultra") {
+        return None;
+    }
+    crate::metadata::reasoning_effort(effort)
 }

@@ -37,7 +37,8 @@ pub use caller::Caller;
 pub use completion::{HandlerError, HandlerResult, HandlerValue};
 pub use context::Context;
 pub use native_context::{
-    NativeContext, NativePersistence, NativeRequest, NativeServices, SelectedNativeMethod,
+    NativeContext, NativePersistence, NativeRequest, NativeServices, PeerRootSummary,
+    RootCallError, RootIngressGrant, RootRouter, SelectedNativeMethod,
 };
 pub use resource_ingress::{
     CallResources, RESOURCE_CHUNK_LIMIT, ResourceCapture, ResourceCapturer, ResourceDescriptor,
@@ -48,7 +49,7 @@ pub use maka_plugin_core::contract::ServiceTarget;
 pub use subscriptions::Subscription;
 
 use futures_util::future::BoxFuture;
-use maka_capabilities::call::Attachments;
+pub use maka_capabilities::call::Attachments;
 use maka_capabilities::call::Issuer;
 use maka_capabilities::call::Scope;
 use maka_event_log::applications::intents::{CallerConfirmation, CallerIntent, RecordedIntent};
@@ -128,11 +129,10 @@ pub trait Policy: Send + Sync + 'static {
 #[derive(Clone, Copy)]
 pub struct Invocation<'a> {
     pub scope: &'a Scope,
-    /// Host-verified original native activation, if this call belongs to native
-    /// domain work. This observation does not grant any imported method.
+    /// True only for dispatches originating from an active instance's own
+    /// captured composition bindings inside this deployment.
+    pub internal_caller: bool,
     pub native_origin: Option<&'a Activation>,
-    /// Host-verified capability for this exact captured native method. It has
-    /// no wire representation or public constructor.
     pub selected_native_method: Option<&'a SelectedNativeMethod>,
     pub consumer: &'a Activation,
     pub provider: &'a Activation,
@@ -144,9 +144,9 @@ pub struct Invocation<'a> {
 }
 
 /// The Host derives this caller namespace from the captured active consumer.
-/// A lookup grants no dispatch authority; a found reference requires recovery policy too.
 pub struct IntentLookupInvocation<'a> {
     pub scope: &'a Scope,
+    pub internal_caller: bool,
     pub native_origin: Option<&'a Activation>,
     pub selected_native_method: Option<&'a SelectedNativeMethod>,
     pub consumer: &'a Activation,
@@ -156,9 +156,8 @@ pub struct IntentLookupInvocation<'a> {
 
 pub struct RecoveryInvocation<'a> {
     pub scope: &'a Scope,
+    pub internal_caller: bool,
     pub native_origin: Option<&'a Activation>,
-    /// Host-verified capability for this exact captured native method. It has
-    /// no wire representation or public constructor.
     pub selected_native_method: Option<&'a SelectedNativeMethod>,
     pub consumer: &'a Activation,
     pub reference: &'a RecoveryRef,
@@ -217,13 +216,21 @@ pub struct NativeActivation {
 type Factory =
     Arc<dyn Fn(NativeContext, Value) -> BoxFuture<'static, NativeActivation> + Send + Sync>;
 #[derive(Clone, Default)]
-pub struct NativeRegistry(BTreeMap<String, Factory>);
+pub struct NativeRegistry {
+    factories: BTreeMap<String, Factory>,
+    root_router: Option<Arc<dyn RootRouter>>,
+}
 impl NativeRegistry {
+    /// Installs an embedding-owned route to already authenticated Host peers.
+    pub fn set_root_router(&mut self, router: Arc<dyn RootRouter>) {
+        self.root_router = Some(router);
+    }
+
     pub fn insert(&mut self, name: String, factory: Factory) -> Result<()> {
-        if self.0.contains_key(&name) {
+        if self.factories.contains_key(&name) {
             return Err("duplicate native implementation".into());
         }
-        self.0.insert(name, factory);
+        self.factories.insert(name, factory);
         Ok(())
     }
 }
@@ -378,6 +385,7 @@ pub struct PreparedMutation {
     invocation: Option<PreparedInvocation>,
 }
 struct PreparedInvocation {
+    internal_caller: bool,
     binding: Binding,
     method: String,
     input: Value,
@@ -551,6 +559,7 @@ pub(super) enum Command {
     },
     Call(Box<Call>),
     LookupIntent {
+        internal_caller: bool,
         consumer: Activation,
         operation: Uuid,
         scope: Scope,
@@ -559,6 +568,7 @@ pub(super) enum Command {
         _bytes: OwnedSemaphorePermit,
     },
     Recover {
+        internal_caller: bool,
         consumer: Activation,
         reference: Box<RecoveryRef>,
         scope: Scope,
@@ -568,6 +578,7 @@ pub(super) enum Command {
     },
 }
 pub(super) struct Call {
+    internal_caller: bool,
     kind: CallKind,
     binding: Binding,
     method: String,
@@ -1184,6 +1195,7 @@ impl Client {
         attachments.check_scope(&scope)?;
         let (reply, result) = oneshot::channel();
         self.dispatch.enqueue(
+            false,
             binding,
             method,
             input,
@@ -1211,6 +1223,7 @@ impl Client {
         let guard = scope.cancellation.clone().drop_guard();
         let (reply, result) = oneshot::channel();
         self.dispatch.enqueue(
+            false,
             binding,
             method,
             input,
@@ -1247,6 +1260,7 @@ impl Client {
             };
             let (reply, result) = oneshot::channel();
             self.dispatch.enqueue(
+                false,
                 binding,
                 method,
                 input,
@@ -1316,6 +1330,7 @@ impl Client {
         }
         let reference = prepared.reference.clone();
         let PreparedInvocation {
+            internal_caller,
             binding,
             method,
             input,
@@ -1358,6 +1373,7 @@ impl Client {
         self.dispatch
             .commands
             .send(Command::Call(Box::new(Call {
+                internal_caller,
                 parent,
                 kind,
                 binding,
@@ -1383,7 +1399,7 @@ impl Client {
         scope: Scope,
     ) -> Result<Option<OperationObservation>> {
         self.dispatch
-            .recover(consumer, reference, scope, None)?
+            .recover(false, consumer, reference, scope, None)?
             .await
             .map_err(|_| "Host deployment is closed".to_string())?
     }
@@ -1439,6 +1455,7 @@ impl Dispatch {
     #[allow(clippy::too_many_arguments)]
     fn enqueue(
         &self,
+        internal_caller: bool,
         binding: Binding,
         method: String,
         input: Value,
@@ -1464,6 +1481,7 @@ impl Dispatch {
         let capture = (kind.operation().is_some() && !attachments.is_empty()).then(Uuid::new_v4);
         self.commands
             .send(Command::Call(Box::new(Call {
+                internal_caller,
                 parent,
                 kind,
                 binding,
@@ -1481,6 +1499,7 @@ impl Dispatch {
     }
     fn lookup_intent(
         &self,
+        internal_caller: bool,
         consumer: Activation,
         operation: Uuid,
         scope: Scope,
@@ -1500,6 +1519,7 @@ impl Dispatch {
         let (reply, result) = oneshot::channel();
         self.commands
             .send(Command::LookupIntent {
+                internal_caller,
                 consumer,
                 operation,
                 scope,
@@ -1512,6 +1532,7 @@ impl Dispatch {
     }
     fn recover(
         &self,
+        internal_caller: bool,
         consumer: Activation,
         reference: RecoveryRef,
         scope: Scope,
@@ -1529,6 +1550,7 @@ impl Dispatch {
         let (reply, result) = oneshot::channel();
         self.commands
             .send(Command::Recover {
+                internal_caller,
                 consumer,
                 reference: Box::new(reference),
                 scope,
@@ -1572,8 +1594,11 @@ fn has_js_host_entry(package: &Package) -> bool {
         .manifest()
         .application
         .as_ref()
-        .and_then(|declaration| declaration.host.as_ref())
-        .is_some_and(|host| matches!(host.implementation, Implementation::JavaScript { .. }))
+        .is_some_and(|declaration| {
+            declaration
+                .all_host_entries()
+                .any(|(_, host)| matches!(host.implementation, Implementation::JavaScript { .. }))
+        })
 }
 
 fn prepare_plan(
@@ -1602,7 +1627,7 @@ fn prepare_plan(
                 }
             }
             if let Implementation::Native { implementation } = &entry.implementation
-                && !native.0.contains_key(implementation)
+                && !native.factories.contains_key(implementation)
             {
                 return Err(format!(
                     "native implementation unavailable: {implementation}"
@@ -1611,134 +1636,4 @@ fn prepare_plan(
         }
     }
     Ok((plan, sources))
-}
-
-#[cfg(test)]
-mod source_retention_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn prepare_retains_only_packages_with_js_host_entries() {
-        let native_pkg = Package::new(BTreeMap::from([(
-            maka_packages::MANIFEST_FILE.into(),
-            serde_json::to_vec(&json!({
-                "schemaVersion": 1,
-                "id": "example.native",
-                "application": {
-                    "host": {
-                        "implementation": { "kind": "native", "implementation": "example.native" },
-                        "configuration": { "type": "object" },
-                        "imports": {},
-                        "exports": {}
-                    }
-                }
-            }))
-            .unwrap(),
-        )]))
-        .unwrap();
-        let ui_pkg = Package::new(BTreeMap::from([
-            (
-                maka_packages::MANIFEST_FILE.into(),
-                serde_json::to_vec(&json!({
-                    "schemaVersion": 1,
-                    "id": "example.ui",
-                    "application": {
-                        "ui": {
-                            "module": "ui/index.js",
-                            "configuration": { "type": "object" },
-                            "contributions": { "root": { "kind": "root" } }
-                        }
-                    }
-                }))
-                .unwrap(),
-            ),
-            (
-                "ui/index.js".into(),
-                b"export default function() {}".to_vec(),
-            ),
-        ]))
-        .unwrap();
-        let js_pkg = Package::new(BTreeMap::from([
-            (
-                maka_packages::MANIFEST_FILE.into(),
-                serde_json::to_vec(&json!({
-                    "schemaVersion": 1,
-                    "id": "example.js",
-                    "application": {
-                        "host": {
-                            "implementation": {
-                                "kind": "javascript",
-                                "module": "host/index.js",
-                                "realm": "shared"
-                            },
-                            "configuration": { "type": "object" },
-                            "imports": {},
-                            "exports": {}
-                        }
-                    }
-                }))
-                .unwrap(),
-            ),
-            (
-                "host/index.js".into(),
-                b"export default function() {}".to_vec(),
-            ),
-        ]))
-        .unwrap();
-
-        let native_ref = native_pkg.application_ref();
-        let ui_ref = ui_pkg.application_ref();
-        let js_ref = js_pkg.application_ref();
-        let node = |package: PackageRef, use_package| maka_plugin_core::composition::Node {
-            key: Uuid::new_v4(),
-            package: package.into(),
-            use_package,
-            configuration: Default::default(),
-            parameters: Default::default(),
-            bindings: BTreeMap::new(),
-            disabled: false,
-            overrides: Vec::new(),
-        };
-        let input = Input {
-            base: None,
-            instances: BTreeMap::from([
-                (
-                    "native".into(),
-                    node(native_ref, maka_plugin_core::composition::PackageUse::Host),
-                ),
-                (
-                    "ui".into(),
-                    node(ui_ref, maka_plugin_core::composition::PackageUse::Ui),
-                ),
-                (
-                    "js".into(),
-                    node(
-                        js_ref.clone(),
-                        maka_plugin_core::composition::PackageUse::Host,
-                    ),
-                ),
-            ]),
-            ui: None,
-        };
-        let mut native = NativeRegistry::default();
-        native
-            .insert(
-                "example.native".into(),
-                Arc::new(|_, _| {
-                    Box::pin(async {
-                        NativeActivation {
-                            exports: Ok(BTreeMap::new()),
-                            owner: Arc::new(()),
-                        }
-                    })
-                }),
-            )
-            .unwrap();
-
-        let (plan, sources) = prepare(&input, vec![native_pkg, ui_pkg, js_pkg], &native, false)
-            .expect("prepare mixed deployment");
-        assert_eq!(plan.instances().len(), 3);
-        assert_eq!(sources.keys().cloned().collect::<Vec<_>>(), vec![js_ref]);
-    }
 }

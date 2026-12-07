@@ -18,7 +18,7 @@
  */
 
 import { FloatingNoticeCapsule, RegionEmptyError } from './Feedback';
-import { radius, textTooltip } from './ui';
+import { Button, radius, textTooltip, fontSizes, fontWeights } from './ui';
 import { errorText, renderText } from './text';
 import { toast } from './toastStore';
 import {
@@ -38,7 +38,6 @@ import {
   type ViewRef,
 } from 'nsh';
 import { Input } from 'nsh/base';
-import { Button } from 'nsh/base';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 import { Clipboard } from 'nsh';
@@ -62,6 +61,7 @@ import {
   controlFocusStyle,
   controlDisabledStyle,
   defaultColors,
+  stateLayer,
 } from './ui';
 
 type Color = { named: number } | { indexed: number } | { rgb: number[] };
@@ -88,26 +88,28 @@ type Frame = {
 const SURFACE = defaultColors(true);
 const FONT = 'monospace';
 const textTerminal = platform.idiom === 'terminal';
-const FONT_SIZE = textTerminal ? 16 : 13;
+const FONT_SIZE = textTerminal ? 16 : fontSizes.secondary;
 const LINE = textTerminal ? 16 : 19;
 const TERMINAL_FONT = { fontFamily: FONT, fontSize: FONT_SIZE, lineHeight: LINE };
+// Black and white sit on the dark neutrals (black is the pressed step, white the secondary
+// text, bright white the text); every other entry reads at >= 7:1 on the surface.
 const ANSI = [
-  '#2c2c2e',
+  '#2b3037',
   '#f48a8a',
   '#a3d7a5',
   '#e7b86b',
   '#7aaaff',
   '#cf9ee8',
   '#8dd7d2',
-  '#cfd3d6',
-  '#6d737c',
+  '#c3c9d1',
+  '#8e97a2',
   '#ff9999',
   '#b3e5b0',
   '#f2cf86',
   '#9cbdff',
   '#dfb6f4',
   '#a6e8e3',
-  '#f9fafb',
+  '#eef1f5',
 ];
 function color(value: Color, palette: [number, number[]][], foreground: boolean): string {
   let rgb: number[] | undefined;
@@ -150,7 +152,7 @@ export function Terminal(props: { model: TerminalModel }) {
   let mounted = true;
   let reset: ReturnType<typeof setTimeout> | null = null;
   let copyReset: ReturnType<typeof setTimeout> | null = null;
-  let unbind = () => {};
+  const inputFocused = signal(false);
   const rows = () => Math.max(1, Math.min(1024, Math.floor(dimensions().height / LINE)));
   const frame = computed(() => {
     model.version();
@@ -202,9 +204,7 @@ export function Terminal(props: { model: TerminalModel }) {
     input.focus();
   };
   effect(focusShell);
-  const attach = (node: InputRef) => {
-    input = node;
-    unbind();
+  const terminalBindings = () => {
     const bindings: Record<string, () => void> = {};
     const names: Record<string, string> = {
       enter: 'enter',
@@ -281,7 +281,13 @@ export function Terminal(props: { model: TerminalModel }) {
       scroll?.scrollTo({ y: Math.max(0, model.position.y - rows() * LINE) });
     };
     bindings['shift+pagedown'] = () => scroll?.scrollTo({ y: model.position.y + rows() * LINE });
-    unbind = keymap.bind(bindings, { when: 'always', repeat: true, within: node });
+    return bindings;
+  };
+  effect(() => {
+    if (inputFocused()) return keymap.bind(terminalBindings(), { when: 'always', repeat: true });
+  });
+  const attach = (node: InputRef) => {
+    input = node;
     focusShell();
   };
   const text = (value: string) => {
@@ -354,7 +360,6 @@ export function Terminal(props: { model: TerminalModel }) {
   });
   cleanup(() => {
     mounted = false;
-    unbind();
     model.release();
     if (reset) clearTimeout(reset);
     if (copyReset) clearTimeout(copyReset);
@@ -397,8 +402,7 @@ export function Terminal(props: { model: TerminalModel }) {
             )}
             selected={model.control() === 'held'}
             style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-            selectedStyle={{ backgroundColor: C.raised }}
-            hoverStyle={controlHoverStyle()}
+            selectedStyle={{ backgroundColor: stateLayer('selected') }}
             focusStyle={controlFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
@@ -410,7 +414,6 @@ export function Terminal(props: { model: TerminalModel }) {
             onPress={inputAction(model.release, null)}
             tooltip={textTooltip(() => tr('Release terminal input · Ctrl+Shift+Space'))}
             style={controlStyle()}
-            hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Release input')}</Text>
@@ -434,7 +437,6 @@ export function Terminal(props: { model: TerminalModel }) {
             copied() ? tr('Copied') : tr('Copy visible terminal · Ctrl+Shift+C'),
           )}
           style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-          hoverStyle={controlHoverStyle()}
           focusStyle={controlFocusStyle()}
         >
           <Icon name={copied() ? 'check' : 'copy'} color={copied() ? C.accentText : C.secondary} />
@@ -448,7 +450,6 @@ export function Terminal(props: { model: TerminalModel }) {
               model.stopping() ? tr('Stopping process…') : tr('Stop terminal process'),
             )}
             style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-            hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
@@ -560,7 +561,10 @@ export function Terminal(props: { model: TerminalModel }) {
                                       color: run().style.flags & 1 ? background() : foreground(),
                                       backgroundColor:
                                         run().style.flags & 1 ? foreground() : background(),
-                                      fontWeight: run().style.flags & 2 ? '700' : '400',
+                                      fontWeight:
+                                        run().style.flags & 2
+                                          ? fontWeights.bold
+                                          : fontWeights.regular,
                                       fontStyle: run().style.flags & 4 ? 'italic' : 'normal',
                                       textDecorationLine:
                                         run().style.flags & 512
@@ -630,9 +634,13 @@ export function Terminal(props: { model: TerminalModel }) {
                 if (pasted) model.input([{ type: 'paste', text: pasted }]);
               }}
               onFocus={() => {
+                inputFocused.set(true);
                 model.takeControl();
               }}
-              onBlur={() => model.release()}
+              onBlur={() => {
+                inputFocused.set(false);
+                model.release();
+              }}
               autoCapitalize="none"
               autoCorrect={false}
               caret={false}

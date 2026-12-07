@@ -372,6 +372,7 @@ pub fn catalog() -> Value {
         // Bundled availability is data, never an activated service or grant.
         "agent": maka_agent_api::contract(),
         "executor": maka_agent_api::executor::contract(),
+        "toolProvider": maka_agent_api::tool_provider::contract(),
         "questions": maka_interactions_api::questions::contract(),
         "forms": maka_interactions_api::forms::contract(),
         "skillLibrary": maka_skills_api::contract(),
@@ -384,6 +385,7 @@ pub fn catalog() -> Value {
         "settingsAuthentication": maka_settings_native::contract::authentication_contract(),
         "deploymentManager": maka_plugin_core::deployment::management::deployment_manager_contract(),
         "receiptReader": maka_plugin_core::operation::receipt_reader_contract(),
+        "notes": maka_notes_api::contract(),
         "workspaceWeb": maka_web_api::contract(),
         "workspaceDecisionsApi": maka_workspace_api::decisions_api::contract(),
     });
@@ -405,6 +407,7 @@ pub fn catalog() -> Value {
         "workspaceFiles": maka_workspace_api::files::native(),
         "workspaceProcesses": maka_workspace_api::processes::native(),
         "protocolProcesses": maka_workspace_api::protocol::native(),
+        "notes": maka_notes_api::native(),
         "workspaceWeb": maka_web_api::native(),
         "workspaceDecisionsApi": maka_workspace_api::decisions_api::native(),
         "skillLibrary": maka_skills_api::native(),
@@ -429,6 +432,7 @@ pub fn catalog() -> Value {
             "workspaceProcesses": maka_workspace_api::processes::configuration_schema(),
             "protocolProcesses": maka_workspace_api::processes::configuration_schema(),
             "workspaceComputer": maka_workspace_api::computer::configuration_schema(),
+            "notes": maka_notes_api::configuration_schema(),
             "workspaceWeb": maka_web_api::configuration_schema(),
             "workspaceDecisionsApi": maka_workspace_api::decisions_api::configuration_schema(),
         },

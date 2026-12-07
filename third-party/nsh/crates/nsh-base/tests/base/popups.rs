@@ -7,11 +7,11 @@
 //! trigger's again as a menu or popover closes, so Return during its exit
 //! chooses nothing in it and opens it again, its keys working as before. A tooltip's `delay` of `Infinity` never ends and
 //! one of `NaN` is none; the focus the keyboard moves to its trigger shows
-//! a tooltip in every idiom until it leaves or Escape is pressed, while a
+//! a tooltip, except on macOS and iOS, until it leaves (Escape is not the tooltip's), while a
 //! press or a tap that gives the trigger the focus leaves it to the
 //! pointer. Moving on from a trigger whose tooltip the pointer showed, the
-//! next one's shows at once within the 300 ms grace period, until a press or
-//! Escape ends it. Escape or a choice closes a menu
+//! next one's shows at once within the 300 ms grace period, until a press
+//! ends it. Escape or a choice closes a menu
 //! whose `open` the app controls every time, also when the app opened it itself. A popover or menu the app kept
 //! open after a press outside, then closed itself, gives the trigger the keyboard back. On a manual clock: time moves
 //! only as the test says.
@@ -943,7 +943,8 @@ fn FocusScreen(props: FocusProps) -> impl IntoElement {
 }
 
 /// A tooltip shows for the focus the keyboard moves to its trigger at once
-/// (Tab), hides when the focus leaves and on Escape, in `idiom`.
+/// (Tab) and hides when the focus leaves, in `idiom`; Escape is not the
+/// tooltip's.
 fn the_focus_shows_a_tooltip_in(os: Os, idiom: Idiom) {
     let root = nsh_testing::windowed_root_with::<FocusScreen>(|| FocusProps { fields: false });
     let mut app = start_on(root, false, os, idiom).app;
@@ -960,19 +961,29 @@ fn the_focus_shows_a_tooltip_in(os: Os, idiom: Idiom) {
     assert!(app.shows("Tip"), "shown again");
     app.press_key("escape").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
-    assert!(!app.shows("Tip"), "Escape hides it");
-    app.wait_for("Changes: true:Focus false:Focus true:Focus false:Cancel")
-        .unwrap();
-    // The focus stayed: it shows again only once the focus comes back.
-    app.press_key("tab").unwrap();
-    app.press_key("shift+tab").unwrap();
-    app.run_for(Duration::from_millis(20)).unwrap();
-    assert!(app.shows("Tip"));
+    assert!(app.shows("Tip"), "Escape is not the tooltip's");
+    assert!(app.shows("Changes: true:Focus false:Focus true:Focus"));
+    assert!(!app.shows("Cancel"), "nothing asked");
 }
 
 #[test]
 fn the_keyboard_focus_shows_a_tooltip_on_a_desktop() {
-    the_focus_shows_a_tooltip_in(Os::MacOs, Idiom::Desktop);
+    the_focus_shows_a_tooltip_in(Os::Windows, Idiom::Desktop);
+}
+
+/// On macOS a tooltip shows only for the pointer, as AppKit's `toolTip`
+/// does: Tab onto its trigger shows the focus, not the tooltip.
+#[test]
+fn the_keyboard_focus_shows_no_tooltip_on_a_mac() {
+    let root = nsh_testing::windowed_root_with::<FocusScreen>(|| FocusProps { fields: false });
+    let mut app = start_on(root, false, Os::MacOs, Idiom::Desktop).app;
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(!app.shows("Tip"), "the keyboard's focus showed it");
+    assert!(app.shows("Changes:"), "nothing asked");
+    app.hover("id:trigger").unwrap();
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(app.shows("Tip"), "the pointer still shows it");
 }
 
 /// A click that gives the trigger the focus shows no tooltip for that
@@ -981,7 +992,7 @@ fn the_keyboard_focus_shows_a_tooltip_on_a_desktop() {
 #[test]
 fn a_click_that_focuses_the_trigger_leaves_its_tooltip_to_the_pointer() {
     let root = nsh_testing::windowed_root_with::<FocusScreen>(|| FocusProps { fields: false });
-    let mut app = start(root, false).app;
+    let mut app = start_on(root, false, Os::Windows, Idiom::Desktop).app;
     app.hover("id:trigger").unwrap();
     app.run_for(Duration::from_millis(600)).unwrap();
     assert!(app.shows("Tip"), "the pointer rested on it");
@@ -1005,7 +1016,7 @@ fn a_click_that_focuses_the_trigger_leaves_its_tooltip_to_the_pointer() {
 #[test]
 fn the_keyboard_focus_shows_a_tooltip_on_a_phone() {
     let root = nsh_testing::windowed_root_with::<FocusScreen>(|| FocusProps { fields: true });
-    let mut app = start_on(root, false, Os::Ios, Idiom::Phone).app;
+    let mut app = start_on(root, false, Os::Android, Idiom::Phone).app;
     // A tap focusing the field (the app's `focus()` after it) shows none.
     app.press("id:focus").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
@@ -1028,9 +1039,8 @@ fn the_keyboard_focus_shows_a_tooltip_on_a_phone() {
     assert!(app.shows("Tip"), "shown again");
     app.press_key("escape").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
-    assert!(!app.shows("Tip"), "Escape hides it");
-    app.wait_for("Changes: true:Focus false:Focus true:Focus false:Cancel")
-        .unwrap();
+    assert!(app.shows("Tip"), "Escape is not the tooltip's");
+    assert!(!app.shows("Cancel"), "nothing asked");
 }
 
 #[test]
@@ -1155,7 +1165,7 @@ fn a_tooltip_whose_delay_never_ends_shows_within_no_grace_period() {
 }
 
 #[test]
-fn a_press_or_escape_ends_the_tooltips_grace_period() {
+fn a_press_ends_the_tooltips_grace_period_and_escape_leaves_the_tooltip() {
     let mut app = toolbar_app(500.0);
     rest_on(&mut app, "move");
     // A press on the tool hides its tooltip and ends the grace period: the
@@ -1168,24 +1178,22 @@ fn a_press_or_escape_ends_the_tooltips_grace_period() {
     assert!(!app.shows("Pen tip"), "a press ends the grace period");
     app.run_for(Duration::from_millis(500)).unwrap();
     assert!(app.shows("Pen tip"));
-    // Escape the same: shown at once on the next tool, hidden by Escape,
-    // and the one after waits its delay.
+    // A tooltip takes no key: Escape leaves the one shown at once on the
+    // next tool, and the one after shows at once too.
     app.hover("id:type").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
     assert!(app.shows("Type tip"));
     app.press_key("escape").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
-    assert!(!app.shows("Type tip"), "Escape hides it");
+    assert!(app.shows("Type tip"), "Escape is not the tooltip's");
     app.hover("id:move").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
-    assert!(!app.shows("Move tip"), "Escape ends the grace period");
-    app.run_for(Duration::from_millis(500)).unwrap();
-    assert!(app.shows("Move tip"));
+    assert!(app.shows("Move tip"), "Escape ends no grace period");
 }
 
 #[test]
 fn a_tooltip_the_keyboard_focus_shows_starts_no_grace_period() {
-    let mut app = toolbar_app(500.0);
+    let mut app = toolbar_app_on(500.0, Os::Windows, Idiom::Desktop);
     // Tab to the first tool: its tooltip shows at once, for the focus.
     app.press_key("tab").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
@@ -1213,4 +1221,277 @@ fn a_terminals_tooltips_show_at_once_on_the_status_line_as_before() {
     app.hover("id:pen").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
     assert!(app.shows("Pen tip"));
+}
+
+#[test]
+fn popover_external_anchor_places_popup_and_keeps_trigger_outside_and_focus_rules() {
+    use nsh_core::element::{ElementTarget, Placement};
+
+    #[component]
+    fn AnchoredPopover() -> impl IntoElement {
+        let external = element_ref();
+        let use_external = signal(true);
+        let focused = signal(false);
+        let events = signal(Vec::<String>::new());
+        view()
+            .w(px(390.0))
+            .h(px(600.0))
+            .child(text(move || format!("trigger-focused:{}", focused.get())))
+            .child(text(move || format!("events:{}", events.get().join(","))))
+            .child(
+                view()
+                    .test_id("toggle-anchor")
+                    .focusable(false)
+                    .absolute()
+                    .left(px(10.0))
+                    .top(px(500.0))
+                    .w(px(60.0))
+                    .h(px(30.0))
+                    .on_press(move || use_external.update(|v| *v = !*v)),
+            )
+            .child(
+                view().absolute().left(px(10.0)).top(px(40.0)).child(
+                    popover()
+                        .anchor(move || {
+                            if use_external.get() {
+                                Option::<ElementTarget>::from(external)
+                            } else {
+                                None
+                            }
+                        })
+                        .placement(Placement::Bottom)
+                        .on_open_change(move |e: &PopoverEvent| {
+                            if let PopoverEvent::OpenChange(open, reason) = e {
+                                events.update(|log| log.push(format!("{open}:{reason:?}")));
+                            }
+                        })
+                        .on_cancel(move || events.update(|log| log.push("cancel".into())))
+                        .trigger(
+                            view()
+                                .test_id("opener")
+                                .focusable(true)
+                                .w(px(80.0))
+                                .h(px(30.0))
+                                .on_focus(move || focused.set(true))
+                                .on_blur(move || focused.set(false))
+                                .child(text("Open")),
+                        )
+                        .child(
+                            view().test_id("panel").w(px(100.0)).h(px(40.0)).child(
+                                view()
+                                    .test_id("inside-btn")
+                                    .focusable(true)
+                                    .w(px(80.0))
+                                    .h(px(24.0))
+                                    .on_press(|| {})
+                                    .child(text("Inside")),
+                            ),
+                        ),
+                ),
+            )
+            .child(
+                view()
+                    .test_id("external-anchor")
+                    .element_ref(&external)
+                    .absolute()
+                    .left(px(200.0))
+                    .top(px(300.0))
+                    .w(px(80.0))
+                    .h(px(40.0))
+                    .on_press(|| {}),
+            )
+    }
+
+    let mut app = start(nsh_testing::windowed_root::<AnchoredPopover>(), true).app;
+    let panel_origin = |app: &Headless| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("panel"))
+            .expect("popover panel")
+            .bounds
+            .origin
+    };
+
+    // 1. Opening via pointer and pressing the opener a second time must close cleanly
+    //    with TriggerPress only (never PressOutside + Cancel + reopen).
+    app.press("id:opener").unwrap();
+    app.wait_for("id:panel").unwrap();
+    let origin = panel_origin(&app);
+    assert!(
+        origin.y.0 >= 339.0 && origin.x.0 >= 150.0,
+        "popup should be placed below external anchor (200, 340), got ({}, {})",
+        origin.x.0,
+        origin.y.0
+    );
+    app.press("id:opener").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(
+        !app.screen().matches("id:panel").unwrap(),
+        "second press on trigger must close the popover instead of closing and reopening"
+    );
+    assert!(
+        app.shows("events:true:TriggerPress,false:TriggerPress"),
+        "expected clean open/close via TriggerPress with no Cancel; got {:?}",
+        app.screen().texts()
+    );
+
+    // 2. Pressing the separate external anchor counts as a press outside.
+    app.press("id:opener").unwrap();
+    app.wait_for("id:panel").unwrap();
+    app.press("id:external-anchor").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(
+        !app.screen().matches("id:panel").unwrap(),
+        "pressing the separate external anchor must close via PressOutside"
+    );
+    assert!(
+        app.shows(
+            "events:true:TriggerPress,false:TriggerPress,true:TriggerPress,cancel,false:PressOutside"
+        ),
+        "expected Cancel + PressOutside when pressing separate anchor; got {:?}",
+        app.screen().texts()
+    );
+
+    // 3. Keyboard open -> Tab inside -> Escape returns focus to opener.
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(app.shows("trigger-focused:true"));
+    app.press_key("enter").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    app.wait_for("id:panel").unwrap();
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(app.shows("trigger-focused:false"));
+    app.press_key("escape").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(!app.screen().matches("id:panel").unwrap());
+    assert!(
+        app.shows("trigger-focused:true"),
+        "closing externally anchored popover via Escape must return focus to its trigger"
+    );
+
+    // 4. Clearing anchor falls back to placing against the trigger at (10, 40 + 30 = 70).
+    app.press("id:toggle-anchor").unwrap();
+    app.press("id:opener").unwrap();
+    app.wait_for("id:panel").unwrap();
+    let origin = panel_origin(&app);
+    assert!(
+        origin.y.0 >= 69.0 && origin.y.0 < 120.0 && origin.x.0 < 60.0,
+        "clearing anchor should fall back to trigger placement (10, 70), got ({}, {})",
+        origin.x.0,
+        origin.y.0
+    );
+}
+
+#[test]
+fn triggerless_externally_anchored_popover_treats_anchor_press_as_outside() {
+    use nsh_core::element::Placement;
+
+    #[component]
+    fn TriggerlessPopover() -> impl IntoElement {
+        let external = element_ref();
+        let open = signal(false);
+        let events = signal(Vec::<String>::new());
+        view()
+            .w(px(390.0))
+            .h(px(600.0))
+            .child(text(move || format!("events:{}", events.get().join(","))))
+            .child(
+                view()
+                    .test_id("external-anchor")
+                    .element_ref(&external)
+                    .absolute()
+                    .left(px(150.0))
+                    .top(px(200.0))
+                    .w(px(80.0))
+                    .h(px(40.0))
+                    .on_press(|| {}),
+            )
+            .child(
+                view()
+                    .test_id("open-btn")
+                    .absolute()
+                    .left(px(10.0))
+                    .top(px(10.0))
+                    .w(px(60.0))
+                    .h(px(30.0))
+                    .on_press(move || open.set(true)),
+            )
+            .child(
+                popover()
+                    .open(move || Some(open.get()))
+                    .anchor(external)
+                    .placement(Placement::Bottom)
+                    .on_open_change(move |e: &PopoverEvent| {
+                        if let PopoverEvent::OpenChange(next, reason) = e {
+                            events.update(|log| log.push(format!("{next}:{reason:?}")));
+                            open.set(*next);
+                        }
+                    })
+                    .on_cancel(move || events.update(|log| log.push("cancel".into())))
+                    .child(view().test_id("panel").w(px(100.0)).h(px(40.0))),
+            )
+    }
+
+    let mut app = start(nsh_testing::windowed_root::<TriggerlessPopover>(), true).app;
+    app.press("id:open-btn").unwrap();
+    app.wait_for("id:panel").unwrap();
+
+    // Without a trigger slot, pressing the placement-only external anchor must
+    // still be treated as PressOutside (never silently treated as a trigger).
+    app.press("id:external-anchor").unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(
+        !app.screen().matches("id:panel").unwrap(),
+        "pressing the external anchor on a triggerless popover must close it"
+    );
+    assert!(
+        app.shows("events:cancel,false:PressOutside"),
+        "expected Cancel + PressOutside on triggerless popover; got {:?}",
+        app.screen().texts()
+    );
+}
+
+#[test]
+fn popover_default_open_with_static_none_anchor_places_against_trigger() {
+    use nsh_core::element::{ElementTarget, Placement};
+
+    #[component]
+    fn DefaultOpenStaticNonePopover() -> impl IntoElement {
+        view().w(px(390.0)).h(px(600.0)).child(
+            view().absolute().left(px(120.0)).top(px(180.0)).child(
+                popover()
+                    .default_open(true)
+                    .anchor(None::<ElementTarget>)
+                    .placement(Placement::Bottom)
+                    .trigger(
+                        view()
+                            .test_id("trigger")
+                            .w(px(80.0))
+                            .h(px(40.0))
+                            .child(text("Open")),
+                    )
+                    .child(view().test_id("static-panel").w(px(60.0)).h(px(30.0))),
+            ),
+        )
+    }
+
+    let app = start(
+        nsh_testing::windowed_root::<DefaultOpenStaticNonePopover>(),
+        true,
+    )
+    .app;
+    let panel = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("static-panel"))
+        .expect("static-panel");
+    assert!(
+        panel.bounds.origin.y.0 >= 219.0 && panel.bounds.origin.x.0 >= 120.0,
+        "static None anchor with default_open(true) must resolve the trigger at mount (120..200, 220), got ({}, {})",
+        panel.bounds.origin.x.0,
+        panel.bounds.origin.y.0
+    );
 }

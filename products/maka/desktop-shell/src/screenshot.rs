@@ -35,6 +35,7 @@ use annotate::{Ink, Mark, Marks, Shape, Size, Tool};
 use area::{Area, Edges, Pixel, Window, edges_near, snap, targets};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
+use maka_workbench::desktop_permissions::{DesktopGrantState, DesktopGrantStates};
 use nsh_engine::{HostCall, JsonValue};
 use nsh_platform_macos::{
     ComponentContext, Components, NativeComponent,
@@ -51,8 +52,8 @@ use nsh_platform_macos::{
         NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSImage,
         NSImageInterpolation, NSImageScaling, NSImageView, NSModalResponse, NSModalResponseOK,
         NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel, NSResponder,
-        NSScreen, NSStringDrawing, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
-        NSWindingRule,
+        NSRunningApplication, NSScreen, NSStringDrawing, NSTextField, NSTrackingArea,
+        NSTrackingAreaOptions, NSView, NSWindingRule,
     },
     objc2_foundation::{
         NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect,
@@ -60,10 +61,7 @@ use nsh_platform_macos::{
     },
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayBounds, CGImage, CGPreflightScreenCaptureAccess,
-    CGWarpMouseCursorPosition,
-};
+use objc2_core_graphics::{CGDirectDisplayID, CGDisplayBounds, CGImage, CGWarpMouseCursorPosition};
 use objc2_screen_capture_kit::{
     SCCaptureResolutionType, SCContentFilter, SCScreenshotManager, SCShareableContent,
     SCStreamConfiguration, SCWindow,
@@ -363,11 +361,22 @@ impl Stage {
         self.ivars().context.emit(name, JsonValue::Null);
     }
 
-    fn fail(&self, message: String, permission: bool) {
+    fn fail(&self, message: String, permission: bool, restart: bool) {
         *self.ivars().phase.borrow_mut() = Phase::Failed;
+        let application = restart.then(|| {
+            NSRunningApplication::currentApplication()
+                .localizedName()
+                .map(|name| name.to_string())
+                .unwrap_or_else(|| "Maka".into())
+        });
         self.ivars().context.emit(
             "failed",
-            serde_json::json!({ "message": message, "permission": permission }),
+            serde_json::json!({
+                "message": message,
+                "permission": permission,
+                "restart": restart,
+                "application": application,
+            }),
         );
     }
 
@@ -384,18 +393,52 @@ impl Stage {
         let Some(window) = self.window() else { return };
         window.makeFirstResponder(Some(self));
         let Some(screen) = window.screen() else {
-            return self.fail("the screenshot window is on no display".into(), false);
+            return self.fail(
+                "the screenshot window is on no display".into(),
+                false,
+                false,
+            );
         };
         if AnyClass::get(c"SCScreenshotManager").is_none() {
-            return self.fail("screenshots need macOS 14 or later".into(), false);
-        }
-        if !CGPreflightScreenCaptureAccess() {
-            return self.fail("Screen Recording permission is missing".into(), true);
+            return self.fail("screenshots need macOS 14 or later".into(), false, false);
         }
         let Some(display) = display_of(&screen) else {
-            return self.fail("the display has no display ID".into(), false);
+            return self.fail("the display has no display ID".into(), false, false);
         };
         let scale = screen.backingScaleFactor();
+        self.in_background(
+            maka_workbench::desktop_permissions::observe_all,
+            move |stage, grants| stage.capture_with_grants(grants, display, scale),
+        );
+    }
+
+    fn capture_with_grants(
+        &self,
+        grants: Result<DesktopGrantStates, String>,
+        display: CGDirectDisplayID,
+        scale: f64,
+    ) {
+        if !matches!(*self.ivars().phase.borrow(), Phase::Capturing) {
+            return;
+        }
+        let grants = match grants {
+            Ok(grants) => grants,
+            Err(message) => return self.fail(message, false, false),
+        };
+        match grants.screen_recording {
+            DesktopGrantState::Effective => {}
+            DesktopGrantState::Missing => {
+                return self.fail("Screen Recording permission is missing".into(), true, false);
+            }
+            DesktopGrantState::PendingRestart => {
+                return self.fail(
+                    "Screen Recording permission requires restarting Maka".into(),
+                    true,
+                    true,
+                );
+            }
+        }
+        let ax_effective = grants.accessibility == DesktopGrantState::Effective;
         let origin = CGDisplayBounds(display).origin;
         let sources = crate::window_list::on_screen(None);
         let stage = Arc::new(MainThreadBound::new(self.retain(), self.mtm()));
@@ -430,7 +473,10 @@ impl Stage {
                         windows: Vec::new(),
                         origin,
                     });
-                    deliver(stage.clone(), shot.map(|shot| (shot, sources.clone())));
+                    deliver(
+                        stage.clone(),
+                        shot.map(|shot| (shot, sources.clone(), ax_effective)),
+                    );
                 });
                 // SAFETY: the filter and configuration are built above; the block lives until it runs.
                 unsafe {
@@ -450,7 +496,7 @@ impl Stage {
         }
     }
 
-    fn freeze(&self, mut shot: Shot, sources: Vec<crate::window_list::Window>) {
+    fn freeze(&self, mut shot: Shot, sources: Vec<crate::window_list::Window>, trusted: bool) {
         if !matches!(*self.ivars().phase.borrow(), Phase::Capturing) {
             return;
         }
@@ -480,7 +526,6 @@ impl Stage {
         self.ivars().picture.setImage(Some(&image));
         *self.ivars().phase.borrow_mut() = Phase::Frozen(shot);
         self.setNeedsDisplay(true);
-        let trusted = elements::trusted();
         self.ivars()
             .context
             .emit("ready", serde_json::json!({ "elements": trusted }));
@@ -991,7 +1036,7 @@ impl Stage {
         let picture = paint::render(&shot.image, shot.whole, area, marks.made());
         let Some(picture) = picture else {
             drop(marks);
-            self.fail("cannot draw the screenshot".into(), false);
+            self.fail("cannot draw the screenshot".into(), false, false);
             return None;
         };
         Some((picture, shot.rect(area)))
@@ -1003,7 +1048,7 @@ impl Stage {
         };
         match output::copy(&picture) {
             Ok(()) => self.emit("done"),
-            Err(message) => self.fail(message, false),
+            Err(message) => self.fail(message, false, false),
         }
     }
 
@@ -1013,7 +1058,7 @@ impl Stage {
         };
         match output::save(&picture, self.ivars().folder.borrow().as_deref()) {
             Ok(_) => self.emit("done"),
-            Err(message) => self.fail(message, false),
+            Err(message) => self.fail(message, false, false),
         }
     }
 
@@ -1182,14 +1227,14 @@ impl NativeComponent for StageComponent {
 
 fn deliver(
     stage: Arc<MainThreadBound<Retained<Stage>>>,
-    shot: Result<(Shot, Vec<crate::window_list::Window>), String>,
+    shot: Result<(Shot, Vec<crate::window_list::Window>, bool), String>,
 ) {
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
         let stage = stage.get(mtm);
         match shot {
-            Ok((shot, sources)) => stage.freeze(shot, sources),
-            Err(message) => stage.fail(message, false),
+            Ok((shot, sources, trusted)) => stage.freeze(shot, sources, trusted),
+            Err(message) => stage.fail(message, false, false),
         }
     });
 }

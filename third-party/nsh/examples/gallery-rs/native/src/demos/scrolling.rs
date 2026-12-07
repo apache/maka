@@ -278,7 +278,7 @@ fn Cards() -> impl IntoElement {
     let one_step = signal(false);
     // A cell shows other cards as it is reused: what differs between cards
     // is bound to its position.
-    let cards = virtual_list(20, |at| {
+    let cards = list(20, |at| {
         let tone = move || TONES[at.index() % TONES.len()];
         view()
             .w(px(CARD))
@@ -704,7 +704,7 @@ fn Feed() -> impl IntoElement {
     view()
         .gap_3()
         .child(
-            virtual_list(
+            list(
                 move || posts.with(Vec::len),
                 move |at| {
                     // A cell shows other posts as it is reused: what it

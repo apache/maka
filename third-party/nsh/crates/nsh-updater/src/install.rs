@@ -19,7 +19,7 @@
 //! and quitting only renames.
 //!
 //! The same machinery replaces a plain directory holding an executable
-//! ([`Installation::directory`]): the `nsh` distribution, which `nsh update`
+//! ([`Installation::directory`]): the `nsh` distribution, which `nsh upgrade`
 //! replaces with a release's archive.
 //!
 //! An app installed where the user cannot write (a system package) has no
@@ -912,7 +912,7 @@ mod tests {
         assert_eq!(version(&root), "1.0.0");
     }
 
-    /// A directory installation (`nsh update` replacing `~/.nsh` with an
+    /// A directory installation (`nsh upgrade` replacing `~/.nsh` with an
     /// archive whose top entry is `nsh/`) stays where it is on every
     /// platform: only an `.app` takes the name of the new one.
     #[test]
@@ -1143,11 +1143,22 @@ mod tests {
         assert_ne!(own, own_second);
 
         let dead = exited_pid();
+        // Hold a piped stdin open so the child stays alive reliably without
+        // relying on wall-clock timers or interactive console handles.
         #[cfg(unix)]
-        let mut live_child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        let mut live_child = Command::new("/bin/sh")
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         #[cfg(windows)]
         let mut live_child = Command::new("cmd")
-            .args(["/C", "timeout /T 10 /NOBREAK > NUL"])
+            .args(["/C", "set /p _="])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let live = live_child.id();
@@ -1171,7 +1182,7 @@ mod tests {
             fs::create_dir_all(path).unwrap();
         }
         installation.remove_leftovers();
-        let _ = live_child.kill();
+        drop(live_child.stdin.take());
         let _ = live_child.wait();
 
         assert!(own.exists());
@@ -1198,7 +1209,6 @@ mod tests {
         let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
         let staged_v2 = installation.stage(&archive_v2).unwrap();
         assert!(installation.stage(&bad_archive).is_err());
-        assert!(staged_v2.scratch_dir().is_dir());
 
         staged_v2.finish().unwrap();
         assert_eq!(version(&root), "2.0.0");

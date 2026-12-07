@@ -23,7 +23,7 @@ Pontos de entrada (a seleção emite o estado inicial):
   As entradas de janela incluem `pid` e `bindable`. Selecione uma janela com `bindable: true`.
   Um vínculo indisponível inclui `bindingError`. Entradas vinculáveis do macOS também incluem
   `applicationId` e `appPath`. O consentimento do aplicativo e a identidade ativa são verificados ao vincular.
-- `const app = await cua.getApp("Name / bundle ID / app path")` ou `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` ou `getApp({windowId}, {emit?})`.
   O macOS abre um aplicativo que não esteja em execução. No Windows, getApp seleciona uma janela já aberta;
   use `await cua.computer.launch_app({app: appId})` com um ID de cua.listApps(),
   depois atualize o inventário e selecione sua janela exata.
@@ -72,7 +72,7 @@ e APIs de rede estão indisponíveis. `cua.rewriteDocumentation()` reimprime est
 <!-- doc: actions desktop -->
 Ações de App e Tab:
 - `await app.bringToFront()` ativa persistentemente a janela nativa exata vinculada. Não envia entrada de teclado ou ponteiro e reporta resultado desconhecido se a área de trabalho não puder confirmar a ativação.
-- `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y])`.
+- `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y], {deliveryMode?, button?, modifier?, durationMs?, steps?})`.
 - `scroll(index | [x,y], "up" | "down" | "left" | "right", distance?)`.
 - Aplicativos nativos também aceitam botões do mouse `l/r/m` e direções `u/d/l/r`.
   O macOS remove espaços extras e ignora maiúsculas/minúsculas para esses nomes, e também aceita botões `0/1/2`
@@ -91,9 +91,11 @@ Entrada de Tab: `typeText(index|null, text)`, `paste(index|null, text, {format?}
 Use `null` para o foco atual. Exemplos de teclas: `Return`, `Tab`, `super+a`, `shift+Left`.
 Formatos de colagem: `text` (padrão), `md` (código-fonte Markdown como texto simples) e `html`.
 Aplicativos nativos no Linux e Windows suportam apenas `text`.
-A colagem nativa de HTML existe apenas no macOS e exige um valor editável legível e seleção. Ela ativa
-temporariamente a janela exata, preserva sua seleção e restaura a área de transferência anterior,
-a menos que o usuário tenha copiado algo mais recente. Um valor inalterado é reportado como incerto.
+A colagem nativa no macOS exige um valor editável legível e seleção. Texto simples tenta primeiro substituição
+em segundo plano via acessibilidade; a colagem pela área de transferência tenta primeiro entrega em segundo plano
+para a janela exata antes de ativá-la temporariamente, preserva a seleção e restaura a área de transferência
+anterior, a menos que o usuário tenha copiado algo mais recente. A colagem nativa de HTML existe apenas no macOS.
+Um valor inalterado é reportado como incerto.
 A colagem de HTML no navegador requer um elemento contenteditable observado.
 
 A navegação suporta HTTP(S) e about:blank e aguarda um documento observável.
@@ -117,12 +119,10 @@ selecionado. No macOS, cliques indexados (`app.click(index, {mouseButton?, click
 Um envio de entrada bem-sucedido não garante o estado resultante do aplicativo.
 Ações por coordenadas no navegador usam coordenadas CSS da viewport e não exigem captura de tela.
 Capturas de tela não escalam essas coordenadas.
-Coordenadas locais da janela no Linux podem ser usadas sem tirar captura de tela. Os mapeamentos
-nativos de captura de tela no Linux/Windows sobrevivem a ações de entrada até que outra observação
-os substitua; uma observação apenas AX limpa o mapeamento de imagem. A entrada por coordenadas no Windows
-passa então a exigir outra captura de tela. Uma mudança na geometria da janela invalida um
-mapeamento armazenado. A entrada por coordenadas no macOS atualmente exige uma nova captura de tela após
-uma ação.
+Coordenadas locais da janela no Linux podem ser usadas sem tirar captura de tela. Os mapeamentos nativos de captura de tela (macOS, Linux e Windows) sobrevivem a ações de entrada até que
+outra observação os substitua ou a geometria/escala da janela mude; uma observação apenas AX limpa o
+mapeamento de imagem, enquanto uma observação apenas de captura preserva os elementos de acessibilidade
+retidos no macOS e imprime as dimensões em pixels (`Screenshot: WxH px`).
 Ações semânticas nativas usam elementos de acessibilidade retidos. Menus de aplicativos
 têm escopo limitado ao seu processo proprietário e à janela exata vinculada; o conteúdo de menus fechados
 é omitido até que o menu seja aberto. A interação com o menu pode ativar a
@@ -131,12 +131,13 @@ A entrada nativa por coordenadas e teclado usa por padrão entrega em segundo pl
 exata vinculada. A entrega em segundo plano não suportada é reportada; a entrada não é repetida
 automaticamente em primeiro plano. Efeitos não verificados já podem ter sido entregues.
 Prefira operações em Tab do navegador para sites: elas evitam foco na área de trabalho e entrada
-do ponteiro. Para entrada nativa de texto, prefira `typeText` ou `setValue`; o `paste` no macOS usa a
-área de transferência do sistema e entrada de teclado em primeiro plano. Menus nativos podem ativar sua
-janela. Algumas rotas de coordenadas podem mover o ponteiro do sistema; os metadados de entrega
-informam a rota real. Os métodos nativos `app.pressKey(key, {deliveryMode:"foreground"})`
-e `app.typeText(text, {deliveryMode:"foreground"})` solicitam explicitamente uma rota em primeiro plano
-quando necessário; o padrão é `"background"`. Não repita uma entrada não verificada
+do ponteiro. Para entrada nativa de texto, prefira `typeText` ou `setValue`; o `paste` no macOS prefere entrega em segundo plano e só recorre à colagem em primeiro plano quando
+necessário. Menus nativos podem ativar sua janela. Algumas rotas de coordenadas podem mover o ponteiro
+do sistema; os metadados de entrega informam a rota real. Os métodos nativos
+`app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})` (macOS/Windows), `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})` e
+`app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` solicitam
+explicitamente uma rota em primeiro plano quando necessário (como mover barra de título, redimensionar
+ou arrastar para fora da janela); o padrão é `"background"`. Não repita uma entrada não verificada
 automaticamente nem troque de modo silenciosamente.
 <!-- /doc -->
 

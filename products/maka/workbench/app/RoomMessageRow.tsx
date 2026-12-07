@@ -17,13 +17,15 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, effect, platform, signal, Text, View } from 'nsh';
-import { Button, ContextMenu, Input, MenuItem } from 'nsh/base';
+import { cleanup, effect, platform, signal, Text, View } from 'nsh';
+import { ContextMenu, Input, Menu, MenuItem } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
 import { HistoryAttachments } from './Attachments';
 import { Icon } from './Icon';
 import type { ImagePreview } from './ImageThumbnail';
 import { MarkdownBody } from './MarkdownBody';
+import { reportClipboardError, writeClipboardText } from './MessageCopy';
+import { createMessageSelection } from './messageSelection';
 import { RoomDeliveryStrip } from './RoomPanels';
 import {
   defaultDoubleClickReaction,
@@ -42,18 +44,25 @@ import {
 } from './roomMessage';
 import { createJumpHighlightValue, runJumpHighlight, useLiveMessageStyle } from './roomMotion';
 import {
+  ActionButton,
+  Button,
   C,
   captionTextStyle,
   controlFocusStyle,
   controlStyle,
   floatingStyle,
   inputTextStyle,
+  isTouchIdiom,
   menuRowHoverStyle,
   menuRowStyle,
   radius,
   raisedShadow,
   readingTextStyle,
+  sheetStyle,
+  stateLayer,
   textTooltip,
+  fontSizes,
+  fontWeights,
 } from './ui';
 
 export function RoomDayDivider(props: { label: string }) {
@@ -101,6 +110,7 @@ export function RoomMessageRow(props: {
 }) {
   const pickerOpen = signal(false);
   const editComposing = signal(false);
+  const selection = createMessageSelection();
   const highlight = createJumpHighlightValue();
   const enterStyle = useLiveMessageStyle(props.isLive());
   let lastHighlightTick = 0;
@@ -124,6 +134,10 @@ export function RoomMessageRow(props: {
   const isHuman = () => props.message().author.kind === 'human';
   const isDeleted = () => Boolean(props.message().deletedAt);
   const authorId = () => roomAuthorSession(props.message());
+
+  effect(() => {
+    if (isDeleted() || props.isEditing()) selection.clear();
+  });
   const isInspected = () => Boolean(authorId() && props.inspecting() === authorId());
 
   const handleDoubleClick = (event: { clickCount?: number }) => {
@@ -146,7 +160,6 @@ export function RoomMessageRow(props: {
           borderRadius: radius(4),
           alignSelf: 'stretch',
         }}
-        hoverStyle={{ backgroundColor: C.surface }}
       >
         <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>
           {formatRoomPreviewText(props.repliedMessage()?.content.text ?? '') ||
@@ -187,20 +200,8 @@ export function RoomMessageRow(props: {
             }}
           />
           <View style={{ flexDirection: 'row', gap: 8 }}>
-            <Button
-              accessibilityLabel={tr('Save')}
-              onPress={props.onSaveEdit}
-              style={{ ...controlStyle(), backgroundColor: C.surface }}
-            >
-              <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Save')}</Text>
-            </Button>
-            <Button
-              accessibilityLabel={tr('Cancel')}
-              onPress={props.onCancelEdit}
-              style={controlStyle()}
-            >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Cancel')}</Text>
-            </Button>
+            <ActionButton label={tr('Save')} tone="primary" onPress={props.onSaveEdit} />
+            <ActionButton label={tr('Cancel')} tone="quiet" onPress={props.onCancelEdit} />
           </View>
         </View>
       </If>
@@ -212,8 +213,13 @@ export function RoomMessageRow(props: {
           offset={4}
           margin={8}
           popupStyle={floatingStyle()}
+          onOpenChange={({ open }) => selection.holdForMenu(open)}
           trigger={
-            <View selectable>
+            <View
+              ref={(node) => selection.bindArea('body', node)}
+              selectable
+              onSelectionChange={(event) => selection.set(event.text, 'body')}
+            >
               <If
                 when={isHuman() && !roomTextNeedsMarkdown(props.message().content.text)}
                 else={
@@ -258,6 +264,16 @@ export function RoomMessageRow(props: {
     </>
   );
 
+  const copyText = (text: string) =>
+    void writeClipboardText(text).catch((reason) =>
+      props.onError ? props.onError(reason) : reportClipboardError(reason),
+    );
+
+  const copySelection = () => {
+    const passage = selection.current();
+    return passage ? () => copyText(passage) : null;
+  };
+
   const contextMenuContent = () => (
     <>
       <If when={!isDeleted()}>
@@ -269,7 +285,7 @@ export function RoomMessageRow(props: {
             paddingHorizontal: 6,
             paddingVertical: 4,
             borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            borderBottomColor: C.lineSoft,
             marginBottom: 4,
           }}
         >
@@ -288,14 +304,25 @@ export function RoomMessageRow(props: {
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={{ backgroundColor: C.surface }}
-                focusStyle={{ backgroundColor: C.surface }}
+                hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                focusStyle={{ backgroundColor: stateLayer('hover') }}
               >
-                <Text style={{ fontSize: 15 }}>{emoji()}</Text>
+                <Text style={{ fontSize: fontSizes.title }}>{emoji()}</Text>
               </MenuItem>
             )}
           </Each>
         </View>
+      </If>
+      <If when={!isDeleted() && copySelection() !== null}>
+        <MenuItem
+          accessibilityLabel={tr('Copy selection')}
+          onSelect={() => copySelection()?.()}
+          style={{ ...menuRowStyle(), minWidth: 168 }}
+          hoverStyle={menuRowHoverStyle()}
+          focusStyle={menuRowHoverStyle()}
+        >
+          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Copy selection')}</Text>
+        </MenuItem>
       </If>
       <MenuItem
         accessibilityLabel={tr('Reply to message')}
@@ -321,11 +348,7 @@ export function RoomMessageRow(props: {
         <If when={Boolean(props.message().content.text)}>
           <MenuItem
             accessibilityLabel={tr('Copy message')}
-            onSelect={() =>
-              void Clipboard.writeText(props.message().content.text).catch((reason) =>
-                props.onError?.(reason),
-              )
-            }
+            onSelect={() => copyText(props.message().content.text)}
             style={{ ...menuRowStyle(), minWidth: 168 }}
             hoverStyle={menuRowHoverStyle()}
             focusStyle={menuRowHoverStyle()}
@@ -382,6 +405,7 @@ export function RoomMessageRow(props: {
         offset={4}
         margin={8}
         popupStyle={floatingStyle()}
+        onOpenChange={({ open }) => selection.holdForMenu(open)}
         trigger={
           <View
             class="group"
@@ -440,11 +464,11 @@ export function RoomMessageRow(props: {
                       >
                         <Text
                           class={
-                            platform.idiom === 'terminal'
+                            platform.idiom === 'terminal' || isTouchIdiom()
                               ? undefined
                               : 'opacity-0 group-hover:opacity-100'
                           }
-                          style={{ fontSize: 10, color: C.muted }}
+                          style={{ fontSize: fontSizes.micro, color: C.muted }}
                         >
                           {props.timeLabel}
                         </Text>
@@ -467,9 +491,16 @@ export function RoomMessageRow(props: {
                         marginTop: 1,
                       }}
                       hoverStyle={{ opacity: 0.9 }}
+                      activeStyle={{ opacity: 0.78 }}
                       focusStyle={controlFocusStyle()}
                     >
-                      <Text style={{ fontSize: 12, fontWeight: '600', color: '#FFFFFF' }}>
+                      <Text
+                        style={{
+                          fontSize: fontSizes.small,
+                          fontWeight: fontWeights.medium,
+                          color: '#FFFFFF',
+                        }}
+                      >
                         {roomAvatarInitial(props.name(authorId()!))}
                       </Text>
                     </Button>
@@ -482,20 +513,25 @@ export function RoomMessageRow(props: {
                           accessibilityLabel={props.name(authorId()!)}
                           onPress={() => authorId() && props.onOpenAgent(authorId()!)}
                           hoverStyle={{ opacity: 0.8 }}
+                          activeStyle={{ opacity: 0.65 }}
                         >
                           <Text
                             style={{
-                              fontSize: 13,
-                              fontWeight: '600',
+                              fontSize: fontSizes.secondary,
+                              fontWeight: fontWeights.medium,
                               color: isInspected() ? C.accentText : C.text,
                             }}
                           >
                             {props.name(authorId()!)}
                           </Text>
                         </Button>
-                        <Text style={{ fontSize: 11, color: C.muted }}>{props.timeLabel}</Text>
+                        <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                          {props.timeLabel}
+                        </Text>
                         <If when={Boolean(props.message().editedAt) && !isDeleted()}>
-                          <Text style={{ fontSize: 11, color: C.muted }}>{tr('Edited')}</Text>
+                          <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                            {tr('Edited')}
+                          </Text>
                         </If>
                         <If when={props.message().pinned}>
                           <Icon name="pin" size={11} color={C.accentText} />
@@ -503,8 +539,37 @@ export function RoomMessageRow(props: {
                       </View>
                     </If>
 
-                    {replyQuoteBlock()}
-                    {bodySection()}
+                    <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 4 }}>
+                      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                        {replyQuoteBlock()}
+                        {bodySection()}
+                      </View>
+                      <If when={isTouchIdiom() && !isDeleted()}>
+                        <Menu
+                          offset={4}
+                          margin={8}
+                          popupStyle={floatingStyle()}
+                          trigger={
+                            <Button
+                              accessibilityLabel={tr('More')}
+                              style={{
+                                width: 28,
+                                height: 28,
+                                borderRadius: radius(6),
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                flexShrink: 0,
+                              }}
+                              focusStyle={controlFocusStyle()}
+                            >
+                              <Icon name="more" size={14} color={C.muted} />
+                            </Button>
+                          }
+                        >
+                          {contextMenuContent()}
+                        </Menu>
+                      </If>
+                    </View>
 
                     <If when={!isDeleted()}>
                       <RoomReactionStrip
@@ -541,7 +606,7 @@ export function RoomMessageRow(props: {
                 >
                   <View
                     class={
-                      platform.idiom === 'terminal'
+                      platform.idiom === 'terminal' || isTouchIdiom()
                         ? undefined
                         : 'opacity-0 group-hover:opacity-100'
                     }
@@ -557,9 +622,37 @@ export function RoomMessageRow(props: {
                       <Icon name="pin" size={11} color={C.accentText} />
                     </If>
                     <If when={Boolean(props.message().editedAt) && !isDeleted()}>
-                      <Text style={{ fontSize: 10.5, color: C.muted }}>{tr('Edited')}</Text>
+                      <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                        {tr('Edited')}
+                      </Text>
                     </If>
-                    <Text style={{ fontSize: 10.5, color: C.muted }}>{props.timeLabel}</Text>
+                    <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
+                      {props.timeLabel}
+                    </Text>
+                    <If when={isTouchIdiom() && !isDeleted()}>
+                      <Menu
+                        offset={4}
+                        margin={8}
+                        popupStyle={floatingStyle()}
+                        trigger={
+                          <Button
+                            accessibilityLabel={tr('More')}
+                            style={{
+                              width: 28,
+                              height: 28,
+                              borderRadius: radius(6),
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}
+                            focusStyle={controlFocusStyle()}
+                          >
+                            <Icon name="more" size={14} color={C.muted} />
+                          </Button>
+                        }
+                      >
+                        {contextMenuContent()}
+                      </Menu>
+                    </If>
                   </View>
                   <View
                     style={{
@@ -567,11 +660,16 @@ export function RoomMessageRow(props: {
                       maxWidth: '78%',
                       paddingHorizontal: 15,
                       paddingVertical: 10,
-                      borderRadius: radius(18),
+                      ...(platform.idiom === 'terminal'
+                        ? { borderRadius: radius(18), ...raisedShadow() }
+                        : sheetStyle(18, true)),
                       borderTopRightRadius: props.isContinuation() ? radius(8) : radius(18),
-                      backgroundColor: isDeleted() ? C.surface : C.card,
+                      backgroundColor: isDeleted()
+                        ? C.surface
+                        : platform.idiom === 'terminal'
+                          ? C.card
+                          : C.sheet,
                       gap: 6,
-                      ...raisedShadow(),
                     }}
                   >
                     {replyQuoteBlock()}

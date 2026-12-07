@@ -294,6 +294,33 @@ impl OriginalEffects {
                 other => other,
             })
     }
+    pub(super) fn cached_selection(
+        &self,
+    ) -> Result<Option<(ContentRef, Arc<crate::tools::SelectionSnapshot>)>, RunError> {
+        let owner = self
+            .access
+            .owner
+            .upgrade()
+            .ok_or_else(|| recovery_unavailable("original native owner is unavailable"))?;
+        let reference = self.access.spec().tool_selection.clone();
+        Ok(owner
+            .cached_selection_snapshot(&reference)
+            .map(|snapshot| (reference, snapshot)))
+    }
+    pub(super) fn selected_from_snapshot(
+        &self,
+        snapshot: &crate::tools::SelectionSnapshot,
+        name: &str,
+    ) -> Result<Option<(crate::tools::SelectedTool, NativeServices)>, RunError> {
+        let owner = self
+            .access
+            .owner
+            .upgrade()
+            .ok_or_else(|| recovery_unavailable("original native owner is unavailable"))?;
+        snapshot
+            .selected_service(&self.services, &owner.tool_basis, name)
+            .map_err(recovery_unavailable)
+    }
     pub(super) async fn selected_for_tool(
         &self,
         name: &str,
@@ -1018,30 +1045,6 @@ async fn prepare_result(
         ),
     };
     prepare_local_result(execution, key, result, settlement).await
-}
-
-#[cfg(test)]
-pub(super) async fn publish_return_for_test(
-    state: &maka_agent_state::Store,
-    access: &RunAccess,
-    key: &ToolKey,
-    result: ToolSuccess,
-    original_evidence: Option<ContentBlob>,
-) -> Result<Fact, RunError> {
-    let mut batch = prepare_local_result(
-        access.execution(),
-        key,
-        result,
-        maka_agent_facts::tool_call::ToolSettlement::Returned,
-    )
-    .await?;
-    batch.accepted = None;
-    batch
-        .coalesce_accepted
-        .store(false, std::sync::atomic::Ordering::Relaxed);
-    batch.contents.extend(original_evidence);
-    batch.publish(state, access).await?;
-    Ok(batch.changes.pop().expect("published return").fact)
 }
 
 async fn prepare_local_result(

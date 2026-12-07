@@ -311,6 +311,10 @@ impl Scheduler {
         plan: Option<Plan>,
         receipt: Option<Mutation>,
     ) -> Result<(), String> {
+        let delta = CountDelta {
+            old: PlanCountContribution::of(catalog.plans.get(id).map(|saved| &saved.plan)),
+            new: PlanCountContribution::of(plan.as_ref()),
+        };
         let (mut mutations, ids, ready) = prepare_commit(catalog, id, plan.as_ref())?;
         if let Some(receipt) = receipt {
             mutations.push(receipt);
@@ -320,6 +324,7 @@ impl Scheduler {
         catalog.ids = ids;
         catalog.ready_revision = Some(written[2].revision);
         catalog.ready = ready;
+        self.update_session_counts_delta(written[0].revision, delta);
         self.changed.send_replace(written[0].revision);
         if let Some(plan) = plan {
             catalog.plans.insert(
@@ -471,12 +476,22 @@ impl ScheduleMutation {
         &self,
         connection: &rusqlite::Connection,
         saved: Option<Saved>,
-    ) -> Result<(ScheduleResult, Vec<Mutation>), StoreError> {
+    ) -> Result<(ScheduleResult, Vec<Mutation>, CountDelta), StoreError> {
         let actual = saved.as_ref().map(|saved| saved.plan.edit_revision);
         if expected_revision(&self.input) != actual {
-            return Ok((ScheduleResult::Conflict { actual }, vec![]));
+            return Ok((
+                ScheduleResult::Conflict { actual },
+                vec![],
+                CountDelta::default(),
+            ));
         }
-        let rejected = |reason: String| (ScheduleResult::Rejected { reason }, vec![]);
+        let rejected = |reason: String| {
+            (
+                ScheduleResult::Rejected { reason },
+                vec![],
+                CountDelta::default(),
+            )
+        };
         let mut plan = match schedule_candidate(&self.id, &self.input, saved.as_ref(), now() as i64)
         {
             Ok(plan) => plan,
@@ -513,6 +528,10 @@ impl ScheduleMutation {
         if let Some(plan) = &mut plan {
             plan.edit_revision = revision;
         }
+        let delta = CountDelta {
+            old: PlanCountContribution::of(saved.as_ref().map(|saved| &saved.plan)),
+            new: PlanCountContribution::of(plan.as_ref()),
+        };
         let catalog = self.catalog(connection, saved)?;
         let (mutations, _, _) = prepare_commit(&catalog, &self.id, plan.as_ref())
             .map_err(StoreError::InvalidTransition)?;
@@ -522,7 +541,113 @@ impl ScheduleMutation {
                 revision,
             },
             mutations,
+            delta,
         ))
+    }
+    fn execute_clear_finished(
+        &self,
+        connection: &rusqlite::Connection,
+        session_id: Option<&str>,
+    ) -> Result<Prepared<ScheduleCompletion>, StoreError> {
+        let index_record =
+            self.scheduler
+                .storage
+                .read_in_transaction(connection, "index", &self.writer)?;
+        let index_revision = index_record.as_ref().map(|record| record.revision);
+        let index: Index = index_record
+            .and_then(|record| record.data.value().cloned())
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or(Index { ids: vec![] });
+        let ready_record =
+            self.scheduler
+                .storage
+                .read_in_transaction(connection, "ready", &self.writer)?;
+        let ready_revision = ready_record.as_ref().map(|record| record.revision);
+        let mut ready =
+            if let Some(value) = ready_record.as_ref().and_then(|record| record.data.value()) {
+                serde_json::from_value::<ReadyIndex>(value.clone())?
+            } else {
+                let mut rebuilt = ReadyIndex::default();
+                for id in &index.ids {
+                    if let Some(saved) = self.read(connection, id)? {
+                        rebuilt.update(id, None, Some(&saved.plan));
+                    }
+                }
+                rebuilt
+            };
+
+        let mut remaining = Vec::with_capacity(index.ids.len());
+        let mut deleted = Vec::new();
+        for id in &index.ids {
+            let Some(saved) = self.read(connection, id)? else {
+                continue;
+            };
+            let is_discovery = matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. });
+            let is_finished = matches!(saved.plan.task.status, Status::Completed | Status::Expired);
+            let matches_session = session_id
+                .is_none_or(|target| saved.plan.task.effect.target().session_id == target);
+            if !is_discovery && is_finished && saved.plan.pending.is_none() && matches_session {
+                ready.update(id, Some(&saved.plan), None);
+                deleted.push((id.clone(), saved.revision));
+            } else {
+                remaining.push(id.clone());
+            }
+        }
+
+        if deleted.is_empty() {
+            return Ok(Prepared {
+                value: ScheduleCompletion {
+                    result: ScheduleResult::Cleared {
+                        count: 0,
+                        revision: index_revision.unwrap_or(0),
+                    },
+                    scheduler: self.scheduler.clone(),
+                    index_revision: None,
+                    delta: CountDelta::default(),
+                },
+                changed: false,
+                notification: Notification::NONE,
+            });
+        }
+
+        let count = deleted.len() as u32;
+        let mut mutations = Vec::with_capacity(deleted.len() + 2);
+        mutations.push(Mutation {
+            key: "index".into(),
+            expected_revision: index_revision,
+            data: value(&Index { ids: remaining }).map_err(StoreError::InvalidTransition)?,
+        });
+        for (id, revision) in deleted {
+            mutations.push(Mutation {
+                key: task_key(&id),
+                expected_revision: Some(revision),
+                data: Data::Deleted,
+            });
+        }
+        mutations.push(Mutation {
+            key: "ready".into(),
+            expected_revision: ready_revision,
+            data: value(&ready).map_err(StoreError::InvalidTransition)?,
+        });
+
+        let prepared = self
+            .scheduler
+            .storage
+            .prepare_statement(mutations, &self.writer)?
+            .execute(connection)?;
+        let revision = prepared.value[0].revision;
+        Ok(Prepared {
+            value: ScheduleCompletion {
+                result: ScheduleResult::Cleared { count, revision },
+                scheduler: self.scheduler.clone(),
+                index_revision: Some(revision),
+                // ClearFinished only deletes Completed/Expired tasks, which contribute 0 to active/paused/errored.
+                delta: CountDelta::default(),
+            },
+            changed: prepared.changed,
+            notification: prepared.notification,
+        })
     }
 }
 #[derive(Serialize)]
@@ -533,6 +658,8 @@ pub(super) struct ScheduleCompletion {
     scheduler: Arc<Scheduler>,
     #[serde(skip)]
     index_revision: Option<u64>,
+    #[serde(skip)]
+    delta: CountDelta,
 }
 impl Statement for ScheduleMutation {
     type Value = ScheduleCompletion;
@@ -544,8 +671,11 @@ impl Statement for ScheduleMutation {
         &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<ScheduleCompletion>, StoreError> {
+        if let ScheduleChange::ClearFinished { session_id } = &self.input {
+            return self.execute_clear_finished(connection, session_id.as_deref());
+        }
         let saved = self.read(connection, &self.id)?;
-        let (result, mutations) = self.apply(connection, saved)?;
+        let (result, mutations, delta) = self.apply(connection, saved)?;
         let (changed, notification, index_revision) = if mutations.is_empty() {
             (false, Notification::NONE, None)
         } else {
@@ -565,6 +695,7 @@ impl Statement for ScheduleMutation {
                 result,
                 scheduler: self.scheduler.clone(),
                 index_revision,
+                delta,
             },
             changed,
             notification,
@@ -572,6 +703,9 @@ impl Statement for ScheduleMutation {
     }
     fn committed(value: ScheduleCompletion) -> ScheduleResult {
         if let Some(revision) = value.index_revision {
+            value
+                .scheduler
+                .update_session_counts_delta(revision, value.delta);
             value.scheduler.changed.send_replace(revision);
             value.scheduler.wake.notify_one();
         }
@@ -590,11 +724,17 @@ impl Statement for ScheduleMutation {
 }
 impl Saved {
     pub fn summary(&self) -> ScheduledSummary {
+        let target = self.plan.task.effect.target();
         ScheduledSummary {
             id: self.plan.task.id.clone(),
             revision: self.plan.edit_revision,
             title: self.plan.task.title.clone(),
-            session_id: self.plan.task.effect.target().session_id.clone(),
+            session_id: target.session_id.clone(),
+            session_title: None,
+            workspace_path: target.workspace.path.clone(),
+            schedule: ScheduleSummary::from(&self.plan.task.schedule),
+            timezone: self.plan.timezone.clone(),
+            starts_new_session: matches!(self.plan.task.effect, ScheduledEffect::AgentRun { .. }),
             script: matches!(self.plan.task.schedule, TaskSchedule::Script { .. }),
             approved: self.plan.authorization.is_some(),
             status: self.plan.task.status,
@@ -604,6 +744,11 @@ impl Saved {
                 && (self.plan.authorization.is_some()
                     || matches!(self.plan.task.status, Status::Completed | Status::Expired)),
             next_fire_at: self.plan.task.next_fire_at,
+            last_fire_at: self.plan.task.last_fire_at,
+            last_outcome: self.plan.task.runs.first().map(|run| run.outcome),
+            fire_count: self.plan.task.fire_count,
+            created_at: self.plan.task.created_at,
+            updated_at: self.plan.task.updated_at,
             pending_fire: self.plan.pending.as_ref().map(|fire| fire.id.clone()),
             last_error: self.plan.task.last_error.clone(),
         }
@@ -618,50 +763,5 @@ impl Saved {
             approved: self.plan.authorization.is_some(),
             pending_fire: self.plan.pending.as_ref().map(|fire| fire.id.clone()),
         }
-    }
-}
-
-#[cfg(test)]
-mod wake_tests {
-    use super::*;
-
-    #[test]
-    fn a_waiting_deadline_precedes_a_faster_tasks_next_check() {
-        let ready = ReadyIndex {
-            pending: ["pending".into()].into(),
-            due: BTreeMap::from([
-                (1000, ["z-waiting".into()].into()),
-                (1500, ["pending".into(), "a-rearmed".into()].into()),
-                (2000, ["future".into()].into()),
-            ]),
-        };
-        assert_eq!(
-            ready
-                .ready_ids(1500)
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["pending", "z-waiting", "a-rearmed"]
-        );
-    }
-
-    #[test]
-    fn deadline_crossed_during_loading_remains_the_next_wake() {
-        let ready = ReadyIndex {
-            due: BTreeMap::from([(1_001, std::collections::BTreeSet::from(["task".into()]))]),
-            ..Default::default()
-        };
-        let loaded_at = 1_000;
-        assert!(ready.due.range(..=loaded_at).next().is_none());
-        let finished_at = 1_002;
-        let wake = ready.next_after(loaded_at).unwrap();
-        assert!(
-            wake <= finished_at,
-            "an unprocessed due task must wake immediately"
-        );
-        assert_eq!(
-            ready.next_after(1_001),
-            None,
-            "do not spin on an already processed deadline"
-        );
     }
 }

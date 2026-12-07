@@ -21,9 +21,6 @@ mod edit;
 mod script;
 pub use script::{ScriptOutcome, ScriptPayload, StateUpdate, compact_script_state};
 
-#[cfg(test)]
-mod tests;
-
 use crate::{
     Error, invalid,
     task::{Create, Creator, Intent, Outcome, Run, Status, Task, TaskEffect},

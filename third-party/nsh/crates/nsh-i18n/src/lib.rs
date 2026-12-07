@@ -1,9 +1,10 @@
 //! Native Shell's languages, for the toolchain: what an app's bundle carries
 //! so that it shows in the languages it lists.
 //!
-//! - **Language data**: what `Intl` formats a language's numbers and dates
-//!   with (separators, digits, compact units, date patterns, month and day
-//!   names), one file per language in `data/`. The runtime has English
+//! - **Language data**: what `Intl` formats a language's numbers, dates
+//!   and relative times with (separators, digits, compact units, date
+//!   patterns, relative time patterns, month and day names), one file per
+//!   language in `data/`. The runtime has English
 //!   ([`ENGLISH`]); an app ships the other languages its `nsh.json`
 //!   `locales` lists, or, without that key, the languages of its
 //!   translations. A new language is a new file here.

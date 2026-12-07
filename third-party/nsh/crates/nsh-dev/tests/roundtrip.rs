@@ -1319,3 +1319,103 @@ fn scheme_claims_survive_source_bytecode_and_rebuilds_including_removal() {
         );
     }
 }
+
+/// A host that asks before reloading runs the first build as it comes,
+/// keeps the later ones until the developer reloads, then catches up
+/// through their hot updates; after a change to the app's Rust code its
+/// reload reaches the server.
+#[test]
+fn a_host_that_asks_before_reloading_waits_for_the_developer() {
+    let (events_tx, events) = mpsc::channel();
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, move |e| {
+        let _ = events_tx.send(e);
+    })
+    .unwrap();
+    publish(&server, 1, None);
+    let mut info = host("mac", "bc-1");
+    info.reload_prompt = true;
+    let (tx, rx) = mpsc::channel();
+    let client = DevClient::start(
+        format!("ws://{}{WS_PATH}", server.local_addr()),
+        info,
+        move |e| {
+            let _ = tx.send(e);
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 1, .. }
+    ));
+    assert_eq!(server.prompting_clients(), 1);
+
+    // Two builds: one prompt each, nothing applied.
+    publish(&server, 2, Some("patch v2"));
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+    publish(&server, 3, Some("patch v3"));
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+
+    // Reload: both updates in order, then the latest bundle (which the app
+    // reached through them).
+    client.reload();
+    for (version, base) in [(2, 1), (3, 2)] {
+        match next_non_status(&rx) {
+            DevEvent::Patch {
+                version: v,
+                base: b,
+                ..
+            } => assert_eq!((v, b), (version, base)),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 3, .. }
+    ));
+
+    // The app's Rust code changed: the host offers it, and its reload asks
+    // the server to start again.
+    server.restart_ready();
+    assert!(matches!(next_non_status(&rx), DevEvent::UpdateReady));
+    client.reload();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match events.recv_timeout(left).expect("reload") {
+            ClientEvent::Reload { device } => break assert_eq!(device, "mac"),
+            _ => continue,
+        }
+    }
+}
+
+/// A test session's host applies each build as it comes, though it asks
+/// in a development session.
+#[test]
+fn a_test_session_applies_each_build_at_once() {
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.test_session();
+    publish(&server, 1, None);
+    let mut info = host("mac", "bc-1");
+    info.reload_prompt = true;
+    let (tx, rx) = mpsc::channel();
+    let _client = DevClient::start(
+        format!("ws://{}{WS_PATH}", server.local_addr()),
+        info,
+        move |e| {
+            let _ = tx.send(e);
+        },
+    )
+    .unwrap();
+    let bundle = |rx: &mpsc::Receiver<DevEvent>| loop {
+        match next_non_status(rx) {
+            DevEvent::TestSetup { .. } => continue,
+            DevEvent::Bundle { version, .. } => break version,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(bundle(&rx), 1);
+    assert_eq!(server.prompting_clients(), 0);
+    publish(&server, 2, None);
+    assert_eq!(bundle(&rx), 2);
+}

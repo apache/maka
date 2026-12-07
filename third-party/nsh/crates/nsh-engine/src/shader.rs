@@ -802,7 +802,8 @@ impl Clock {
     }
 }
 
-/// How a call to [`ShaderView::set_size`] changed the view's geometry.
+/// How a call to [`ShaderView::update_size`] changed the view's geometry.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizeChange {
     /// Same size and scale as before.
@@ -820,7 +821,7 @@ pub struct ShaderView {
     layer: Option<Arc<ShaderLayer>>,
     /// The uniforms with the animated slots written in.
     words: Vec<u32>,
-    /// None until the platform first supplies its geometry.
+    /// `None` until the platform first supplies its geometry.
     layout: Option<(Size<Points>, f32)>,
     clock: Clock,
     /// Something it reads changed since the last frame rendered.
@@ -895,7 +896,14 @@ impl ShaderView {
             self.transition = None;
         }
         self.layer = layer;
-        self.dirty = self.active() && !self.collapsed();
+        if self.collapsed() {
+            self.frames.clear_frame();
+            self.finish_transition();
+            self.compiling = false;
+            self.dirty = false;
+        } else {
+            self.dirty = self.active();
+        }
     }
 
     /// Takes the picture of `input` the platform made: `height` rows of
@@ -1008,14 +1016,22 @@ impl ShaderView {
     }
 
     /// Whether a transition has been started and not yet finished.
+    #[doc(hidden)]
     pub fn has_transition(&self) -> bool {
         self.transition.is_some()
     }
 
     /// Whether a transition is running at `now` without mutating state.
+    #[doc(hidden)]
     pub fn is_transitioning(&self, now: Instant) -> bool {
         self.transition
             .is_some_and(|(since, duration)| now.saturating_duration_since(since) < duration)
+    }
+
+    /// When the running transition ends, if one is active.
+    #[doc(hidden)]
+    pub fn transition_end(&self) -> Option<Instant> {
+        self.transition.map(|(since, duration)| since + duration)
     }
 
     /// Whether a transition runs at `now`; one that ended lets its `from`
@@ -1033,6 +1049,7 @@ impl ShaderView {
 
     /// Ends a running transition and releases the picture it replaced. Returns
     /// whether a transition was active.
+    #[doc(hidden)]
     pub fn finish_transition(&mut self) -> bool {
         if self.transition.take().is_none() {
             return false;
@@ -1099,7 +1116,18 @@ impl ShaderView {
     ///
     /// When either pixel dimension collapses to zero, any displayed or
     /// in-flight frame and any running transition are retired synchronously.
-    pub fn set_size(&mut self, size: Size<Points>, scale: f32) -> SizeChange {
+    /// Use [`Self::update_size`] when the caller needs to observe [`SizeChange`].
+    pub fn set_size(&mut self, size: Size<Points>, scale: f32) {
+        let _ = self.update_size(size, scale);
+    }
+
+    /// Updates the view's size in points and display scale, returning how its
+    /// geometry changed.
+    ///
+    /// When either pixel dimension collapses to zero, any displayed or
+    /// in-flight frame and any running transition are retired synchronously.
+    #[doc(hidden)]
+    pub fn update_size(&mut self, size: Size<Points>, scale: f32) -> SizeChange {
         let layout = Some((size, scale));
         if self.layout == layout {
             return SizeChange::Unchanged;
@@ -1131,9 +1159,15 @@ impl ShaderView {
     }
 
     /// Whether a known size has zero area in pixels.
+    #[doc(hidden)]
+    pub fn is_collapsed(&self) -> bool {
+        self.collapsed()
+    }
+
+    /// Whether a known size has zero area in pixels.
     fn collapsed(&self) -> bool {
         self.layout.is_some_and(|(size, scale)| {
-            let (width, height) = self.pixels(size, scale);
+            let (width, height) = self.pixels_for(size, scale);
             width == 0 || height == 0
         })
     }
@@ -1244,7 +1278,7 @@ impl ShaderView {
             return false;
         };
         let running = self.transitioning(now);
-        let (width, height) = self.pixels(box_size, box_scale);
+        let (width, height) = self.pixels_for(box_size, box_scale);
         if width == 0 || height == 0 {
             self.dirty = false;
             self.compiling = false;
@@ -1357,19 +1391,36 @@ impl ShaderView {
         self.frames.collect() || collected
     }
 
-    /// The frame's size in pixels: the box and the overflow around it.
-    fn pixels(&self, size: Size<Points>, scale: f32) -> (u32, u32) {
+    /// The frame's size in pixels: the box and the overflow around it, at
+    /// the layer's `render_scale` of the view's scale (at least a pixel a
+    /// side).
+    #[cfg(test)]
+    fn pixels(&self) -> (u32, u32) {
+        self.layout
+            .map_or((0, 0), |(size, scale)| self.pixels_for(size, scale))
+    }
+
+    fn pixels_for(&self, size: Size<Points>, scale: f32) -> (u32, u32) {
         if size.width.0 <= 0.0 || size.height.0 <= 0.0 {
             return (0, 0);
         }
         let grow = 2.0 * self.overflow().0;
         let (w, h) = (size.width.0 + grow, size.height.0 + grow);
-        let mut scale = scale.max(0.0);
+        let render_scale = self.layer.as_ref().map_or(1.0, |l| l.render_scale);
+        let mut scale = scale.max(0.0) * render_scale;
         let side = w.max(h) * scale;
         if side > MAX_SIDE as f32 {
             scale *= MAX_SIDE as f32 / side;
         }
-        ((w * scale).round() as u32, (h * scale).round() as u32)
+        let side = |n: f32| {
+            let pixels = (n * scale).round() as u32;
+            if render_scale < 1.0 && scale > 0.0 {
+                pixels.max(1)
+            } else {
+                pixels
+            }
+        };
+        (side(w), side(h))
     }
 }
 
@@ -1889,7 +1940,7 @@ mod tests {
         assert_eq!(rows[0][1], [0, 0, 255, 255]);
 
         assert_eq!(
-            view.set_size(size(px(0.0), px(0.0)), 1.0),
+            view.update_size(size(px(0.0), px(0.0)), 1.0),
             SizeChange::Collapsed,
             "collapsing synchronously retires the shown frame"
         );
@@ -2024,7 +2075,7 @@ mod tests {
         };
         let mut view = ShaderView::default();
         assert_eq!(
-            view.set_size(size(px(4.0), px(4.0)), 1.0),
+            view.update_size(size(px(4.0), px(4.0)), 1.0),
             SizeChange::Resized
         );
         view.set_layer(Some(layer(
@@ -2036,7 +2087,7 @@ mod tests {
         assert!(!view.wants_frame());
 
         assert_eq!(
-            view.set_size(size(px(0.0), px(4.0)), 1.0),
+            view.update_size(size(px(0.0), px(4.0)), 1.0),
             SizeChange::Collapsed
         );
         assert_eq!(
@@ -2046,12 +2097,12 @@ mod tests {
         );
         assert!(!view.due() && !view.wants_frame() && !view.animates() && !view.compiling());
         assert_eq!(
-            view.set_size(size(px(0.0), px(4.0)), 1.0),
+            view.update_size(size(px(0.0), px(4.0)), 1.0),
             SizeChange::Unchanged
         );
 
         assert_eq!(
-            view.set_size(size(px(4.0), px(4.0)), 1.0),
+            view.update_size(size(px(4.0), px(4.0)), 1.0),
             SizeChange::Resized
         );
         assert!(view.due(), "expanding a static shader marks it due again");
@@ -2065,12 +2116,12 @@ mod tests {
             &[],
         )));
         assert_eq!(
-            animated.set_size(size(px(0.0), px(0.0)), 1.0),
+            animated.update_size(size(px(0.0), px(0.0)), 1.0),
             SizeChange::Collapsed
         );
         assert!(!animated.animates() && !animated.due() && !animated.wants_frame());
         assert_eq!(
-            animated.set_size(size(px(4.0), px(4.0)), 1.0),
+            animated.update_size(size(px(4.0), px(4.0)), 1.0),
             SizeChange::Resized
         );
         assert!(animated.animates() && animated.due());
@@ -2092,7 +2143,7 @@ mod tests {
             let fade = ShaderLayer::new(crossfade.clone(), &[], &mut Vec::new()).with_role(role);
             view.set_layer(Some(Arc::new(fade)));
             assert_eq!(
-                view.set_size(size(px(4.0), px(4.0)), 1.0),
+                view.update_size(size(px(4.0), px(4.0)), 1.0),
                 SizeChange::Resized
             );
             assert!(
@@ -2100,7 +2151,7 @@ mod tests {
                 "{role:?}: idle transition renders nothing"
             );
             assert_eq!(
-                view.set_size(size(px(8.0), px(8.0)), 1.0),
+                view.update_size(size(px(8.0), px(8.0)), 1.0),
                 SizeChange::Resized
             );
             assert!(
@@ -2119,16 +2170,22 @@ mod tests {
                 Some((&[0, 0, 255, 255], 1, 1, 4)),
             );
             view.start_transition(Duration::from_secs(5), now);
-            assert!(view.has_transition() && view.is_transitioning(now) && view.due());
+            assert!(
+                view.has_transition()
+                    && view.is_transitioning(now)
+                    && view.transition_end().is_some()
+                    && view.due()
+            );
             let _ = frame_at(&mut view, &renderer, now + Duration::from_millis(50));
 
             assert_eq!(
-                view.set_size(size(px(0.0), px(8.0)), 1.0),
+                view.update_size(size(px(0.0), px(8.0)), 1.0),
                 SizeChange::Collapsed
             );
             assert!(
                 !view.has_transition()
                     && !view.is_transitioning(now)
+                    && view.transition_end().is_none()
                     && !view.replaces_children(now)
                     && !view.has_input(ShaderInput::From)
                     && view.frame().width == 0
@@ -2137,7 +2194,7 @@ mod tests {
             );
 
             assert_eq!(
-                view.set_size(size(px(8.0), px(8.0)), 1.0),
+                view.update_size(size(px(8.0), px(8.0)), 1.0),
                 SizeChange::Resized
             );
             assert!(
@@ -2176,6 +2233,61 @@ mod tests {
             "left of the box: progress 1"
         );
         assert_eq!(pixel(&f, 2, 2), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn render_scale_renders_fewer_pixels_at_any_size() {
+        let mut view = ShaderView::default();
+        view.set_size(size(px(100.0), px(50.0)), 3.0);
+        let fill = |scale: f32| {
+            Arc::new(
+                ShaderLayer::new(
+                    Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }").unwrap(),
+                    &[],
+                    &mut Vec::new(),
+                )
+                .with_render_scale(scale),
+            )
+        };
+        view.set_layer(Some(fill(1.0)));
+        assert_eq!(view.pixels(), (300, 150));
+        view.set_layer(Some(fill(0.5)));
+        assert_eq!(view.pixels(), (150, 75), "half the pixels a side");
+        view.set_layer(Some(fill(0.0)));
+        assert_eq!(view.pixels(), (1, 1), "never below a pixel");
+        view.set_layer(Some(fill(2.0)));
+        assert_eq!(view.pixels(), (300, 150), "no more than the screen's");
+        // The 4096 limit still holds, on the scaled size.
+        view.set_size(size(px(4000.0), px(100.0)), 3.0);
+        view.set_layer(Some(fill(0.5)));
+        assert_eq!(view.pixels(), (4096, 102));
+    }
+
+    #[test]
+    fn a_lower_render_scale_reports_its_own_nsh_scale() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(8.0), px(4.0)), 2.0);
+        let half = ShaderLayer::new(
+            Shader::compile(
+                "fn shade(uv: vec2f) -> vec4f { return vec4f(nsh.scale * 0.5, nsh.size.x / 16.0, 0.0, 1.0); }",
+            )
+            .unwrap(),
+            &[],
+            &mut Vec::new(),
+        )
+        .with_render_scale(0.5);
+        view.set_layer(Some(Arc::new(half)));
+        let f = frame(&mut view, &renderer);
+        assert_eq!((f.width, f.height), (8, 4), "1 pixel per point");
+        let p = pixel(&f, 3, 2);
+        assert!(
+            (126..=129).contains(&p[0]) && (126..=129).contains(&p[1]),
+            "nsh.scale 1, nsh.size still 8 points: {p:?}"
+        );
     }
 
     #[test]

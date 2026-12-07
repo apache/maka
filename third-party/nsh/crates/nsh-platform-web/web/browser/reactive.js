@@ -48,6 +48,17 @@ export function createReactive(invoke, live, values) {
     values?.reconcile();
     return read;
   };
+  // A Rust value mirrored to JS (`new_signal`, its node made by Rust): the
+  // accessor, and a writer holding only the handle, so it keeps nothing
+  // alive and says `false` once JS let the accessor go.
+  if (values) values.rustSignal = handle => {
+    const read = accessor(handle), key = values.accessorKey(handle[0], handle[1]);
+    return [read, value => {
+      if (!live() || !values.accessors.get(key)?.deref()) return false;
+      call(102, handle, value);
+      return true;
+    }];
+  };
   const signal = (value, options) => {
     const handle = call(100, value, options?.equals);
     const read = accessor(handle);
@@ -76,6 +87,7 @@ export function createReactive(invoke, live, values) {
   const root = fn => call(105, handle => fn(() => { if (handle && live()) call(106, handle); }));
   const getOwner = () => call(110);
   const runWithOwner = (owner, fn) => call(111, owner, fn);
+  const memoize = value => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
   const context = defaultValue => {
     const key = {}, fallback = { value: defaultValue };
     const read = () => call(112, key, fallback.value);
@@ -85,14 +97,15 @@ export function createReactive(invoke, live, values) {
       return root(dispose => {
         if (parent) runWithOwner(parent, () => cleanup(dispose));
         call(113, key, props.value);
-        return props.children;
+        // Functions among the children (a `.map()` beside an element)
+        // run later; memoize them here so they keep this provider.
+        return untracked(() => memoize(props.children));
       });
     };
     return read;
   };
   const ErrorBoundary = props => {
     const failed = signal(undefined);
-    const memoize = value => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
     return computed(() => {
       const state = failed();
       // A function is called with the error and the reset whatever it

@@ -87,7 +87,7 @@ pango.workspace = true
 pangocairo.workspace = true
 rustc-hash.workspace = true
 serde_json.workspace = true
-ttf-parser.workspace = true
+skrifa.workspace = true
 crossbeam-channel.workspace = true
 nsh-dev = { workspace = true, features = ["client"], optional = true }
 nsh-testing = { workspace = true, features = ["agent"], optional = true }

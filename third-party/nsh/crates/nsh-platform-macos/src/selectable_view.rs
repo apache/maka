@@ -335,12 +335,14 @@ fn report(surface: &Surface) {
             Selected::default()
         } else {
             let texts = collect(&area);
+            let text = active.model.text(&texts);
+            let dragging = !text.is_empty() && active.dragging.get();
             Selected {
-                text: active.model.text(&texts),
+                text,
                 start: active.model.start_offset(&texts),
                 bounds: active.model.selected_bounds(&texts),
                 ends: active.model.ends(&texts),
-                dragging: active.dragging.get(),
+                dragging,
             }
         };
         if selected == active.reported {
@@ -752,6 +754,11 @@ pub(crate) fn end_batch(surface: &Surface) {
         *slot = None;
         return;
     };
+    if !area.state().props.selectable_view {
+        drop(slot);
+        surface.selection.area.clear(surface);
+        return;
+    }
     if active.model.is_empty() && !active.dragging.get() {
         return;
     }

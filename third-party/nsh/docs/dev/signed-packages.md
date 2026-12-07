@@ -20,7 +20,9 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   `nsh publish` compiles it with `nsh_js::Strip::Source`: the line tables stay (about +20% bytecode), so stacks read
   `bundle.js:L:C` and the package's map (or `nsh symbolicate` with the map kept out of it, `--source-map file`) maps
   them; `Strip::All` (`--strip-debug`) leaves `<null>:0:1`. The source the package carries is the same minified
-  code, so stripping it from the bytecode as well hides nothing.
+  code, so stripping it from the bytecode as well hides nothing. Minified code is ASCII-only (`\uXXXX` escapes):
+  QuickJS counts stack columns in UTF-8 bytes and source maps in UTF-16 units, and on a single minified line
+  any non-ASCII text before a throw would map the stack to later source.
   The minimum runtime defaults to the signing CLI's version (`RUNTIME_VERSION`, the workspace version): the bundle
   links against that CLI's native modules, so only it is known to run it. `nsh publish --min-runtime` / `nsh.json`
   `minRuntime` lowers it (`MAJOR.MINOR.PATCH`, never above the signer's; suffixes are ignored when comparing).

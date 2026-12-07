@@ -85,11 +85,19 @@ fn Dragged(_props: HarnessProps) -> impl IntoElement {
 fn a_drag_resizes_the_terminal_once_it_settles_not_at_every_column() {
     let config = EngineConfig {
         viewport: Size::new(px(1200.0), px(800.0)),
+        // The drag widens the box a column every 10 ms of the app's time
+        // and the terminal applies a size once it has held 80 ms. A manual
+        // clock runs those timers in order whatever the machine is doing,
+        // so a busy machine cannot stretch one drag step past the settle
+        // and apply an intermediate size.
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
         ..EngineConfig::new(nsh_testing::windowed_root_with::<Dragged>(|| {
             HarnessProps { cols: 80 }
         }))
     };
     let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Sizes 80x24").unwrap();
+    app.run_for(std::time::Duration::from_millis(400)).unwrap();
     app.wait_for("text:Sizes 80x24, 90x24").unwrap();
 }
 

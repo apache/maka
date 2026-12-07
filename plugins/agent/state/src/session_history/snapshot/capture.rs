@@ -17,11 +17,13 @@
  * under the License.
  */
 use super::*;
+use maka_agent_facts::history_snapshot::{Continuation, ContinuationRejection};
 
 pub(super) struct Capture(
     pub HistoryNamespace,
     pub CaptureRequest,
     pub Option<maka_event_log::root_store::SessionRevisionGuard>,
+    pub Option<ContinuationCapture>,
 );
 impl Statement for Capture {
     type Value = ContentRef;
@@ -45,6 +47,19 @@ impl Statement for Capture {
             guard.validate(c)?;
             super::super::fork::validate_current(c, &self.0, &self.1.cut)?;
         }
+        let mut continuation = match &self.3 {
+            Some(ContinuationCapture::Eligible(guard)) => {
+                guard.validate(c)?;
+                Some(match continuation_rejection(c, &owner, &self.0.session)? {
+                    Some(reason) => Continuation::Unavailable { reason },
+                    None => Continuation::OrdinaryNativeV1,
+                })
+            }
+            Some(ContinuationCapture::Ineligible(reason)) => {
+                Some(Continuation::Unavailable { reason: *reason })
+            }
+            None => None,
+        };
         super::super::sql::validate_cut(c, &self.0.owner, &self.0.session, &self.1.cut)?;
         crate::recall::index::catch_up_session(c, &self.0.owner, &owner, &self.0.session)?;
         let mut builder = Builder::new(c, self.1.id);
@@ -59,6 +74,43 @@ impl Statement for Capture {
             while let Some(row) = rows.next()? {
                 let run = super::super::sql::identity(row.get(0)?)?;
                 let source = super::super::sql::run_source(c, &self.0, run)?;
+                if continuation == Some(Continuation::OrdinaryNativeV1)
+                    && (!matches!(
+                        source.spec.backend,
+                        maka_agent_facts::durable::BackendSpec::Model { .. }
+                            | maka_agent_facts::durable::BackendSpec::Historical {}
+                    ) || matches!(
+                        source.spec.trigger,
+                        maka_agent_facts::durable::Trigger::Goal { .. }
+                    ))
+                {
+                    continuation = Some(Continuation::Unavailable {
+                        reason: ContinuationRejection::UnsupportedHistory,
+                    });
+                }
+                if continuation == Some(Continuation::OrdinaryNativeV1)
+                    && matches!(
+                        source.spec.backend,
+                        maka_agent_facts::durable::BackendSpec::Historical {}
+                    )
+                {
+                    if let maka_agent_facts::durable::RunOrigin::Imported { source: reference } =
+                        &source.spec.origin
+                    {
+                        pin(c, self.1.id, reference, Some(run))?;
+                        let inherited: Manifest =
+                            metrics_metadata::original(c, self.1.id, run, reference)?;
+                        if inherited.continuation != Some(Continuation::OrdinaryNativeV1) {
+                            continuation = Some(Continuation::Unavailable {
+                                reason: ContinuationRejection::UncertifiedHistory,
+                            });
+                        }
+                    } else {
+                        continuation = Some(Continuation::Unavailable {
+                            reason: ContinuationRejection::UncertifiedHistory,
+                        });
+                    }
+                }
                 let sequence = read_u64(row, 1)?;
                 admissions.insert(
                     run,
@@ -261,9 +313,20 @@ impl Statement for Capture {
             }
         }
         super::positions::capture(c, &self.0, &self.1.cut, &mut builder)?;
-        let manifest = builder.finish(Origin::Canonical {
+        let mut manifest = builder.finish(Origin::Canonical {
             cut: self.1.cut.clone(),
         })?;
+        manifest.continuation = continuation;
+        manifest.applied_role = c
+            .query_row(
+                "SELECT json_extract(configuration, '$.appliedRole') FROM session_control WHERE id=?1",
+                params![self.0.session],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()?;
         let blob = ContentBlob::json(&manifest)?;
         let manifest_id = blob.store(c)?;
         c.execute(
@@ -291,10 +354,46 @@ impl Statement for Capture {
         matches!(
             error,
             StoreError::InvalidTransition(_)
+                | StoreError::SessionBusy
                 | StoreError::EventConflict
                 | StoreError::SessionRevisionConflict { .. }
         )
     }
+}
+
+// Source-owned relationships must be checked on the committing connection, even
+// when an earlier inventory preview found no children.
+fn continuation_rejection(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<Option<ContinuationRejection>, StoreError> {
+    let reason: Option<String> = c.query_row(
+        "SELECT CASE
+         WHEN EXISTS(SELECT 1 FROM agent_rooms WHERE owner=?1 AND session=?2)
+           OR EXISTS(SELECT 1 FROM agent_room_members WHERE member_session=?2) THEN 'room'
+         WHEN EXISTS(SELECT 1 FROM agent_session_values WHERE session=?2) THEN 'saved_cell_state'
+         WHEN EXISTS(SELECT 1 FROM agent_session_loaded_tools WHERE session=?2) THEN 'loaded_tools'
+         WHEN EXISTS(SELECT 1 FROM agent_standalone_cell_events WHERE session=?2)
+           OR EXISTS(SELECT 1 FROM agent_cells WHERE session=?2 AND run IS NULL) THEN 'standalone_cell'
+         WHEN EXISTS(SELECT 1 FROM session_control WHERE id=?2 AND archived=1) THEN 'archived'
+         WHEN EXISTS(SELECT 1 FROM session_control WHERE json_extract(configuration,'$.parentSessionId')=?2)
+           OR EXISTS(SELECT 1 FROM session_control WHERE id=?2 AND json_extract(configuration,'$.parentSessionId') IS NOT NULL)
+           OR EXISTS(SELECT 1 FROM agent_catalog_controls WHERE owner=?1 AND
+             (session=?2 AND lineage IS NOT NULL OR
+              json_extract(lineage,'$.origin.parent_session_id')=?2 OR
+              json_extract(lineage,'$.branch.parent_session_id')=?2 OR
+              json_extract(lineage,'$.parent_session_id')=?2 OR
+              json_extract(lineage,'$.root_session_id')=?2)) THEN 'related_session'
+         END",
+        params![owner, session],
+        |row| row.get(0),
+    )?;
+    reason
+        .map(|reason| {
+            serde_json::from_value(serde_json::Value::String(reason)).map_err(StoreError::from)
+        })
+        .transpose()
 }
 
 pub(super) fn reference(c: &Connection, row: i64) -> Result<ContentRef, StoreError> {
@@ -372,6 +471,8 @@ impl<'a> Builder<'a> {
             version: SNAPSHOT_VERSION,
             id: self.id,
             origin,
+            continuation: None,
+            applied_role: None,
             inventory: self.previous,
             objects: objects
                 .checked_add(1)

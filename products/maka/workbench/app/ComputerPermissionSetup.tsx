@@ -44,7 +44,7 @@ import { TITLE_BAR_HEIGHT } from './chrome';
 import { LoadingState } from './Loading';
 import { tr } from './locale';
 import { errorText, renderText } from './text';
-import { bodyTextStyle, captionTextStyle, C, Disclosure } from './ui';
+import { bodyTextStyle, captionTextStyle, C, Disclosure, fontWeights } from './ui';
 
 // The native factory owns the trusted application URL; no path crosses from the UI.
 export const PermissionApplication = nativeComponent<
@@ -66,6 +66,8 @@ export function ComputerPermissionSetup(props: {
   request: SystemPermissionRequest;
   presentation: 'window' | 'inline';
   nativeApplicationDrag?: boolean;
+  remote?: boolean;
+  remoteComputer?: string;
   onClose?: () => Promise<void> | void;
   onOutcome?: (outcome: NonNullable<ComputerPermissionStatus['outcome']>) => void;
 }) {
@@ -97,6 +99,7 @@ export function ComputerPermissionSetup(props: {
   });
   const status = () => model().status;
   const request = () => props.request;
+  const canRequest = () => !props.remote && status()?.requestable === true;
   const settled = () => !!status()?.outcome;
   const granted = () => status()?.outcome?.kind === 'system_permission_granted';
   const grants = () => request().grants;
@@ -133,7 +136,7 @@ export function ComputerPermissionSetup(props: {
     keymap.bind('escape', () => void close(), { when: 'always' });
   effect(() => {
     // Focus once per real step, not on each poll. Return activates the focused semantic Button.
-    const target = settled() ? 'done' : status()?.requestable ? next() : null;
+    const target = settled() ? 'done' : canRequest() ? next() : null;
     if (target && target !== lastFocus && !busy()) {
       lastFocus = target;
       if (target === 'done') done?.focus();
@@ -173,7 +176,7 @@ export function ComputerPermissionSetup(props: {
           <Text
             style={{
               ...bodyTextStyle,
-              fontWeight: '600',
+              fontWeight: fontWeights.medium,
               color: C.text,
               userSelect: 'text',
             }}
@@ -211,9 +214,21 @@ export function ComputerPermissionSetup(props: {
         </View>
         <If when={!settled()}>
           <View class="gap-3">
-            <If when={status()?.requestable === false}>
+            <If when={props.remote || status()?.requestable === false}>
               <Text style={{ ...bodyTextStyle, color: C.secondary }}>
-                {tr('permissionSetup.unavailable')}
+                {props.remote
+                  ? props.remoteComputer
+                    ? tr('Grant access to {application} in System Settings on {computer}.', {
+                        application: request().application,
+                        computer: props.remoteComputer,
+                      })
+                    : tr(
+                        'Grant access to {application} in System Settings on the remote computer.',
+                        {
+                          application: request().application,
+                        },
+                      )
+                  : tr('permissionSetup.unavailable')}
               </Text>
             </If>
             <If when={model().active && next()}>
@@ -232,7 +247,7 @@ export function ComputerPermissionSetup(props: {
               </View>
             </If>
           </View>
-          <If when={status()?.requestable && model().active}>
+          <If when={canRequest() && model().active}>
             <View class="gap-3">
               <Disclosure
                 label={tr('permissionSetup.help')}
@@ -302,7 +317,7 @@ export function ComputerPermissionSetup(props: {
           }}
         >
           <View style={{ flex: 1, paddingHorizontal: 16, justifyContent: 'center' }}>
-            <Text style={{ ...bodyTextStyle, fontWeight: '600', color: C.text }}>
+            <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.semibold, color: C.text }}>
               {tr('permissionSetup.title')}
             </Text>
           </View>
@@ -338,7 +353,7 @@ export function ComputerPermissionSetup(props: {
             </If>
           </View>
         </If>
-        <If when={!settled() && status()?.requestable && next()}>
+        <If when={!settled() && canRequest() && next()}>
           <PermissionButton
             buttonRef={(node) => {
               primary = node;

@@ -115,7 +115,7 @@ fn header(routes: Signal<Vec<Route>>, title: &'static str) -> impl IntoElement {
         .child(text(title).text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD))
 }
 
-fn inbox(routes: Signal<Vec<Route>>) -> Screen {
+fn inbox(routes: Signal<Vec<Route>>) -> NavPage {
     nav_page()
         .title("Inbox")
         .header(header(routes, "Inbox"))
@@ -128,7 +128,7 @@ fn inbox(routes: Signal<Vec<Route>>) -> Screen {
         })))
 }
 
-fn message(routes: Signal<Vec<Route>>, id: u32) -> Screen {
+fn message(routes: Signal<Vec<Route>>, id: u32) -> NavPage {
     nav_page()
         .title(format!("Message {id}"))
         .header(header(routes, "Message"))
@@ -194,7 +194,7 @@ use nsh_core::prelude::*;
 #[derive(Clone)]
 pub struct Route {
     pub key: SharedString,
-    pub page: Rc<dyn Fn() -> Screen>,
+    pub page: Rc<dyn Fn() -> NavPage>,
 }
 
 impl PartialEq for Route {
@@ -254,8 +254,10 @@ In Rust, each prop below is a method of `nav_page()` in snake case: `.title(..)`
 | `ios={{ headerRightSystemItem }}` | `"add" \| "done" \| "close" \| "edit" \| "compose" \| "search" \| "share" \| "trash" \| "save" \| "cancel"` | | iOS: UIKit's own bar button at the end of the header, with the system's look, symbol or label, in place of `headerRight`'s views; a press on it is a press on the first pressable view of `headerRight`, so keep one there. Android shows `headerRight` as it is. |
 | `ios={{ headerLeftSystemItem }}` | same as `headerRightSystemItem` | | iOS: the same, at the start of the header, pressing `headerLeft`. |
 | `ios={{ headerRightSymbol }}` | `string` | | iOS: UIKit's own bar button showing the SF Symbol of that name (`"slider.horizontal.3"`) in place of `headerRight`'s views; a press on it is a press on the first pressable view of `headerRight`, and VoiceOver reads that view's label. `headerRightSystemItem` wins over it; a name SF Symbols does not have shows `headerRight` as it is. Android shows `headerRight` as it is. |
+| `ios={{ zoomTransition }}` | `string` | | iOS 18 and later: the page zooms in from the view carrying this `sharedElement` / `sharedBounds` key on the pages below it, and zooms back into it on the way back, as UIKit's `preferredTransition = .zoom` does; the swipe back and a pinch follow the finger. With no such view showing, on older iOS and on the other platforms, the page moves with its `animation`. |
 | `ios={{ headerLeftSymbol }}` | `string` | | iOS: the same, at the start of the header, pressing `headerLeft`. |
-| `ios={{ headerRightItems }}` | `HeaderItem[]` | | iOS: several UIKit bar buttons at the end of the header (first at the trailing edge). Each item shows exactly one of `systemItem`, `symbol` or `label` (the button's title when it has neither system item nor symbol; otherwise VoiceOver's label), with optional `key` (to keep the `UIBarButtonItem` across updates; also its accessibility identifier, which tests press it by: `id:<key>`), `disabled`, `onPress` (when it has no menu), and `menu` (`nsh/desktop`'s [`MenuItem`](../modules/nsh-desktop.md#menu-items) items: `onSelect`, `destructive`, `inline`, `symbol`). A non-empty list wins over `headerRightSystemItem` / `headerRightSymbol` and leaves `headerRight`'s views out of the iOS bar (they stay the fallback on Android, the desktops and the web). An empty list is unset. |
+| `ios={{ headerRightItems }}` | `HeaderItem[]` | | iOS: several UIKit bar buttons at the end of the header (first at the trailing edge). Each item shows exactly one of `systemItem`, `symbol` or `label` (the button's title when it has neither system item nor symbol; otherwise VoiceOver's label); a `symbol` item can add a `title`, shown after the symbol in the same button (VoiceOver reads it unless `label` is set). On iOS 26 and later, neighboring buttons share one glass capsule; `sharesBackground: false` gives a button a capsule of its own (earlier iOS versions ignore it). Items take an optional `key` (to keep the `UIBarButtonItem` across updates; also its accessibility identifier, which tests press it by: `id:<key>`), `disabled`, `onPress` (when it has no menu), and `menu` (`nsh/desktop`'s [`MenuItem`](../modules/nsh-desktop.md#menu-items) items: `onSelect`, `destructive`, `inline`, `symbol`). A non-empty list wins over `headerRightSystemItem` / `headerRightSymbol` and leaves `headerRight`'s views out of the iOS bar (they stay the fallback on Android, the desktops and the web). An empty list is unset. |
+| `ios={{ headerLeftItems }}` | `HeaderItem[]` | | iOS: the same, at the start of the header (first at the leading edge, after the back button when one shows); a non-empty list wins over `headerLeftSystemItem` / `headerLeftSymbol` and leaves `headerLeft`'s views out of the iOS bar. |
 | `headerTitle` | `JSX.Element` | | iOS and Android: views replacing the title. |
 | `headerLargeTitle` | `boolean` | `false` | iOS: a large title that shrinks into the bar as the content scrolls. |
 | `headerBackTitle` | `string` | | The label of the back button that leads back to this page (iOS; Android's up arrow says it to screen readers). |
@@ -325,6 +327,22 @@ nav_page()
 
 `headerRight` stays the fallback for Android, the desktops and the web. A non-empty `headerRightItems` wins over `headerRightSystemItem` and `headerRightSymbol`.
 
+`headerLeftItems` does the same at the start of the header, with `headerLeft` as the fallback. A button can show a symbol with a title next to it, as a menu button followed by an upgrade button in its own capsule:
+
+```tsx
+<NavPage
+  headerLeft={<Text onPress={openMenu}>Menu</Text>}
+  ios={{
+    headerLeftItems: [
+      { key: "menu", symbol: "line.3.horizontal", label: "Menu", onPress: openMenu },
+      { key: "upgrade", symbol: "sparkle", title: "Upgrade", sharesBackground: false, onPress: upgrade },
+    ],
+  }}
+/>
+```
+
+In Rust: `.header_left_items(vec![HeaderItem::symbol("line.3.horizontal").label("Menu").on_press(open_menu), HeaderItem::symbol_title("sparkle", "Upgrade").shares_background(false).on_press(upgrade)])`.
+
 Header items are ordinary views, so they can be pressable and reactive:
 
 ```tsx tabs
@@ -363,7 +381,7 @@ function Compose() {
 ```
 
 ```rust tabs
-fn compose(routes: Signal<Vec<Route>>) -> Screen {
+fn compose(routes: Signal<Vec<Route>>) -> NavPage {
     let draft = signal(String::new());
     let cancel = move || {
         text("Cancel")
@@ -472,7 +490,7 @@ function EditNote() {
 use nsh_base::{alert_dialog, nav_page};
 use nsh_core::prelude::*;
 
-fn edit_note(routes: Signal<Vec<Route>>) -> Screen {
+fn edit_note(routes: Signal<Vec<Route>>) -> NavPage {
     let draft = signal(String::new());
     let confirm = move || {
         spawn(async move {

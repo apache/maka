@@ -32,12 +32,14 @@ pub(crate) trait Item {
     fn text(&self) -> &str;
 }
 
-/// A line: items `start..end`, and its width without trailing spaces.
+/// A line: items `start..end`, its width without trailing spaces, and how
+/// far its first item starts in from the leading edge (`textIndent`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Line {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) width: f32,
+    pub(crate) indent: f32,
 }
 
 /// Characters that are broken around one by one.
@@ -165,7 +167,7 @@ pub(crate) fn breaks_between(before: &impl Item, after: &impl Item) -> bool {
     reason = "the engine fills from a line on (`fill_from`); tests/text fill whole texts"
 )]
 pub(crate) fn fill(items: &[impl Item], max: Option<f32>) -> Vec<Line> {
-    fill_from(items, max, 0, |_| false).lines
+    fill_from(items, max, 0.0, 0, |_| false).lines
 }
 
 /// Lines filled by [`fill_from`].
@@ -185,9 +187,13 @@ pub(crate) struct Filled {
 /// at an item `stop` accepts. Filling holds nothing over from one line to
 /// the next, so the lines from any line's start are the same as the ones
 /// the whole text gets from there.
+///
+/// `indent`: how far the first line of each paragraph (a line starting the
+/// text or after a newline) starts in, which leaves it that much less room.
 pub(crate) fn fill_from(
     items: &[impl Item],
     max: Option<f32>,
+    indent: f32,
     from: usize,
     mut stop: impl FnMut(usize) -> bool,
 ) -> Filled {
@@ -200,6 +206,8 @@ pub(crate) fn fill_from(
     // Width without and with trailing spaces.
     let mut width = 0.0f32;
     let mut advance = 0.0f32;
+    // The width a piece has to fit in on this line.
+    let mut limit = max.map(|max| (max - line_indent(items, indent, start)).max(0.0));
     let mut i = from;
     while i < items.len() {
         let item = &items[i];
@@ -209,11 +217,13 @@ pub(crate) fn fill_from(
                     start,
                     end: i,
                     width,
+                    indent: line_indent(items, indent, start),
                 });
                 filled.next.push(i);
                 start = i + 1;
                 width = 0.0;
                 advance = 0.0;
+                limit = max.map(|max| (max - line_indent(items, indent, start)).max(0.0));
                 if stop(start) {
                     filled.stopped = Some(start);
                     return filled;
@@ -221,9 +231,9 @@ pub(crate) fn fill_from(
             }
             Piece::Space => advance += item.width(),
             Piece::Text | Piece::Object => {
-                if let Some(max) = max
+                if let Some(fit) = limit
                     && start < i
-                    && advance + item.width() > max + 0.01
+                    && advance + item.width() > fit + 0.01
                 {
                     let at = (start + 1..=i)
                         .rev()
@@ -236,11 +246,13 @@ pub(crate) fn fill_from(
                         start,
                         end: at,
                         width,
+                        indent: line_indent(items, indent, start),
                     });
                     filled.next.push(i);
                     start = at;
                     width = 0.0;
                     advance = 0.0;
+                    limit = max.map(|max| (max - line_indent(items, indent, start)).max(0.0));
                     if stop(start) {
                         filled.stopped = Some(start);
                         return filled;
@@ -261,9 +273,21 @@ pub(crate) fn fill_from(
         start,
         end: items.len(),
         width,
+        indent: line_indent(items, indent, start),
     });
     filled.next.push(items.len());
     filled
+}
+
+/// How far a line starting at item `start` starts in: the first line of a
+/// paragraph (the text's first, or one after a newline) starts `indent` in,
+/// the lines the paragraph wraps onto do not.
+fn line_indent(items: &[impl Item], indent: f32, start: usize) -> f32 {
+    let first = start == 0
+        || items
+            .get(start - 1)
+            .is_some_and(|item| item.piece() == Piece::Newline);
+    if first { indent } else { 0.0 }
 }
 
 /// The width of `items` without trailing spaces.

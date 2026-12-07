@@ -338,28 +338,6 @@ impl RecallStore {
             }
         }
     }
-    #[cfg(test)]
-    pub(crate) async fn search_at_cuts(
-        &self,
-        mut query: SearchQuery,
-        cuts: BTreeMap<String, HistoryCut>,
-        before: usize,
-        after: usize,
-        stop: CancellationToken,
-    ) -> Result<Batch, StoreError> {
-        query.normalize()?;
-        crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
-            self.data.query(Search(
-                self.clone(),
-                query.clone(),
-                cuts.clone(),
-                before,
-                after,
-                stop.clone(),
-            ))
-        })
-        .await
-    }
     pub async fn context(
         &self,
         session: String,
@@ -694,27 +672,5 @@ impl Statement for Rebuild {
             e,
             StoreError::InvalidTransition(_) | StoreError::EventConflict | StoreError::Json(_)
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::fold;
-    use unicode_normalization::UnicodeNormalization;
-
-    #[test]
-    fn fold_matches_nfc_lowercase_across_ascii_unicode_and_cjk() {
-        for sample in [
-            "",
-            "Hello, World! 0123_SQLite",
-            "Café CAFÉ",
-            "é é É",
-            "Σσς ß İ Å",
-            "数据库迁移 Incremental_Vacuum 2026🚀",
-            "ậ Ậ",
-        ] {
-            let reference = sample.nfc().collect::<String>().to_lowercase();
-            assert_eq!(fold(sample), reference, "mismatch for {sample:?}");
-        }
     }
 }

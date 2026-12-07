@@ -24,21 +24,24 @@ test("a copy across inline views gives their copy texts in place", async () => {
   await app.waitFor('Selected: " in\\nArea is $x^2$ here.\\nSide $y$ end."');
 });
 
+// A mouse drag reports its selection while it moves (`dragging` true) and
+// once more as the button goes up (`dragging` false): two changes.
+
 test("a drag outside the selectable view clears its selection", async () => {
   const app = await open("./App.tsx", { platform: "macos" });
   await app.drag("id:first", { x: 0, y: 17 });
-  await app.waitFor("Changes: 1");
-  await app.drag("id:outside", { x: 20, y: 0 });
   await app.waitFor("Changes: 2");
+  await app.drag("id:outside", { x: 20, y: 0 });
+  await app.waitFor("Changes: 3");
   expect(app.shows('Selected: ""')).toBe(true);
 });
 
 test("clearSelection clears a selectable view's selection", async () => {
   const app = await open("./App.tsx", { platform: "macos" });
   await app.drag("id:first", { x: 0, y: 17 });
-  await app.waitFor("Changes: 1");
-  await app.press("id:clear");
   await app.waitFor("Changes: 2");
+  await app.press("id:clear");
+  await app.waitFor("Changes: 3");
   expect(app.shows('Selected: ""')).toBe(true);
 });
 

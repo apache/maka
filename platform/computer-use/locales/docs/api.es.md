@@ -13,7 +13,7 @@ Puntos de entrada (la selección emite el estado inicial):
   Pasa el PID de una aplicación observada para incluir sus paneles flotantes en macOS.
   Las entradas de ventana incluyen `pid` y `bindable`. Selecciona una ventana con `bindable: true`.
   Una vinculación no disponible incluye `bindingError`. Las entradas vinculables de macOS también incluyen `applicationId` y `appPath`. Al vincular se verifican el consentimiento de la aplicación y su identidad activa.
-- `const app = await cua.getApp("Name / bundle ID / app path")` o `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` o `getApp({windowId}, {emit?})`.
   macOS inicia una aplicación que no esté abierta. En Windows, `getApp` selecciona una ventana ya abierta; usa `await cua.computer.launch_app({app: appId})` con un ID de `cua.listApps()`, luego actualiza el inventario y selecciona su ventana exacta. Selecciona una ventana exacta cuando los nombres sean ambiguos. Linux requiere que la aplicación ya esté abierta.
 - `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
 - `const browser = await cua.getBrowser({id? , url?})`: selecciona sin abrir una pestaña. La URL prevista no necesita estar abierta todavía. Selecciona un ID cuando haya varios proveedores disponibles.
@@ -36,7 +36,7 @@ Si una observación AX nativa falla mientras una aplicación está ocupada, vuel
 <!-- doc: actions desktop -->
 Acciones de App y Tab:
 - `await app.bringToFront()` activa de forma persistente la ventana nativa exacta vinculada. No envía entrada de teclado ni de puntero e informa un resultado desconocido si el escritorio no puede confirmar la activación.
-- `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y])`.
+- `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y], {deliveryMode?, button?, modifier?, durationMs?, steps?})`.
 - `scroll(index | [x,y], "up" | "down" | "left" | "right", distance?)`.
 - Las aplicaciones nativas también aceptan los botones del mouse `l/r/m` y las direcciones `u/d/l/r`. macOS recorta espacios e ignora mayúsculas/minúsculas en estos nombres, y también acepta los botones `0/1/2` para izquierdo/derecho/central.
 - `setValue(index, string)`; no disponible para aplicaciones nativas de Linux.
@@ -47,7 +47,7 @@ Entrada en App: `typeText(text)`, `paste(text, {format?})`, `pressKey(key)`.
 Entrada en Tab: `typeText(index|null, text)`, `paste(index|null, text, {format?})`, `pressKey(index|null, key)`. Si se proporciona un índice, primero enfoca el campo observado. Usa `null` para el foco actual. Ejemplos de teclas: `Return`, `Tab`, `super+a`, `shift+Left`.
 Formatos de pegado: `text` (por defecto), `md` (fuente Markdown como texto sin formato) y `html`.
 Las aplicaciones nativas de Linux y Windows solo admiten `text`.
-El pegado HTML nativo es exclusivo de macOS y requiere un valor editable legible y una selección. Activa temporalmente la ventana exacta, conserva su selección y restaura el portapapeles anterior salvo que el usuario haya copiado algo más reciente. Un valor sin cambios se informa como incierto.
+El pegado nativo en macOS requiere un valor editable legible y una selección. El pegado de texto plano intenta primero reemplazo en segundo plano por accesibilidad; el pegado por portapapeles intenta primero entrega en segundo plano a la ventana exacta antes de activarla temporalmente, conserva su selección y restaura el portapapeles anterior salvo que el usuario haya copiado algo más reciente. El pegado HTML nativo es exclusivo de macOS. Un valor sin cambios se informa como incierto.
 El pegado HTML en navegador requiere un elemento contenteditable observado.
 
 La navegación admite HTTP(S) y `about:blank` y espera hasta obtener un documento observable.
@@ -59,10 +59,10 @@ Windows requiere un punto de coordenadas y una distancia finita positiva `{pixel
 
 Un envío de entrada exitoso no demuestra el estado resultante de la aplicación.
 Las acciones por coordenadas en navegador usan coordenadas de viewport CSS y no requieren captura de pantalla. Las capturas no escalan estas coordenadas.
-Las coordenadas locales de ventana en Linux pueden usarse sin tomar una captura. Los mapeos nativos de captura en Linux y Windows sobreviven a las acciones de entrada hasta que otra observación los reemplaza; una observación solo AX borra el mapeo de imagen. En Windows, la entrada por coordenadas requerirá entonces otra captura. Un cambio en la geometría de la ventana invalida el mapeo almacenado. La entrada por coordenadas en macOS requiere actualmente una nueva captura después de cada acción.
+Las coordenadas locales de ventana en Linux pueden usarse sin tomar una captura. Los mapeos nativos de captura (macOS, Linux y Windows) sobreviven a las acciones de entrada hasta que otra observación los reemplaza o cambia la geometría/escala de la ventana; una observación solo AX borra el mapeo de imagen, mientras que una observación solo de captura conserva los elementos de accesibilidad retenidos en macOS e imprime las dimensiones en píxeles (`Screenshot: WxH px`).
 Las acciones semánticas nativas usan elementos de accesibilidad retenidos. Los menús de aplicación están acotados a su proceso propietario y a la ventana exacta vinculada; el contenido de los menús cerrados se omite hasta abrir el menú. Interactuar con un menú puede activar la ventana vinculada y la mantiene activa mientras el menú esté abierto.
 La entrada nativa por coordenadas y teclado se entrega por defecto en segundo plano a la ventana exacta vinculada. La entrega en segundo plano no admitida se informa como error; la entrada no se repite automáticamente en primer plano. Es posible que efectos no verificados ya se hayan entregado.
-Prefiere las operaciones de Tab del navegador para sitios web: evitan el foco del escritorio y la entrada del puntero. Para entrada de texto nativa prefiere `typeText` o `setValue`; `paste` en macOS usa el portapapeles del sistema y entrada de teclado en primer plano. Los menús nativos pueden activar su ventana. Algunas rutas por coordenadas pueden mover el puntero del sistema; los metadatos de entrega informan la ruta real. Los métodos nativos `app.pressKey(key, {deliveryMode:"foreground"})` y `app.typeText(text, {deliveryMode:"foreground"})` solicitan explícitamente una ruta en primer plano cuando sea necesario; el valor por defecto es `"background"`. No reintentes automáticamente una entrada no verificada ni cambies de modo silenciosamente.
+Prefiere las operaciones de Tab del navegador para sitios web: evitan el foco del escritorio y la entrada del puntero. Para entrada de texto nativa prefiere `typeText` o `setValue`; `paste` en macOS prefiere entrega en segundo plano y recurre al pegado en primer plano solo cuando es necesario. Los menús nativos pueden activar su ventana. Algunas rutas por coordenadas pueden mover el puntero del sistema; los metadatos de entrega informan la ruta real. Los métodos nativos `app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})` (macOS/Windows), `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})` y `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` solicitan explícitamente una ruta en primer plano cuando sea necesario (como mover barras de título, redimensionar ventanas o arrastrar fuera de la ventana); el valor por defecto es `"background"`. No reintentes automáticamente una entrada no verificada ni cambies de modo silenciosamente.
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->

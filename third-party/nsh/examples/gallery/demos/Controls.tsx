@@ -464,19 +464,19 @@ const DOWNLOAD_SORTS: { value: DownloadSort; title: string; down: boolean }[] = 
 const fileSize = (mb: number) => (mb >= 1000 ? `${(mb / 1000).toFixed(1)} GB` : mb >= 1 ? `${Math.round(mb)} MB` : `${Math.round(mb * 1000)} KB`);
 const ago = (days: number) => (days === 0 ? "Today" : days === 1 ? "Yesterday" : `${days} days ago`);
 
-const COUNTRIES: { value: string; title: string; flag: string; dial: string; group: string; days: string; currency: string; disabled?: boolean }[] = [
-  { value: "hk", title: "Hong Kong", flag: "🇭🇰", dial: "+852", group: "Asia", days: "1–2 days", currency: "HKD" },
-  { value: "jp", title: "Japan", flag: "🇯🇵", dial: "+81", group: "Asia", days: "2–3 days", currency: "JPY" },
-  { value: "sg", title: "Singapore", flag: "🇸🇬", dial: "+65", group: "Asia", days: "2–4 days", currency: "SGD" },
-  { value: "kr", title: "South Korea", flag: "🇰🇷", dial: "+82", group: "Asia", days: "3–4 days", currency: "KRW" },
-  { value: "fr", title: "France", flag: "🇫🇷", dial: "+33", group: "Europe", days: "4–6 days", currency: "EUR" },
-  { value: "de", title: "Germany", flag: "🇩🇪", dial: "+49", group: "Europe", days: "4–6 days", currency: "EUR" },
-  { value: "pt", title: "Portugal", flag: "🇵🇹", dial: "+351", group: "Europe", days: "5–7 days", currency: "EUR" },
-  { value: "gb", title: "United Kingdom", flag: "🇬🇧", dial: "+44", group: "Europe", days: "4–5 days", currency: "GBP" },
-  { value: "br", title: "Brazil", flag: "🇧🇷", dial: "+55", group: "Americas", days: "—", currency: "BRL", disabled: true },
-  { value: "ca", title: "Canada", flag: "🇨🇦", dial: "+1", group: "Americas", days: "3–5 days", currency: "CAD" },
-  { value: "mx", title: "Mexico", flag: "🇲🇽", dial: "+52", group: "Americas", days: "6–8 days", currency: "MXN" },
-  { value: "us", title: "United States", flag: "🇺🇸", dial: "+1", group: "Americas", days: "3–5 days", currency: "USD" },
+const COUNTRIES: { value: string; title: string; dial: string; group: string; days: string; currency: string; disabled?: boolean }[] = [
+  { value: "hk", title: "Hong Kong", dial: "+852", group: "Asia", days: "1–2 days", currency: "HKD" },
+  { value: "jp", title: "Japan", dial: "+81", group: "Asia", days: "2–3 days", currency: "JPY" },
+  { value: "sg", title: "Singapore", dial: "+65", group: "Asia", days: "2–4 days", currency: "SGD" },
+  { value: "kr", title: "South Korea", dial: "+82", group: "Asia", days: "3–4 days", currency: "KRW" },
+  { value: "fr", title: "France", dial: "+33", group: "Europe", days: "4–6 days", currency: "EUR" },
+  { value: "de", title: "Germany", dial: "+49", group: "Europe", days: "4–6 days", currency: "EUR" },
+  { value: "pt", title: "Portugal", dial: "+351", group: "Europe", days: "5–7 days", currency: "EUR" },
+  { value: "gb", title: "United Kingdom", dial: "+44", group: "Europe", days: "4–5 days", currency: "GBP" },
+  { value: "br", title: "Brazil", dial: "+55", group: "Americas", days: "—", currency: "BRL", disabled: true },
+  { value: "ca", title: "Canada", dial: "+1", group: "Americas", days: "3–5 days", currency: "CAD" },
+  { value: "mx", title: "Mexico", dial: "+52", group: "Americas", days: "6–8 days", currency: "MXN" },
+  { value: "us", title: "United States", dial: "+1", group: "Americas", days: "3–5 days", currency: "USD" },
 ];
 const COUNTRY_ITEMS = COUNTRIES.map(({ value, title, group, disabled }) => ({ value, title, group, disabled }));
 
@@ -1429,8 +1429,14 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     const of = (value: string) => COUNTRIES.find((c) => c.value === value)!;
     // The facts settle in again for each country.
     const t = settleOn(country);
+    // The country code in a fixed, muted column: flag emoji fall back to bare letters without a colour emoji font
+    // (Windows, most Linux desktops), in the default text colour and each its own width, so the names would not line up.
     function Flag(props: { value: string }) {
-      return <Text style={{ fontSize: pointer ? 15 : 18 }}>{of(props.value).flag}</Text>;
+      return (
+        <Text style={{ width: pointer ? 20 : 24, fontSize: 11, fontWeight: "500", letterSpacing: 0.4, color: colors.muted, fontVariant: ["tabular-nums"] }}>
+          {props.value.toUpperCase()}
+        </Text>
+      );
     }
     /** One fact of the delivery: a label over its value, after a hairline but the first. */
     function Fact(props: { label: string; value: string; first?: boolean }) {
@@ -1442,7 +1448,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
       );
     }
     return (
-      <Card title="Shipping" subtitle="Countries by region with flags; search narrows">
+      <Card title="Shipping" subtitle="Countries by region with codes; search narrows">
         <View style={row(true)}>
           <RowLabel label="Country" detail="Where your order goes" />
           <Select

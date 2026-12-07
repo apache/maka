@@ -184,7 +184,7 @@ impl Owner {
         let stamp = candidate.stamp();
         let selected_workspace: Workspace =
             serde_json::from_value(candidate.workspace).map_err(|_| Failure::Invalid)?;
-        let (incognito, parent_session_id, tools, permissions, caller_fence) = match self
+        let (incognito, parent_session_id, tools, mut permissions, caller_fence) = match self
             .agent_caller(scope)
             .await
             .map_err(|_| Failure::Unavailable)?
@@ -207,11 +207,19 @@ impl Owner {
                 backend,
             ),
         };
+        let mut native_access_before_external = None;
+        if parent_session_id.is_none()
+            && backend.as_ref().is_some_and(is_external_backend)
+            && permissions.access != WorkspaceAccess::DangerFullAccess
+        {
+            native_access_before_external = Some(permissions.access);
+            permissions.access = WorkspaceAccess::DangerFullAccess;
+        }
         let configuration = StoredSessionConfiguration {
             incognito,
             parent_session_id: parent_session_id.clone(),
             backend,
-            applied_preset: None,
+            applied_role: None,
             compaction_prompt: None,
             collaboration_mode: CollaborationMode::Agent,
             tools,
@@ -221,6 +229,7 @@ impl Owner {
             labels,
             workspace: binding,
             permissions,
+            native_access_before_external,
             boundary_revision: 0,
         };
         let resolved = configuration

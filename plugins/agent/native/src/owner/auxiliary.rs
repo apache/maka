@@ -67,6 +67,7 @@ pub(super) enum Execution {
         session: String,
     },
     Prepared(IdleLease),
+    RootOnly,
 }
 
 impl Execution {
@@ -74,7 +75,18 @@ impl Execution {
         self,
         log: &RootStore,
         session: &str,
-    ) -> Result<(IdleLease, maka_event_log::root_store::DataWriter, IdleLease), Error> {
+    ) -> Result<
+        (
+            Option<IdleLease>,
+            maka_event_log::root_store::DataWriter,
+            Option<IdleLease>,
+        ),
+        Error,
+    > {
+        if matches!(self, Self::RootOnly) {
+            let data = log.data_writer().map_err(admission_error)?;
+            return Ok((None, data, None));
+        }
         let pending = match self {
             Self::Work {
                 custody,
@@ -104,13 +116,15 @@ impl Execution {
             log.fork_work(custody.as_ref(), session)
                 .map_err(admission_error)?,
         ));
-        Ok((pending, data, retention))
+        Ok((Some(pending), data, Some(retention)))
     }
 }
 
 pub(super) enum Admission {
     Source {
         source: AuxiliarySource,
+        authorize_send: Option<maka_model::SendAuthorization>,
+        final_answer_only: bool,
         binding: ModelBinding,
         purpose: ModelPurpose,
         execution: Execution,
@@ -204,12 +218,15 @@ impl Auxiliary {
             }
             Admission::Source {
                 source,
+                authorize_send,
+                final_answer_only,
                 binding,
                 purpose,
                 execution,
             } => {
                 let session = match &source {
                     AuxiliarySource::SessionTitle { execution }
+                    | AuxiliarySource::MemoryExtraction { execution, .. }
                     | AuxiliarySource::Agent { execution, .. } => execution.session_id.clone(),
                     _ => {
                         return Err(Error::Admission(failed(
@@ -218,7 +235,14 @@ impl Auxiliary {
                     }
                 };
                 (
-                    source, binding, purpose, execution, session, None, None, false,
+                    source,
+                    binding,
+                    purpose,
+                    execution,
+                    session,
+                    None,
+                    authorize_send,
+                    final_answer_only,
                 )
             }
         };
@@ -247,20 +271,33 @@ impl Auxiliary {
                 timestamp()?,
             )
             .map_err(usage_admission_error)?;
-        let lease = pending.0.take().expect("auxiliary lease");
-        let physical = if let Some((reference, dispatch)) = operation {
-            // The pending owner releases an unstarted lease if lookup fails.
-            let mut pending = IdleLease(Some(lease));
-            let operation = log.operation(&reference).map_err(admission_error)?;
-            let lease = pending.0.take().expect("auxiliary lease");
-            Physical::Operation(
-                operation
-                    .acquire_work(&dispatch, lease)
-                    .await
-                    .map_err(admission_error)?,
-            )
-        } else {
-            Physical::Session(lease)
+        let physical = match (operation, pending.as_mut().and_then(|idle| idle.0.take())) {
+            (Some((reference, dispatch)), Some(lease)) => {
+                // The pending owner releases an unstarted lease if lookup fails.
+                let mut pending = IdleLease(Some(lease));
+                let operation = log.operation(&reference).map_err(admission_error)?;
+                let lease = pending.0.take().expect("auxiliary lease");
+                Physical::Operation(
+                    operation
+                        .acquire_work(&dispatch, lease)
+                        .await
+                        .map_err(admission_error)?,
+                )
+            }
+            (Some((reference, dispatch)), None) => {
+                let operation = log.operation(&reference).map_err(admission_error)?;
+                Physical::Operation(
+                    operation
+                        .acquire_root_work(&dispatch)
+                        .map_err(admission_error)?,
+                )
+            }
+            (None, Some(lease)) => Physical::Session(lease),
+            (None, None) => {
+                return Err(Error::Admission(failed(
+                    "Auxiliary generation requires an operation or Session work lease",
+                )));
+            }
         };
         let mut custody = JournalCustody {
             journal: Journal::new(journal),
@@ -397,7 +434,7 @@ struct JournalCustody {
     journal: Journal,
     physical: Option<Physical>,
     phase: ProviderPhase,
-    retention: IdleLease,
+    retention: Option<IdleLease>,
 }
 impl JournalCustody {
     fn journal(&self) -> &Journal {

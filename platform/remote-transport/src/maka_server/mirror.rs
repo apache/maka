@@ -1,0 +1,1076 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use crate::Result;
+use crate::maka_server::{
+    directory::{self, DbResult, Error, MirrorHost, TokenHash, now_ms},
+    wire::*,
+};
+use maka_event_log::root::FileLease;
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, params};
+use std::{collections::BTreeMap, path::Path};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
+use uuid::Uuid;
+
+pub(in crate::maka_server) mod storage;
+mod transcript;
+
+pub(in crate::maka_server) use transcript::get_session_transcript;
+
+type Work = Box<dyn FnOnce(&mut Connection, &Path) + Send>;
+
+#[derive(Clone)]
+pub(in crate::maka_server) struct Store {
+    jobs: mpsc::Sender<Work>,
+}
+
+impl Store {
+    pub(in crate::maka_server) async fn open(
+        state_dir: &Path,
+    ) -> Result<(Self, JoinHandle<Result<()>>, oneshot::Sender<()>)> {
+        let directory = state_dir.to_owned();
+        let (jobs, mut work) = mpsc::channel::<Work>(1);
+        let (ready, started) = oneshot::channel();
+        let (directory_closed, closing) = oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _lease = FileLease::acquire(&directory.join("server.lock"))?;
+            let db_path = directory.join("mirror.sqlite");
+            let mut db = open_database(&db_path)?;
+            if ready.send(()).is_ok() {
+                while let Some(job) = work.blocking_recv() {
+                    job(&mut db, &db_path);
+                }
+            }
+            let closed = db.close().map_err(|(_, error)| error);
+            // Hold the shared directory lease through both SQLite closes.
+            let _ = closing.blocking_recv();
+            closed.map_err(Into::into)
+        });
+        match started.await {
+            Ok(()) => Ok((Self { jobs }, worker, directory_closed)),
+            Err(error) => {
+                drop(directory_closed);
+                worker.await??;
+                Err(error.into())
+            }
+        }
+    }
+
+    pub(in crate::maka_server) async fn transaction<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Transaction<'_>) -> DbResult<T> + Send + 'static,
+    ) -> DbResult<T> {
+        Self::submit(self.reserve().await?, work).await
+    }
+
+    /// Read-only / non-outbox cross-DB operation under global lock order
+    /// (mirror permit -> directory tx -> mirror op). Preserves cancellation while waiting
+    /// for admission so timed-out reads never pile up on the mirror worker.
+    pub(in crate::maka_server) async fn with_directory_and_connection<D, T>(
+        &self,
+        directory: &directory::Store,
+        dir_work: impl FnOnce(&Transaction<'_>, u64) -> DbResult<D> + Send + 'static,
+        mirror_work: impl FnOnce(&mut Connection, &Path, D) -> DbResult<T> + Send + 'static,
+    ) -> DbResult<T>
+    where
+        D: Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = self.reserve().await?;
+        let dir_data = directory.transaction(dir_work).await?;
+        let (reply, received) = oneshot::channel();
+        permit.send(Box::new(move |db, path| {
+            if reply.is_closed() {
+                return;
+            }
+            let _ = reply.send(mirror_work(db, path, dir_data));
+        }));
+        received
+            .await
+            .map_err(|error| Error::Internal(error.into()))?
+    }
+
+    /// Crash-safe, exactly-once cross-DB mutation:
+    /// 1. Awaits mirror permit in the caller's future (cancellable while queued).
+    /// 2. Once admitted, detaches onto a spawned task so HTTP disconnect/timeout cannot
+    ///    abandon the mirror step after directory commits.
+    /// 3. Commits directory mutation + exact-target `mirror_pending_ops` row(s) atomically.
+    /// 4. Executes `mirror_work`, which claims each op_id in `mirror_applied_ops` inside the
+    ///    same mirror.sqlite transaction (strictly exactly-once on retry).
+    /// 5. Clears completed op_ids from `mirror_pending_ops`.
+    pub(in crate::maka_server) async fn with_directory_outbox_and_connection<D, T>(
+        &self,
+        directory: &directory::Store,
+        dir_work: impl FnOnce(&Transaction<'_>, u64) -> DbResult<(D, Vec<i64>)> + Send + 'static,
+        mirror_work: impl FnOnce(&mut Connection, &Path, D, &[i64]) -> DbResult<T> + Send + 'static,
+    ) -> DbResult<T>
+    where
+        D: Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = self
+            .jobs
+            .clone()
+            .reserve_owned()
+            .await
+            .map_err(|_| Error::Internal("mirror worker stopped".into()))?;
+        let directory = directory.clone();
+        let (reply, received) = oneshot::channel();
+        tokio::spawn(async move {
+            let result = async {
+                let (dir_data, pending_op_ids, min_pending_id) = directory
+                    .transaction(move |db, now| {
+                        let (data, op_ids) = dir_work(db, now)?;
+                        let min_pending = directory::storage::min_pending_op_id(db)?;
+                        Ok((data, op_ids, min_pending))
+                    })
+                    .await?;
+                let ids_for_mirror = pending_op_ids.clone();
+                let (inner_tx, inner_rx) = oneshot::channel();
+                permit.send(Box::new(move |db, path| {
+                    let res = (|| {
+                        storage::gc_applied_ops(db, min_pending_id)?;
+                        mirror_work(db, path, dir_data, &ids_for_mirror)
+                    })();
+                    let _ = inner_tx.send(res);
+                }));
+                let mirror_res = inner_rx
+                    .await
+                    .map_err(|error| Error::Internal(error.into()))??;
+                if !pending_op_ids.is_empty()
+                    && let Err(error) = directory
+                        .transaction(move |db, _| {
+                            for op_id in pending_op_ids {
+                                directory::storage::complete_pending_op(db, op_id)?;
+                            }
+                            Ok(())
+                        })
+                        .await
+                {
+                    tracing::warn!(
+                        %error,
+                        "failed to clear completed mirror pending ops; mirror_applied_ops prevents double execution"
+                    );
+                }
+                Ok(mirror_res)
+            }
+            .await;
+            let _ = reply.send(result);
+        });
+        received
+            .await
+            .map_err(|error| Error::Internal(error.into()))?
+    }
+
+    /// Snapshot existing mirror root IDs while cancellable, then execute an exact-target
+    /// directory outbox transaction + mirror purge atomically (used by prune_orphans so replay
+    /// never expands its target set to hosts revoked later).
+    pub(in crate::maka_server) async fn with_mirror_roots_outbox<D, T>(
+        &self,
+        directory: &directory::Store,
+        token: TokenHash,
+        dir_work: impl FnOnce(&Transaction<'_>, u64, Vec<String>) -> DbResult<(D, Vec<i64>)>
+        + Send
+        + 'static,
+        mirror_work: impl FnOnce(&mut Connection, &Path, D, &[i64]) -> DbResult<T> + Send + 'static,
+    ) -> DbResult<T>
+    where
+        D: Send + 'static,
+        T: Send + 'static,
+    {
+        // Authorize Admin BEFORE occupying the mirror worker to enumerate mirror_roots.
+        directory
+            .transaction(move |db, _| directory::storage::require_admin(db, token))
+            .await?;
+        let mirror_roots = {
+            let permit = self.reserve().await?;
+            let (tx, rx) = oneshot::channel();
+            permit.send(Box::new(move |db, _| {
+                if tx.is_closed() {
+                    return;
+                }
+                let _ = tx.send(storage::list_mirror_root_ids(db));
+            }));
+            rx.await.map_err(|error| Error::Internal(error.into()))??
+        };
+        self.with_directory_outbox_and_connection(
+            directory,
+            move |db, now| dir_work(db, now, mirror_roots),
+            mirror_work,
+        )
+        .await
+    }
+
+    /// Replays any persisted `mirror_pending_ops` rows left behind by a crash between a
+    /// directory commit and its paired mirror commit. Strictly exactly-once via
+    /// `mirror_applied_ops` and guarded against superseded active/restored directory state.
+    pub(in crate::maka_server) async fn replay_pending_ops(
+        &self,
+        directory: &directory::Store,
+    ) -> DbResult<usize> {
+        use directory::storage::PendingMirrorOpKind;
+
+        let permit = self
+            .jobs
+            .clone()
+            .reserve_owned()
+            .await
+            .map_err(|_| Error::Internal("mirror worker stopped".into()))?;
+        let directory = directory.clone();
+        let (reply, received) = oneshot::channel();
+        tokio::spawn(async move {
+            let result = async {
+                let (ops, policy, active_unpaused, excluded_pairs, now) = directory
+                    .transaction(|db, now| {
+                        let ops = directory::storage::list_pending_ops(db)?;
+                        if ops.is_empty() {
+                            return Ok((
+                                ops,
+                                StoragePolicy::default(),
+                                std::collections::BTreeSet::new(),
+                                std::collections::BTreeSet::new(),
+                                now,
+                            ));
+                        }
+                        let policy = directory::storage::get_global_policy(db)?;
+                        let active_unpaused = directory::storage::active_unpaused_root_ids(db)?;
+                        let excluded_pairs: std::collections::BTreeSet<(String, String)> =
+                            directory::storage::list_excluded_pairs(db)?
+                                .into_iter()
+                                .collect();
+                        Ok((ops, policy, active_unpaused, excluded_pairs, now))
+                    })
+                    .await?;
+                if ops.is_empty() {
+                    let (gc_tx, gc_rx) = oneshot::channel();
+                    permit.send(Box::new(move |db, _path| {
+                        let _ = gc_tx.send(storage::gc_applied_ops(db, None));
+                    }));
+                    gc_rx
+                        .await
+                        .map_err(|error| Error::Internal(error.into()))??;
+                    return Ok(0usize);
+                }
+                let min_pending_id = ops.first().map(|op| op.id);
+                let completed_ids: Vec<i64> = ops.iter().map(|op| op.id).collect();
+                let count = completed_ids.len();
+                let (inner_tx, inner_rx) = oneshot::channel();
+                permit.send(Box::new(move |db, _path| {
+                    let res = (|| -> DbResult<()> {
+                        let tx = db.transaction()?;
+                        storage::gc_applied_ops(&tx, min_pending_id)?;
+                        for op in &ops {
+                            if !storage::claim_pending_op(&tx, op.id)? {
+                                // Already committed on mirror.sqlite; only outbox cleanup had failed.
+                                continue;
+                            }
+                            match op.kind {
+                                PendingMirrorOpKind::DeleteRoot => {
+                                    if let Some(root_id) = op.root_id.as_deref()
+                                        && !active_unpaused.contains(root_id)
+                                    {
+                                        let _ = storage::purge_root(&tx, root_id)?;
+                                    }
+                                }
+                                PendingMirrorOpKind::DeleteSession => {
+                                    if let (Some(root_id), Some(session_id)) =
+                                        (op.root_id.as_deref(), op.session_id.as_deref())
+                                        && excluded_pairs
+                                            .contains(&(root_id.to_owned(), session_id.to_owned()))
+                                    {
+                                        let _ = storage::delete_session(&tx, root_id, session_id)?;
+                                    }
+                                }
+                                PendingMirrorOpKind::PrunePolicy => {
+                                    let _ = storage::prune_by_policy(
+                                        &tx,
+                                        policy.retention_days,
+                                        policy.exclude_archived,
+                                        now,
+                                    )?;
+                                    storage::rotate_all_cursors(&tx)?;
+                                }
+                                PendingMirrorOpKind::RotateRootCursor => {
+                                    if let Some(root_id) = op.root_id.as_deref() {
+                                        storage::rotate_root_cursor(&tx, root_id)?;
+                                    }
+                                }
+                            }
+                        }
+                        tx.commit()?;
+                        Ok(())
+                    })();
+                    let _ = inner_tx.send(res);
+                }));
+                inner_rx
+                    .await
+                    .map_err(|error| Error::Internal(error.into()))??;
+                directory
+                    .transaction(move |db, _| {
+                        for id in completed_ids {
+                            directory::storage::complete_pending_op(db, id)?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                Ok(count)
+            }
+            .await;
+            let _ = reply.send(result);
+        });
+        received
+            .await
+            .map_err(|error| Error::Internal(error.into()))?
+    }
+
+    pub(in crate::maka_server) async fn host_transaction_with_policy<T: Send + 'static>(
+        &self,
+        directory: &directory::Store,
+        token: TokenHash,
+        work: impl FnOnce(&Transaction<'_>, &RegisteredRootId, MirrorSyncPolicy) -> DbResult<T>
+        + Send
+        + 'static,
+    ) -> DbResult<T> {
+        // The one-slot queue keeps revocation's barrier behind any job authorized here.
+        let permit = self.reserve().await?;
+        let (root, policy) = directory
+            .transaction(move |db, _| {
+                let root = directory::host_root(db, token)?;
+                let policy = directory::storage::effective_host_policy(db, root.as_str())?;
+                Ok((root, policy))
+            })
+            .await?;
+        Self::submit(permit, move |db| work(db, &root, policy)).await
+    }
+
+    /// Hot-path variant for apply_push: only checks exclusions for the candidate session IDs
+    /// actually present in this push delta.
+    pub(in crate::maka_server) async fn host_push_transaction<T: Send + 'static>(
+        &self,
+        directory: &directory::Store,
+        token: TokenHash,
+        candidate_session_ids: Vec<String>,
+        work: impl FnOnce(&Transaction<'_>, &RegisteredRootId, MirrorSyncPolicy) -> DbResult<T>
+        + Send
+        + 'static,
+    ) -> DbResult<T> {
+        let permit = self.reserve().await?;
+        let (root, policy) = directory
+            .transaction(move |db, _| {
+                let root = directory::host_root(db, token)?;
+                let policy = directory::storage::effective_push_policy(
+                    db,
+                    root.as_str(),
+                    &candidate_session_ids,
+                )?;
+                Ok((root, policy))
+            })
+            .await?;
+        Self::submit(permit, move |db| work(db, &root, policy)).await
+    }
+
+    async fn reserve(&self) -> DbResult<mpsc::Permit<'_, Work>> {
+        self.jobs
+            .reserve()
+            .await
+            .map_err(|_| Error::Internal("mirror worker stopped".into()))
+    }
+
+    async fn submit<T: Send + 'static>(
+        permit: mpsc::Permit<'_, Work>,
+        work: impl FnOnce(&Transaction<'_>) -> DbResult<T> + Send + 'static,
+    ) -> DbResult<T> {
+        let (reply, received) = oneshot::channel();
+        permit.send(Box::new(move |db, _| {
+            if reply.is_closed() {
+                return;
+            }
+            let result = (|| {
+                let tx = db.transaction()?;
+                let output = work(&tx)?;
+                tx.commit()?;
+                Ok(output)
+            })();
+            let _ = reply.send(result);
+        }));
+        received
+            .await
+            .map_err(|error| Error::Internal(error.into()))?
+    }
+}
+
+fn open_database(path: &Path) -> Result<Connection> {
+    const VERSION: u32 = 1;
+    let open = || -> rusqlite::Result<Option<Connection>> {
+        let db = Connection::open(path)?;
+        let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
+        if version == VERSION {
+            db.prepare("SELECT rowid FROM mirror_messages_fts LIMIT 0")?;
+            Ok(Some(db))
+        } else {
+            Ok(None)
+        }
+    };
+    let mut db = match open() {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            remove_database(path)?;
+            Connection::open(path)?
+        }
+        Err(error)
+            if matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            ) =>
+        {
+            tracing::warn!(%error, "rebuilding corrupt Maka Server mirror");
+            remove_database(path)?;
+            Connection::open(path)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // A committed purge must also remove the journal pages that held the old text.
+    db.pragma_update(None, "journal_mode", "DELETE")?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    db.pragma_update(None, "secure_delete", true)?;
+    let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
+    if version != VERSION {
+        let tx = db.transaction()?;
+        tx.execute_batch(include_str!("mirror/schema.sql"))?;
+        tx.commit()?;
+    }
+    // Idempotent tables for strictly-once outbox replay and legacy Host policy-drop tracking
+    // without wiping existing mirror databases.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS mirror_applied_ops (
+            op_id INTEGER PRIMARY KEY
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS mirror_dropped_sessions (
+            root_id TEXT NOT NULL REFERENCES mirror_roots(root_id) ON DELETE CASCADE,
+            session_id TEXT NOT NULL,
+            PRIMARY KEY (root_id, session_id)
+        ) WITHOUT ROWID, STRICT;",
+    )?;
+    Ok(db)
+}
+
+fn remove_database(path: &Path) -> std::io::Result<()> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        match std::fs::remove_file(file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn root_status(db: &Connection, root: &str) -> DbResult<(Option<Uuid>, bool)> {
+    let row = db
+        .query_row(
+            "SELECT synced_cursor, mirror_enabled FROM mirror_roots WHERE root_id=?1",
+            [root],
+            |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((cursor, enabled)) = row else {
+        return Ok((None, true));
+    };
+    let cursor = cursor
+        .parse()
+        .map_err(|error: uuid::Error| Error::Internal(error.into()))?;
+    Ok((Some(cursor), enabled))
+}
+
+pub(in crate::maka_server) fn sync(
+    db: &Connection,
+    root: &RegisteredRootId,
+    cursor: Option<Uuid>,
+    policy: MirrorSyncPolicy,
+) -> DbResult<MirrorSync> {
+    let root = root.as_str();
+    let (current, mirror_enabled) = root_status(db, root)?;
+    let inventory = if current != cursor {
+        let ids = |sql| -> rusqlite::Result<Vec<String>> {
+            db.prepare_cached(sql)?
+                .query_map([root], |row| row.get(0))?
+                .collect()
+        };
+        Some(MirrorInventory {
+            project_ids: ids("SELECT project_id FROM mirror_projects WHERE root_id=?1")?,
+            session_ids: ids("SELECT session_id FROM mirror_sessions WHERE root_id=?1")?,
+        })
+    } else {
+        None
+    };
+    Ok(MirrorSync {
+        cursor: current,
+        mirror_enabled,
+        inventory,
+        policy: Some(policy),
+    })
+}
+
+pub(in crate::maka_server) fn apply_push(
+    db: &Transaction<'_>,
+    root: &RegisteredRootId,
+    push: MirrorPush,
+    policy: &MirrorSyncPolicy,
+) -> DbResult<MirrorPushed> {
+    let root = root.as_str();
+    let now = now_ms().map_err(Error::Internal)?;
+    let (current, enabled) = root_status(db, root)?;
+    let (previous_cursor, cursor, delta) = match push {
+        MirrorPush::Update {
+            previous_cursor,
+            cursor,
+            delta,
+        } => (previous_cursor, cursor, delta),
+        MirrorPush::Disable { previous_cursor } => {
+            if !enabled {
+                return Ok(MirrorPushed::Disabled);
+            }
+            if previous_cursor != current {
+                return Ok(MirrorPushed::CursorMismatch { cursor: current });
+            }
+            let removed = db.execute("DELETE FROM mirror_roots WHERE root_id=?1", [root])?;
+            db.execute(
+                "INSERT INTO mirror_roots (root_id,synced_cursor,last_synced_at_ms,mirror_enabled,list_revision)
+                 VALUES (?1,?2,?3,0,lower(hex(randomblob(16))))",
+                params![root, Uuid::new_v4().to_string(), now],
+            )?;
+            if removed != 0 {
+                advance_list_revision(db, root)?;
+            }
+            return Ok(MirrorPushed::Disabled);
+        }
+    };
+    if Some(cursor) == current && previous_cursor != current {
+        return Ok(MirrorPushed::Applied { cursor });
+    }
+    if previous_cursor != current {
+        return Ok(MirrorPushed::CursorMismatch { cursor: current });
+    }
+    if Some(cursor) == current {
+        return Err(Error::Invalid("the mirror cursor must advance"));
+    }
+    db.execute(
+        "INSERT INTO mirror_roots (root_id,synced_cursor,last_synced_at_ms,mirror_enabled,list_revision)
+         VALUES (?1,?2,?3,1,lower(hex(randomblob(16))))
+         ON CONFLICT(root_id) DO UPDATE SET synced_cursor=excluded.synced_cursor,
+             last_synced_at_ms=excluded.last_synced_at_ms, mirror_enabled=1",
+        params![root, cursor.to_string(), now],
+    )?;
+    if policy.paused {
+        // While paused, drop additive writes so no new data enters the mirror, but still
+        // execute Host privacy retractions (mirror:off, incognito, local deletion) and advance
+        // synced_cursor so older Hosts that ignore MirrorSync.policy do not retry-loop.
+        apply_removals_only(
+            db,
+            root,
+            delta.removed_session_ids,
+            delta.removed_project_ids,
+        )?;
+        return Ok(MirrorPushed::Applied { cursor });
+    }
+    let needs_reconcile = apply_delta(db, root, *delta, policy, now)?;
+    if needs_reconcile {
+        // Rotate synced_cursor when:
+        // (a) an existing mirrored session was deleted under server policy, OR
+        // (b) a previously policy-dropped session was re-admitted without history in this delta
+        //     (e.g. a legacy Host unarchived a dropped session while holding a stale HistoryState).
+        // On the next mirror_sync the Host resets KnownSession = None and uploads full history.
+        storage::rotate_root_cursor(db, root)?;
+    }
+    Ok(MirrorPushed::Applied { cursor })
+}
+
+fn advance_list_revision(db: &Connection, root: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE mirror_roots SET list_revision=lower(hex(randomblob(16))) WHERE root_id=?1",
+        [root],
+    )?;
+    db.execute(
+        "UPDATE mirror_list_revision SET revision=lower(hex(randomblob(16))) WHERE singleton=1",
+        [],
+    )?;
+    Ok(())
+}
+
+fn session_exists(db: &Connection, root: &str, session: &str) -> DbResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mirror_sessions WHERE root_id=?1 AND session_id=?2)",
+        params![root, session],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
+fn apply_removals(
+    db: &Connection,
+    root: &str,
+    removed_session_ids: Vec<String>,
+    removed_project_ids: Vec<String>,
+) -> DbResult<bool> {
+    let mut list_changed = false;
+    for session in removed_session_ids {
+        list_changed |= db
+            .prepare_cached("DELETE FROM mirror_sessions WHERE root_id=?1 AND session_id=?2")?
+            .execute(params![root, session])?
+            != 0;
+        db.prepare_cached(
+            "DELETE FROM mirror_dropped_sessions WHERE root_id=?1 AND session_id=?2",
+        )?
+        .execute(params![root, session])?;
+    }
+    for project in removed_project_ids {
+        list_changed |= db
+            .prepare_cached(
+                "UPDATE mirror_sessions SET project_id=NULL WHERE root_id=?1 AND project_id=?2",
+            )?
+            .execute(params![root, project])?
+            != 0;
+        list_changed |= db
+            .prepare_cached("DELETE FROM mirror_projects WHERE root_id=?1 AND project_id=?2")?
+            .execute(params![root, project])?
+            != 0;
+    }
+    Ok(list_changed)
+}
+
+fn apply_removals_only(
+    db: &Connection,
+    root: &str,
+    removed_session_ids: Vec<String>,
+    removed_project_ids: Vec<String>,
+) -> DbResult<()> {
+    if apply_removals(db, root, removed_session_ids, removed_project_ids)? {
+        advance_list_revision(db, root)?;
+    }
+    Ok(())
+}
+
+fn apply_delta(
+    db: &Connection,
+    root: &str,
+    delta: MirrorDelta,
+    policy: &MirrorSyncPolicy,
+    now: u64,
+) -> DbResult<bool> {
+    let mut list_changed = apply_removals(
+        db,
+        root,
+        delta.removed_session_ids,
+        delta.removed_project_ids,
+    )?;
+    let mut needs_reconcile = false;
+    let has_filters = policy.has_filters();
+    let history_session_id = delta.history.as_ref().map(|h| h.session_id.clone());
+    for project in delta.projects {
+        list_changed |=
+            db.prepare_cached(
+                "INSERT INTO mirror_projects VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(root_id,project_id) DO UPDATE SET name=excluded.name,path=excluded.path,
+                 repo_identity=excluded.repo_identity,updated_at_ms=excluded.updated_at_ms
+             WHERE repo_identity IS NOT excluded.repo_identity OR name!=excluded.name
+                OR path IS NOT excluded.path OR updated_at_ms!=excluded.updated_at_ms",
+            )?
+            .execute(params![
+                root,
+                project.project_id,
+                project.name,
+                project.path,
+                project.repo_identity,
+                project.updated_at_ms
+            ])? != 0;
+    }
+    for session in delta.sessions {
+        let active = session.activity != MirrorActivity::Idle;
+        if !policy.permits_session(
+            &session.session_id,
+            session.archived,
+            active,
+            session.updated_at_ms,
+            now,
+        ) {
+            let deleted = db
+                .prepare_cached("DELETE FROM mirror_sessions WHERE root_id=?1 AND session_id=?2")?
+                .execute(params![root, session.session_id])?
+                != 0;
+            db.prepare_cached(
+                "INSERT OR IGNORE INTO mirror_dropped_sessions (root_id, session_id) VALUES (?1, ?2)",
+            )?
+            .execute(params![root, session.session_id])?;
+            list_changed |= deleted;
+            needs_reconcile |= deleted;
+            continue;
+        }
+        let was_dropped = db
+            .prepare_cached(
+                "DELETE FROM mirror_dropped_sessions WHERE root_id=?1 AND session_id=?2",
+            )?
+            .execute(params![root, session.session_id])?
+            != 0;
+        if was_dropped && history_session_id.as_deref() != Some(session.session_id.as_str()) {
+            // This session was previously filtered/dropped by server policy (e.g. archived on a
+            // legacy Host) and is now being re-admitted without history in this delta. Rotate
+            // synced_cursor once so the legacy Host clears its cached HistoryState and re-uploads
+            // the full transcript, without affecting normal 2-step uploads of brand-new sessions.
+            needs_reconcile = true;
+        }
+        list_changed |= db.prepare_cached(
+            "INSERT INTO mirror_sessions (root_id,session_id,project_id,title,kind,activity,archived,pending_approvals_count,updated_at_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,0,?8)
+             ON CONFLICT(root_id,session_id) DO UPDATE SET project_id=excluded.project_id,title=excluded.title,
+                 kind=excluded.kind,activity=excluded.activity,archived=excluded.archived,
+                 updated_at_ms=excluded.updated_at_ms
+             WHERE project_id IS NOT excluded.project_id OR title!=excluded.title OR kind!=excluded.kind
+                OR activity!=excluded.activity OR archived!=excluded.archived OR updated_at_ms!=excluded.updated_at_ms",
+        )?.execute(params![root, session.session_id, session.project_id, session.title,
+            session.kind as u8, session.activity as u8, session.archived, session.updated_at_ms])? != 0;
+    }
+    if let Some(history) = delta.history {
+        let present = session_exists(db, root, &history.session_id)?;
+        if !present {
+            if !has_filters {
+                return Err(Error::Invalid("mirror session does not exist"));
+            }
+        } else {
+            let mut history_changed = false;
+            for MirrorMessagePart { message, offset } in history.messages {
+                history_changed |= db.prepare_cached(
+                    "INSERT INTO mirror_messages (root_id,session_id,sequence,source_message_id,body_offset,role,body_text,created_at_ms)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                     ON CONFLICT(root_id,session_id,sequence) DO UPDATE SET
+                         source_message_id=excluded.source_message_id,body_offset=excluded.body_offset,
+                         role=excluded.role,body_text=excluded.body_text,created_at_ms=excluded.created_at_ms
+                     WHERE source_message_id!=excluded.source_message_id OR body_offset!=excluded.body_offset
+                        OR body_text!=excluded.body_text OR role!=excluded.role
+                        OR created_at_ms IS NOT excluded.created_at_ms",
+                )?.execute(params![root, history.session_id, message.sequence, message.message_id, offset, message.role,
+                    message.body_text, message.created_at_ms])? != 0;
+            }
+            if let Some(after) = history.truncate_after {
+                history_changed |= db.prepare_cached(
+                    "DELETE FROM mirror_messages WHERE root_id=?1 AND session_id=?2 AND sequence>?3",
+                )?
+                .execute(params![root, history.session_id, after])?
+                    != 0;
+            }
+            if history_changed {
+                db.prepare_cached(
+                    "UPDATE mirror_sessions SET history_revision=lower(hex(randomblob(16)))
+                     WHERE root_id=?1 AND session_id=?2",
+                )?
+                .execute(params![root, history.session_id])?;
+            }
+        }
+    }
+    if let Some(approvals) = delta.approvals {
+        let present = session_exists(db, root, &approvals.session_id)?;
+        if !present {
+            if !has_filters {
+                return Err(Error::Invalid("mirror session does not exist"));
+            }
+            if list_changed {
+                advance_list_revision(db, root)?;
+            }
+            return Ok(needs_reconcile);
+        }
+        db.prepare_cached("DELETE FROM mirror_approvals WHERE root_id=?1 AND session_id=?2")?
+            .execute(params![root, approvals.session_id])?;
+        for approval in approvals.entries {
+            db.prepare_cached("INSERT INTO mirror_approvals VALUES (?1,?2,?3,?4,?5)")?
+                .execute(params![
+                    root,
+                    approval.request_id,
+                    approvals.session_id,
+                    approval.summary,
+                    approval.created_at_ms
+                ])?;
+        }
+        list_changed |= db.execute(
+            "UPDATE mirror_sessions SET pending_approvals_count=(SELECT COUNT(*) FROM mirror_approvals
+             WHERE root_id=?1 AND session_id=?2) WHERE root_id=?1 AND session_id=?2
+             AND pending_approvals_count!=(SELECT COUNT(*) FROM mirror_approvals WHERE root_id=?1 AND session_id=?2)",
+            params![root, approvals.session_id],
+        )? != 0;
+    }
+    if list_changed {
+        advance_list_revision(db, root)?;
+    }
+    Ok(needs_reconcile)
+}
+
+fn coverage(
+    db: &Connection,
+    hosts: Vec<MirrorHost>,
+) -> rusqlite::Result<BTreeMap<String, MirrorCoverage>> {
+    let mut roots = db.prepare_cached(
+        "SELECT mirror_enabled,last_synced_at_ms FROM mirror_roots WHERE root_id=?1",
+    )?;
+    hosts
+        .into_iter()
+        .map(|host| {
+            let (mirror_enabled, last_synced_at_ms) = roots
+                .query_row([host.root_id.as_str()], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?
+                .unwrap_or_default();
+            let key = host.root_id.as_str().to_owned();
+            Ok((
+                key,
+                MirrorCoverage {
+                    root_id: host.root_id,
+                    display_name: host.display_name,
+                    online: host.online,
+                    mirror_enabled,
+                    last_synced_at_ms,
+                },
+            ))
+        })
+        .collect()
+}
+
+pub(in crate::maka_server) fn logical_projects(
+    db: &Connection,
+    hosts: Vec<MirrorHost>,
+) -> DbResult<MirrorProjects> {
+    let coverage = coverage(db, hosts)?;
+    let mut groups = BTreeMap::<String, LogicalProject>::new();
+    let mut independent = Vec::new();
+    let mut projects = db.prepare_cached(
+        "SELECT root_id, project_id, name, path, repo_identity, updated_at_ms
+         FROM mirror_projects ORDER BY root_id, project_id",
+    )?;
+    let mut rows = projects.query([])?;
+    while let Some(row) = rows.next()? {
+        let root: String = row.get(0)?;
+        let Some(source) = coverage.get(&root) else {
+            continue;
+        };
+        let checkout = MirrorCheckout {
+            project: MirrorProject {
+                project_id: row.get(1)?,
+                name: row.get(2)?,
+                path: row.get(3)?,
+                repo_identity: row.get(4)?,
+                updated_at_ms: row.get(5)?,
+            },
+            source: source.clone(),
+        };
+        if let Some(identity) = &checkout.project.repo_identity {
+            groups
+                .entry(identity.clone())
+                .or_insert_with(|| LogicalProject {
+                    repo_identity: Some(identity.clone()),
+                    checkouts: Vec::new(),
+                })
+                .checkouts
+                .push(checkout);
+        } else {
+            independent.push(LogicalProject {
+                repo_identity: None,
+                checkouts: vec![checkout],
+            });
+        }
+    }
+    Ok(MirrorProjects {
+        projects: groups.into_values().chain(independent).collect(),
+        coverage: coverage.into_values().collect(),
+    })
+}
+
+fn session_kind(value: u8) -> rusqlite::Result<MirrorSessionKind> {
+    match value {
+        0 => Ok(MirrorSessionKind::Agent),
+        1 => Ok(MirrorSessionKind::Room),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
+fn session(row: &Row<'_>, index: usize) -> rusqlite::Result<MirrorSession> {
+    let activity = match row.get::<_, u8>(index + 4)? {
+        0 => MirrorActivity::Idle,
+        1 => MirrorActivity::Working,
+        2 => MirrorActivity::Waiting,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    Ok(MirrorSession {
+        session_id: row.get(index)?,
+        project_id: row.get(index + 1)?,
+        title: row.get(index + 2)?,
+        kind: session_kind(row.get(index + 3)?)?,
+        activity,
+        archived: row.get(index + 5)?,
+        pending_approvals_count: row.get(index + 6)?,
+        updated_at_ms: row.get(index + 7)?,
+    })
+}
+
+pub(in crate::maka_server) fn list_sessions(
+    db: &Connection,
+    filter: MirrorSessionFilter,
+    hosts: Vec<MirrorHost>,
+) -> DbResult<MirrorSessions> {
+    let revision: Option<String> = match filter.root_id.as_ref() {
+        Some(root) => db
+            .query_row(
+                "SELECT list_revision FROM mirror_roots WHERE root_id=?1",
+                [root.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?,
+        None => Some(db.query_row(
+            "SELECT revision FROM mirror_list_revision WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?),
+    };
+    let revision = revision
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|error| Error::Internal(error.into()))?
+        .unwrap_or(Uuid::nil());
+    if filter
+        .cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.revision != revision)
+    {
+        return Err(Error::Conflict(
+            "mirror session cursor expired; restart pagination",
+        ));
+    }
+    let coverage = coverage(db, hosts)?;
+    let limit = limit(filter.limit);
+    let mut sql = String::from(
+        "SELECT s.root_id,s.session_id,s.project_id,s.title,s.kind,s.activity,
+        s.archived,s.pending_approvals_count,s.updated_at_ms FROM mirror_sessions s",
+    );
+    let mut args = Vec::<rusqlite::types::Value>::new();
+    if let Some(identity) = filter.repo_identity {
+        sql.push_str(
+            " JOIN mirror_projects p ON p.root_id=s.root_id AND p.project_id=s.project_id
+            WHERE p.repo_identity=?",
+        );
+        args.push(identity.into());
+    } else {
+        sql.push_str(" WHERE TRUE");
+    }
+    if let Some(root) = filter.root_id {
+        sql.push_str(" AND s.root_id=?");
+        args.push(String::from(root).into());
+    }
+    if let Some(cursor) = filter.cursor {
+        sql.push_str(
+            " AND (s.updated_at_ms<? OR (s.updated_at_ms=? AND (s.root_id,s.session_id)>(?,?)))",
+        );
+        let updated = i64::try_from(cursor.updated_at_ms)
+            .map_err(|_| Error::Invalid("invalid mirror cursor timestamp"))?;
+        args.extend([
+            updated.into(),
+            updated.into(),
+            String::from(cursor.root_id).into(),
+            cursor.session_id.into(),
+        ]);
+    }
+    sql.push_str(" ORDER BY s.updated_at_ms DESC,s.root_id,s.session_id LIMIT ?");
+    args.push(i64::from(limit + 1).into());
+    let mut statement = db.prepare_cached(&sql)?;
+    let rows = statement.query_map(rusqlite::params_from_iter(args), |row| {
+        Ok((row.get::<_, String>(0)?, session(row, 1)?))
+    })?;
+    let mut sessions = Vec::new();
+    for row in rows {
+        let (root, session) = row?;
+        if let Some(source) = coverage.get(&root) {
+            sessions.push(MirrorSessionEntry {
+                root_id: source.root_id.clone(),
+                session,
+            });
+        }
+    }
+    let next_cursor = if sessions.len() > limit as usize {
+        sessions.pop();
+        sessions.last().map(|entry| MirrorSessionCursor {
+            revision,
+            root_id: entry.root_id.clone(),
+            session_id: entry.session.session_id.clone(),
+            updated_at_ms: entry.session.updated_at_ms,
+        })
+    } else {
+        None
+    };
+    Ok(MirrorSessions {
+        sessions,
+        next_cursor,
+        coverage: coverage.into_values().collect(),
+    })
+}
+
+fn limit(limit: Option<u32>) -> u32 {
+    limit.unwrap_or(50).clamp(1, 200)
+}
+
+pub(in crate::maka_server) fn search(
+    db: &Connection,
+    query: &str,
+    requested_limit: Option<u32>,
+    hosts: Vec<MirrorHost>,
+) -> DbResult<MirrorSearch> {
+    let coverage = coverage(db, hosts)?;
+    let literal = query
+        .split(|character: char| character.is_whitespace() || character.is_control())
+        .filter(|word| !word.is_empty())
+        .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let mut hits = Vec::new();
+    if !literal.is_empty() {
+        let mut statement = db.prepare_cached(
+            "SELECT f.root_id,f.session_id,s.kind,s.title,snippet(mirror_messages_fts,-1,'[',']','…',24)
+             FROM mirror_messages_fts f JOIN mirror_sessions s USING(root_id,session_id)
+             WHERE mirror_messages_fts MATCH ?1
+             ORDER BY rank,f.rowid LIMIT ?2",
+        )?;
+        let mut rows = statement.query(params![literal, limit(requested_limit)])?;
+        while let Some(row) = rows.next()? {
+            let root: String = row.get(0)?;
+            if let Some(source) = coverage.get(&root) {
+                hits.push(MirrorSearchHit {
+                    root_id: source.root_id.clone(),
+                    session_id: row.get(1)?,
+                    kind: session_kind(row.get(2)?)?,
+                    title: row.get(3)?,
+                    snippet: row.get(4)?,
+                });
+            }
+        }
+    }
+    Ok(MirrorSearch {
+        hits,
+        coverage: coverage.into_values().collect(),
+    })
+}

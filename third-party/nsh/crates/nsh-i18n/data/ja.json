@@ -33,5 +33,54 @@
       "weekdaysShort": ["(日)", "(月)", "(火)", "(水)", "(木)", "(金)", "(土)"]
     },
     "cjk": true
+  },
+  "lists": {
+    "conjunction": {
+      "long": {"start": "{0}、{1}", "middle": "{0}、{1}", "end": "{0}、{1}", "pair": "{0}、{1}"},
+      "short": {"start": "{0}、{1}", "middle": "{0}、{1}", "end": "{0}、{1}", "pair": "{0}、{1}"},
+      "narrow": {"start": "{0}、{1}", "middle": "{0}、{1}", "end": "{0}、{1}", "pair": "{0}、{1}"}
+    },
+    "disjunction": {
+      "long": {"start": "{0}、{1}", "middle": "{0}、{1}", "end": "{0}、または{1}", "pair": "{0}または{1}"},
+      "short": {"start": "{0}、{1}", "middle": "{0}、{1}", "end": "{0}、または{1}", "pair": "{0}または{1}"},
+      "narrow": {"start": "{0}、{1}", "middle": "{0}、{1}", "end": "{0}、または{1}", "pair": "{0}または{1}"}
+    },
+    "unit": {
+      "long": {"start": "{0} {1}", "middle": "{0} {1}", "end": "{0} {1}", "pair": "{0} {1}"},
+      "short": {"start": "{0} {1}", "middle": "{0} {1}", "end": "{0} {1}", "pair": "{0} {1}"},
+      "narrow": {"start": "{0}{1}", "middle": "{0}{1}", "end": "{0}{1}", "pair": "{0}{1}"}
+    }
+  },
+  "relative": {
+    "long": {
+      "second": {"past": {"other": "{0} 秒前"}, "future": {"other": "{0} 秒後"}, "relative": {"0": "今"}},
+      "minute": {"past": {"other": "{0} 分前"}, "future": {"other": "{0} 分後"}, "relative": {"0": "1 分以内"}},
+      "hour": {"past": {"other": "{0} 時間前"}, "future": {"other": "{0} 時間後"}, "relative": {"0": "1 時間以内"}},
+      "day": {"past": {"other": "{0} 日前"}, "future": {"other": "{0} 日後"}, "relative": {"0": "今日", "1": "明日", "2": "明後日", "-2": "一昨日", "-1": "昨日"}},
+      "week": {"past": {"other": "{0} 週間前"}, "future": {"other": "{0} 週間後"}, "relative": {"0": "今週", "1": "来週", "-1": "先週"}},
+      "month": {"past": {"other": "{0} か月前"}, "future": {"other": "{0} か月後"}, "relative": {"0": "今月", "1": "来月", "-1": "先月"}},
+      "quarter": {"past": {"other": "{0} 四半期前"}, "future": {"other": "{0} 四半期後"}, "relative": {"0": "今四半期", "1": "翌四半期", "-1": "前四半期"}},
+      "year": {"past": {"other": "{0} 年前"}, "future": {"other": "{0} 年後"}, "relative": {"0": "今年", "1": "来年", "-1": "昨年"}}
+    },
+    "short": {
+      "second": {"past": {"other": "{0} 秒前"}, "future": {"other": "{0} 秒後"}, "relative": {"0": "今"}},
+      "minute": {"past": {"other": "{0} 分前"}, "future": {"other": "{0} 分後"}, "relative": {"0": "1 分以内"}},
+      "hour": {"past": {"other": "{0} 時間前"}, "future": {"other": "{0} 時間後"}, "relative": {"0": "1 時間以内"}},
+      "day": {"past": {"other": "{0} 日前"}, "future": {"other": "{0} 日後"}, "relative": {"0": "今日", "1": "明日", "2": "明後日", "-2": "一昨日", "-1": "昨日"}},
+      "week": {"past": {"other": "{0} 週間前"}, "future": {"other": "{0} 週間後"}, "relative": {"0": "今週", "1": "来週", "-1": "先週"}},
+      "month": {"past": {"other": "{0} か月前"}, "future": {"other": "{0} か月後"}, "relative": {"0": "今月", "1": "来月", "-1": "先月"}},
+      "quarter": {"past": {"other": "{0} 四半期前"}, "future": {"other": "{0} 四半期後"}, "relative": {"0": "今四半期", "1": "翌四半期", "-1": "前四半期"}},
+      "year": {"past": {"other": "{0} 年前"}, "future": {"other": "{0} 年後"}, "relative": {"0": "今年", "1": "来年", "-1": "昨年"}}
+    },
+    "narrow": {
+      "second": {"past": {"other": "{0}秒前"}, "future": {"other": "{0}秒後"}, "relative": {"0": "今"}},
+      "minute": {"past": {"other": "{0}分前"}, "future": {"other": "{0}分後"}, "relative": {"0": "1 分以内"}},
+      "hour": {"past": {"other": "{0}時間前"}, "future": {"other": "{0}時間後"}, "relative": {"0": "1 時間以内"}},
+      "day": {"past": {"other": "{0}日前"}, "future": {"other": "{0}日後"}, "relative": {"0": "今日", "1": "明日", "2": "明後日", "-2": "一昨日", "-1": "昨日"}},
+      "week": {"past": {"other": "{0}週間前"}, "future": {"other": "{0}週間後"}, "relative": {"0": "今週", "1": "来週", "-1": "先週"}},
+      "month": {"past": {"other": "{0}か月前"}, "future": {"other": "{0}か月後"}, "relative": {"0": "今月", "1": "来月", "-1": "先月"}},
+      "quarter": {"past": {"other": "{0}四半期前"}, "future": {"other": "{0}四半期後"}, "relative": {"0": "今四半期", "1": "翌四半期", "-1": "前四半期"}},
+      "year": {"past": {"other": "{0}年前"}, "future": {"other": "{0}年後"}, "relative": {"0": "今年", "1": "来年", "-1": "昨年"}}
+    }
   }
 }

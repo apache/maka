@@ -19,13 +19,22 @@
 
 import { dictationPreferences } from './dictationPreferences';
 import { host } from 'maka/host';
-import { signal, View, Text } from 'nsh';
-import { Button } from 'nsh/base';
+import { platform, signal, View, Text } from 'nsh';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr, type MessageKey } from './locale';
-import { C, composerIconSlot, textTooltip } from './ui';
+import {
+  Button,
+  C,
+  composerIconSlot,
+  layered,
+  quietHoverStyle,
+  textTooltip,
+  fontSizes,
+} from './ui';
+import type { ComposerShelfStatus } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { ComposerEditor } from './ComposerEditor';
+import { errorMessage } from './text';
 import { dictateIntoDraft, speechEndpoint } from './composerDictation';
 
 type Attachment = {
@@ -44,6 +53,7 @@ const authorizing = signal(false);
 const NATIVE_DICTATION_ERROR_KEYS = {
   'dictation.error.selected_microphone_unavailable':
     'dictation.error.selected_microphone_unavailable',
+  'dictation.error.microphone_in_use': 'dictation.error.microphone_in_use',
   'dictation.error.microphone_start_failed': 'dictation.error.microphone_start_failed',
   'dictation.error.microphone_permission_denied': 'dictation.error.microphone_permission_denied',
   'dictation.error.already_active': 'dictation.error.already_active',
@@ -52,11 +62,19 @@ const NATIVE_DICTATION_ERROR_KEYS = {
   'dictation.error.model_connection_required': 'dictation.error.model_connection_required',
   'dictation.error.off': 'dictation.error.off',
   'dictation.error.macos_required': 'dictation.error.macos_required',
+  'dictation.error.no_microphone': 'dictation.error.no_microphone',
   'dictation.error.no_audio_recorded': 'dictation.error.no_audio_recorded',
 } as const satisfies Record<string, MessageKey>;
 
+export function microphonePermissionKey() {
+  return platform.os === 'windows'
+    ? 'dictation.error.microphone_permission_denied_windows'
+    : 'dictation.error.microphone_permission_denied';
+}
+
 function localizeDictationError(reason: unknown): unknown {
   const raw = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : null;
+  if (raw === 'dictation.error.microphone_permission_denied') return tr(microphonePermissionKey());
   if (raw && raw in NATIVE_DICTATION_ERROR_KEYS) {
     return tr(NATIVE_DICTATION_ERROR_KEYS[raw as keyof typeof NATIVE_DICTATION_ERROR_KEYS]);
   }
@@ -91,10 +109,13 @@ function controller(id: string, open: () => Recording) {
   const seconds = signal(0);
   const error = signal('');
   const permission = signal<'request' | 'settings' | null>(null);
-  const refreshPermission = () => {
-    const status = host.dictationMicrophoneStatus();
+  const refreshPermission = (status = host.dictationMicrophoneStatus()) => {
     permission.set(
-      status === 'granted' ? null : status === 'notDetermined' ? 'request' : 'settings',
+      status === 'granted' || status === 'checkOnStart'
+        ? null
+        : status === 'notDetermined'
+          ? 'request'
+          : 'settings',
     );
   };
   let view: Attachment | null = null;
@@ -120,6 +141,7 @@ function controller(id: string, open: () => Recording) {
   };
   const api = {
     phase,
+    listening: () => phase() !== 'idle' && phase() !== 'retry',
     levels,
     pendingText,
     seconds,
@@ -139,7 +161,11 @@ function controller(id: string, open: () => Recording) {
       authorizing.set(true);
       try {
         await host.authorizeDictationMicrophone();
-        if (view === original && permission()) refreshPermission();
+        if (view === original && permission()) {
+          const status = host.dictationMicrophoneStatus();
+          // Windows opens Settings without reporting whether desktop mic access changed.
+          if (status !== 'checkOnStart') refreshPermission(status);
+        }
       } catch (reason) {
         if (view === original && permission()) {
           const key = reason instanceof Error ? reason.message : reason;
@@ -151,7 +177,9 @@ function controller(id: string, open: () => Recording) {
       }
     },
     startFromComposer() {
-      if (!view || phase() !== 'idle' || view.editor()?.composing()) return;
+      if (!view || (phase() !== 'idle' && phase() !== 'retry') || view.editor()?.composing())
+        return;
+      if (phase() === 'retry') cancel();
       refreshPermission();
       if (permission()) view.editor()?.focus();
       else if (!authorizing()) void api.start();
@@ -164,12 +192,14 @@ function controller(id: string, open: () => Recording) {
       if (!['upload', 'retry', 'insert'].includes(phase())) cancel();
     },
     async start() {
-      if (!view || phase() !== 'idle' || view.editor()?.composing()) return;
+      if (!view || (phase() !== 'idle' && phase() !== 'retry') || view.editor()?.composing())
+        return;
+      if (phase() === 'retry') cancel();
       let native: Recording;
       try {
         native = open();
       } catch (reason) {
-        view.error(reason);
+        view.error(localizeDictationError(reason));
         return;
       }
       recorder = native;
@@ -200,7 +230,7 @@ function controller(id: string, open: () => Recording) {
           } catch (reason) {
             if (recorder === native && phase() === 'recording') {
               cancel();
-              view?.error(reason);
+              view?.error(localizeDictationError(reason));
             }
             return;
           } finally {
@@ -225,7 +255,8 @@ function controller(id: string, open: () => Recording) {
             !view.quickLauncher &&
             key === 'dictation.error.microphone_permission_denied'
           ) {
-            refreshPermission();
+            if (host.dictationMicrophoneStatus() === 'checkOnStart') permission.set('settings');
+            else refreshPermission();
             if (permission()) {
               view.editor()?.focus();
               return;
@@ -271,9 +302,25 @@ function controller(id: string, open: () => Recording) {
         phase.set('insert');
       } catch (reason) {
         if (recorder === native) {
+          // Capture errors have no saved WAV to retry; only transcription can be retried.
+          if (
+            [
+              'dictation.error.no_audio_recorded',
+              'dictation.error.no_microphone',
+              'dictation.error.microphone_start_failed',
+              'dictation.error.microphone_in_use',
+              'dictation.error.selected_microphone_unavailable',
+              'dictation.error.microphone_permission_denied',
+            ].includes(errorMessage(reason))
+          ) {
+            cancel();
+            view?.error(localizeDictationError(reason));
+            return;
+          }
           const localized = localizeDictationError(reason);
-          error.set(typeof localized === 'string' ? localized : String(localized));
+          error.set(typeof localized === 'string' ? localized : errorMessage(localized));
           phase.set('retry');
+          view?.editor()?.focus();
         }
       }
     },
@@ -294,6 +341,23 @@ function controller(id: string, open: () => Recording) {
   return api;
 }
 
+export function dictationRetryStatus(
+  state: ReturnType<typeof attachDictation> | null,
+): ComposerShelfStatus | null {
+  if (!state || state.phase() !== 'retry') return null;
+  return {
+    tone: 'danger',
+    message: tr('Transcription failed'),
+    detail: state.error() || undefined,
+    action: {
+      label: tr('Retry transcription'),
+      primary: true,
+      onPress: () => void state.finish(false),
+    },
+    onDismiss: state.cancel,
+  };
+}
+
 export function DictationBar(props: { state: ReturnType<typeof attachDictation> }) {
   const s = props.state;
   const label = () => {
@@ -302,8 +366,6 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
         return tr('Preparing microphone…');
       case 'upload':
         return tr('Transcribing…');
-      case 'retry':
-        return tr('Transcription failed');
       case 'insert':
         return tr('Transcript ready');
       case 'paused':
@@ -322,10 +384,12 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
       style={{
         ...composerIconSlot,
         borderRadius: composerIconSlot.height / 2,
-        backgroundColor: name === 'close' ? undefined : name === 'send' ? C.text : C.pressed,
+        backgroundColor: name === 'close' ? undefined : name === 'send' ? C.action : C.pressed,
       }}
+      surface={name === 'send' ? 'action' : name === 'close' ? 'quiet' : 'filled'}
+      fill={C.pressed}
     >
-      <Icon name={name} color={name === 'send' ? C.surface : C.secondary} size={15} />
+      <Icon name={name} color={name === 'send' ? C.onAction : C.secondary} size={15} />
     </Button>
   );
   return (
@@ -343,16 +407,16 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
         <If when={s.phase() === 'recording'}>
           <View
             testID="recording-dot"
-            style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: '#e66c68' }}
+            style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: C.danger }}
           />
         </If>
         <If when={s.phase() === 'upload' || s.phase() === 'starting'}>
           <LoadingIndicator size={14} label={label()} />
         </If>
       </View>
-      <Text style={{ fontSize: 13, color: C.secondary }}>{label()}</Text>
+      <Text style={{ fontSize: fontSizes.secondary, color: C.secondary }}>{label()}</Text>
       <If when={s.phase() === 'recording' || s.phase() === 'paused'}>
-        <Text style={{ fontSize: 12, color: C.muted }}>{seconds()}</Text>
+        <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{seconds()}</Text>
         <View
           style={{
             flexDirection: 'row',
@@ -375,21 +439,18 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
           ))}
         </View>
       </If>
-      <If
-        when={s.phase() === 'insert' || s.phase() === 'retry'}
-        else={<View style={{ flex: 1 }} />}
-      >
+      <If when={s.phase() === 'insert'} else={<View style={{ flex: 1 }} />}>
         <Text
           style={{
             flex: 1,
             minWidth: 0,
             color: C.muted,
-            fontSize: 12,
+            fontSize: fontSizes.small,
             numberOfLines: 1,
             textOverflow: 'ellipsis',
           }}
         >
-          {s.phase() === 'retry' ? s.error() : s.pendingText()}
+          {s.pendingText()}
         </Text>
       </If>
       {action('close', tr('Cancel dictation'), s.cancel)}
@@ -405,9 +466,6 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
           {action('check', tr('Finish and transcribe'), () => void s.finish(false))}
           {action('send', tr('Transcribe and send'), () => void s.finish(true))}
         </View>
-      </If>
-      <If when={s.phase() === 'retry'}>
-        {action('refresh', tr('Retry transcription'), () => void s.finish())}
       </If>
       <If when={s.phase() === 'insert'}>
         {action('check', tr('Insert transcript'), () => void s.insert())}

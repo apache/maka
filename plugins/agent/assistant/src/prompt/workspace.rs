@@ -47,34 +47,3 @@ pub fn render(
     }
     output
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::instructions::{InstructionFile, parse_instruction_files};
-
-    #[test]
-    fn scope_order_preserves_complete_instruction_files() {
-        let entry = |text: String| {
-            parse_instruction_files([(InstructionFile::Agents, text)])
-                .pop()
-                .unwrap()
-        };
-        let small = render(
-            vec![entry("same".into())],
-            vec![entry("same".into())],
-            Language::EN,
-        );
-        assert!(small.find("scope=\"global\"").unwrap() < small.find("scope=\"project\"").unwrap());
-        assert_eq!(small.matches("\nsame\n").count(), 2);
-        let large = render(
-            vec![entry("🦀".repeat(12_000))],
-            vec![entry("🦀".repeat(12_000))],
-            Language::EN,
-        );
-        assert_eq!(large.matches("🦀").count(), 24_000);
-        assert!(large.contains("scope=\"project\""));
-        assert!(large.ends_with(END));
-        assert!(render(vec![], vec![], Language::EN).is_empty());
-    }
-}

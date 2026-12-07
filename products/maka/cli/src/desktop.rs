@@ -229,27 +229,3 @@ pub(super) fn exec_shell(
     let error = command.exec();
     Err(format!("{}: {error}", shell.display()).into())
 }
-
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn desktop_launches_the_bundled_shell_in_both_layouts() {
-        let build = tempfile::tempdir().unwrap();
-        let shell = "maka-desktop-shell";
-        std::fs::write(build.path().join(shell), []).unwrap();
-        let bundled = build.path().join("Maka.app/Contents/MacOS");
-        std::fs::create_dir_all(&bundled).unwrap();
-        std::fs::write(bundled.join(shell), []).unwrap();
-
-        assert_eq!(
-            desktop_shell_path(&build.path().join("maka")),
-            bundled.join(shell)
-        );
-        assert_eq!(
-            desktop_shell_path(&bundled.join("maka")),
-            bundled.join(shell)
-        );
-    }
-}

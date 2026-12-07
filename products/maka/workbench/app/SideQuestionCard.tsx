@@ -19,6 +19,7 @@
 
 import {
   cleanup,
+  effect,
   createAnimatedValue,
   keymap,
   signal,
@@ -27,7 +28,8 @@ import {
   type InputRef,
   type JSX,
 } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
+import { hasOpenModalSurface } from './ModalDialog';
 import type { AgentSession, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import {
   hasComposerContent,
@@ -43,15 +45,22 @@ import { motionEnabled, ROOM_SPRING } from './roomMotion';
 import { sideFollowUps, type SideFollowUp } from './sideQuestions';
 import { errorText, renderText } from './text';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
   IconButton,
+  layered,
   lineWidth,
+  PILL,
   quietFocusStyle,
   radius,
+  selectedRowStyle,
+  stateLayer,
   textTooltip,
+  fontWeights,
+  fontSizes,
 } from './ui';
 
 const INSET = 16;
@@ -72,7 +81,7 @@ export function SideCardFrame(props: { children: JSX.Element }) {
         minHeight: 0,
         borderRadius: radius(14),
         borderWidth: lineWidth(),
-        borderColor: C.line,
+        borderColor: C.lineSoft,
         // Beside the conversation, in the tone of what stands beside it (the
         // sidebar's); what is said inside steps back up to the panel's.
         backgroundColor: C.chrome,
@@ -175,8 +184,11 @@ export function SideAskCard(props: {
   const text = signal('');
   const asking = signal(false);
   const failure = signal('');
-  let unbind: (() => void) | undefined;
-  cleanup(() => unbind?.());
+  const focused = signal(false);
+  effect(() => {
+    if (focused() && !hasOpenModalSurface())
+      return keymap.bind('escape', () => props.close(), { when: 'always' });
+  });
   const ask = () => {
     const question = text().trim();
     if (asking() || question === '') return;
@@ -188,14 +200,7 @@ export function SideAskCard(props: {
     });
   };
   return (
-    <View
-      ref={(node) => {
-        unbind?.();
-        unbind = node
-          ? keymap.bind('escape', () => props.close(), { when: 'always', within: node })
-          : undefined;
-      }}
-    >
+    <View onFocusIn={() => focused.set(true)} onFocusOut={() => focused.set(false)}>
       <SideHeader title={() => ''} close={props.close} />
       <If when={props.quotes.length > 0}>
         <View style={{ paddingTop: INSET, paddingHorizontal: INSET }}>
@@ -244,13 +249,19 @@ export function SideHeader(props: { title(): string; expand?(): void; close(): v
         paddingLeft: 12,
         paddingRight: 4,
         borderBottomWidth: 1,
-        borderBottomColor: C.line,
+        borderBottomColor: C.lineSoft,
       }}
     >
-      <Icon name="ask" color={C.muted} size={14} />
+      <Icon name="ask" color={C.secondary} size={14} />
       <Text
         style={[
-          { ...captionTextStyle, flex: 1, minWidth: 0, color: C.secondary, fontWeight: '600' },
+          {
+            ...captionTextStyle,
+            flex: 1,
+            minWidth: 0,
+            color: C.secondary,
+            fontWeight: fontWeights.medium,
+          },
           { numberOfLines: 1, textOverflow: 'ellipsis' },
         ]}
       >
@@ -316,17 +327,21 @@ function Reaction(props: {
           gap: 6,
           height: 28,
           paddingHorizontal: props.labelled ? 10 : 7,
-          borderRadius: 14,
+          borderRadius: radius(PILL),
           backgroundColor: props.labelled ? C.card : 'transparent',
         }}
-        hoverStyle={{ backgroundColor: props.labelled ? C.cardRaised : C.card }}
-        activeStyle={{ backgroundColor: C.pressed }}
+        hoverStyle={{
+          backgroundColor: props.labelled ? layered(C.card, 'hover') : stateLayer('hover'),
+        }}
+        activeStyle={{
+          backgroundColor: props.labelled ? layered(C.card, 'press') : stateLayer('press'),
+        }}
         focusStyle={quietFocusStyle()}
         disabledStyle={controlDisabledStyle}
       >
         <Text
           style={{
-            fontSize: 15,
+            fontSize: fontSizes.title,
             lineHeight: 20,
             transform: [
               { scale },
@@ -370,7 +385,7 @@ export function SideReactions(props: {
         paddingBottom: 8,
         // With the input under it, a band apart from the answer that scrolls above.
         borderTopWidth: 1,
-        borderTopColor: C.line,
+        borderTopColor: C.lineSoft,
         backgroundColor: C.panel,
       }}
     >
@@ -430,7 +445,7 @@ export function SideComposer(props: {
     session.submit({ text: session.draft() });
   };
   return (
-    <View style={{ borderTopWidth: 1, borderTopColor: C.line, backgroundColor: C.panel }}>
+    <View style={{ borderTopWidth: 1, borderTopColor: C.lineSoft, backgroundColor: C.panel }}>
       <If when={(props.session()?.quotes().length ?? 0) > 0}>
         <View style={{ paddingHorizontal: INSET, paddingTop: 10 }}>
           <DraftQuotes owner={props.session()!} focusEditor={() => editor.focus()} send={send} />
@@ -513,10 +528,12 @@ export function SideNotes(props: {
                 height: 28,
                 paddingHorizontal: 8,
                 borderRadius: radius(8),
-                backgroundColor: props.shown() === item().id ? C.card : 'transparent',
+                ...(props.shown() === item().id
+                  ? selectedRowStyle()
+                  : { backgroundColor: 'transparent' }),
               }}
-              hoverStyle={{ backgroundColor: C.card }}
-              activeStyle={{ backgroundColor: C.cardRaised }}
+              hoverStyle={{ backgroundColor: stateLayer('hover') }}
+              activeStyle={{ backgroundColor: stateLayer('press') }}
               focusStyle={quietFocusStyle()}
             >
               <Text style={{ ...captionTextStyle, color: C.accentText }}>↳</Text>

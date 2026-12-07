@@ -667,7 +667,7 @@ pub(crate) fn sync(surface: &Surface, hwnd: HWND, before: Option<Attrs>, after: 
             || b.minimizable != after.minimizable
             || b.maximizable != after.maximizable
     });
-    restyle(hwnd, shell, &after);
+    restyle(hwnd, &shell, &after);
     if changed(&|b| b.box_none != after.box_none)
         && let Some(id) = crate::window::root_id(hwnd)
         && let Some(surface) = crate::window::surface_of(hwnd)

@@ -17,20 +17,38 @@
  * under the License.
  */
 
-import { Canvas, mount, platform, reduceMotion, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
+import {
+  Canvas,
+  colorScheme,
+  effect,
+  signal,
+  mount,
+  platform,
+  reduceMotion,
+  Text,
+  View,
+} from 'nsh';
 import { Window } from 'nsh/desktop';
-import { TITLE_BAR_HEIGHT, WINDOW_MIN_SIZE } from './chrome';
+import { WINDOW_MIN_SIZE, windowTitleBarHeight } from './chrome';
 import { delayed } from './delayed';
 import { createPlugins } from './plugins/registry';
 import { PluginInstances, renderContribution } from './plugins/RuntimeView';
 import { errorText, renderText } from './text';
 import { tr } from './locale';
 import { installWorkbenchLocaleCatalog } from './localeCatalog';
+import { appIcons, supportsAppIcon } from './appIcons';
 import { initializeAppearance } from './appearance';
 import { initializeComposerToolbar } from './composerToolbar';
 import { initializeSidebarPreferences } from './sidebarPreferences';
-import { C, controlFocusStyle, controlHoverStyle, controlStyle, lineWidth } from './ui';
+import {
+  Button,
+  C,
+  controlHoverStyle,
+  controlStyle,
+  lineWidth,
+  quietFocusStyle,
+  fontSizes,
+} from './ui';
 import { LOADING_DELAY_MS, LoadingState } from './Loading';
 import { nativeDesktop } from './nativeDesktop';
 
@@ -82,7 +100,12 @@ function BrandBootState() {
 function Bootstrap() {
   installWorkbenchLocaleCatalog();
   nativeDesktop();
-  void initializeAppearance();
+  const restored = signal(false);
+  void initializeAppearance().then(() => restored.set(true));
+  if (supportsAppIcon)
+    effect(() => {
+      if (restored()) void appIcons.follow(colorScheme());
+    });
   initializeComposerToolbar();
   initializeSidebarPreferences();
   const plugins = createPlugins();
@@ -110,7 +133,7 @@ function Bootstrap() {
             <BrandBootState />
           </If>
           <If when={plugins.runtime.updateError() !== null || plugins.runtime.ready()}>
-            <Text style={{ fontSize: 14, lineHeight: 20, color: C.secondary }}>
+            <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.secondary }}>
               {plugins.runtime.updateError() !== null
                 ? renderText(
                     errorText(
@@ -126,8 +149,7 @@ function Bootstrap() {
               accessibilityLabel={tr('Retry')}
               onPress={plugins.runtime.retryUpdates}
               style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
             >
               <Text style={{ color: C.accentText }}>{tr('Retry')}</Text>
             </Button>
@@ -141,7 +163,7 @@ mount(() => (
   <Window
     id="main"
     title="Maka"
-    titleBar={{ style: 'hidden', height: TITLE_BAR_HEIGHT }}
+    titleBar={{ style: 'hidden', height: windowTitleBarHeight }}
     minSize={WINDOW_MIN_SIZE}
     restoreBounds
     closeOnPress={false}

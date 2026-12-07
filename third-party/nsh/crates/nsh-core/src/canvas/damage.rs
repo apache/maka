@@ -59,6 +59,12 @@ const AA: f32 = 2.0;
 /// the baseline, in ems: more than any common glyph takes.
 const TEXT_EM: f32 = 1.5;
 
+/// How much more text's bounds take on every side, in ems, for a paint
+/// skipped outside an area ([`DamageScan::each_paint`]): the heuristic
+/// bounds ignore the baseline (`top` puts the glyphs below `y`, `bottom`
+/// above) and the font's actual glyphs.
+const TEXT_CULL_MARGIN_EM: f32 = 1.0;
+
 /// An axis-aligned box in view space; empty when `min > max`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Bounds {
@@ -412,7 +418,7 @@ impl DamageScan {
         value: impl Fn(u16) -> f32,
         changed: impl Fn(u16) -> bool,
     ) -> Damage {
-        self.scan(ops, value, changed, usize::MAX)
+        self.scan(ops, value, changed, usize::MAX, None)
     }
 
     /// Bounds of everything painted from `first` on, with the state and
@@ -425,16 +431,41 @@ impl DamageScan {
         first: usize,
         value: impl Fn(u16) -> f32,
     ) -> Damage {
-        self.scan(ops, value, |_| false, first)
+        self.scan(ops, value, |_| false, first, None)
     }
 
+    /// Calls `each` with the index and the view-space bounds of every
+    /// painting operation from `first` on (anti-aliasing included, edges on
+    /// whole points), with the state and current path established by the
+    /// preceding operations; `None` when what it paints can not be bounded
+    /// by its own shape: under a composite operation other than
+    /// `source-over` or a shadow color, an image at its natural size, empty
+    /// or not finite bounds. Paints that leave every pixel untouched (a
+    /// transparent color) are bounded as any other: a platform skipping a
+    /// paint outside an area then never depends on that judgment. Text
+    /// takes an em more on every side than for damage. Clips are ignored
+    /// (bounds are of the unclipped shapes).
+    pub(crate) fn each_paint(
+        &mut self,
+        ops: &[CanvasOp],
+        first: usize,
+        value: impl Fn(u16) -> f32,
+        mut each: impl FnMut(usize, Option<geo::Bounds<Points>>),
+    ) {
+        self.scan(ops, value, |_| false, first, Some(&mut each));
+    }
+
+    /// `each`: report each painting operation from `first` on
+    /// ([`Self::each_paint`]) instead of adding up an area.
     fn scan(
         &mut self,
         ops: &[CanvasOp],
         value: impl Fn(u16) -> f32,
         changed: impl Fn(u16) -> bool,
         first: usize,
+        mut each: Option<&mut dyn FnMut(usize, Option<geo::Bounds<Points>>)>,
     ) -> Damage {
+        let per_op = each.is_some();
         let n = |v: Num| v.get(&value);
         let dep = |v: &Num| matches!(*v, Num::Slot(s) if changed(s));
         let paint_dep = |p: &Paint| matches!(*p, Paint::Slot(s) if changed(s));
@@ -495,16 +526,16 @@ impl DamageScan {
                     None
                 }
                 CanvasOp::Fill(..) | CanvasOp::FillRect(_) | CanvasOp::FillText { .. }
-                    if state.fill_noop() =>
+                    if !per_op && state.fill_noop() =>
                 {
                     None
                 }
                 CanvasOp::Stroke(_) | CanvasOp::StrokeRect(_) | CanvasOp::StrokeText { .. }
-                    if state.stroke_noop() =>
+                    if !per_op && state.stroke_noop() =>
                 {
                     None
                 }
-                CanvasOp::DrawImage { .. } if state.alpha_noop() => None,
+                CanvasOp::DrawImage { .. } if !per_op && state.alpha_noop() => None,
                 CanvasOp::Fill(p, _) => {
                     let (bounds, d) = shape(p.as_deref(), &path, &state, &n, &path_dep);
                     (all || d || state.alpha_dep || state.fill_dep).then_some(bounds)
@@ -631,7 +662,12 @@ impl DamageScan {
                             state.stroke_dep || state.line_width_dep || state.dash_dep
                         };
                     d.then(|| {
-                        let b = text_bounds(&state, text, n(*x), n(*y), max_width.map(|m| m.0));
+                        // A paint skipped outside an area must not reach it
+                        // whatever the baseline and glyphs: an em more on
+                        // every side ([`DamageScan::each_paint`]).
+                        let margin = if per_op { TEXT_CULL_MARGIN_EM } else { 0.0 };
+                        let b =
+                            text_bounds(&state, text, n(*x), n(*y), max_width.map(|m| m.0), margin);
                         if fill {
                             b
                         } else {
@@ -645,6 +681,10 @@ impl DamageScan {
                         let [x, y, w, h] = dest.map(n);
                         if w.is_nan() || h.is_nan() {
                             // Its natural size: unknown here.
+                            if let Some(each) = each.as_mut() {
+                                each(index, None);
+                                continue;
+                            }
                             return Damage::All;
                         }
                         Some(rect(&state.ctm, [x, y, w, h]))
@@ -659,6 +699,14 @@ impl DamageScan {
             let Some(mut bounds) = painted else {
                 continue;
             };
+            if let Some(each) = each.as_mut() {
+                // Shadows fall by offsets in the view's points, whatever
+                // the transform: not bounded by the shape here.
+                let bounded =
+                    state.source_over && !state.shadow_on && bounds.finite() && !bounds.is_empty();
+                each(index, bounded.then(|| whole(bounds.inflate(AA))));
+                continue;
+            }
             if !state.source_over {
                 return Damage::All;
             }
@@ -829,7 +877,14 @@ fn rect(m: &Matrix, [x, y, w, h]: [f32; 4]) -> Bounds {
 }
 
 /// Generous bounds of `text` at (`x`, `y`).
-fn text_bounds(state: &State, text: &str, x: f32, y: f32, max_width: Option<f32>) -> Bounds {
+fn text_bounds(
+    state: &State,
+    text: &str,
+    x: f32,
+    y: f32,
+    max_width: Option<f32>,
+    margin_em: f32,
+) -> Bounds {
     let em = state.font_size;
     let mut w = text.chars().count() as f32 * em * TEXT_EM;
     if let Some(max) = max_width.filter(|m| *m >= 0.0) {
@@ -843,14 +898,15 @@ fn text_bounds(state: &State, text: &str, x: f32, y: f32, max_width: Option<f32>
         CanvasTextAlign::Start | CanvasTextAlign::End => (-w, w),
     };
     // Overhangs (italics, accents) past the advance.
-    let pad = em * 0.5;
+    let pad = em * (0.5 + margin_em);
+    let up_down = em * (TEXT_EM + margin_em);
     let mut b = Bounds::EMPTY;
     b.add_box(
         &state.ctm,
         x + left - pad,
-        y - em * TEXT_EM,
+        y - up_down,
         x + right + pad,
-        y + em * TEXT_EM,
+        y + up_down,
     );
     b
 }

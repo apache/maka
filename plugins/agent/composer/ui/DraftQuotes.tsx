@@ -18,19 +18,22 @@
  */
 
 import { effect, Scroll, signal, Text, View } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import type { ComposerSession } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
   IconButton,
-  quietFocusStyle,
+  PILL,
   quietHoverStyle,
   radius,
+  fontSizes,
+  fontWeights,
 } from '../../../../products/maka/workbench/app/ui';
 
 const quoteLabel = (quote: QuoteRef) => quote.label || quote.source?.sessionName || '';
@@ -181,7 +184,7 @@ function DraftQuoteItem(props: {
             }}
             style={{
               ...bodyTextStyle,
-              fontSize: 13,
+              fontSize: fontSizes.secondary,
               lineHeight: 18,
               padding: 0,
               color: C.text,
@@ -283,16 +286,16 @@ export function DraftQuotes(props: {
               style={{
                 height: 24,
                 paddingHorizontal: 8,
-                borderRadius: radius(6),
+                borderRadius: radius(PILL),
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 5,
               }}
-              hoverStyle={quietHoverStyle()}
-              focusStyle={quietFocusStyle()}
             >
               <Icon name="ask" size={12} color={C.accentText} />
-              <Text style={{ ...captionTextStyle, color: C.accentText, fontWeight: '500' }}>
+              <Text
+                style={{ ...captionTextStyle, color: C.accentText, fontWeight: fontWeights.medium }}
+              >
                 {tr('Ask beside')}
               </Text>
             </Button>

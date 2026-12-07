@@ -25,6 +25,7 @@ use maka_config::{
     ConfigurationStore,
     public_catalog::{PublicCatalogBody, PublicCatalogRecord, PublicCatalogSource},
 };
+use maka_host_runtime::application::host::StartupFailure;
 pub use maka_providers::catalog::{Catalog, Snapshot};
 use std::{
     collections::BTreeMap,
@@ -95,7 +96,7 @@ enum RefreshTask {
     Joined(Result<(), String>),
 }
 impl RuntimeCatalog {
-    pub async fn open(configuration: ConfigurationStore) -> Result<Self, String> {
+    pub async fn open(configuration: ConfigurationStore) -> Result<Self, StartupFailure> {
         Self::load(configuration, None).await
     }
 
@@ -104,13 +105,15 @@ impl RuntimeCatalog {
         configuration: ConfigurationStore,
         transport: Arc<dyn Transport>,
     ) -> Result<Self, String> {
-        Self::load(configuration, Some(transport)).await
+        Self::load(configuration, Some(transport))
+            .await
+            .map_err(|failure| failure.to_string())
     }
 
     async fn load(
         configuration: ConfigurationStore,
         transport: Option<Arc<dyn Transport>>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, StartupFailure> {
         let loaded = async {
             let sources = configuration
                 .public_catalog()
@@ -123,11 +126,14 @@ impl RuntimeCatalog {
         let snapshot = match loaded {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                configuration
+                let cleanup = configuration
                     .shutdown()
                     .await
-                    .map_err(|_| "public catalog cache cleanup failed")?;
-                return Err(error);
+                    .map_err(|error| error.to_string());
+                return Err(StartupFailure {
+                    cause: error,
+                    cleanup,
+                });
             }
         };
         let catalog = Arc::new(Catalog::new(snapshot));
@@ -287,6 +293,7 @@ impl Owner {
             .map_err(|_| "public catalog network configuration unavailable")?;
         let policy =
             maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+                .await
                 .map_err(|_| "public catalog network policy unavailable")?;
         let transport = match &self.transport {
             Some(transport) => transport.clone(),

@@ -338,45 +338,95 @@ Every handler takes one object. Destructure the event; that is safe, unlike prop
 
 ## Forms and the keyboard
 
-```tsx
-import type { InputRef } from "nsh";
-import { signal, Text, View } from "nsh";
-import { Button, Input } from "nsh/base";
+A field is the `ui` layer's `Field`: a visible label, the `Input`, and its help or error line under it. The label
+is also the input's `accessibilityLabel`; a placeholder is an example value, never the only label.
 
-export function SignIn(props: { onSubmit: (email: string, password: string) => void }) {
-  const email = signal("");
-  const password = signal("");
-  let passwordField: InputRef | undefined;
-  const submit = () => props.onSubmit(email(), password());
+```tsx
+// src/ui/Field.tsx
+import type { InputRef, ViewRef } from "nsh";
+import { signal, Text, View } from "nsh";
+import { Input } from "nsh/base";
+
+export function Field(props: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  error?: string | null; // shown once the app has checked the value
+  help?: string;
+  multiline?: boolean;
+  masked?: boolean;
+  keyboardType?: "default" | "decimal-pad" | "email-address" | "url";
+  returnKeyType?: "next" | "done";
+  onSubmit?: () => void;
+  ref?: (input: InputRef) => void;
+}) {
+  const line = signal<ViewRef>();
+  const message = () => props.error ?? props.help;
   return (
-    <View class="gap-3 p-4">
+    <View class="gap-1.5">
+      <Text class="text-sm font-medium text-foreground">{props.label}</Text>
       <Input
-        value={email()}
-        onChange={({ value }) => email.set(value)}
-        keyboardType="email-address"
-        autoCapitalize="none"
-        returnKeyType="next"
-        onSubmit={() => passwordField?.focus()}
-        class="rounded-(--radius) border border-input px-3 py-2 text-base"
+        ref={props.ref}
+        value={props.value}
+        onChange={({ value }) => props.onChange(value)}
+        onSubmit={() => props.onSubmit?.()}
+        accessibilityLabel={props.label}
+        accessibilityState={{ invalid: !!props.error }}
+        accessibilityDescribedBy={message() ? line() ?? null : null}
+        multiline={props.multiline}
+        masked={props.masked}
+        keyboardType={props.keyboardType}
+        returnKeyType={props.returnKeyType}
+        class={`rounded-(--radius) border px-3 py-1.5 text-sm text-foreground ${props.multiline ? "min-h-24" : "h-8"} ${
+          props.error ? "border-destructive" : "border-input focus-visible:border-ring"
+        }`}
       />
-      <Input
-        ref={passwordField}
-        value={password()}
-        onChange={({ value }) => password.set(value)}
-        masked
-        returnKeyType="done"
-        onSubmit={submit}
-        class="rounded-(--radius) border border-input px-3 py-2 text-base"
-      />
-      <Button onPress={submit} disabled={!email()} class="rounded-(--radius) bg-primary px-4 py-2 active:bg-primary/90">
-        <Text class="text-primary-foreground">Sign in</Text>
-      </Button>
+      <If when={message()}>
+        <Text ref={line} class={`text-xs ${props.error ? "text-destructive" : "text-muted-foreground"}`}>{message()}</Text>
+      </If>
     </View>
   );
 }
 ```
 
-- `Input` is from `nsh/base`. It is controlled with `value`, uncontrolled with `defaultValue`.
+```tsx
+// A feature: sign in with the ui Field and Button.
+export function SignIn(props: { onSubmit: (email: string, password: string) => void }) {
+  const email = signal("");
+  const password = signal("");
+  const tried = signal(false);
+  let passwordField: InputRef | undefined;
+  const emailError = () => (tried() && !email().includes("@") ? "Enter an email address, like name@example.com." : null);
+  const submit = () => {
+    tried.set(true);
+    if (emailError()) return;
+    props.onSubmit(email(), password());
+  };
+  return (
+    <View class="gap-3 p-4">
+      <Field label="Email" value={email()} onChange={email.set} error={emailError()} keyboardType="email-address"
+        returnKeyType="next" onSubmit={() => passwordField?.focus()} />
+      <Field label="Password" value={password()} onChange={password.set} masked returnKeyType="done"
+        onSubmit={submit} ref={(input) => (passwordField = input)} />
+      <Button variant="primary" onPress={submit}>Sign in</Button>
+    </View>
+  );
+}
+```
+
+- `Input` is from `nsh/base`; features use the `ui` `Field`. It is controlled with `value`, uncontrolled with `defaultValue`.
+- **Label:** visible above the field, and the same text as its `accessibilityLabel`. Not a placeholder alone, not a
+  label to its left in a narrow column.
+- **Validation:** check on submit (and again as the user fixes the value), not on every key before the first submit.
+  An error names the fix ("Enter an amount greater than 0"), sits under its field in `text-destructive`, marks the
+  field `accessibilityState={{ invalid: true }}` and is its `accessibilityDescribedBy`. Leave the submit button enabled
+  so pressing it explains what is wrong; disable it only while the request runs. After a failed submit, `focus()` the
+  first invalid field.
+- **Kinds:** `masked` for passwords (with `autoComplete="current-password"` or `"new-password"`); `multiline` for a
+  note or a body (return inserts a line break, `min-h-*` gives it room); `keyboardType="decimal-pad"` for amounts,
+  `"email-address"` and `"url"` for those. A number with steps is `NumberInput`, a date `DatePicker`, a code
+  `OtpInput`.
+- **Return:** `returnKeyType="next"` and `onSubmit` focusing the next field; the last field submits the form.
 - `submitBehavior`: `"blurAndSubmit"` (single line default), `"submit"`, `"newline"` (multiline default).
 - During CJK composition, `onChange` also reports the text being composed on iOS, Android, macOS and the web. To act only on committed text, track `onCompositionChange`.
 - Inputs inside `Scroll` stay above the keyboard automatically. Outside one, use `keyboardFrame()` from `nsh`.
@@ -439,25 +489,94 @@ export function App() {
 
 ## Overlays
 
-```tsx
-import { signal, Text, View } from "nsh";
-import { Button, Dialog } from "nsh/base";
+Pick by the decision. Confirming a consequential action (delete, discard) is `AlertDialog.show`: no component of
+your own, the platform's alert, a role `"destructive"` action named with its verb. A short form (rename, add, edit
+details) is the `ui` layer's `Dialog`. Longer work is a page or a window, not a tall dialog.
 
-export function Confirm() {
-  const open = signal(false);
+```tsx
+// src/ui/Dialog.tsx: a titled dialog with a footer of actions.
+import type { JSX } from "nsh";
+import { platform, Text, View } from "nsh";
+import { Dialog as BaseDialog } from "nsh/base";
+
+export function Dialog(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  description?: string;
+  children: JSX.Element;
+  footer: JSX.Element; // the ui Buttons: Cancel, then the primary action
+}) {
   return (
-    <View>
-      <Button onPress={() => open.set(true)}>
-        <Text>Open</Text>
-      </Button>
-      <Dialog open={open()} onOpenChange={(e) => open.set(e.open)} class="m-auto rounded-(--radius) bg-popover p-4" backdropClass="bg-black/50">
-        <Text class="text-popover-foreground">Hello</Text>
-      </Dialog>
-    </View>
+    <BaseDialog
+      open={props.open}
+      onOpenChange={(e) => props.onOpenChange(e.open)}
+      accessibilityLabel={props.title}
+      accessibilityDescription={props.description}
+      animation="fade"
+      // The desktops do not dim the window behind a dialog: its border and shadow set it apart. Phones dim.
+      backdropClass={platform.desktop ? "bg-transparent" : "bg-black/40"}
+      class="m-auto w-[420px] max-w-full gap-4 rounded-(--radius) border border-border bg-popover p-5 shadow-lg"
+    >
+      <View class="gap-1.5">
+        <Text role="header" class="text-base font-semibold text-popover-foreground">{props.title}</Text>
+        <If when={props.description}>
+          <Text class="text-sm text-muted-foreground">{props.description}</Text>
+        </If>
+      </View>
+      {props.children}
+      <View class="flex-row justify-end gap-2">{props.footer}</View>
+    </BaseDialog>
   );
 }
 ```
 
+```tsx
+// A feature: rename in a form dialog, delete through an alert.
+function RenameDialog(props: { open: boolean; onOpenChange: (open: boolean) => void; name: string; onRename: (name: string) => void }) {
+  const name = signal(props.name);
+  const tried = signal(false);
+  const error = () => (tried() && !name().trim() ? "Enter a name." : null);
+  const save = () => {
+    tried.set(true);
+    if (error()) return;
+    props.onRename(name().trim());
+    props.onOpenChange(false);
+  };
+  return (
+    <Dialog open={props.open} onOpenChange={props.onOpenChange} title="Rename note"
+      footer={<>
+        <Button variant="secondary" onPress={() => props.onOpenChange(false)}>Cancel</Button>
+        <Button variant="primary" onPress={save}>Rename</Button>
+      </>}>
+      <Field label="Name" value={name()} onChange={name.set} error={error()} returnKeyType="done" onSubmit={save} />
+    </Dialog>
+  );
+}
+
+async function confirmDelete(title: string) {
+  const { action } = await AlertDialog.show({
+    title: `Delete “${title}”?`,
+    description: "This can't be undone.",
+    actions: [{ id: "cancel", label: "Cancel", role: "cancel" }, { id: "delete", label: "Delete", role: "destructive" }],
+  });
+  return action === "delete";
+}
+```
+
+- **Focus:** an opening dialog focuses its first control, and closing returns focus to the trigger. Do not add
+  `autoFocus` or a `focus()` effect for that. `autoFocus={false}` on the dialog leaves its controls unfocused until
+  Tab: for a confirmation that content the user does not control can open (a page's script asking to open a link).
+- **Closing:** Escape, the backdrop and a phone's back or swipe close it and call `onOpenChange`; keep `open` in sync
+  there. Cancel closes it the same way. Return in the last field submits (`onSubmit`). To ask before discarding edits,
+  set the `closeOn*` flags to `false` and handle `onCancel`.
+- **Backdrop:** none on the desktops (`bg-transparent` keeps presses outside closing it); a dim on phones.
+- **Footer:** Cancel first, the primary action last and named with its verb (`Rename`, `Add expense`, not `OK`). A
+  destructive confirmation is an `AlertDialog`, not a red button in an app dialog.
+- **Name:** `accessibilityLabel` is the title, `accessibilityDescription` the message; `role="alertdialog"` only for
+  a dialog that asks to confirm something.
+- Tests: `app.onDialog((dialog) => "Delete")` answers an `AlertDialog` with the label of the button to press; an app
+  `Dialog` is driven like any view (`app.type("label:Name", ..)`, `app.press("role:button[Rename]")`).
 - Each has focus, keyboard, dismissal and accessibility. Do not rebuild them from `View` and `Overlay`.
 - `Dialog` keeps closing if the user closes it, whatever `open` says: keep `open` in sync in `onOpenChange`.
 - `closeOnEscape`, `closeOnBackdropPress`, `closeOnSwipe`, `closeOnPressOutside` decide dismissal up front.

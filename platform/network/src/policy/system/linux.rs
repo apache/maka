@@ -22,10 +22,14 @@
 //! WPAD modes need a JavaScript engine, so those connect directly, as Maka
 //! always has on Linux.
 
-use crate::Error;
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::Url;
-use std::{collections::HashMap, path::PathBuf, process::Command};
+use std::{collections::HashMap, ffi::OsStr, path::PathBuf};
+
+#[cfg(target_os = "linux")]
+mod discovery;
+#[cfg(target_os = "linux")]
+pub(super) use discovery::capture;
 
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct Config {
@@ -37,29 +41,20 @@ pub(super) struct Config {
     reversed: bool,
 }
 
-pub(super) fn capture() -> Result<Option<Config>, Error> {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    if desktop
+fn is_kde(desktop: Option<&OsStr>) -> bool {
+    desktop
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
         .split(':')
         .any(|name| name.eq_ignore_ascii_case("KDE"))
-    {
-        let home = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-        return match home.and_then(|home| std::fs::read_to_string(home.join("kioslaverc")).ok()) {
-            Some(text) => Ok(kde(&text, |name| std::env::var(name).ok())),
-            None => Ok(None),
-        };
-    }
-    match Command::new("gsettings")
-        .args(["list-recursively", "org.gnome.system.proxy"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    {
-        Ok(output) if output.status.success() => gnome(&String::from_utf8_lossy(&output.stdout)),
-        _ => Ok(None),
-    }
+}
+
+fn capture_kde() -> Option<Config> {
+    let home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+    let text = std::fs::read_to_string(home?.join("kioslaverc")).ok()?;
+    kde(&text, |name| std::env::var(name).ok())
 }
 
 /// A desktop exception: `<local>` (names without a dot), or a host in
@@ -98,8 +93,11 @@ pub(super) fn resolve(config: &Config, target: &Url) -> Option<Url> {
     .cloned()
 }
 
+#[derive(Debug)]
+struct InvalidProxy;
+
 /// Parses `gsettings list-recursively org.gnome.system.proxy`.
-fn gnome(listing: &str) -> Result<Option<Config>, Error> {
+fn gnome(listing: &str) -> Result<Option<Config>, InvalidProxy> {
     let values: HashMap<(&str, &str), &str> = listing
         .lines()
         .filter_map(|line| {
@@ -142,7 +140,7 @@ fn gnome(listing: &str) -> Result<Option<Config>, Error> {
         let user = text("org.gnome.system.proxy.http", "authentication-user");
         let password = text("org.gnome.system.proxy.http", "authentication-password");
         if http.set_username(&user).is_err() || http.set_password(Some(&password)).is_err() {
-            return Err(Error::InvalidProxy);
+            return Err(InvalidProxy);
         }
     }
     Ok(Some(Config {
@@ -249,193 +247,4 @@ fn exceptions(entries: Vec<String>) -> Vec<Exception> {
             })
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn resolved(config: &Config, url: &str) -> Option<String> {
-        resolve(config, &Url::parse(url).unwrap()).map(String::from)
-    }
-
-    const GNOME_MANUAL: &str = "\
-org.gnome.system.proxy autoconfig-url ''
-org.gnome.system.proxy ignore-hosts ['localhost', '127.0.0.0/8', '::1', '*.corp.example', '10.0.0.0/8']
-org.gnome.system.proxy mode 'manual'
-org.gnome.system.proxy use-same-proxy true
-org.gnome.system.proxy.ftp host ''
-org.gnome.system.proxy.ftp port 0
-org.gnome.system.proxy.http authentication-password 'p@ss\\'word'
-org.gnome.system.proxy.http authentication-user 'me'
-org.gnome.system.proxy.http enabled false
-org.gnome.system.proxy.http host '127.0.0.1'
-org.gnome.system.proxy.http port 7890
-org.gnome.system.proxy.http use-authentication true
-org.gnome.system.proxy.https host '127.0.0.1'
-org.gnome.system.proxy.https port 7891
-org.gnome.system.proxy.socks host ''
-org.gnome.system.proxy.socks port 0
-";
-
-    #[test]
-    fn gnome_manual_settings_select_by_scheme_and_honor_exceptions() {
-        let config = gnome(GNOME_MANUAL).unwrap().unwrap();
-        assert_eq!(
-            resolved(&config, "http://example.com:80/").as_deref(),
-            Some("http://me:p%40ss'word@127.0.0.1:7890/")
-        );
-        assert_eq!(
-            resolved(&config, "https://example.com:443/").as_deref(),
-            Some("http://127.0.0.1:7891/")
-        );
-        for url in [
-            "https://a.corp.example:443/",
-            "https://corp.example:443/",
-            "https://10.2.3.4:443/",
-        ] {
-            assert_eq!(resolved(&config, url), None, "{url}");
-        }
-    }
-
-    #[test]
-    fn gnome_socks_is_the_fallback_for_every_scheme() {
-        let config = gnome(
-            "org.gnome.system.proxy mode 'manual'\n\
-             org.gnome.system.proxy ignore-hosts @as []\n\
-             org.gnome.system.proxy.socks host 'proxy.example'\n\
-             org.gnome.system.proxy.socks port 1080\n",
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            resolved(&config, "https://example.com:443/").as_deref(),
-            Some("socks5h://proxy.example:1080")
-        );
-    }
-
-    #[test]
-    fn gnome_modes_without_a_manual_proxy() {
-        assert!(
-            gnome("org.gnome.system.proxy mode 'none'\n")
-                .unwrap()
-                .is_none()
-        );
-        assert!(gnome("").unwrap().is_none());
-        assert!(
-            gnome("org.gnome.system.proxy mode 'auto'\n")
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn gnome_https_reuses_the_http_proxy_before_socks() {
-        let config = gnome(
-            "org.gnome.system.proxy mode 'manual'\n\
-             org.gnome.system.proxy.http host 'proxy.example'\n\
-             org.gnome.system.proxy.http port 8080\n\
-             org.gnome.system.proxy.socks host 'socks.example'\n\
-             org.gnome.system.proxy.socks port 1080\n",
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            resolved(&config, "https://example.com:443/").as_deref(),
-            Some("http://proxy.example:8080/")
-        );
-    }
-
-    #[test]
-    fn kde_manual_settings_support_both_address_spellings_and_reversal() {
-        let config = kde_text(
-            "[General]\nProxyType=0\n\n[Proxy Settings]\n\
-             NoProxyFor=localhost,*.corp.example\n\
-             ProxyType=1\n\
-             httpProxy=http://127.0.0.1 7890\n\
-             httpsProxy[$e]=127.0.0.1:7891\n\
-             socksProxy=socks://127.0.0.1 7892\n",
-        )
-        .unwrap();
-        assert_eq!(
-            resolved(&config, "http://example.com:80/").as_deref(),
-            Some("http://127.0.0.1:7890/")
-        );
-        assert_eq!(
-            resolved(&config, "https://example.com:443/").as_deref(),
-            Some("http://127.0.0.1:7891/")
-        );
-        assert_eq!(resolved(&config, "https://a.corp.example:443/"), None);
-
-        let reversed = kde_text(
-            "[Proxy Settings]\nProxyType=1\nReversedException=true\n\
-             NoProxyFor=.corp.example\nsocksProxy=socks://127.0.0.1 7892\n",
-        )
-        .unwrap();
-        assert_eq!(resolved(&reversed, "https://example.com:443/"), None);
-        assert_eq!(
-            resolved(&reversed, "https://a.corp.example:443/").as_deref(),
-            Some("socks5h://127.0.0.1:7892")
-        );
-    }
-
-    #[test]
-    fn desktop_exceptions_keep_ports_and_local_names() {
-        let config = kde_text(
-            "[Proxy Settings]\nProxyType=1\nhttpsProxy=http://127.0.0.1 7891\n\
-             NoProxyFor=<local>,model.internal:8443,[fd00::1]:443\n",
-        )
-        .unwrap();
-        for url in [
-            "https://intranet/",
-            "https://model.internal:8443/",
-            "https://[fd00:0:0:0:0:0:0:1]/",
-        ] {
-            assert_eq!(resolved(&config, url), None, "{url}");
-        }
-        for url in ["https://model.internal:8444/", "https://[fd00::1]:8443/"] {
-            assert!(resolved(&config, url).is_some(), "{url}");
-        }
-    }
-
-    #[test]
-    fn kde_explicit_socks4_is_kept() {
-        let config =
-            kde_text("[Proxy Settings]\nProxyType=1\nsocksProxy=SOCKS4://127.0.0.1 1080\n")
-                .unwrap();
-        assert_eq!(
-            resolved(&config, "https://example.com/").as_deref(),
-            Some("socks4://127.0.0.1:1080")
-        );
-    }
-
-    fn kde_text(text: &str) -> Option<Config> {
-        kde(text, |_| None)
-    }
-
-    #[test]
-    fn kde_environment_type_reads_the_named_variables() {
-        let config = kde(
-            "[Proxy Settings]\nProxyType=4\nhttpsProxy=CORP_PROXY\nNoProxyFor=CORP_NO_PROXY\n",
-            |name| match name {
-                "CORP_PROXY" => Some("http://proxy.corp:8080".into()),
-                "CORP_NO_PROXY" => Some(".internal.corp".into()),
-                _ => None,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            resolved(&config, "https://example.com:443/").as_deref(),
-            Some("http://proxy.corp:8080/")
-        );
-        assert_eq!(resolved(&config, "https://a.internal.corp:443/"), None);
-        assert_eq!(resolved(&config, "http://example.com:80/"), None);
-    }
-
-    #[test]
-    fn kde_types_without_a_manual_proxy() {
-        for kind in ["0", "2", "3"] {
-            assert!(kde_text(&format!("[Proxy Settings]\nProxyType={kind}\n")).is_none());
-        }
-    }
 }

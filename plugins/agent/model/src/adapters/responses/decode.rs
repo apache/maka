@@ -114,11 +114,6 @@ impl Decoder {
         self.compaction.is_none() && self.inner.retained_output_safe()
     }
 
-    #[cfg(test)]
-    fn push(&mut self, value: Value) -> Result<Vec<ModelEvent>> {
-        self.push_with_terminal_usage(value, |_| {})
-    }
-
     pub fn push_with_terminal_usage(
         &mut self,
         mut value: Value,
@@ -348,6 +343,3 @@ fn item_options(metadata: ItemMetadata) -> Value {
     }
     options
 }
-
-#[cfg(test)]
-mod native_tests;

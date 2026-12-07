@@ -218,7 +218,7 @@ accent. The app's focus styles still apply on top.
 | `Switch` | `[✓]` on, `[ ]` off, as a checkbox |
 | `Slider` | a row of `─`, filled with `━` up to the value, a `●` per thumb |
 | `Progress` | a heavy line `━` in the indicator's color, then a light `─` in the line color |
-| `Select`, `Combobox`, `DatePicker` | the value (a `Select`'s `placeholder` while none is chosen, or the app's `trigger`) with `▾` near the right end of its band, a blank Cell after it as before the text, and `×` before it while there is a value to clear, muted, in the accent while focused or open; the list opens under it. An app's own `trigger` leaves the band's last three Cells free for them (six with `×`) |
+| `Select`, `Combobox`, `DatePicker` | the value (a `Select`'s `placeholder` while none is chosen, or the app's `trigger`) with `▾` near the right end of its band, a blank Cell after it as before the text, and `×` before it while there is a value to clear, muted, in the accent while focused or open; the list opens under it. A `Select`'s trigger is as wide as the select, so a width given to it reaches the app's band; an app's own `trigger` leaves the band's last three Cells free for the marks (six with `×`) |
 | `Tabs` | the tabs in a row, the selected one bold |
 | `Calendar`, `DatePicker` | `cal`'s month: the days' numbers right-aligned in columns, today bold, the selected days banded; the months and the years to pick centered in the month's width |
 | `OtpInput` | the cells in a row, the terminal's cursor in the middle of the cell that takes the next digit; an empty cell shows `·`, muted, a masked digit `●`; a cell with a border and no fill is a framed box (`┌───┐`), its digit in the middle, the next cell's line in the accent |
@@ -330,6 +330,19 @@ own and runs in CI. The steps press, type and scroll with the terminal's input; 
 the viewport in points (390 × 844 by default), rounded up to whole Cells. `app.screenshot("cells.json")` returns the
 screen as UTF-8 JSON, one entry per Cell with its symbol, colors and modifiers, so a test can compare renders exactly
 ([Testing](./testing-and-trace.md#on-a-real-platform)).
+
+## Packaging
+
+```sh
+nsh package my-app --target tui
+```
+
+makes a terminal app for this machine's OS and processor: `.nsh/out/<Name>/` with the executable (the app's name in
+lower case, `<name>.exe` on Windows) and the bundle, assets and `app.json` in `nsh/` beside it, and the same as
+`<Name>.tar.gz` to ship. The executable is the terminal host: an app with Rust crates (`nsh.json` `"rust"` or
+`"root"`) gets its own, built optimized with them, as `nsh run --target tui` runs it; a TSX app gets the prebuilt
+one. It runs the bundle next to it (a symlink to it, say in `~/.local/bin`, still finds it) and leaves the command line
+to the app; `nsh.json` `tui.pointsPerCell` and `"dataDir"` apply. Build it on each OS and processor you ship for.
 
 ## Running a bundle
 

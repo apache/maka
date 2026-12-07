@@ -16,13 +16,13 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-use super::{Command, Module, Result, failed, json};
+use super::{Command, Module, Result, failed};
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 use tokio::sync::oneshot;
 
 pub(super) enum Target {
-    Path(Vec<String>),
+    Path { path: Vec<String>, optional: bool },
     Captured { callback: u64, method: String },
 }
 
@@ -87,15 +87,6 @@ impl Captured {
         }
         let module = &self.0.module;
         module.ready().await?;
-        let size = json::encoded_size(&(method, &args), usize::MAX).map_err(failed)?;
-        let bytes = module
-            .0
-            .vm
-            .0
-            .bytes
-            .clone()
-            .try_acquire_many_owned(super::input_charge(size)?)
-            .map_err(|_| failed("VM input budget exhausted"))?;
         let (reply, result) = oneshot::channel();
         module
             .0
@@ -110,8 +101,8 @@ impl Captured {
                 },
                 args,
                 context,
+                timeout: None,
                 reply,
-                bytes,
             })
             .map_err(|_| module.0.vm.0.health.error())?;
         result.await.map_err(|_| module.0.vm.0.health.error())?
@@ -130,15 +121,6 @@ impl Module {
         {
             return Err(failed("invalid worker callback registration"));
         }
-        let size = json::encoded_size(&(&namespace, &methods), usize::MAX).map_err(failed)?;
-        let bytes = self
-            .0
-            .vm
-            .0
-            .bytes
-            .clone()
-            .try_acquire_many_owned(super::input_charge(size)?)
-            .map_err(|_| failed("VM input budget exhausted"))?;
         let (reply, result) = oneshot::channel();
         self.0
             .vm
@@ -149,7 +131,6 @@ impl Module {
                 namespace,
                 methods,
                 reply,
-                bytes,
             })
             .map_err(|_| self.0.vm.0.health.error())?;
         result.await.map_err(|_| self.0.vm.0.health.error())?

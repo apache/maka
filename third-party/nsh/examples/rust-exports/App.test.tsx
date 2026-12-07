@@ -7,6 +7,8 @@ test("the module returns values at once and promises", async () => {
   expect(app.shows("Formatted at once: $1,234.50")).toBe(true);
   await app.press("Copy statement");
   await app.waitFor("Copied 32 characters");
+  // Rust counted the copy; the accessor TSX holds updated the line.
+  await app.waitFor("Copies so far: 1");
   await app.press("Fetch rate");
   await app.waitFor("Rate: 5%");
 });

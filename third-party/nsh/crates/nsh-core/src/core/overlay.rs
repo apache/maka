@@ -16,11 +16,12 @@
 //! offsets of the commit). The core also routes what dismissing
 //! takes: presses outside (`onPressOutside`: the overlays watching them,
 //! their anchors and root views listen to touches while they are shown)
-//! and Escape / the back button (`onCancel`, to the top overlay listening:
-//! a binding of the root's table and the root's back listener while one
-//! is shown). Closing is the app's (`nsh-base`'s components). A shown
-//! overlay's content goes in the Tab order where the app put it, after the
-//! view before it there ([`Core::order_overlays_for_tab`],
+//! and Escape / the back button (`onCancel`, to the top overlay listening
+//! that no dialog is shown above: a binding of the root's table and the
+//! root's back listener while one is shown; a dialog above takes them).
+//! Closing is the app's (`nsh-base`'s components). A shown overlay's
+//! content goes in the Tab order where the app put it, after the view
+//! before it there ([`Core::order_overlays_for_tab`],
 //! [`crate::ViewProps::tab_after`]), not after its root view's children.
 //!
 //! A hint overlay ([`OverlayConfig::hint`]) is shown by the core: its
@@ -33,8 +34,8 @@
 //! after it left one whose hint it showed, or while one it showed is still
 //! in the view, shows it at once ([`Core::hint_skips_delay`],
 //! `gpui-base`'s `TooltipDefaults` grace period, Radix's
-//! `skipDelayDuration`); a press on an anchor or Escape ends the period,
-//! and the focus starts none. In every idiom the focus the keyboard moved
+//! `skipDelayDuration`); a press on an anchor ends the period, and the
+//! focus starts none. In every idiom the focus the keyboard moved
 //! shows it too, as WAI-ARIA's tooltips: the focus that Tab, an arrow, a
 //! shortcut or the app's `focus()` after a key brought to its anchor (or
 //! into it, outside an overlay, the nearest hint's) shows it at once until
@@ -43,9 +44,9 @@
 //! A press, a tap or a click that brings the focus leaves the hint to the
 //! pointer, as Radix's tooltips do: the press hid it, and it shows again
 //! when the pointer comes back and rests, so nothing stays up once the
-//! pointer left. Escape hides a hint that is shown
-//! ([`Core::overlay_escape`]). The overlay hears what it asks for (`Show`,
-//! `Dismiss`, with the [`HintReason`]), so a component owning it
+//! pointer left. A hint binds no key, as the desktops' tooltips take none:
+//! Escape does with one shown what it does without it. The overlay hears
+//! what it asks for (`Show`, `Dismiss`, with the [`HintReason`]), so a component owning it
 //! (`nsh-base`'s `Tooltip`) can decide instead ([`OverlayConfig::open`]). An element's `tooltip` is a
 //! hint overlay the core makes inside the element ([`Core::set_tooltip`]).
 
@@ -77,6 +78,39 @@ pub(super) mod watch {
     pub(in crate::core) const PRESS: u8 = 1;
     /// The pointer coming and going and touches, for a hint.
     pub(in crate::core) const HINT: u8 = 2;
+    /// A root view an overlay watching presses is shown in: its platform
+    /// view is told `onPressOutside`, so a secondary click outside the
+    /// overlay only closes it ([`crate::input::ContextMenuTarget::Dismiss`]).
+    pub(in crate::core) const HOST: u8 = 4;
+}
+
+/// How far from its anchor an overlay whose platform places it may go, for
+/// the core: nowhere near, so the core places it on its side as if nothing
+/// were in the way and the platform keeps it on screen.
+const PLACED_BY_PLATFORM_REACH: f32 = 1.0e6;
+
+/// The room a root view's anchored overlays are shown in beyond it
+/// ([`Core::set_root_overlay_area`], [`Core::set_root_overlay_room`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum OverlayRoom {
+    /// Placed and flipped within this area, in the root view's coordinates.
+    Area(Bounds<Points>),
+    /// Laid out in this size and placed by the platform, which says where
+    /// it went ([`Core::set_overlay_placed`]).
+    PlacedByPlatform(Size<Points>),
+}
+
+/// Where the platform placed an overlay ([`Core::set_overlay_placed`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PlatformPlaced {
+    /// The anchor it was placed against, in its root view's coordinates.
+    anchor: Bounds<Points>,
+    /// Its size then.
+    size: Size<Points>,
+    /// Its origin in its root view's coordinates.
+    origin: Point<Points>,
+    /// The side of the anchor it went on.
+    placement: Placement,
 }
 
 /// The gap between an element and its `tooltip`, and the distance the
@@ -116,12 +150,38 @@ pub(super) struct OverlayState {
     pub(super) wrapper: LayoutId,
     /// The root view its native view is in, while it is shown.
     pub(super) host: Option<NodeId>,
+    /// Its logical ancestors are in the view, whether or not a hint's
+    /// `open` state shows it yet.
+    pub(super) in_view: bool,
     /// Where it was placed last, as `onPosition` reported it.
     pub(super) placed: Option<(Placed, Bounds<Points>)>,
     pub(super) native_anchor: Option<crate::overlay::PlacedAnchor>,
+    /// The platform shows it beyond its root view
+    /// ([`crate::ViewProps::beyond_root`]): it is anchored and placed in the
+    /// area the platform gave that root view ([`Core::set_root_overlay_area`]).
+    pub(super) beyond_root: bool,
+    /// Where the platform placed it, when it places its root view's
+    /// overlays itself ([`Core::set_overlay_placed`]): taken while its
+    /// anchor and size are those it was placed for.
+    pub(super) platform_placed: Option<PlatformPlaced>,
+    /// The room the platform that places it had for it beside the anchor
+    /// it was placed against, when that was less than its size (a list
+    /// taller than the screen beside its trigger): laid out in it, and
+    /// told it, while that anchor holds ([`Core::set_overlay_placed`]).
+    pub(super) platform_room: Option<(Bounds<Points>, Size<Points>)>,
     /// The view it follows in the Tab order while it is shown
     /// ([`crate::ViewProps::tab_after`], [`Core::order_overlays_for_tab`]).
     pub(super) tab_after: Option<NodeId>,
+    /// Internal (`OverlayProp::Trigger`): when `Some(node)`, only `node`
+    /// (or nothing when `Some(None)`) counts as inside alongside the overlay
+    /// for `onPressOutside`, instead of the placement anchor.
+    pub(super) trigger: Option<Option<NodeId>>,
+    /// Internal (`OverlayProp::StaysOpen`): a press outside leaves it
+    /// open, so a secondary click outside it is not only its.
+    pub(super) stays_open: bool,
+    /// Its `margin` was set: it keeps that from the edges, else the app's
+    /// overlay margin ([`Core::set_snap_to_window_margin`]).
+    pub(super) margin_set: bool,
     /// A hint: the pointer rested on its anchor, and has not left or
     /// pressed it since.
     pub(super) hinted: bool,
@@ -130,8 +190,8 @@ pub(super) struct OverlayState {
     /// A hint: the focus is on its anchor, whatever brought it there.
     pub(super) focus_on: bool,
     /// A hint: the focus on its anchor shows it, the keyboard having
-    /// brought it there (`Core::focus_by_keyboard`), and no Escape or
-    /// press hid it since.
+    /// brought it there (`Core::focus_by_keyboard`), and no press hid it
+    /// since.
     pub(super) focus_shown: bool,
     /// A hint on a link of a text (a span, which has no frame of its own):
     /// where the pointer came over it, in its root view's coordinates,
@@ -168,11 +228,12 @@ pub(super) struct Overlays {
     /// them (their anchors and root views), checked by id (keys are
     /// reused).
     pub(super) watched: Vec<(Key, NodeId)>,
-    /// A shown overlay listens to `onCancel`: Escape is bound and the back
+    /// The root views overlays watching presses are shown in.
+    pub(super) hosts: Vec<(Key, NodeId)>,
+    /// A shown overlay listens to `onCancel` and no dialog is shown above
+    /// its root view ([`Core::under_dialog`]): Escape is bound and the back
     /// button listened to.
     pub(super) cancel: bool,
-    /// A hint is shown: Escape is bound (it hides it).
-    pub(super) hint_escape: bool,
     /// The keyboard focus is inside the top overlay listening to
     /// `onCancel`, on a view whose `captureKeys` (or an enabled
     /// ancestor's within that overlay) takes Escape: the key is the
@@ -183,10 +244,26 @@ pub(super) struct Overlays {
     pub(super) hinting: Vec<(Key, NodeId)>,
     /// When the hints' grace period started: the pointer left an anchor
     /// whose hint it showed, in the view. `None`: none runs (a press on an
-    /// anchor or Escape ended it).
+    /// anchor ended it).
     pub(super) grace_from: Option<crate::time::Instant>,
     /// The elements with a `tooltip`, by id: the nodes made for it.
     pub(super) tooltips: FxHashMap<NodeId, CoreTooltip>,
+    /// What the overlays' hosts and in-view states are built from changed:
+    /// they are worked out once, for every overlay, before the commit goes out.
+    pub(super) hosts_dirty: bool,
+    /// What the watched and hinting lists are built from changed.
+    pub(super) listeners_dirty: bool,
+    /// How many overlays are shown (their host is some). Hidden hints,
+    /// numerous in a document, are not walked to be placed.
+    pub(super) shown: usize,
+    /// Overlays whose parent's view was made or given up: their hosts are
+    /// worked out again, theirs alone, unless [`Self::hosts_dirty`] has
+    /// every overlay's worked out. A scroll making rows with a hint each
+    /// does not look at every hint of the document.
+    pub(super) queued: Vec<Key>,
+    /// The overlays in the view (`in_view`), in no order: what their
+    /// listeners are built from (a shown overlay is in the view).
+    pub(super) near: Vec<Key>,
 }
 
 impl<M: TextEngine> Core<M> {
@@ -211,9 +288,16 @@ impl<M: TextEngine> Core<M> {
                 config: OverlayConfig::default(),
                 wrapper,
                 host: None,
+                in_view: false,
                 placed: None,
                 native_anchor: None,
+                beyond_root: false,
+                platform_placed: None,
+                platform_room: None,
                 tab_after: None,
+                trigger: None,
+                stays_open: false,
+                margin_set: false,
                 hinted: false,
                 waiting: None,
                 focus_on: false,
@@ -226,6 +310,22 @@ impl<M: TextEngine> Core<M> {
             }));
         }
         self.overlays.push(key);
+        self.dirty_overlays();
+    }
+
+    /// What the overlays' hosts are built from changed. The next commit's
+    /// one sync pass looks at every overlay again; marking it is O(1) even
+    /// while a large subtree is inserted or moved node by node.
+    pub(super) fn dirty_overlays(&mut self) {
+        self.overlay_state.hosts_dirty = true;
+        self.overlay_state.listeners_dirty = true;
+    }
+
+    /// What the overlay listener lists are built from changed without one
+    /// overlay's own state necessarily changing (an anchor was created or
+    /// went away, the platform idiom did).
+    pub(super) fn dirty_overlay_listeners(&mut self) {
+        self.overlay_state.listeners_dirty = true;
     }
 
     /// The views whose `position: fixed` changed become overlays (laid out
@@ -290,6 +390,7 @@ impl<M: TextEngine> Core<M> {
         self.nodes[key as usize].base_layout = Some(Box::new(style));
         self.roots.push(key);
         self.overlay_made(key, layout);
+        self.dirty_overlays();
         self.sync_layout_style(key);
         self.uncull_subtree(key);
     }
@@ -297,6 +398,7 @@ impl<M: TextEngine> Core<M> {
     /// Overlay `key`, a view `position: fixed` made one, is a view again:
     /// out of its root view, laid out in its parent.
     fn unfix_view(&mut self, key: Key) {
+        self.dirty_overlays();
         self.set_native_overlay_anchor(key, None);
         let (id, created) = (
             self.nodes[key as usize].id,
@@ -316,7 +418,7 @@ impl<M: TextEngine> Core<M> {
             .expect("a view has a layout");
         if let Some((_, wrapper)) = state {
             self.layout.remove_child(wrapper, layout);
-            self.overlay_released(key, wrapper);
+            self.overlay_released(key, wrapper, state.is_some_and(|(host, _)| host.is_some()));
         }
         self.roots.retain(|&k| k != key);
         let node = &mut self.nodes[key as usize];
@@ -333,8 +435,15 @@ impl<M: TextEngine> Core<M> {
 
     /// Overlay `key` is released: forgets it and drops its wrapper (its own
     /// layout node is gone already).
-    pub(super) fn overlay_released(&mut self, key: Key, wrapper: LayoutId) {
+    pub(super) fn overlay_released(&mut self, key: Key, wrapper: LayoutId, shown: bool) {
+        if shown {
+            self.overlay_state.shown -= 1;
+        }
         self.overlays.retain(|&k| k != key);
+        if let Some(i) = self.overlay_state.near.iter().position(|&k| k == key) {
+            self.overlay_state.near.swap_remove(i);
+        }
+        self.dirty_overlays();
         self.layout.remove(wrapper);
     }
 
@@ -368,7 +477,7 @@ impl<M: TextEngine> Core<M> {
             .and_then(|r| r.overlay.as_deref())
     }
 
-    fn overlay_mut(&mut self, key: Key) -> Option<&mut OverlayState> {
+    pub(super) fn overlay_mut(&mut self, key: Key) -> Option<&mut OverlayState> {
         self.nodes[key as usize]
             .root
             .as_mut()
@@ -377,10 +486,12 @@ impl<M: TextEngine> Core<M> {
 
     /// Changes how overlay `key` is placed.
     pub(super) fn set_overlay_config(&mut self, key: Key, f: impl FnOnce(&mut OverlayConfig)) {
+        let mut changed = false;
         if let Some(state) = self.overlay_mut(key) {
             let before = state.config;
             f(&mut state.config);
-            if state.config != before {
+            changed = state.config != before;
+            if changed {
                 state.placed = None;
                 // Placed again with its size, or laid out again (no anchor:
                 // its insets place it).
@@ -389,6 +500,9 @@ impl<M: TextEngine> Core<M> {
                 }
                 self.needs_layout = true;
             }
+        }
+        if changed {
+            self.dirty_overlays();
         }
     }
 
@@ -443,6 +557,45 @@ impl<M: TextEngine> Core<M> {
         None
     }
 
+    /// Whether `key`'s logical ancestors are in the view right now. Before
+    /// this commit's overlay sync runs, the cached state is the last
+    /// commit's: read the current tree instead.
+    fn overlay_is_in_view(&self, key: Key) -> bool {
+        if self.overlay_state.hosts_dirty || !self.overlay_state.queued.is_empty() {
+            self.overlay_in_view_live(key)
+        } else {
+            self.overlay(key).is_some_and(|s| s.in_view)
+        }
+    }
+
+    /// `overlay_is_in_view` against the current tree, before this commit's
+    /// depth-ordered sync has given the overlay ancestors their new hosts.
+    fn overlay_in_view_live(&self, key: Key) -> bool {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            if k == self.root {
+                return true;
+            }
+            let n = &self.nodes[k as usize];
+            if let Some(layout) = n.layout
+                && (!n.created || (self.layout.displays_none(layout) && !n.is_overlay()))
+            {
+                return false;
+            }
+            if n.is_overlay() {
+                let Some(state) = self.overlay(k) else {
+                    return false;
+                };
+                if state.config.hint.is_some() && !state.config.open.unwrap_or(state.hint_shown()) {
+                    return false;
+                }
+                return self.overlay_in_view_live(k);
+            }
+            k = n.parent;
+        }
+        false
+    }
+
     /// The overlays around `key`.
     fn overlay_depth(&self, key: Key) -> u32 {
         let mut depth = 0;
@@ -458,85 +611,202 @@ impl<M: TextEngine> Core<M> {
 
     /// Shows the overlays whose views around them are shown, in their root
     /// views, and hides the others (and the hints the pointer has not
-    /// asked for); then what they listen to (once per commit, before the
-    /// dirty views are flushed).
+    /// asked for); then what they listen to. Commits that changed nothing
+    /// they are built from skip both passes in O(1); one that did looks at
+    /// every overlay once, however many nodes the change touched. Views
+    /// made or given up (a scroll's rows) look at the overlays in them
+    /// alone (`queued`), and the listeners at those in the view (`near`).
     pub(super) fn sync_overlays(&mut self) {
-        if self.overlays.is_empty()
-            && self.overlay_state.watched.is_empty()
-            && self.overlay_state.hinting.is_empty()
-        {
+        if self.overlays.is_empty() {
+            self.overlay_state.hosts_dirty = false;
+            if std::mem::take(&mut self.overlay_state.listeners_dirty)
+                || !self.overlay_state.watched.is_empty()
+                || !self.overlay_state.hinting.is_empty()
+            {
+                self.sync_overlay_listeners();
+            }
+            self.overlay_state.listeners_dirty = false;
+            return;
+        }
+        if !self.overlay_state.hosts_dirty {
+            self.sync_queued_overlays();
+        }
+        if !self.overlay_state.hosts_dirty && !self.overlay_state.listeners_dirty {
             return;
         }
         // The overlays around one first: theirs say where it goes.
         if !self.overlay_state.tooltips.is_empty() {
             self.adopt_hint_tooltips();
         }
-        let mut order: Vec<(u32, Key)> = self
-            .overlays
-            .iter()
-            .map(|&k| (self.overlay_depth(k), k))
-            .collect();
-        order.sort_by_key(|&(depth, _)| depth);
+        let sync_hosts = std::mem::take(&mut self.overlay_state.hosts_dirty);
+        let sync_listeners = std::mem::take(&mut self.overlay_state.listeners_dirty);
+        if sync_hosts {
+            let mut order: Vec<(u32, Key)> = self
+                .overlays
+                .iter()
+                .map(|&k| (self.overlay_depth(k), k))
+                .collect();
+            order.sort_by_key(|&(depth, _)| depth);
+            let mut opened = Vec::new();
+            for (_, key) in order {
+                self.sync_overlay_host(key, &mut opened);
+            }
+            // Opened last, on top: in the order they were shown.
+            if !opened.is_empty() {
+                self.overlays.retain(|k| !opened.contains(k));
+                self.overlays.extend(opened);
+            }
+        }
+        if sync_hosts || sync_listeners {
+            self.sync_overlay_listeners();
+        }
+        // Making a shown overlay's view, and hiding a hint that went out of
+        // the view, are part of this pass: the flags they raise again are
+        // not a reason for another one.
+        self.overlay_state.hosts_dirty = false;
+        self.overlay_state.listeners_dirty = false;
+        self.overlay_state.queued.clear();
+    }
+
+    /// Works out the hosts of the overlays queued as views around them were
+    /// made or given up, and of the overlays in those whose host changed;
+    /// their listeners when one changed.
+    fn sync_queued_overlays(&mut self) {
+        if self.overlay_state.queued.is_empty() {
+            return;
+        }
+        if !self.overlay_state.tooltips.is_empty() {
+            self.adopt_hint_tooltips();
+        }
         let mut opened = Vec::new();
-        // The hints in the view, whose anchors listen to the pointer.
-        let mut hints = Vec::new();
-        for (_, key) in order {
-            let mut target = self.overlay_host(key);
-            let Some(state) = self.overlay(key) else {
-                continue;
-            };
-            if state.config.hint.is_some() {
-                if target.is_some() {
-                    hints.push(key);
-                } else {
-                    // Out of the view: the pointer starts again.
-                    self.unhint(key);
-                }
-                let state = self.overlay(key).expect("overlay");
-                if !state.config.open.unwrap_or(state.hint_shown()) {
-                    target = None;
+        let mut changed = false;
+        // Outer ones first: an inner one's host is in theirs. Making a
+        // shown one's view queues those in it.
+        while !self.overlay_state.queued.is_empty() {
+            let mut queued = std::mem::take(&mut self.overlay_state.queued);
+            queued.sort_unstable();
+            queued.dedup();
+            let mut order: Vec<(u32, Key)> = queued
+                .iter()
+                .filter(|&&k| self.overlay(k).is_some())
+                .map(|&k| (self.overlay_depth(k), k))
+                .collect();
+            order.sort_by_key(|&(depth, _)| depth);
+            for (_, key) in order {
+                let before = self.overlay(key).map(|s| (s.host, s.in_view));
+                self.sync_overlay_host(key, &mut opened);
+                if self.overlay(key).map(|s| (s.host, s.in_view)) != before {
+                    changed = true;
+                    self.queue_overlays_in(key, true);
                 }
             }
-            let target_id = target.map(|h| self.nodes[h as usize].id);
-            let current = self.overlay(key).expect("overlay").host;
-            if current == target_id {
-                continue;
+        }
+        if !opened.is_empty() {
+            self.overlays.retain(|k| !opened.contains(k));
+            self.overlays.extend(opened);
+        }
+        if changed {
+            self.overlay_state.listeners_dirty = true;
+        }
+    }
+
+    /// Queues the overlays in `key`'s subtree, not those in them (their
+    /// hosts are in these, queued as these change). Not `through_views`:
+    /// not those in the views in it either, whose own views, made, queue
+    /// them (a made view's spans have none).
+    pub(super) fn queue_overlays_in(&mut self, key: Key, through_views: bool) {
+        let mut stack = std::mem::take(&mut self.overlay_scratch);
+        stack.clear();
+        stack.extend_from_slice(&self.nodes[key as usize].children);
+        while let Some(k) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            if node.is_overlay() {
+                self.overlay_state.queued.push(k);
+            } else if through_views || node.layout.is_none() {
+                stack.extend_from_slice(&node.children);
             }
+        }
+        self.overlay_scratch = stack;
+    }
+
+    /// Works out overlay `key`'s host again and moves its native view when
+    /// it changed.
+    fn sync_overlay_host(&mut self, key: Key, opened: &mut Vec<Key>) {
+        self.scrolling();
+        if self.overlay(key).is_none() {
+            return;
+        }
+        let in_view_target = self.overlay_host(key);
+        let mut target = in_view_target;
+        let in_view = in_view_target.is_some();
+        if self
+            .overlay(key)
+            .is_some_and(|state| state.config.hint.is_some())
+        {
+            if !in_view {
+                // Out of the view: the pointer starts again.
+                self.unhint(key);
+            }
+            let state = self.overlay(key).expect("overlay");
+            if !state.config.open.unwrap_or(state.hint_shown()) {
+                target = None;
+            }
+        }
+        let target_id = target.map(|h| self.nodes[h as usize].id);
+        let Some(state) = self.overlay(key) else {
+            return;
+        };
+        let current = state.host;
+        if current != target_id {
             let id = self.nodes[key as usize].id;
+            if current.is_some() && target_id.is_none() && self.layout.grid().is_none() {
+                self.set_native_overlay_anchor(key, None);
+            }
             if let Some(old) = current
                 && self.key(old).is_ok_and(|h| self.nodes[h as usize].created)
                 && self.nodes[key as usize].created
             {
                 self.mount.push(MountItem::Remove { id });
             }
+            match (current.is_some(), target_id.is_some()) {
+                (false, true) => self.overlay_state.shown += 1,
+                (true, false) => self.overlay_state.shown -= 1,
+                _ => {}
+            }
             let state = self.overlay_mut(key).expect("overlay");
             state.host = target_id;
             state.placed = None;
-            let Some(host) = target_id else {
-                continue;
-            };
-            self.ensure_created(key);
-            self.mount.push(MountItem::Insert {
-                parent: host,
-                child: id,
-                before: None,
-            });
-            // Its native parent is this host; its logical ancestry may
-            // need the override.
-            self.key_ancestry_dirty = true;
-            if let Some(root) = self.nodes[key as usize].root.as_mut() {
-                root.laid_out = None;
+            state.platform_placed = None;
+            state.platform_room = None;
+            if let Some(host) = target_id {
+                self.ensure_created(key);
+                self.mount.push(MountItem::Insert {
+                    parent: host,
+                    child: id,
+                    before: None,
+                });
+                // Its native parent is this host; its logical ancestry may
+                // need the override.
+                self.key_ancestry_dirty = true;
+                if let Some(root) = self.nodes[key as usize].root.as_mut() {
+                    root.laid_out = None;
+                }
+                self.needs_layout = true;
+                self.tab_places_stale = true;
+                opened.push(key);
             }
-            self.needs_layout = true;
-            self.tab_places_stale = true;
-            opened.push(key);
         }
-        // Opened last, on top: in the order they were shown.
-        if !opened.is_empty() {
-            self.overlays.retain(|k| !opened.contains(k));
-            self.overlays.extend(opened);
+        if let Some(state) = self.overlay_mut(key)
+            && state.in_view != in_view
+        {
+            state.in_view = in_view;
+            let near = &mut self.overlay_state.near;
+            if in_view {
+                near.push(key);
+            } else if let Some(i) = near.iter().position(|&k| k == key) {
+                near.swap_remove(i);
+            }
         }
-        self.sync_overlay_listeners(&hints);
     }
 
     /// Finds again which shown overlays need a keyboard ancestry override
@@ -616,25 +886,25 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The touches and keys the shown overlays need, and the pointer the
-    /// anchors of `hints` (in the view) follow.
-    fn sync_overlay_listeners(&mut self, hints: &[Key]) {
+    /// anchors of the hints in the view follow.
+    fn sync_overlay_listeners(&mut self) {
         let mut watched: Vec<(Key, NodeId)> = Vec::new();
+        let mut hosts: Vec<(Key, NodeId)> = Vec::new();
         let mut cancel = false;
-        let mut hint_escape = false;
-        let watching = self.overlays.iter().any(|&k| {
+        let dialogs = self.shown_dialogs();
+        let watching = self.overlay_state.near.iter().any(|&k| {
             self.overlay(k).is_some_and(|s| s.host.is_some())
                 && self.nodes[k as usize]
                     .events
                     .contains(EventKind::PressOutside)
         });
-        for &key in &self.overlays {
+        for &key in &self.overlay_state.near {
             let Some(state) = self.overlay(key) else {
                 continue;
             };
             let Some(host) = state.host else { continue };
             let node = &self.nodes[key as usize];
-            cancel |= node.events.contains(EventKind::Cancel);
-            hint_escape |= state.config.hint.is_some();
+            cancel |= node.events.contains(EventKind::Cancel) && !self.under_dialog(&dialogs, host);
             if !watching {
                 continue;
             }
@@ -642,7 +912,12 @@ impl<M: TextEngine> Core<M> {
             // tells where it is.
             watched.push((key, node.id));
             if node.events.contains(EventKind::PressOutside) {
-                for id in [Some(host), anchor_node(state)].into_iter().flatten() {
+                if !state.stays_open
+                    && let Ok(k) = self.key(host)
+                {
+                    hosts.push((k, host));
+                }
+                for id in [Some(host), outside_node(state)].into_iter().flatten() {
                     if let Ok(k) = self.key(id) {
                         watched.push((k, self.nodes[k as usize].id));
                     }
@@ -654,6 +929,11 @@ impl<M: TextEngine> Core<M> {
         let old = std::mem::take(&mut self.overlay_state.watched);
         self.rewatch(&old, &watched, watch::PRESS);
         self.overlay_state.watched = watched;
+        hosts.sort_unstable();
+        hosts.dedup();
+        let old = std::mem::take(&mut self.overlay_state.hosts);
+        self.rewatch(&old, &hosts, watch::HOST);
+        self.overlay_state.hosts = hosts;
         // Hints only follow a pointer (the desktops).
         let mut hinting: Vec<(Key, NodeId)> = Vec::new();
         if self
@@ -662,7 +942,13 @@ impl<M: TextEngine> Core<M> {
             .idiom
             .desktop_on(self.components.environment.os)
         {
-            for &key in hints {
+            for &key in &self.overlay_state.near {
+                let in_view = self
+                    .overlay(key)
+                    .is_some_and(|state| state.in_view && state.config.hint.is_some());
+                if !in_view {
+                    continue;
+                }
                 if let Some(k) = self.hint_anchor(key) {
                     hinting.push((k, self.nodes[k as usize].id));
                     // A link of a text: its block listens to touches, so a
@@ -688,36 +974,72 @@ impl<M: TextEngine> Core<M> {
             self.components.executor.keys.borrow_mut().changed = true;
             self.components.executor.back.borrow_mut().changed = true;
         }
-        if hint_escape != self.overlay_state.hint_escape {
-            self.overlay_state.hint_escape = hint_escape;
-            self.components.executor.keys.borrow_mut().changed = true;
-        }
     }
 
     /// The nodes of `old` not in `new` stop listening for `bit`, those of
     /// `new` not in `old` start. A link of a text listens through its text
     /// block's links ([`crate::text::TextLink::events`]): the block is
     /// merged again.
+    ///
+    /// Both lists are sorted and hold each node once
+    /// ([`Self::sync_overlay_listeners`]). On a desktop the hints' list holds
+    /// an anchor for each link of a document in the view: the lists are
+    /// walked side by side, not each searched for the other's nodes.
     fn rewatch(&mut self, old: &[(Key, NodeId)], new: &[(Key, NodeId)], bit: u8) {
-        for &(k, id) in old {
-            if !new.contains(&(k, id)) && self.nodes.get(k as usize).is_some_and(|n| n.id == id) {
-                self.nodes[k as usize].overlay_watched &= !bit;
-                self.mark(k, super::dirty::EVENTS);
-                if self.nodes[k as usize].inline {
-                    self.mark_text_block(k);
-                }
-            }
+        debug_assert!(old.is_sorted() && new.is_sorted());
+        if old == new {
+            self.watching(old.len());
+            return;
         }
-        for &(k, id) in new {
-            if !old.contains(&(k, id)) {
-                self.nodes[k as usize].overlay_watched |= bit;
-                self.mark(k, super::dirty::EVENTS);
-                if self.nodes[k as usize].inline {
-                    self.mark_text_block(k);
+        let (mut i, mut j) = (0, 0);
+        loop {
+            self.watching(1);
+            let (start, (k, id)) = match (old.get(i), new.get(j)) {
+                (Some(&a), Some(&b)) if a == b => {
+                    i += 1;
+                    j += 1;
+                    continue;
                 }
+                (Some(&a), Some(&b)) if b < a => {
+                    j += 1;
+                    (true, b)
+                }
+                (Some(&a), _) => {
+                    i += 1;
+                    (false, a)
+                }
+                (None, Some(&b)) => {
+                    j += 1;
+                    (true, b)
+                }
+                (None, None) => break,
+            };
+            if start {
+                self.nodes[k as usize].overlay_watched |= bit;
+            } else if self.nodes.get(k as usize).is_some_and(|n| n.id == id) {
+                self.nodes[k as usize].overlay_watched &= !bit;
+            } else {
+                // Released since: its key may be another node's now.
+                continue;
+            }
+            self.mark(k, super::dirty::EVENTS);
+            if self.nodes[k as usize].inline {
+                self.mark_text_block(k);
             }
         }
     }
+
+    /// `n` more watched nodes looked at to tell what starts and stops
+    /// listening ([`super::components::Components::watch_work`]).
+    #[cfg(test)]
+    fn watching(&self, n: usize) {
+        let work = &self.components.watch_work;
+        work.set(work.get() + n);
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn watching(&self, _n: usize) {}
 
     /// What hint overlay `key` is placed against and whose pointer it
     /// follows: its anchor, else its parent when that is a span of a text
@@ -799,13 +1121,39 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The pointer came over node `id` or left it (`kind`), at `at` in its
-    /// root view: the hints it anchors wait for it to rest, or hide.
+    /// The pointer came over node `id`, moved on it or left it (`kind`), at
+    /// `at` in its root view: the hints it anchors wait for it to rest, or
+    /// hide. A hint on a link of a text follows the pointer while it waits,
+    /// so it shows below where the pointer rests, as the systems' tooltips
+    /// do, not where it happened to come over the link's line.
     pub(super) fn overlay_hover(&mut self, id: NodeId, kind: EventKind, at: Option<Point<Points>>) {
         let Ok(anchor) = self.key(id) else {
             return;
         };
         if self.nodes[anchor as usize].overlay_watched & watch::HINT == 0 {
+            return;
+        }
+        if kind == EventKind::MouseMove {
+            if at.is_none() || !self.is_link_span(anchor) {
+                return;
+            }
+            let hints: Vec<Key> = self
+                .overlays
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    self.overlay(k).is_some_and(|s| s.config.hint.is_some())
+                        && self.hint_anchor(k) == Some(anchor)
+                })
+                .collect();
+            for key in hints {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.waiting.is_some()
+                    && !state.hint_shown()
+                {
+                    state.pointer = at;
+                }
+            }
             return;
         }
         let hints: Vec<Key> = self
@@ -814,6 +1162,7 @@ impl<M: TextEngine> Core<M> {
             .copied()
             .filter(|&k| {
                 self.overlay(k).is_some_and(|s| s.config.hint.is_some())
+                    && self.overlay_is_in_view(k)
                     && self.hint_anchor(k) == Some(anchor)
             })
             .collect();
@@ -852,10 +1201,11 @@ impl<M: TextEngine> Core<M> {
         let executor = self.components.executor.clone();
         let id = self.nodes[key as usize].id;
         let skips = self.hint_skips_delay(key);
+        let in_view = self.overlay_is_in_view(key);
         let Some(state) = self.overlay_mut(key) else {
             return;
         };
-        if state.hinted || state.waiting.is_some() {
+        if !in_view || state.hinted || state.waiting.is_some() {
             return;
         }
         if skips {
@@ -935,8 +1285,11 @@ impl<M: TextEngine> Core<M> {
     /// A hint the keyboard focus shows stays, placed against the link's
     /// text block, which the scroll moves.
     pub(super) fn overlay_scrolled(&mut self, scroll: Key) {
+        // A hint the pointer is on is in the view (`sync_overlay_host`
+        // ended those that went out of it).
         let hints: Vec<Key> = self
-            .overlays
+            .overlay_state
+            .near
             .iter()
             .copied()
             .filter(|&k| {
@@ -996,6 +1349,7 @@ impl<M: TextEngine> Core<M> {
         for &(k, _) in &self.focus_chain {
             if self.overlays.iter().any(|&h| {
                 self.overlay(h).is_some_and(|s| s.config.hint.is_some())
+                    && self.overlay_is_in_view(h)
                     && self.hint_anchor(h) == Some(k)
             }) {
                 target = Some(k);
@@ -1013,7 +1367,8 @@ impl<M: TextEngine> Core<M> {
             .collect();
         let keyboard = self.focus_by_keyboard;
         for key in hints {
-            let on = target.is_some() && self.hint_anchor(key) == target;
+            let on =
+                self.overlay_is_in_view(key) && target.is_some() && self.hint_anchor(key) == target;
             let Some(state) = self.overlay_mut(key) else {
                 continue;
             };
@@ -1037,6 +1392,7 @@ impl<M: TextEngine> Core<M> {
     /// Tells hint `key` what the pointer or the focus asks for: `Show` or
     /// `Dismiss`, with why.
     fn hint_changed(&mut self, key: Key, shown: bool, reason: HintReason) {
+        self.dirty_overlays();
         let node = &self.nodes[key as usize];
         let kind = if shown {
             EventKind::Show
@@ -1242,51 +1598,16 @@ impl<M: TextEngine> Core<M> {
         let _ = self.release(made.overlay);
     }
 
-    /// Escape's binding, while an overlay listens to `onCancel` or a hint
-    /// is shown.
+    /// Escape's binding, while an overlay listens to `onCancel`. Hints
+    /// bind no key, as the desktops' tooltips take none: Escape does with
+    /// one shown what it does without it.
     pub(super) fn overlay_key_binding(&self) -> Option<KeyBinding> {
-        if !self.overlay_state.cancel && !self.overlay_state.hint_escape {
-            return None;
-        }
         // The focused content takes Escape itself: no binding above it.
-        if self.overlay_state.escape_to_focus && !self.overlay_state.hint_escape {
+        if !self.overlay_state.cancel || self.overlay_state.escape_to_focus {
             return None;
         }
         let escape = Keystroke::parse_with("escape", false).ok()?;
         Some(KeyBinding::new(ESCAPE_BINDING, escape, When::Always, false))
-    }
-
-    /// Escape: the top shown overlay that is a hint hides (it asks to,
-    /// [`HintReason::Escape`]), else `onCancel` of the top overlay
-    /// listening to it.
-    pub(super) fn overlay_escape(&mut self) {
-        let top = self.overlays.iter().rev().copied().find(|&k| {
-            self.overlay(k).is_some_and(|s| {
-                s.host.is_some()
-                    && (s.config.hint.is_some()
-                        || self.nodes[k as usize].events.contains(EventKind::Cancel))
-            })
-        });
-        let Some(key) = top else {
-            return;
-        };
-        if self.overlay(key).is_some_and(|s| s.config.hint.is_none()) {
-            // Bound for a hint lower down: the focused content of this
-            // overlay keeps Escape.
-            if !self.overlay_state.escape_to_focus {
-                self.overlay_cancel();
-            }
-            return;
-        }
-        let state = self.overlay_mut(key).expect("overlay");
-        state.waiting = None;
-        state.hinted = false;
-        state.focus_shown = false;
-        // Dismissed: the next anchor waits its delay.
-        self.overlay_state.grace_from = None;
-        // Shown by the app (`open`) or the pointer and focus: it asks to
-        // hide either way.
-        self.hint_changed(key, false, HintReason::Escape);
     }
 
     /// Whether the keyboard focus is inside the top shown overlay listening
@@ -1309,11 +1630,7 @@ impl<M: TextEngine> Core<M> {
         {
             return false;
         }
-        let top = self.overlays.iter().rev().copied().find(|&k| {
-            self.overlay(k).is_some_and(|s| s.host.is_some())
-                && self.nodes[k as usize].events.contains(EventKind::Cancel)
-        });
-        let Some(top) = top else {
+        let Some(top) = self.top_cancel_overlay() else {
             return false;
         };
         let Ok(escape) = Keystroke::parse_with("escape", false) else {
@@ -1344,14 +1661,53 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// The top shown overlay listening to `onCancel` that no dialog is
+    /// shown above ([`Self::under_dialog`]).
+    fn top_cancel_overlay(&self) -> Option<Key> {
+        let dialogs = self.shown_dialogs();
+        self.overlays.iter().rev().copied().find(|&k| {
+            self.nodes[k as usize].events.contains(EventKind::Cancel)
+                && self
+                    .overlay(k)
+                    .and_then(|s| s.host)
+                    .is_some_and(|host| !self.under_dialog(&dialogs, host))
+        })
+    }
+
+    /// The dialogs shown: made, displayed modals that are not windows of
+    /// the app's own.
+    fn shown_dialogs(&self) -> Vec<Key> {
+        self.roots
+            .iter()
+            .copied()
+            .filter(|&k| {
+                let node = &self.nodes[k as usize];
+                node.kind == Kind::Modal
+                    && node.created
+                    && !self.window_ids.values().any(|(root, _)| *root == node.id)
+                    && self.displayed_in_tree(k)
+            })
+            .collect()
+    }
+
+    /// Whether one of `dialogs` is shown above root view `host`: opened
+    /// inside it, so it takes Escape and back itself (`onRequestClose`)
+    /// before the overlays `host` shows, as a modal `<dialog>` does on the
+    /// Web above an open popover. A modal around `host` (the window it is
+    /// in) is under it, not above.
+    fn under_dialog(&self, dialogs: &[Key], host: NodeId) -> bool {
+        let Ok(host) = self.key(host) else {
+            return false;
+        };
+        dialogs
+            .iter()
+            .any(|&dialog| dialog != host && self.is_ancestor(host, dialog))
+    }
+
     /// Escape or back: `onCancel` of the top overlay listening to it;
     /// whether one took it.
     pub(super) fn overlay_cancel(&mut self) -> bool {
-        let top = self.overlays.iter().rev().copied().find(|&k| {
-            self.overlay(k).is_some_and(|s| s.host.is_some())
-                && self.nodes[k as usize].events.contains(EventKind::Cancel)
-        });
-        let Some(key) = top else {
+        let Some(key) = self.top_cancel_overlay() else {
             return false;
         };
         let id = self.nodes[key as usize].id;
@@ -1388,10 +1744,9 @@ impl<M: TextEngine> Core<M> {
     /// long press, whose touch went down already.
     ///
     /// Returns those `onPressOutside` events (each overlay and its payload)
-    /// for the caller to hand out before `onContextMenu` itself, as a
-    /// press outside comes before what the press does: a context menu open
-    /// on the view closes before the view asks for one again, which then
-    /// opens where the pointer is.
+    /// for the caller to hand out in place of `onContextMenu`: a click
+    /// that closes an open menu opens no other one, as with the platforms'
+    /// own menus.
     pub fn context_menu_presses_outside(
         &mut self,
         id: NodeId,
@@ -1401,6 +1756,20 @@ impl<M: TextEngine> Core<M> {
             return Vec::new();
         }
         self.presses_on(id, event.page_position)
+    }
+
+    /// A press outside shown overlay `id` closes it: it hears
+    /// `onPressOutside` and is no `Popover` a press outside leaves open
+    /// (`OverlayProp::StaysOpen`). A secondary click that only reached
+    /// such overlays still opens its menu.
+    #[doc(hidden)]
+    pub fn closes_on_press_outside(&self, id: NodeId) -> bool {
+        self.key(id).is_ok_and(|key| {
+            self.nodes[key as usize]
+                .events
+                .contains(EventKind::PressOutside)
+                && self.overlay(key).is_some_and(|s| !s.stays_open)
+        })
     }
 
     /// A press at `page` that went to view `id`'s hosted native content
@@ -1433,7 +1802,7 @@ impl<M: TextEngine> Core<M> {
             path.push(self.nodes[key as usize].id);
             key = self.nodes[key as usize].parent;
         }
-        self.presses_outside(page, &path)
+        self.presses_outside(page, &path, None)
     }
 
     /// A press beyond the root view, at `page` in its coordinates: on what
@@ -1449,18 +1818,37 @@ impl<M: TextEngine> Core<M> {
         if self.overlay_state.watched.is_empty() {
             return Vec::new();
         }
-        self.presses_outside(page, &[])
+        self.presses_outside(page, &[], None)
+    }
+
+    /// A press beyond root view `root`, at `page` in its coordinates, as
+    /// [`Core::presses_beyond_root`] but only for the overlays shown in
+    /// that root view: a press on a desktop window's frame, around which
+    /// the platform shows that window's anchored overlays, is outside them
+    /// and inside the app's other windows, whose overlays stay.
+    #[doc(hidden)]
+    pub fn presses_beyond_root_of(
+        &mut self,
+        root: NodeId,
+        page: Point<Points>,
+    ) -> Vec<(NodeId, EventPayload)> {
+        if self.overlay_state.watched.is_empty() {
+            return Vec::new();
+        }
+        self.presses_outside(page, &[], Some(root))
     }
 
     /// The `onPressOutside` events of a press at `page` on the views of
-    /// `path`, taken from the queue for the caller to hand out.
+    /// `path`, taken from the queue for the caller to hand out; with `root`,
+    /// only those of the overlays shown in that root view.
     fn presses_outside(
         &mut self,
         page: Point<Points>,
         path: &[NodeId],
+        root: Option<NodeId>,
     ) -> Vec<(NodeId, EventPayload)> {
         let from = self.events.len();
-        self.press_outside(page, path);
+        self.press_outside_in(page, path, root);
         self.events
             .drain(from..)
             .filter_map(|event| match event {
@@ -1474,6 +1862,12 @@ impl<M: TextEngine> Core<M> {
     /// `onPressOutside` of the shown overlays watching presses that it is
     /// outside of, their anchors and the overlays inside them.
     fn press_outside(&mut self, page: Point<Points>, path: &[NodeId]) {
+        self.press_outside_in(page, path, None);
+    }
+
+    /// [`Self::press_outside`], with `root` only for the overlays shown in
+    /// that root view.
+    fn press_outside_in(&mut self, page: Point<Points>, path: &[NodeId], root: Option<NodeId>) {
         for i in 0..self.overlays.len() {
             let key = self.overlays[i];
             let node = &self.nodes[key as usize];
@@ -1483,8 +1877,11 @@ impl<M: TextEngine> Core<M> {
             if state.host.is_none() || !node.events.contains(EventKind::PressOutside) {
                 continue;
             }
+            if root.is_some_and(|root| state.host != Some(root)) {
+                continue;
+            }
             let id = node.id;
-            let anchor = anchor_node(state);
+            let anchor = outside_node(state);
             let inside = path.iter().any(|&p| {
                 p == id
                     || Some(p) == anchor
@@ -1529,14 +1926,18 @@ impl<M: TextEngine> Core<M> {
     /// a modal's root view keeps to its own insets; the platform's area
     /// leaves the keyboard out already.
     fn overlay_area(&self, key: Key, host: NodeId) -> Option<Bounds<Points>> {
-        let config = self.overlay(key)?.config;
-        let m = config.margin.0;
-        // Shown beyond the root view (the web's `overlays: "viewport"`):
-        // the platform's area, its safe area already left out.
-        if host == ROOT_ID
-            && let Some(area) = self.overlay_bounds
-        {
-            return Some(inset(area, [m, m, m, m]));
+        let m = self.overlay_margin(key)?;
+        // Shown beyond the root view (the web's `overlays: "viewport"`, a
+        // desktop's popup windows): the platform's area, its safe area
+        // already left out. One the platform places itself is placed as if
+        // nothing were in the way.
+        match self.overlay_room(host) {
+            Some(OverlayRoom::Area(area)) => return Some(inset(area, [m, m, m, m])),
+            Some(OverlayRoom::PlacedByPlatform(_)) => {
+                let far = PLACED_BY_PLATFORM_REACH;
+                return Some(rect(-far, -far, far * 2.0, far * 2.0));
+            }
+            None => {}
         }
         let (size, insets) = self.overlay_host_size(host)?;
         let bottom = match host {
@@ -1556,6 +1957,136 @@ impl<M: TextEngine> Core<M> {
         ))
     }
 
+    /// Where the platform placed overlay `id` ([`Core::set_root_overlay_room`]):
+    /// its `origin` in its root view's coordinates, the side of its anchor
+    /// it went on (the other one when it flipped it to stay on screen) and
+    /// the `size` it shows it at, for the anchor and size it was last
+    /// given. Its frame moves there and `onPosition` reports it at the next
+    /// commit. A `size` less than the overlay's (a compositor shrinks a
+    /// popup that the screen has no room for) is its room beside that
+    /// anchor: it is laid out in it, and `onPosition` tells it as
+    /// `available`, so a list scrolls within what is on screen. Ignored
+    /// for an overlay the platform does not place.
+    #[doc(hidden)]
+    pub fn set_overlay_placed(
+        &mut self,
+        id: NodeId,
+        origin: Point<Points>,
+        placement: Placement,
+        size: Size<Points>,
+    ) {
+        let Ok(key) = self.key(id) else {
+            return;
+        };
+        let Some(state) = self.overlay(key) else {
+            return;
+        };
+        let (Some(host), Some(anchor), Some((_, bounds))) =
+            (state.host, state.native_anchor, state.placed)
+        else {
+            return;
+        };
+        if !matches!(
+            self.overlay_room(host),
+            Some(OverlayRoom::PlacedByPlatform(_))
+        ) {
+            return;
+        }
+        let placed = Some(PlatformPlaced {
+            anchor: anchor.bounds,
+            size: bounds.size,
+            origin,
+            placement,
+        });
+        // Less room than its size on an axis: that axis's room, for as
+        // long as the anchor holds (it never grows back there: the
+        // platform shows a smaller overlay whole).
+        let short = |shown: Points, laid: Points| shown.0 < laid.0 - 0.5;
+        let room = match state.platform_room {
+            Some((a, room)) if a == anchor.bounds => Some(room),
+            _ => None,
+        };
+        let room = if short(size.width, bounds.size.width) || short(size.height, bounds.size.height)
+        {
+            let base = room.unwrap_or(Size {
+                width: Points(f32::INFINITY),
+                height: Points(f32::INFINITY),
+            });
+            Some(Size {
+                width: match short(size.width, bounds.size.width) {
+                    true => Points(base.width.0.min(size.width.0)),
+                    false => base.width,
+                },
+                height: match short(size.height, bounds.size.height) {
+                    true => Points(base.height.0.min(size.height.0)),
+                    false => base.height,
+                },
+            })
+        } else {
+            room
+        };
+        let platform_room = room.map(|r| (anchor.bounds, r));
+        let state = self.overlay_mut(key).expect("overlay");
+        if state.platform_placed != placed || state.platform_room != platform_room {
+            state.platform_placed = placed;
+            state.platform_room = platform_room;
+            self.needs_layout = true;
+        }
+    }
+
+    /// The distance overlay `key` keeps from the edges of its room.
+    fn overlay_margin(&self, key: Key) -> Option<f32> {
+        let state = self.overlay(key)?;
+        // In a terminal the Cell of the frame around the box keeps it off
+        // the edge already: the app's margin would add a blank column.
+        Some(if state.margin_set {
+            state.config.margin.0
+        } else if self.layout.grid().is_some() {
+            0.0
+        } else {
+            self.snap_to_window_margin.0
+        })
+    }
+
+    /// The room root view `host`'s platform shows its anchored overlays
+    /// in beyond it, if it does.
+    pub(super) fn overlay_room(&self, host: NodeId) -> Option<OverlayRoom> {
+        self.overlay_bounds
+            .iter()
+            .find(|(root, _)| *root == host)
+            .map(|&(_, room)| room)
+    }
+
+    /// The room anchored overlay `key` in root view `host` is laid out in
+    /// and told of (`available`): its area's size, or the room the
+    /// platform that places it gave, less its margin, and no more than it
+    /// had beside `anchor` (the one it was last placed against when
+    /// `None`).
+    fn overlay_layout_room(
+        &self,
+        key: Key,
+        host: NodeId,
+        anchor: Option<Bounds<Points>>,
+    ) -> Option<Size<Points>> {
+        match self.overlay_room(host) {
+            Some(OverlayRoom::PlacedByPlatform(room)) => {
+                let m = self.overlay_margin(key)?;
+                let room = inset(rect(0.0, 0.0, room.width.0, room.height.0), [m, m, m, m]).size;
+                // Less beside the anchor the platform placed it against.
+                let state = self.overlay(key)?;
+                let anchor = anchor.or(state.native_anchor.map(|a| a.bounds));
+                Some(match state.platform_room {
+                    Some((at, less)) if Some(at) == anchor => Size {
+                        width: Points(room.width.0.min(less.width.0)),
+                        height: Points(room.height.0.min(less.height.0)),
+                    },
+                    _ => room,
+                })
+            }
+            _ => self.overlay_area(key, host).map(|area| area.size),
+        }
+    }
+
     /// Lays out shown overlay `key` when the box it is laid out in or its
     /// content changed, and places it. One with an anchor is laid out in
     /// the room it is placed in ([`Self::overlay_area`]), so content wider
@@ -1571,7 +2102,7 @@ impl<M: TextEngine> Core<M> {
         let anchored = self.resolved_anchor(key) != OverlayAnchor::None;
         let size = match anchored {
             false => self.overlay_host_size(host).map(|(size, _)| size),
-            true => self.overlay_area(key, host).map(|area| area.size),
+            true => self.overlay_layout_room(key, host, None),
         };
         let Some(size) = size else {
             return;
@@ -1820,6 +2351,26 @@ impl<M: TextEngine> Core<M> {
             ),
             available: framed_room(placed.available, ring),
             ..placed
+        };
+        // Placed by the platform: where it said it went while its anchor
+        // and size are those it was placed for, told the room it was laid
+        // out in.
+        let placed = match self.overlay_room(host) {
+            Some(OverlayRoom::PlacedByPlatform(_)) => {
+                let room = self
+                    .overlay_layout_room(key, host, Some(anchor))
+                    .unwrap_or(placed.available);
+                let reported = self
+                    .overlay(key)
+                    .and_then(|s| s.platform_placed)
+                    .filter(|p| p.anchor == anchor && p.size == frame.size);
+                Placed {
+                    origin: reported.map_or(placed.origin, |p| p.origin),
+                    placement: reported.map_or(placed.placement, |p| p.placement),
+                    available: room,
+                }
+            }
+            _ => placed,
         };
         let bounds = Bounds {
             origin: placed.origin,
@@ -2104,8 +2655,12 @@ impl<M: TextEngine> Core<M> {
     /// move the focus with their own keys, and Tab leaves them for the
     /// control after their trigger).
     pub(super) fn order_overlays_for_tab(&mut self) {
-        for i in 0..self.overlays.len() {
-            let key = self.overlays[i];
+        // A shown one is in the view: not every hint of a document.
+        let mut shown = std::mem::take(&mut self.overlay_scratch);
+        shown.clear();
+        shown.extend_from_slice(&self.overlay_state.near);
+        shown.sort_unstable();
+        for &key in &shown {
             if self.overlay(key).is_none_or(|s| s.host.is_none())
                 || !self.nodes[key as usize].created
             {
@@ -2127,6 +2682,7 @@ impl<M: TextEngine> Core<M> {
                 props: node.mounted_props(),
             });
         }
+        self.overlay_scratch = shown;
     }
 
     /// Whether `key` or a view of its own `depth` levels below it (not of
@@ -2187,13 +2743,32 @@ impl<M: TextEngine> Core<M> {
         key: Key,
         anchor: Option<crate::overlay::PlacedAnchor>,
     ) {
+        // Placed in the area the platform shows its root view's overlays in
+        // beyond that root view: the platform draws it there (a terminal
+        // grid projects every overlay itself).
+        let beyond_root = anchor.is_some()
+            && self.layout.grid().is_none()
+            && self
+                .overlay(key)
+                .and_then(|s| s.host)
+                .is_some_and(|host| self.overlay_room(host).is_some());
         let Some(state) = self.overlay_mut(key) else {
             return;
         };
-        if state.native_anchor == anchor {
+        if state.native_anchor == anchor && state.beyond_root == beyond_root {
             return;
         }
         state.native_anchor = anchor;
+        state.beyond_root = beyond_root;
+        // The room the platform had beside another anchor is not this
+        // one's: laid out in the whole room again until it says.
+        if state
+            .platform_room
+            .is_some_and(|(at, _)| anchor.is_none_or(|a| a.bounds != at))
+        {
+            state.platform_room = None;
+            self.needs_layout = true;
+        }
         let node = &self.nodes[key as usize];
         if node.created {
             self.mount.push(MountItem::ViewProps {
@@ -2300,8 +2875,15 @@ impl<M: TextEngine> Core<M> {
     /// Whether an overlay with an anchor is shown in the root view (not in
     /// a modal): one whose room [`Core::set_overlay_area`] changes.
     pub(super) fn root_overlay_shown(&self) -> bool {
+        self.anchored_overlay_shown_in(ROOT_ID)
+    }
+
+    /// Whether an overlay with an anchor is shown in root view `root` (the
+    /// surface's, or a modal's): one whose room
+    /// [`Core::set_root_overlay_area`] changes.
+    pub(super) fn anchored_overlay_shown_in(&self, root: NodeId) -> bool {
         self.overlays.iter().any(|&key| {
-            self.overlay(key).is_some_and(|s| s.host == Some(ROOT_ID))
+            self.overlay(key).is_some_and(|s| s.host == Some(root))
                 && self.resolved_anchor(key) != OverlayAnchor::None
         })
     }
@@ -2310,6 +2892,9 @@ impl<M: TextEngine> Core<M> {
     /// commit: their anchors may have moved (the layout, the lists,
     /// scrolling).
     pub(super) fn place_overlays(&mut self) {
+        if self.overlay_state.shown == 0 {
+            return;
+        }
         for i in 0..self.overlays.len() {
             let key = self.overlays[i];
             let anchored = self.overlay(key).is_some_and(|s| s.host.is_some())
@@ -2366,5 +2951,13 @@ fn anchor_node(state: &OverlayState) -> Option<NodeId> {
         | OverlayAnchor::Content(id)
         | OverlayAnchor::Beside { node: id, .. } => Some(id),
         _ => None,
+    }
+}
+
+/// The view excluded from `onPressOutside` alongside the overlay itself.
+fn outside_node(state: &OverlayState) -> Option<NodeId> {
+    match state.trigger {
+        Some(id) => id,
+        None => anchor_node(state),
     }
 }

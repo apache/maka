@@ -38,7 +38,7 @@ interface UpdatePromptOptions {
 }
 ```
 
-像 [`checkForUpdate`](#checkforupdate) 一样检查新版本（`channel` 和 `locale` 与它的选项相同），然后用 NSH 内置的提示询问用户，就像 macOS 应用的 Sparkle：新版本、更新说明、「Skip This Version」「Remind Me Later」和「Install Update」，接着是下载进度和「Install and Relaunch」或「Install on Quit」。桌面上它是一个独立的小窗口；iOS 和 Android 上 `canInstall` 为 false，用系统提示框，「Update」打开更新的 `url`。样式固定。
+像 [`checkForUpdate`](#checkforupdate) 一样检查新版本（`channel` 和 `locale` 与它的选项相同），然后用 NSH 内置的提示询问用户，就像 macOS 应用的 Sparkle：新版本、更新说明、「Skip This Version」「Remind Me Later」和「Install Update」，接着是下载进度和「Install and Relaunch」或「Install on Quit」。桌面上它是一个独立的小窗口；iOS 和 Android 上 `canInstall` 为 false，用系统提示框，「Update」打开更新的 `url`。样式固定。这个窗口属于 NSH，不属于应用：不需要 `nsh.json` 声明 `capabilities.windows`，也不计入它的 `max`。
 
 提示把用户选择的「跳过这个版本」和「以后自动下载并安装更新」保存在应用的数据目录。传 `quiet: true`（启动时或后台检查）时，已是最新版本、检查失败或用户跳过了这个版本都不显示任何东西；用户选择自动更新后，更新会在后台下载，并在应用退出时安装，不再询问。不传时（「检查更新…」菜单项），用户也会看到已是最新版本或检查失败的提示。提示显示后或没有需要显示的内容时 resolve，从不 reject。
 
@@ -55,6 +55,7 @@ promptForUpdate({ quiet: true }); // 启动时
 function checkForUpdate(options?: UpdateCheckOptions | null): Promise<AppUpdate | null>;
 
 interface UpdateCheckOptions {
+  url?: string | null;
   channel?: string | null;
   locale?: string | null;
 }
@@ -81,6 +82,9 @@ interface AppUpdate {
 来源无法访问或清单不可接受时会 reject：设置了 `publicKey` 但签名错误或缺失、URL 不是 HTTPS。版本相同或更旧的清单不算更新，因此过期的清单无法让应用降级。
 
 `channel` 改查 `nsh.json` 声明的某个[频道](#频道)，而不是默认来源。它只能是名字，不能是地址：包里没有声明的名字在发出任何请求之前就会 reject。`downloadUpdate`、`installAndRestart` 和 `installOnQuit` 使用上一次检查找到的结果，不管它读的是哪个来源。
+
+打包时设置了 `"updater": { "source": "runtime" }` 的应用可用 `url` 检查[运行时更新源](../docs/app-updates.md#运行时指定的更新源)。
+传入 `url` 时省略 `channel`。没有打包时配置的默认来源或频道时，每次检查都要传入运行时 URL。
 
 `locale` 是应用显示的语言，BCP 47 标签，例如 `zh-TW`，可以和系统语言不同。清单里有该语言（`nsh update-manifest --notes zh-TW=<文件>`）或其基础语言（`zh`）的说明时，`notes` 就是它：只下载这一个文件，并按签名清单里的 SHA-256 校验。否则，或者这个文件取不到时，`notes` 是清单的默认说明。`checkForPackage` 也接受 `locale`。
 
@@ -159,7 +163,7 @@ interface PackageUpdate {
 
 像 `checkForUpdate` 一样获取清单，当其中的包构建号比当前运行的更新（正在运行的包的构建号，否则是应用自带的构建号），并且当前运行时能运行它时，返回这个包。没有新包、应用没有信任任何包根密钥，或运行在不更新的环境（Web、`nsh run`）时返回 `null`。出错时与 `checkForUpdate` 一样拒绝。
 
-传入 `url` 时改为检查这个清单，前提是应用构建时配了 `"packages": { "source": "runtime" }`（见[运行时指定的更新源](../docs/ota-updates.md#运行时指定的更新源)）。签名仍按 `nsh.json` 里的密钥校验，和其他来源一样；`downloadPackage` 下载的是这次检查找到的包。应用没有 `"source": "runtime"`、URL 不是 HTTPS（配了 `"allowHttp": true` 时可以是明文 HTTP），或 URL 带用户名或密码时拒绝。配了 `"source": "runtime"` 又没有 `github` 或 `url` 的应用必须传 `url`。
+传入 `url` 时改为检查这个清单，前提是应用构建时将 `updater.source` 或 `updater.packages.source` 设为 `"runtime"`（见[运行时指定的更新源](../docs/ota-updates.md#运行时指定的更新源)）。签名仍按 `nsh.json` 里的密钥校验，和其他来源一样；`downloadPackage` 下载的是这次检查找到的包。应用没有 `"source": "runtime"`、URL 不是 HTTPS（配了 `"allowHttp": true` 时可以是明文 HTTP），或 URL 带用户名或密码时拒绝。配了 `"source": "runtime"` 又没有 `github` 或 `url` 的应用必须传 `url`。
 
 ### downloadPackage
 
@@ -272,13 +276,15 @@ export const install = () =>
 | --- | --- | --- |
 | `github` | string | `owner/repo`：清单是其最新 Release 的附件 `latest.json`，跳过 draft 和 prerelease |
 | `url` | string | 自己服务器上清单的 HTTPS 地址；压缩包的相对地址相对它解析 |
+| `source` | `"runtime"` | 应用在 `checkForUpdate({ url })` 或 `checkForPackage({ url })` 中指定清单。需要 `publicKey` |
+| `allowHttp` | boolean | 配合 `source: "runtime"`，允许使用明文 HTTP 运行时更新源 |
 | `channels` | object | 频道名（字母、数字、`-`、`_`、`.`）到它的清单 HTTPS URL，供 `checkForUpdate({ channel })` 使用。需要 `publicKey` |
 | `publicKey` | string | 给清单签名（`latest.json.sig`）的 Ed25519 公钥。使用 `url` 或 `channels` 时必填 |
 | `packages.roots` | string[] | 根公钥（`nsh keygen` 的 `root.pub`），由它们认证的发布密钥为应用的 [OTA 包](#ota-更新)签名。没有它时应用不运行任何包 |
 | `packages.source` | `"runtime"` | 应用代码在每次检查时指定包清单：`checkForPackage({ url })`。需要 `publicKey`；`github` 和 `url` 可以不写 |
-| `packages.allowHttp` | boolean | 配合 `source: "runtime"`：更新源可以是明文 HTTP。它的签名、说明、包和重定向都限制在它的 origin 内 |
+| `packages.allowHttp` | boolean | 配合 `source: "runtime"`：更新源可以是明文 HTTP。通过明文 HTTP 提供的签名、说明和包必须与清单同源 |
 
-`nsh package` 会校验这些键，并把它们连同应用的 `build` 放进包里，所以来源在构建应用时就已确定。`version` 必须是 semver。`nsh update-manifest` 为一个版本的压缩包和包生成 `latest.json` 和签名（[CLI](../docs/cli.md#nsh-update-manifest)）。
+`nsh package` 会校验更新配置，并把它和应用的 `build` 一起写入包。`version` 必须是 semver。`nsh update-manifest` 为一个版本的压缩包和包生成 `latest.json` 和签名（[CLI](../docs/cli.md#nsh-update-manifest)）。
 
 ## Rust
 

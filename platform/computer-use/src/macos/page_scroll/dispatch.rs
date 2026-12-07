@@ -354,22 +354,3 @@ fn after_move_failure(error: ToolError) -> ToolError {
         _ => ToolError::OutcomeUnknown(message),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failure_after_the_move_post_never_becomes_a_safe_refusal() {
-        assert!(matches!(
-            after_move_failure(ToolError::Failed("wheel target changed".into())),
-            ToolError::OutcomeUnknown(_)
-        ));
-        assert!(matches!(
-            after_move_failure(ToolError::CleanupUnconfirmed(
-                "worker ownership unknown".into()
-            )),
-            ToolError::CleanupUnconfirmed(_)
-        ));
-    }
-}

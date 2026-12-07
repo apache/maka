@@ -22,11 +22,14 @@ import { tr } from '../locale';
 import { spacing, type } from '../theme/tokens';
 import { Icon } from './Icon';
 
+import { Button } from './Button';
+
 export type NoticeTone = 'info' | 'warning' | 'destructive' | 'success';
 
 export function BannerNotice(props: {
   tone?: NoticeTone;
   title: string;
+  source?: string;
   detail?: string;
   actionLabel?: string;
   onAction?: () => void;
@@ -77,6 +80,9 @@ export function BannerNotice(props: {
     >
       <Icon name={tone() === 'success' ? 'checkCircle' : 'warning'} color={accent()} size={18} />
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <If when={props.source}>
+          <Text style={{ ...type.footnote, color: token('muted-foreground') }}>{props.source}</Text>
+        </If>
         <Text
           style={{
             ...type.subheadlineMedium,
@@ -97,11 +103,9 @@ export function BannerNotice(props: {
         </If>
       </View>
       <If when={props.actionLabel && props.onAction}>
-        <View
-          role="button"
+        <Button
           accessibilityLabel={props.actionLabel}
           onPress={props.onAction}
-          class="active:opacity-70"
           style={{
             minHeight: 34,
             paddingHorizontal: 12,
@@ -121,22 +125,22 @@ export function BannerNotice(props: {
           >
             {props.actionLabel}
           </Text>
-        </View>
+        </Button>
       </If>
       <If when={props.onDismiss}>
-        <View
-          role="button"
+        <Button
           accessibilityLabel={tr('Dismiss')}
           onPress={props.onDismiss}
           style={{
             width: 44,
             height: 44,
+            borderRadius: 22,
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
           <Icon name="close" color={token('muted-foreground')} size={16} />
-        </View>
+        </Button>
       </If>
     </View>
   );

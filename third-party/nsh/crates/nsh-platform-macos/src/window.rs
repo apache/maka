@@ -132,7 +132,10 @@ define_class!(
     /// there a press on the app's own views was lost. The key window hands such a press on to
     /// the content under it, so this window does too: what the title bar
     /// would only take to make the window key goes to the content's view at
-    /// that point, as do its drags and release.
+    /// that point, as do its drags and release. From macOS 27 the strip of
+    /// a hidden title bar over the content (the frame above its content
+    /// layout rectangle) needs it too, where AppKit hits the app's own view
+    /// and still gives the press only to a view that is a key stop.
     #[unsafe(super(NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = WindowIvars]
@@ -210,8 +213,11 @@ impl NshWindow {
     }
 
     /// The content's view under left press `event` when, in this window
-    /// that is not key, AppKit would give it to a view outside the content
-    /// that does not accept the first mouse (the title bar's toolbar).
+    /// that is not key, AppKit would not give it to the app's own view:
+    /// either a view outside the content that does not accept the first
+    /// mouse (a toolbar the title bar has), or, from macOS 27, the title
+    /// bar's strip over the content (a hidden title bar's), where AppKit
+    /// takes a press for the title bar's own unless its view is a key stop.
     fn title_bar_press_target(&self, event: &NSEvent) -> Option<Retained<NSView>> {
         if self.isKeyWindow() {
             return None;
@@ -219,12 +225,19 @@ impl NshWindow {
         let content = self.contentView()?;
         // SAFETY: a view's superview, read on the main thread.
         let frame = unsafe { content.superview() }?;
+        let at = event.locationInWindow();
         // The frame view's superview is none: it takes window points.
-        let hit = frame.hitTest(event.locationInWindow())?;
-        if hit.isDescendantOf(&content) || hit.acceptsFirstMouse(Some(event)) {
+        let hit = frame.hitTest(at)?;
+        if hit.isDescendantOf(&content) {
+            // The title bar is the frame above the content layout rectangle.
+            let layout = self.contentLayoutRect();
+            if at.y < layout.origin.y + layout.size.height {
+                return None;
+            }
+        } else if hit.acceptsFirstMouse(Some(event)) {
             return None;
         }
-        content.hitTest(frame.convertPoint_fromView(event.locationInWindow(), None))
+        content.hitTest(frame.convertPoint_fromView(at, None))
     }
 }
 
@@ -286,7 +299,7 @@ fn make_window(
         };
         Retained::into_super(Retained::into_super(panel))
     } else {
-        new_window(mtm, rect, style, focusable, false, false)
+        new_window(mtm, rect, style, focusable, false, in_background(mtm))
     };
     // SAFETY: the window is kept in `Surface::windows` until it goes.
     unsafe { window.setReleasedWhenClosed(false) };
@@ -365,9 +378,6 @@ pub(crate) struct Held {
     backdrop: RefCell<Option<Retained<NSVisualEffectView>>>,
     /// Its title bar.
     pub(crate) title_bar: TitleBar,
-    /// The requested content minimum while AppKit suspends its native
-    /// constraint during a minimize/restore animation.
-    min_size: Cell<NSSize>,
     /// The main window's close press waiting for the app's turn: its
     /// serial and whether it closes the window.
     pending_close: Cell<Option<(u64, bool)>>,
@@ -394,7 +404,6 @@ impl Default for Held {
             transparent: Cell::new(false),
             backdrop: RefCell::new(None),
             title_bar: TitleBar::default(),
-            min_size: Cell::new(NSSize::new(0.0, 0.0)),
             pending_close: Cell::new(None),
             serial: Cell::new(0),
             focused: Cell::new(false),
@@ -410,7 +419,6 @@ impl Held {
         self.close_on_escape.set(false);
         self.close_on_blur.set(false);
         self.activate.set(true);
-        self.min_size.set(NSSize::new(0.0, 0.0));
         self.pending_close.set(None);
         // `serial` stays: a queued reply may belong to the old app.
     }
@@ -831,6 +839,7 @@ fn with_held<R>(surface: &Surface, id: NodeId, f: impl FnOnce(&Held) -> R) -> Op
 
 /// The root node of the window `window` is, if it is the surface's.
 fn id_of(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
+    let window = &*crate::popup::key_window(objc2::Message::retain(window));
     if surface.root.ns().window().as_deref() == Some(window) {
         return Some(ROOT_ID);
     }
@@ -839,6 +848,14 @@ fn id_of(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
         .iter()
         .find(|(_, w)| &*w.window == window)
         .map(|(id, _)| *id)
+}
+
+pub(crate) fn awaiting_first_frame(surface: &Surface, window: &NSWindow) -> bool {
+    surface.windows.try_borrow().is_ok_and(|windows| {
+        windows
+            .values()
+            .any(|w| &*w.window == window && matches!(w.showing.get(), Showing::Waiting(_)))
+    })
 }
 
 /// The window of root view `root` as a root node id.
@@ -949,13 +966,7 @@ fn apply(
         crate::chrome::set_title_bar(surface, id, &held.title_bar, window, title_bar);
     }
     if let Some(min) = a.min_size {
-        let min = min.map_or(NSSize::new(0.0, 0.0), ns_size);
-        held.min_size.set(min);
-        // Keep the native constraint out of the Dock's restore transaction.
-        // It is restored after AppKit finishes deminiaturizing the window.
-        if !window.isMiniaturized() {
-            window.setContentMinSize(min);
-        }
+        window.setContentMinSize(min.map_or(NSSize::new(0.0, 0.0), ns_size));
     }
     if let Some(max) = a.max_size {
         window.setContentMaxSize(max.map_or(NSSize::new(f64::MAX, f64::MAX), ns_size));
@@ -1009,7 +1020,12 @@ fn apply(
         ));
     }
     if let Some(pointer) = a.pointer_events {
-        window.setIgnoresMouseEvents(pointer == WindowPointerEvents::None);
+        crate::input::set_ignores_mouse_events(
+            surface,
+            id,
+            window,
+            pointer == WindowPointerEvents::None,
+        );
         // Not the window of a host the app is embedded in: it holds the
         // host's own views too.
         let own = id != ROOT_ID || surface.standalone.get();
@@ -1264,12 +1280,6 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
         }
         WindowRequest::Restore => {
             if window.isMiniaturized() {
-                let target = if id == ROOT_ID {
-                    Target::Main
-                } else {
-                    Target::Own(id)
-                };
-                crate::window_state::suspend_min_size(surface, target, &window);
                 window.deminiaturize(None);
             }
         }
@@ -1338,6 +1348,7 @@ pub(crate) fn hide(surface: &Surface, id: NodeId, window: &NSWindow) {
         .unwrap_or(true)
     };
     if now {
+        crate::input::window_hidden(surface, id);
         window.orderOut(None);
         lost_key(surface, window);
         crate::app::sync_window_active(surface.key());
@@ -1354,6 +1365,7 @@ pub(crate) fn hidden_after_full_screen(surface: &Surface, target: Target) {
     let Some(window) = window_of(surface, id) else {
         return;
     };
+    crate::input::window_hidden(surface, id);
     window.orderOut(None);
     lost_key(surface, &window);
     report(surface, id);
@@ -1387,7 +1399,6 @@ fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
     // keyboard, unless the app focuses it.
     order_front(
         surface,
-        id,
         window,
         activate,
         focus || (focusable && activate),
@@ -1400,41 +1411,32 @@ fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
     });
 }
 
-/// Whether focus needs an explicit deminiaturization before ordering a
-/// window front. A key-capable window's `makeKeyAndOrderFront:` already owns
-/// that restore, so calling `deminiaturize:` first can overlap AppKit's Dock
-/// restore animation (#3624).
-fn needs_explicit_deminiaturize(focus: bool, key: bool, can_become_key: bool) -> bool {
-    focus && !(key && can_become_key)
+/// Whether a minimized key-capable window needs its restore and key steps
+/// separated. `makeKeyAndOrderFront:` combines them into an AppKit transaction
+/// that can produce stepped Dock frames for a large native window.
+fn direct_restore(minimized: bool, key: bool, can_become_key: bool) -> bool {
+    minimized && key && can_become_key
 }
 
 /// Orders `window` front: the app activates first when it may (ordering a
 /// window front in an inactive app leaves it behind the front app's), the
 /// window becomes key when it may.
-fn order_front(
-    surface: &Surface,
-    id: NodeId,
-    window: &NSWindow,
-    activate: bool,
-    key: bool,
-    focus: bool,
-) {
+fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, focus: bool) {
     let app = NSApplication::sharedApplication(surface.mtm);
-    if window.isMiniaturized() {
-        let target = if id == ROOT_ID {
-            Target::Main
-        } else {
-            Target::Own(id)
-        };
-        crate::window_state::suspend_min_size(surface, target, window);
-    }
+    let minimized = window.isMiniaturized();
     let can_become_key = window.canBecomeKeyWindow();
-    if needs_explicit_deminiaturize(focus, key, can_become_key) && window.isMiniaturized() {
+    let direct = direct_restore(minimized, key, can_become_key);
+    if focus && minimized && !direct {
         window.deminiaturize(None);
     }
     activation(app.isActive(), in_background(surface.mtm), activate, focus).apply(&app);
     if key && can_become_key {
-        window.makeKeyAndOrderFront(None);
+        if direct {
+            window.deminiaturize(None);
+            window.makeKeyWindow();
+        } else {
+            window.makeKeyAndOrderFront(None);
+        }
         became_key(surface, window);
     } else {
         window.orderFront(None);
@@ -1600,7 +1602,7 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     // holds the keyboard, so becoming key (a press, `focus()`) never lets
     // AppKit pick the first key view (a field, its text selected).
     window.setInitialFirstResponder(Some(view.ns()));
-    window.makeFirstResponder(Some(view.ns()));
+    crate::popup::make_first_responder(&window, Some(view.ns()));
     let parent = open.parent;
     let parent_window = parent.and_then(|p| window_of(surface, p));
     // Where it opens.
@@ -1759,7 +1761,7 @@ fn opening_position(
 
 /// A batch was applied: the windows waiting for their first frame show
 /// once one laid out at their size is in.
-pub(crate) fn batch_applied(surface: &Surface) {
+pub(crate) fn batch_applied(surface: &Rc<Surface>) {
     crate::box_none::batch_applied(surface);
     let ready: Vec<NodeId> = {
         let Ok(windows) = surface.windows.try_borrow() else {
@@ -1806,7 +1808,7 @@ pub(crate) fn laid_out(surface: &Surface, id: NodeId, size: Size<Points>) {
 
 /// Window `id` has its first frame (or waited long enough): it shows, in
 /// the mode it opens in.
-fn first_frame(surface: &Surface, id: NodeId) {
+fn first_frame(surface: &Rc<Surface>, id: NodeId) {
     let Some((window, activate, focus)) = surface.windows.try_borrow().ok().and_then(|windows| {
         let w = windows.get(&id)?;
         if w.showing.get() == Showing::Done {
@@ -1826,7 +1828,9 @@ fn first_frame(surface: &Surface, id: NodeId) {
     let key = focus || (window.canBecomeKeyWindow() && activate);
     // The root has held the keyboard since the window was made (a field
     // the app focused meanwhile keeps it).
-    order_front(surface, id, &window, activate, key, focus);
+    order_front(surface, &window, activate, key, focus);
+    // A mounted NSTextField can report focus before AppKit can install its editor.
+    crate::text_input::end_batch(surface);
     with_watch(surface, id, |watch| {
         crate::window_state::shown(watch, &window)
     });
@@ -1910,18 +1914,6 @@ pub(crate) fn main_shown(surface: &Surface) {
     if let Some(window) = surface.root.ns().window() {
         crate::window_state::shown(&surface.window, &window);
     }
-}
-
-/// Restores the current content minimum after AppKit finishes
-/// deminiaturizing a window.
-pub(crate) fn restore_min_size(surface: &Surface, target: Target, window: &NSWindow) {
-    let id = match target {
-        Target::Main => ROOT_ID,
-        Target::Own(id) => id,
-    };
-    let min =
-        with_held(surface, id, |held| held.min_size.get()).unwrap_or_else(|| NSSize::new(0.0, 0.0));
-    window.setContentMinSize(min);
 }
 
 // --- Reports ------------------------------------------------------------------------------
@@ -2074,16 +2066,35 @@ thread_local! {
     /// no window of an app that never activates key, so the app keeps
     /// which one would be, the one the test agent's keys go to.
     static BACKGROUND_KEY: RefCell<Option<objc2::rc::Weak<NSWindow>>> = const { RefCell::new(None) };
+    /// Whether the app runs in the background ([`in_background`]), once
+    /// known: told by [`set_activation_policy`] or asked of AppKit once.
+    static BACKGROUND: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Whether the app runs in the background: it never activates, and AppKit
-/// gives none of its windows the keyboard. Costly: AppKit asks Launch
-/// Services for the policy on every call (a round trip to another process,
-/// 0.5 ms and more), so checks that run per batch ask it last, after
-/// [`background_key`] (only ever set in such an app).
+/// gives none of its windows the keyboard. AppKit asks Launch Services for
+/// the policy on every call (a round trip to another process, 0.5 ms and
+/// more): a background app's display link asked it on every frame
+/// ([`is_key`], from [`link_root`]), so it is asked once and kept. Only
+/// [`crate::run_app`] makes an app Prohibited, and it says so
+/// ([`set_activation_policy`]).
 fn in_background(mtm: MainThreadMarker) -> bool {
-    NSApplication::sharedApplication(mtm).activationPolicy()
-        == objc2_app_kit::NSApplicationActivationPolicy::Prohibited
+    BACKGROUND.with(|b| {
+        *b.get().get_or_insert_with(|| {
+            NSApplication::sharedApplication(mtm).activationPolicy()
+                == objc2_app_kit::NSApplicationActivationPolicy::Prohibited
+        })
+    })
+}
+
+/// The app was given an activation policy: it runs in the background when
+/// that is `Prohibited` ([`in_background`]).
+pub(crate) fn set_activation_policy(policy: objc2_app_kit::NSApplicationActivationPolicy) {
+    BACKGROUND.with(|b| {
+        b.set(Some(
+            policy == objc2_app_kit::NSApplicationActivationPolicy::Prohibited,
+        ))
+    });
 }
 
 fn background_key() -> Option<Retained<NSWindow>> {
@@ -2095,22 +2106,9 @@ fn background_key() -> Option<Retained<NSWindow>> {
 pub(crate) fn app_key_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
     NSApplication::sharedApplication(mtm)
         .keyWindow()
+        // An overlay's panel holds the keyboard for its window.
+        .map(crate::popup::key_window)
         .or_else(|| background_key().filter(|_| in_background(mtm)))
-}
-
-/// The root view of the surface's key window, including a non-activating panel
-/// that is key while `NSApplication.keyWindow` is unset.
-pub(crate) fn key_window_root(surface: &Surface) -> Option<NshView> {
-    app_key_window(surface.mtm)
-        .and_then(|window| root_in(surface, &window))
-        .or_else(|| {
-            surface.windows.try_borrow().ok().and_then(|windows| {
-                windows
-                    .values()
-                    .find(|w| is_key(&w.window))
-                    .map(|w| w.view.clone())
-            })
-        })
 }
 
 /// Whether `window` has the keyboard (`WindowState.focused`): it is the
@@ -2125,6 +2123,7 @@ pub(crate) fn has_key_window(surface: &Surface) -> bool {
 
 pub(crate) fn is_key(window: &NSWindow) -> bool {
     window.isKeyWindow()
+        || crate::popup::panel_is_key(window)
         || (background_key().is_some_and(|k| &*k == window)
             && in_background(MainThreadMarker::from(window)))
 }
@@ -2420,6 +2419,7 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
 /// The surface stops (its main window closed, or its app ended): its
 /// windows go with it.
 pub(crate) fn close_all(surface: &Surface) {
+    crate::popup::clear(surface);
     let windows: Vec<(NodeId, AppWindow)> = surface.windows.borrow_mut().drain().collect();
     for (id, w) in windows {
         dock::set(surface.key(), id, None);
@@ -2519,6 +2519,8 @@ pub(crate) fn roots(surface: &Surface) -> Vec<NshView> {
 
 /// The root `window` shows, if it is one of the surface's windows.
 pub(crate) fn root_in(surface: &Surface, window: &NSWindow) -> Option<NshView> {
+    // An overlay's panel is in its window's ([`crate::popup`]).
+    let window = &*crate::popup::key_window(objc2::Message::retain(window));
     if surface.root.ns().window().as_deref() == Some(window) {
         return Some(surface.root.clone());
     }
@@ -2709,10 +2711,13 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &objc2_foundation::NSNotification) {
             let (key, id) = *self.ivars();
-            let blur = Surface::with_key(key).and_then(|surface| pending_blur(&surface, id));
+            let Some(blur) = Surface::with_key(key).and_then(|surface| pending_blur(&surface, id))
+            else {
+                return;
+            };
             // After AppKit picked the next key window.
             DispatchQueue::main().exec_async(move || {
-                if let (Some(blur), Some(surface)) = (blur, Surface::with_key(key)) {
+                if let Some(surface) = Surface::with_key(key) {
                     resigned_key(&surface, blur);
                 }
                 crate::app::sync_window_active(key);
@@ -3019,13 +3024,11 @@ mod tests {
     }
 
     #[test]
-    fn key_capable_focus_uses_make_key_and_order_front_for_restore() {
-        // `makeKeyAndOrderFront:` restores a key-capable minimized window;
-        // an explicit `deminiaturize:` would overlap that Dock transaction.
-        assert!(!needs_explicit_deminiaturize(true, true, true));
-        assert!(needs_explicit_deminiaturize(true, false, true));
-        assert!(needs_explicit_deminiaturize(true, true, false));
-        assert!(!needs_explicit_deminiaturize(false, true, true));
+    fn minimized_key_windows_restore_before_becoming_key() {
+        assert!(direct_restore(true, true, true));
+        assert!(!direct_restore(false, true, true));
+        assert!(!direct_restore(true, false, true));
+        assert!(!direct_restore(true, true, false));
     }
 
     #[test]

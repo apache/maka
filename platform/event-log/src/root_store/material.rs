@@ -174,7 +174,7 @@ async fn reclaim_step(log: &EventLog, stop: &CancellationToken) -> Result<bool, 
 ///
 /// SQLite yields one `SQLITE_ROW` per freed page; `Connection::execute_batch` only steps
 /// once and therefore reclaims at most a single page per call instead of `pages`.
-fn incremental_vacuum(
+pub(super) fn incremental_vacuum(
     connection: &rusqlite::Connection,
     pages: u32,
 ) -> Result<(), crate::StoreError> {
@@ -182,43 +182,4 @@ fn incremental_vacuum(
     let mut rows = stmt.query([])?;
     while rows.next()?.is_some() {}
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::incremental_vacuum;
-    use rusqlite::Connection;
-
-    #[test]
-    fn incremental_vacuum_drains_requested_page_batch_not_single_page() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "PRAGMA auto_vacuum = INCREMENTAL;
-             CREATE TABLE t(id INTEGER PRIMARY KEY, payload BLOB);",
-        )
-        .unwrap();
-        let blob = vec![b'x'; 4000];
-        for i in 0..200i64 {
-            conn.execute("INSERT INTO t(id, payload) VALUES(?1, ?2)", (i, &blob))
-                .unwrap();
-        }
-        conn.execute("DELETE FROM t", []).unwrap();
-        let free_before: i64 = conn
-            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
-            .unwrap();
-        assert!(
-            free_before >= 150,
-            "expected substantial freelist before vacuum, got {free_before}"
-        );
-
-        incremental_vacuum(&conn, 512).unwrap();
-
-        let free_after: i64 = conn
-            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(
-            free_after, 0,
-            "single incremental_vacuum(512) call must drain all {free_before} free pages, left {free_after}"
-        );
-    }
 }

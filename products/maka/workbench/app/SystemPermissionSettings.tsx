@@ -17,16 +17,7 @@
  * under the License.
  */
 
-import {
-  cleanup,
-  effect,
-  Notifications,
-  signal,
-  Text,
-  untracked,
-  View,
-  type NotificationPermission,
-} from 'nsh';
+import { cleanup, computed, effect, Notifications, Text, untracked, View } from 'nsh';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
   SettingsBody,
@@ -36,10 +27,11 @@ import {
   SettingsProblem,
   SettingsButton,
 } from './SettingsPage';
-import { C, captionTextStyle } from './ui';
+import { C, captionTextStyle, fontWeights } from './ui';
 import { SettingsSkeleton } from './Loading';
 import { tr, type MessageKey } from './locale';
 import {
+  createNotificationPermissionRow,
   createPermissionSettings,
   names,
   statusLabel,
@@ -47,76 +39,65 @@ import {
   type Subject,
 } from './permissionSettingsState';
 
-const notificationStatuses: Record<NotificationPermission, MessageKey> = {
-  default: 'Not requested',
-  granted: 'Allowed',
-  denied: 'Denied',
-  unavailable: 'Unavailable',
-};
-
 function NotificationPermissionRow({
   owner,
 }: {
   owner: ReturnType<typeof createPermissionSettings>;
 }) {
-  const status = signal<NotificationPermission | null>(null);
-  const busy = signal(false);
-  const error = signal('');
-  async function update(request = false) {
-    if (busy() || (request && status() !== 'default')) return;
-    busy.set(true);
-    error.set('');
-    try {
-      status.set(await (request ? Notifications.requestPermission() : Notifications.permission()));
-    } catch (reason) {
-      status.set(null);
-      error.set(String(reason));
-    } finally {
-      busy.set(false);
-    }
-  }
-  const statusText = () => {
-    const current = status();
-    return tr(current ? notificationStatuses[current] : busy() ? 'Loading…' : 'Unknown');
-  };
+  const row = createNotificationPermissionRow(owner, Notifications);
   effect(() => {
     // The page refreshes desktop status on mount, on focus and from its Refresh button.
     owner.desktop();
-    untracked(() => void update());
+    untracked(() => void row.update());
   });
   return (
     <SettingsRow
       strongLabel
       label={tr('permissionSettings.notifications')}
-      description={tr(
-        status() === 'denied'
-          ? 'permissionSettings.notificationsDenied'
-          : 'permissionSettings.notificationsPurpose',
-      )}
+      description={tr(row.descriptionKey())}
       detail={
-        <If when={error()}>
-          <SettingsProblem message={error()} retry={() => void update()} />
+        <If when={row.error()}>
+          <SettingsProblem message={row.error()} retry={() => void row.update()} />
         </If>
       }
       trailing={
-        <View class="flex-row items-center gap-2">
-          <Text
-            style={{
-              ...captionTextStyle,
-              color:
-                status() === 'granted' ? C.success : status() === 'denied' ? C.warning : C.muted,
-            }}
-          >
-            {statusText()}
-          </Text>
-          <If when={status() === 'default'}>
-            <SettingsButton
-              label={tr('Allow')}
-              accessibilityLabel={tr('Allow') + ' · ' + tr('permissionSettings.notifications')}
-              tone="primary"
-              disabled={busy()}
-              onPress={() => void update(true)}
-            />
+        <View class="flex-row items-center gap-1" style={{ flexShrink: 0 }}>
+          <View class="items-end justify-center" style={{ minWidth: 56, minHeight: 32 }}>
+            <If when={!row.requestable()}>
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  fontWeight: fontWeights.medium,
+                  lineHeight: 20,
+                  color:
+                    row.status() === 'granted' ? C.success : row.blocked() ? C.warning : C.muted,
+                }}
+              >
+                {tr(row.statusKey())}
+              </Text>
+            </If>
+            <If when={row.requestable()}>
+              <SettingsButton
+                label={tr('Allow')}
+                accessibilityLabel={tr('Allow') + ' · ' + tr('permissionSettings.notifications')}
+                tone="primary"
+                disabled={row.disabled()}
+                onPress={() => void row.update(true)}
+              />
+            </If>
+          </View>
+          <If when={row.canOpenSettings()}>
+            <View class="items-end justify-center" style={{ minHeight: 32 }}>
+              <SettingsButton
+                label={tr('Settings') + ' ↗'}
+                tone={row.settingsTone()}
+                accessibilityLabel={tr('permissionSetup.openSettings', {
+                  permission: tr('permissionSettings.notifications'),
+                })}
+                disabled={row.disabled()}
+                onPress={() => void row.openSettings()}
+              />
+            </View>
           </If>
         </View>
       }
@@ -141,24 +122,28 @@ export function SystemPermissionSettings({
     return d?.supported ? d : null;
   };
   const host = () => owner.host()?.status;
-  const row = (subject: Subject, grant: Grant, purpose: MessageKey) => {
+  const row = (subject: Subject, grant: Exclude<Grant, 'notifications'>, purpose: MessageKey) => {
     const file = grant === 'files' || grant === 'disk';
+    const desktopState = () =>
+      subject === 'desktop' && (grant === 'accessibility' || grant === 'screen_recording')
+        ? desktop()?.[grant]
+        : undefined;
     const value = () =>
       subject === 'host'
         ? host()?.grants.find((g) => g.grant === grant)?.state === 'effective'
         : grant === 'files' || grant === 'disk'
           ? undefined
-          : desktop()?.[grant];
+          : grant === 'microphone'
+            ? desktop()?.microphone
+            : desktopState() === 'effective';
     const local = () => subject === 'desktop' || !!owner.host()?.local;
     const pendingHost = () =>
       subject === 'host' &&
       host()?.grants.some((g) => g.grant === grant && g.state === 'pendingHost');
+    const pendingDesktop = () => desktopState() === 'pendingRestart';
+    const pending = () => pendingHost() || pendingDesktop();
     const blocked = () => value() === 'denied' || value() === 'restricted';
-    const showRestart = () =>
-      subject === 'desktop' &&
-      owner.restartHint() === grant &&
-      value() === false &&
-      desktop()?.canRestart;
+    const showRestart = () => pendingDesktop() && !!desktop()?.canRestart;
     const requestable = () => value() === false || value() === 'notDetermined';
     return (
       <SettingsRow
@@ -185,9 +170,14 @@ export function SystemPermissionSettings({
                 )}
               </Text>
             </If>
-            <If when={subject === 'desktop' && owner.restartHint() === grant && value() === false}>
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                {tr('permissionGuide.restartHint', { application: desktop()!.application })}
+            <If when={pendingDesktop()}>
+              <Text style={{ ...captionTextStyle, color: C.warning }}>
+                {tr(
+                  desktop()?.canRestart ? 'permissionGuide.restartHint' : 'permissionGuide.pending',
+                  {
+                    application: desktop()!.application,
+                  },
+                )}
               </Text>
             </If>
           </>
@@ -195,11 +185,11 @@ export function SystemPermissionSettings({
         trailing={
           <View class="flex-row items-center gap-1" style={{ flexShrink: 0 }}>
             <View class="items-end justify-center" style={{ minWidth: 56, minHeight: 32 }}>
-              <If when={!pendingHost() && !file && (!local() || !requestable())}>
+              <If when={!pending() && !file && (!local() || !requestable())}>
                 <Text
                   style={{
                     ...captionTextStyle,
-                    fontWeight: '500',
+                    fontWeight: fontWeights.medium,
                     lineHeight: 20,
                     color:
                       value() === true || value() === 'granted'
@@ -212,34 +202,32 @@ export function SystemPermissionSettings({
                   {tr(statusLabel(value()))}
                 </Text>
               </If>
-              <If when={pendingHost()}>
+              <If when={pendingHost() || (pendingDesktop() && !showRestart())}>
                 <SettingsButton
                   label={tr('permissionGuide.recheck')}
                   disabled={owner.busy()}
                   onPress={() => void owner.refresh()}
                 />
               </If>
-              <If when={local() && !pendingHost()}>
-                <If when={showRestart()}>
-                  <SettingsButton
-                    label={tr('permissionGuide.restart', { application: desktop()!.application })}
-                    disabled={owner.busy()}
-                    onPress={() => void owner.act('desktop', 'restart', grant)}
-                  />
-                </If>
-                <If when={!file && requestable() && !showRestart()}>
-                  <SettingsButton
-                    label={tr('Allow')}
-                    accessibilityLabel={tr('Allow') + ' · ' + tr(names[grant])}
-                    tone="primary"
-                    disabled={owner.busy()}
-                    onPress={() => void owner.act(subject, 'request', grant)}
-                  />
-                </If>
+              <If when={showRestart()}>
+                <SettingsButton
+                  label={tr('permissionGuide.restart', { application: desktop()!.application })}
+                  disabled={owner.busy()}
+                  onPress={() => void owner.act('desktop', 'restart', grant)}
+                />
+              </If>
+              <If when={local() && !pending() && !file && requestable()}>
+                <SettingsButton
+                  label={tr('Allow')}
+                  accessibilityLabel={tr('Allow') + ' · ' + tr(names[grant])}
+                  tone="primary"
+                  disabled={owner.busy()}
+                  onPress={() => void owner.act(subject, 'request', grant)}
+                />
               </If>
             </View>
             <View class="items-end justify-center" style={{ minHeight: 32 }}>
-              <If when={local() && !pendingHost()}>
+              <If when={local() && !pending()}>
                 <SettingsButton
                   label={(file ? tr('permissionSettings.go') : tr('Settings')) + ' ↗'}
                   tone={blocked() ? 'primary' : file ? undefined : 'quiet'}
@@ -264,6 +252,8 @@ export function SystemPermissionSettings({
       onPress={() => void owner.reveal(subject)}
     />
   );
+  const showDesktopFinder = computed(() => Boolean(desktop()?.canReveal));
+  const showHostFinder = computed(() => Boolean(owner.host()?.local && host()?.bundlePath));
   return (
     <SettingsBody>
       <If when={owner.actionError()}>
@@ -278,7 +268,7 @@ export function SystemPermissionSettings({
               <SettingsLede>{desktop()!.bundlePath!}</SettingsLede>
             </If>
           }
-          trailing={<If when={desktop()?.canReveal}>{finder('desktop')}</If>}
+          trailing={showDesktopFinder() ? finder('desktop') : undefined}
         >
           <If when={desktopAvailable}>
             <NotificationPermissionRow owner={owner} />
@@ -313,7 +303,7 @@ export function SystemPermissionSettings({
             </If>
           </>
         }
-        trailing={<If when={owner.host()?.local && host()?.bundlePath}>{finder('host')}</If>}
+        trailing={showHostFinder() ? finder('host') : undefined}
       >
         <If when={owner.hostError()}>
           <SettingsProblem message={owner.hostError()} retry={owner.refresh} />

@@ -92,8 +92,18 @@ final class SelectionHandle extends View {
         y = ny;
     }
 
-    void dismiss() {
+    private boolean dragging;
+
+    boolean dragging() {
+        return dragging;
+    }
+
+    /** Dismisses the handle popup; returns true if it ended an active drag. */
+    boolean dismiss() {
+        boolean wasDragging = dragging;
+        dragging = false;
         if (popup.isShowing()) popup.dismiss();
+        return wasDragging;
     }
 
     boolean contains(float rawX, float rawY) {
@@ -126,7 +136,10 @@ final class SelectionHandle extends View {
                 int[] offset = windowOffset(anchor);
                 touchDx = x + hotspot - (e.getRawX() - offset[0]);
                 touchDy = y - (e.getRawY() - offset[1]);
-                owner.handleDown();
+                if (!dragging) {
+                    dragging = true;
+                    owner.handleDown();
+                }
                 return true;
             }
             case android.view.MotionEvent.ACTION_MOVE: {
@@ -136,7 +149,10 @@ final class SelectionHandle extends View {
             }
             case android.view.MotionEvent.ACTION_UP:
             case android.view.MotionEvent.ACTION_CANCEL:
-                owner.handleUp();
+                if (dragging) {
+                    dragging = false;
+                    owner.handleUp();
+                }
                 return true;
             default:
                 return true;

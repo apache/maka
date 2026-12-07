@@ -1,0 +1,2581 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+//! Host-owned Markdown Notes storage and managed media assets.
+//!
+//! Stores personal notes as real UTF-8 `.md` files under `<state_root>/notes/`
+//! and content-addressed media assets under `<state_root>/notes/assets/`,
+//! keeping them accessible to UI clients across devices and to Agents via
+//! Service-to-Tool projection.
+
+use base64::Engine as _;
+use futures_util::future::BoxFuture;
+use maka_host_runtime::application::{
+    Context, Handler, HandlerError, HandlerResult, HandlerValue, NativeActivation, NativeContext,
+    NativeOwner, NativeRegistry,
+};
+use maka_notes_api::{
+    AbortAssetUploadInput, AbortAssetUploadOutput, AppendAssetChunkInput, AppendAssetChunkOutput,
+    BeginAssetUploadInput, BeginAssetUploadOutput, Configuration, CreateFolderInput,
+    CreateFolderOutput, CreateInput, CreateOutput, DeleteAssetsInput, DeleteAssetsOutput,
+    DeleteFolderInput, DeleteFolderOutput, DeleteInput, DeleteOutput, EXPORT, EditInput,
+    EditOutput, FinishAssetUploadInput, IMPLEMENTATION, ImportAssetInput, ListAssetsInput,
+    ListAssetsOutput, ListInput, ListOutput, MoveInput, MoveOutput, NoteAsset, NoteAssetInfo,
+    NoteAssetRef, NoteDocument, NoteSummary, PatchInput, ReadAssetChunkInput, ReadAssetChunkOutput,
+    ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput, ResolveAssetInput, ResolveAssetOutput,
+    ResolvedAsset, StoreAssetInput, StoreAssetOutput, WatchEvent, WatchInput, WriteAction,
+    WriteInput, WriteOutput, contract,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{Read as _, Seek as _, SeekFrom, Write as _},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{Mutex, broadcast};
+use tokio_util::sync::CancellationToken;
+
+/// Bounded per-chunk ceiling so each RPC call stays well under the 16 MiB
+/// control frame limit and 64 MiB out-of-band resource window, while total
+/// streamed asset size is unbounded.
+const MAX_UPLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_READ_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const MAX_READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Guard on single-shot readAsset so base64 JSON stays below the 16 MiB RPC
+/// frame limit; larger assets stream through readAssetChunk.
+const MAX_INLINE_READ_ASSET_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_ACTIVE_UPLOADS: usize = 64;
+const STALE_TEMP_TTL: Duration = Duration::from_secs(60 * 60);
+const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
+
+pub fn provide(registry: &mut NativeRegistry) -> Result<(), String> {
+    registry.insert(
+        IMPLEMENTATION.into(),
+        Arc::new(|context, input| Box::pin(activate(context, input))),
+    )
+}
+
+async fn activate(context: NativeContext, input: Value) -> NativeActivation {
+    let opened = async {
+        let _config: Configuration =
+            serde_json::from_value(input).map_err(|_| "notes_configuration_invalid".to_owned())?;
+        let persistence = context
+            .persistence()
+            .ok_or_else(|| "notes_requires_persistence".to_owned())?;
+        let root = persistence
+            .store()
+            .owned_root()
+            .map_err(|_| "notes_root_unavailable".to_owned())?;
+        let identity = serde_json::to_vec(&(
+            context.package().id.as_str(),
+            maka_plugin_core::scope::Scope::Profile,
+        ))
+        .map_err(|_| "notes_namespace_serialize_failed".to_owned())?;
+        let dir_hash = hex::encode(Sha256::digest(identity));
+        let legacy_dir = root.canonical_path().join("notes");
+        let notes_dir = root.canonical_path().join("plugin-data").join(dir_hash);
+        let dir_for_init = notes_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            migrate_legacy_dir_once(&legacy_dir, &dir_for_init)?;
+            ensure_dirs(&dir_for_init)?;
+            sweep_stale_temp_assets(&dir_for_init);
+            Ok::<_, String>(())
+        })
+        .await
+        .map_err(|_| "notes_init_join_failed".to_owned())??;
+        let (events, _) = broadcast::channel(128);
+        Ok::<_, String>(Arc::new(NotesStore {
+            root_id: root.root_id().to_owned(),
+            notes_dir,
+            write_lock: Mutex::new(()),
+            summary_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            active_uploads: std::sync::Mutex::new(BTreeMap::new()),
+            events,
+            stopping: CancellationToken::new(),
+        }))
+    }
+    .await;
+
+    match opened {
+        Ok(store) => {
+            let service = Arc::new(Service(store));
+            NativeActivation {
+                exports: Ok(BTreeMap::from([(
+                    EXPORT.into(),
+                    maka_plugin_core::runtime::Published {
+                        contract: contract(),
+                        value: service.clone() as Arc<dyn Handler>,
+                    },
+                )])),
+                owner: service,
+            }
+        }
+        Err(error) => NativeActivation {
+            exports: Err(error),
+            owner: Arc::new(()),
+        },
+    }
+}
+
+struct CachedSummary {
+    modified: Option<SystemTime>,
+    len: u64,
+    summary: NoteSummary,
+    search_haystack: String,
+    asset_refs: Vec<String>,
+}
+
+type SummaryMap = BTreeMap<String, Arc<CachedSummary>>;
+type SummaryCache = Arc<std::sync::Mutex<SummaryMap>>;
+
+const UPLOAD_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+struct ActiveUpload {
+    tmp_path: PathBuf,
+    file: Option<fs::File>,
+    mime: String,
+    ext: String,
+    hasher: Sha256,
+    bytes_written: u64,
+    last_activity: Instant,
+    committed: bool,
+}
+
+fn drop_uploads_off_thread(uploads: Vec<Arc<Mutex<ActiveUpload>>>) {
+    if uploads.is_empty() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || drop(uploads));
+    } else {
+        drop(uploads);
+    }
+}
+
+impl Drop for ActiveUpload {
+    fn drop(&mut self) {
+        let file = self.file.take();
+        let unlink_path = (!self.committed).then(|| std::mem::take(&mut self.tmp_path));
+        if file.is_none() && unlink_path.is_none() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                drop(file);
+                if let Some(path) = unlink_path
+                    && !path.as_os_str().is_empty()
+                {
+                    let _ = fs::remove_file(path);
+                }
+            });
+        } else {
+            drop(file);
+            if let Some(path) = unlink_path
+                && !path.as_os_str().is_empty()
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+struct NotesStore {
+    root_id: String,
+    notes_dir: PathBuf,
+    write_lock: Mutex<()>,
+    summary_cache: SummaryCache,
+    active_uploads: std::sync::Mutex<BTreeMap<String, Arc<Mutex<ActiveUpload>>>>,
+    events: broadcast::Sender<WatchEvent>,
+    stopping: CancellationToken,
+}
+
+struct Service(Arc<NotesStore>);
+
+impl NativeOwner for Service {
+    fn execution_basis(&self) -> Option<Value> {
+        serde_json::to_value(&self.0.root_id).ok()
+    }
+
+    fn prepare_retirement(
+        &self,
+    ) -> Option<Box<dyn maka_host_runtime::application::NativeRetirement>> {
+        let now = Instant::now();
+        let has_live_upload = self.0.active_uploads.lock().ok()?.values().any(|entry| {
+            entry.try_lock().map_or(true, |guard| {
+                now.duration_since(guard.last_activity) < UPLOAD_IDLE_TTL
+            })
+        });
+        (!has_live_upload).then(|| Box::new(()) as _)
+    }
+
+    fn close(&self) -> BoxFuture<'static, Result<(), String>> {
+        self.0.stopping.cancel();
+        let drained: Vec<Arc<Mutex<ActiveUpload>>> = self
+            .0
+            .active_uploads
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard).into_values().collect())
+            .unwrap_or_default();
+        drop_uploads_off_thread(drained);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl Handler for Service {
+    fn call(
+        &self,
+        method: String,
+        input: Value,
+        context: Context,
+    ) -> BoxFuture<'static, HandlerResult> {
+        let store = self.0.clone();
+        Box::pin(async move {
+            if store.stopping.is_cancelled() || context.scope().cancellation.is_cancelled() {
+                return Err(HandlerError::from("notes_closed"));
+            }
+            match method.as_str() {
+                "list" => {
+                    let input: ListInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_list_invalid: {e}")))?;
+                    let output = store.list(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "read" => {
+                    let input: ReadInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_read_invalid: {e}")))?;
+                    let output = store.read(&input.id).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "readAsset" => {
+                    let input: ReadAssetInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_read_asset_invalid: {e}"))
+                    })?;
+                    let output = store
+                        .read_asset(&input.id)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "readAssetChunk" => {
+                    let input: ReadAssetChunkInput =
+                        serde_json::from_value(input).map_err(|e| {
+                            HandlerError::from(format!("notes_read_asset_chunk_invalid: {e}"))
+                        })?;
+                    let output = store
+                        .read_asset_chunk(input)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "create" => {
+                    let input: CreateInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_create_invalid: {e}")))?;
+                    let output = store.create(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "edit" => {
+                    let input: EditInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_edit_invalid: {e}")))?;
+                    let output = store.edit(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "patch" => {
+                    let input: PatchInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_patch_invalid: {e}")))?;
+                    let output = store.patch(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "moveNote" => {
+                    let input: MoveInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_move_invalid: {e}")))?;
+                    let output = store.move_note(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "write" => {
+                    let input: WriteInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_write_invalid: {e}")))?;
+                    let output = store.write(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "createFolder" => {
+                    let input: CreateFolderInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_create_folder_invalid: {e}"))
+                    })?;
+                    let output = store
+                        .create_folder(input)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "deleteFolder" => {
+                    let input: DeleteFolderInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_delete_folder_invalid: {e}"))
+                    })?;
+                    let output = store
+                        .delete_folder(input)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "delete" => {
+                    let input: DeleteInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_delete_invalid: {e}")))?;
+                    let output = store.delete(&input.id).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "storeAsset" => {
+                    let input: StoreAssetInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_store_asset_invalid: {e}"))
+                    })?;
+                    let output = store.store_asset(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "importAsset" => {
+                    let input: ImportAssetInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_import_asset_invalid: {e}"))
+                    })?;
+                    let output = store
+                        .import_asset(input)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "beginAssetUpload" => {
+                    let input: BeginAssetUploadInput =
+                        serde_json::from_value(input).map_err(|e| {
+                            HandlerError::from(format!("notes_begin_upload_invalid: {e}"))
+                        })?;
+                    let output = store
+                        .begin_asset_upload(input)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "appendAssetChunk" => {
+                    let input: AppendAssetChunkInput =
+                        serde_json::from_value(input).map_err(|e| {
+                            HandlerError::from(format!("notes_append_chunk_invalid: {e}"))
+                        })?;
+                    let resource_bytes = match context.attachments().get("chunk") {
+                        Some(resource) => {
+                            let len = resource.bytes();
+                            if len == 0 {
+                                return Err(HandlerError::from("notes_asset_chunk_empty"));
+                            }
+                            if len > MAX_UPLOAD_CHUNK_BYTES {
+                                return Err(HandlerError::from("notes_asset_chunk_too_large"));
+                            }
+                            Some(resource.read(0..len).map_err(|e| {
+                                HandlerError::from(format!("notes_asset_chunk_read_failed: {e}"))
+                            })?)
+                        }
+                        None => None,
+                    };
+                    let output = store
+                        .append_asset_chunk(input, resource_bytes)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "finishAssetUpload" => {
+                    let input: FinishAssetUploadInput =
+                        serde_json::from_value(input).map_err(|e| {
+                            HandlerError::from(format!("notes_finish_upload_invalid: {e}"))
+                        })?;
+                    let output = store
+                        .finish_asset_upload(&input.upload_id)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "abortAssetUpload" => {
+                    let input: AbortAssetUploadInput =
+                        serde_json::from_value(input).map_err(|e| {
+                            HandlerError::from(format!("notes_abort_upload_invalid: {e}"))
+                        })?;
+                    let output = store
+                        .abort_asset_upload(&input.upload_id)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "resolveAsset" => {
+                    let input: ResolveAssetInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_resolve_asset_invalid: {e}"))
+                    })?;
+                    let output = store
+                        .resolve_asset(&input.id)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "listAssets" => {
+                    let _input: ListAssetsInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_list_assets_invalid: {e}"))
+                    })?;
+                    let output = store.list_assets().await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "deleteAssets" => {
+                    let input: DeleteAssetsInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_delete_assets_invalid: {e}"))
+                    })?;
+                    let output = store
+                        .delete_assets(input)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "watch" => {
+                    let _input: WatchInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_watch_invalid: {e}")))?;
+                    store.watch(&context).await.map_err(HandlerError::from)?;
+                    Ok(HandlerValue::Json(Value::Null))
+                }
+                _ => Err(HandlerError::from(format!(
+                    "notes_unknown_method: {method}"
+                ))),
+            }
+        })
+    }
+}
+
+fn encode<T: serde::Serialize>(value: T) -> HandlerResult {
+    serde_json::to_value(value)
+        .map(HandlerValue::Json)
+        .map_err(|e| HandlerError::from(format!("notes_encode_failed: {e}")))
+}
+
+impl NotesStore {
+    fn invalidate_summary(&self, id: &str) {
+        if let Ok(mut guard) = self.summary_cache.lock() {
+            guard.remove(id);
+        }
+    }
+
+    async fn list(&self, input: ListInput) -> Result<ListOutput, String> {
+        let dir = self.notes_dir.clone();
+        let cache = self.summary_cache.clone();
+        let query = input.query.map(|q| q.trim().to_lowercase());
+        let mut out =
+            tokio::task::spawn_blocking(move || list_sync(&dir, &cache, query.as_deref()))
+                .await
+                .map_err(|_| "notes_list_join_failed".to_owned())??;
+        out.root_id = Some(self.root_id.clone());
+        Ok(out)
+    }
+
+    async fn read(&self, id: &str) -> Result<ReadOutput, String> {
+        validate_id(id)?;
+        let dir = self.notes_dir.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || read_sync(&dir, &id))
+            .await
+            .map_err(|_| "notes_read_join_failed".to_owned())?
+    }
+
+    async fn create(&self, input: CreateInput) -> Result<CreateOutput, String> {
+        let id = match input.id {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                validate_id(raw.trim())?;
+                raw.trim().to_owned()
+            }
+            _ => format!("n-{}", uuid::Uuid::now_v7().simple()),
+        };
+        let title = input
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Untitled")
+            .to_owned();
+        let content = input.content.unwrap_or_else(|| format!("# {title}\n\n"));
+        if content.len() > MAX_NOTE_BYTES {
+            return Err("notes_content_too_large".into());
+        }
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let id_clone = id.clone();
+        let note = tokio::task::spawn_blocking(move || {
+            ensure_dirs(&dir)?;
+            if note_path(&dir, &id_clone).exists() {
+                return Err(format!(
+                    "notes_already_exists: note `{id_clone}` already exists; use NoteWrite with expectedRevision"
+                ));
+            }
+            write_note_sync(&dir, &id_clone, &content)
+        })
+        .await
+        .map_err(|_| "notes_create_join_failed".to_owned())??;
+        self.invalidate_summary(&note.id);
+        let _ = self.events.send(WatchEvent::Changed {
+            id: note.id.clone(),
+            revision: note.revision.clone(),
+        });
+        Ok(CreateOutput { note })
+    }
+
+    async fn edit(&self, input: EditInput) -> Result<EditOutput, String> {
+        validate_id(&input.id)?;
+        if input.content.len() > MAX_NOTE_BYTES {
+            return Err("notes_content_too_large".into());
+        }
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let id = input.id.clone();
+        let expected = input.expected_revision.clone();
+        let content = input.content;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let existing = read_sync(&dir, &id)?.note;
+            let Some(current) = existing else {
+                return Ok::<_, String>(EditOutput::NotFound);
+            };
+            if let Some(exp) = expected
+                && exp != current.revision
+            {
+                return Ok(EditOutput::Conflict { current });
+            }
+            let updated = write_note_sync(&dir, &id, &content)?;
+            Ok(EditOutput::Updated { note: updated })
+        })
+        .await
+        .map_err(|_| "notes_edit_join_failed".to_owned())??;
+        if let EditOutput::Updated { ref note } = outcome {
+            self.invalidate_summary(&note.id);
+            let _ = self.events.send(WatchEvent::Changed {
+                id: note.id.clone(),
+                revision: note.revision.clone(),
+            });
+        }
+        Ok(outcome)
+    }
+
+    async fn patch(&self, input: PatchInput) -> Result<EditOutput, String> {
+        validate_id(&input.id)?;
+        if input.old_string.is_empty() {
+            return Err("notes_patch_empty_old_string".into());
+        }
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let id = input.id.clone();
+        let expected = input.expected_revision.clone();
+        let old_str = input.old_string;
+        let new_str = input.new_string;
+        let replace_all = input.replace_all;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let existing = read_sync(&dir, &id)?.note;
+            let Some(current) = existing else {
+                return Ok::<_, String>(EditOutput::NotFound);
+            };
+            if let Some(exp) = expected
+                && exp != current.revision
+            {
+                return Ok(EditOutput::Conflict { current });
+            }
+            let Some(first_pos) = current.content.find(&old_str) else {
+                return Err("notes_patch_not_found: oldString not found in note".into());
+            };
+            let next_start = first_pos
+                + current.content[first_pos..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+            if !replace_all && current.content[next_start..].contains(&old_str) {
+                return Err(
+                    "notes_patch_ambiguous: oldString matched multiple times; provide more surrounding context or set replaceAll=true"
+                        .into(),
+                );
+            }
+            let replace_count = if replace_all {
+                current.content.matches(&old_str).count()
+            } else {
+                1
+            };
+            let removed = replace_count
+                .checked_mul(old_str.len())
+                .ok_or_else(|| "notes_content_too_large".to_owned())?;
+            let added = replace_count
+                .checked_mul(new_str.len())
+                .ok_or_else(|| "notes_content_too_large".to_owned())?;
+            let next_len = current
+                .content
+                .len()
+                .checked_sub(removed)
+                .and_then(|base| base.checked_add(added))
+                .ok_or_else(|| "notes_content_too_large".to_owned())?;
+            if next_len > MAX_NOTE_BYTES {
+                return Err("notes_content_too_large".into());
+            }
+            let next_content = if replace_all {
+                current.content.replace(&old_str, &new_str)
+            } else {
+                current.content.replacen(&old_str, &new_str, 1)
+            };
+            let updated = write_note_sync(&dir, &id, &next_content)?;
+            Ok(EditOutput::Updated { note: updated })
+        })
+        .await
+        .map_err(|_| "notes_patch_join_failed".to_owned())??;
+        if let EditOutput::Updated { ref note } = outcome {
+            self.invalidate_summary(&note.id);
+            let _ = self.events.send(WatchEvent::Changed {
+                id: note.id.clone(),
+                revision: note.revision.clone(),
+            });
+        }
+        Ok(outcome)
+    }
+
+    async fn move_note(&self, input: MoveInput) -> Result<MoveOutput, String> {
+        let src_id = input.id.trim().to_owned();
+        let dst_id = input.target_id.trim().to_owned();
+        validate_id(&src_id)?;
+        validate_id(&dst_id)?;
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let src_clone = src_id.clone();
+        let dst_clone = dst_id.clone();
+        let note = tokio::task::spawn_blocking(move || {
+            let src_path = note_path(&dir, &src_clone);
+            if !src_path.is_file() {
+                return Err(format!("notes_not_found: {src_clone}"));
+            }
+            if src_clone == dst_clone {
+                return read_sync(&dir, &src_clone)?
+                    .note
+                    .ok_or_else(|| format!("notes_not_found: {src_clone}"));
+            }
+            let content =
+                fs::read_to_string(&src_path).map_err(|e| format!("notes_read_failed: {e}"))?;
+            let meta = fs::metadata(&src_path).map_err(|e| format!("notes_stat_failed: {e}"))?;
+            let dst_path = note_path(&dir, &dst_clone);
+            if dst_path.exists() {
+                return Err(format!(
+                    "notes_already_exists: target note `{dst_clone}` already exists"
+                ));
+            }
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("notes_mkdir_failed: {e}"))?;
+            }
+            fs::rename(&src_path, &dst_path).map_err(|e| format!("notes_move_failed: {e}"))?;
+            let title = extract_title(&content, "Untitled");
+            Ok::<_, String>(NoteDocument {
+                id: dst_clone.clone(),
+                title,
+                uri: note_uri(&dst_clone),
+                revision: revision_of(&content),
+                content,
+                updated_at: mtime_ms(&meta),
+            })
+        })
+        .await
+        .map_err(|_| "notes_move_join_failed".to_owned())??;
+        if src_id != dst_id {
+            self.invalidate_summary(&src_id);
+            self.invalidate_summary(&dst_id);
+            let _ = self.events.send(WatchEvent::Moved {
+                from_id: src_id,
+                to_id: note.id.clone(),
+                revision: note.revision.clone(),
+            });
+        }
+        Ok(MoveOutput { note })
+    }
+
+    async fn write(&self, input: WriteInput) -> Result<WriteOutput, String> {
+        match input.action {
+            WriteAction::Write => {
+                if input.old_string.is_some()
+                    || input.new_string.is_some()
+                    || input.target_id.is_some()
+                    || input.replace_all
+                {
+                    return Err(
+                        "notes_write_unexpected_fields: use action='patch' for oldString/newString or action='move' for targetId"
+                            .into(),
+                    );
+                }
+                let raw_id = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                if raw_id.is_none() {
+                    if input.expected_revision.is_some() {
+                        return Err("notes_write_id_required_for_expected_revision".into());
+                    }
+                    let created = self
+                        .create(CreateInput {
+                            id: None,
+                            title: input.title,
+                            content: input.content,
+                        })
+                        .await?;
+                    return Ok(WriteOutput::Created { note: created.note });
+                }
+                let id = raw_id.unwrap().to_owned();
+                validate_id(&id)?;
+                if let Some(ref content) = input.content
+                    && content.len() > MAX_NOTE_BYTES
+                {
+                    return Err("notes_content_too_large".into());
+                }
+                let _guard = self.write_lock.lock().await;
+                let dir = self.notes_dir.clone();
+                let id_clone = id.clone();
+                let title = input.title;
+                let content = input.content;
+                let expected = input.expected_revision;
+                let outcome = tokio::task::spawn_blocking(move || {
+                    ensure_dirs(&dir)?;
+                    if let Some(current) = read_sync(&dir, &id_clone)?.note {
+                        if let Some(exp) = expected
+                            && exp != current.revision
+                        {
+                            return Ok::<_, String>(WriteOutput::Conflict { current });
+                        }
+                        let Some(next_content) = content else {
+                            return Err("notes_write_content_required".into());
+                        };
+                        let updated = write_note_sync(&dir, &id_clone, &next_content)?;
+                        Ok(WriteOutput::Updated { note: updated })
+                    } else {
+                        if expected.is_some() {
+                            return Ok(WriteOutput::NotFound);
+                        }
+                        let fallback_title = title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Untitled");
+                        let initial = content.unwrap_or_else(|| {
+                            format!(
+                                "# {fallback_title}
+
+"
+                            )
+                        });
+                        if initial.len() > MAX_NOTE_BYTES {
+                            return Err("notes_content_too_large".into());
+                        }
+                        let created = write_note_sync(&dir, &id_clone, &initial)?;
+                        Ok(WriteOutput::Created { note: created })
+                    }
+                })
+                .await
+                .map_err(|_| "notes_write_join_failed".to_owned())??;
+                if let WriteOutput::Created { ref note } | WriteOutput::Updated { ref note } =
+                    outcome
+                {
+                    self.invalidate_summary(&note.id);
+                    let _ = self.events.send(WatchEvent::Changed {
+                        id: note.id.clone(),
+                        revision: note.revision.clone(),
+                    });
+                }
+                Ok(outcome)
+            }
+            WriteAction::Patch => {
+                if input.content.is_some() || input.title.is_some() || input.target_id.is_some() {
+                    return Err(
+                        "notes_patch_unexpected_fields: action='patch' only accepts id, oldString, newString, replaceAll, and expectedRevision"
+                            .into(),
+                    );
+                }
+                let id = input
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "notes_patch_id_required".to_owned())?
+                    .to_owned();
+                let old_string = input
+                    .old_string
+                    .ok_or_else(|| "notes_patch_old_string_required".to_owned())?;
+                let new_string = input
+                    .new_string
+                    .ok_or_else(|| "notes_patch_new_string_required".to_owned())?;
+                let out = self
+                    .patch(PatchInput {
+                        id,
+                        old_string,
+                        new_string,
+                        replace_all: input.replace_all,
+                        expected_revision: input.expected_revision,
+                    })
+                    .await?;
+                Ok(match out {
+                    EditOutput::Updated { note } => WriteOutput::Patched { note },
+                    EditOutput::Conflict { current } => WriteOutput::Conflict { current },
+                    EditOutput::NotFound => WriteOutput::NotFound,
+                })
+            }
+            WriteAction::Move => {
+                if input.content.is_some()
+                    || input.title.is_some()
+                    || input.old_string.is_some()
+                    || input.new_string.is_some()
+                    || input.replace_all
+                    || input.expected_revision.is_some()
+                {
+                    return Err(
+                        "notes_move_unexpected_fields: action='move' only accepts id and targetId"
+                            .into(),
+                    );
+                }
+                let id = input
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "notes_move_id_required".to_owned())?
+                    .to_owned();
+                let target_id = input
+                    .target_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "notes_move_target_id_required".to_owned())?
+                    .to_owned();
+                let out = self.move_note(MoveInput { id, target_id }).await?;
+                Ok(WriteOutput::Moved { note: out.note })
+            }
+        }
+    }
+
+    async fn create_folder(&self, input: CreateFolderInput) -> Result<CreateFolderOutput, String> {
+        let clean = normalize_folder_path(&input.path)?;
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let path_clone = clean.clone();
+        tokio::task::spawn_blocking(move || {
+            let target = folder_path(&dir, &path_clone);
+            fs::create_dir_all(&target).map_err(|e| format!("notes_mkdir_failed: {e}"))
+        })
+        .await
+        .map_err(|_| "notes_create_folder_join_failed".to_owned())??;
+        Ok(CreateFolderOutput { path: clean })
+    }
+
+    async fn delete_folder(&self, input: DeleteFolderInput) -> Result<DeleteFolderOutput, String> {
+        let clean = normalize_folder_path(&input.path)?;
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let path_clone = clean.clone();
+        let deleted = tokio::task::spawn_blocking(move || {
+            let target = folder_path(&dir, &path_clone);
+            match fs::remove_dir(&target) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(format!("notes_folder_not_empty: {err}")),
+            }
+        })
+        .await
+        .map_err(|_| "notes_delete_folder_join_failed".to_owned())??;
+        Ok(DeleteFolderOutput { deleted })
+    }
+
+    async fn delete(&self, id: &str) -> Result<DeleteOutput, String> {
+        validate_id(id)?;
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let id_owned = id.to_owned();
+        let deleted = tokio::task::spawn_blocking(move || {
+            let path = note_path(&dir, &id_owned);
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(format!("notes_delete_failed: {err}")),
+            }
+        })
+        .await
+        .map_err(|_| "notes_delete_join_failed".to_owned())??;
+        if deleted {
+            self.invalidate_summary(id);
+            let _ = self.events.send(WatchEvent::Deleted { id: id.to_owned() });
+        }
+        Ok(DeleteOutput { deleted })
+    }
+
+    async fn store_asset(&self, input: StoreAssetInput) -> Result<StoreAssetOutput, String> {
+        let mime = normalize_mime(&input.mime_type)?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(input.data_base64.trim())
+            .map_err(|_| "notes_asset_invalid_base64".to_owned())?;
+        if bytes.is_empty() {
+            return Err("notes_asset_empty".into());
+        }
+        let ext = extension_for_mime(&mime, input.filename.as_deref());
+        let hash = hex::encode(Sha256::digest(&bytes));
+        let asset_id = format!("{hash}.{ext}");
+        let byte_length = bytes.len() as u64;
+        let dir = self.notes_dir.clone();
+        let id_clone = asset_id.clone();
+        let mime_clone = mime.clone();
+        tokio::task::spawn_blocking(move || store_asset_sync(&dir, &id_clone, &mime_clone, &bytes))
+            .await
+            .map_err(|_| "notes_store_asset_join_failed".to_owned())??;
+        let playback_url = Some(file_url_for_path(
+            &self.notes_dir.join("assets").join(&asset_id),
+        ));
+        Ok(StoreAssetOutput {
+            uri: format!("note-asset://{asset_id}"),
+            id: asset_id,
+            mime_type: mime,
+            byte_length,
+            playback_url,
+        })
+    }
+
+    async fn import_asset(&self, input: ImportAssetInput) -> Result<StoreAssetOutput, String> {
+        let dir = self.notes_dir.clone();
+        let raw_path = input.path;
+        tokio::task::spawn_blocking(move || import_asset_sync(&dir, &raw_path))
+            .await
+            .map_err(|_| "notes_import_asset_join_failed".to_owned())?
+    }
+
+    async fn begin_asset_upload(
+        &self,
+        input: BeginAssetUploadInput,
+    ) -> Result<BeginAssetUploadOutput, String> {
+        let mime = normalize_mime(&input.mime_type)?;
+        let ext = extension_for_mime(&mime, input.filename.as_deref());
+        let upload_id = uuid::Uuid::now_v7().simple().to_string();
+        let dir = self.notes_dir.clone();
+        let tmp_name = format!(".upload-{upload_id}.tmp");
+        let (tmp_path, file) = tokio::task::spawn_blocking(move || {
+            let assets_dir = dir.join("assets");
+            fs::create_dir_all(&assets_dir)
+                .map_err(|e| format!("notes_assets_mkdir_failed: {e}"))?;
+            let tmp_path = assets_dir.join(&tmp_name);
+            let file = fs::File::create(&tmp_path)
+                .map_err(|e| format!("notes_upload_create_failed: {e}"))?;
+            Ok::<_, String>((tmp_path, file))
+        })
+        .await
+        .map_err(|_| "notes_begin_upload_join_failed".to_owned())??;
+
+        let now = Instant::now();
+        let upload = Arc::new(Mutex::new(ActiveUpload {
+            tmp_path,
+            file: Some(file),
+            mime,
+            ext,
+            hasher: Sha256::new(),
+            bytes_written: 0,
+            last_activity: now,
+            committed: false,
+        }));
+        let mut evicted = Vec::new();
+        let insert_res: Result<(), (String, Arc<Mutex<ActiveUpload>>)> = {
+            let mut guard = self
+                .active_uploads
+                .lock()
+                .map_err(|_| "notes_uploads_lock_poisoned".to_owned())?;
+            let expired_ids: Vec<String> = guard
+                .iter()
+                .filter_map(|(id, entry)| {
+                    entry
+                        .try_lock()
+                        .ok()
+                        .filter(|u| {
+                            now.saturating_duration_since(u.last_activity) >= UPLOAD_IDLE_TTL
+                        })
+                        .map(|_| id.clone())
+                })
+                .collect();
+            for id in expired_ids {
+                if let Some(stale) = guard.remove(&id) {
+                    evicted.push(stale);
+                }
+            }
+            if guard.len() >= MAX_ACTIVE_UPLOADS {
+                Err(("notes_too_many_active_uploads".into(), upload))
+            } else {
+                guard.insert(upload_id.clone(), upload);
+                Ok(())
+            }
+        };
+        drop_uploads_off_thread(evicted);
+        if let Err((err, rejected)) = insert_res {
+            drop_uploads_off_thread(vec![rejected]);
+            return Err(err);
+        }
+        Ok(BeginAssetUploadOutput {
+            upload_id,
+            max_chunk_bytes: MAX_UPLOAD_CHUNK_BYTES as u64,
+        })
+    }
+
+    async fn append_asset_chunk(
+        &self,
+        input: AppendAssetChunkInput,
+        resource_bytes: Option<Vec<u8>>,
+    ) -> Result<AppendAssetChunkOutput, String> {
+        let bytes = match (resource_bytes, input.data_base64) {
+            (Some(raw), None) => raw,
+            (None, Some(b64)) => base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|_| "notes_asset_invalid_base64".to_owned())?,
+            (Some(_), Some(_)) => return Err("notes_asset_chunk_ambiguous_source".into()),
+            (None, None) => return Err("notes_asset_chunk_missing_payload".into()),
+        };
+        if bytes.is_empty() {
+            return Err("notes_asset_chunk_empty".into());
+        }
+        if bytes.len() > MAX_UPLOAD_CHUNK_BYTES {
+            return Err("notes_asset_chunk_too_large".into());
+        }
+        let upload = {
+            let guard = self
+                .active_uploads
+                .lock()
+                .map_err(|_| "notes_uploads_lock_poisoned".to_owned())?;
+            guard
+                .get(&input.upload_id)
+                .cloned()
+                .ok_or_else(|| format!("notes_upload_not_found: {}", input.upload_id))?
+        };
+        let mut guard = upload.lock().await;
+        if input.offset != guard.bytes_written {
+            return Err(format!(
+                "notes_upload_offset_mismatch: expected {}, got {}",
+                guard.bytes_written, input.offset
+            ));
+        }
+        let mut file = guard
+            .file
+            .take()
+            .ok_or_else(|| "notes_upload_closed".to_owned())?;
+        let chunk_len = bytes.len() as u64;
+        let (file, write_res) = tokio::task::spawn_blocking(move || {
+            let res = file
+                .write_all(&bytes)
+                .map_err(|e| format!("notes_upload_write_failed: {e}"));
+            (file, res, bytes)
+        })
+        .await
+        .map_err(|_| "notes_append_chunk_join_failed".to_owned())
+        .map(|(f, r, b)| {
+            if r.is_ok() {
+                guard.hasher.update(&b);
+            }
+            (f, r)
+        })?;
+        if let Err(err) = write_res {
+            // Invalidate the upload so a partial write can never be appended to or committed.
+            let removed = self
+                .active_uploads
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&input.upload_id));
+            drop(guard);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    drop(file);
+                    drop(removed);
+                });
+            }
+            return Err(err);
+        }
+        guard.file = Some(file);
+        guard.bytes_written = guard.bytes_written.saturating_add(chunk_len);
+        guard.last_activity = Instant::now();
+        Ok(AppendAssetChunkOutput {
+            upload_id: input.upload_id,
+            received_bytes: guard.bytes_written,
+        })
+    }
+
+    async fn finish_asset_upload(&self, upload_id: &str) -> Result<StoreAssetOutput, String> {
+        let upload = {
+            let mut guard = self
+                .active_uploads
+                .lock()
+                .map_err(|_| "notes_uploads_lock_poisoned".to_owned())?;
+            guard
+                .remove(upload_id)
+                .ok_or_else(|| format!("notes_upload_not_found: {upload_id}"))?
+        };
+        let mut guard = upload.lock().await;
+        if guard.bytes_written == 0 {
+            return Err("notes_asset_empty".into());
+        }
+        let file = guard
+            .file
+            .take()
+            .ok_or_else(|| "notes_upload_closed".to_owned())?;
+        let tmp_path = guard.tmp_path.clone();
+        let mime = guard.mime.clone();
+        let ext = guard.ext.clone();
+        let byte_length = guard.bytes_written;
+        let hash = hex::encode(std::mem::take(&mut guard.hasher).finalize());
+        let asset_id = format!("{hash}.{ext}");
+        let dir = self.notes_dir.clone();
+        let id_clone = asset_id.clone();
+        let mime_clone = mime.clone();
+        let final_path = tokio::task::spawn_blocking(move || {
+            file.sync_all()
+                .map_err(|e| format!("notes_upload_sync_failed: {e}"))?;
+            drop(file);
+            let assets_dir = dir.join("assets");
+            let final_path = assets_dir.join(&id_clone);
+            if final_path.exists() {
+                let _ = fs::remove_file(&tmp_path);
+            } else {
+                fs::rename(&tmp_path, &final_path).map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    format!("notes_upload_rename_failed: {e}")
+                })?;
+            }
+            let mime_path = assets_dir.join(format!("{id_clone}.mime"));
+            if !mime_path.exists() {
+                write_atomic(&mime_path, mime_clone.as_bytes())?;
+            }
+            Ok::<_, String>(final_path)
+        })
+        .await
+        .map_err(|_| "notes_finish_upload_join_failed".to_owned())??;
+        guard.committed = true;
+        Ok(StoreAssetOutput {
+            uri: format!("note-asset://{asset_id}"),
+            id: asset_id,
+            mime_type: mime,
+            byte_length,
+            playback_url: Some(file_url_for_path(&final_path)),
+        })
+    }
+
+    async fn abort_asset_upload(&self, upload_id: &str) -> Result<AbortAssetUploadOutput, String> {
+        let removed = {
+            let mut guard = self
+                .active_uploads
+                .lock()
+                .map_err(|_| "notes_uploads_lock_poisoned".to_owned())?;
+            guard.remove(upload_id)
+        };
+        let Some(entry) = removed else {
+            return Ok(AbortAssetUploadOutput { aborted: false });
+        };
+        let (file, unlink_path) = {
+            let mut guard = entry.lock().await;
+            let file = guard.file.take();
+            let path = (!guard.committed).then(|| std::mem::take(&mut guard.tmp_path));
+            guard.committed = true;
+            (file, path)
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(file);
+            if let Some(path) = unlink_path
+                && !path.as_os_str().is_empty()
+            {
+                let _ = fs::remove_file(path);
+            }
+        })
+        .await;
+        Ok(AbortAssetUploadOutput { aborted: true })
+    }
+
+    async fn read_asset(&self, id: &str) -> Result<ReadAssetOutput, String> {
+        validate_asset_id(id)?;
+        let dir = self.notes_dir.clone();
+        let id_owned = id.to_owned();
+        tokio::task::spawn_blocking(move || read_asset_sync(&dir, &id_owned))
+            .await
+            .map_err(|_| "notes_read_asset_join_failed".to_owned())?
+    }
+
+    async fn read_asset_chunk(
+        &self,
+        input: ReadAssetChunkInput,
+    ) -> Result<ReadAssetChunkOutput, String> {
+        let clean = input
+            .id
+            .trim()
+            .strip_prefix("note-asset://")
+            .unwrap_or(input.id.trim());
+        validate_asset_id(clean)?;
+        let dir = self.notes_dir.clone();
+        let id_owned = clean.to_owned();
+        let offset = input.offset;
+        let length = input
+            .length
+            .map(|l| usize::try_from(l).unwrap_or(MAX_READ_CHUNK_BYTES))
+            .unwrap_or(DEFAULT_READ_CHUNK_BYTES)
+            .clamp(1, MAX_READ_CHUNK_BYTES);
+        tokio::task::spawn_blocking(move || read_asset_chunk_sync(&dir, &id_owned, offset, length))
+            .await
+            .map_err(|_| "notes_read_asset_chunk_join_failed".to_owned())?
+    }
+
+    async fn resolve_asset(&self, id: &str) -> Result<ResolveAssetOutput, String> {
+        let clean = id.trim().strip_prefix("note-asset://").unwrap_or(id.trim());
+        validate_asset_id(clean)?;
+        let dir = self.notes_dir.clone();
+        let id_owned = clean.to_owned();
+        tokio::task::spawn_blocking(move || resolve_asset_sync(&dir, &id_owned))
+            .await
+            .map_err(|_| "notes_resolve_asset_join_failed".to_owned())?
+    }
+
+    async fn list_assets(&self) -> Result<ListAssetsOutput, String> {
+        let dir = self.notes_dir.clone();
+        let cache = self.summary_cache.clone();
+        tokio::task::spawn_blocking(move || list_assets_sync(&dir, &cache))
+            .await
+            .map_err(|_| "notes_list_assets_join_failed".to_owned())?
+    }
+
+    async fn delete_assets(&self, input: DeleteAssetsInput) -> Result<DeleteAssetsOutput, String> {
+        if !input.unreferenced_only && input.ids.is_empty() {
+            return Ok(DeleteAssetsOutput {
+                deleted_ids: Vec::new(),
+                reclaimed_bytes: 0,
+            });
+        }
+        for id in &input.ids {
+            validate_asset_id(id)?;
+        }
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let cache = self.summary_cache.clone();
+        tokio::task::spawn_blocking(move || delete_assets_sync(&dir, &cache, input))
+            .await
+            .map_err(|_| "notes_delete_assets_join_failed".to_owned())?
+    }
+
+    async fn watch(&self, context: &Context) -> Result<(), String> {
+        let mut rx = self.events.subscribe();
+        loop {
+            tokio::select! {
+                biased;
+                () = context.scope().cancellation.cancelled() => break,
+                () = self.stopping.cancelled() => break,
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(event) => {
+                            let val = serde_json::to_value(&event)
+                                .map_err(|e| format!("notes_watch_encode: {e}"))?;
+                            context.emit(val).await.map_err(|e| format!("notes_watch_emit: {e}"))?;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ensure_dirs(notes_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(notes_dir.join("assets")).map_err(|e| format!("notes_mkdir_failed: {e}"))
+}
+
+fn validate_segment(seg: &str) -> Result<(), String> {
+    if seg.is_empty()
+        || seg.len() > 128
+        || seg == "."
+        || seg == ".."
+        || seg.starts_with('.')
+        || seg.ends_with('.')
+        || seg.trim() != seg
+        || seg.chars().any(|c| {
+            matches!(
+                c,
+                '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*' | '\0'
+            ) || c.is_control()
+        })
+    {
+        return Err(format!("notes_invalid_path_segment: {seg}"));
+    }
+    // Enforce single plain path component across platforms (blocks Windows drive prefixes).
+    let mut comps = Path::new(seg).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return Err(format!("notes_invalid_path_segment: {seg}"));
+    }
+    Ok(())
+}
+
+fn note_uri(id: &str) -> String {
+    let mut out = String::with_capacity(7 + id.len());
+    out.push_str("note://");
+    for ch in id.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn validate_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 512 || id.starts_with('/') || id.ends_with('/') {
+        return Err(format!("notes_invalid_id: {id}"));
+    }
+    let segments: Vec<&str> = id.split('/').collect();
+    if segments.is_empty() || segments.len() > 8 {
+        return Err(format!("notes_invalid_id: {id}"));
+    }
+    // Root directory `assets/` holds managed media; single-segment `assets` (`assets.md`) remains valid.
+    if segments.len() > 1 && segments[0].eq_ignore_ascii_case("assets") {
+        return Err(format!("notes_invalid_id: reserved prefix in {id}"));
+    }
+    for seg in segments {
+        validate_segment(seg).map_err(|_| format!("notes_invalid_id: {id}"))?;
+    }
+    Ok(())
+}
+
+fn normalize_folder_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(format!("notes_invalid_folder: {raw}"));
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments.len() > 7 {
+        return Err(format!("notes_invalid_folder: {raw}"));
+    }
+    if segments[0].eq_ignore_ascii_case("assets") {
+        return Err(format!("notes_invalid_folder: reserved name {raw}"));
+    }
+    for seg in &segments {
+        validate_segment(seg).map_err(|_| format!("notes_invalid_folder: {raw}"))?;
+    }
+    Ok(segments.join("/"))
+}
+
+fn folder_path(notes_dir: &Path, folder: &str) -> PathBuf {
+    let mut out = notes_dir.to_path_buf();
+    for seg in folder.split('/') {
+        out.push(seg);
+    }
+    out
+}
+
+fn validate_asset_id(id: &str) -> Result<(), String> {
+    let Some((stem, ext)) = id.split_once('.') else {
+        return Err(format!("notes_invalid_asset_id: {id}"));
+    };
+    if stem.len() != 64
+        || !stem.bytes().all(|b| b.is_ascii_hexdigit())
+        || ext.is_empty()
+        || ext.len() > 12
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(format!("notes_invalid_asset_id: {id}"));
+    }
+    Ok(())
+}
+
+fn normalize_mime(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    let Some((top, sub)) = clean.split_once('/') else {
+        return Err(format!("notes_invalid_mime: {raw}"));
+    };
+    if top.is_empty() || sub.is_empty() || clean.len() > 128 {
+        return Err(format!("notes_invalid_mime: {raw}"));
+    }
+    Ok(clean)
+}
+
+fn extension_for_mime(mime: &str, filename: Option<&str>) -> String {
+    match mime {
+        "image/png" => "png".into(),
+        "image/jpeg" | "image/jpg" => "jpg".into(),
+        "image/webp" => "webp".into(),
+        "image/gif" => "gif".into(),
+        "image/svg+xml" => "svg".into(),
+        "video/mp4" => "mp4".into(),
+        "video/x-m4v" => "m4v".into(),
+        "video/quicktime" => "mov".into(),
+        "video/webm" => "webm".into(),
+        "video/ogg" => "ogv".into(),
+        "video/x-matroska" => "mkv".into(),
+        "audio/mpeg" => "mp3".into(),
+        "audio/wav" => "wav".into(),
+        "application/pdf" => "pdf".into(),
+        _ => filename
+            .and_then(|name| Path::new(name).extension().and_then(|e| e.to_str()))
+            .map(|e| e.to_ascii_lowercase())
+            .filter(|e| {
+                !e.is_empty() && e.len() <= 10 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .unwrap_or_else(|| "bin".into()),
+    }
+}
+
+fn mime_for_extension(ext: &str) -> &'static str {
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "mp4" => "video/mp4",
+        "m4v" => "video/x-m4v",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "mkv" => "video/x-matroska",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+fn note_path(notes_dir: &Path, id: &str) -> PathBuf {
+    let mut out = notes_dir.to_path_buf();
+    let mut parts = id.split('/').peekable();
+    while let Some(seg) = parts.next() {
+        if parts.peek().is_none() {
+            out.push(format!("{seg}.md"));
+        } else {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+fn revision_of(content: &str) -> String {
+    hex::encode(Sha256::digest(content.as_bytes()))
+}
+
+fn mtime_ms(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("notes_mkdir_failed: {e}"))?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
+    let mut file = fs::File::create(&tmp).map_err(|e| format!("notes_tmp_create_failed: {e}"))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("notes_tmp_write_failed: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("notes_tmp_sync_failed: {e}"))?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("notes_rename_failed: {e}")
+    })
+}
+
+fn write_note_sync(notes_dir: &Path, id: &str, content: &str) -> Result<NoteDocument, String> {
+    let path = note_path(notes_dir, id);
+    write_atomic(&path, content.as_bytes())?;
+    let meta = fs::metadata(&path).map_err(|e| format!("notes_stat_failed: {e}"))?;
+    let title = extract_title(content, "Untitled");
+    Ok(NoteDocument {
+        id: id.to_owned(),
+        title,
+        uri: note_uri(id),
+        content: content.to_owned(),
+        revision: revision_of(content),
+        updated_at: mtime_ms(&meta),
+    })
+}
+
+fn read_sync(notes_dir: &Path, id: &str) -> Result<ReadOutput, String> {
+    let path = note_path(notes_dir, id);
+    let content = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReadOutput { note: None });
+        }
+        Err(err) => return Err(format!("notes_read_failed: {err}")),
+    };
+    let meta = fs::metadata(&path).map_err(|e| format!("notes_stat_failed: {e}"))?;
+    let title = extract_title(&content, "Untitled");
+    Ok(ReadOutput {
+        note: Some(NoteDocument {
+            id: id.to_owned(),
+            title,
+            uri: note_uri(id),
+            revision: revision_of(&content),
+            content,
+            updated_at: mtime_ms(&meta),
+        }),
+    })
+}
+
+fn scan_dir_recursive(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    snapshot: &BTreeMap<String, Arc<CachedSummary>>,
+    next_cache: &mut BTreeMap<String, Arc<CachedSummary>>,
+    folders: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if depth > 7 {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("notes_readdir_failed: {e}"))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            if depth == 0 && name.eq_ignore_ascii_case("assets") {
+                continue;
+            }
+            if validate_segment(name).is_err() {
+                continue;
+            }
+            let rel_folder = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            folders.insert(rel_folder.clone());
+            scan_dir_recursive(&path, &rel_folder, depth + 1, snapshot, next_cache, folders)?;
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if ext != "md" {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let id = if prefix.is_empty() {
+            stem.to_owned()
+        } else {
+            format!("{prefix}/{stem}")
+        };
+        if validate_id(&id).is_err() {
+            continue;
+        }
+        let Ok(fs_meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let modified = fs_meta.modified().ok();
+        let len = fs_meta.len();
+        let cached = match snapshot.get(&id) {
+            Some(hit) if hit.modified == modified && hit.len == len => Arc::clone(hit),
+            _ => {
+                let Ok(content) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let parsed = parse_frontmatter(&content);
+                let title = extract_title(&content, "Untitled");
+                let search_haystack = format!(
+                    "{}\n{}\n{}\n{}",
+                    id.to_lowercase(),
+                    title.to_lowercase(),
+                    parsed.tags.join(" ").to_lowercase(),
+                    content.to_lowercase()
+                );
+                let asset_refs = extract_asset_refs(&content);
+                Arc::new(CachedSummary {
+                    modified,
+                    len,
+                    summary: NoteSummary {
+                        id: id.clone(),
+                        title,
+                        uri: note_uri(&id),
+                        status: parsed.status,
+                        tags: parsed.tags,
+                        priority: parsed.priority,
+                        links: extract_wikilinks(&content),
+                        revision: revision_of(&content),
+                        updated_at: mtime_ms(&fs_meta),
+                    },
+                    search_haystack,
+                    asset_refs,
+                })
+            }
+        };
+        next_cache.insert(id, cached);
+    }
+    Ok(())
+}
+
+fn scan_summaries_sync(
+    notes_dir: &Path,
+    cache: &std::sync::Mutex<SummaryMap>,
+) -> Result<(SummaryMap, Vec<String>), String> {
+    ensure_dirs(notes_dir)?;
+    let snapshot = cache.lock().map(|g| g.clone()).unwrap_or_default();
+    let mut next_cache: BTreeMap<String, Arc<CachedSummary>> = BTreeMap::new();
+    let mut folders = BTreeSet::new();
+    scan_dir_recursive(notes_dir, "", 0, &snapshot, &mut next_cache, &mut folders)?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = next_cache.clone();
+    }
+    Ok((next_cache, folders.into_iter().collect()))
+}
+
+fn list_sync(
+    notes_dir: &Path,
+    cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
+    query: Option<&str>,
+) -> Result<ListOutput, String> {
+    let (summaries, folders) = scan_summaries_sync(notes_dir, cache)?;
+    let mut notes: Vec<NoteSummary> = summaries
+        .values()
+        .filter(|cached| match query {
+            Some(q) if !q.is_empty() => cached.search_haystack.contains(q),
+            _ => true,
+        })
+        .map(|cached| cached.summary.clone())
+        .collect();
+    notes.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(ListOutput {
+        notes,
+        folders,
+        root_id: None,
+    })
+}
+
+fn extract_asset_refs(content: &str) -> Vec<String> {
+    const PREFIX: &str = "note-asset://";
+    let mut refs = BTreeSet::new();
+    let mut rest = content;
+    while let Some(idx) = rest.find(PREFIX) {
+        rest = &rest[idx + PREFIX.len()..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+            .unwrap_or(rest.len());
+        let candidate = &rest[..end];
+        if validate_asset_id(candidate).is_ok() {
+            refs.insert(candidate.to_owned());
+        }
+        rest = &rest[end..];
+    }
+    refs.into_iter().collect()
+}
+
+fn list_assets_sync(
+    notes_dir: &Path,
+    cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
+) -> Result<ListAssetsOutput, String> {
+    let (summaries, _) = scan_summaries_sync(notes_dir, cache)?;
+    let mut refs_by_asset: BTreeMap<String, Vec<NoteAssetRef>> = BTreeMap::new();
+    for cached in summaries.values() {
+        for asset_id in &cached.asset_refs {
+            refs_by_asset
+                .entry(asset_id.clone())
+                .or_default()
+                .push(NoteAssetRef {
+                    id: cached.summary.id.clone(),
+                    title: cached.summary.title.clone(),
+                });
+        }
+    }
+    for list in refs_by_asset.values_mut() {
+        list.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
+    }
+
+    let assets_dir = notes_dir.join("assets");
+    if !assets_dir.exists() {
+        return Ok(ListAssetsOutput {
+            assets: Vec::new(),
+            total_bytes: 0,
+            unreferenced_bytes: 0,
+            unreferenced_count: 0,
+        });
+    }
+    let entries =
+        fs::read_dir(&assets_dir).map_err(|e| format!("notes_assets_readdir_failed: {e}"))?;
+    let mut assets = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut unreferenced_bytes = 0u64;
+    let mut unreferenced_count = 0u64;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if validate_asset_id(name).is_err() {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let byte_length = meta.len();
+        let mime_path = assets_dir.join(format!("{name}.mime"));
+        let mime_type = fs::read_to_string(&mime_path)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+                mime_for_extension(ext).to_owned()
+            });
+        let referenced_by = refs_by_asset.remove(name).unwrap_or_default();
+        total_bytes = total_bytes.saturating_add(byte_length);
+        if referenced_by.is_empty() {
+            unreferenced_bytes = unreferenced_bytes.saturating_add(byte_length);
+            unreferenced_count += 1;
+        }
+        assets.push(NoteAssetInfo {
+            id: name.to_owned(),
+            uri: format!("note-asset://{name}"),
+            mime_type,
+            byte_length,
+            updated_at: mtime_ms(&meta),
+            referenced_by,
+        });
+    }
+
+    assets.sort_by(|a, b| {
+        b.byte_length
+            .cmp(&a.byte_length)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    Ok(ListAssetsOutput {
+        assets,
+        total_bytes,
+        unreferenced_bytes,
+        unreferenced_count,
+    })
+}
+
+/// Strict reference scan used before destructive unreferenced-only deletion.
+/// Unlike `scan_summaries_sync`, any unreadable directory entry or `.md` file
+/// aborts with an error rather than treating unreadable notes as zero references.
+fn collect_referenced_asset_ids_strict_dir(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    referenced: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if depth > 7 {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let meta = fs::metadata(&path).map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
+        if meta.is_dir() {
+            if depth == 0 && name.eq_ignore_ascii_case("assets") {
+                continue;
+            }
+            if validate_segment(name).is_err() {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            collect_referenced_asset_ids_strict_dir(&path, &rel, depth + 1, referenced)?;
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if ext != "md" {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let id = if prefix.is_empty() {
+            stem.to_owned()
+        } else {
+            format!("{prefix}/{stem}")
+        };
+        if validate_id(&id).is_err() {
+            continue;
+        }
+        let content =
+            fs::read_to_string(&path).map_err(|e| format!("notes_asset_scan_failed: {id}: {e}"))?;
+        for asset_id in extract_asset_refs(&content) {
+            referenced.insert(asset_id);
+        }
+    }
+    Ok(())
+}
+
+fn collect_referenced_asset_ids_strict(notes_dir: &Path) -> Result<BTreeSet<String>, String> {
+    ensure_dirs(notes_dir)?;
+    let mut referenced = BTreeSet::new();
+    collect_referenced_asset_ids_strict_dir(notes_dir, "", 0, &mut referenced)?;
+    Ok(referenced)
+}
+
+fn delete_assets_sync(
+    notes_dir: &Path,
+    _cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
+    input: DeleteAssetsInput,
+) -> Result<DeleteAssetsOutput, String> {
+    if input.ids.is_empty() {
+        return Ok(DeleteAssetsOutput {
+            deleted_ids: Vec::new(),
+            reclaimed_bytes: 0,
+        });
+    }
+
+    let mut unique = BTreeSet::new();
+    let candidate_ids: Vec<String> = input
+        .ids
+        .into_iter()
+        .filter(|id| unique.insert(id.clone()))
+        .collect();
+
+    let target_ids: Vec<String> = if input.unreferenced_only {
+        let referenced = collect_referenced_asset_ids_strict(notes_dir)?;
+        candidate_ids
+            .into_iter()
+            .filter(|id| !referenced.contains(id))
+            .collect()
+    } else {
+        candidate_ids
+    };
+
+    let assets_dir = notes_dir.join("assets");
+    let mut deleted_ids = Vec::new();
+    let mut reclaimed_bytes = 0u64;
+
+    for id in target_ids {
+        let asset_path = assets_dir.join(&id);
+        let meta = match fs::metadata(&asset_path) {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("notes_asset_stat_failed: {e}")),
+        };
+        let size = meta.len();
+
+        // Remove the .mime sidecar first so a read-only/locked sidecar fails cleanly
+        // without leaving an orphan sidecar or miscounting reclaimed bytes.
+        let mime_path = assets_dir.join(format!("{id}.mime"));
+        let mut mime_reclaimed = 0u64;
+        match fs::metadata(&mime_path) {
+            Ok(mime_meta) if mime_meta.is_file() => match fs::remove_file(&mime_path) {
+                Ok(()) => {
+                    mime_reclaimed = mime_meta.len();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("notes_asset_sidecar_delete_failed: {e}")),
+            },
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("notes_asset_sidecar_stat_failed: {e}")),
+        }
+
+        match fs::remove_file(&asset_path) {
+            Ok(()) => {
+                reclaimed_bytes = reclaimed_bytes
+                    .saturating_add(size)
+                    .saturating_add(mime_reclaimed);
+                deleted_ids.push(id);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(mime_reclaimed);
+            }
+            Err(e) => return Err(format!("notes_asset_delete_failed: {e}")),
+        }
+    }
+
+    Ok(DeleteAssetsOutput {
+        deleted_ids,
+        reclaimed_bytes,
+    })
+}
+
+fn decode_percent_uri_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))
+        .unwrap_or(trimmed);
+    let mut bytes = Vec::with_capacity(stripped.len());
+    let src = stripped.as_bytes();
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'%'
+            && i + 2 < src.len()
+            && let Ok(hex_str) = std::str::from_utf8(&src[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            bytes.push(val);
+            i += 3;
+            continue;
+        }
+        bytes.push(src[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&bytes).into_owned();
+    #[cfg(windows)]
+    if decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
+        return decoded[1..].to_owned();
+    }
+    decoded
+}
+
+fn import_mime_for_extension(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "avif" => Some("image/avif"),
+        "bmp" => Some("image/bmp"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        "ogv" => Some("video/ogg"),
+        "mkv" => Some("video/x-matroska"),
+        _ => None,
+    }
+}
+
+fn dir_has_any_file(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() || (path.is_dir() && dir_has_any_file(&path)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn migrate_legacy_dir_once(legacy_dir: &Path, notes_dir: &Path) -> Result<(), String> {
+    if !legacy_dir.is_dir() {
+        return Ok(());
+    }
+    if notes_dir.exists() {
+        if dir_has_any_file(notes_dir) {
+            return Ok(());
+        }
+        fs::remove_dir_all(notes_dir)
+            .map_err(|e| format!("notes_migrate_clear_empty_target_failed: {e}"))?;
+    }
+    if let Some(parent) = notes_dir.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("notes_migrate_parent_failed: {e}"))?;
+    }
+    fs::rename(legacy_dir, notes_dir).map_err(|e| format!("notes_migrate_rename_failed: {e}"))
+}
+
+fn import_asset_sync(notes_dir: &Path, raw_path: &str) -> Result<StoreAssetOutput, String> {
+    let decoded = decode_percent_uri_path(raw_path);
+    let src = PathBuf::from(&decoded);
+    if !src.is_absolute() {
+        return Err("notes_import_asset_requires_absolute_path".into());
+    }
+    let canonical =
+        fs::canonicalize(&src).map_err(|e| format!("notes_import_asset_missing: {e}"))?;
+    let meta = fs::metadata(&canonical).map_err(|e| format!("notes_import_asset_stat: {e}"))?;
+    if !meta.is_file() {
+        return Err("notes_import_asset_not_a_file".into());
+    }
+    let ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .ok_or_else(|| "notes_import_asset_unsupported_type".to_owned())?;
+    let mime = import_mime_for_extension(&ext)
+        .ok_or_else(|| "notes_import_asset_unsupported_type".to_owned())?;
+    let byte_length = meta.len();
+    if byte_length == 0 {
+        return Err("notes_asset_empty".into());
+    }
+    let assets_dir = notes_dir.join("assets");
+    fs::create_dir_all(&assets_dir).map_err(|e| format!("notes_assets_mkdir_failed: {e}"))?;
+    let tmp_path = assets_dir.join(format!(".import-{}.tmp", uuid::Uuid::now_v7().simple()));
+    let mut reader = fs::File::open(&canonical).map_err(|e| format!("notes_import_open: {e}"))?;
+    let mut writer =
+        fs::File::create(&tmp_path).map_err(|e| format!("notes_import_create: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut reader, &mut buf)
+            .map_err(|e| format!("notes_import_read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("notes_import_write: {e}"))?;
+    }
+    writer
+        .sync_all()
+        .map_err(|e| format!("notes_import_sync: {e}"))?;
+    drop(writer);
+    let hash = hex::encode(hasher.finalize());
+    let asset_id = format!("{hash}.{ext}");
+    let final_path = assets_dir.join(&asset_id);
+    if final_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+    } else {
+        fs::rename(&tmp_path, &final_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("notes_import_rename: {e}")
+        })?;
+    }
+    let mime_path = assets_dir.join(format!("{asset_id}.mime"));
+    if !mime_path.exists() {
+        write_atomic(&mime_path, mime.as_bytes())?;
+    }
+    Ok(StoreAssetOutput {
+        uri: format!("note-asset://{asset_id}"),
+        id: asset_id,
+        mime_type: mime.to_owned(),
+        byte_length,
+        playback_url: Some(file_url_for_path(&final_path)),
+    })
+}
+
+fn file_url_for_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    if raw.starts_with('/') {
+        encoded.push_str("file://");
+    } else {
+        encoded.push_str("file:///");
+    }
+    for byte in raw.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                encoded.push(*byte as char);
+            }
+            b => {
+                encoded.push('%');
+                let hex_chars = b"0123456789ABCDEF";
+                encoded.push(hex_chars[(b >> 4) as usize] as char);
+                encoded.push(hex_chars[(b & 0x0f) as usize] as char);
+            }
+        }
+    }
+    encoded
+}
+
+fn store_asset_sync(
+    notes_dir: &Path,
+    asset_id: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let assets_dir = notes_dir.join("assets");
+    fs::create_dir_all(&assets_dir).map_err(|e| format!("notes_assets_mkdir_failed: {e}"))?;
+    let asset_path = assets_dir.join(asset_id);
+    if !asset_path.exists() {
+        write_atomic(&asset_path, bytes)?;
+    }
+    let mime_path = assets_dir.join(format!("{asset_id}.mime"));
+    if !mime_path.exists() {
+        let _ = write_atomic(&mime_path, mime.as_bytes());
+    }
+    Ok(asset_path)
+}
+
+fn resolve_asset_sync(notes_dir: &Path, asset_id: &str) -> Result<ResolveAssetOutput, String> {
+    let asset_path = notes_dir.join("assets").join(asset_id);
+    let meta = match fs::metadata(&asset_path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Ok(ResolveAssetOutput { asset: None }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ResolveAssetOutput { asset: None });
+        }
+        Err(err) => return Err(format!("notes_resolve_asset_stat_failed: {err}")),
+    };
+    let mime_path = notes_dir.join("assets").join(format!("{asset_id}.mime"));
+    let mime_type = fs::read_to_string(&mime_path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            mime_for_extension(asset_id.rsplit_once('.').map_or("", |(_, e)| e)).to_owned()
+        });
+    Ok(ResolveAssetOutput {
+        asset: Some(ResolvedAsset {
+            id: asset_id.to_owned(),
+            uri: format!("note-asset://{asset_id}"),
+            mime_type,
+            byte_length: meta.len(),
+            playback_url: file_url_for_path(&asset_path),
+        }),
+    })
+}
+
+fn sweep_stale_temp_assets(notes_dir: &Path) {
+    let assets_dir = notes_dir.join("assets");
+    let Ok(entries) = fs::read_dir(&assets_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(name.starts_with(".upload-") || name.starts_with(".import-"))
+            || !name.ends_with(".tmp")
+        {
+            continue;
+        }
+        let stale = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > STALE_TEMP_TTL);
+        if stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn read_asset_mime(notes_dir: &Path, asset_id: &str) -> String {
+    let mime_path = notes_dir.join("assets").join(format!("{asset_id}.mime"));
+    let ext = asset_id.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    fs::read_to_string(&mime_path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| mime_for_extension(ext).to_owned())
+}
+
+fn read_asset_sync(notes_dir: &Path, asset_id: &str) -> Result<ReadAssetOutput, String> {
+    let asset_path = notes_dir.join("assets").join(asset_id);
+    let meta = match fs::metadata(&asset_path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Ok(ReadAssetOutput { asset: None }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReadAssetOutput { asset: None });
+        }
+        Err(err) => return Err(format!("notes_read_asset_stat_failed: {err}")),
+    };
+    if meta.len() > MAX_INLINE_READ_ASSET_BYTES {
+        return Err("notes_asset_use_chunked_read".into());
+    }
+    let bytes = match fs::read(&asset_path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReadAssetOutput { asset: None });
+        }
+        Err(err) => return Err(format!("notes_read_asset_failed: {err}")),
+    };
+    let mime_type = read_asset_mime(notes_dir, asset_id);
+    let byte_length = bytes.len() as u64;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(ReadAssetOutput {
+        asset: Some(NoteAsset {
+            id: asset_id.to_owned(),
+            uri: format!("note-asset://{asset_id}"),
+            mime_type,
+            data_base64,
+            byte_length,
+        }),
+    })
+}
+
+fn read_asset_chunk_sync(
+    notes_dir: &Path,
+    asset_id: &str,
+    offset: u64,
+    length: usize,
+) -> Result<ReadAssetChunkOutput, String> {
+    let asset_path = notes_dir.join("assets").join(asset_id);
+    let mut file = fs::File::open(&asset_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("notes_asset_not_found: {asset_id}")
+        } else {
+            format!("notes_read_asset_open_failed: {err}")
+        }
+    })?;
+    let total_bytes = file
+        .metadata()
+        .map_err(|e| format!("notes_read_asset_stat_failed: {e}"))?
+        .len();
+    let mime_type = read_asset_mime(notes_dir, asset_id);
+    if offset >= total_bytes {
+        return Ok(ReadAssetChunkOutput {
+            id: asset_id.to_owned(),
+            mime_type,
+            total_bytes,
+            offset,
+            data_base64: String::new(),
+            eof: true,
+        });
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("notes_read_asset_seek_failed: {e}"))?;
+    let remaining = (total_bytes - offset).min(length as u64) as usize;
+    let mut buf = vec![0u8; remaining];
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("notes_read_asset_read_failed: {e}"))?;
+    let next_offset = offset.saturating_add(buf.len() as u64);
+    Ok(ReadAssetChunkOutput {
+        id: asset_id.to_owned(),
+        mime_type,
+        total_bytes,
+        offset,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&buf),
+        eof: next_offset >= total_bytes,
+    })
+}
+
+struct ParsedMeta {
+    status: String,
+    tags: Vec<String>,
+    priority: Option<String>,
+    title: Option<String>,
+}
+
+fn split_frontmatter(raw: &str) -> (Option<&str>, &str) {
+    let normalized = raw.strip_prefix('﻿').unwrap_or(raw);
+    let Some(rest) = normalized
+        .strip_prefix("---\n")
+        .or_else(|| normalized.strip_prefix("---\r\n"))
+    else {
+        return (None, normalized);
+    };
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == "---" {
+            let fm = &rest[..offset];
+            let body = &rest[offset + line.len()..];
+            return (Some(fm), body);
+        }
+        offset += line.len();
+    }
+    (None, normalized)
+}
+
+fn parse_frontmatter(raw: &str) -> ParsedMeta {
+    let (fm, _) = split_frontmatter(raw);
+    let mut status = "todo".to_owned();
+    let mut tags = Vec::new();
+    let mut priority = None;
+    let mut title = None;
+
+    if let Some(fm) = fm {
+        let mut in_tags = false;
+        for line in fm.lines() {
+            let trimmed = line.trim();
+            if in_tags {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    let clean = item.trim().trim_matches(['"', '\'']);
+                    if !clean.is_empty() {
+                        tags.push(clean.to_owned());
+                    }
+                    continue;
+                } else if !trimmed.is_empty() {
+                    in_tags = false;
+                }
+            }
+            if let Some((key, val)) = trimmed.split_once(':') {
+                let k = key.trim().to_ascii_lowercase();
+                let v = val.trim();
+                match k.as_str() {
+                    "title" => {
+                        let clean = v.trim_matches(['"', '\'']);
+                        if !clean.is_empty() {
+                            title = Some(clean.to_owned());
+                        }
+                    }
+                    "status" => {
+                        let lower = v.trim_matches(['"', '\'']).to_ascii_lowercase();
+                        status = match lower.as_str() {
+                            "done" | "completed" | "complete" => "done".into(),
+                            "in-progress" | "in_progress" | "in progress" | "doing" | "active" => {
+                                "in-progress".into()
+                            }
+                            _ => "todo".into(),
+                        };
+                    }
+                    "priority" => {
+                        let clean = v.trim_matches(['"', '\'']).trim();
+                        if !clean.is_empty() {
+                            priority = Some(clean.to_owned());
+                        }
+                    }
+                    "tags" => {
+                        if v.is_empty() {
+                            in_tags = true;
+                        } else if let Some(inner) =
+                            v.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                        {
+                            for part in inner.split(',') {
+                                let clean = part.trim().trim_matches(['"', '\'']);
+                                if !clean.is_empty() {
+                                    tags.push(clean.to_owned());
+                                }
+                            }
+                        } else {
+                            let clean = v.trim_matches(['"', '\'']);
+                            if !clean.is_empty() {
+                                tags.push(clean.to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    ParsedMeta {
+        status,
+        tags,
+        priority,
+        title,
+    }
+}
+
+fn extract_title(raw: &str, fallback: &str) -> String {
+    let parsed = parse_frontmatter(raw);
+    if let Some(t) = parsed.title {
+        return t;
+    }
+    let (_, body) = split_frontmatter(raw);
+    let mut in_fence = false;
+    let mut first_plain: Option<String> = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let heading = rest.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                return heading.chars().take(80).collect();
+            }
+        }
+        if first_plain.is_none() {
+            first_plain = Some(trimmed.chars().take(80).collect());
+        }
+    }
+    first_plain.unwrap_or_else(|| fallback.to_owned())
+}
+
+fn extract_wikilinks(raw: &str) -> Vec<String> {
+    let (_, body) = split_frontmatter(raw);
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(start) = rest.find("[[") {
+            rest = &rest[start + 2..];
+            let Some(end) = rest.find("]]") else { break };
+            let target = rest[..end].split('|').next().unwrap_or("").trim();
+            if !target.is_empty()
+                && !out
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(target))
+            {
+                out.push(target.to_owned());
+            }
+            rest = &rest[end + 2..];
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_store() -> (TempDirGuard, NotesStore) {
+        let dir =
+            std::env::temp_dir().join(format!("maka-notes-test-{}", uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let (events, _) = broadcast::channel(16);
+        let store = NotesStore {
+            root_id: "test-root".to_owned(),
+            notes_dir: dir.clone(),
+            write_lock: Mutex::new(()),
+            summary_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            active_uploads: std::sync::Mutex::new(BTreeMap::new()),
+            events,
+            stopping: CancellationToken::new(),
+        };
+        (TempDirGuard(dir), store)
+    }
+
+    #[tokio::test]
+    async fn unified_write_covers_create_empty_overwrite_patch_move_and_guards() {
+        let (_guard, store) = test_store();
+
+        let created = store
+            .write(WriteInput {
+                id: Some("drafts/empty".into()),
+                content: Some(String::new()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let rev0 = match created {
+            WriteOutput::Created { note } => {
+                assert_eq!(note.id, "drafts/empty");
+                assert_eq!(note.content, "");
+                note.revision
+            }
+            other => panic!("expected Created, got {other:?}"),
+        };
+
+        let updated = store
+            .write(WriteInput {
+                id: Some("drafts/empty".into()),
+                content: Some("# Spec\nalpha beta alpha\n".into()),
+                expected_revision: Some(rev0.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let rev1 = match updated {
+            WriteOutput::Updated { note } => {
+                assert_eq!(note.title, "Spec");
+                note.revision
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        };
+
+        let conflict = store
+            .write(WriteInput {
+                id: Some("drafts/empty".into()),
+                content: Some("stale".into()),
+                expected_revision: Some(rev0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(conflict, WriteOutput::Conflict { .. }));
+
+        let missing = store
+            .write(WriteInput {
+                id: Some("does/not/exist".into()),
+                content: Some("nope".into()),
+                expected_revision: Some(rev1.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(missing, WriteOutput::NotFound));
+
+        let patched = store
+            .write(WriteInput {
+                action: WriteAction::Patch,
+                id: Some("drafts/empty".into()),
+                old_string: Some("alpha".into()),
+                new_string: Some("gamma".into()),
+                replace_all: true,
+                expected_revision: Some(rev1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        match patched {
+            WriteOutput::Patched { note } => {
+                assert_eq!(note.content, "# Spec\ngamma beta gamma\n");
+            }
+            other => panic!("expected Patched, got {other:?}"),
+        }
+
+        let moved = store
+            .write(WriteInput {
+                action: WriteAction::Move,
+                id: Some("drafts/empty".into()),
+                target_id: Some("specs/final".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        match moved {
+            WriteOutput::Moved { note } => {
+                assert_eq!(note.id, "specs/final");
+                assert_eq!(note.uri, "note://specs/final");
+            }
+            other => panic!("expected Moved, got {other:?}"),
+        }
+
+        let err = store
+            .write(WriteInput {
+                action: WriteAction::Write,
+                id: Some("specs/final".into()),
+                old_string: Some("gamma".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("notes_write_unexpected_fields"));
+    }
+}

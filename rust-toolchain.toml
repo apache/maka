@@ -17,4 +17,5 @@
 
 [toolchain]
 channel = "stable"
-components = ["rustfmt"]
+components = ["rustfmt", "llvm-tools"]
+targets = ["wasm32-unknown-unknown"]

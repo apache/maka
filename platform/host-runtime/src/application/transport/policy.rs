@@ -33,11 +33,10 @@ use maka_plugin_core::{
     contract::{Contract, Interface, Transport},
     deployment::DeploymentRef,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -48,14 +47,24 @@ use tokio_util::sync::CancellationToken;
 pub struct Peer {
     source: DeploymentRef,
     consumers: BTreeSet<InstanceId>,
+    authenticated_root: Option<String>,
 }
 impl Peer {
+    pub(in crate::application) fn with_authenticated_root(mut self, root: String) -> Self {
+        self.authenticated_root = Some(root);
+        self
+    }
+
     pub fn new(source: DeploymentRef, consumers: BTreeSet<InstanceId>) -> Result<Self> {
         source.validate()?;
         if consumers.is_empty() || consumers.iter().any(|id| id.validate().is_err()) {
             return Err("invalid approved peer consumers".into());
         }
-        Ok(Self { source, consumers })
+        Ok(Self {
+            source,
+            consumers,
+            authenticated_root: None,
+        })
     }
 }
 /// One trusted controller's exact-source approvals for its original caller deployment.
@@ -232,32 +241,6 @@ pub(super) fn check_grant(contract: &Contract, grant: &Grant) -> Result<()> {
     }
     Ok(())
 }
-/// Explicit trusted launcher approval for one edge of native domain work.
-/// Imports select providers; this separate declaration authorizes calls.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeGrant {
-    pub origin: InstanceId,
-    pub consumer: InstanceId,
-    pub provider: InstanceId,
-    pub export: String,
-    pub methods: BTreeSet<String>,
-    pub recovery: bool,
-}
-impl NativeGrant {
-    pub fn validate(&self) -> Result<()> {
-        if [&self.origin, &self.consumer, &self.provider]
-            .iter()
-            .any(|id| id.validate().is_err())
-            || self.export.is_empty()
-            || self.methods.is_empty()
-            || self.methods.iter().any(|method| method.is_empty())
-        {
-            return Err("invalid native service grant".into());
-        }
-        Ok(())
-    }
-}
 struct Evidence {
     approval: Arc<PeerApproval>,
     source: Source,
@@ -266,23 +249,8 @@ struct Evidence {
 #[derive(Default)]
 pub struct PeerPolicy {
     issuer: Issuer,
-    native: RwLock<Vec<NativeGrant>>,
 }
 impl PeerPolicy {
-    pub fn with_native_grants(native: Vec<NativeGrant>) -> Result<Self> {
-        for grant in &native {
-            grant.validate()?;
-        }
-        Ok(Self {
-            native: RwLock::new(native),
-            ..Self::default()
-        })
-    }
-    /// New native admissions use the current trusted configuration. Already
-    /// accepted execution retains its original owner and is never cancelled here.
-    pub(crate) fn replace_native_grants(&self, native: Vec<NativeGrant>) {
-        *self.native.write().unwrap() = native;
-    }
     pub fn issuer(&self) -> Issuer {
         self.issuer.clone()
     }
@@ -330,35 +298,22 @@ impl PeerPolicy {
 impl Policy for PeerPolicy {
     fn caller(&self, scope: &Scope) -> Option<Caller> {
         let evidence = self.evidence(scope).ok()?;
-        Some(Caller::new(
-            evidence.approval.incarnation.clone(),
-            evidence.source.deployment.clone(),
-            evidence.source.consumer.clone(),
-            evidence.source.mount,
-        ))
+        Some(
+            Caller::new(
+                evidence.approval.incarnation.clone(),
+                evidence.source.deployment.clone(),
+                evidence.source.consumer.clone(),
+                evidence.source.mount,
+            )
+            .with_authenticated_root(evidence.approval.peer.authenticated_root.clone()),
+        )
     }
     fn admit(&self, invocation: Invocation<'_>) -> Result<()> {
         if let Some(e) = self.issuer.evidence::<Evidence>(invocation.scope) {
             e.approval.live()?;
         }
-        if let Some(origin) = invocation.native_origin {
-            if invocation.selected_native_method.is_some() {
-                return Ok(());
-            }
-            return self
-                .native
-                .read()
-                .unwrap()
-                .iter()
-                .any(|grant| {
-                    &grant.origin == origin.instance()
-                        && &grant.consumer == invocation.consumer.instance()
-                        && &grant.provider == invocation.provider.instance()
-                        && grant.export == invocation.export
-                        && grant.methods.contains(invocation.method)
-                })
-                .then_some(())
-                .ok_or("native service invocation is not granted".into());
+        if invocation.internal_caller || invocation.native_origin.is_some() {
+            return Ok(());
         }
         let e = self.evidence(invocation.scope)?;
         if invocation.consumer != e.endpoint.binding.consumer()
@@ -386,48 +341,30 @@ impl Policy for PeerPolicy {
         Ok(())
     }
     fn lookup_intent(&self, invocation: IntentLookupInvocation<'_>) -> Result<()> {
-        // Peer/guest endpoint recovery grants do not grant access to a local
-        // consumer's caller journal. Only actual native ownership enters here.
         if let Some(e) = self.issuer.evidence::<Evidence>(invocation.scope) {
             e.approval.live()?;
         }
-        let origin = invocation
-            .native_origin
-            .ok_or("caller intent lookup requires native ownership")?;
-        if origin != invocation.consumer {
-            return Err("native caller intent lookup is limited to its own consumer".into());
+        if invocation.internal_caller {
+            return Ok(());
         }
-        Ok(())
+        Err("caller intent lookup requires local consumer ownership".into())
     }
     fn recover(&self, invocation: RecoveryInvocation<'_>) -> Result<()> {
         if let Some(e) = self.issuer.evidence::<Evidence>(invocation.scope) {
             e.approval.live()?;
-        }
-        if let Some(origin) = invocation.native_origin {
-            if invocation.selected_native_method.is_some() {
+            if invocation.native_origin.is_none() {
+                if !e.endpoint.grant.recovery
+                    || invocation.consumer != e.endpoint.binding.provider()
+                {
+                    return Err("original receipt recovery is not granted".into());
+                }
                 return Ok(());
             }
-            return self
-                .native
-                .read()
-                .unwrap()
-                .iter()
-                .any(|grant| {
-                    grant.recovery
-                        && &grant.origin == origin.instance()
-                        && &grant.consumer == invocation.consumer.instance()
-                        && grant.provider == invocation.reference.namespace
-                        && grant.export == invocation.reference.export
-                        && grant.methods.contains(&invocation.reference.method)
-                })
-                .then_some(())
-                .ok_or("native operation recovery is not granted".into());
         }
-        let e = self.evidence(invocation.scope)?;
-        if !e.endpoint.grant.recovery || invocation.consumer != e.endpoint.binding.provider() {
-            return Err("original receipt recovery is not granted".into());
+        if invocation.internal_caller || invocation.native_origin.is_some() {
+            return Ok(());
         }
-        Ok(())
+        Err("original receipt recovery is not granted".into())
     }
 }
 // Policy ownership is shared with the original Application, not a second kernel.

@@ -1,0 +1,498 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::{
+    MakaServerLimits,
+    directory::{self, Error, Store, TokenHash},
+    wire::*,
+};
+use crate::{Result, peer::validate_bearer};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
+    http::{
+        HeaderMap, StatusCode,
+        header::{AUTHORIZATION, CONNECTION},
+    },
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use maka_remote_pairing::RelayEndpoint;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+
+mod config;
+mod mirror;
+mod storage;
+pub(super) mod web;
+
+#[derive(Clone)]
+pub(super) struct Api {
+    pub(super) limits: MakaServerLimits,
+    pub(super) store: Store,
+    pub(super) public: Arc<Public>,
+    pub(super) web: Option<Arc<web::Gateway>>,
+    pub(super) notifications: Option<mpsc::Sender<Notification>>,
+}
+
+pub(super) struct Public {
+    pub(super) server_url: String,
+    pub(super) cert_sha256: Option<String>,
+    pub(super) relay_urls: Vec<RelayEndpoint>,
+    pub(super) relay_auth_token: Option<String>,
+}
+
+struct TimedJson<T>(T);
+
+impl<S, T> FromRequest<S> for TimedJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> std::result::Result<Self, Response> {
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            Json::<T>::from_request(request, state),
+        )
+        .await
+        {
+            Ok(Ok(Json(value))) => Ok(Self(value)),
+            Ok(Err(error)) => Err(error.into_response()),
+            Err(_) => Err((
+                StatusCode::REQUEST_TIMEOUT,
+                [(CONNECTION, "close")],
+                "request body deadline exceeded",
+            )
+                .into_response()),
+        }
+    }
+}
+
+type ApiResult<T> = std::result::Result<T, Error>;
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let status = match &self {
+            Self::Unauthorized | Self::WebTicket => StatusCode::UNAUTHORIZED,
+            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Invalid(_) => StatusCode::BAD_REQUEST,
+            Self::Conflict(_) | Self::ConfigConflict { .. } => StatusCode::CONFLICT,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Internal(error) => {
+                tracing::error!(%error, "Maka Server operation failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        let mut body = serde_json::json!({"error": self.to_string()});
+        if let Self::ConfigConflict { actual } = self {
+            body["actualRevision"] = actual.into();
+        }
+        (status, Json(body)).into_response()
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> ApiResult<&str> {
+    let (scheme, token) = headers
+        .get(AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|header| header.split_once(' '))
+        .ok_or(Error::Unauthorized)?;
+    if !scheme.eq_ignore_ascii_case("bearer") || validate_bearer(token).is_err() {
+        return Err(Error::Unauthorized);
+    }
+    Ok(token)
+}
+
+pub(super) fn router(api: Api, https: bool, web_ui: Option<&'static [WebAsset]>) -> Router {
+    let router = Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/whoami", get(whoami))
+        .route("/api/v1/invites", post(invite))
+        .route("/api/v1/hosts/join", post(host_join))
+        .route("/api/v1/hosts/heartbeat", post(heartbeat))
+        .route("/api/v1/hosts/revoke", post(revoke_host))
+        .route("/api/v1/devices/join", post(device_join))
+        .route("/api/v1/directory", get(directory))
+        .route("/api/v1/devices/revoke", post(revoke_device))
+        .route("/api/v1/notify", post(notify))
+        .route("/api/v1/hosts/offline", post(offline))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .merge(mirror::router())
+        .merge(config::router())
+        .merge(storage::router());
+    let mount_web = https || web_ui.is_some();
+    match api.web.as_ref().filter(|_| mount_web) {
+        Some(gateway) => web::router(router, gateway.clone(), web_ui).with_state(api),
+        None => router.with_state(api),
+    }
+}
+
+async fn whoami(State(api): State<Api>, headers: HeaderMap) -> ApiResult<Json<WhoAmI>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    let (role, peer_id, display_name) = api
+        .store
+        .transaction(move |db, _| directory::web::whoami(db, token))
+        .await?;
+    Ok(Json(WhoAmI {
+        role,
+        peer_id,
+        display_name,
+        server_url: api.public.server_url.clone(),
+        cert_sha256: api.public.cert_sha256.clone(),
+        web_gateway: api.web.is_some(),
+    }))
+}
+
+async fn offline(State(api): State<Api>, headers: HeaderMap) -> ApiResult<StatusCode> {
+    let token = TokenHash::new(bearer(&headers)?);
+    api.store
+        .transaction(move |db, _| directory::offline(db, token))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn health(State(api): State<Api>) -> ApiResult<Json<Health>> {
+    let directory_revision = api
+        .store
+        .transaction(|db, _| Ok(directory::revision(db)?))
+        .await?;
+    Ok(Json(Health {
+        ok: true,
+        directory_revision,
+        relay_urls: api.public.relay_urls.clone(),
+    }))
+}
+
+async fn invite(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<InviteRequest>,
+) -> ApiResult<Json<Invite>> {
+    let admin = TokenHash::new(bearer(&headers)?);
+    Ok(Json(api.invite(Some(admin), request).await?))
+}
+
+async fn host_join(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<HostJoinRequest>,
+) -> ApiResult<Json<HostJoined>> {
+    Ok(Json(api.join_host(bearer(&headers)?, request).await?))
+}
+
+async fn device_join(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<DeviceJoinRequest>,
+) -> ApiResult<Json<DeviceJoined>> {
+    let invite = bearer(&headers)?;
+    let device_token = Enrollment::Device
+        .token(&request.peer_id, invite, &request.proof)
+        .map_err(|_| Error::Unauthorized)?;
+    let member = TokenHash::new(&device_token);
+    let invite = TokenHash::new(invite);
+    let public = api.public;
+    let directory = api
+        .store
+        .transaction(move |db, now| {
+            directory::join_device(db, request, invite, member, now)?;
+            directory::snapshot(db, None, now, public.relay_auth_token.clone())
+        })
+        .await?;
+    Ok(Json(DeviceJoined {
+        device_token,
+        directory,
+    }))
+}
+
+async fn heartbeat(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<HeartbeatRequest>,
+) -> ApiResult<Json<Heartbeat>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    for route in &request.relay_urls {
+        route
+            .validate()
+            .map_err(|_| Error::Invalid("invalid Host relay route"))?;
+    }
+    let public = api.public;
+    let mut heartbeat = api
+        .store
+        .transaction(move |db, now| {
+            directory::heartbeat(
+                db,
+                token,
+                request,
+                now,
+                public.relay_urls.clone(),
+                public.relay_auth_token.clone(),
+            )
+        })
+        .await?;
+    heartbeat.web_gateway = api.web.is_some();
+    Ok(Json(heartbeat))
+}
+
+async fn directory(
+    State(api): State<Api>,
+    headers: HeaderMap,
+) -> ApiResult<Json<ServerDirectorySnapshot>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    let public = api.public;
+    Ok(Json(
+        api.store
+            .transaction(move |db, now| {
+                directory::snapshot(db, Some(token), now, public.relay_auth_token.clone())
+            })
+            .await?,
+    ))
+}
+
+async fn revoke_host(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<RevokeHostRequest>,
+) -> ApiResult<Json<Revoked>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    let web = api.web;
+    let purge_mirror = request.purge_mirror;
+    let root_for_mirror = request.root_id.clone();
+    // Single lock order (mirror permit -> directory tx -> mirror op): finishes any previously
+    // admitted mirror write, enforces Admin authority BEFORE side effects when purge_mirror=true,
+    // and purges mirror rows atomically without TOCTOU races.
+    let revoked = api
+        .store
+        .mirror
+        .with_directory_outbox_and_connection(
+            &api.store,
+            move |db, now| {
+                if purge_mirror {
+                    directory::storage::require_admin(db, token)?;
+                }
+                let root = request.root_id.clone();
+                let revoked = directory::revoke_host(db, token, request, now)?;
+                if let Some(gateway) = web {
+                    gateway.disconnect_host(&root);
+                }
+                let op_ids = if purge_mirror {
+                    directory::storage::clear_host_policy_and_exclusions(db, root.as_str())?;
+                    vec![directory::storage::enqueue_pending_op(
+                        db,
+                        directory::storage::PendingMirrorOpKind::DeleteRoot,
+                        Some(root.as_str()),
+                        None,
+                        now,
+                    )?]
+                } else {
+                    Vec::new()
+                };
+                Ok((revoked, op_ids))
+            },
+            move |db, path, revoked, op_ids| {
+                if !purge_mirror {
+                    return Ok(revoked);
+                }
+                let (removed_roots, removed_sessions, _) = {
+                    let tx = db.transaction()?;
+                    for &op_id in op_ids {
+                        let _ = super::mirror::storage::claim_pending_op(&tx, op_id)?;
+                    }
+                    let purged = super::mirror::storage::purge_root(&tx, root_for_mirror.as_str())?;
+                    tx.commit()?;
+                    purged
+                };
+                if removed_roots > 0 || removed_sessions > 0 {
+                    let _ = super::mirror::storage::best_effort_compact(db, path);
+                }
+                Ok(revoked)
+            },
+        )
+        .await?;
+    Ok(Json(revoked))
+}
+
+async fn revoke_device(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<RevokeDeviceRequest>,
+) -> ApiResult<Json<Revoked>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    Ok(Json(
+        api.store
+            .transaction(move |db, now| directory::revoke_device(db, token, request, now))
+            .await?,
+    ))
+}
+
+async fn notify(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(notification): TimedJson<Notification>,
+) -> ApiResult<StatusCode> {
+    let token = TokenHash::new(bearer(&headers)?);
+    api.store
+        .transaction(move |db, _| directory::require_host(db, token))
+        .await?;
+    let queue = api
+        .notifications
+        .ok_or(Error::Unavailable("notification webhook is not configured"))?;
+    queue.try_send(notification).map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => Error::Unavailable("notification queue is full"),
+        mpsc::error::TrySendError::Closed(_) => {
+            Error::Unavailable("notification worker is unavailable")
+        }
+    })?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+impl Api {
+    pub(super) async fn invite(
+        &self,
+        admin: Option<TokenHash>,
+        request: InviteRequest,
+    ) -> ApiResult<Invite> {
+        let (role, max_uses) = (request.role, request.max_uses);
+        let (token, expires_at_ms) = self
+            .store
+            .transaction(move |db, now| directory::invite(db, admin, request, now))
+            .await?;
+        Ok(Invite {
+            server_url: self.public.server_url.clone(),
+            cert_sha256: self.public.cert_sha256.clone(),
+            token,
+            role,
+            expires_at_ms,
+            max_uses,
+        })
+    }
+
+    pub(super) async fn join_host(
+        &self,
+        invite: &str,
+        request: HostJoinRequest,
+    ) -> ApiResult<HostJoined> {
+        self.join_host_inner(invite, request, false).await
+    }
+
+    pub(super) async fn join_local_host(
+        &self,
+        invite: &str,
+        request: HostJoinRequest,
+    ) -> ApiResult<HostJoined> {
+        self.join_host_inner(invite, request, true).await
+    }
+
+    async fn join_host_inner(
+        &self,
+        invite: &str,
+        mut request: HostJoinRequest,
+        allow_rejoin_revoked: bool,
+    ) -> ApiResult<HostJoined> {
+        let host_token = Enrollment::Host(&request.root_id)
+            .token(&request.peer_id, invite, &request.proof)
+            .map_err(|_| Error::Unauthorized)?;
+        let member = TokenHash::new(&host_token);
+        let companion = match request.device.take() {
+            Some(dev) => {
+                let dev_token = Enrollment::Device
+                    .token(&dev.peer_id, invite, &dev.proof)
+                    .map_err(|_| Error::Unauthorized)?;
+                let dev_hash = TokenHash::new(&dev_token);
+                Some((dev, dev_hash, dev_token))
+            }
+            None => None,
+        };
+        let dev_token_out = companion.as_ref().map(|(_, _, t)| t.clone());
+        let companion_for_db = companion.map(|(dev, hash, _)| (dev, hash));
+        let invite = TokenHash::new(invite);
+        let public = self.public.clone();
+        let directory = self
+            .store
+            .transaction(move |db, now| {
+                directory::join_host(
+                    db,
+                    directory::HostJoinParams {
+                        request,
+                        invite,
+                        member,
+                        companion: companion_for_db,
+                        relays: &public.relay_urls,
+                        now,
+                        allow_rejoin_revoked,
+                    },
+                )?;
+                directory::snapshot(db, None, now, public.relay_auth_token.clone())
+            })
+            .await?;
+        let device = dev_token_out.map(|device_token| DeviceJoined {
+            device_token,
+            directory: directory.clone(),
+        });
+        Ok(HostJoined {
+            host_token,
+            directory,
+            relay_urls: self.public.relay_urls.clone(),
+            device,
+        })
+    }
+}
+
+pub(super) struct Webhook {
+    client: reqwest::Client,
+    url: reqwest::Url,
+}
+
+impl Webhook {
+    pub(super) fn new(url: reqwest::Url) -> Result<Self> {
+        if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+            return Err("notification webhook must be an HTTP(S) URL".into());
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        Ok(Self { client, url })
+    }
+
+    pub(super) async fn serve(self, mut queue: mpsc::Receiver<Notification>) {
+        while let Some(notification) = queue.recv().await {
+            let outcome = self
+                .client
+                .post(self.url.clone())
+                .json(&notification)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status);
+            match outcome {
+                Ok(response) if response.status().is_success() => {}
+                Ok(response) => {
+                    tracing::warn!(status = %response.status(), "Maka Server webhook rejected notification")
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error.without_url(), "Maka Server webhook delivery failed")
+                }
+            }
+        }
+    }
+}

@@ -38,6 +38,9 @@ fn main() {
     }
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("build output"));
     let crate_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Ok(os @ ("macos" | "windows")) = std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        embed_app_icons(&crate_dir, &output, os);
+    }
     let repo = crate_dir
         .parent()
         .unwrap()
@@ -66,8 +69,6 @@ fn main() {
         !locale_tags.is_empty(),
         "expected non-default locales in locales.manifest.json"
     );
-    let mut generated_locales =
-        String::from("#[cfg(test)]\npub(crate) const NON_ENGLISH_TAGS: &[&str] = &[\n");
     for &tag in &locale_tags {
         let source = format!("locales/{tag}.json");
         println!("cargo:rerun-if-changed={source}");
@@ -76,10 +77,9 @@ fn main() {
             &zstd::stream::compress_file(&source, 9).expect("compress workbench locale"),
         )
         .expect("write workbench locale");
-        generated_locales.push_str(&format!("    {tag:?},\n"));
     }
-    generated_locales.push_str(
-        "];\n\npub(crate) fn frame(locale: &str) -> Option<&'static [u8]> {\n    match locale {\n",
+    let mut generated_locales = String::from(
+        "pub(crate) fn frame(locale: &str) -> Option<&'static [u8]> {\n    match locale {\n",
     );
     for &tag in &locale_tags {
         generated_locales.push_str(&format!(
@@ -120,4 +120,49 @@ fn main() {
         )
         .expect("write shared UI surface");
     }
+}
+
+fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path, os: &str) {
+    let directory = crate_dir.join("assets/app-icons");
+    println!("cargo:rerun-if-changed={}", directory.display());
+    let mut icons: Vec<_> = std::fs::read_dir(directory)
+        .expect("official app icons")
+        .map(|entry| entry.expect("app icon entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
+        .collect();
+    icons.sort_by_cached_key(|path| (path.file_stem().unwrap() != "default", path.clone()));
+    let mut catalog = String::from("&[\n");
+    for path in icons {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        let thumb = output.join(format!("app-icon-{id}.png"));
+        if !is_up_to_date(&path, &thumb) {
+            image::open(&path)
+                .expect("valid app icon")
+                .thumbnail(96, 96)
+                .save(&thumb)
+                .expect("write app icon preview");
+        }
+        // Win32 needs window-sized images, not the full 1024px Dock artwork.
+        let native = if os == "windows" { &thumb } else { &path };
+        catalog.push_str(&format!(
+            "({id:?}, include_bytes!({native:?}), include_bytes!({thumb:?})),\n"
+        ));
+    }
+    catalog.push(']');
+    maka_ui_build::write_if_changed(&output.join("app-icons.rs"), catalog.as_bytes())
+        .expect("write app icon catalog");
+}
+
+fn is_up_to_date(source: &std::path::Path, target: &std::path::Path) -> bool {
+    let Ok(src_mtime) = std::fs::metadata(source).and_then(|meta| meta.modified()) else {
+        return false;
+    };
+    let Ok(dst_meta) = std::fs::metadata(target) else {
+        return false;
+    };
+    dst_meta.len() > 0
+        && dst_meta
+            .modified()
+            .is_ok_and(|dst_mtime| dst_mtime >= src_mtime)
 }

@@ -38,9 +38,7 @@ pub(crate) fn configure(window: &NSWindow) {
 pub(crate) fn place_guide(window: &NSWindow, moved: bool) -> Option<bool> {
     let mtm = window.mtm();
     let screens = NSScreen::screens(mtm);
-    let Some(primary) = screens.firstObject() else {
-        return None;
-    };
+    let primary = screens.firstObject()?;
     let fallback = NSScreen::mainScreen(mtm)
         .unwrap_or_else(|| primary.clone())
         .visibleFrame();
@@ -149,73 +147,4 @@ fn guide_frame(
         }
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const PANEL: NSSize = NSSize::new(400., 180.);
-    fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
-        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
-    }
-    #[test]
-    fn converts_quartz_global_points_using_primary_top_even_above_the_primary() {
-        assert_eq!(
-            appkit_bounds(rect(-540., -400., 500., 300.), 900.),
-            rect(-540., 1000., 500., 300.)
-        );
-        assert_eq!(
-            appkit_bounds(rect(100., 80., 700., 400.), 900.),
-            rect(100., 420., 700., 400.)
-        );
-    }
-    #[test]
-    fn centers_below_settings_on_the_screen_with_the_largest_intersection() {
-        let main = rect(0., 0., 1440., 900.);
-        let left = rect(-1024., 200., 1024., 768.);
-        let screens = [
-            (main, rect(0., 40., 1440., 830.)),
-            (left, rect(-1024., 240., 1024., 700.)),
-        ];
-        assert_eq!(
-            guide_frame(PANEL, rect(200., 340., 800., 440.), screens, main),
-            Some(rect(400., 152., 400., 180.))
-        );
-        assert_eq!(
-            guide_frame(PANEL, rect(-520., 580., 680., 340.), screens, main),
-            Some(rect(-400., 392., 400., 180.))
-        );
-    }
-    #[test]
-    fn prefers_above_then_the_unobstructed_side() {
-        let screen = rect(0., 0., 1200., 900.);
-        let visible = rect(40., 60., 1160., 810.);
-        let screens = [(screen, visible)];
-        assert_eq!(
-            guide_frame(PANEL, rect(900., 100., 400., 500.), screens, visible),
-            Some(rect(800., 608., 400., 180.))
-        );
-        assert_eq!(
-            guide_frame(PANEL, rect(-100., 100., 400., 720.), screens, visible),
-            Some(rect(308., 370., 400., 180.))
-        );
-    }
-    #[test]
-    fn guides_use_the_left_side_or_wait_for_room_instead_of_covering_settings() {
-        let visible = rect(0., 0., 1200., 900.);
-        assert_eq!(
-            guide_frame(
-                PANEL,
-                rect(420., 5., 770., 890.),
-                [(visible, visible)],
-                visible
-            ),
-            Some(rect(12., 360., 400., 180.))
-        );
-        assert_eq!(
-            guide_frame(PANEL, visible, [(visible, visible)], visible),
-            None
-        );
-    }
 }

@@ -131,7 +131,11 @@ for (const argv of [
       else process.env.MAKA_CODESIGN_IDENTITY = previousIdentity;
     });
     t.mock.method(childProcess, 'execFileSync', (command, args, options) =>
-      command === '/usr/bin/codesign' ? Buffer.alloc(0) : execute(command, args, options),
+      command === '/usr/bin/codesign'
+        ? Buffer.alloc(0)
+        : command === '/usr/bin/security'
+          ? ''
+          : execute(command, args, options),
     );
 
     const directory = await mkdtemp(join(tmpdir(), 'maka-run-desktop-'));

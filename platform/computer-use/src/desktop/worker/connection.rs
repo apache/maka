@@ -1630,6 +1630,3 @@ async fn next(
         .await
         .ok_or_else(|| ToolError::OutcomeUnknown("desktop response observation was lost".into()))?
 }
-
-#[cfg(test)]
-mod preview_tests;

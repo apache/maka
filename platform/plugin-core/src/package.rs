@@ -80,12 +80,14 @@ impl From<PackageRef> for PackageSelection {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "PackageDeclaration")]
 pub struct Declaration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<EntryDeclaration>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hosts: BTreeMap<String, EntryDeclaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<UiEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,8 +130,22 @@ pub enum UiContribution {
     View {
         contract: String,
     },
-    Panel {
+    Stage {
         title: UiText,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shortcut: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order: Option<i32>,
+        #[serde(default)]
+        singleton: bool,
+        #[serde(default)]
+        launchpad: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        schemes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extensions: Vec<String>,
     },
     Command {
         title: UiText,
@@ -184,9 +200,33 @@ impl UiEntry {
                     }
                     &title.fallback
                 }
-                UiContribution::Panel { title } | UiContribution::Settings { title } => {
+                UiContribution::Stage {
+                    title,
+                    schemes,
+                    extensions,
+                    ..
+                } => {
+                    for scheme in schemes {
+                        crate::name(scheme)?;
+                    }
+                    for ext in extensions {
+                        if !ext.starts_with('.')
+                            || ext.len() < 2
+                            || !ext[1..].bytes().all(|b| {
+                                b.is_ascii_lowercase()
+                                    || b.is_ascii_digit()
+                                    || b == b'-'
+                                    || b == b'_'
+                            })
+                        {
+                            return Err(Error::Declaration(format!(
+                                "UI stage {id} has invalid file extension {ext}"
+                            )));
+                        }
+                    }
                     &title.fallback
                 }
+                UiContribution::Settings { title } => &title.fallback,
                 UiContribution::ToolRenderer { presentation } => presentation,
             };
             if label.is_empty() {
@@ -273,13 +313,45 @@ pub(crate) fn validate_imports(imports: &BTreeMap<String, Import>) -> Result<(),
 }
 
 impl Declaration {
+    pub fn host_entry(&self, name: Option<&str>) -> Option<&EntryDeclaration> {
+        match name {
+            None => self.host.as_ref(),
+            Some(name) => self.hosts.get(name),
+        }
+    }
+
+    pub fn all_host_entries(&self) -> impl Iterator<Item = (Option<&str>, &EntryDeclaration)> {
+        self.host
+            .as_ref()
+            .map(|entry| (None, entry))
+            .into_iter()
+            .chain(
+                self.hosts
+                    .iter()
+                    .map(|(name, entry)| (Some(name.as_str()), entry)),
+            )
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
-        if self.host.is_none() && self.ui.is_none() && self.composition.is_none() {
+        if self.host.is_none()
+            && self.hosts.is_empty()
+            && self.ui.is_none()
+            && self.composition.is_none()
+        {
             return Err(Error::Declaration(
                 "package has no Host, UI or composition".into(),
             ));
         }
         if let Some(host) = &self.host {
+            host.validate()?;
+        }
+        for (name, host) in &self.hosts {
+            crate::name(name)?;
+            if matches!(name.as_str(), "host" | "ui" | "composition") {
+                return Err(Error::Declaration(format!(
+                    "reserved host entry name: {name}"
+                )));
+            }
             host.validate()?;
         }
         if let Some(ui) = &self.ui {

@@ -17,7 +17,16 @@
  * under the License.
  */
 
-import { batch, cleanup, computed, importModule, signal, type JSX, type Signal } from 'nsh';
+import {
+  batch,
+  cleanup,
+  computed,
+  host as shell,
+  importModule,
+  signal,
+  type JSX,
+  type Signal,
+} from 'nsh';
 import { host as nativeHost } from 'maka/host';
 import type {
   UiCatalog,
@@ -40,10 +49,26 @@ import type {
   UiCommandContext,
   UiActivation,
   UiHost,
+  UiStatusItemClearResult,
+  UiStatusItemClickEvent,
+  UiStatusItemMenuSelectEvent,
+  UiStatusItemRemoveResult,
+  UiStatusItems,
+  UiStatusItemsCapabilities,
+  UiStatusItemScrollEvent,
+  UiStatusItemSpec,
+  UiStatusItemUpsertResult,
+  UiSystemMetrics,
+  UiSystemMetricsSnapshot,
   UiViewContract,
 } from '../../../../../packages/plugin-sdk/src/workbench.js';
+import type {
+  StageOpenOptions,
+  StageSearchContext,
+  StageSearchItem,
+  StageViewProps,
+} from '../../../../../packages/plugin-sdk/src/stage.js';
 import { UiError } from '../text';
-import { uiHost } from '../host';
 import { currentLocale } from '../locale';
 import { sameValue } from '../../../../../plugins/shared/value';
 import { renderContribution, renderEmbeddedView } from './RuntimeView';
@@ -91,7 +116,8 @@ const targetKey = (target: UiTarget) => JSON.stringify([target.path, target.id])
 const instanceKey = (identity: InstanceIdentity) =>
   JSON.stringify([identity.instance, identity.packageId]);
 
-export function createPlugins() {
+export function createPlugins(application = nativeHost) {
+  const local = application === nativeHost;
   const entries = signal<PluginEntry[]>([]);
   const catalog = signal<Catalog | null>(null);
   const ready = signal(false);
@@ -102,7 +128,7 @@ export function createPlugins() {
   });
   const updateError = signal<unknown | null>(null);
   const importedPackages = new Set<string>();
-  const restored = nativeHost.restored as RestoredUi | null;
+  const restored = application.restored as RestoredUi | null;
   const restoredInstances = new Map(
     restored?.instances.map((instance) => [instanceKey(instance), instance.state]),
   );
@@ -111,7 +137,137 @@ export function createPlugins() {
   let watchGeneration = 0;
   let subscription: UiSubscription | undefined;
   let desired: Catalog | null = null;
-  let panelHandler: ((contribution: UiContributionRef, input?: unknown) => void) | undefined;
+  let stageHandler:
+    | ((contribution: UiContributionRef, options?: StageOpenOptions) => void)
+    | undefined;
+  const statusHandles = new Map<string, { api: UiStatusItems; dispose(): void }>();
+  const hasShell = () =>
+    Boolean(shell && typeof shell.available === 'function' && shell.available());
+  // Owner scoping here is cooperative API-level isolation: UI plugins execute in
+  // the shared workbench JS isolate with `capabilities.host = ["*"]`, so this
+  // binds each plugin's `ctx.statusItems` handle to its own owner key without
+  // acting as a sandbox boundary against direct `nsh.host` calls.
+  const createStatusHandle = (owner: string) => {
+    let disposed = false;
+    const unsubs = new Set<() => void>();
+    const subscribe = <TRaw extends { owner?: unknown }, TOut>(
+      eventName: string,
+      map: (raw: TRaw) => TOut,
+      listener: (event: TOut) => void,
+    ) => {
+      if (disposed || !hasShell()) return () => {};
+      let active = true;
+      const off = shell.on<TRaw>(eventName, (payload) => {
+        if (!active || disposed || !payload || typeof payload !== 'object') return;
+        if (payload.owner !== owner) return;
+        listener(map(payload));
+      });
+      const unsub = () => {
+        if (!active) return;
+        active = false;
+        unsubs.delete(unsub);
+        off();
+      };
+      unsubs.add(unsub);
+      return unsub;
+    };
+    const api: UiStatusItems = {
+      capabilities() {
+        if (!hasShell()) {
+          return Promise.resolve<UiStatusItemsCapabilities>({
+            supported: false,
+            platform: 'unsupported',
+            maxItemsPerOwner: 0,
+            maxSvgBytes: 0,
+            maxMenuItems: 0,
+            maxMenuDepth: 0,
+          });
+        }
+        return shell.call<UiStatusItemsCapabilities>('statusItems.capabilities');
+      },
+      upsert(item: UiStatusItemSpec) {
+        if (disposed) return Promise.reject(new UiError('Plugin was disabled or replaced.'));
+        if (!hasShell()) {
+          return Promise.resolve<UiStatusItemUpsertResult>({ supported: false, id: item.id });
+        }
+        return shell.call<UiStatusItemUpsertResult>('statusItems.upsert', {
+          ...item,
+          owner,
+        });
+      },
+      remove(id: string) {
+        if (disposed) return Promise.reject(new UiError('Plugin was disabled or replaced.'));
+        if (!hasShell()) {
+          return Promise.resolve<UiStatusItemRemoveResult>({ supported: false, removed: false });
+        }
+        return shell.call<UiStatusItemRemoveResult>('statusItems.remove', { owner, id });
+      },
+      clear() {
+        if (disposed || !hasShell()) {
+          return Promise.resolve<UiStatusItemClearResult>({ supported: false, removed: 0 });
+        }
+        return shell.call<UiStatusItemClearResult>('statusItems.clear', { owner });
+      },
+      onClick(listener) {
+        return subscribe<UiStatusItemClickEvent & { owner?: unknown }, UiStatusItemClickEvent>(
+          'statusItems.click',
+          ({ id, button, modifiers, bounds }) => ({ id, button, modifiers, bounds }),
+          listener,
+        );
+      },
+      onMenuSelect(listener) {
+        return subscribe<
+          UiStatusItemMenuSelectEvent & { owner?: unknown },
+          UiStatusItemMenuSelectEvent
+        >('statusItems.menuSelect', ({ id, itemId }) => ({ id, itemId }), listener);
+      },
+      onScroll(listener) {
+        return subscribe<UiStatusItemScrollEvent & { owner?: unknown }, UiStatusItemScrollEvent>(
+          'statusItems.scroll',
+          ({ id, deltaX, deltaY, precise, phase, bounds }) => ({
+            id,
+            deltaX,
+            deltaY,
+            precise,
+            phase,
+            bounds,
+          }),
+          listener,
+        );
+      },
+    };
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      for (const unsub of [...unsubs]) unsub();
+      unsubs.clear();
+      if (hasShell()) {
+        void shell.call('statusItems.clear', { owner }).catch(() => undefined);
+      }
+    };
+    return { api, dispose };
+  };
+  const disposeStatusItems = (owner: string) => {
+    const handle = statusHandles.get(owner);
+    if (!handle) return;
+    statusHandles.delete(owner);
+    handle.dispose();
+  };
+  const systemMetrics: UiSystemMetrics = {
+    snapshot() {
+      if (!hasShell()) {
+        return Promise.resolve<UiSystemMetricsSnapshot>({
+          supported: false,
+          platform: 'unsupported',
+          cpu: null,
+          memory: null,
+          disk: null,
+          battery: null,
+        });
+      }
+      return shell.call<UiSystemMetricsSnapshot>('systemMetrics.snapshot');
+    },
+  };
   const contributions = computed<Contribution[]>(() =>
     entries().flatMap((entry) =>
       Object.entries(entry.instance.contributions).map(([id, declaration]) => ({
@@ -136,9 +292,43 @@ export function createPlugins() {
         contributions().map((item) => [JSON.stringify([item.instance.instance, item.id]), item]),
       ),
   );
-  const panels = computed(() =>
-    contributions().filter((item) => item.declaration.kind === 'panel'),
+  const stages = computed(() =>
+    contributions()
+      .filter((item) => item.declaration.kind === 'stage')
+      .sort((a, b) => {
+        const orderA = a.declaration.kind === 'stage' ? (a.declaration.order ?? 100) : 100;
+        const orderB = b.declaration.kind === 'stage' ? (b.declaration.order ?? 100) : 100;
+        return orderA - orderB || a.key.localeCompare(b.key);
+      }),
   );
+  const stageByScheme = computed(
+    () =>
+      new Map(
+        stages().flatMap((item) =>
+          item.declaration.kind === 'stage'
+            ? (item.declaration.schemes ?? []).map(
+                (scheme) => [scheme.toLowerCase(), item] as const,
+              )
+            : [],
+        ),
+      ),
+  );
+  const stageByExtension = computed(
+    () =>
+      new Map(
+        stages().flatMap((item) =>
+          item.declaration.kind === 'stage'
+            ? (item.declaration.extensions ?? []).map((ext) => [ext.toLowerCase(), item] as const)
+            : [],
+        ),
+      ),
+  );
+  const resolveExtension = (pathOrExt: string): string | null => {
+    const clean = pathOrExt.trim().split(/[?#]/)[0] ?? '';
+    const dot = clean.lastIndexOf('.');
+    if (dot < 0 || dot < clean.lastIndexOf('/') || dot < clean.lastIndexOf('\\')) return null;
+    return clean.slice(dot).toLowerCase();
+  };
   const settings = computed(() =>
     contributions().filter((item) => item.declaration.kind === 'settings'),
   );
@@ -161,6 +351,7 @@ export function createPlugins() {
   const current = (item: Contribution) => alive && item.entry.live;
   const fail = (entry: PluginEntry, reason: unknown) => {
     if (!entry.live) return;
+    disposeStatusItems(entry.key);
     const previous = entry.state();
     entry.state.set({ kind: 'failed', reason });
     if (previous.kind === 'loading' || previous.kind === 'loaded') previous.reject(reason);
@@ -173,6 +364,7 @@ export function createPlugins() {
   };
   const retire = (entry: PluginEntry) => {
     entry.live = false;
+    disposeStatusItems(entry.key);
     const state = entry.state();
     if (state.kind === 'loading' || state.kind === 'loaded')
       state.reject(new UiError('Plugin was disabled or replaced.'));
@@ -245,9 +437,9 @@ export function createPlugins() {
     phase.set({ kind: 'adopting' });
     try {
       validate(target);
-      if (needsReload(target)) {
+      if (local && needsReload(target)) {
         phase.set({ kind: 'pause_requested' });
-        await nativeHost.beginUiReload();
+        await application.beginUiReload();
         const held: Extract<ReconcilePhase, { kind: 'preparing_reload' }> = {
           kind: 'preparing_reload',
           instances: [],
@@ -264,11 +456,11 @@ export function createPlugins() {
         if (!alive) return;
         validate(desired!);
         if (needsReload(desired!)) {
-          nativeHost.reloadUi({ instances: held.instances });
+          application.reloadUi({ instances: held.instances });
           phase.set({ kind: 'reload_accepted' });
           return;
         }
-        nativeHost.cancelUiReload();
+        application.cancelUiReload();
         phase.set({ kind: 'adopting' });
       }
       const next = desired!;
@@ -280,7 +472,7 @@ export function createPlugins() {
       if (phase().kind !== 'reload_accepted') {
         if (phase().kind === 'preparing_reload') {
           try {
-            nativeHost.cancelUiReload();
+            application.cancelUiReload();
           } catch (reason) {
             if (alive) updateError.set(reason);
             else console.error(reason);
@@ -306,16 +498,16 @@ export function createPlugins() {
       let previousWatchSource: Catalog['source'] | null = null;
       let interruption: unknown = null;
       while (isCurrent()) {
-        await nativeHost.refresh();
+        await application.refresh();
         if (!isCurrent()) return;
-        const first = (await nativeHost.readUi({})) as Catalog;
+        const first = (await application.readUi({})) as Catalog;
         if (!isCurrent()) return;
         if (previousWatchSource) {
           if (sameValue(previousWatchSource, first.source))
             throw interruption ?? new UiError('The interface update could not be completed.');
           interruption = null;
         }
-        const stream = (await nativeHost.subscribe('management', 'watch', {
+        const stream = (await application.subscribe('management', 'watch', {
           source: first.source,
         })) as UiSubscription<Catalog['source']>;
         if (!isCurrent()) {
@@ -329,9 +521,9 @@ export function createPlugins() {
             const source = await stream.next();
             if (!isCurrent()) return;
             if (source === null) break;
-            const next = (await nativeHost.readUi({ source })) as Catalog;
+            const next = (await application.readUi({ source })) as Catalog;
             if (!isCurrent()) return;
-            await nativeHost.refresh();
+            await application.refresh();
             if (!isCurrent()) return;
             interruption = null;
             publish(next);
@@ -369,10 +561,17 @@ export function createPlugins() {
     const id = `maka-ui-${entry.instance.package.revision.replace(/^sha256-/, '')}.js`;
     // A pending import may finish after its instance leaves the catalog.
     importedPackages.add(entry.instance.package.revision);
-    void importModule<Loaded>(id)
+    const customLoader = (
+      application as { loadUiModule?: (moduleId: string, packageId: string) => Promise<Loaded> }
+    ).loadUiModule;
+    const loaded =
+      typeof customLoader === 'function'
+        ? customLoader(id, entry.instance.package.id)
+        : importModule<Loaded>(id);
+    void loaded
       .then(async (module) => {
         if (!entry.live) return;
-        const bindings = await nativeHost.bindUi(
+        const bindings = await application.bindUi(
           entry.source,
           entry.instance.instance,
           entry.instance.definitionBasis,
@@ -386,10 +585,10 @@ export function createPlugins() {
       .catch((reason) => fail(entry, reason));
     return promise;
   };
-  const openPanel = (contribution: Contribution, input?: unknown) => {
-    if (reloading() || !current(contribution) || contribution.declaration.kind !== 'panel') return;
-    if (!panelHandler) throw new UiError('The selected root UI does not handle panels.');
-    panelHandler(contribution, input);
+  const openStage = (contribution: Contribution, options?: StageOpenOptions) => {
+    if (reloading() || !current(contribution) || contribution.declaration.kind !== 'stage') return;
+    if (!stageHandler) throw new Error('The selected root UI does not handle stage tabs.');
+    stageHandler(contribution, options);
   };
   const contextFor = (entry: PluginEntry): Context => {
     const state = entry.state();
@@ -418,7 +617,7 @@ export function createPlugins() {
       package: instance.package,
       configuration: instance.configuration as Readonly<Record<string, unknown>>,
       locale: currentLocale,
-      host: uiHost,
+      host: application as unknown as UiHost,
       application: bindings.application() as unknown as UiHost,
       services,
       operations: {
@@ -427,6 +626,17 @@ export function createPlugins() {
         abandon: (id) => bindings.abandon(id),
       } as UiOperations,
       runtime,
+      desktop: {
+        statusItems: (() => {
+          let handle = statusHandles.get(entry.key);
+          if (!handle) {
+            handle = createStatusHandle(entry.key);
+            statusHandles.set(entry.key, handle);
+          }
+          return handle.api;
+        })(),
+        systemMetrics,
+      },
       restored: restoredInstances.get(instanceKey(identityFor(entry))) ?? null,
       asset: (path) => {
         const directory = instance.module.slice(0, instance.module.lastIndexOf('/') + 1);
@@ -439,11 +649,11 @@ export function createPlugins() {
         }
         return `asset:/plugin/${encodeURIComponent(JSON.stringify({ source, package: instance.package }))}/${parts.map(encodeURIComponent).join('/')}`;
       },
-      openPanel(id, input) {
+      openStage(id, options) {
         const contribution = byInstance().get(JSON.stringify([instance.instance, id]));
-        if (!contribution || contribution.declaration.kind !== 'panel')
-          throw new UiError('Unknown plugin panel: {panel}', { panel: id });
-        openPanel(contribution, input);
+        if (!contribution || contribution.declaration.kind !== 'stage')
+          throw new Error(`Unknown plugin stage: ${id}`);
+        openStage(contribution, options);
       },
     };
   };
@@ -452,6 +662,7 @@ export function createPlugins() {
     if (reloading() || !entry.live || pending.kind !== 'loaded' || pending.module !== module)
       return;
     cleanup(() => {
+      disposeStatusItems(entry.key);
       closeBindings(pending.bindings);
       const state = entry.state();
       if (entry.live && state.kind === 'active' && state.module === module)
@@ -482,7 +693,10 @@ export function createPlugins() {
               (implementation.enabled !== undefined && typeof implementation.enabled !== 'function')
             : typeof implementation.render !== 'function') ||
           (declaration.kind === 'view' &&
-            (implementation.kind !== 'view' || implementation.contract !== declaration.contract))
+            (implementation.kind !== 'view' || implementation.contract !== declaration.contract)) ||
+          (implementation.kind === 'stage' &&
+            implementation.search !== undefined &&
+            typeof implementation.search !== 'function')
         )
           throw new UiError('Plugin contribution does not match its declaration: {contribution}', {
             contribution: id,
@@ -536,14 +750,38 @@ export function createPlugins() {
     root: () => catalog()?.ui ?? null,
     ready,
     contributions,
-    panels,
+    stages,
+    stageForScheme: (scheme: string) => stageByScheme().get(scheme.toLowerCase()),
+    stageForExtension: (pathOrExt: string) => {
+      const ext = resolveExtension(pathOrExt);
+      return ext ? stageByExtension().get(ext) : undefined;
+    },
     settings,
     renderer: (presentation) => (presentation == null ? undefined : renderers().get(presentation)),
     view,
     renderView(target, contract, input, options) {
       return renderEmbeddedView(manager, target, contract.id, input, options);
     },
-    render(reference: UiContributionRef, props: UiContributionProps) {
+    renderStage(
+      reference: UiContributionRef,
+      stage: Omit<StageViewProps<unknown, JSX.Element>, 'context' | 'runtime'>,
+    ) {
+      return renderContribution(manager, reference, { sessionId: stage.sessionId, stage });
+    },
+    async searchStage(
+      reference: UiContributionRef,
+      query: string,
+      ctx: StageSearchContext,
+    ): Promise<readonly StageSearchItem[]> {
+      const contribution = byKey().get(reference.key);
+      if (!contribution || reloading() || contribution.declaration.kind !== 'stage') return [];
+      const exports = await load(contribution.entry);
+      if (!current(contribution) || reloading()) return [];
+      const implementation = exports[contribution.id];
+      if (implementation?.kind !== 'stage' || !implementation.search) return [];
+      return implementation.search(query, ctx);
+    },
+    render(reference: UiContributionRef, props: UiContributionProps<JSX.Element>) {
       return renderContribution(manager, reference, props);
     },
     invoke,
@@ -565,16 +803,31 @@ export function createPlugins() {
       const implementation = state.activation.exports[contribution.id];
       return implementation.kind === 'command' && (implementation.enabled?.(context) ?? true);
     },
-    openPanel(target, input) {
+    openStage(target, options) {
       const contribution = byTarget().get(targetKey(target));
-      if (!contribution || contribution.declaration.kind !== 'panel')
-        throw new UiError('Unknown plugin panel: {panel}', { panel: target.id });
-      openPanel(contribution, input);
+      if (!contribution || contribution.declaration.kind !== 'stage')
+        throw new Error(`Unknown plugin stage: ${target.id}`);
+      openStage(contribution, options);
     },
-    handlePanels(handler) {
-      panelHandler = handler;
+    openStageUri(uri, sessionId) {
+      const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
+      if (!match) return false;
+      const contribution = stageByScheme().get(match[1].toLowerCase());
+      if (!contribution) return false;
+      openStage(contribution, {
+        tabKey:
+          contribution.declaration.kind === 'stage' && contribution.declaration.singleton
+            ? contribution.id
+            : uri,
+        params: { uri },
+        sessionId,
+      });
+      return true;
+    },
+    handleStages(handler) {
+      stageHandler = handler;
       return () => {
-        if (panelHandler === handler) panelHandler = undefined;
+        if (stageHandler === handler) stageHandler = undefined;
       };
     },
     locale: currentLocale,

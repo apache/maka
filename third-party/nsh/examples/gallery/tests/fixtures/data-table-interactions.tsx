@@ -16,6 +16,7 @@ const ALL = Array.from({ length: 60 }, (_, i) => ({
 
 function App() {
   const cells = signal(false);
+  const ranges = signal(false);
   const rows = signal(true);
   const cols = signal(true);
   const header = signal<boolean | undefined>(undefined);
@@ -61,6 +62,7 @@ function App() {
     <View style={{ flex: 1, paddingTop: 20 }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
         {button("cells", () => cells.set(!cells()))}
+        {button("ranges", () => ranges.set(!ranges()))}
         {button("rows", () => rows.set(!rows()))}
         {button("cols", () => cols.set(!cols()))}
         {button("no-header", () => header.set(false))}
@@ -71,6 +73,11 @@ function App() {
         {button("fixed-moves", () => movable.set(!movable()))}
         {button("own-modifiers", () => modifierSelects.set(false))}
         {button("select-3", () => table.select({ row: 3 }))}
+        {button("select-range", () =>
+          table.select({
+            range: { start: { row: 3, column: 3 }, end: { row: 2, column: 1 } },
+          }),
+        )}
         {button("to-note", () => table.scrollToColumn("note"))}
         {button("to-row-50", () => table.scrollToRow(50))}
         {button("set-width", () => table.setColumnWidth("name", 200))}
@@ -107,6 +114,7 @@ function App() {
           groups={[[{ label: "Who", span: 2 }, { label: "Where", span: 1 }, { label: "Numbers", span: 2 }]]}
           sort={sort()}
           cellSelectable={cells()}
+          cellRangeSelectable={ranges()}
           rowSelectable={rows()}
           columnSelectable={cols()}
           selectOnModifierPress={modifierSelects()}
@@ -121,7 +129,17 @@ function App() {
           horizontalScrollbar={hbar()}
           empty={<Text>No rows</Text>}
           loadingView={<Text>Loading rows</Text>}
-          onSelectionChange={({ selection: s }) => put("sel", s ? `${s.row ?? "-"}:${s.column ?? "-"}` : "none")}
+          onSelectionChange={({ selection: s }) => {
+            const r = s?.range;
+            put(
+              "sel",
+              r
+                ? `${r.start.row},${r.start.column}>${r.end.row},${r.end.column}`
+                : s
+                  ? `${s.row ?? "-"}:${s.column ?? "-"}`
+                  : "none",
+            );
+          }}
           onRowPress={(e) => put("press", `${e.row}:${e.column ?? "-"}:${e.clicks}`)}
           onColumnPress={(e) => put("col", `${e.column}:${e.clicks}:${e.shift ? 1 : 0}`)}
           onDoublePress={({ target: t }) => put("double", `${t.row ?? "-"}:${t.column ?? "-"}`)}

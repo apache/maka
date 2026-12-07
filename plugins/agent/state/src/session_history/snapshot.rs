@@ -27,7 +27,16 @@ use maka_agent_facts::{
 };
 use rusqlite::{OptionalExtension, params};
 
+/// Native admission supplies either a held quiescence guard or the captured
+/// reason this checkpoint cannot be used for continuation.
+pub enum ContinuationCapture {
+    Eligible(crate::SessionQuiescenceGuard),
+    Ineligible(maka_agent_facts::history_snapshot::ContinuationRejection),
+}
+
 mod archive;
+mod wire;
+pub use wire::read_archive_manifest;
 mod capture;
 pub(crate) mod catalog;
 mod checkpoint;
@@ -140,6 +149,7 @@ impl SessionHistory {
                 self.namespace.clone(),
                 request.clone(),
                 None,
+                None,
             ))
             .await?;
         let snapshot = self.bind_captured_snapshot(request.id, manifest);
@@ -152,10 +162,30 @@ impl SessionHistory {
         guard: maka_event_log::root_store::SessionRevisionGuard,
         stop: tokio_util::sync::CancellationToken,
     ) -> Result<Snapshot, StoreError> {
+        self.capture_checkpoint_snapshot(request, guard, None, stop)
+            .await
+    }
+    /// The native owner supplies quiescence only while its Goal and run admission
+    /// gates are held and the source has no Goal. Source relationships are checked
+    /// again by the capture transaction; ordinary captures remain inspection-only.
+    pub async fn capture_checkpoint_snapshot(
+        &self,
+        request: CaptureRequest,
+        guard: maka_event_log::root_store::SessionRevisionGuard,
+        continuation: Option<ContinuationCapture>,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Result<Snapshot, StoreError> {
         if guard.session_id() != self.namespace.session || !guard.same_root(&self.data) {
             return Err(invalid(
                 "source revision guard belongs to another actual Root/session",
             ));
+        }
+        if let Some(ContinuationCapture::Eligible(q)) = &continuation
+            && (q.owner() != &self.namespace.owner
+                || q.session() != self.namespace.session
+                || !guard.same_root(q.data_writer()))
+        {
+            return Err(invalid("continuation guard belongs to another source"));
         }
         crate::recall::ensure_session_caught_up_through(
             &self.data,
@@ -171,6 +201,7 @@ impl SessionHistory {
                 self.namespace.clone(),
                 request.clone(),
                 Some(guard),
+                continuation,
             ))
             .await?;
         let snapshot = self.bind_captured_snapshot(request.id, manifest);

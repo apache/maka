@@ -213,6 +213,7 @@ impl Owner {
             None => None,
         };
         let basis = CapturedRun {
+            automatic_memory_epoch: view.spec.automatic_memory_epoch,
             memory_admission: view.spec.memory_admission,
             memory,
             mcp_catalog: Some(catalog.clone()),
@@ -269,7 +270,12 @@ impl Owner {
         let live_tools = mcp
             .for_run(access.clone(), live)
             .map_err(RunError::InvalidInput)?;
+        let live_tools = self
+            .tool_providers
+            .for_run(access.clone(), &self.tools, live_tools)
+            .map_err(RunError::InvalidInput)?;
         let owner = access.owner().map_err(RunError::InvalidInput)?;
+        let can_mark_memory = access.spec().automatic_memory_epoch.is_some();
         let live_tools = super::mcp::tools::bind_for_run(owner, access, &self.tools, live_tools)
             .map_err(RunError::InvalidInput)?;
         // Keep the admitted tool declarations across Host activations.
@@ -296,6 +302,10 @@ impl Owner {
                         != mcp.bindings.get(&definition.name)
             })
             .map(|definition| definition.name.as_str())
+            .chain(
+                self.memory_extraction_tool_names()
+                    .filter(|_| !can_mark_memory),
+            )
             .collect();
         let catalog = live_tools.excluding(&excluded);
         let always_visible: Vec<_> = [bot::SEND_USER, bot::SLEEP]
@@ -440,6 +450,7 @@ impl Owner {
                         original_cleanup: Default::default(),
                         conversation: Default::default(),
                         replay_cache: Default::default(),
+                        handoffs: self.prompt_handoffs.clone(),
                         preview: preview_sender,
                         };
                         driver::NativeBackend::Model { model, cells: cells.clone() }
@@ -643,6 +654,12 @@ impl Owner {
                     }
                 };
                 claim.deactivate();
+                // Before the next queued Run of this session can start.
+                if matches!(&driven, Ok(DriverExit::Terminal { .. }))
+                    && let driver::NativeBackend::Model { model, .. } = &driver.backend
+                {
+                    model.hand_off_prompt_prefix();
+                }
                 {
                     let mut runs = self.runs.state().await;
                     if runs.controls.get(&view.spec.session_id).is_some_and(|control| control.execution.run_id == view.run) {

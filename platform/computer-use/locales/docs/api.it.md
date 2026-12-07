@@ -23,7 +23,7 @@ Punti di ingresso (la selezione emette lo stato iniziale):
   Le voci delle finestre includono `pid` e `bindable`. Seleziona una finestra con `bindable: true`.
   Un'associazione non disponibile include `bindingError`. Le voci associabili su macOS includono anche
   `applicationId` e `appPath`. Il consenso dell'app e l'identità attiva vengono verificati al momento dell'associazione.
-- `const app = await cua.getApp("Name / bundle ID / app path")` o `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` o `getApp({windowId}, {emit?})`.
   macOS avvia un'app non ancora aperta. Su Windows getApp seleziona una finestra già aperta;
   usa `await cua.computer.launch_app({app: appId})` con un ID da cua.listApps(),
   poi aggiorna l'inventario e seleziona la sua finestra esatta.
@@ -72,7 +72,7 @@ e API di rete non sono disponibili. `cua.rewriteDocumentation()` ristampa questo
 <!-- doc: actions desktop -->
 Azioni di App e Tab:
 - `await app.bringToFront()` attiva in modo persistente l'esatta finestra nativa associata. Non invia input di tastiera o puntatore e segnala un esito sconosciuto se il desktop non riesce a confermare l'attivazione.
-- `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y])`.
+- `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y], {deliveryMode?, button?, modifier?, durationMs?, steps?})`.
 - `scroll(index | [x,y], "up" | "down" | "left" | "right", distance?)`.
 - Le app native accettano anche i pulsanti del mouse `l/r/m` e le direzioni `u/d/l/r`.
   macOS rimuove gli spazi superflui e ignora maiuscole/minuscole per questi nomi, accettando anche i pulsanti `0/1/2`
@@ -91,9 +91,11 @@ Input Tab: `typeText(index|null, text)`, `paste(index|null, text, {format?})`,
 Usa `null` per il focus corrente. Esempi di tasti: `Return`, `Tab`, `super+a`, `shift+Left`.
 Formati di incolla: `text` (predefinito), `md` (sorgente Markdown come testo semplice) e `html`.
 Le app native Linux e Windows supportano solo `text`.
-L'incolla HTML nativo è solo su macOS e richiede un valore modificabile leggibile e una selezione. Attiva
-temporaneamente la finestra esatta, preserva la sua selezione e ripristina gli appunti precedenti,
-a meno che l'utente non abbia copiato qualcosa di più recente. Un valore invariato viene segnalato come incerto.
+L'incolla nativo su macOS richiede un valore modificabile leggibile e una selezione. Il testo semplice tenta prima
+la sostituzione in background tramite accessibilità; l'incolla tramite appunti tenta prima la consegna in background
+alla finestra esatta prima di attivarla temporaneamente, preserva la selezione e ripristina gli appunti precedenti,
+a meno che l'utente non abbia copiato qualcosa di più recente. L'incolla HTML nativo è solo su macOS. Un valore
+invariato viene segnalato come incerto.
 L'incolla HTML nel browser richiede un elemento contenteditable osservato.
 
 La navigazione supporta HTTP(S) e about:blank e attende un documento osservabile.
@@ -117,12 +119,10 @@ selezionato. Su macOS, i clic indicizzati (`app.click(index, {mouseButton?, clic
 Un invio di input riuscito non dimostra lo stato risultante dell'applicazione.
 Le azioni tramite coordinate nel browser usano coordinate CSS della viewport e non richiedono screenshot.
 Gli screenshot non scalano queste coordinate.
-Le coordinate locali della finestra su Linux possono essere usate senza acquisire uno screenshot. Le mappature
-native degli screenshot su Linux/Windows sopravvivono alle azioni di input finché un'altra osservazione
-non le sostituisce; un'osservazione solo AX cancella la mappatura dell'immagine. L'input tramite coordinate su Windows
-richiede quindi un altro screenshot. Una modifica della geometria della finestra invalida una
-mappatura memorizzata. L'input tramite coordinate su macOS richiede attualmente un nuovo screenshot dopo
-un'azione.
+Le coordinate locali della finestra su Linux possono essere usate senza acquisire uno screenshot. Le mappature native degli screenshot (macOS, Linux e Windows) sopravvivono alle azioni di input finché
+un'altra osservazione non le sostituisce o la geometria/scala della finestra cambia; un'osservazione solo AX
+cancella la mappatura dell'immagine, mentre un'osservazione solo screenshot conserva gli elementi di accessibilità
+macOS trattenuti e stampa le dimensioni in pixel (`Screenshot: WxH px`).
 Le azioni semantiche native usano elementi di accessibilità conservati. I menu dell'applicazione
 hanno ambito limitato al proprio processo proprietario e all'esatta finestra associata; i contenuti dei menu chiusi
 vengono omessi finché il menu non viene aperto. L'interazione con il menu può attivare la
@@ -131,12 +131,13 @@ L'input nativo tramite coordinate e tastiera utilizza per impostazione predefini
 finestra associata. La consegna in background non supportata viene segnalata; l'input non viene ripetuto
 automaticamente in primo piano. Effetti non verificati potrebbero essere già stati recapitati.
 Preferisci le operazioni su Tab del browser per i siti web: evitano il focus desktop e l'input
-del puntatore. Per l'inserimento nativo di testo preferisci `typeText` o `setValue`; `paste` su macOS usa gli
-appunti di sistema e l'input da tastiera in primo piano. I menu nativi possono attivare la propria
-finestra. Alcuni percorsi a coordinate possono spostare il puntatore di sistema; i metadati di consegna
-riportano il percorso effettivo. I metodi nativi `app.pressKey(key, {deliveryMode:"foreground"})`
-e `app.typeText(text, {deliveryMode:"foreground"})` richiedono esplicitamente un percorso in primo piano
-quando necessario; il valore predefinito è `"background"`. Non ritentare un input non verificato
+del puntatore. Per l'inserimento nativo di testo preferisci `typeText` o `setValue`; `paste` su macOS preferisce la consegna in background e ricorre all'incolla in primo piano solo quando
+necessario. I menu nativi possono attivare la propria finestra. Alcuni percorsi a coordinate possono spostare
+il puntatore di sistema; i metadati di consegna riportano il percorso effettivo. I metodi nativi
+`app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})` (macOS/Windows), `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})` e
+`app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` richiedono
+esplicitamente un percorso in primo piano quando necessario (come trascinare la barra del titolo, ridimensionare
+o trascinare fuori dalla finestra); il valore predefinito è `"background"`. Non ritentare un input non verificato
 automaticamente e non cambiare modalità silenziosamente.
 <!-- /doc -->
 

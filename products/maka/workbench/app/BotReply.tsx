@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, computed, platform, signal, Text, View } from 'nsh';
-import { Button, ContextMenu, MenuItem, TextView } from 'nsh/base';
+import { cleanup, computed, platform, signal, Text, View } from 'nsh';
+import { ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
@@ -35,7 +35,19 @@ import { Icon } from './Icon';
 export { BotWorking } from './BotWorking';
 import { splitSpecMarkdown } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
-import { C, chatBodyTextStyle, captionTextStyle } from './ui';
+import { reportClipboardError, writeClipboardText } from './MessageCopy';
+import { createMessageSelection } from './messageSelection';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  chatBodyTextStyle,
+  floatingStyle,
+  menuRowHoverStyle,
+  menuRowStyle,
+  quietFocusStyle,
+  stateLayer,
+} from './ui';
 
 /** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
 export function BotReply(props: {
@@ -77,9 +89,13 @@ export function BotReply(props: {
                 </If>
                 <Each of={segments()} key={(seg) => seg.key}>
                   {(seg) => {
-                    const selected = signal('');
-                    const menuText = signal('');
-                    let menuOpen = false;
+                    const selection = createMessageSelection();
+                    const copyText = (text: string) =>
+                      void writeClipboardText(text).catch(reportClipboardError);
+                    const copySelection = () => {
+                      const passage = selection.current();
+                      return passage ? () => copyText(passage) : null;
+                    };
                     const initialSeg = seg();
                     const toc =
                       initialSeg.kind === 'markdown'
@@ -94,103 +110,138 @@ export function BotReply(props: {
                         when={seg().kind === 'spec'}
                         else={
                           <ContextMenu
-                            onOpenChange={({ open }) => {
-                              menuOpen = open;
-                              if (open) menuText.set(selected());
-                            }}
+                            offset={4}
+                            margin={8}
+                            popupStyle={floatingStyle()}
+                            onOpenChange={({ open }) => selection.holdForMenu(open)}
                             trigger={
-                              <TextView
-                                ref={toc ? (node) => toc.onRef(node) : undefined}
-                                onHeadingsChange={
-                                  toc ? (event) => toc.onHeadingsChange(event) : undefined
-                                }
-                                onVisibleBlocksChange={
-                                  toc ? (event) => toc.onVisibleBlocksChange(event) : undefined
-                                }
-                                markdown={(() => {
-                                  const s = seg();
-                                  return s.kind === 'markdown' ? s.text : '';
-                                })()}
-                                extensions={markdownExtensions}
-                                renderCustom={(node) =>
-                                  node.name === 'maka-theme' ? (
-                                    <ThemeCard source={() => node.text ?? ''} />
-                                  ) : node.name === 'spec' ? (
-                                    <SpecView
-                                      source={() => node.text ?? ''}
-                                      sessionId={props.sessionId}
-                                      openLink={props.openLink}
-                                    />
-                                  ) : (
-                                    <MermaidView source={() => node.text ?? ''} />
-                                  )
-                                }
-                                sourceId={(() => {
-                                  const s = seg();
-                                  return s.kind === 'markdown' && s.start === 0
-                                    ? `bot/${message().sequence}`
-                                    : undefined;
-                                })()}
+                              <View
+                                ref={(node) => selection.bindArea('markdown', node)}
                                 selectable
-                                onSelectionChange={({ text }) => {
-                                  if (!menuOpen) selected.set(text);
-                                }}
-                                contentStyle={{ rowGap: 16 }}
-                                options={{ preserveLineBreaks: true }}
-                                labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
-                                onScrollIntent={props.userScroll}
-                                onLinkPress={(event) => {
-                                  const target = event.target;
-                                  if (!target || target.isLive()) {
-                                    void props.openLink(event.url, () =>
-                                      target ? target.focus() : false,
-                                    );
+                                onSelectionChange={({ text }) => selection.set(text, 'markdown')}
+                              >
+                                <TextView
+                                  ref={toc ? (node) => toc.onRef(node) : undefined}
+                                  onHeadingsChange={
+                                    toc ? (event) => toc.onHeadingsChange(event) : undefined
                                   }
-                                }}
-                                renderImage={
-                                  props.sessionId
-                                    ? (image, context) => (
-                                        <Each
-                                          of={[props.imageSession?.(image.src) ?? props.sessionId!]}
-                                          key={(id) => id}
-                                        >
-                                          {(id) => (
-                                            <MarkdownImageView
-                                              image={() => image}
-                                              sessionId={id()}
-                                              linked={context.link != null}
-                                              flow={context.flow}
-                                              lineHeight={context.lineHeight}
-                                            />
-                                          )}
-                                        </Each>
-                                      )
-                                    : undefined
-                                }
-                                codeBlockActions={codeBlockActions()}
-                                renderCodeBlockAction={(action) => (
-                                  <CodeBlockAction action={action} />
-                                )}
-                                styles={{
-                                  ...codeBlockStyles(C.text, props.metrics ? 8 : 12),
-                                  root: { ...chatBodyTextStyle(), color: C.text },
-                                  paragraph: chatBodyTextStyle(),
-                                  link: { color: C.accentText, textDecorationColor: C.accentText },
-                                  code: { color: C.accentHover, backgroundColor: C.card },
-                                }}
-                              />
+                                  onVisibleBlocksChange={
+                                    toc ? (event) => toc.onVisibleBlocksChange(event) : undefined
+                                  }
+                                  markdown={(() => {
+                                    const s = seg();
+                                    return s.kind === 'markdown' ? s.text : '';
+                                  })()}
+                                  extensions={markdownExtensions}
+                                  renderCustom={(node) =>
+                                    node.name === 'maka-theme' ? (
+                                      <ThemeCard source={() => node.text ?? ''} />
+                                    ) : node.name === 'spec' ? (
+                                      <SpecView
+                                        source={() => node.text ?? ''}
+                                        sessionId={props.sessionId}
+                                        openLink={props.openLink}
+                                      />
+                                    ) : (
+                                      <MermaidView source={() => node.text ?? ''} />
+                                    )
+                                  }
+                                  sourceId={(() => {
+                                    const s = seg();
+                                    return s.kind === 'markdown' && s.start === 0
+                                      ? `bot/${message().sequence}`
+                                      : undefined;
+                                  })()}
+                                  contentStyle={{ rowGap: 16 }}
+                                  options={{ preserveLineBreaks: true }}
+                                  labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
+                                  onScrollIntent={props.userScroll}
+                                  onLinkPress={(event) => {
+                                    const target = event.target;
+                                    if (!target || target.isLive()) {
+                                      void props.openLink(event.url, () =>
+                                        target ? target.focus() : false,
+                                      );
+                                    }
+                                  }}
+                                  renderImage={
+                                    props.sessionId
+                                      ? (image, context) => (
+                                          <Each
+                                            of={[
+                                              props.imageSession?.(image.src) ?? props.sessionId!,
+                                            ]}
+                                            key={(id) => id}
+                                          >
+                                            {(id) => (
+                                              <MarkdownImageView
+                                                image={() => image}
+                                                sessionId={id()}
+                                                linked={context.link != null}
+                                                flow={context.flow}
+                                                lineHeight={context.lineHeight}
+                                              />
+                                            )}
+                                          </Each>
+                                        )
+                                      : undefined
+                                  }
+                                  codeBlockActions={codeBlockActions()}
+                                  renderCodeBlockAction={(action) => (
+                                    <CodeBlockAction action={action} />
+                                  )}
+                                  styles={{
+                                    ...codeBlockStyles(C.text, props.metrics ? 8 : 12),
+                                    root: { ...chatBodyTextStyle(), color: C.text },
+                                    paragraph: chatBodyTextStyle(),
+                                    link: {
+                                      color: C.accentText,
+                                      textDecorationColor: C.accentText,
+                                    },
+                                    code: { color: C.accentHover, backgroundColor: C.card },
+                                  }}
+                                />
+                              </View>
                             }
                           >
+                            <If when={copySelection() !== null}>
+                              <MenuItem
+                                accessibilityLabel={tr('Copy selection')}
+                                onSelect={() => copySelection()?.()}
+                                style={{ ...menuRowStyle(), minWidth: 160 }}
+                                hoverStyle={menuRowHoverStyle()}
+                                focusStyle={menuRowHoverStyle()}
+                              >
+                                <Text style={{ ...captionTextStyle, color: C.text }}>
+                                  {tr('Copy selection')}
+                                </Text>
+                              </MenuItem>
+                            </If>
                             <MenuItem
-                              onSelect={() =>
-                                void Clipboard.writeText(menuText() || message().text)
-                              }
+                              accessibilityLabel={tr('Copy message')}
+                              onSelect={() => copyText(message().text)}
+                              style={{ ...menuRowStyle(), minWidth: 160 }}
+                              hoverStyle={menuRowHoverStyle()}
+                              focusStyle={menuRowHoverStyle()}
                             >
-                              <Text>{tr('Copy message')}</Text>
+                              <Text style={{ ...captionTextStyle, color: C.text }}>
+                                {tr('Copy message')}
+                              </Text>
                             </MenuItem>
-                            <If when={!!props.quote && !!menuText().trim()}>
-                              <MenuItem onSelect={() => props.quote?.(message(), menuText())}>
-                                <Text>{tr('Quote selection')}</Text>
+                            <If when={!!props.quote && !!selection.current()?.trim()}>
+                              <MenuItem
+                                accessibilityLabel={tr('Quote selection')}
+                                onSelect={() => {
+                                  const passage = selection.current();
+                                  if (passage) props.quote?.(message(), passage);
+                                }}
+                                style={{ ...menuRowStyle(), minWidth: 160 }}
+                                hoverStyle={menuRowHoverStyle()}
+                                focusStyle={menuRowHoverStyle()}
+                              >
+                                <Text style={{ ...captionTextStyle, color: C.text }}>
+                                  {tr('Quote selection')}
+                                </Text>
                               </MenuItem>
                             </If>
                           </ContextMenu>
@@ -358,8 +409,7 @@ export function BotWaiting(props: {
         <Button
           accessibilityLabel={toggleLabel()}
           style={{ alignSelf: 'flex-start' }}
-          hoverStyle={{ backgroundColor: C.raised }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          focusStyle={quietFocusStyle()}
           onPress={() => expanded.set(!expanded())}
         >
           <Text style={{ ...captionTextStyle, color: C.secondary }}>{toggleLabel()}</Text>

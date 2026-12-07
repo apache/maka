@@ -254,8 +254,17 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Include ASF DISCLAIMER
-        run: cp DISCLAIMER dist/DISCLAIMER
+      - name: Include installer script and ASF DISCLAIMER
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          node scripts/rust/package-nightly.mjs render-install-script \
+            --channel release \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --output dist/install.sh
+          cp DISCLAIMER dist/DISCLAIMER
 
       - name: Generate checksums, signed updater manifest, and release notes
         env:

@@ -31,8 +31,8 @@ import {
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { Button, Popover } from 'nsh/base';
-import { PANEL_INSET, TITLE_BAR_HEIGHT } from './chrome';
+import { Popover } from 'nsh/base';
+import { PANEL_INSET, TOASTER_TOP } from './chrome';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import {
@@ -43,20 +43,25 @@ import {
   type ToastTone,
 } from './toastStore';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
-  controlFocusStyle,
-  controlHoverStyle,
   controlStyle,
   floatingStyle,
+  layered,
   lineWidth,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  stateLayer,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  COMPOSER_TRAY_INSET,
 } from './ui';
 
 export interface RegionFeedbackAction {
@@ -110,7 +115,7 @@ function CompactFeedbackButton(props: {
       style={{
         height: 24,
         paddingHorizontal: 8,
-        borderRadius: radius(6),
+        borderRadius: radius(PILL),
         justifyContent: 'center',
         alignItems: 'center',
         flexShrink: 0,
@@ -123,7 +128,7 @@ function CompactFeedbackButton(props: {
       <Text
         style={{
           ...captionTextStyle,
-          fontWeight: props.primary ? '500' : '400',
+          fontWeight: props.primary ? fontWeights.medium : fontWeights.regular,
           color: props.primary ? C.accentText : C.secondary,
         }}
       >
@@ -312,7 +317,7 @@ export function Toaster(props: {
         <If when={Boolean(item().title)}>
           <Text
             style={[
-              { ...captionTextStyle, fontWeight: '500', color: C.text },
+              { ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text },
               { numberOfLines: 1 },
             ]}
           >
@@ -338,7 +343,9 @@ export function Toaster(props: {
             flexShrink: 0,
           }}
         >
-          <Text style={{ fontSize: 11, lineHeight: 14, color: C.muted }}>+{hiddenCount()}</Text>
+          <Text style={{ fontSize: fontSizes.caption, lineHeight: 14, color: C.muted }}>
+            +{hiddenCount()}
+          </Text>
         </View>
       </If>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
@@ -368,11 +375,11 @@ export function Toaster(props: {
                 style={{
                   height: 24,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
+                  borderRadius: radius(PILL),
                   justifyContent: 'center',
                   alignItems: 'center',
                 }}
-                selectedStyle={{ backgroundColor: C.floatingRaised }}
+                selectedStyle={{ backgroundColor: stateLayer('selected') }}
                 hoverStyle={quietHoverStyle()}
                 activeStyle={quietActiveStyle()}
                 focusStyle={quietFocusStyle()}
@@ -384,7 +391,14 @@ export function Toaster(props: {
             }
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Text style={{ ...captionTextStyle, fontWeight: '500', color: C.text, flex: 1 }}>
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  fontWeight: fontWeights.medium,
+                  color: C.text,
+                  flex: 1,
+                }}
+              >
                 {tr('Diagnostic details')}
               </Text>
               <Button
@@ -393,7 +407,7 @@ export function Toaster(props: {
                 style={{
                   height: 24,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
+                  borderRadius: radius(PILL),
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 4,
@@ -485,7 +499,7 @@ export function Toaster(props: {
           style={[
             {
               position: 'absolute',
-              top: props.top ?? PANEL_INSET + TITLE_BAR_HEIGHT + 8,
+              top: props.top ?? TOASTER_TOP,
               right: props.right ?? PANEL_INSET + 16,
               width: cardWidth(),
               height: stackHeight(),
@@ -687,7 +701,7 @@ export function RegionEmptyError(props: {
             borderRadius: compact() ? radius(10) : radius(12),
             backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
             borderWidth: lineWidth(),
-            borderColor: C.line,
+            borderColor: C.lineSoft,
             alignItems: 'center',
             justifyContent: 'center',
           }}
@@ -700,7 +714,7 @@ export function RegionEmptyError(props: {
           {
             ...(compact() ? captionTextStyle : bodyTextStyle),
             color: C.text,
-            fontWeight: '500',
+            fontWeight: fontWeights.medium,
             textAlign: 'center',
             maxWidth: compact() ? 220 : 380,
           },
@@ -735,15 +749,16 @@ export function RegionEmptyError(props: {
                 ...controlStyle(),
                 height: compact() ? 28 : 32,
                 paddingHorizontal: 12,
-                borderRadius: radius(8),
+                borderRadius: radius(PILL),
                 justifyContent: 'center',
                 alignItems: 'center',
                 borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
                 borderColor: C.line,
                 backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              surface="filled"
+              fill={props.surface === 'chrome' ? C.raised : C.card}
+              focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text style={{ ...captionTextStyle, color: C.secondary }}>
@@ -760,21 +775,22 @@ export function RegionEmptyError(props: {
                 ...controlStyle(),
                 height: compact() ? 28 : 32,
                 paddingHorizontal: 12,
-                borderRadius: radius(8),
+                borderRadius: radius(PILL),
                 justifyContent: 'center',
                 alignItems: 'center',
                 borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
                 borderColor: C.line,
                 backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              surface="filled"
+              fill={props.surface === 'chrome' ? C.raised : C.card}
+              focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text
                 style={{
                   ...captionTextStyle,
-                  fontWeight: '500',
+                  fontWeight: fontWeights.medium,
                   color: primaryAction()!.primary === false ? C.secondary : C.accentText,
                 }}
               >
@@ -829,7 +845,7 @@ export function InlineCallout(props: {
           : {
               backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
               borderWidth: lineWidth(),
-              borderColor: C.line,
+              borderColor: C.lineSoft,
             }),
         ...props.style,
       }}
@@ -871,41 +887,36 @@ export function InlineCallout(props: {
 }
 
 /**
- * Mode B: Unified top-docked shelf sitting flush on the composer's straight top edge.
+ * What the composer docks above its field: on the desktop, the band of its tray
+ * (`composerTrayStyle`) between the tray's line and the field.
  * Shared by Conversations (ComposerDetails) and Rooms (RoomComposer).
  */
 export function ComposerShelf(props: {
+  /** Unused: the desktop shelf is the composer tray's band, the terminal's a card of its own. */
   inset?: number;
   accessibilityLabel?: string;
   style?: ViewStyle;
   children: JSX.Element;
 }) {
-  const inset = () => props.inset ?? 24;
   return (
     <View
       accessibilityLabel={props.accessibilityLabel}
       style={{
         minHeight: 0,
         flexShrink: 1,
-        backgroundColor: C.card,
         overflow: 'hidden',
         ...(platform.idiom === 'terminal'
           ? {
+              backgroundColor: C.card,
               marginBottom: 16,
               borderWidth: lineWidth(),
               borderColor: C.line,
               borderRadius: radius(12),
             }
           : {
-              // A docked lip on the composer card rather than a second card stacked above it.
-              marginHorizontal: inset(),
-              borderTopWidth: 1,
-              borderLeftWidth: 1,
-              borderRightWidth: 1,
-              borderBottomWidth: 0,
-              borderColor: C.line,
-              borderTopLeftRadius: radius(12),
-              borderTopRightRadius: radius(12),
+              // The band of the composer's tray above its field (`composerTrayStyle`): no fill or
+              // line of its own.
+              marginBottom: COMPOSER_TRAY_INSET,
             }),
         ...props.style,
       }}
@@ -948,7 +959,7 @@ export function ComposerShelfRow(props: {
         paddingHorizontal: 12,
         paddingVertical: 7,
         flexShrink: 0,
-        ...(props.divided ? { borderBottomWidth: 1, borderBottomColor: C.line } : {}),
+        ...(props.divided ? { borderBottomWidth: 1, borderBottomColor: C.lineSoft } : {}),
       }}
     >
       <View style={{ flexShrink: 0 }}>

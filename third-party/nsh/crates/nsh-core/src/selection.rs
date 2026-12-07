@@ -23,9 +23,13 @@
 //! vertically nearer text above or below in the column, but not one below the
 //! end of the point's row) so multi-column gaps, card margins, space beneath a
 //! shorter sidebar and unequal-height table cells do not jump sideways or into
-//! the next row; otherwise, among the texts whose rows (vertical
+//! the next row (a text on one line with the line just above the point's row,
+//! in that row's column, is that line's tail and no column: past the end of a
+//! shorter row the point stays on its row, as a browser hit-tests the row's
+//! line box); otherwise, among the texts whose rows (vertical
 //! extent) contain the point, the horizontally nearest one; above every text,
-//! the first text's start; between rows or below a column, the vertically
+//! the first text's start; below every text and in no text's column, the last
+//! text's end; between rows or below a column, the vertically
 //! nearer text above or below in the point's column (with the text above on a
 //! tie). A point is clamped into the chosen text's frame before
 //! [`SelectionTexts::offset_at`].
@@ -867,7 +871,7 @@ pub enum ListItemKey {
     /// The item's key, as the list names its items (a TSX `List`'s
     /// `keyExtractor`, else the item's `key` or `id`, else its index).
     Named(String),
-    /// The list is not the runtime's (a Rust component's `virtual_list`):
+    /// The list is not the runtime's (a Rust component's `list`):
     /// a list around it may name the item, else the row goes by its index.
     NotMine,
     /// The list is the runtime's but has no key for the row: its
@@ -1090,6 +1094,11 @@ pub const AUTOSCROLL_MAX: Points = Points(64.0);
 /// How far from where it starts it reaches [`AUTOSCROLL_MAX`].
 pub const AUTOSCROLL_RAMP: Points = Points(96.0);
 
+/// How far a text may stand above or below another on the same line (a
+/// smaller or larger font beside it) for [`hit`] to take it as part of
+/// that line.
+const LINE_SLACK: Points = Points(2.0);
+
 /// The position under `point` ([module docs](self): the hit-testing rule),
 /// `None` without texts.
 fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition> {
@@ -1284,6 +1293,31 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
     }
     if let Some((i, row_h_dist)) = nearest {
         let row_frame = texts.frame(i);
+        // Whether text `a` is the tail of the line just above the point's
+        // row rather than a column of its own: it sits on one line with a
+        // text above the point that is in the row's column (a key-value
+        // list's `1,891.5 - 3,026  Physical` over a shorter
+        // `105 - 592.5  Lightning`). Past the end of the shorter row, the
+        // point is on that row, as a browser hit-tests the row's line box.
+        let tail_of_line_above = |a: usize| {
+            let af = texts.frame(a);
+            // The bottom of the line above the row, in the row's column.
+            let line_above = (0..count)
+                .map(|q| texts.frame(q))
+                .filter(|qf| h_overlaps(*qf, row_frame) && qf.bottom() <= row_frame.top())
+                .map(|qf| qf.bottom())
+                .reduce(Points::max);
+            line_above.is_some_and(|bottom| {
+                (0..count).any(|p| {
+                    let pf = texts.frame(p);
+                    p != a
+                        && pf.bottom() == bottom
+                        && h_overlaps(pf, row_frame)
+                        && af.top() >= pf.top() - LINE_SLACK
+                        && af.bottom() <= pf.bottom() + LINE_SLACK
+                })
+            })
+        };
         // When `point` sits below a text in a closer, horizontally disjoint
         // column, stay in that column instead of jumping sideways across
         // columns (gaps in a left column, card margins, space below a shorter
@@ -1292,6 +1326,7 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
         if let Some((a, to_above)) = col_above
             && !h_overlaps(texts.frame(a), row_frame)
             && h_dist(texts.frame(a)) < row_h_dist
+            && !tail_of_line_above(a)
         {
             return Some(match col_below {
                 // A text starting past the row's end is the next row's (a
@@ -1315,6 +1350,11 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
         return Some(start_of(0));
     }
     let below_all = (0..count).all(|i| texts.frame(i).bottom() <= point.y);
+    // Below and beside every text, in no text's column: the end, as a
+    // browser's pointer past the end of a page's content selects to its end.
+    if below_all && !any_covering_x {
+        return Some(end_of(count - 1));
+    }
     let v_overlaps =
         |a: Bounds<Points>, b: Bounds<Points>| a.top() < b.bottom() && b.top() < a.bottom();
     match (col_above, col_below) {
@@ -3267,6 +3307,46 @@ mod tests {
         // Into the next row, it reaches it.
         model.drag(&texts, at(36.0, 150.0));
         assert_eq!(model.bounds(), Some((pos(2, 0), pos(4, 3))));
+    }
+
+    #[test]
+    fn past_the_end_of_a_shorter_row_selects_to_its_end() {
+        // A card of key-value rows, each a value and its kind side by
+        // side, the first row wider than the ones under it.
+        let texts = Fake::new(&[
+            ("1,891.5 - 3,026", (0.0, 0.0, 120.0, 20.0)),
+            ("Phys", (128.0, 0.0, 32.0, 20.0)),
+            ("105 - 592.5", (0.0, 30.0, 88.0, 20.0)),
+            ("Ltng", (96.0, 30.0, 32.0, 20.0)),
+            ("190 - 280", (0.0, 60.0, 72.0, 20.0)),
+            ("Cold", (80.0, 60.0, 32.0, 20.0)),
+        ]);
+        // From the second row's start, right past its end (under the wider
+        // first row's kind, and far beyond it): the whole row, as a browser
+        // selects to the end of the line the pointer is beside.
+        for x in [136.0, 150.0, 300.0] {
+            for y in [32.0, 40.0, 49.0] {
+                let mut model = SelectionModel::new();
+                model.press(&texts, at(0.0, 40.0), 1, false);
+                model.drag(&texts, at(x, y));
+                assert_eq!(
+                    model.bounds(),
+                    Some((pos(2, 0), pos(3, 4))),
+                    "at ({x}, {y})"
+                );
+                assert_eq!(model.text(&texts), "105 - 592.5\tLtng", "at ({x}, {y})");
+            }
+        }
+        // Backwards from the row's end, left past its start: the whole row.
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(128.0, 40.0), 1, false);
+        model.drag(&texts, at(-40.0, 40.0));
+        assert_eq!(model.bounds(), Some((pos(2, 0), pos(3, 4))));
+        // Below the last row and right of it: to the end of the last row.
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(0.0, 40.0), 1, false);
+        model.drag(&texts, at(300.0, 120.0));
+        assert_eq!(model.bounds(), Some((pos(2, 0), pos(5, 4))));
     }
 
     #[test]

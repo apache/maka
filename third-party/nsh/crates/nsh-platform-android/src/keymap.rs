@@ -122,7 +122,7 @@ use jni::{
 use nsh_core::{
     EventKind, EventPayload, KeyEvent, NodeId, PayloadValue, ROOT_ID,
     element::SharedString,
-    keymap::{Key, Keymap, Keystroke, Modifiers},
+    keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers},
 };
 
 /// `KeyEvent.META_*_ON`.
@@ -130,6 +130,8 @@ const META_SHIFT_ON: i32 = 0x1;
 const META_ALT_ON: i32 = 0x2;
 const META_CTRL_ON: i32 = 0x1000;
 const META_META_ON: i32 = 0x10000;
+/// The right Alt key: AltGr on the layouts that have it.
+const META_ALT_RIGHT_ON: i32 = 0x20;
 
 /// A view's table, and the keys whose press the table consumed and that
 /// are still down.
@@ -143,7 +145,8 @@ pub(crate) struct KeymapState {
 impl KeymapState {
     /// `MountItem::Keymap`: replaces the table.
     pub(crate) fn set(&mut self, keymap: Arc<Keymap>) {
-        self.table = (!keymap.is_empty()).then_some(keymap);
+        let used = !keymap.is_empty() || keymap.takes_typed();
+        self.table = used.then_some(keymap);
     }
 
     /// A new app: no bindings yet.
@@ -286,6 +289,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyDown(
         window,
         code,
         unicode,
+        Some(text),
         meta,
         editing != 0,
         control != 0,
@@ -423,6 +427,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyShortcut(
         window,
         code,
         unicode,
+        None,
         meta,
         editing != 0,
         control != 0,
@@ -474,40 +479,76 @@ fn keyboard_key(code: i32) -> bool {
 }
 
 /// Whether the table takes key `code` (firing its binding) in `window`,
-/// where `control` is a focused view that takes presses.
+/// where `control` is a focused view that takes presses. A key no binding
+/// takes that types `text` (`KeyEvent.getUnicodeChar(metaState)`: the
+/// character with the modifiers held, Shift's `A`, AltGr's `@`, the
+/// layout's `é` or `ж`) goes to the bindings of typed characters (a
+/// list's typeahead, [`Keymap::find_typed`]), which report it with the
+/// text. The core takes none while a field edits, so an input method's
+/// composing keys never do.
 #[allow(clippy::too_many_arguments)]
 fn shortcut(
     host: &crate::host::Host,
     window: i32,
     code: i32,
     unicode: i32,
+    text: Option<i32>,
     meta: i32,
     editing: bool,
     control: bool,
     repeat: bool,
 ) -> bool {
-    let Some(stroke) = keystroke(code, unicode, meta) else {
+    let stroke = keystroke(code, unicode, meta);
+    let typed = text.and_then(|text| typed_text(unicode, text, meta));
+    if stroke.is_none() && typed.is_none() {
         return false;
-    };
-    let found = {
+    }
+    let window = window.max(1) as NodeId;
+    let (found, fired_text) = {
         let mut state = host.keymap.lock().unwrap_or_else(|e| e.into_inner());
         let Some(table) = state.table.clone() else {
             return false;
         };
-        let found = table.find_at(window.max(1) as NodeId, stroke, editing, control, repeat);
+        let mut found = match stroke {
+            Some(stroke) => table.find_at(window, stroke, editing, control, repeat),
+            None => KeyMatch::None,
+        };
+        let mut typed_fired = None;
+        if found == KeyMatch::None
+            && table.takes_typed()
+            && let Some((text, modifiers)) = &typed
+        {
+            let mut focus = nsh_core::keymap::KeyFocus::default();
+            focus.editing = editing;
+            focus.control = control;
+            found = table.find_typed(window, text, *modifiers, focus, repeat, false);
+            typed_fired = typed.as_ref().map(|(text, _)| text.clone());
+        }
         if found.consumed() {
             state.consume(code);
         }
-        found
+        (found, typed_fired)
     };
     if let Some(id) = found.fired() {
-        host.dispatch(
-            ROOT_ID,
-            EventKind::KeyCommand,
-            EventPayload::Value(PayloadValue::Number(f64::from(id))),
-        );
+        let payload = match &fired_text {
+            Some(text) => nsh_core::keymap::typed_payload(id, text),
+            None => EventPayload::Value(PayloadValue::Number(f64::from(id))),
+        };
+        host.dispatch(ROOT_ID, EventKind::KeyCommand, payload);
     }
     found.consumed()
+}
+
+/// The text a key down types for the bindings of typed characters, and the
+/// modifiers it typed it with: `text` (`getUnicodeChar(metaState)`) when
+/// printable. Right Alt typing another character than the key's own
+/// (`unicode`, `getUnicodeChar(0)`) is AltGr.
+fn typed_text(unicode: i32, text: i32, meta: i32) -> Option<(String, Modifiers)> {
+    let c = printable(text)?;
+    let mut modifiers = modifiers(meta);
+    modifiers.alt_graph = meta & META_ALT_RIGHT_ON != 0
+        && printable(unicode).is_none_or(|own| own.to_lowercase().ne(c.to_lowercase()));
+    Some((c.to_string(), modifiers))
 }
 
 /// The shared [`KeyEvent`] of a press or release. Android's key code names
@@ -825,6 +866,23 @@ mod tests {
         for code in [4, 3, 24, 25, 164, 26, 27, 85, 126, 82] {
             assert!(!keyboard_key(code), "{code}");
         }
+    }
+
+    #[test]
+    fn a_key_types_its_character_with_the_modifiers_held() {
+        use super::typed_text;
+        let (text, m) = typed_text('a' as i32, 'A' as i32, META_SHIFT_ON).unwrap();
+        assert_eq!(text, "A");
+        assert!(m.shift && !m.alt_graph);
+        assert_eq!(typed_text('л' as i32, 'ж' as i32, 0).unwrap().0, "ж");
+        // Right Alt typing `@` on Q's key is AltGr.
+        let altgr = META_ALT_ON | super::META_ALT_RIGHT_ON;
+        let (text, m) = typed_text('q' as i32, '@' as i32, altgr).unwrap();
+        assert_eq!(text, "@");
+        assert!(m.alt_graph);
+        // Nothing typed, or a control character.
+        assert!(typed_text(0, 0, 0).is_none());
+        assert!(typed_text('\t' as i32, '\t' as i32, 0).is_none());
     }
 
     #[test]

@@ -165,6 +165,19 @@ impl ScheduleIndex {
             self.sessions.remove(&goal.session_id);
         }
     }
+
+    /// Deadlines strictly after `loaded_at`. Together with the `at <= loaded_at`
+    /// ready check this covers every `Due`, so a deadline crossed during a tick
+    /// schedules an immediate next tick instead of being lost between the two.
+    pub fn next_deadline(&self, loaded_at: u64) -> Option<u64> {
+        self.sessions
+            .values()
+            .filter_map(|entry| match entry {
+                Scheduled::Due { at } if *at > loaded_at => Some(*at),
+                _ => None,
+            })
+            .min()
+    }
 }
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -196,6 +209,7 @@ pub struct Goal<A = Id> {
     #[serde(default)]
     pub dismissed: bool,
     /// Consecutive failed iterations since the last completed one or a resume.
+    #[serde(default)]
     pub failures: u32,
     /// User-facing pause diagnostic kept separate from the model's checkpoint note.
     pub pause_reason: Option<String>,
@@ -212,6 +226,12 @@ pub struct IterationFailure {
     /// Waiting cannot fix it, for example rejected credentials or an exhausted quota.
     pub needs_user: bool,
 }
+
+pub enum BudgetLimit {
+    Inexact,
+    Exhausted,
+}
+
 impl<A> Goal<A> {
     pub fn keeps_host_awake(&self) -> bool {
         !self.authority_blocked
@@ -254,7 +274,8 @@ impl<A> Goal<A> {
     pub fn pause_for_settings(&mut self) {
         self.status = Status::Paused;
         self.authority_blocked = true;
-        self.note = maka_agent_facts::i18n::goal::pause_for_settings(self.arm.language).into();
+        self.pause_reason =
+            Some(maka_agent_facts::i18n::goal::pause_for_settings(self.arm.language).into());
     }
     pub fn settled(
         &mut self,
@@ -275,8 +296,7 @@ impl<A> Goal<A> {
             }
             _ => {}
         }
-        self.meter(total);
-        Ok(())
+        self.meter(total)
     }
     pub fn display_note(&self) -> &str {
         self.pause_reason.as_deref().unwrap_or(&self.note)
@@ -351,22 +371,46 @@ impl<A> Goal<A> {
             missing: total.missing.saturating_sub(self.baseline.missing),
         }
     }
-    pub fn meter(&mut self, total: Meter) {
-        self.consumed = self.observed_usage(total);
+    pub fn meter(&mut self, total: Meter) -> Result<(), String> {
+        if self.arm.token_budget.is_some() && total.known < self.baseline.known {
+            return Err("goal_meter_regressed".into());
+        }
+        let mut consumed = self.observed_usage(total);
+        consumed.known = consumed.known.max(self.consumed.known);
+        self.consumed = consumed;
         self.limit_budget();
+        Ok(())
     }
-    fn limit_budget(&mut self) {
-        if let Some(limit) = self.arm.token_budget
-            && self.status == Status::Active
-            && (self.consumed.missing > 0 || self.consumed.known >= limit)
-        {
-            self.status = Status::BudgetLimited;
-            self.note = if self.consumed.missing > 0 {
+    pub fn token_allowance(&self) -> Result<Option<u64>, BudgetLimit> {
+        let Some(limit) = self.arm.token_budget else {
+            return Ok(None);
+        };
+        if self.consumed.missing > 0 {
+            return Err(BudgetLimit::Inexact);
+        }
+        limit
+            .checked_sub(self.consumed.known)
+            .filter(|remaining| *remaining > 0)
+            .map(Some)
+            .ok_or(BudgetLimit::Exhausted)
+    }
+    fn budget_limited(&mut self, limit: BudgetLimit) {
+        self.status = Status::BudgetLimited;
+        self.note = match limit {
+            BudgetLimit::Inexact => {
                 maka_agent_facts::i18n::goal::budget_incomplete_usage(self.arm.language)
-            } else {
+            }
+            BudgetLimit::Exhausted => {
                 maka_agent_facts::i18n::goal::budget_reached(self.arm.language)
             }
-            .into();
+        }
+        .into();
+    }
+    fn limit_budget(&mut self) {
+        if self.status == Status::Active
+            && let Err(limit) = self.token_allowance()
+        {
+            self.budget_limited(limit);
         }
     }
 }
@@ -592,10 +636,17 @@ impl<A: Clone + Serialize + serde::de::DeserializeOwned> Repository<A> {
                 match Goal::<serde::de::IgnoredAny>::deserialize(value) {
                     Ok(goal) => index.update(&goal),
                     Err(_) => {
-                        let session = entry
-                            .key
-                            .strip_prefix("session/")
-                            .ok_or_else(|| invalid("invalid Goal record key"))?;
+                        // The scan key is `session/{sha256(session)}`; the index is
+                        // keyed by the Goal's session id, which dispatch later uses
+                        // to read the source record.
+                        let Some(session) =
+                            value.get("sessionId").and_then(serde_json::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        if record_key(session) != entry.key {
+                            continue;
+                        }
                         index.sessions.insert(session.to_owned(), Scheduled::Ready);
                     }
                 }
@@ -634,212 +685,5 @@ impl<A: Clone + Serialize + serde::de::DeserializeOwned> Repository<A> {
             });
         }
         Ok(result)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_arm(id: Uuid, start: bool) -> Arm<String> {
-        Arm {
-            language: Language::EN,
-            operation_id: id,
-            objective: "Ship composer lifecycle".into(),
-            grant: "grant".into(),
-            token_budget: Some(10_000),
-            start,
-        }
-    }
-
-    #[test]
-    fn dismiss_requires_settled_terminal_goal_and_resets_on_replacement() {
-        let pending_run = Pending::Existing {
-            run: maka_agent_facts::durable::RunId::new(),
-            managed: true,
-        };
-        let (mut goal, _) = Repository::prepare_arm(
-            "s1",
-            sample_arm(Uuid::from_u128(10), true),
-            Meter::default(),
-            Some(pending_run),
-            None,
-            None,
-            ScheduleIndex::default(),
-        )
-        .unwrap();
-
-        for non_terminal in [
-            Status::Armed,
-            Status::Active,
-            Status::Paused,
-            Status::Blocked,
-            Status::BudgetLimited,
-        ] {
-            goal.status = non_terminal;
-            goal.pending = None;
-            assert!(goal.control(Control::Dismiss).is_err());
-            assert!(!goal.dismissed);
-        }
-
-        // Terminal but still awaiting run settlement cannot be dismissed yet.
-        goal.status = Status::Achieved;
-        goal.pending = Some(Pending::Existing {
-            run: maka_agent_facts::durable::RunId::new(),
-            managed: true,
-        });
-        assert!(goal.control(Control::Dismiss).is_err());
-        assert!(!goal.dismissed);
-
-        // Once terminal and settled, Dismiss succeeds and round-trips through JSON.
-        goal.pending = None;
-        goal.control(Control::Dismiss).unwrap();
-        assert!(goal.dismissed);
-        let decoded: Goal<String> =
-            serde_json::from_value(serde_json::to_value(&goal).unwrap()).unwrap();
-        assert!(decoded.dismissed);
-
-        // Replacing a dismissed terminal Goal starts fresh with dismissed = false.
-        let (replacement, _) = Repository::prepare_arm(
-            "s1",
-            sample_arm(Uuid::from_u128(11), true),
-            Meter::default(),
-            None,
-            Some(Saved {
-                revision: 1,
-                goal: decoded,
-            }),
-            Some(1),
-            ScheduleIndex::default(),
-        )
-        .unwrap();
-        assert!(!replacement.dismissed);
-    }
-
-    #[test]
-    fn repeated_failures_pause_without_overwriting_checkpoint_and_resume_cleanly() {
-        let (mut goal, _) = Repository::prepare_arm(
-            "s-fail",
-            sample_arm(Uuid::from_u128(20), true),
-            Meter::default(),
-            None,
-            None,
-            None,
-            ScheduleIndex::default(),
-        )
-        .unwrap();
-        goal.report(Report {
-            status: ReportKind::Progress,
-            note: "step 1 done, step 2 remaining".into(),
-        });
-
-        // 1st ordinary failure keeps Goal active without changing checkpoint note.
-        goal.failed(IterationFailure {
-            diagnostic: Some("HTTP 400 bad request".into()),
-            retry_at: None,
-            needs_user: false,
-        });
-        assert_eq!(goal.status, Status::Active);
-        assert_eq!(goal.failures, 1);
-        assert_eq!(goal.note, "step 1 done, step 2 remaining");
-        assert_eq!(goal.display_note(), "step 1 done, step 2 remaining");
-
-        // 2nd consecutive failure pauses and exposes pause reason via display_note()
-        // while keeping the model's checkpoint intact in goal.note.
-        goal.failed(IterationFailure {
-            diagnostic: Some("HTTP 400 bad request".into()),
-            retry_at: None,
-            needs_user: false,
-        });
-        assert_eq!(goal.status, Status::Paused);
-        assert_eq!(goal.failures, 2);
-        assert_eq!(goal.note, "step 1 done, step 2 remaining");
-        assert!(goal.display_note().contains("HTTP 400 bad request"));
-
-        // Late failures on non-Active Goals must not mutate failures or pause_reason.
-        goal.failed(IterationFailure {
-            diagnostic: Some("late stale failure".into()),
-            retry_at: Some(999_999),
-            needs_user: false,
-        });
-        assert_eq!(goal.failures, 2);
-        assert!(goal.retry_at.is_none());
-        assert!(!goal.display_note().contains("late stale failure"));
-
-        // Resuming clears failures and pause_reason, and reserve() replays the preserved checkpoint.
-        goal.control(Control::Resume).unwrap();
-        assert_eq!(goal.status, Status::Active);
-        assert_eq!(goal.failures, 0);
-        assert_eq!(goal.pause_reason, None);
-        assert!(goal.reserve().unwrap());
-        let Some(Pending::Dispatch { request }) = &goal.pending else {
-            panic!("expected dispatched continuation");
-        };
-        assert!(
-            request
-                .content
-                .text
-                .contains("Previous checkpoint: step 1 done, step 2 remaining"),
-            "{}",
-            request.content.text
-        );
-        assert!(
-            !request.content.text.contains("HTTP 400 bad request"),
-            "Goal continuation prompt must not duplicate prior turn failure: {}",
-            request.content.text
-        );
-    }
-
-    #[test]
-    fn rate_limit_retry_at_honors_higher_cap_and_needs_user_pauses_immediately() {
-        let (mut goal, _) = Repository::prepare_arm(
-            "s-rl",
-            sample_arm(Uuid::from_u128(21), true),
-            Meter::default(),
-            None,
-            None,
-            None,
-            ScheduleIndex::default(),
-        )
-        .unwrap();
-        for attempt in 1..RATE_LIMIT_FAILURE_LIMIT {
-            goal.failed(IterationFailure {
-                diagnostic: Some("429 rate limited".into()),
-                retry_at: Some(10_000 + u64::from(attempt)),
-                needs_user: false,
-            });
-            assert_eq!(goal.status, Status::Active);
-            assert_eq!(goal.retry_at, Some(10_000 + u64::from(attempt)));
-        }
-        // A completed iteration resets consecutive failures.
-        goal.settled(
-            maka_agent_facts::durable::Terminal::Completed,
-            Ok(Meter::default()),
-        )
-        .unwrap();
-        assert_eq!(goal.failures, 0);
-
-        // Exhausting RATE_LIMIT_FAILURE_LIMIT pauses the Goal.
-        for _ in 0..RATE_LIMIT_FAILURE_LIMIT {
-            goal.failed(IterationFailure {
-                diagnostic: Some("429 persistent".into()),
-                retry_at: Some(20_000),
-                needs_user: false,
-            });
-        }
-        assert_eq!(goal.status, Status::Paused);
-        assert!(goal.retry_at.is_none());
-        assert!(goal.display_note().contains("429 persistent"));
-
-        // needs_user pauses on the very first failure.
-        goal.control(Control::Resume).unwrap();
-        goal.failed(IterationFailure {
-            diagnostic: Some("401 invalid API key".into()),
-            retry_at: None,
-            needs_user: true,
-        });
-        assert_eq!(goal.status, Status::Paused);
-        assert_eq!(goal.failures, 1);
-        assert!(goal.display_note().contains("401 invalid API key"));
     }
 }

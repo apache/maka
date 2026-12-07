@@ -24,7 +24,7 @@ use super::{
 };
 use crate::application::{
     Result,
-    transport::{HostEndpoint, NativeGrant, wire},
+    transport::{HostEndpoint, wire},
 };
 use crate::ipc;
 use maka_event_log::root::RootNamespaces;
@@ -53,7 +53,6 @@ pub struct Request {
     pub state_domain: Option<String>,
     pub deployment: Uuid,
     pub endpoints: BTreeMap<String, HostEndpoint>,
-    pub native: Vec<NativeGrant>,
 }
 impl Request {
     pub fn validate(&self) -> Result<()> {
@@ -72,9 +71,6 @@ impl Request {
                 return Err("invalid Host endpoint name".into());
             }
             endpoint.validate()?;
-        }
-        for grant in &self.native {
-            grant.validate()?;
         }
         Ok(())
     }

@@ -179,6 +179,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      # The script of the page `nsh package --target web` writes.
+      - name: Test the packaged page's script
+        run: node --test crates/nsh-cli/src/web/start.test.mjs
       # huacnlee/cargo, and the dependencies' builds: main's runs save
       # them, pull requests restore them.
       - name: Cargo
@@ -280,6 +283,8 @@ jobs:
           ./target/debug/nsh test examples/gallery/tests/rich-editor.test.tsx --target web --filter 'Backspace after the caret moves'
           # The browser's own `<video>`: its end, seeks and leaving the page.
           ./target/debug/nsh test crates/nsh-platform-web/tests/video --target web
+          # A copy across blocks: a blank line between them (#4139).
+          ./target/debug/nsh test crates/nsh-platform-web/tests/selection --target web
           # Apps with Rust crates, in their hosts' runtime: a TSX app and a
           # Rust app (its root).
           ./target/debug/nsh test examples/rust-exports/App.test.tsx --target web

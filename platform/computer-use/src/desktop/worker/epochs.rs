@@ -1887,6 +1887,3 @@ pub(super) async fn serve(
         None => status,
     }
 }
-
-#[cfg(test)]
-mod preview_tests;

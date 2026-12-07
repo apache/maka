@@ -224,7 +224,7 @@ impl Owner {
             match &parent.identity {
                 maka_capabilities::call::Identity::Remote { .. } => {}
                 maka_capabilities::call::Identity::Agent { execution, .. } => {
-                    if !matches!(&source.message.origin, Some(MessageOrigin::Session { execution: author }) if author.session_id == execution.session_id)
+                    if !matches!(&source.message.origin, Some(MessageOrigin::Session { execution: author, .. }) if author.session_id == execution.session_id)
                     {
                         return rejected(QueueRejection::NotYourMessage);
                     }
@@ -347,19 +347,34 @@ impl Owner {
                     .into_iter()
                     .map(|definition| definition.name)
                     .collect();
-                let workspace = self
-                    .session(&input.session_id)
-                    .await?
-                    .configuration
-                    .workspace;
-                if workspace.path != entry.request.spec.workspace {
+                let configuration = self.session(&input.session_id).await?.configuration;
+                if configuration.workspace.path != entry.request.spec.workspace {
                     return rejected(QueueRejection::ExecutionChanged);
                 }
+                let mut request = entry.request.clone();
+                request.spec.automatic_memory_epoch = match self
+                    .edited_automatic_memory_epoch(
+                        &input.session_id,
+                        &configuration,
+                        request.enqueue_memory_epoch,
+                    )
+                    .await
+                {
+                    Ok(epoch) => epoch,
+                    Err(error) => {
+                        tracing::warn!(
+                            session = %input.session_id,
+                            %error,
+                            "Automatic memory capture unavailable during queue edit"
+                        );
+                        None
+                    }
+                };
                 let (message, required_tools) = match self
                     .prepare_skills(
                         source.unprepared_content.clone(),
                         entry.request.spec.language,
-                        Some(workspace),
+                        Some(configuration.workspace),
                         parent,
                         tools,
                     )
@@ -368,7 +383,7 @@ impl Owner {
                     skills::Input::Ready {
                         message,
                         required_tools,
-                    } => (message, required_tools),
+                    } => (*message, required_tools),
                     skills::Input::Rejected { .. } => return rejected(QueueRejection::InvalidEdit),
                 };
                 source.message.content = message;
@@ -397,7 +412,6 @@ impl Owner {
                 *source_messages = vec![source.clone()];
                 let input_blob =
                     ContentBlob::json(&run_input).map_err(|error| error.to_string())?;
-                let mut request = entry.request.clone();
                 request.source = source_blob.reference().clone();
                 request.spec.input = input_blob.reference().clone();
                 request.required_tools = required_tools;
@@ -416,6 +430,7 @@ impl Owner {
         let queue = self.durable.queue();
         let change = match followup {
             Some(fence) => self.message_writer(parent)?.prepare(PreparedAgentSend {
+                independent_append: false,
                 queue: durable_queue::PreparedEnqueue {
                     session: input.session_id,
                     command,

@@ -104,6 +104,10 @@ pub struct OtpInputProps {
     /// What screen readers say for the field: what the code is for, and how
     /// many digits it has (the cells are hidden from them).
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes the field for screen readers (its
+    /// error or help line), read after its name each time it is focused, as
+    /// a view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// The Tailwind classes of each cell: its size, border and text.
     /// `focus:` styles the cell that takes the next digit while the input
     /// has the focus, `data-filled:` the cells that hold a digit (masked or
@@ -479,13 +483,18 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                 .masked(props.masked)
                 .disabled(props.disabled)
                 .optional_label(props.accessibility_label)
+                .accessibility_described_by_target(props.accessibility_described_by)
                 .value(move || field.get())
                 .on_change(move |text: &str| changed(text))
                 .on_selection_change(move |selection: &Selection| {
                     // The caret stays at the end: nothing is edited in the
-                    // middle.
+                    // middle. A caret past the end is at the end of an
+                    // edit not reported yet (AppKit tells of the caret
+                    // before the text): taking it back would put the next
+                    // key before this one.
                     let end = utf16_len(&field.get_untracked());
-                    if (selection.start, selection.end) != (end, end) {
+                    let ahead = selection.start == selection.end && selection.start > end;
+                    if !ahead && (selection.start, selection.end) != (end, end) {
                         field_ref.set_selection(end, end);
                     }
                 })

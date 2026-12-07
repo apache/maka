@@ -51,7 +51,7 @@ pub use resource_io::{RequestFileCloseFailure, close_request_file, create_reques
 mod applications;
 pub(crate) mod checkpoints;
 mod control;
-pub use checkpoints::{Checkout, HistoryCheckpoints, portable};
+pub use checkpoints::{Checkout, HistoryCheckpoints, handoff, portable};
 mod plugins;
 mod recovery;
 mod retirement;
@@ -69,9 +69,22 @@ mod session_store;
 pub use creation::{CreationRejection, SessionCreationRequest};
 
 mod routes;
+mod storage;
+pub use crate::connection::{StorageChangesSince, StorageRefTable};
+pub use storage::{
+    CheckpointCleanupReport, CheckpointStorageOverview, DatabaseStorageStats,
+    InstalledPackageStorage, PluginDataStorage, QuickDatabaseStorageStats,
+    SessionCheckpointStorage, StorageCompactionReport,
+};
 
 /// Session and operation handles never extend the lifetime of an idle SQL owner.
 /// An accepted call holds the original owner through its completion instead.
+/// Shared custody pin held while creating or reusing a managed worktree binding.
+pub struct WorktreePin(#[allow(dead_code)] gates::SharedPins);
+
+/// Exclusive custody pin held while checking live users and retiring/removing a managed worktree.
+pub struct WorktreeExclusivePin(#[allow(dead_code)] gates::ExclusivePins);
+
 pub struct RootStore {
     log: Arc<EventLog>,
     closed: Arc<AtomicBool>,
@@ -228,6 +241,54 @@ impl RootStore {
             };
         }
         Ok(store)
+    }
+
+    /// Process-unique identifier for this open `RootStore` writer instance.
+    pub fn instance_id(&self) -> u64 {
+        self.log.connection.instance_id()
+    }
+
+    /// Monotonic O(1) commit counter incremented on every committed SQLite write.
+    pub fn write_generation(&self) -> u64 {
+        self.log.connection.write_generation()
+    }
+
+    /// Authoritative content & reference mutations committed since `since_generation`.
+    pub fn storage_changes_since(&self, since_generation: u64) -> StorageChangesSince {
+        self.log.connection.storage_changes_since(since_generation)
+    }
+
+    /// Hold shared custody over a managed worktree ID across creation or session-workspace reuse
+    /// until the referencing session commits to SQLite.
+    pub async fn pin_worktree_shared(&self, id: &str) -> Result<WorktreePin, StoreError> {
+        self.require_open()?;
+        let pin = self
+            .gates
+            .read([gates::Key::Worktree(id.to_owned())])
+            .await?;
+        Ok(WorktreePin(pin))
+    }
+
+    /// Acquire exclusive custody over a managed worktree ID before re-checking live users
+    /// and retiring/removing it. Returns `Ok(None)` if any creation or reuse is in flight.
+    pub fn try_pin_worktree_exclusive(
+        &self,
+        id: &str,
+    ) -> Result<Option<WorktreeExclusivePin>, StoreError> {
+        self.require_open()?;
+        Ok(self
+            .gates
+            .try_write([gates::Key::Worktree(id.to_owned())])?
+            .map(WorktreeExclusivePin))
+    }
+
+    /// Non-blocking check whether a worktree ID currently has an active creation/reuse pin.
+    pub fn is_worktree_pinned(&self, id: &str) -> bool {
+        self.gates
+            .try_write([gates::Key::Worktree(id.to_owned())])
+            .ok()
+            .flatten()
+            .is_none()
     }
 
     fn require_open(&self) -> Result<(), StoreError> {

@@ -221,24 +221,52 @@ impl BuildError {
 /// Bundles `entry` and compiles it to bytecode: one bundle, holding what
 /// `import()` loads too (native packages).
 pub(crate) fn compile(entry: &Path, release: bool) -> Result<Built, BuildError> {
-    compile_with(entry, release, false, release.into(), AppInfo::default())
+    compile_with_id(entry, release, None)
+}
+
+/// [`compile`] with a platform's ID for `appInfo()`.
+pub(crate) fn compile_with_id(
+    entry: &Path,
+    release: bool,
+    id: Option<&str>,
+) -> Result<Built, BuildError> {
+    let mut info = AppInfo::default();
+    if let Some(id) = id {
+        info.id = Some(id.to_owned());
+    }
+    compile_with(entry, release, false, false, release.into(), info)
 }
 
 /// [`compile`] in release mode for a package of `config`'s app (`split`:
 /// as [`compile_split`] does, for web apps), giving it `config`'s version
-/// and build number (`--version`, `--build`).
+/// and build number (`--version`, `--build`). Web packages skip unused
+/// QuickJS bytecode compilation; native and `nsh build --split` keep it.
 pub(crate) fn compile_package(
     entry: &Path,
     split: bool,
     config: &crate::package::AppConfig,
 ) -> Result<Built, BuildError> {
-    compile_with(entry, true, split, true.into(), app_info(entry, config))
+    compile_with(
+        entry,
+        true,
+        split,
+        split,
+        true.into(),
+        app_info(entry, config),
+    )
 }
 
 /// [`compile`], with what `import()` loads split into chunks
 /// ([`Built::chunks`]) loaded on demand (web apps).
 pub(crate) fn compile_split(entry: &Path, release: bool) -> Result<Built, BuildError> {
-    compile_with(entry, release, true, release.into(), AppInfo::default())
+    compile_with(
+        entry,
+        release,
+        true,
+        false,
+        release.into(),
+        AppInfo::default(),
+    )
 }
 
 /// [`compile`] in release mode (minified), with the bytecode stripped as
@@ -249,7 +277,7 @@ pub(crate) fn compile_release(
     strip: nsh_js::Strip,
     config: &crate::package::AppConfig,
 ) -> Result<Built, BuildError> {
-    compile_with(entry, true, false, strip, app_info(entry, config))
+    compile_with(entry, true, false, false, strip, app_info(entry, config))
 }
 
 /// The identity a package of `config`'s app carries (after `--id`,
@@ -270,6 +298,7 @@ fn compile_with(
     entry: &Path,
     release: bool,
     split: bool,
+    skip_bytecode: bool,
     strip: nsh_js::Strip,
     app: AppInfo,
 ) -> Result<Built, BuildError> {
@@ -284,31 +313,49 @@ fn compile_with(
         asset_root_from: None,
         locales: None,
     })?;
-    let sources: Vec<(&str, &str)> = std::iter::once((nsh_js::BUNDLE_NAME, bundle.code.as_str()))
-        .chain(
-            bundle
-                .chunks
-                .iter()
-                .map(|c| (c.id.as_str(), c.code.as_str())),
-        )
-        .collect();
-    let mut compiled =
-        nsh_js::compile_chunk_bytecode(&bundle.code, &sources, strip, &crate::ui_sets())?
-            .into_iter();
-    let bytecode = compiled.next().expect("entry bytecode");
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);
-    let chunks = bundle
-        .chunks
-        .into_iter()
-        .zip(compiled)
-        .map(|(c, bytecode)| BuiltChunk {
-            native_use: chunk_native_use.remove(&c.id),
-            id: c.id,
-            code: c.code,
-            bytecode,
-            source_map: c.source_map,
-        })
-        .collect();
+    // Web packages execute JS source natively in the browser and never ship QuickJS bytecode.
+    let (bytecode, chunks) = if skip_bytecode {
+        let chunks = bundle
+            .chunks
+            .into_iter()
+            .map(|c| BuiltChunk {
+                native_use: chunk_native_use.remove(&c.id),
+                id: c.id,
+                code: c.code,
+                bytecode: Vec::new(),
+                source_map: c.source_map,
+            })
+            .collect();
+        (Vec::new(), chunks)
+    } else {
+        let sources: Vec<(&str, &str)> =
+            std::iter::once((nsh_js::BUNDLE_NAME, bundle.code.as_str()))
+                .chain(
+                    bundle
+                        .chunks
+                        .iter()
+                        .map(|c| (c.id.as_str(), c.code.as_str())),
+                )
+                .collect();
+        let mut compiled =
+            nsh_js::compile_chunk_bytecode(&bundle.code, &sources, strip, &crate::ui_sets())?
+                .into_iter();
+        let bytecode = compiled.next().expect("entry bytecode");
+        let chunks = bundle
+            .chunks
+            .into_iter()
+            .zip(compiled)
+            .map(|(c, bytecode)| BuiltChunk {
+                native_use: chunk_native_use.remove(&c.id),
+                id: c.id,
+                code: c.code,
+                bytecode,
+                source_map: c.source_map,
+            })
+            .collect();
+        (bytecode, chunks)
+    };
     Ok(Built {
         code: bundle.code,
         bytecode,
@@ -543,6 +590,32 @@ mod tests {
         assert_eq!(paths(Some(Os::Web)), ["all.png", "web.json"]);
         assert_eq!(paths(Some(Os::MacOs)), ["all.png"]);
         assert_eq!(paths(Some(Os::Ios)), ["all.png", "phones.json"]);
+    }
+
+    #[test]
+    fn a_targeted_build_passes_the_platform_id_to_app_info() {
+        let dir = std::env::temp_dir().join(format!("nsh-cli-build-app-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            "import { appInfo } from 'nsh'; console.log(appInfo().id);",
+        )
+        .unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{ "id": "com.acme.notes-app.2x" }"#).unwrap();
+        let config = crate::package::read_config(&entry).unwrap();
+        let id = config.id.as_deref().unwrap();
+        let android_id = crate::android::derive_application_id(id).unwrap();
+        let plain = super::compile(&entry, true).unwrap();
+        assert!(plain.code.contains(id), "{}", plain.code);
+        let built = super::compile_with_id(&entry, true, Some(&android_id)).unwrap();
+        assert!(
+            built.code.contains("com.acme.notes_app.a2x"),
+            "{}",
+            built.code
+        );
+        assert!(!built.code.contains(id), "{}", built.code);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An entry below its app (`tests/SubApp.tsx`, which a test opens)

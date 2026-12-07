@@ -8,7 +8,7 @@ demo: el-list
 
 # List
 
-`List` 用来展示很长或无上限的数据。视口附近的行才真正存在：用户滚动时，离开视口的行会被回收，用来显示新进入的行。哪些行存在、它们的位置、多列布局、吸顶标题和可见性都在原生侧计算，所以滚动一个上千项的列表，开销和二十项的列表相当。Rust 用 `virtual_list(count, |at| row)` 创建，TSX 用从 `nsh` 导入的 `<List>`。
+`List` 用来展示很长或无上限的数据。视口附近的行才真正存在：用户滚动时，离开视口的行会被回收，用来显示新进入的行。哪些行存在、它们的位置、多列布局、吸顶标题和可见性都在原生侧计算，所以滚动一个上千项的列表，开销和二十项的列表相当。Rust 用 `list(count, |at| row)` 创建，TSX 用从 `nsh` 导入的 `<List>`。
 
 ```tsx tabs
 import { List, mount, Text, View } from "nsh";
@@ -50,7 +50,7 @@ fn app() -> impl IntoElement {
     let contacts = signal(
         (0..1000).map(|i| Contact { id: i, name: format!("联系人 {}", i + 1) }).collect::<Vec<_>>(),
     );
-    virtual_list(move || contacts.with(|c| c.len()), move |at| {
+    list(move || contacts.with(|c| c.len()), move |at| {
         view().h(px(56.0)).px_4().justify_center().child(
             text(move || contacts.with(|c| format!("{}. {}", at.index() + 1, c[at.index()].name)))
                 .text_base(),
@@ -61,7 +61,7 @@ fn app() -> impl IntoElement {
 }
 ```
 
-在 TSX 中，`List` 是泛型组件：`List<T>` 会检查 `each` 与行函数的条目类型是否一致，TypeScript 会从 `each` 推断出条目类型（参见 [List API](../modules/nsh-list.md)）。在 Rust 中，`virtual_list` 接收行数（一个值、signal 或闭包：列表就地增减）和在某个 `Position` 构建行的函数；行通过 `at.index()` 读取组件的数据。
+在 TSX 中，`List` 是泛型组件：`List<T>` 会检查 `each` 与行函数的条目类型是否一致，TypeScript 会从 `each` 推断出条目类型（参见 [List API](../modules/nsh-list.md)）。在 Rust 中，`list` 接收行数（一个值、signal 或闭包：列表就地增减）和在某个 `Position` 构建行的函数；行通过 `at.index()` 读取组件的数据。
 
 如果列表很短、所有行都应该存在（设置页、表单），在[滚动视图](./scroll.md)里用 [`Each`](./control-flow.md) 更简单。分组表格样式的列表见[设置风格的列表](../docs/lists.md#a-settings-style-list)。[列表指南](../docs/lists.md) 介绍了常见模式：无限加载、聊天、分组。
 
@@ -76,7 +76,7 @@ fn app() -> impl IntoElement {
 ```
 
 ```rust tabs
-virtual_list(move || messages.with(|m| m.len()), move |at| {
+list(move || messages.with(|m| m.len()), move |at| {
     text(move || messages.with(|m| m[at.index()].body.clone()))
 })
 ```
@@ -89,8 +89,8 @@ virtual_list(move || messages.with(|m| m.len()), move |at| {
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `each` | `virtual_list(count, ..)` | `readonly T[]` | | 条目。 |
-| `children` | `virtual_list(.., \|at\| row)` | `(item: () => T, index: () => number) => JSX.Element` | | 渲染一行。 |
+| `each` | `list(count, ..)` | `readonly T[]` | | 条目。 |
+| `children` | `list(.., \|at\| row)` | `(item: () => T, index: () => number) => JSX.Element` | | 渲染一行。 |
 | `estimatedItemSize` | `.estimated_item_size(px(..))` | `number` | `50` | 尚未测量的条目尺寸（点）。估值越接近，滚动条越稳定。 |
 | `horizontal` | `.horizontal()` | `boolean` | `false` | 横向滚动。 |
 | `viewport` | `.viewport(ListViewport::..)` | `"own" \| "parent"` | `"own"` | `"own"`：列表在自己的滚动视图中滚动。`"parent"`：列表没有自己的滚动视图，以完整长度排在父视图的布局中，只渲染外层滚动视图视口附近的行，随页面一起滚动（见[页面中的列表](../docs/lists.md#页面中的列表viewportparent)）。在列表创建时确定。 |
@@ -188,7 +188,7 @@ let list!: ListRef;
 let visible = signal(SharedString::default());
 let list = element_ref();
 
-virtual_list(move || photos.with(|p| p.len()), move |at| {
+list(move || photos.with(|p| p.len()), move |at| {
     image(move || photos.with(|p| p[at.index()].url.clone())).h(px(120.0)).rounded(px(8.0))
 })
 .element_ref(&list)
@@ -217,7 +217,7 @@ virtual_list(move || photos.with(|p| p.len()), move |at| {
 ```
 
 ```rust tabs
-virtual_list(move || messages.with(|m| m.len()), move |at| bubble(messages, at))
+list(move || messages.with(|m| m.len()), move |at| bubble(messages, at))
     .keys(move || messages.with(|m| m.iter().map(|m| m.id).collect::<Vec<_>>()))
     .inverted()
     .estimated_item_size(px(64.0))

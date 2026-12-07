@@ -19,8 +19,8 @@
 
 import { tr } from './locale';
 import { Text, View } from 'nsh';
-import type { JSX, ViewRef } from 'nsh';
-import { Button, TitleBar, Tooltip } from 'nsh/base';
+import type { JSX, ViewRef, ViewStyle } from 'nsh';
+import { Button as BaseButton, Menu, MenuItem, TitleBar, Tooltip } from 'nsh/base';
 import {
   colorScheme,
   computed,
@@ -28,15 +28,18 @@ import {
   LayoutAnimation,
   platform,
   reduceMotion,
+  split,
   windowSize,
 } from 'nsh';
 import { Icon } from './Icon';
 import {
   controlsLeft,
-  controlsRight,
-  ownTitleBar,
+  headerShowsSidebarToggle,
+  inlineTitleBar,
+  PANEL_HEADER_HEIGHT,
   PANEL_INSET,
   TITLE_BAR_HEIGHT,
+  topChromeBar,
   windowDrag,
 } from './chrome';
 import { appearance } from './appearance';
@@ -44,6 +47,7 @@ import {
   darkBackground,
   lookShadow,
   lookTokens,
+  mix,
   scaledRadius,
   shapeValue,
   type Look,
@@ -73,69 +77,101 @@ export const richTooltipStyle = () => ({
   maxWidth: TOOLTIP_MAX_WIDTH,
 });
 export const tooltipTextStyle = () => ({
-  fontSize: 12,
+  fontSize: fontSizes.small,
   lineHeight: 16,
   color: C.text,
   numberOfLines: 4,
 });
 
-export function textTooltip(text: () => string | undefined): JSX.Element {
+export type TooltipPlacement = 'top' | 'bottom' | 'left' | 'right';
+
+export function textTooltip(
+  text: () => string | undefined,
+  placement?: TooltipPlacement,
+): JSX.Element {
   return (
-    <Tooltip disabled={!text()} style={tooltipStyle()}>
+    <Tooltip disabled={!text()} placement={placement} style={tooltipStyle()}>
       <Text style={tooltipTextStyle()}>{text()}</Text>
     </Tooltip>
   );
 }
 
+// The default look: cool, nearly colorless neutrals, ink for the one action a view asks for,
+// and the logo's blue only where something is focused, selected or a link.
+// The canvas has three layers and the content is the extreme one: the panel is the window's lightest
+// surface in light and its darkest in dark; the sidebar sits one step toward the middle (about 2%
+// ink in light, 4% white in dark), and sheets, menus and fills step from the panel.
 const DARK = {
-  background: '#161719',
-  surface: '#202123',
-  raised: '#2a2b2e',
-  text: '#f0f1f3',
-  secondary: '#c6c9ce',
-  muted: '#969ba4',
-  accent: '#8ab8f8',
-  accentHover: '#b6d3ff',
+  /** The content panel: the darkest surface. */
+  background: '#111418',
+  /** A sheet, a menu or a popover: about 5% white over the panel. */
+  surface: '#1d2025',
+  /** A fill on a sheet: inline code, a track, a badge. */
+  raised: '#21252b',
+  text: '#eef1f5',
+  secondary: '#c3c9d1',
+  muted: '#8e97a2',
+  accent: '#6cbcf0',
+  accentHover: '#9ad3f7',
   /** The accent as text on the window's surfaces (links, a selected item's label). */
-  accentText: '#8ab8f8',
+  accentText: '#6cbcf0',
   /** Text and icons on an accent fill. */
-  onAccent: '#161719',
+  onAccent: '#0f1215',
+  /** The fill of the one action a view leads with (Send, a dialog's confirm): ink, not a hue. */
+  action: '#eef1f5',
+  /** `action` hovered or pressed. */
+  actionHover: '#d3d9e1',
+  /** Text and icons on an `action` fill. */
+  onAction: '#12161c',
+  /** Maka's own mark: the logo's blue. */
+  brand: '#47a3e2',
   warning: '#e7b86b',
   danger: '#f48a8a',
-  line: '#37393e',
+  /** Lines and state layers are the ink (`text`) at a fixed opacity, so one reads alike on every
+   * surface it crosses. `line` (9% in light, 11% in dark) frames a field or the panel's edge and
+   * marks a focused composer. */
+  line: '#eef1f51c',
+  /** The quiet line (6%, 7% in dark): what rests on the panel (a message, a tool's card, a menu)
+   * and the rules that divide rows. */
+  lineSoft: '#eef1f512',
   /** A fill one step above `raised`: a control pressed or hovered there. Never a look's lines. */
-  pressed: '#37393e',
-  /** The sidebar's fill. */
-  sidebar: '#161719',
+  pressed: '#2b3037',
+  /** The sidebar's and title bar's fill. */
+  sidebar: '#1b1e22',
   success: '#9bd5a5',
-  added: '#203527',
-  removed: '#382528',
+  added: '#1d3326',
+  removed: '#3a2428',
   /** Behind a dialog. */
   scrim: '#00000099',
   /** Under what floats: menus and popovers. */
-  shadow: '#00000073',
+  shadow: '#00000099',
 };
 const LIGHT: typeof DARK = {
   background: '#ffffff',
-  surface: '#f5f5f6',
-  raised: '#ebebed',
-  text: '#1c1d1f',
-  secondary: '#45484e',
-  muted: '#6c7079',
-  accent: '#2f6bd8',
-  accentHover: '#1f56b8',
-  accentText: '#2f6bd8',
+  surface: '#f3f5f7',
+  raised: '#e9ecf0',
+  text: '#12161c',
+  secondary: '#3d444e',
+  muted: '#5f6772',
+  accent: '#1a6aa8',
+  accentHover: '#155a90',
+  accentText: '#1a6aa8',
   onAccent: '#ffffff',
+  action: '#12161c',
+  actionHover: '#2d343e',
+  onAction: '#ffffff',
+  brand: '#47a3e2',
   warning: '#9a5b00',
   danger: '#c43c3c',
-  line: '#dcdde0',
-  pressed: '#dcdde0',
-  sidebar: '#f5f5f6',
+  line: '#12161c17',
+  lineSoft: '#12161c0f',
+  pressed: '#e0e4e9',
+  sidebar: '#f8f9fa',
   success: '#1f7a3a',
-  added: '#e3f3e7',
-  removed: '#fbe8e9',
-  scrim: '#00000040',
-  shadow: '#0000001f',
+  added: '#e2f3e6',
+  removed: '#fbe7e8',
+  scrim: '#0c121c40',
+  shadow: '#0c121c29',
 };
 /** The default palette's colors in one appearance. */
 export const defaultColors = (dark: boolean) => (dark ? DARK : LIGHT);
@@ -149,6 +185,14 @@ const darkLook = (look: Look | null) => {
 };
 /** Whether the interface is dark. */
 export const isDark = () => darkLook(appearance.look());
+/** Categorical series colors: the accent, then teal, violet, amber, rose and slate at one
+ * lightness per appearance, each >= 3:1 on a card. Status colors stay for status. */
+export const chartColors = () => [
+  C.accent,
+  ...(isDark()
+    ? ['#68c4b8', '#b6a3f0', '#daa75d', '#ec93a8', '#a3b3c4']
+    : ['#167f75', '#7460a7', '#93640c', '#a35166', '#627080']),
+];
 /** The shape of `look` (null for the default look) in the appearance in effect, or the one
  * `dark` names; terminals keep their own. */
 export function lookShape(look: () => Look | null, dark?: boolean) {
@@ -187,17 +231,19 @@ export const { radius, lineWidth, letterSpacing, raisedShadow, floatingShadow } 
   appearance.look(),
 );
 type Tone = keyof typeof DARK;
-// The desktop window's regions, by fill: the sidebar (`chrome`) sits one step
-// below the content `panel` in both appearances, and what rests on the panel
-// (`card`, then `cardRaised`) steps up from it. What floats (`floating`, its
-// rows' hover `floatingRaised`) sits one step above the panel. The dark panel is `surface`, so
-// there each step is one token higher; terminals keep the light steps.
+// The desktop window's regions. The sidebar (`chrome`) and the content `panel` are the canvas; the
+// panel is framed by a line. On the panel, a container (a message, a tool's card, the composer's
+// field) is a `sheet`: the panel's fill in light, a step above it in dark, set apart by `lineSoft`.
+// `card` and `cardRaised` are fills for small inline things (inline code, a track, a badge), never
+// for hover: states are layers of ink (`stateLayer`). What floats (`floating`) is a sheet with a
+// level-2 shadow. Terminals keep the light steps.
 const REGIONS = {
   chrome: ['sidebar', 'sidebar'],
-  panel: ['background', 'surface'],
+  panel: ['background', 'background'],
+  sheet: ['background', 'surface'],
   card: ['surface', 'raised'],
   cardRaised: ['raised', 'pressed'],
-  floating: ['background', 'raised'],
+  floating: ['background', 'surface'],
   floatingRaised: ['raised', 'pressed'],
 } satisfies Record<string, [Tone, Tone]>;
 type Colors = Record<Tone | keyof typeof REGIONS, string>;
@@ -255,8 +301,74 @@ export function lookColors(look: () => Look | null, appearanceDark?: boolean): C
 /** The interface's colors, in the appearance and palette in effect: read them where they are drawn. */
 export const C = lookColors(() => appearance.look());
 
+/** The type scale: every text size the desktop draws. Badges and counters use `micro`, captions
+ * and metadata `caption`/`small`, secondary rows `secondary`, reading text `body`, a pane's or
+ * card's title `title`, a page heading `heading`, and the one greeting a view may lead with
+ * `display`. */
+export const fontSizes = {
+  micro: 10,
+  caption: 11,
+  small: 12,
+  secondary: 13,
+  body: 14,
+  /** A third-level heading in a reply: between reading text and a title. */
+  subtitle: 15,
+  title: 16,
+  heading: 20,
+  display: 24,
+} as const;
+/** The weights the interface uses; text carries no other. Text is light by default: `medium`
+ * marks emphasis (a selected row, a control's label), `semibold` only a dialog's or page's
+ * title, and section headers stay `regular` in `muted`. */
+export const fontWeights = {
+  regular: '400',
+  medium: '500',
+  semibold: '600',
+  bold: '700',
+} as const;
+/** The greeting a new conversation leads with: large, tight, regular weight. */
+export const displayTextStyle = {
+  fontSize: fontSizes.display,
+  lineHeight: 32,
+  letterSpacing: -0.6,
+  fontWeight: fontWeights.regular,
+};
+/** A section header in a list or rail (`Projects`, `Pinned`): small, medium and muted, a label
+ * the rows under it outrank. */
+export const sectionHeaderTextStyle = () => ({
+  fontSize: fontSizes.small,
+  lineHeight: 20,
+  fontWeight: fontWeights.medium,
+  color: C.muted,
+});
+/** A pane's, card's or dialog's title. */
+export const titleTextStyle = {
+  fontSize: fontSizes.title,
+  lineHeight: 24,
+  letterSpacing: -0.2,
+  fontWeight: fontWeights.semibold,
+};
+/** How long motion takes: `fast` for press and hover feedback, `base` for what appears or
+ * moves in place, `slow` for what crosses the window. */
+export const durations = { fast: 150, base: 200, slow: 300 } as const;
+/** The one curve the interface moves on: a quick start that settles long (ease-out-expo). Color
+ * and opacity change at `fast`; what moves or resizes takes `base` or `slow`. */
+export const easeOut = [0.16, 1, 0.3, 1] as const;
+/** Subtle state transition for desktop interactive surfaces; disabled on terminal or Reduce Motion. */
+export const interactiveTransition = () =>
+  platform.idiom === 'terminal' || reduceMotion()
+    ? {}
+    : {
+        transitionProperty: 'background-color, border-color, opacity',
+        transitionDuration: durations.fast,
+        transitionTimingFunction: 'ease-out' as const,
+      };
+
 // Cells have a fixed 16-point row; native pixels retain the prose leading.
-export const bodyTextStyle = { fontSize: 14, lineHeight: platform.idiom === 'terminal' ? 16 : 24 };
+export const bodyTextStyle = {
+  fontSize: fontSizes.body,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 24,
+};
 export const chatBodyTextStyle = () =>
   platform.idiom !== 'terminal' && appearance.chatLineSpacing() === 'compact'
     ? { ...bodyTextStyle, lineHeight: 22 }
@@ -268,14 +380,19 @@ export const readingTextStyle = () => {
   return spacing ? { ...body, letterSpacing: spacing } : body;
 };
 export const secondaryTextStyle = {
-  fontSize: 13,
+  fontSize: fontSizes.secondary,
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
 };
-export const inputTextStyle = { fontSize: 14, lineHeight: platform.idiom === 'terminal' ? 16 : 20 };
-export const captionTextStyle = { fontSize: 13, lineHeight: 16 };
+/** True on touch-primary idioms (phone / pad) where hover is absent and <16px inputs auto-zoom on iOS Safari. */
+export const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
+export const inputTextStyle = {
+  fontSize: isTouchIdiom() ? 16 : fontSizes.body,
+  lineHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 22 : 20,
+};
+export const captionTextStyle = { fontSize: fontSizes.secondary, lineHeight: 16 };
 export const codeTextStyle = {
   fontFamily: 'monospace',
-  fontSize: 13,
+  fontSize: fontSizes.secondary,
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
 };
 // Rounded Input clipping rasterizes the editor on a cell surface.
@@ -286,17 +403,18 @@ export const shortcut = (label: string, keystroke: string) =>
   `${label} · ${keymap.label(keystroke)}`;
 export const controlStyle = () =>
   ({
-    minHeight: 32,
+    minHeight: isTouchIdiom() ? 36 : 32,
     paddingHorizontal: 12,
     paddingVertical: 8,
-    borderRadius: radius(8),
+    borderRadius: platform.idiom === 'terminal' ? radius(8) : radius(PILL),
     justifyContent: 'center',
   }) as const;
-export const composerToolbarIconSize = platform.idiom === 'terminal' ? 16 : 14;
+export const composerToolbarIconSize =
+  platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 16 : 14;
 export const composerToolbarChevronSize = platform.idiom === 'terminal' ? 16 : 12;
 export const composerIconSlot = {
-  width: platform.idiom === 'terminal' ? 32 : 28,
-  height: platform.idiom === 'terminal' ? 32 : 28,
+  width: platform.idiom === 'terminal' ? 32 : isTouchIdiom() ? 34 : 28,
+  height: platform.idiom === 'terminal' ? 32 : isTouchIdiom() ? 34 : 28,
   flexShrink: 0,
   alignItems: 'center',
   justifyContent: 'center',
@@ -338,12 +456,58 @@ export const fieldBoxStyle = () =>
   platform.idiom === 'terminal'
     ? {}
     : { borderWidth: lineWidth(), borderColor: C.line, backgroundColor: C.background };
-export const controlHoverStyle = () => ({ backgroundColor: C.raised });
-export const controlFocusStyle = () => ({ backgroundColor: C.raised, borderColor: C.accent });
-/** Focus for a control that rests on a card: one step above the card. */
-export const cardFocusStyle = () => ({ ...controlFocusStyle(), backgroundColor: C.cardRaised });
+// State layers. Hover, press, selection and keyboard focus lay the ink over whatever the element
+// rests on, so a state reads alike on the sidebar, the panel, a sheet or a menu and no surface needs
+// a hover fill of its own. Dark layers are a little stronger so they look equal. A transparent
+// element takes `stateLayer(state)` as its fill; one with a fill of its own takes
+// `layered(fill, state)`. A hover also raises the label one text level where it was muted.
+// Terminals keep their solid steps.
+const STATE_ALPHA = {
+  /** A sidebar row hovered: the quietest step. */
+  quiet: { light: 0.042, dark: 0.048 },
+  hover: { light: 0.06, dark: 0.075 },
+  selected: { light: 0.075, dark: 0.09 },
+  press: { light: 0.09, dark: 0.11 },
+} as const;
+const TERMINAL_STATE = {
+  quiet: 'raised',
+  hover: 'raised',
+  selected: 'raised',
+  press: 'pressed',
+} as const;
+type State = keyof typeof STATE_ALPHA;
+const alphaHex = (alpha: number) =>
+  Math.round(alpha * 255)
+    .toString(16)
+    .padStart(2, '0');
+const stateAlpha = (state: State) => STATE_ALPHA[state][isDark() ? 'dark' : 'light'];
+/** The ink at `alpha`: a line, a layer or a ring that reads alike on any surface. */
+export const ink = (alpha: number) => `${C.text}${alphaHex(alpha)}`;
+/** The `state` layer as a fill, for an element that is transparent at rest. */
+export const stateLayer = (state: State) =>
+  platform.idiom === 'terminal' ? C[TERMINAL_STATE[state]] : ink(stateAlpha(state));
+/** `fill` with the `state` layer laid over it, for an element with a fill of its own. */
+export const layered = (fill: string, state: State) =>
+  platform.idiom === 'terminal' ? C[TERMINAL_STATE[state]] : mix(fill, C.text, stateAlpha(state));
+/** A selected row: the selected layer and a 1-point ring of ink inside its edge. */
+export const selectedRowStyle = () =>
+  platform.idiom === 'terminal'
+    ? { backgroundColor: C.raised }
+    : {
+        backgroundColor: stateLayer('selected'),
+        boxShadow: `inset 0 0 0 1px ${ink(isDark() ? 0.06 : 0.055)}`,
+      };
+/** The ring keyboard focus draws: the accent at 55%, so it marks without shouting. */
+export const focusRingColor = () => `${C.accent.slice(0, 7)}8c`;
+export const controlHoverStyle = () => ({ backgroundColor: stateLayer('hover') });
+export const controlFocusStyle = () => ({
+  backgroundColor: stateLayer('hover'),
+  borderColor: C.accent,
+});
+/** Focus for a control that rests on a card: the same layer, which reads on any fill. */
+export const cardFocusStyle = controlFocusStyle;
 export const controlDisabledStyle =
-  platform.idiom === 'terminal' ? { backgroundColor: C.background } : { opacity: 0.4 };
+  platform.idiom === 'terminal' ? { backgroundColor: C.background } : { opacity: 0.5 };
 // Focus styles apply to keyboard focus only, so a ring keeps it apart from hover.
 export const quietFocusStyle = () =>
   platform.idiom === 'terminal'
@@ -351,10 +515,113 @@ export const quietFocusStyle = () =>
     : {
         outlineStyle: 'solid' as const,
         outlineWidth: 2,
-        outlineColor: C.accent,
+        outlineColor: focusRingColor(),
         outlineOffset: -2,
       };
-export const quietHoverStyle = () => ({ backgroundColor: C.card });
+export const quietHoverStyle = () => ({ backgroundColor: stateLayer('hover') });
+/** Keyboard focus on an `action` button: a ring outside it in the accent, the fill and its label
+ * unchanged, so focus reads apart from hover and never costs the label contrast. */
+export const actionFocusStyle = () =>
+  platform.idiom === 'terminal'
+    ? { backgroundColor: C.actionHover }
+    : {
+        outlineStyle: 'solid' as const,
+        outlineWidth: 2,
+        outlineColor: focusRingColor(),
+        outlineOffset: 2,
+      };
+/** Keyboard focus on a solid color swatch: an outer accent ring on desktop, accent border on
+ * terminal so focus never hides the swatch's own fill. */
+export const swatchFocusStyle = () =>
+  platform.idiom === 'terminal'
+    ? { borderColor: C.accent }
+    : {
+        outlineStyle: 'solid' as const,
+        outlineWidth: 2,
+        outlineColor: focusRingColor(),
+        outlineOffset: 2,
+      };
+// Elevation. A lifted surface is drawn the same way at every level: a 1-point highlight along its
+// top edge, a ring of ink in place of a border where it has none, and two shadows, a large soft one
+// pulled in at its edges and a small contact one. Dark shadows are several times stronger, since
+// they fall on a dark panel. Level 0 is flat (the panel, a tool's card, a summary): its line alone
+// sets it apart. Level 1 lifts a raised control or a message, level 2 what floats, level 3 a
+// modal dialog. A look with its own shadow keeps it.
+const lift = (big: [number, number, number], small: [number, number, number]) => {
+  const dark = isDark();
+  const shade = (alpha: number) =>
+    dark ? `#000000${alphaHex(Math.min(1, alpha * 6))}` : ink(alpha);
+  const highlight = dark ? '#ffffff11' : '#ffffff';
+  return `inset 0 1px 0 ${highlight}, 0 ${big[0]}px ${big[1]}px ${big[2]}px ${shade(0.06)}, 0 ${small[0]}px ${small[1]}px ${small[2]}px ${shade(0.03)}`;
+};
+const elevationShadow = (level: 1 | 2 | 3) =>
+  level === 1
+    ? lift([14, 34, -10], [2, 6, -1])
+    : level === 2
+      ? lift([14, 36, -4], [4, 12, -2])
+      : lift([24, 56, -12], [6, 16, -4]);
+/** A 1-point top-edge highlight for frameless floating popups whose drop shadow comes from the OS. */
+export const topHighlightStyle = () =>
+  platform.idiom === 'terminal'
+    ? {}
+    : { boxShadow: `inset 0 1px 0 ${isDark() ? '#ffffff11' : '#ffffff'}` };
+/** Level 2, the one shadow under what floats (menus, popovers, a floating composer). */
+export const floatingElevation = () => floatingShadow(elevationShadow(2));
+/** Level 3, a modal dialog's shadow: the floating one, farther. */
+export const dialogElevation = () => floatingShadow(elevationShadow(3));
+/** Level 1: a look's own raised shadow, else the lift. Terminals draw none. */
+export const sheetElevation = () => {
+  const shadow = raisedShadow();
+  if ('boxShadow' in shadow) return shadow;
+  return platform.idiom === 'terminal' ? {} : { boxShadow: elevationShadow(1) };
+};
+/** A container resting on the content panel: a tool's card, a summary, a settings group. Level 0:
+ * the sheet's fill and a `lineSoft` line; `lifted` raises it to level 1, as a message is. Fills are
+ * kept for state. */
+export const sheetStyle = (corner = 12, lifted = false) => ({
+  backgroundColor: C.sheet,
+  borderWidth: lineWidth(),
+  borderColor: C.lineSoft,
+  borderRadius: radius(corner),
+  ...(lifted ? sheetElevation() : {}),
+});
+/** A raised control on the sidebar (New conversation): the sheet's fill, an ink ring and a small
+ * level-1 lift, a pill a step out of the canvas. */
+export const raisedControlStyle = () =>
+  platform.idiom === 'terminal'
+    ? { backgroundColor: C.raised }
+    : {
+        backgroundColor: C.sheet,
+        boxShadow: `inset 0 1px 0 ${isDark() ? '#ffffff11' : '#ffffff'}, inset 0 0 0 1px ${ink(0.07)}, 0 1px 2px ${isDark() ? '#0000004d' : ink(0.06)}`,
+      };
+/** The radius of anything pressed: buttons, chips, pickers and fields are pills. */
+export const PILL = 999;
+/** The composer's two rings. The tray, a band in the sidebar's fill ringed by `lineSoft`, holds what
+ * the conversation docks above the field (its details, a warning) and frames the field, a lifted
+ * sheet with its own ring. `corner` is the field's radius; the tray's is concentric with it.
+ * Terminals draw their own composer. */
+export const COMPOSER_TRAY_INSET = 4;
+export const composerTrayStyle = (corner: number) =>
+  platform.idiom === 'terminal'
+    ? {}
+    : {
+        backgroundColor: C.chrome,
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
+        borderRadius: radius(corner) + COMPOSER_TRAY_INSET,
+        padding: COMPOSER_TRAY_INSET - lineWidth(),
+        ...sheetElevation(),
+      };
+/** The composer's field. A focused composer darkens its ring (`line`) rather than drawing the accent:
+ * pass `focused`. */
+export const composerFieldStyle = (focused = false) => ({
+  backgroundColor: C.sheet,
+  borderWidth: lineWidth(),
+  borderColor: focused ? C.line : C.lineSoft,
+  ...(platform.idiom === 'terminal'
+    ? {}
+    : { boxShadow: `inset 0 1px 0 ${isDark() ? '#ffffff0d' : '#ffffff'}` }),
+});
 /** The surface every menu, select, context menu and popover shares. Its inset
  * keeps its rows' radius (8) concentric with its own (12). */
 export const floatingStyle = () => ({
@@ -363,9 +630,9 @@ export const floatingStyle = () => ({
   maxWidth: Math.max(0, windowSize().width - 16),
   backgroundColor: C.floating,
   borderWidth: lineWidth(),
-  borderColor: C.line,
+  borderColor: C.lineSoft,
   borderRadius: radius(12),
-  ...(platform.idiom === 'terminal' ? {} : { boxShadow: floatingShadow(`0 8px 24px ${C.shadow}`) }),
+  ...(platform.idiom === 'terminal' ? {} : { boxShadow: floatingElevation() }),
 });
 /** A menu row: a 16-point icon lane at 12 points from the surface's edge, the
  * text lane at 36, and a trailing lane for the check, shortcut or chevron. */
@@ -380,12 +647,10 @@ export const menuRowStyle = () => ({
   gap: 8,
 });
 /** Hover and keyboard focus look alike in a menu: one row is current. */
-export const menuRowHoverStyle = () => ({ backgroundColor: C.floatingRaised });
-export const menuDetailTextStyle = { fontSize: 12, lineHeight: 16 };
+export const menuRowHoverStyle = () => ({ backgroundColor: stateLayer('hover') });
+export const menuDetailTextStyle = { fontSize: fontSizes.small, lineHeight: 16 };
 export const menuLabelStyle = () => ({
-  ...menuDetailTextStyle,
-  fontWeight: '500' as const,
-  color: C.muted,
+  ...sectionHeaderTextStyle(),
   paddingHorizontal: 8,
   paddingTop: 8,
   paddingBottom: 4,
@@ -396,7 +661,202 @@ export const menuSeparatorStyle = () => ({
   marginVertical: 4,
   marginHorizontal: 8,
 });
-export const quietActiveStyle = () => ({ backgroundColor: C.cardRaised });
+export const quietActiveStyle = () => ({ backgroundColor: stateLayer('press') });
+/** Hover/press layers for a button that owns its own solid fill. */
+export const filledHoverStyle = (fill: string) => ({ backgroundColor: layered(fill, 'hover') });
+export const filledActiveStyle = (fill: string) => ({ backgroundColor: layered(fill, 'press') });
+/** `action` pressed: one step further toward `onAction` than `actionHover`. */
+export const actionPressColor = () =>
+  platform.idiom === 'terminal'
+    ? C.pressed
+    : mix(C.actionHover, C.onAction, isDark() ? 0.14 : 0.12);
+export const actionHoverStyle = () => ({ backgroundColor: C.actionHover });
+export const actionActiveStyle = () => ({ backgroundColor: actionPressColor() });
+
+export type ButtonSurface = 'quiet' | 'subtle' | 'filled' | 'action' | 'bare';
+
+type BaseButtonProps = Parameters<typeof BaseButton>[0];
+type ButtonForwardProps = Omit<BaseButtonProps, 'hoverStyle' | 'activeStyle'>;
+
+export type ButtonProps = ButtonForwardProps & {
+  /**
+   * Visual feedback surface (default `'quiet'`).
+   * - `'quiet'`: transparent at rest, `stateLayer('hover' | 'press')`.
+   * - `'subtle'`: sidebar/navigation rows, `stateLayer('quiet' | 'press')`.
+   * - `'filled'`: solid fill (`fill`, default `C.cardRaised`), `layered(fill, 'hover' | 'press')`.
+   * - `'action'`: primary action fill (`C.actionHover` / `actionPressColor()`).
+   * - `'bare'`: opt-out for image/diagram/swatch targets; keeps focus-visible & disabled states.
+   */
+  surface?: ButtonSurface;
+  /** Base fill color used with `surface="filled"` (defaults to `C.cardRaised`). */
+  fill?: string;
+} & (
+    | { hoverStyle?: undefined; activeStyle?: undefined }
+    | { hoverStyle: BaseButtonProps['hoverStyle']; activeStyle: BaseButtonProps['activeStyle'] }
+  );
+
+/**
+ * Maka's unified button primitive over `nsh/base` `Button`.
+ * Supplies hover, active, focus, and disabled feedback by default so interactive controls
+ * cannot silently ship without visual feedback; custom hover/active styles must be paired.
+ */
+export function Button(props: ButtonProps) {
+  const [own, rest] = split(props as BaseButtonProps & { surface?: ButtonSurface; fill?: string }, [
+    'surface',
+    'fill',
+    'hoverStyle',
+    'activeStyle',
+    'focusVisibleStyle',
+    'disabledStyle',
+    'children',
+  ]);
+  const surface = () => own.surface ?? 'quiet';
+  const defaultHover = () => {
+    switch (surface()) {
+      case 'bare':
+        return undefined;
+      case 'subtle':
+        return { backgroundColor: stateLayer('quiet') };
+      case 'filled':
+        return filledHoverStyle(own.fill ?? C.cardRaised);
+      case 'action':
+        return actionHoverStyle();
+      case 'quiet':
+        return quietHoverStyle();
+    }
+  };
+  const defaultActive = () => {
+    switch (surface()) {
+      case 'bare':
+        return undefined;
+      case 'subtle':
+      case 'quiet':
+        return quietActiveStyle();
+      case 'filled':
+        return filledActiveStyle(own.fill ?? C.cardRaised);
+      case 'action':
+        return actionActiveStyle();
+    }
+  };
+  const hasExplicitFocus = () =>
+    props.focusStyle !== undefined || own.focusVisibleStyle !== undefined;
+  return (
+    <BaseButton
+      {...rest}
+      hoverStyle={'hoverStyle' in props ? own.hoverStyle : defaultHover()}
+      activeStyle={'activeStyle' in props ? own.activeStyle : defaultActive()}
+      focusVisibleStyle={
+        hasExplicitFocus()
+          ? own.focusVisibleStyle
+          : surface() === 'action'
+            ? actionFocusStyle()
+            : quietFocusStyle()
+      }
+      disabledStyle={own.disabledStyle ?? controlDisabledStyle}
+    >
+      {own.children}
+    </BaseButton>
+  );
+}
+
+/** A command button in a dialog footer, section header, row, or toolbar. */
+export function ActionButton(props: {
+  label: string;
+  accessibilityLabel?: string;
+  onPress(): void;
+  disabled?: boolean;
+  selected?: boolean;
+  tone?: 'primary' | 'default' | 'quiet' | 'danger';
+  icon?: Parameters<typeof Icon>[0]['name'];
+  /** Shows only the icon; the label still names the button. */
+  iconOnly?: boolean;
+  autoFocus?: boolean;
+  style?: ViewStyle;
+}) {
+  const terminal = platform.idiom === 'terminal';
+  const primary = () => props.tone === 'primary';
+  const primaryFill = () => primary() && !(terminal && props.disabled);
+  const terminalDisabled = () => terminal && Boolean(props.disabled);
+  const quiet = () => props.tone === 'quiet';
+  const segment = () => !terminal && Boolean(props.selected) && !primary() && !quiet();
+  const fg = () =>
+    primaryFill()
+      ? C.onAction
+      : terminalDisabled()
+        ? C.muted
+        : props.tone === 'danger'
+          ? C.danger
+          : quiet()
+            ? C.secondary
+            : C.text;
+  return (
+    <Button
+      ref={(node) => {
+        if (props.autoFocus) node.focus();
+      }}
+      surface={segment() ? 'bare' : primary() ? 'action' : quiet() ? 'quiet' : 'filled'}
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      tooltip={
+        props.iconOnly ? textTooltip(() => props.accessibilityLabel ?? props.label) : undefined
+      }
+      disabled={props.disabled}
+      selected={props.selected}
+      onPress={props.onPress}
+      style={{
+        ...controlStyle(),
+        ...interactiveTransition(),
+        minHeight: terminal ? controlStyle().minHeight : 28,
+        paddingVertical: terminal ? controlStyle().paddingVertical : 4,
+        paddingHorizontal: props.iconOnly ? 6 : quiet() ? 8 : 12,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 6,
+        flexShrink: 0,
+        backgroundColor: primaryFill() ? C.action : quiet() ? undefined : C.cardRaised,
+        ...(primaryFill() ? raisedShadow() : {}),
+        // A segment's selected choice: the white key of a segmented control.
+        ...(segment() ? raisedControlStyle() : {}),
+        ...props.style,
+      }}
+      focusVisibleStyle={
+        primary()
+          ? actionFocusStyle()
+          : terminal && !quiet()
+            ? { backgroundColor: C.pressed }
+            : quietFocusStyle()
+      }
+    >
+      <If when={props.icon}>
+        <Icon
+          name={props.icon!}
+          color={
+            primaryFill()
+              ? C.onAction
+              : terminalDisabled()
+                ? C.muted
+                : props.tone === 'danger'
+                  ? C.danger
+                  : C.secondary
+          }
+          size={14}
+        />
+      </If>
+      <If when={!props.iconOnly}>
+        <Text
+          style={{
+            ...captionTextStyle,
+            lineHeight: terminal ? 16 : 20,
+            fontWeight: primary() ? fontWeights.medium : undefined,
+            color: fg(),
+          }}
+        >
+          {props.label}
+        </Text>
+      </If>
+    </Button>
+  );
+}
 
 export function IconButton(props: {
   compact?: boolean;
@@ -405,6 +865,7 @@ export function IconButton(props: {
   icon: Parameters<typeof Icon>[0]['name'];
   selected?: boolean;
   disabled?: boolean;
+  focusable?: boolean;
   onPressDown?: () => void;
   onPressUp?: () => void;
   onPress: () => void;
@@ -415,11 +876,13 @@ export function IconButton(props: {
       tooltip={textTooltip(() => props.tooltip ?? props.label)}
       selected={props.selected}
       disabled={props.disabled}
+      focusable={props.focusable}
       onPressDown={props.onPressDown}
       onPressUp={props.onPressUp}
       onPress={props.onPress}
       style={{
         ...controlStyle(),
+        ...interactiveTransition(),
         width: props.compact ? 24 : 32,
         minHeight: props.compact ? 24 : 32,
         paddingVertical: props.compact ? 4 : 8,
@@ -427,12 +890,12 @@ export function IconButton(props: {
         alignItems: 'center',
         flexShrink: 0,
       }}
-      hoverStyle={quietHoverStyle()}
-      activeStyle={quietActiveStyle()}
-      focusStyle={quietFocusStyle()}
-      disabledStyle={controlDisabledStyle}
     >
-      <Icon name={props.icon} color={props.selected ? C.accentText : C.muted} />
+      <Icon
+        name={props.icon}
+        color={props.selected ? C.accentText : C.muted}
+        filled={props.selected}
+      />
     </Button>
   );
 }
@@ -445,7 +908,10 @@ export const disclosureTitleStyle = { ...captionTextStyle, flex: 1, minWidth: 0 
  */
 export function animateDisclosure() {
   if (!reduceMotion())
-    LayoutAnimation.configureNext({ duration: 200, update: { type: 'easeInEaseOut' } });
+    LayoutAnimation.configureNext({
+      duration: durations.base,
+      update: { type: 'bezier', bezier: [...easeOut] },
+    });
 }
 export function DisclosureChevron(props: { open: boolean; size?: number; color?: string }) {
   const color = () => props.color ?? C.secondary;
@@ -457,9 +923,13 @@ export function DisclosureChevron(props: { open: boolean; size?: number; color?:
       <View
         style={{
           rotate: props.open ? '90deg' : '0deg',
-          transitionProperty: 'transform',
-          transitionDuration: 150,
-          transitionTimingFunction: 'ease-out',
+          ...(reduceMotion()
+            ? {}
+            : {
+                transitionProperty: 'transform',
+                transitionDuration: durations.fast,
+                transitionTimingFunction: 'ease-out',
+              }),
         }}
       >
         <Icon name="right" size={props.size} color={color()} />
@@ -514,6 +984,7 @@ export function Disclosure(props: {
         onPress={props.onPress}
         style={{
           ...controlStyle(),
+          ...interactiveTransition(),
           paddingHorizontal: disclosureInset(props.terminalInset ?? 0),
           flex: 1,
           minWidth: 0,
@@ -529,7 +1000,7 @@ export function Disclosure(props: {
       >
         <If when={leading() === 'mark'}>{props.mark?.()}</If>
         <If when={leading() === 'icon'}>
-          <Icon name={props.icon!} color={C.muted} />
+          <Icon name={props.icon!} color={C.secondary} />
         </If>
         <If when={leading() === 'chevron'}>
           <DisclosureChevron open={props.open} />
@@ -549,80 +1020,64 @@ export type BrowserHeader = {
   expanded: boolean;
   hidden: boolean;
   toggle(): void;
-  sidebarHover?(inside: boolean): void;
   /** A pane beside another closes from its header instead of toggling the browser. */
   close?(): void;
 };
 /** Position the toggle from the window controls in every sidebar state. */
-export function SidebarTitleRow(props: {
-  toggle(): void;
-  pin?: (() => void) | undefined;
-  suppressHover?: (() => void) | undefined;
-}) {
-  let underPointer = false;
+export function SidebarTitleRow(props: { toggle(): void }) {
   return (
     <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
       {/* TitleBar sits at x=12 inside the sidebar and clears L; match the collapsed header at max(16, L). */}
       <View style={{ paddingLeft: Math.max(0, 16 - Math.max(12, controlsLeft(true))) }}>
-        <SidebarToggle
-          expanded={!props.pin}
-          hover={(inside) => {
-            underPointer = inside;
-          }}
-          toggle={() => {
-            if (props.pin) return props.pin();
-            if (underPointer) props.suppressHover?.();
-            props.toggle();
-          }}
-        />
+        <SidebarToggle expanded toggle={props.toggle} />
       </View>
     </TitleBar>
   );
 }
 
 /** Shows or hides the session browser; its icon previews the change on hover. */
-export function SidebarToggle(props: {
-  expanded: boolean;
-  toggle(): void;
-  hover?(inside: boolean): void;
-}) {
+export function SidebarToggle(props: { expanded: boolean; toggle(): void }) {
   const label = () =>
     props.expanded ? tr('Collapse session browser') : tr('Expand session browser');
   return (
-    <View onMouseEnter={() => props.hover?.(true)} onMouseLeave={() => props.hover?.(false)}>
-      <Button
-        class="group/sidebar-toggle"
-        onPress={props.toggle}
-        accessibilityLabel={label()}
-        tooltip={textTooltip(label)}
-        selected={props.expanded}
-        style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-        hoverStyle={
-          platform.idiom === 'terminal' ? { backgroundColor: C.surface } : controlHoverStyle()
-        }
-        focusStyle={
-          platform.idiom === 'terminal' ? { backgroundColor: C.raised } : quietFocusStyle()
-        }
+    <Button
+      class="group/sidebar-toggle"
+      onPress={props.toggle}
+      accessibilityLabel={label()}
+      tooltip={textTooltip(label, 'bottom')}
+      selected={props.expanded}
+      style={{
+        ...controlStyle(),
+        width: isTouchIdiom() ? 36 : 32,
+        height: isTouchIdiom() ? 36 : 32,
+        paddingHorizontal: 8,
+        paddingVertical: 0,
+        alignItems: 'center',
+      }}
+      hoverStyle={
+        platform.idiom === 'terminal' ? { backgroundColor: C.surface } : controlHoverStyle()
+      }
+      activeStyle={quietActiveStyle()}
+      focusStyle={platform.idiom === 'terminal' ? { backgroundColor: C.raised } : quietFocusStyle()}
+    >
+      <View
+        accessibilityElementsHidden
+        style={[{ width: 16, height: 16 }, { pointerEvents: 'none' }]}
       >
-        <View
-          accessibilityElementsHidden
-          style={[{ width: 16, height: 16 }, { pointerEvents: 'none' }]}
-        >
-          <View class="group-hover/sidebar-toggle:opacity-0">
-            <Icon name="sidebar" color={platform.idiom === 'terminal' ? C.secondary : C.muted} />
-          </View>
-          <View
-            class="opacity-0 group-hover/sidebar-toggle:opacity-100"
-            style={{ position: 'absolute', left: 0, top: 0 }}
-          >
-            <Icon
-              name={props.expanded ? 'sidebarCollapse' : 'sidebarExpand'}
-              color={platform.idiom === 'terminal' ? C.secondary : C.muted}
-            />
-          </View>
+        <View class="group-hover/sidebar-toggle:opacity-0">
+          <Icon name="sidebar" color={platform.idiom === 'terminal' ? C.secondary : C.muted} />
         </View>
-      </Button>
-    </View>
+        <View
+          class="opacity-0 group-hover/sidebar-toggle:opacity-100"
+          style={{ position: 'absolute', left: 0, top: 0 }}
+        >
+          <Icon
+            name={props.expanded ? 'sidebarCollapse' : 'sidebarExpand'}
+            color={platform.idiom === 'terminal' ? C.secondary : C.muted}
+          />
+        </View>
+      </View>
+    </Button>
   );
 }
 
@@ -649,7 +1104,7 @@ export function ViewSegment(props: { label: string; selected: boolean; onPress: 
         style={{
           ...captionTextStyle,
           color: props.selected ? C.text : C.secondary,
-          fontWeight: props.selected ? '500' : undefined,
+          fontWeight: props.selected ? fontWeights.medium : undefined,
         }}
       >
         {props.label}
@@ -675,7 +1130,7 @@ export function Header(props: {
   files?(): void;
   filesOpener?(node: ViewRef): void;
   changes?(): void;
-  preset?: { name: string; open(): void };
+  role?: { name: string; open(): void };
   /** Toggles the right-hand session context inspector card (left of Chat / Trajectory). */
   inspector?: { open: boolean; toggle(): void };
   /** Proactively opens or closes the right-hand workspace stage pane. */
@@ -683,8 +1138,18 @@ export function Header(props: {
   /** Extra controls for this conversation, before the header's view switcher. */
   actions?: JSX.Element;
   views?: JSX.Element;
+  /** Extra MenuItem entries folded into the narrow-viewport overflow menu. */
+  overflowItems?: JSX.Element;
 }) {
   const desktop = platform.idiom !== 'terminal';
+  const narrow = () => desktop && windowSize().width < 640;
+  const hasOverflow = () =>
+    Boolean(
+      props.files ||
+        props.role ||
+        props.inspector !== undefined ||
+        props.overflowItems !== undefined,
+    );
   const workspaceName = () => {
     const path = props.workspace;
     if (!path) return tr('Files');
@@ -695,32 +1160,35 @@ export function Header(props: {
         .at(-1) || path
     );
   };
-  // The docked sidebar's title bar row holds the desktop's toggle.
-  const toggle = () =>
-    !props.browser.close && !(desktop && ownTitleBar && props.browser.navigationDocked);
-  // The desktop's panel is inset from the window's edges, so window controls
-  // over it need only what reaches past that inset.
+  const toggle = () => headerShowsSidebarToggle(props.browser);
+  // On macOS (inlineTitleBar), the panel is inset from the window's edges, so
+  // left traffic lights over it need only what reaches past that inset.
   const paddingLeft = () =>
     !desktop
-      ? 16 + controlsLeft(!props.browser.navigationDocked)
+      ? 16
       : toggle()
-        ? Math.max(8, controlsLeft(!props.browser.navigationDocked) - PANEL_INSET)
+        ? Math.max(8, controlsLeft(inlineTitleBar && !props.browser.navigationDocked) - PANEL_INSET)
         : 16;
-  const paddingRight = () =>
-    desktop
-      ? Math.max(8, controlsRight(!props.browser.previewDocked) - PANEL_INSET)
-      : 16 + controlsRight(!props.browser.previewDocked);
+  const paddingRight = () => (desktop ? 8 : 16);
   return (
     <View
       accessibilityElementsHidden={props.browser.hidden}
-      desktop={windowDrag}
+      desktop={inlineTitleBar ? windowDrag : undefined}
       style={{
         opacity: props.browser.hidden ? 0 : 1,
         flexDirection: 'row',
         alignItems: 'center',
         paddingLeft: paddingLeft(),
         paddingRight: paddingRight(),
-        height: desktop ? 32 : ownTitleBar ? TITLE_BAR_HEIGHT : compact() ? 32 : 48,
+        height: desktop
+          ? narrow() || isTouchIdiom()
+            ? 44
+            : topChromeBar
+              ? PANEL_HEADER_HEIGHT
+              : 32
+          : compact()
+            ? 32
+            : 48,
         gap: desktop ? 4 : 8,
         borderBottomWidth: desktop ? 0 : 1,
         borderBottomColor: C.line,
@@ -728,17 +1196,13 @@ export function Header(props: {
       }}
     >
       <If when={toggle()}>
-        <SidebarToggle
-          expanded={props.browser.expanded}
-          toggle={props.browser.toggle}
-          hover={props.browser.expanded ? undefined : props.browser.sidebarHover}
-        />
+        <SidebarToggle expanded={props.browser.expanded} toggle={props.browser.toggle} />
       </If>
       <If when={!desktop}>
         <Button
           onPress={props.commands}
           accessibilityLabel={tr('Open commands')}
-          tooltip={textTooltip(() => shortcut(tr('Commands'), 'mod+p'))}
+          tooltip={textTooltip(() => shortcut(tr('Commands'), 'mod+p'), 'bottom')}
           style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
           hoverStyle={{ backgroundColor: C.surface }}
           focusStyle={{ backgroundColor: C.raised }}
@@ -753,18 +1217,22 @@ export function Header(props: {
           <Text
             style={[
               desktop
-                ? { color: C.text, flexShrink: 1, minWidth: 0, fontWeight: '600' }
-                : { color: C.text, flex: 1, minWidth: 0, fontWeight: '500' },
-              { numberOfLines: 1 },
+                ? narrow()
+                  ? { color: C.text, flex: 1, minWidth: 72, fontWeight: fontWeights.semibold }
+                  : { color: C.text, flexShrink: 1, minWidth: 0, fontWeight: fontWeights.semibold }
+                : { color: C.text, flex: 1, minWidth: 0, fontWeight: fontWeights.medium },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
             {props.title}
           </Text>
         }
       >
-        {props.titleSlot}
+        <View style={narrow() ? { flex: 1, minWidth: 72 } : { flexShrink: 1, minWidth: 0 }}>
+          {props.titleSlot}
+        </View>
       </If>
-      <If when={Boolean(props.subtitle)}>
+      <If when={Boolean(props.subtitle) && !narrow()}>
         <Text
           style={[
             {
@@ -780,10 +1248,10 @@ export function Header(props: {
           {props.subtitle}
         </Text>
       </If>
-      <If when={props.files && (!desktop || Boolean(props.workspace))}>
+      <If when={!narrow() && props.files && (!desktop || Boolean(props.workspace))}>
         <Button
           accessibilityLabel={tr('Browse workspace files')}
-          tooltip={textTooltip(() => props.workspace || tr('Browse workspace files'))}
+          tooltip={textTooltip(() => props.workspace || tr('Browse workspace files'), 'bottom')}
           ref={props.filesOpener}
           onPress={props.files}
           style={{
@@ -798,7 +1266,7 @@ export function Header(props: {
             flexShrink: desktop ? 2 : 1,
           }}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
-          activeStyle={desktop ? quietActiveStyle() : undefined}
+          activeStyle={quietActiveStyle()}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
         >
           <Icon name="folder" color={desktop ? C.muted : C.secondary} size={desktop ? 14 : 16} />
@@ -817,11 +1285,11 @@ export function Header(props: {
           </Text>
         </Button>
       </If>
-      <If when={props.preset}>
+      <If when={!narrow() && props.role}>
         <Button
-          accessibilityLabel={tr('Applied subagent')}
-          tooltip={textTooltip(() => `${tr('Applied subagent')}: ${props.preset!.name}`)}
-          onPress={() => props.preset?.open()}
+          accessibilityLabel={tr('Applied role')}
+          tooltip={textTooltip(() => `${tr('Applied role')}: ${props.role!.name}`, 'bottom')}
+          onPress={() => props.role?.open()}
           style={{
             ...toolbarControlStyle(),
             ...(desktop ? { minHeight: 28, height: 28, paddingVertical: 0 } : {}),
@@ -833,7 +1301,7 @@ export function Header(props: {
             flexShrink: 2,
           }}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
-          activeStyle={desktop ? quietActiveStyle() : undefined}
+          activeStyle={quietActiveStyle()}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
         >
           <Icon name="bot" color={desktop ? C.muted : C.secondary} size={desktop ? 14 : 16} />
@@ -848,18 +1316,85 @@ export function Header(props: {
               { numberOfLines: 1 },
             ]}
           >
-            {props.preset!.name}
+            {props.role!.name}
           </Text>
         </Button>
       </If>
-      <If when={desktop}>
+      <If when={desktop && !narrow()}>
         <View style={{ flex: 1 }} />
       </If>
       {props.actions}
-      <If when={desktop && props.inspector !== undefined}>
+      <If when={narrow() && hasOverflow()}>
+        <Menu
+          offset={6}
+          margin={8}
+          popupStyle={{ ...floatingStyle(), minWidth: 180 }}
+          trigger={
+            <Button
+              accessibilityLabel={tr('More')}
+              style={{
+                ...controlStyle(),
+                width: 36,
+                height: 36,
+                minHeight: 36,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                alignItems: 'center',
+              }}
+              hoverStyle={quietHoverStyle()}
+              activeStyle={quietActiveStyle()}
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name="more" size={16} color={C.secondary} />
+            </Button>
+          }
+        >
+          {props.overflowItems}
+          <If when={props.files && Boolean(props.workspace)}>
+            <MenuItem
+              accessibilityLabel={tr('Browse workspace files')}
+              onSelect={() => props.files?.()}
+              style={menuRowStyle()}
+              hoverStyle={menuRowHoverStyle()}
+              focusStyle={menuRowHoverStyle()}
+            >
+              <Text style={{ ...captionTextStyle, color: C.text }}>
+                {tr('Browse workspace files')}
+              </Text>
+            </MenuItem>
+          </If>
+          <If when={props.role}>
+            <MenuItem
+              accessibilityLabel={tr('Applied role')}
+              onSelect={() => props.role?.open()}
+              style={menuRowStyle()}
+              hoverStyle={menuRowHoverStyle()}
+              focusStyle={menuRowHoverStyle()}
+            >
+              <Text style={{ ...captionTextStyle, color: C.text }}>
+                {tr('Applied role') + ': ' + props.role!.name}
+              </Text>
+            </MenuItem>
+          </If>
+          <If when={props.inspector !== undefined}>
+            <MenuItem
+              accessibilityLabel={tr('Toggle session details')}
+              onSelect={() => props.inspector?.toggle()}
+              style={menuRowStyle()}
+              hoverStyle={menuRowHoverStyle()}
+              focusStyle={menuRowHoverStyle()}
+            >
+              <Text style={{ ...captionTextStyle, color: C.text }}>
+                {tr('Toggle session details')}
+              </Text>
+            </MenuItem>
+          </If>
+        </Menu>
+      </If>
+      <If when={desktop && !narrow() && props.inspector !== undefined}>
         <Button
           accessibilityLabel={tr('Toggle session details')}
-          tooltip={textTooltip(() => tr('Toggle session details'))}
+          tooltip={textTooltip(() => tr('Toggle session details'), 'bottom')}
           selected={props.inspector!.open}
           onPress={props.inspector!.toggle}
           style={{
@@ -876,22 +1411,27 @@ export function Header(props: {
           activeStyle={quietActiveStyle()}
           focusStyle={quietFocusStyle()}
         >
-          <Icon name="inspector" size={15} color={props.inspector!.open ? C.text : C.muted} />
+          <Icon
+            name="inspector"
+            size={15}
+            color={props.inspector!.open ? C.text : C.muted}
+            filled={props.inspector!.open}
+          />
         </Button>
       </If>
-      {props.views}
+      <If when={!narrow()}>{props.views}</If>
       <If when={desktop && props.stage !== undefined && !props.browser.close}>
         <Button
           class="group/stage-toggle"
           accessibilityLabel={tr('Toggle workspace pane')}
-          tooltip={textTooltip(() => tr('Toggle workspace pane'))}
+          tooltip={textTooltip(() => tr('Toggle workspace pane'), 'bottom')}
           selected={props.stage!.open}
           onPress={props.stage!.toggle}
           style={{
             ...controlStyle(),
-            width: 28,
-            minHeight: 28,
-            height: 28,
+            width: narrow() || isTouchIdiom() ? 36 : 28,
+            minHeight: narrow() || isTouchIdiom() ? 36 : 28,
+            height: narrow() || isTouchIdiom() ? 36 : 28,
             paddingHorizontal: 0,
             paddingVertical: 0,
             alignItems: 'center',
@@ -906,7 +1446,12 @@ export function Header(props: {
             style={[{ width: 15, height: 15 }, { pointerEvents: 'none' }]}
           >
             <View class="group-hover/stage-toggle:opacity-0">
-              <Icon name="panelRight" size={15} color={props.stage!.open ? C.text : C.muted} />
+              <Icon
+                name="panelRight"
+                size={15}
+                color={props.stage!.open ? C.text : C.muted}
+                filled={props.stage!.open}
+              />
             </View>
             <View
               class="opacity-0 group-hover/stage-toggle:opacity-100"
@@ -916,6 +1461,7 @@ export function Header(props: {
                 name={props.stage!.open ? 'panelRightClose' : 'panelRightOpen'}
                 size={15}
                 color={props.stage!.open ? C.text : C.muted}
+                filled={props.stage!.open}
               />
             </View>
           </View>
@@ -925,9 +1471,10 @@ export function Header(props: {
         <Button
           onPress={props.browser.close}
           accessibilityLabel={tr('Close side pane')}
-          tooltip={textTooltip(() => tr('Close side pane'))}
+          tooltip={textTooltip(() => tr('Close side pane'), 'bottom')}
           style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
+          activeStyle={quietActiveStyle()}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
         >
           <Icon name="close" color={desktop ? C.muted : C.secondary} />

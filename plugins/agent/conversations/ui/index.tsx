@@ -102,8 +102,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     />
   );
   const RoomSide = (props: { room: AgentSession; input: ConversationSessionInput }) => {
-    const people = createRoomPeople(host);
     const { shell } = props.input;
+    const people = createRoomPeople(host, shell.roomDirectory);
     const id = props.room.id;
     let composer: RoomComposerHandle | null = null;
     const pane = { id, flush: () => composer?.flush() ?? Promise.resolve() };
@@ -124,6 +124,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         <RoomTimeline
           sessionId={id}
           host={host}
+          directory={shell.roomDirectory}
           visible={shell.visible}
           workspacePath={() => props.room.workspace.path}
           name={people.name}
@@ -241,10 +242,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       rooms: {
         kind: 'view',
         contract: roomWorkspaceView.id,
-        render({ input }: UiEmbeddedViewProps<RoomWorkspaceInput<JSX.Element>, JSX.Element>) {
+        render({
+          input,
+          runtime,
+        }: UiEmbeddedViewProps<RoomWorkspaceInput<JSX.Element>, JSX.Element>) {
           return (
             <RoomView
               host={host}
+              runtime={runtime}
               input={input}
               renderAgentSide={(side) => (
                 <AgentSide

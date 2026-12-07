@@ -33,7 +33,7 @@ import {
   type JSX,
   type ScrollRef,
 } from 'nsh';
-import { Button, ContextMenu, Input, MenuItem } from 'nsh/base';
+import { ContextMenu, Input, MenuItem } from 'nsh/base';
 import type {
   AgentCreated,
   AgentRoomHistoryPage,
@@ -43,7 +43,9 @@ import type {
   AgentSessionChanged,
   AgentWorkspaceSelection,
   HistoryPosition,
+  StageActiveContext,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createBrowsing } from './browsing';
 import { HostProvider, searchSessions, type Host, type Output } from './host';
 import { InlineCallout, RegionEmptyError } from './Feedback';
@@ -51,22 +53,34 @@ import { Icon } from './Icon';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
 import { tr, currentLocale } from './locale';
 import {
+  Button,
+  durations,
+  easeOut,
+  ActionButton,
   bodyTextStyle,
   C,
   captionTextStyle,
-  controlFocusStyle,
   controlStyle,
   floatingStyle,
   Header,
+  inputBorderRadius,
   inputTextStyle,
+  isTouchIdiom,
+  layered,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
+  PILL,
+  quietFocusStyle,
   radius,
+  selectedRowStyle,
   SidebarTitleRow,
+  stateLayer,
   type BrowserHeader,
+  fontWeights,
+  fontSizes,
 } from './ui';
-import { ownTitleBar } from './chrome';
+import { inlineTitleBar, topChromeBar } from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
 import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
 import { LoadingIndicator } from './Loading';
@@ -86,6 +100,9 @@ import {
   createSerialQueue,
   isGroupContinuation,
   roomAuthorSession,
+  roomMemberId,
+  qualifiedRoomSession,
+  roomRootLabel,
   roomAvatarColor,
   roomAvatarInitial,
   roomDayKey,
@@ -98,10 +115,11 @@ import { motionEnabled, ROOM_SPRING } from './roomMotion';
 type RoomManageOutput = Output<'agent', 'roomManage'>;
 const reasonText = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
 
-export function createRoomPeople(host: Host) {
+export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDirectory) {
   const known = signal(new Map<string, AgentSession>());
   const participants = signal(new Map<string, AgentRoomMember>());
   const unavailableIds = new Set<string>();
+  const resolvingRemote = new Set<string>();
   let alive = true;
   cleanup(() => {
     alive = false;
@@ -116,8 +134,8 @@ export function createRoomPeople(host: Host) {
     if (!alive || items.length === 0) return;
     const next = new Map(participants());
     for (const item of items) {
-      next.set(item.sessionId, item);
-      if (item.unavailable) unavailableIds.add(item.sessionId);
+      next.set(roomMemberId(item), item);
+      if (item.unavailable) unavailableIds.add(roomMemberId(item));
     }
     participants.set(next);
   };
@@ -128,27 +146,59 @@ export function createRoomPeople(host: Host) {
     remember,
     rememberParticipants,
     name: (id: string) => {
+      const remote = qualifiedRoomSession(id);
+      if (remote) {
+        const p = participants().get(id);
+        const title =
+          known().get(id)?.title ||
+          (p ? (p.unavailable ? tr('Deleted session') : p.title) : '') ||
+          tr('Untitled conversation');
+        return title + ' · ' + roomRootLabel(directory?.roots() ?? [], remote.rootId);
+      }
       const p = participants().get(id);
       if (p) return p.unavailable ? tr('Deleted session') : p.title;
       return known().get(id)?.title ?? (unavailableIds.has(id) ? tr('Deleted session') : id);
     },
     async resolveNames(ids: string[]) {
-      const missing = [...new Set(ids)].filter(
-        (id) => !participants().has(id) && !known().has(id) && !unavailableIds.has(id),
+      const missing = [...new Set(ids)].flatMap<{ id: string; sessionId: string; rootId?: string }>(
+        (id) => {
+          if (known().has(id) || unavailableIds.has(id)) return [];
+          const remote = qualifiedRoomSession(id);
+          if (!remote) return participants().has(id) ? [] : [{ id, sessionId: id }];
+          if (
+            resolvingRemote.has(id) ||
+            !directory
+              ?.roots()
+              .some(
+                (root) =>
+                  root.rootId === remote.rootId &&
+                  root.connected &&
+                  root.endpoints.includes('agent'),
+              )
+          )
+            return [];
+          resolvingRemote.add(id);
+          return [{ id, ...remote }];
+        },
       );
       if (missing.length === 0) return;
       const settled = await Promise.allSettled(
-        missing.map(
-          async (sessionId) => (await host.query('agent', 'observe', { sessionId })).session,
+        missing.map(async ({ sessionId, rootId }) =>
+          rootId
+            ? directory!.observeSession(rootId, sessionId)
+            : (await host.query('agent', 'observe', { sessionId })).session,
         ),
       );
-      const found: AgentSession[] = [];
+      if (!alive) return;
+      const next = new Map(known());
       for (let i = 0; i < settled.length; i++) {
         const result = settled[i]!;
-        if (result.status === 'fulfilled') found.push(result.value);
-        else unavailableIds.add(missing[i]!);
+        const { id, rootId } = missing[i]!;
+        if (rootId) resolvingRemote.delete(id);
+        if (result.status === 'fulfilled') next.set(id, result.value);
+        else if (!rootId) unavailableIds.add(id);
       }
-      remember(found);
+      known.set(next);
     },
     async searchSessions(query: string) {
       const [rooms, conversations] = await Promise.all([
@@ -177,7 +227,7 @@ function SidebarRoomGlyph(props: { members: readonly AgentRoomMember[]; pinned: 
       }
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', minWidth: 16 }}>
-        <Each of={active()} key={(m) => m.sessionId}>
+        <Each of={active()} key={roomMemberId}>
           {(member, idx) => (
             <View
               style={{
@@ -185,14 +235,14 @@ function SidebarRoomGlyph(props: { members: readonly AgentRoomMember[]; pinned: 
                 width: 14,
                 height: 14,
                 borderRadius: 7,
-                backgroundColor: roomAvatarColor(member().sessionId),
+                backgroundColor: roomAvatarColor(roomMemberId(member())),
                 borderWidth: lineWidth(),
                 borderColor: C.chrome,
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
             >
-              <Text style={{ fontSize: 8, fontWeight: '600', color: '#FFFFFF' }}>
+              <Text style={{ fontSize: 8, fontWeight: fontWeights.semibold, color: '#FFFFFF' }}>
                 {roomAvatarInitial(member().title)}
               </Text>
             </View>
@@ -209,11 +259,14 @@ function SidebarRoomGlyph(props: { members: readonly AgentRoomMember[]; pinned: 
 }
 
 export function createRoomWorkspace(options: {
+  directory?: RoomDirectory;
   host: Host;
-  initial: string | null;
+  selected(): string | null;
+  selectRoom(id: string | null): boolean;
   agentSession(): string | null;
   active(): boolean;
   visible(): boolean;
+  activeStageContext?(): StageActiveContext | null;
   browser(): BrowserHeader;
   inspecting?(): string | null;
   closeNavigation(): void;
@@ -223,9 +276,9 @@ export function createRoomWorkspace(options: {
 }) {
   const host = options.host;
   const browser = createBrowsing(host, 'room');
-  const selected = signal(options.initial);
+  const selected = options.selected;
   const { known, remember, rememberParticipants, name, resolveNames, searchSessions } =
-    createRoomPeople(host);
+    createRoomPeople(host, options.directory);
   const roomMembersMap = signal(new Map<string, AgentRoomMember[]>());
   const error = signal('');
   const searchQuery = signal('');
@@ -274,7 +327,7 @@ export function createRoomWorkspace(options: {
       await composer?.flush();
       if (id !== null && !known().has(id)) await resolveNames([id]);
       if (!alive || generation !== navigation) return false;
-      selected.set(id);
+      if (!options.selectRoom(id)) return false;
       error.set('');
       options.closeNavigation();
       return true;
@@ -433,7 +486,7 @@ export function createRoomWorkspace(options: {
       );
       if (result.kind !== 'changed') throw new Error(result.kind);
       remember([result.session]);
-      if (action === 'archive' && selected() === session.id) selected.set(null);
+      if (alive && action === 'archive' && selected() === session.id) options.selectRoom(null);
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     } finally {
@@ -457,7 +510,7 @@ export function createRoomWorkspace(options: {
         ).reply,
       );
       if (result.kind !== 'removed') throw new Error(result.kind);
-      if (selected() === session.id) selected.set(null);
+      if (alive && selected() === session.id) options.selectRoom(null);
       const sessions = new Map(known());
       sessions.delete(session.id);
       known.set(sessions);
@@ -517,11 +570,7 @@ export function createRoomWorkspace(options: {
     </>
   );
 
-  const navigationView = (
-    modeSwitch: JSX.Element,
-    pin?: () => void,
-    suppressHover?: () => void,
-  ) => (
+  const navigationView = (modeSwitch: JSX.Element) => (
     <HostProvider value={host}>
       <View
         style={{
@@ -529,16 +578,12 @@ export function createRoomWorkspace(options: {
           minHeight: 0,
           backgroundColor: C.chrome,
           padding: 12,
-          paddingTop: ownTitleBar ? 0 : 12,
+          paddingTop: inlineTitleBar ? 0 : topChromeBar ? 4 : 12,
           gap: 8,
         }}
       >
-        <If when={ownTitleBar && (options.browser().navigationDocked || !!pin)}>
-          <SidebarTitleRow
-            toggle={options.browser().toggle}
-            pin={pin}
-            suppressHover={suppressHover}
-          />
+        <If when={inlineTitleBar && options.browser().navigationDocked}>
+          <SidebarTitleRow toggle={options.browser().toggle} />
         </If>
         <Button
           accessibilityLabel={tr('New room')}
@@ -550,8 +595,8 @@ export function createRoomWorkspace(options: {
             padding: 10,
             borderRadius: radius(10),
           }}
-          hoverStyle={{ backgroundColor: C.surface }}
-          focusStyle={controlFocusStyle()}
+          surface="subtle"
+          focusStyle={quietFocusStyle()}
         >
           <Icon name="plus" color={C.secondary} />
           <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('New room')}</Text>
@@ -574,7 +619,11 @@ export function createRoomWorkspace(options: {
             placeholder={tr('Search rooms…')}
             value={searchQuery()}
             onChange={({ value }) => searchQuery.set(value)}
-            style={{ ...captionTextStyle, color: C.text, flex: 1 }}
+            style={{
+              ...(isTouchIdiom() ? inputTextStyle : captionTextStyle),
+              color: C.text,
+              flex: 1,
+            }}
           />
           <If when={Boolean(searchQuery())}>
             <Button
@@ -596,10 +645,11 @@ export function createRoomWorkspace(options: {
               gap: 6,
               paddingHorizontal: 8,
               paddingVertical: 5,
-              borderRadius: radius(8),
+              borderRadius: radius(PILL),
               backgroundColor: C.surface,
             }}
-            hoverStyle={{ backgroundColor: C.raised }}
+            surface="filled"
+            fill={C.surface}
           >
             <Icon name="back" size={12} color={C.secondary} />
             <Text style={{ ...captionTextStyle, color: C.secondary }}>
@@ -635,10 +685,16 @@ export function createRoomWorkspace(options: {
                       paddingHorizontal: 10,
                       paddingVertical: 8,
                       borderRadius: radius(10),
-                      backgroundColor: selected() === session().id ? C.surface : 'transparent',
+                      backgroundColor: 'transparent',
+                      ...(selected() === session().id ? selectedRowStyle() : {}),
                     }}
-                    hoverStyle={{ backgroundColor: C.surface }}
-                    focusStyle={controlFocusStyle()}
+                    hoverStyle={{
+                      backgroundColor: stateLayer(
+                        selected() === session().id ? 'selected' : 'quiet',
+                      ),
+                    }}
+                    activeStyle={{ backgroundColor: stateLayer('press') }}
+                    focusStyle={quietFocusStyle()}
                   >
                     <SidebarRoomGlyph
                       members={roomMembersMap().get(session().id) ?? []}
@@ -705,8 +761,8 @@ export function createRoomWorkspace(options: {
                 marginTop: 6,
                 borderRadius: radius(8),
               }}
-              hoverStyle={{ backgroundColor: C.surface }}
-              focusStyle={controlFocusStyle()}
+              surface="subtle"
+              focusStyle={quietFocusStyle()}
             >
               <Icon name="archive" size={13} color={C.muted} />
               <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Archived rooms')}</Text>
@@ -728,8 +784,8 @@ export function createRoomWorkspace(options: {
               padding: 10,
               borderRadius: radius(10),
             }}
-            hoverStyle={{ backgroundColor: C.surface }}
-            focusStyle={controlFocusStyle()}
+            surface="subtle"
+            focusStyle={quietFocusStyle()}
           >
             <Icon name="settings" color={C.secondary} />
             <Text style={{ ...bodyTextStyle, color: C.secondary }}>{tr('Settings')}</Text>
@@ -751,7 +807,8 @@ export function createRoomWorkspace(options: {
               accessibilityLabel={tr('New room')}
               onPress={newRoom}
               style={{ ...controlStyle(), paddingHorizontal: 16, backgroundColor: C.surface }}
-              hoverStyle={{ backgroundColor: C.raised }}
+              surface="filled"
+              fill={C.surface}
             >
               <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('New room')}</Text>
             </Button>
@@ -768,6 +825,8 @@ export function createRoomWorkspace(options: {
               browser={options.browser}
               inspecting={options.inspecting}
               workspacePath={() => known().get(id())?.workspace.path}
+              activeStageContext={options.activeStageContext}
+              directory={options.directory}
               roomMenuItems={(extra) =>
                 known().has(id()) ? roomActions(known().get(id())!, extra) : extra
               }
@@ -808,9 +867,12 @@ export function createRoomWorkspace(options: {
                 ...inputTextStyle,
                 color: C.text,
                 backgroundColor: C.raised,
-                borderRadius: radius(8),
+                borderWidth: lineWidth(),
+                borderColor: C.line,
+                borderRadius: inputBorderRadius(),
                 padding: 10,
               }}
+              focusStyle={{ borderColor: C.accent }}
             />
             <Input
               accessibilityLabel={tr('Room topic')}
@@ -822,12 +884,15 @@ export function createRoomWorkspace(options: {
                 ...captionTextStyle,
                 color: C.text,
                 backgroundColor: C.raised,
-                borderRadius: radius(8),
+                borderWidth: lineWidth(),
+                borderColor: C.line,
+                borderRadius: inputBorderRadius(),
                 padding: 10,
               }}
+              focusStyle={{ borderColor: C.accent }}
             />
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Icon name="folder" size={14} color={C.muted} />
+              <Icon name="folder" size={14} color={C.secondary} />
               <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
                 {createWorkspaceLabel() || tr('Choose workspace')}
               </Text>
@@ -835,7 +900,6 @@ export function createRoomWorkspace(options: {
                 accessibilityLabel={tr('Change workspace')}
                 onPress={() => choosingWorkspace.set(true)}
                 style={controlStyle()}
-                hoverStyle={{ backgroundColor: C.surface }}
               >
                 <Text style={{ ...captionTextStyle, color: C.accentText }}>
                   {createWorkspace() ? tr('Change workspace') : tr('Choose workspace')}
@@ -847,22 +911,18 @@ export function createRoomWorkspace(options: {
             <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
           </If>
           <DialogFooter>
-            <Button
-              accessibilityLabel={tr('Cancel')}
+            <ActionButton
+              label={tr('Cancel')}
+              tone="quiet"
               onPress={() => creating.set(false)}
               disabled={createBusy()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.secondary }}>{tr('Cancel')}</Text>
-            </Button>
-            <Button
-              accessibilityLabel={tr('New room')}
+            />
+            <ActionButton
+              label={tr('New room')}
+              tone="primary"
               onPress={() => void submitCreate()}
               disabled={createBusy() || !createTitle().trim()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.accentText }}>{tr('New room')}</Text>
-            </Button>
+            />
           </DialogFooter>
         </ModalDialog>
       </If>
@@ -908,76 +968,74 @@ export function createRoomWorkspace(options: {
               ...inputTextStyle,
               color: C.text,
               backgroundColor: C.raised,
-              borderRadius: radius(8),
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              borderRadius: inputBorderRadius(),
               padding: 10,
             }}
+            focusStyle={{ borderColor: C.accent }}
           />
           <If when={error()}>
             <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
           </If>
           <DialogFooter>
-            <Button
-              accessibilityLabel={tr('Cancel')}
+            <ActionButton
+              label={tr('Cancel')}
+              tone="quiet"
               onPress={() => renaming.set(null)}
               disabled={createBusy()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.secondary }}>{tr('Cancel')}</Text>
-            </Button>
-            <Button
-              accessibilityLabel={tr('Save')}
+            />
+            <ActionButton
+              label={tr('Save')}
+              tone="primary"
               onPress={() => void rename()}
               disabled={createBusy() || !renameTitle().trim()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.accentText }}>{tr('Save')}</Text>
-            </Button>
+            />
           </DialogFooter>
         </ModalDialog>
       </If>
 
       <If when={removing()}>
         <ModalDialog
-          size="form"
+          size="alert"
+          role="alertdialog"
+          accessibilityLabel={tr('Delete room')}
           onCancel={() => {
             if (!createBusy()) removing.set(null);
           }}
         >
-          <DialogHeader title={tr('Delete room')} />
-          <Text style={{ ...bodyTextStyle, color: C.text }}>
-            {tr('Delete “{title}” and its messages?', { title: removing()!.title })}
-          </Text>
+          <DialogHeader
+            title={tr('Delete “{title}” and its messages?', { title: removing()!.title })}
+            wrapTitle
+          />
           <If when={error()}>
             <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
           </If>
           <DialogFooter>
-            <Button
-              accessibilityLabel={tr('Cancel')}
+            <ActionButton
+              label={tr('Cancel')}
+              tone="quiet"
+              autoFocus
               onPress={() => removing.set(null)}
               disabled={createBusy()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.secondary }}>{tr('Cancel')}</Text>
-            </Button>
-            <Button
+            />
+            <ActionButton
+              label={tr('Delete')}
               accessibilityLabel={tr('Confirm delete room')}
+              tone="danger"
               onPress={() => void remove()}
               disabled={createBusy()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.danger }}>{tr('Delete')}</Text>
-            </Button>
+            />
           </DialogFooter>
         </ModalDialog>
       </If>
     </HostProvider>
   );
 
-  if (options.initial)
-    void resolveNames([options.initial]).catch((reason) => error.set(reasonText(reason)));
+  const initial = untracked(selected);
+  if (initial) void resolveNames([initial]).catch((reason) => error.set(reasonText(reason)));
 
   return {
-    selected,
     title,
     open,
     navigation: navigationView,
@@ -1025,6 +1083,7 @@ function applyHumanReaction(
 }
 
 export function RoomTimeline(props: {
+  directory?: RoomDirectory;
   sessionId: string;
   host: Host;
   visible(): boolean;
@@ -1033,6 +1092,7 @@ export function RoomTimeline(props: {
   inspecting?(): string | null;
   roomMenuItems?(extra?: JSX.Element): JSX.Element;
   workspacePath?(): string | undefined;
+  activeStageContext?(): StageActiveContext | null;
   name(id: string): string;
   resolveNames(ids: string[]): Promise<void>;
   rememberParticipants?(items: readonly AgentRoomMember[]): void;
@@ -1041,9 +1101,14 @@ export function RoomTimeline(props: {
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   attach(handle: RoomComposerHandle | null): void;
 }) {
+  const openAgent = (id: string) => {
+    const remote = qualifiedRoomSession(id);
+    if (remote) void props.directory?.openAgent(remote.rootId, remote.sessionId);
+    else props.openAgent(id);
+  };
   const openLink = async (target: string, restoreFocus: () => boolean) => {
-    const sessionId = sessionIdFromLink(target);
-    if (sessionId) props.openAgent(sessionId);
+    const sessionId = qualifiedRoomSession(target) ? target : sessionIdFromLink(target);
+    if (sessionId) openAgent(sessionId);
     else await props.openLink(target, restoreFocus);
   };
 
@@ -1075,7 +1140,7 @@ export function RoomTimeline(props: {
   const fade = createAnimatedValue(motionEnabled() ? 0.92 : 1);
   if (motionEnabled()) {
     void rise.spring(0, ROOM_SPRING.roomSwitch);
-    void fade.timing(1, { duration: 160, easing: Easing.out(Easing.cubic) });
+    void fade.timing(1, { duration: durations.fast, easing: Easing.bezier(...easeOut) });
   }
 
   const liveAddedIds = new Set<string>();
@@ -1117,6 +1182,7 @@ export function RoomTimeline(props: {
       pinnedMessages.set(state.pinned);
     });
     props.rememberParticipants?.(state.members);
+    void props.resolveNames(state.members.filter((member) => member.rootId).map(roomMemberId));
   };
 
   const refreshState = async (): Promise<boolean> => {
@@ -1595,7 +1661,7 @@ export function RoomTimeline(props: {
               pinned={pinnedMessages}
               inspecting={() => props.inspecting?.() ?? null}
               name={props.name}
-              onOpenAgent={props.openAgent}
+              onOpenAgent={openAgent}
               onOpenMembers={() => membersOpen.set(true)}
               onJump={(id) => void focusMessage(id)}
               onUnpin={(id) => togglePin(id, false)}
@@ -1637,7 +1703,6 @@ export function RoomTimeline(props: {
                 disabled={loadingEarlier()}
                 onPress={() => void earlier()}
                 style={{ ...controlStyle(), alignSelf: 'center', marginBottom: 12 }}
-                hoverStyle={{ backgroundColor: C.surface }}
               >
                 <Text style={{ ...captionTextStyle, color: C.secondary }}>
                   {tr('Earlier messages')}
@@ -1654,7 +1719,7 @@ export function RoomTimeline(props: {
             <If when={ready() && messages().length === 0}>
               <RoomEmptySeating
                 members={members}
-                onOpenAgent={props.openAgent}
+                onOpenAgent={openAgent}
                 onOpenMembers={() => membersOpen.set(true)}
               />
             </If>
@@ -1703,7 +1768,7 @@ export function RoomTimeline(props: {
                     onSaveEdit={() => void saveEdit()}
                     onCancelEdit={() => editingMessageId.set(null)}
                     onDelete={deleteMessage}
-                    onOpenAgent={props.openAgent}
+                    onOpenAgent={openAgent}
                     onOpenLink={openLink}
                     onPreviewImage={(image) => viewer.set(image)}
                     onUserScroll={() => {}}
@@ -1718,7 +1783,6 @@ export function RoomTimeline(props: {
                 disabled={loadingNewer()}
                 onPress={() => void newer()}
                 style={{ ...controlStyle(), alignSelf: 'center', marginTop: 12 }}
-                hoverStyle={{ backgroundColor: C.surface }}
               >
                 <Text style={{ ...captionTextStyle, color: C.secondary }}>
                   {tr('Newer messages')}
@@ -1726,7 +1790,7 @@ export function RoomTimeline(props: {
               </Button>
             </If>
 
-            <RoomWorkingFooter members={members} onOpenAgent={props.openAgent} />
+            <RoomWorkingFooter members={members} onOpenAgent={openAgent} />
           </View>
         </Scroll>
 
@@ -1742,7 +1806,7 @@ export function RoomTimeline(props: {
               minWidth: 34,
               height: 34,
               paddingHorizontal: unseenCount() > 0 ? 10 : 0,
-              borderRadius: 17,
+              borderRadius: radius(PILL),
               backgroundColor: C.floating,
               borderWidth: lineWidth(),
               borderColor: C.line,
@@ -1751,12 +1815,19 @@ export function RoomTimeline(props: {
               justifyContent: 'center',
               gap: 4,
             }}
-            hoverStyle={{ backgroundColor: C.raised }}
-            focusStyle={controlFocusStyle()}
+            surface="filled"
+            fill={C.floating}
+            focusStyle={quietFocusStyle()}
           >
             <Icon name="latest" size={14} color={unseenCount() > 0 ? C.accentText : C.secondary} />
             <If when={unseenCount() > 0}>
-              <Text style={{ fontSize: 11.5, fontWeight: '600', color: C.accentText }}>
+              <Text
+                style={{
+                  fontSize: fontSizes.small,
+                  fontWeight: fontWeights.medium,
+                  color: C.accentText,
+                }}
+              >
                 {String(unseenCount())}
               </Text>
             </If>
@@ -1766,6 +1837,8 @@ export function RoomTimeline(props: {
 
       <RoomComposer
         sessionId={props.sessionId}
+        workspacePath={props.workspacePath}
+        activeStageContext={props.activeStageContext}
         members={members}
         waitingMembers={waitingMembers}
         streamError={error}
@@ -1781,7 +1854,7 @@ export function RoomTimeline(props: {
         resolveNames={props.resolveNames}
         message={(id) => map().get(id)}
         searchSessions={props.searchSessions}
-        openAgent={props.openAgent}
+        openAgent={openAgent}
         posted={async () => {
           await refresh();
         }}
@@ -1797,9 +1870,11 @@ export function RoomTimeline(props: {
           sessionId={props.sessionId}
           workspacePath={props.workspacePath?.()}
           host={props.host}
+          directory={props.directory}
+          name={props.name}
           members={members}
           searchSessions={props.searchSessions}
-          onOpenAgent={props.openAgent}
+          onOpenAgent={openAgent}
           onChanged={async () => {
             await refreshState();
           }}
@@ -1811,7 +1886,7 @@ export function RoomTimeline(props: {
         <ModalDialog size="form" onCancel={() => editingTopic.set(false)}>
           <DialogHeader title={tr('Edit room topic')} />
           <Input
-            autoFocus
+            autoFocus={!isTouchIdiom()}
             accessibilityLabel={tr('Room topic')}
             placeholder={tr('Room topic (optional)')}
             value={topicDraft()}
@@ -1821,25 +1896,20 @@ export function RoomTimeline(props: {
               ...inputTextStyle,
               color: C.text,
               backgroundColor: C.raised,
-              borderRadius: radius(8),
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              borderRadius: inputBorderRadius(),
               padding: 10,
             }}
+            focusStyle={{ borderColor: C.accent }}
           />
           <DialogFooter>
-            <Button
-              accessibilityLabel={tr('Cancel')}
+            <ActionButton
+              label={tr('Cancel')}
+              tone="quiet"
               onPress={() => editingTopic.set(false)}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.secondary }}>{tr('Cancel')}</Text>
-            </Button>
-            <Button
-              accessibilityLabel={tr('Save')}
-              onPress={() => void saveTopic()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.accentText }}>{tr('Save')}</Text>
-            </Button>
+            />
+            <ActionButton label={tr('Save')} tone="primary" onPress={() => void saveTopic()} />
           </DialogFooter>
         </ModalDialog>
       </If>

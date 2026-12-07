@@ -484,7 +484,6 @@ impl NativeSurface for TerminalSurface {
             Default::default(),
             0,
         );
-        crate::input::cancel_keyboard_press(self.view.surface());
     }
     fn paste(&self, event: nsh_core::PasteEvent) -> bool {
         if !self.paused.get()

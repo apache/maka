@@ -250,7 +250,7 @@ fn sent_by(requester: &StopRequester, source: &RootSourceMessage) -> bool {
         (
             StopRequester::Session { session_id },
             Some(
-                MessageOrigin::Session { execution }
+                MessageOrigin::Session { execution, .. }
                 | MessageOrigin::Room {
                     author: RoomAuthor::Session { execution },
                     ..
@@ -878,7 +878,7 @@ fn project_with_encoding(
                         use maka_agent_facts::message::MessageOrigin;
                         let valid_source = match &source.message.origin {
                             Some(MessageOrigin::SessionCompletion { .. }) => true,
-                            Some(MessageOrigin::Session { execution }) => {
+                            Some(MessageOrigin::Session { execution, .. }) => {
                                 execution.run_id == *caller
                                     && execution.session_id == original.session_id
                                     && execution.turn_id == original.turn_id
@@ -921,7 +921,8 @@ fn project_with_encoding(
                         ));
                     }
                     crate::artifacts::pin_request_with_encoding(c, request, &after, encoded)?;
-                    if old.request.message_id != request.message_id
+                    if old.request.enqueue_memory_epoch != request.enqueue_memory_epoch
+                        || old.request.message_id != request.message_id
                         || old.request.spec.owner != request.spec.owner
                         || old.request.spec.turn_id != request.spec.turn_id
                         || before.message.origin != after.message.origin

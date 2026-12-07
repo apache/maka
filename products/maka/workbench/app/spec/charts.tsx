@@ -31,7 +31,16 @@ import {
   type Curve,
 } from 'nsh/base/plot';
 import { tr } from '../locale';
-import { C, captionTextStyle, lineWidth, radius, secondaryTextStyle } from '../ui';
+import {
+  C,
+  captionTextStyle,
+  chartColors,
+  lineWidth,
+  secondaryTextStyle,
+  sheetStyle,
+  fontSizes,
+  fontWeights,
+} from '../ui';
 import type { SpecElementRenderContext } from './runtime.tsx';
 
 type SeriesItem = {
@@ -39,10 +48,6 @@ type SeriesItem = {
   label: string;
   color: string;
 };
-
-function chartPalette(): string[] {
-  return [C.accent, C.success, C.warning, C.danger, C.accentHover, C.secondary];
-}
 
 function resolveSemanticColor(raw: unknown, fallback: string): string {
   if (typeof raw !== 'string' || !raw) return fallback;
@@ -75,7 +80,7 @@ function str(raw: unknown, fallback = ''): string {
 }
 
 function parseSeries(raw: unknown): SeriesItem[] {
-  const palette = chartPalette();
+  const palette = chartColors();
   if (!Array.isArray(raw)) return [];
   const out: SeriesItem[] = [];
   for (let i = 0; i < raw.length; i++) {
@@ -145,14 +150,18 @@ function ChartFrame(props: {
         width: '100%',
         gap: 8,
         padding: platform.idiom === 'terminal' ? 8 : 12,
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: platform.idiom === 'terminal' ? 0 : radius(10),
+        ...(platform.idiom === 'terminal'
+          ? {
+              backgroundColor: C.card,
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              borderRadius: 0,
+            }
+          : sheetStyle(10)),
       }}
     >
       <If when={props.title()}>
-        <Text style={{ ...secondaryTextStyle, fontWeight: '600', color: C.text }}>
+        <Text style={{ ...secondaryTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
           {props.title()}
         </Text>
       </If>
@@ -255,7 +264,12 @@ export function renderLineChart(ctx: SpecElementRenderContext): JSX.Element {
           <PlotAxis
             placement="left"
             ticks={4}
-            labelStyle={{ ...captionTextStyle, fontSize: 11, color: C.muted, paddingRight: 6 }}
+            labelStyle={{
+              ...captionTextStyle,
+              fontSize: fontSizes.caption,
+              color: C.muted,
+              paddingRight: 6,
+            }}
           />
           <PlotAxis
             placement="bottom"
@@ -264,7 +278,12 @@ export function renderLineChart(ctx: SpecElementRenderContext): JSX.Element {
               const row = rows()[Math.round(val)];
               return row ? String(row[xKey()] ?? '') : '';
             }}
-            labelStyle={{ ...captionTextStyle, fontSize: 11, color: C.muted, paddingTop: 6 }}
+            labelStyle={{
+              ...captionTextStyle,
+              fontSize: fontSizes.caption,
+              color: C.muted,
+              paddingTop: 6,
+            }}
           />
           <Each of={series()} key={(s) => s.key}>
             {(s) => (
@@ -332,7 +351,12 @@ export function renderAreaChart(ctx: SpecElementRenderContext): JSX.Element {
           <PlotAxis
             placement="left"
             ticks={4}
-            labelStyle={{ ...captionTextStyle, fontSize: 11, color: C.muted, paddingRight: 6 }}
+            labelStyle={{
+              ...captionTextStyle,
+              fontSize: fontSizes.caption,
+              color: C.muted,
+              paddingRight: 6,
+            }}
           />
           <PlotAxis
             placement="bottom"
@@ -341,7 +365,12 @@ export function renderAreaChart(ctx: SpecElementRenderContext): JSX.Element {
               const row = rows()[Math.round(val)];
               return row ? String(row[xKey()] ?? '') : '';
             }}
-            labelStyle={{ ...captionTextStyle, fontSize: 11, color: C.muted, paddingTop: 6 }}
+            labelStyle={{
+              ...captionTextStyle,
+              fontSize: fontSizes.caption,
+              color: C.muted,
+              paddingTop: 6,
+            }}
           />
           <Each of={series()} key={(s) => s.key}>
             {(s) => {
@@ -413,7 +442,12 @@ export function renderBarChart(ctx: SpecElementRenderContext): JSX.Element {
           <PlotAxis
             placement="left"
             ticks={4}
-            labelStyle={{ ...captionTextStyle, fontSize: 11, color: C.muted, paddingRight: 6 }}
+            labelStyle={{
+              ...captionTextStyle,
+              fontSize: fontSizes.caption,
+              color: C.muted,
+              paddingRight: 6,
+            }}
           />
           <PlotAxis
             placement="bottom"
@@ -422,7 +456,12 @@ export function renderBarChart(ctx: SpecElementRenderContext): JSX.Element {
               const row = rows()[Math.round(val)];
               return row ? String(row[xKey()] ?? '') : '';
             }}
-            labelStyle={{ ...captionTextStyle, fontSize: 11, color: C.muted, paddingTop: 6 }}
+            labelStyle={{
+              ...captionTextStyle,
+              fontSize: fontSizes.caption,
+              color: C.muted,
+              paddingTop: 6,
+            }}
           />
           <Each of={series()} key={(s) => s.key}>
             {(s) => (
@@ -437,7 +476,7 @@ export function renderBarChart(ctx: SpecElementRenderContext): JSX.Element {
                 }
                 labelStyle={{
                   ...captionTextStyle,
-                  fontSize: 11,
+                  fontSize: fontSizes.caption,
                   color: C.secondary,
                   paddingBottom: 2,
                 }}
@@ -454,7 +493,7 @@ export function renderBarChart(ctx: SpecElementRenderContext): JSX.Element {
 export function renderPieChart(ctx: SpecElementRenderContext): JSX.Element {
   const p = ctx.props;
   const slices = () => {
-    const palette = chartPalette();
+    const palette = chartColors();
     const raw = parseRows(p().data);
     return raw
       .map((row, idx) => ({
@@ -576,12 +615,22 @@ export function renderScatterChart(ctx: SpecElementRenderContext): JSX.Element {
           <PlotAxis
             placement="left"
             ticks={4}
-            labelStyle={{ ...captionTextStyle, fontSize: 11, color: C.muted, paddingRight: 6 }}
+            labelStyle={{
+              ...captionTextStyle,
+              fontSize: fontSizes.caption,
+              color: C.muted,
+              paddingRight: 6,
+            }}
           />
           <PlotAxis
             placement="bottom"
             ticks={5}
-            labelStyle={{ ...captionTextStyle, fontSize: 11, color: C.muted, paddingTop: 6 }}
+            labelStyle={{
+              ...captionTextStyle,
+              fontSize: fontSizes.caption,
+              color: C.muted,
+              paddingTop: 6,
+            }}
           />
           <Dot
             r={sizeKey() ? (row: Record<string, unknown>) => Number(row[sizeKey()] ?? 4) : 4.5}
@@ -632,11 +681,21 @@ export function renderHeatmap(ctx: SpecElementRenderContext): JSX.Element {
         >
           <PlotAxis
             placement="left"
-            labelStyle={{ ...captionTextStyle, fontSize: 11, color: C.muted, paddingRight: 6 }}
+            labelStyle={{
+              ...captionTextStyle,
+              fontSize: fontSizes.caption,
+              color: C.muted,
+              paddingRight: 6,
+            }}
           />
           <PlotAxis
             placement="bottom"
-            labelStyle={{ ...captionTextStyle, fontSize: 11, color: C.muted, paddingTop: 6 }}
+            labelStyle={{
+              ...captionTextStyle,
+              fontSize: fontSizes.caption,
+              color: C.muted,
+              paddingTop: 6,
+            }}
           />
           <Cell
             x="x"
@@ -644,7 +703,7 @@ export function renderHeatmap(ctx: SpecElementRenderContext): JSX.Element {
             value="value"
             cornerRadii={3}
             label={(d: { x: string; y: string; value: number }) => String(d.value)}
-            labelStyle={{ ...captionTextStyle, fontSize: 11, color: C.text }}
+            labelStyle={{ ...captionTextStyle, fontSize: fontSizes.caption, color: C.text }}
           />
         </Plot>
       </View>

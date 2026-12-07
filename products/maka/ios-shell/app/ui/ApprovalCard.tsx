@@ -19,12 +19,13 @@
 
 import { cleanup, reduceMotion, signal, Text, View, token } from 'nsh';
 import { spacing, type } from '../theme/tokens';
-import { Button } from 'nsh/base';
 import { tr } from '../locale';
 import { hapticImpact } from '../state/preferences';
 import { Icon } from './Icon';
 import { GroupDivider } from './InsetGroup';
 import { StatusDot } from './StatusDot';
+
+import { Button } from './Button';
 
 export function ApprovalButton(props: {
   title: string;
@@ -239,6 +240,7 @@ export function ApprovalCard(props: {
         <View
           role={props.onPress ? 'button' : undefined}
           onPress={props.onPress}
+          class={props.onPress ? 'active:bg-row-pressed' : undefined}
           style={{ gap: 6 }}
         >
           <View

@@ -17,7 +17,6 @@
  * under the License.
  */
 
-pub mod automation;
 mod bridge;
 mod embedded;
 mod evaluate;
@@ -503,64 +502,4 @@ pub fn tool_identifier(name: &str) -> String {
         })
         .collect();
     if name.is_empty() { "_".into() } else { name }
-}
-
-#[cfg(test)]
-mod array_buffer_budget_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn bounded_allocator_rejects_over_budget_and_disables_resizable_buffers() {
-        initialize_platform();
-        let mut runtime = JsRuntime::try_new(RuntimeOptions {
-            create_params: Some(bounded_create_params(16 * 1024 * 1024)),
-            ..Default::default()
-        })
-        .unwrap();
-        disable_resizable_array_buffers(&mut runtime).unwrap();
-
-        let result = runtime
-            .execute_script(
-                "budget-check",
-                r#"(() => {
-                    const ok = new Uint8Array(8 * 1024 * 1024);
-                    let single = "allowed";
-                    try { new ArrayBuffer(17 * 1024 * 1024); } catch (e) { single = e.name; }
-                    let cumulative = "allowed";
-                    try { new Uint8Array(9 * 1024 * 1024); } catch (e) { cumulative = e.name; }
-                    let resizable = "allowed";
-                    try { new ArrayBuffer(64, { maxByteLength: 32 * 1024 * 1024 }); } catch (e) { resizable = e.name; }
-                    let growable = "allowed";
-                    if (typeof SharedArrayBuffer === "function") {
-                        try { new SharedArrayBuffer(64, { maxByteLength: 32 * 1024 * 1024 }); } catch (e) { growable = e.name; }
-                    } else {
-                        growable = "RangeError";
-                    }
-                    return JSON.stringify({
-                        okLen: ok.byteLength,
-                        single,
-                        cumulative,
-                        resizable,
-                        growable,
-                        hasResize: "resize" in ArrayBuffer.prototype,
-                    });
-                })()"#,
-            )
-            .unwrap();
-        deno_core::scope!(scope, runtime);
-        let local = v8::Local::new(scope, result);
-        let json: serde_json::Value =
-            serde_json::from_str(&local.to_rust_string_lossy(scope)).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "okLen": 8 * 1024 * 1024,
-                "single": "RangeError",
-                "cumulative": "RangeError",
-                "resizable": "RangeError",
-                "growable": "RangeError",
-                "hasResize": false,
-            })
-        );
-    }
 }

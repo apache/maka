@@ -53,16 +53,20 @@ import {
   View,
   type JSX,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import { tr } from '../locale';
 import { DialogFooter, DialogHeader, ModalDialog } from '../ModalDialog';
 import {
+  Button,
+  actionActiveStyle,
+  actionFocusStyle,
+  actionHoverStyle,
   C,
   captionTextStyle,
   controlFocusStyle,
   controlHoverStyle,
   controlStyle,
   lineWidth,
+  fontWeights,
 } from '../ui';
 import type { SpecSession } from './session.ts';
 
@@ -542,7 +546,6 @@ export function SpecRenderer(props: {
                 accessibilityLabel={pendingConfirm()!.resolved.confirm!.cancelLabel ?? tr('Cancel')}
                 onPress={() => pendingConfirm.set(null)}
                 style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
-                hoverStyle={controlHoverStyle()}
                 focusStyle={controlFocusStyle()}
               >
                 <Text style={{ ...captionTextStyle, color: C.text }}>
@@ -561,10 +564,23 @@ export function SpecRenderer(props: {
                 style={{
                   ...controlStyle(),
                   backgroundColor:
-                    pendingConfirm()!.resolved.confirm!.variant === 'danger' ? C.danger : C.accent,
+                    pendingConfirm()!.resolved.confirm!.variant === 'danger' ? C.danger : C.action,
                 }}
-                hoverStyle={{ opacity: 0.9 }}
-                focusStyle={controlFocusStyle()}
+                hoverStyle={
+                  pendingConfirm()!.resolved.confirm!.variant === 'danger'
+                    ? { opacity: 0.9 }
+                    : actionHoverStyle()
+                }
+                activeStyle={
+                  pendingConfirm()!.resolved.confirm!.variant === 'danger'
+                    ? { opacity: 0.8 }
+                    : actionActiveStyle()
+                }
+                focusStyle={
+                  pendingConfirm()!.resolved.confirm!.variant === 'danger'
+                    ? controlFocusStyle()
+                    : actionFocusStyle()
+                }
               >
                 <Text
                   style={{
@@ -572,8 +588,8 @@ export function SpecRenderer(props: {
                     color:
                       pendingConfirm()!.resolved.confirm!.variant === 'danger'
                         ? C.background
-                        : C.onAccent,
-                    fontWeight: '600',
+                        : C.onAction,
+                    fontWeight: fontWeights.medium,
                   }}
                 >
                   {pendingConfirm()!.resolved.confirm!.confirmLabel ?? tr('Confirm')}

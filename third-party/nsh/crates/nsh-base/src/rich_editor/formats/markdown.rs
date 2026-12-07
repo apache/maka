@@ -186,15 +186,16 @@ impl DocFormat for MarkdownFormat {
     type Error = FormatError;
 
     fn parse(&self, schema: &Schema, input: &str) -> Result<Node, FormatError> {
-        let root = markdown::to_mdast(input, &markdown::ParseOptions::gfm())
-            .map(Mdast)
-            .map_err(|e| FormatError::Markdown(e.to_string()))?;
+        let roots = read_mdast(input)?;
         let reader = Reader {
             schema,
             names: &self.names,
             depth: Cell::new(0),
         };
-        let mut blocks = reader.blocks(root.children().map(Vec::as_slice).unwrap_or(&[]))?;
+        let mut blocks = Vec::new();
+        for root in &roots {
+            blocks.extend(reader.blocks(root.children().map(Vec::as_slice).unwrap_or(&[]))?);
+        }
         if blocks.is_empty() {
             blocks.push(reader.node(&self.names.paragraph, Attrs::new(), Vec::new())?);
         }
@@ -221,6 +222,185 @@ impl DocFormat for MarkdownFormat {
         // collapses, so no schema is lossless.
         let _ = schema;
         false
+    }
+}
+
+/// How much Markdown one `markdown-rs` parse reads at most, when the text
+/// can be split there: a parse takes time that grows faster than its input
+/// (#3949), so a long text is read in parts of about this size.
+const PART: usize = 16 * 1024;
+
+/// The mdast of `input`, as roots of consecutive parts.
+///
+/// A long text is split before lines that start a top-level block whatever
+/// came before ([`part_ends`]), and each part is parsed alone. Link and
+/// footnote definitions apply to the whole text, so a text whose parts
+/// define any is parsed again as a whole.
+fn read_mdast(input: &str) -> Result<Vec<Mdast>, FormatError> {
+    let parse = |text: &str| {
+        markdown::to_mdast(text, &markdown::ParseOptions::gfm())
+            .map(Mdast)
+            .map_err(|e| FormatError::Markdown(e.to_string()))
+    };
+    let ends = part_ends(input, PART);
+    if ends.len() > 1 {
+        let mut start = 0;
+        let mut roots = Vec::with_capacity(ends.len());
+        for end in ends {
+            roots.push(parse(&input[start..end])?);
+            start = end;
+        }
+        if !roots.iter().any(|root| defines(root)) {
+            return Ok(roots);
+        }
+    }
+    Ok(vec![parse(input)?])
+}
+
+/// Whether `node` holds a link's or a footnote's definition.
+fn defines(node: &mdast::Node) -> bool {
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if matches!(
+            node,
+            mdast::Node::Definition(_) | mdast::Node::FootnoteDefinition(_)
+        ) {
+            return true;
+        }
+        if let Some(children) = node.children() {
+            stack.extend(children);
+        }
+    }
+    false
+}
+
+/// Where `text` can be split into parts of at least `size` bytes, the
+/// last part's end included: before a line that follows a blank line,
+/// starts at its first column and can only start a new top-level block.
+///
+/// A line at the first column after a blank line ends every open block
+/// (quotes, items, indented code, paragraphs), except fenced code and the
+/// HTML blocks a blank line does not end (comments, `<pre>`, ...), which
+/// are followed here, and a list, which a next item continues: lines that
+/// may be an item (`-`, `*`, `+`, a digit) are never split before.
+fn part_ends(text: &str, size: usize) -> Vec<usize> {
+    let mut ends = Vec::new();
+    if text.len() <= size {
+        ends.push(text.len());
+        return ends;
+    }
+    // The fence of the code being read (character, length), or the text
+    // ending the HTML block being read.
+    let mut fence: Option<(u8, usize)> = None;
+    let mut html: Option<&str> = None;
+    let mut blank_before = false;
+    let mut start = 0;
+    let mut at = 0;
+    while at < text.len() {
+        let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+        let line = &text[at..end];
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        let rest = &line[indent..];
+        if let Some(close) = html {
+            if line.to_ascii_lowercase().contains(close) {
+                html = None;
+            }
+        } else if let Some((c, n)) = fence {
+            let run = rest.bytes().take_while(|&b| b == c).count();
+            if indent < 4 && run >= n && rest[run..].trim().is_empty() {
+                fence = None;
+            }
+        } else {
+            if blank_before
+                && at - start >= size
+                && indent == 0
+                && rest
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| !matches!(b, b' ' | b'\t' | b'-' | b'*' | b'+' | b'0'..=b'9'))
+            {
+                ends.push(at);
+                start = at;
+            }
+            if indent < 4 {
+                // Fenced code or an HTML block a blank line does not end,
+                // in any container: a split inside one is never made.
+                let mut inner = rest;
+                loop {
+                    let t = inner.trim_start_matches([' ', '\t']);
+                    if let Some(q) = t.strip_prefix('>') {
+                        inner = q;
+                    } else if let Some(m) = item_body(t) {
+                        inner = m;
+                    } else {
+                        inner = t;
+                        break;
+                    }
+                }
+                let bytes = inner.as_bytes();
+                match bytes.first() {
+                    Some(&c @ (b'`' | b'~')) => {
+                        let n = bytes.iter().take_while(|&&b| b == c).count();
+                        if n >= 3 && (c == b'~' || !inner[n..].contains('`')) {
+                            fence = Some((c, n));
+                        }
+                    }
+                    Some(b'<') => {
+                        let lower = inner.to_ascii_lowercase();
+                        html = html_end(&lower).filter(|close| !lower[1..].contains(close));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        blank_before = line.trim().is_empty();
+        at = end + 1;
+    }
+    ends.push(text.len());
+    ends
+}
+
+/// `line` after the marker of a list item it starts with, if any.
+fn item_body(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    let marker = match bytes.get(digits)? {
+        b'-' | b'*' | b'+' if digits == 0 => 1,
+        b'.' | b')' if (1..=9).contains(&digits) => digits + 1,
+        _ => return None,
+    };
+    matches!(bytes.get(marker), Some(b' ' | b'\t')).then(|| &line[marker + 1..])
+}
+
+/// The text that ends an HTML block a blank line does not end, starting
+/// `line` (lower case), CommonMark's kinds 1 to 5.
+fn html_end(line: &str) -> Option<&'static str> {
+    for tag in ["script", "pre", "style", "textarea"] {
+        if let Some(after) = line[1..].strip_prefix(tag)
+            && after
+                .chars()
+                .next()
+                .is_none_or(|c| c == '>' || c.is_whitespace())
+        {
+            return Some(match tag {
+                "script" => "</script>",
+                "pre" => "</pre>",
+                "style" => "</style>",
+                _ => "</textarea>",
+            });
+        }
+    }
+    if line.starts_with("<!--") {
+        Some("-->")
+    } else if line.starts_with("<?") {
+        Some("?>")
+    } else if line.starts_with("<![cdata[") {
+        Some("]]>")
+    } else if line[1..].starts_with('!') && line[2..].starts_with(|c: char| c.is_ascii_alphabetic())
+    {
+        Some(">")
+    } else {
+        None
     }
 }
 
@@ -1242,5 +1422,98 @@ mod tests {
         let schema = starter::schema();
         let doc = MarkdownFormat::default().parse(&schema, "").unwrap();
         assert_eq!(doc.child_count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+    use crate::rich_editor::extensions::starter;
+
+    fn whole(md: &str) -> Node {
+        let schema = starter::schema();
+        let root = Mdast(markdown::to_mdast(md, &markdown::ParseOptions::gfm()).unwrap());
+        let reader = Reader {
+            schema: &schema,
+            names: &MarkdownNames::default(),
+            depth: Cell::new(0),
+        };
+        let blocks = reader.blocks(root.children().unwrap()).unwrap();
+        schema
+            .node("doc", None, Fragment::from(blocks), Vec::new())
+            .unwrap()
+    }
+
+    fn sections(n: usize) -> String {
+        let mut s = String::from("# Long\n\n");
+        for i in 0..n {
+            s += &format!(
+                "## Section {i}\n\nalpha **bold** and `code` text.\n\n- a\n- b\n\n- loose\n\n\
+                 ```rust\nlet x = {i};\n\nlet y = 2;\n```\n\n> quote {i}\n\nlazy\n\n\
+                 <!-- note\n\nstill a comment -->\n\n1. one\n\n2. two\n\n    indented\n\n\
+                 | a | b |\n| - | - |\n| 1 | 2 |\n\n~~~\n```\n\nx\n~~~\n\n"
+            );
+        }
+        s
+    }
+
+    /// A long text read in parts reads as it does whole.
+    #[test]
+    fn parts_read_as_the_whole() {
+        let md = sections(400);
+        let ends = part_ends(&md, PART);
+        assert!(ends.len() > 4, "{} parts", ends.len());
+        let schema = starter::schema();
+        let doc = MarkdownFormat::default().parse(&schema, &md).unwrap();
+        assert!(doc.eq(&whole(&md)));
+        // Every split, even a small one, keeps the blocks.
+        for size in [1, 64, 300] {
+            let ends = part_ends(&md, size);
+            let mut start = 0;
+            let mut blocks = Vec::new();
+            for end in ends {
+                let part = whole(&md[start..end]);
+                blocks.extend(part.content().iter().cloned());
+                start = end;
+            }
+            let parted = schema
+                .node("doc", None, Fragment::from(blocks), Vec::new())
+                .unwrap();
+            assert!(parted.eq(&whole(&md)), "size {size}");
+        }
+    }
+
+    /// Definitions apply to the whole text: a text defining any is read
+    /// whole.
+    #[test]
+    fn definitions_read_the_whole_text() {
+        let mut md = String::from("See [docs][d] and a note[^n].\n\n");
+        md += &"filler paragraph text here.\n\n".repeat(2000);
+        md += "[d]: https://nsh.dev\n\n[^n]: The note.\n";
+        let schema = starter::schema();
+        let doc = MarkdownFormat::default().parse(&schema, &md).unwrap();
+        assert!(doc.eq(&whole(&md)));
+    }
+
+    /// Reading grows about linearly with the text (#3949).
+    #[test]
+    #[ignore = "timing: cargo test --release -- --ignored --nocapture"]
+    fn reading_time() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        for n in [1000usize, 4000] {
+            let md = sections(n);
+            let t = std::time::Instant::now();
+            let doc = f.parse(&schema, &md).unwrap();
+            let parted = t.elapsed();
+            let t = std::time::Instant::now();
+            let _ = whole(&md);
+            eprintln!(
+                "{} bytes, {} blocks: parts {parted:?}, whole {:?}",
+                md.len(),
+                doc.child_count(),
+                t.elapsed()
+            );
+        }
     }
 }

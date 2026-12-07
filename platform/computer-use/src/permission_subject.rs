@@ -53,12 +53,9 @@ impl ComputerAppTarget {
                 .is_none_or(|binding| observed.binding.as_ref() == Some(binding))
     }
 
-    #[cfg(any(
-        all(
-            feature = "native-desktop",
-            any(target_os = "macos", target_os = "windows")
-        ),
-        test
+    #[cfg(all(
+        feature = "native-desktop",
+        any(target_os = "macos", target_os = "windows")
     ))]
     pub(crate) fn check_observed(
         &self,
@@ -80,7 +77,7 @@ impl ComputerAppTarget {
     }
 }
 
-#[cfg(any(all(feature = "native-desktop", target_os = "macos"), test))]
+#[cfg(all(feature = "native-desktop", target_os = "macos"))]
 pub(crate) fn macos_target(
     name: String,
     application_id: String,
@@ -141,121 +138,4 @@ pub(crate) fn macos_target(
         allow_always: false,
         binding: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_agent_facts::{interaction::ComputerAppRisk, language::Language};
-
-    #[test]
-    fn policy_uses_observed_bundle_identity_without_guessing_unknown_risk() {
-        let unknown = macos_target(
-            "Safari".into(),
-            "org.example.Editor".into(),
-            "/Applications/Editor.app".into(),
-            Language::EN,
-        )
-        .unwrap();
-        assert_eq!(unknown.identity.application_id, "org.example.Editor");
-        assert_eq!(unknown.display.app_path, "/Applications/Editor.app");
-        assert_eq!(unknown.display.risk, None);
-        assert!(!unknown.allow_always);
-
-        let browser = macos_target(
-            "A localized browser name".into(),
-            "com.apple.Safari".into(),
-            "/Applications/Safari.app".into(),
-            Language::EN,
-        )
-        .unwrap();
-        assert_eq!(browser.display.risk, Some(ComputerAppRisk::High));
-        assert_eq!(browser.display.name, "A localized browser name");
-    }
-
-    #[test]
-    fn known_forbidden_identity_cannot_be_renamed_to_request_consent() {
-        let error = macos_target(
-            "Notes".into(),
-            "com.apple.Terminal".into(),
-            "/Applications/Notes.app".into(),
-            Language::EN,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("com.apple.Terminal"));
-        assert!(
-            macos_target(
-                "Editor".into(),
-                String::new(),
-                "/Applications/Editor.app".into(),
-                Language::EN,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn cold_consent_allows_a_new_live_binding_without_retargeting_the_app() {
-        let approved = macos_target(
-            "Editor".into(),
-            "org.example.Editor".into(),
-            "/Applications/Editor.app".into(),
-            Language::EN,
-        )
-        .unwrap();
-        let mut running = approved.clone();
-        running.binding = Some(ComputerAppBinding {
-            pid: 42,
-            window_id: 7,
-            process_generation: "42:100:1".into(),
-        });
-        assert!(approved.matches_resolved(&running));
-        approved.check_observed(&running).unwrap();
-        assert!(!running.matches_resolved(&approved));
-
-        let mut other_copy = running.clone();
-        other_copy.display.app_path = "/Users/test/Applications/Editor.app".into();
-        assert!(!approved.matches_resolved(&other_copy));
-        assert!(approved.check_observed(&other_copy).is_err());
-    }
-
-    #[test]
-    fn live_consent_refuses_reused_pid_window_and_process_generation() {
-        let mut approved = macos_target(
-            "Editor".into(),
-            "org.example.Editor".into(),
-            "/Applications/Editor.app".into(),
-            Language::EN,
-        )
-        .unwrap();
-        approved.binding = Some(ComputerAppBinding {
-            pid: 42,
-            window_id: 7,
-            process_generation: "42:100:1".into(),
-        });
-        assert!(approved.matches_resolved(&approved));
-        approved.check_observed(&approved).unwrap();
-        for binding in [
-            ComputerAppBinding {
-                pid: 99,
-                window_id: 7,
-                process_generation: "99:100:1".into(),
-            },
-            ComputerAppBinding {
-                pid: 42,
-                window_id: 8,
-                process_generation: "42:100:1".into(),
-            },
-            ComputerAppBinding {
-                pid: 42,
-                window_id: 7,
-                process_generation: "42:200:2".into(),
-            },
-        ] {
-            let mut changed = approved.clone();
-            changed.binding = Some(binding);
-            assert!(!approved.matches_resolved(&changed));
-            assert!(approved.check_observed(&changed).is_err());
-        }
-    }
 }

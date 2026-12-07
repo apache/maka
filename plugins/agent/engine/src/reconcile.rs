@@ -35,7 +35,7 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod invariants;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum WorkKey {
@@ -493,7 +493,7 @@ fn outcome(tool: &maka_agent_state::fold::Tool) -> Option<AcceptedResult> {
     }
 }
 impl Live {
-    fn tool_busy(&self, key: &ToolKey) -> bool {
+    pub(crate) fn tool_busy(&self, key: &ToolKey) -> bool {
         self.work.contains(&WorkKey::Tool(key.clone()))
             || self.work.contains(&WorkKey::Dispatch(key.clone()))
     }
@@ -886,6 +886,74 @@ pub(crate) fn next(
     action
 }
 
+fn fence_state(view: &RunView, now: UnixMillis, complete_at_budget: bool) -> (bool, bool, bool) {
+    let deadline = view.spec.budget.deadline.is_some_and(|at| now >= at);
+    let exhausted = budget_exhausted(view);
+    let finish = view.finish_requested() || complete_at_budget;
+    let interrupted_fence =
+        view.stopped || view.cancelled_by_risk || deadline || (exhausted && !complete_at_budget);
+    let fenced = interrupted_fence || finish;
+    (finish, interrupted_fence, fenced)
+}
+
+/// Additional plain tool acceptances eligible to batch behind `first` in the
+/// same `Action::Accept` publish. Restricted to the normal non-recovery,
+/// non-fenced path, and stops (`break`) at the first following unaccepted tool
+/// in `view.tools` order that is unsettled or needs a different action so
+/// acceptances never reorder past `Observe`, `Block`, `CellRecovered`, or
+/// other pending work.
+pub(crate) fn batch_accept_siblings(
+    view: &RunView,
+    live: &Live,
+    now: UnixMillis,
+    complete_at_budget: bool,
+    first: &ToolKey,
+    first_outcome: &AcceptedResult,
+) -> Vec<(ToolKey, AcceptedResult)> {
+    if !matches!(
+        first_outcome,
+        AcceptedResult::Succeeded | AcceptedResult::Failed | AcceptedResult::Rejected
+    ) || view.recovery_failure().is_some()
+        || view.terminal.is_some()
+        || matches!(view.spec.backend, BackendSpec::Historical {})
+    {
+        return Vec::new();
+    }
+    let (_, _, fenced) = fence_state(view, now, complete_at_budget);
+    if fenced {
+        return Vec::new();
+    }
+    let first_id = maka_agent_state::fold::tool_key(first);
+    let mut after_first = false;
+    let mut siblings = Vec::new();
+    for (k, tool) in &view.tools {
+        if !after_first {
+            if k == &first_id {
+                after_first = true;
+            }
+            continue;
+        }
+        if tool.accepted.is_some() {
+            continue;
+        }
+        if live.tool_busy(&tool.key)
+            || tool.outcome_unknown_accepted()
+            || view.provider_outcome_unknown(tool)
+            || recovered_cell(view, tool).is_some()
+        {
+            break;
+        }
+        let Some(next_outcome) = outcome(tool) else {
+            break;
+        };
+        if matches!(next_outcome, AcceptedResult::CellRecovered { .. }) {
+            break;
+        }
+        siblings.push((tool.key.clone(), next_outcome));
+    }
+    siblings
+}
+
 fn next_action(
     view: &RunView,
     live: &Live,
@@ -898,10 +966,7 @@ fn next_action(
     }
     let deadline = view.spec.budget.deadline.is_some_and(|at| now >= at);
     let exhausted = budget_exhausted(view);
-    let finish = view.finish_requested() || complete_at_budget;
-    let interrupted_fence =
-        view.stopped || view.cancelled_by_risk || deadline || (exhausted && !complete_at_budget);
-    let fenced = interrupted_fence || finish;
+    let (finish, interrupted_fence, fenced) = fence_state(view, now, complete_at_budget);
     for (id, pending) in &view.waits {
         if pending.satisfied.is_some() || pending.cancelled.is_some() {
             continue;

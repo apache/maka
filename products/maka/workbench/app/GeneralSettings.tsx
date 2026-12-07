@@ -17,11 +17,15 @@
  * under the License.
  */
 
+import { AppIconSettings } from './AppIconSettings';
+import { appIconLabel } from './appIconCatalog';
+import { appIcons, supportsAppIcon } from './appIcons';
 import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
-import { dictationPreferences as dictation } from './dictationPreferences';
-import { Image, inputAction, platform, signal, Text, View } from 'nsh';
-import { Button, Menu, MenuItem } from 'nsh/base';
+import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
+import { dictationPreferences as dictation, supportsDictation } from './dictationPreferences';
+import { colorScheme, Image, inputAction, platform, signal, Text, View } from 'nsh';
+import { Menu, MenuItem } from 'nsh/base';
 import type {
   LanguagePreference,
   ProfileAvatar as Avatar,
@@ -42,7 +46,9 @@ import { uiScale } from './uiScale';
 import {
   appearance,
   colorThemes,
+  maxFontWeight,
   maxTextSize,
+  minFontWeight,
   minTextSize,
   trayIcons,
   type ChatLineSpacing,
@@ -68,6 +74,7 @@ import {
   SettingsTextArea,
 } from './SettingsPage';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -76,6 +83,7 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   quietFocusStyle,
+  stateLayer,
 } from './ui';
 
 const avatarChoices = [
@@ -98,6 +106,7 @@ export function GeneralSettings(props: { owner: GeneralSettingsOwner; addConnect
             return <GlobalInstructionsEditor owner={owner} request={request} />;
           if (request.kind === 'dictation')
             return <DictationSettings addConnection={props.addConnection} />;
+          if (request.kind === 'appIcon') return <AppIconSettings />;
           if (request.kind === 'theme') return <ThemeEditor />;
           if (request.kind === 'predictions')
             return <PredictionSettings owner={owner} request={request} />;
@@ -119,7 +128,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
   const owner = props.owner;
   const request = props.request;
   const facts = owner.facts;
-  if (platform.os === 'macos' && platform.idiom !== 'terminal')
+  if (supportsDictation())
     void dictation
       .initialize()
       .then(() => (dictation.enabled() ? dictation.refresh() : undefined))
@@ -145,7 +154,10 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
       <SettingsAnchor id="appearance-language">
         <SettingsSection title={tr('Appearance & language')}>
           <If when={appearance.supported}>
-            <AppearanceRows openTheme={inputAction(owner.openTheme, request)} />
+            <AppearanceRows
+              openTheme={inputAction(owner.openAppearance, { request, kind: 'theme' as const })}
+              openAppIcon={inputAction(owner.openAppearance, { request, kind: 'appIcon' as const })}
+            />
           </If>
           {/* A terminal without pixel scaling is sized by its font; a desktop window has neither. */}
           <If when={uiScale.supported || platform.idiom === 'terminal'}>
@@ -185,7 +197,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
       >
         <SettingsAnchor id="conversations">
           <SettingsSection title={tr('Conversations')}>
-            <If when={platform.os === 'macos' && platform.idiom !== 'terminal'}>
+            <If when={supportsDictation()}>
               <SettingsAnchor id="dictation">
                 <SettingsRow
                   label={tr('Dictation')}
@@ -303,6 +315,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
 }
 
 function DictationSettings(props: { addConnection(): void }) {
+  void dictation.initialize();
   if (dictation.enabled()) void dictation.refresh().catch((e) => dictation.error.set(String(e)));
   return (
     <SettingsBody>
@@ -316,6 +329,7 @@ function DictationSettings(props: { addConnection(): void }) {
             onPress={() => void dictation.save('enabled', String(!dictation.enabled()))}
           />
         </SettingsAnchor>
+        <DictationMicrophoneSelect />
       </SettingsSection>
       <If when={dictation.enabled()}>
         <SettingsSection>
@@ -451,7 +465,6 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
                   accessibilityLabel={tr('Change avatar')}
                   disabled={owner.disabled()}
                   style={{ padding: 4, borderRadius: 24 }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
                   focusStyle={quietFocusStyle()}
                 >
                   <ProfileAvatar name={name()} avatar={avatar()} size={40} />
@@ -709,7 +722,7 @@ function UpdatesSection() {
   );
 }
 
-function AppearanceRows(props: { openTheme(): void }) {
+function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
   return (
     <>
       <SettingsAnchor id="appearance">
@@ -720,6 +733,18 @@ function AppearanceRows(props: { openTheme(): void }) {
           change={(value) => appearance.chooseTheme(value as (typeof colorThemes)[number])}
         />
       </SettingsAnchor>
+      <If when={supportsAppIcon}>
+        <SettingsAnchor id="app-icon">
+          <SettingsRow
+            label={tr('appIcon.title')}
+            description={appIconLabel(
+              appIcons.choices()[colorScheme()] ?? appIcons.choices().light,
+            )}
+            opens
+            onPress={props.openAppIcon}
+          />
+        </SettingsAnchor>
+      </If>
       <SettingsAnchor id="theme">
         <SettingsRow
           label={tr('Theme')}
@@ -760,6 +785,38 @@ function AppearanceRows(props: { openTheme(): void }) {
                 icon="plus"
                 disabled={appearance.fontSize() >= maxTextSize}
                 onPress={() => appearance.stepTextSize(1)}
+              />
+            </View>
+          }
+        />
+      </SettingsAnchor>
+      <SettingsAnchor id="text-weight">
+        <SettingsRow
+          label={tr('Text weight')}
+          trailing={
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <IconButton
+                label={tr('Lighter text')}
+                icon="minus"
+                disabled={appearance.fontWeight() <= minFontWeight}
+                onPress={() => appearance.stepFontWeight(-1)}
+              />
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  minWidth: 32,
+                  textAlign: 'center',
+                  color: C.text,
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
+                {String(appearance.fontWeight())}
+              </Text>
+              <IconButton
+                label={tr('Bolder text')}
+                icon="plus"
+                disabled={appearance.fontWeight() >= maxFontWeight}
+                onPress={() => appearance.stepFontWeight(1)}
               />
             </View>
           }

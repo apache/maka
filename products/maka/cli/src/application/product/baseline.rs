@@ -47,7 +47,6 @@ pub(super) struct Metadata {
     pub identities: BTreeMap<String, Uuid>,
     // Observations of the product's publication defaults, never authority grants.
     pub endpoints: BTreeMap<String, maka_host_runtime::application::transport::HostEndpoint>,
-    pub native: Vec<maka_host_runtime::application::transport::NativeGrant>,
 }
 
 /// This CLI's real file, so launching it through a symlink keeps the same baseline.
@@ -65,26 +64,6 @@ pub(super) fn metadata(package: &Package) -> Result<Metadata, HostError> {
             .get(METADATA)
             .ok_or("product baseline is missing its generation inputs")?,
     )?)
-}
-
-#[cfg(test)]
-fn template(package: &Package) -> Result<&Template, HostError> {
-    package
-        .manifest()
-        .application
-        .as_ref()
-        .and_then(|application| application.composition.as_ref())
-        .ok_or_else(|| "product baseline must declare a composition".into())
-}
-
-#[cfg(test)]
-fn flat(package: &Package) -> Result<Input, HostError> {
-    let template = template(package)?;
-    Ok(Input {
-        base: None,
-        instances: template.children.clone(),
-        ui: template.ui.clone(),
-    })
 }
 
 pub(super) fn wrapped(package: &Package) -> Input {
@@ -162,7 +141,6 @@ pub(super) async fn generate(
                 environment,
                 identities: serde_json::from_value(authored["keys"].clone())?,
                 endpoints: sources.endpoints.clone(),
-                native: sources.native.clone(),
             })?,
         ),
     ]))?;
@@ -221,6 +199,3 @@ pub(super) async fn rebase(
     next.base.as_mut().unwrap().package = package.application_ref();
     Ok(Some((next, package)))
 }
-
-#[cfg(test)]
-mod tests;

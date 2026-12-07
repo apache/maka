@@ -255,18 +255,13 @@ impl Command {
         #[cfg(target_os = "macos")]
         let mut command = self;
         #[cfg(target_os = "macos")]
-        if let maka_sandbox::Sandbox::Managed {
-            network: maka_sandbox::Network::Restricted { .. },
-            ..
-        } = &command.sandbox
-        {
-            let maka_sandbox::Sandbox::Managed { network, .. } = &command.sandbox else {
-                unreachable!()
-            };
-            let (address, proxy) =
-                maka_network::proxy::Proxy::start(network.clone(), command.network_route.clone())
-                    .await
-                    .map_err(crate::failed)?;
+        if command.sandbox.uses_network_route() {
+            let (address, proxy) = maka_network::proxy::Proxy::start(
+                command.sandbox.network().clone(),
+                command.network_route.clone(),
+            )
+            .await
+            .map_err(crate::failed)?;
             let url = format!("http://{address}");
             for key in [
                 "HTTP_PROXY",
@@ -285,11 +280,7 @@ impl Command {
         #[cfg(target_os = "linux")]
         let mut command = self;
         #[cfg(target_os = "linux")]
-        if let maka_sandbox::Sandbox::Managed {
-            network: network @ maka_sandbox::Network::Restricted { .. },
-            ..
-        } = &command.sandbox
-        {
+        if command.sandbox.uses_network_route() {
             use std::os::fd::AsRawFd;
             let helper = command
                 .network_helper
@@ -301,9 +292,11 @@ impl Command {
                     )
                 })
                 .map_err(crate::failed)?;
-            let (control, proxy) =
-                crate::network_namespace::prepare(network.clone(), command.network_route.clone())
-                    .map_err(crate::failed)?;
+            let (control, proxy) = crate::network_namespace::prepare(
+                command.sandbox.network().clone(),
+                command.network_route.clone(),
+            )
+            .map_err(crate::failed)?;
             let mut args = vec![
                 Argument::Quoted(crate::network_namespace::HELPER.into()),
                 Argument::Quoted(control.as_raw_fd().to_string().into()),
@@ -571,7 +564,6 @@ impl Prepared {
             &plan.environment,
             plan.cwd.captured(),
             directory,
-            plan.private_stdio,
         )
     }
 

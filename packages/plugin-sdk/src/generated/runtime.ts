@@ -437,7 +437,11 @@ export type HostLogPage =
       hasMore: boolean;
     };
 export type HostLogReset = 'replaced' | 'truncated';
-export type PackageUse = 'host' | 'ui' | 'composition';
+export type PackageUse =
+  | ('host' | 'ui' | 'composition')
+  | {
+      hostEntry: string;
+    };
 export type Target =
   | {
       kind: 'instance';
@@ -493,8 +497,15 @@ export type UiContribution =
       contract: string;
     }
   | {
-      kind: 'panel';
+      kind: 'stage';
       title: UiText;
+      icon?: string | null;
+      shortcut?: string | null;
+      order?: number | null;
+      singleton?: boolean;
+      launchpad?: boolean;
+      schemes?: string[];
+      extensions?: string[];
     }
   | {
       kind: 'command';
@@ -558,6 +569,7 @@ export type BindingConsumer =
   | {
       kind: 'package';
       package: PackageRef;
+      usePackage?: PackageUse | null;
     };
 export type BindingCandidate =
   | {
@@ -573,6 +585,7 @@ export type BindingCandidate =
       label: string;
       presentation?: PackagePresentation;
       package: PackageRef;
+      hostEntry?: string | null;
       export: string;
     };
 export type Cardinality =
@@ -727,7 +740,7 @@ export type Network =
         destinations: Destination[];
       };
     };
-export type DecisionsProtocol = 'jev' | 'openai_decisions';
+export type DecisionsProtocol = 'jev' | 'openai_decisions' | 'gemini_decisions';
 export type DecisionsApiCredentialTarget =
   | {
       kind: 'api_key';
@@ -1441,6 +1454,14 @@ export type UsageAuxiliarySource =
   | {
       kind: 'session_title';
       execution: ExecutionIdentity;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'memory_extraction';
+      execution: ExecutionIdentity;
+      operation: string;
+      claim_attempt: number;
+      attempt: number;
       [k: string]: unknown | undefined;
     }
   | {
@@ -2444,6 +2465,14 @@ export type AgentSessionListScope =
       kind: 'side_questions';
       sessionId: string;
     };
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type RoleLocation = 'project:maka' | 'project:agents' | 'user:maka' | 'user:agents';
 export type AgentWorkspaceSelection =
   | {
       kind: 'isolated_git';
@@ -2528,6 +2557,16 @@ export type AgentScheduleRead =
       taskId?: string | null;
     }
   | {
+      kind: 'preview_schedule';
+      schedule: Schedule;
+      timezone: string;
+      count?: number | null;
+    }
+  | {
+      kind: 'session_count';
+      sessionId: string;
+    }
+  | {
       kind: 'discovery';
       sessionId: string;
       cursor?: string | null;
@@ -2537,6 +2576,7 @@ export type AgentScheduleRead =
       kind: 'list';
       cursor?: string | null;
       expectedRevision?: number | null;
+      sessionId?: string | null;
     }
   | {
       kind: 'get';
@@ -2545,7 +2585,7 @@ export type AgentScheduleRead =
 export type AgentScheduledEffect =
   | {
       kind: 'session';
-      delivery?: AutomationDelivery & string;
+      delivery?: AutomationDelivery;
       target: AgentScheduledTarget;
       model: ModelSelection;
       thinkingLevel?: ThinkingLevel | null;
@@ -2593,44 +2633,6 @@ export type DiscoveryToolGroup =
   | 'desktop'
   | 'plugin_management'
   | 'other';
-export type AgentSchedules =
-  | {
-      kind: 'discovery_tools';
-      /**
-       * All names available in this profile, including the required return tool.
-       */
-      names: string[];
-      /**
-       * Selectable names classified by their current binding.
-       */
-      groups: {
-        [k: string]: DiscoveryToolGroup | undefined;
-      };
-      /**
-       * Previously approved names for this plan and profile, if any.
-       */
-      approvedNames?: string[] | null;
-    }
-  | {
-      kind: 'page';
-      revision: number;
-      tasks: AgentScheduledSummary[];
-      nextCursor?: string | null;
-    }
-  | {
-      kind: 'task';
-      detail?: AgentScheduledDetail | null;
-    }
-  | {
-      kind: 'changed';
-      revision: number;
-    };
-export type Status = 'active' | 'paused' | 'completed' | 'expired';
-export type AgentInvestigationPhase = 'investigating' | 'delivering' | 'stopping';
-export type Intent = {
-  kind: 'text';
-  body: string;
-};
 export type Schedule =
   | {
       kind: 'script';
@@ -2660,6 +2662,83 @@ export type Schedule =
     };
 export type IntervalCadence = 'fixed' | 'after_completion';
 export type Recurrence = 'daily' | 'weekly' | 'monthly';
+export type AgentSchedules =
+  | {
+      kind: 'discovery_tools';
+      /**
+       * All names available in this profile, including the required return tool.
+       */
+      names: string[];
+      /**
+       * Selectable names classified by their current binding.
+       */
+      groups: {
+        [k: string]: DiscoveryToolGroup | undefined;
+      };
+      /**
+       * Previously approved names for this plan and profile, if any.
+       */
+      approvedNames?: string[] | null;
+    }
+  | {
+      kind: 'schedule_preview';
+      nextFires: number[];
+    }
+  | {
+      kind: 'session_count';
+      revision: number;
+      active: number;
+      paused: number;
+      hasError: boolean;
+    }
+  | {
+      kind: 'page';
+      revision: number;
+      tasks: AgentScheduledSummary[];
+      nextCursor?: string | null;
+      counts?: AgentScheduleCounts | null;
+    }
+  | {
+      kind: 'task';
+      detail?: AgentScheduledDetail | null;
+    }
+  | {
+      kind: 'changed';
+      revision: number;
+    };
+/**
+ * Compact schedule projection for list summaries (omits script source bodies).
+ */
+export type AgentScheduleSummary =
+  | {
+      kind: 'once';
+      runAt: number;
+    }
+  | {
+      kind: 'interval';
+      everySeconds: number;
+      cadence: IntervalCadence;
+    }
+  | {
+      kind: 'calendar';
+      recurrence: Recurrence;
+      anchorAt: number;
+    }
+  | {
+      kind: 'cron';
+      expression: string;
+    }
+  | {
+      kind: 'script';
+      everySeconds: number;
+    };
+export type Status = 'active' | 'paused' | 'completed' | 'expired';
+export type Outcome = 'ok' | 'failed' | 'blocked';
+export type AgentInvestigationPhase = 'investigating' | 'delivering' | 'stopping';
+export type Intent = {
+  kind: 'text';
+  body: string;
+};
 export type Creator =
   | {
       kind: 'user';
@@ -2671,7 +2750,6 @@ export type Creator =
   | {
       kind: 'system';
     };
-export type Outcome = 'ok' | 'failed' | 'blocked';
 export type Misfire = 'skip' | 'latest';
 export type AgentScheduleChange =
   | {
@@ -2717,11 +2795,20 @@ export type AgentScheduleChange =
       kind: 'delete';
       taskId: string;
       revision: number;
+    }
+  | {
+      kind: 'clear_finished';
+      sessionId?: string | null;
     };
 export type AgentScheduleResult =
   | {
       kind: 'committed';
       taskId: string;
+      revision: number;
+    }
+  | {
+      kind: 'cleared';
+      count: number;
       revision: number;
     }
   | {
@@ -2795,7 +2882,15 @@ export type HistoryRowAddress =
       partOrdinal: number;
     };
 export type FactId = string;
-export type PresetRevision = number;
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type RoleWorkspace = 'same' | 'worktree';
 /**
  * A complete logical Turn boundary within the source session.
  */
@@ -2823,6 +2918,7 @@ export type AgentForkPosition =
       position: HistoryRowAddress;
     };
 export type AgentSessionActivity = 'idle' | 'working' | 'waiting';
+export type Terminal = 'completed' | 'failed' | 'cancelled';
 export type AgentImportsRead =
   | {
       kind: 'sources';
@@ -3458,12 +3554,11 @@ export type AgentCreated =
       reason: AgentRejection;
     };
 export type AgentRejection =
-  | 'preset_not_found'
-  | 'preset_disabled'
-  | 'preset_conflict'
-  | 'preset_model_unavailable'
-  | 'preset_thinking_level_unavailable'
-  | 'preset_backend_conflict'
+  | 'role_not_found'
+  | 'role_disabled'
+  | 'role_invalid'
+  | 'role_backend_unavailable'
+  | 'role_thinking_level_unavailable'
   | 'permission_change_requires_user'
   | 'title_invalid'
   | 'labels_invalid'
@@ -4269,6 +4364,12 @@ export type RoomDelivery =
       kind: 'rejected';
       sessionId: string;
       reason: string;
+    }
+  | {
+      kind: 'remote_pending';
+      rootId: string;
+      sessionId: string;
+      opId: string;
     };
 export type AgentSendRejection =
   | 'model_unavailable'
@@ -4560,9 +4661,17 @@ export type MessageOrigin =
   | {
       kind: 'session';
       execution: ExecutionIdentity;
+      hopCount?: number | null;
+    }
+  | {
+      kind: 'cross_root';
+      rootId: string;
+      sessionId?: string | null;
+      hopCount: number;
     }
   | {
       kind: 'room';
+      rootId?: string | null;
       sessionId: string;
       messageId: string;
       author: AgentRoomAuthor;
@@ -4595,6 +4704,11 @@ export type AgentRoomAuthor =
   | {
       kind: 'session';
       execution: ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
     };
 export type AgentDeliveryPage =
   | {
@@ -5175,7 +5289,8 @@ export type AgentAttachmentImagePage = {
   data: string;
 };
 /**
- * Resource names select slots in the current request, not durable grants.
+ * Operations invokable through a plugin's `context.invoke` (per-request) or
+ * `host.invoke` (instance-lifetime, passed to `activate(configuration, host)`).
  */
 export type HostRequest =
   | {
@@ -5185,6 +5300,10 @@ export type HostRequest =
   | {
       operation: 'stateScan';
       query: Scan;
+    }
+  | {
+      operation: 'stateWrite';
+      mutations: Mutation[];
     }
   | {
       operation: 'completeState';
@@ -5198,24 +5317,66 @@ export type HostRequest =
   | {
       operation: 'call';
       import: string;
-      provider: number;
+      provider?: number;
       method: string;
       input: unknown;
-      attachments: {
+      attachments?: {
         [k: string]: string | undefined;
       };
     }
   | {
       operation: 'mutate';
       import: string;
-      provider: number;
+      provider?: number;
       method: string;
       input: unknown;
       operationId: string;
-      recovery: unknown;
-      attachments: {
+      recovery?: {
+        [k: string]: unknown | undefined;
+      };
+      attachments?: {
         [k: string]: string | undefined;
       };
+    }
+  | {
+      operation: 'subscribe';
+      import: string;
+      provider?: number;
+      method: string;
+      input: unknown;
+      attachments?: {
+        [k: string]: string | undefined;
+      };
+    }
+  | {
+      operation: 'subscriptionNext';
+      subscriptionId: number;
+    }
+  | {
+      operation: 'subscriptionClose';
+      subscriptionId: number;
+    }
+  | {
+      operation: 'beginMutation';
+      import: string;
+      provider?: number;
+      method: string;
+      input: unknown;
+      operationId: string;
+      recovery?: {
+        [k: string]: unknown | undefined;
+      };
+      attachments?: {
+        [k: string]: string | undefined;
+      };
+    }
+  | {
+      operation: 'mutationNext';
+      mutationId: number;
+    }
+  | {
+      operation: 'mutationCancel';
+      mutationId: number;
     }
   | {
       operation: 'lookupIntent';
@@ -5234,6 +5395,65 @@ export type HostRequest =
       slot: string;
       start: number;
       end: number;
+    }
+  | {
+      operation: 'fetch';
+      url: string;
+      method?: string | null;
+      headers?: {
+        [k: string]: string | undefined;
+      };
+      body?: string | null;
+      timeoutMs?: number | null;
+    }
+  | {
+      operation: 'webSocketConnect';
+      url: string;
+      headers?: {
+        [k: string]: string | undefined;
+      };
+      protocols?: string[];
+    }
+  | {
+      operation: 'webSocketSend';
+      socketId: number;
+      data: string;
+      binary?: boolean;
+    }
+  | {
+      operation: 'webSocketRecv';
+      socketId: number;
+    }
+  | {
+      operation: 'webSocketClose';
+      socketId: number;
+      code?: number | null;
+      reason?: string | null;
+    }
+  | {
+      operation: 'processSpawn';
+      command: string;
+      args?: string[];
+      cwd?: string | null;
+      env?: {
+        [k: string]: string | undefined;
+      };
+      clearEnv?: boolean;
+    }
+  | {
+      operation: 'processWrite';
+      processId: number;
+      data?: string | null;
+      binary?: boolean;
+      close?: boolean;
+    }
+  | {
+      operation: 'processRead';
+      processId: number;
+    }
+  | {
+      operation: 'processKill';
+      processId: number;
     };
 export type Data =
   | {
@@ -5609,6 +5829,13 @@ export interface PackageInstall {
 export interface PackageInstalled {
   source: DeploymentRef;
   package: PackageRef;
+  entries?: PackageEntries;
+}
+export interface PackageEntries {
+  host?: boolean;
+  hosts?: string[];
+  ui?: boolean;
+  composition?: boolean;
 }
 export interface DeploymentReplace {
   expectedRevision: number;
@@ -5666,6 +5893,7 @@ export interface ManagedInstance {
   path: string[];
   package: PackageRef;
   presentation?: PackagePresentation;
+  usePackage?: PackageUse;
   structural: boolean;
   disabled: boolean;
   parentDisabled: boolean;
@@ -5674,6 +5902,7 @@ export interface InstanceSetEnabled {
   expectedRevision: number;
   instance: InstanceId;
   enabled: boolean;
+  related?: InstanceId[];
 }
 /**
  * Source document edited by one native buffer, never a second desired plan.
@@ -5804,11 +6033,18 @@ export interface PackageSettingsPage {
   fields: SettingField[];
   next?: string | null;
   imports: ManagedImport[];
+  exports?: ManagedExport[];
 }
 export interface ManagedImport {
   name: string;
   contract: string;
+  version: number;
   cardinality: Cardinality;
+}
+export interface ManagedExport {
+  name: string;
+  contract: string;
+  version: number;
 }
 export interface CompositionEdit {
   expectedRevision: number;
@@ -5823,6 +6059,9 @@ export interface DeploymentDocumentChunk {
 }
 export interface PackageDeclaration {
   host?: EntryDeclaration | null;
+  hosts?: {
+    [k: string]: EntryDeclaration | undefined;
+  };
   ui?: UiEntry | null;
   composition?: Template | null;
 }
@@ -6043,7 +6282,7 @@ export interface AgentServiceTool {
    * Explicit input projection. Skill tools receive the actual Agent tool names,
    * outside model-controlled arguments; this is compatibility data, not authority.
    */
-  input?: AgentToolInput & string;
+  input?: AgentToolInput;
   /**
    * Explicit versioned renderer key, frozen with the call; never inferred from its name.
    */
@@ -6365,7 +6604,7 @@ export interface ExecutorAuthenticationMethod {
   supported: boolean;
 }
 export interface ComputerConfiguration {
-  desktop?: Desktop & string;
+  desktop?: Desktop;
   browsers?: BrowserConnection[];
   /**
    * Explicit opt-in to recording computer output audio.
@@ -7596,11 +7835,15 @@ export interface AgentCreate {
   /**
    * Rooms receive messages without running a model. Their mentions address Agent sessions.
    */
-  kind?: AgentSessionKind & string;
+  kind?: AgentSessionKind;
   /**
-   * Apply a preset at creation; mutually exclusive with backend.
+   * Apply a file-driven Agent Role by slug at creation.
    */
-  presetId?: string | null;
+  role?: RoleSlug | null;
+  /**
+   * Optional explicit location disambiguating project vs user role with the same slug.
+   */
+  roleLocation?: RoleLocation | null;
   /**
    * Initial next-turn preference; admission resolves it again.
    */
@@ -7722,6 +7965,11 @@ export interface AgentScheduledSummary {
   revision: number;
   title: string;
   sessionId: string;
+  sessionTitle?: string | null;
+  workspacePath: string;
+  schedule: AgentScheduleSummary;
+  timezone: string;
+  startsNewSession: boolean;
   script: boolean;
   approved: boolean;
   status: Status;
@@ -7730,8 +7978,20 @@ export interface AgentScheduledSummary {
    */
   backgroundFollowup?: boolean;
   nextFireAt?: number | null;
+  lastFireAt?: number | null;
+  lastOutcome?: Outcome | null;
+  fireCount: number;
+  createdAt: number;
+  updatedAt: number;
   pendingFire?: string | null;
   lastError?: string | null;
+}
+export interface AgentScheduleCounts {
+  active: number;
+  paused: number;
+  finished: number;
+  clearableFinished: number;
+  total: number;
 }
 export interface AgentScheduledDetail {
   investigation?: AgentScheduledInvestigation | null;
@@ -7837,7 +8097,7 @@ export interface MemoryMetadata {
 export interface AgentSession {
   incognito?: boolean;
   kind: AgentSessionKind;
-  appliedPreset?: AppliedPreset | null;
+  appliedRole?: AppliedRole | null;
   /**
    * Session that initiated creation, independent of fork ancestry and task ownership.
    */
@@ -7876,17 +8136,26 @@ export interface AgentSession {
    */
   tailMessageId: string | null;
   activity: AgentSessionActivity;
+  /**
+   * Terminal outcome of the latest settled Run when the session is idle.
+   */
+  lastRunTerminal?: Terminal | null;
 }
 /**
- * Immutable execution configuration captured when a session is created.
+ * Immutable role snapshot frozen when a session is created from a Role.
  */
-export interface AppliedPreset {
-  id: string;
-  revision: PresetRevision;
+export interface AppliedRole {
+  slug: RoleSlug;
   name: string;
-  instruction: string;
-  model: ModelSelection;
-  thinkingLevel?: ThinkingLevel | null;
+  location?: RoleLocation | null;
+  description?: string;
+  instruction?: string;
+  backend?: AgentBackendPreference | null;
+  backendLabel?: string | null;
+  backendSourceName?: string | null;
+  permissions?: RolePermissions;
+  workspace?: RoleWorkspace;
+  skills?: string[];
 }
 /**
  * Frozen conversation ancestry for presentation, not authority over the source.
@@ -8253,6 +8522,10 @@ export interface AgentSend {
         QuoteRef,
       ];
   /**
+   * Silent per-turn pointer to the user's currently open Stage document (prefix-cache safe).
+   */
+  stageContext?: StageContextRef | null;
+  /**
    * Defaults to steer (injects cleanly at the next step boundary without aborting in-flight tools).
    * Pass queue to wait until the current turn finishes before delivering.
    */
@@ -8271,6 +8544,19 @@ export interface AgentSend {
   backend?: AgentBackendPreference | null;
   sessionId: string;
   message: string;
+}
+/**
+ * Lightweight pointer to the user's active Stage document for a single turn.
+ * Recorded on that turn's MessageInput so model prompt prefix caching across prior turns
+ * stays 100% intact and UI chat bubbles stay uncluttered. Metadata grants no read authority.
+ */
+export interface StageContextRef {
+  kind: string;
+  uri?: string | null;
+  title: string;
+  scope?: string | null;
+  revision?: string | null;
+  selection?: string | null;
 }
 export interface AgentStop {
   sessionId: string;
@@ -8357,7 +8643,7 @@ export interface PermissionRequest {
    * before sources were recorded decode as Web, the only source that could
    * be granted network access then.
    */
-  source?: PermissionSource & string;
+  source?: PermissionSource;
 }
 export interface PermissionCommand {
   command: string;
@@ -8817,14 +9103,14 @@ export interface AgentHistoryRead {
   through?: number | null;
   position: HistoryPosition;
   includeThinking?: boolean;
-  view?: HistoryView & string;
+  view?: HistoryView;
   thought?: Cursor | null;
 }
 /**
  * Byte offset in one message field's UTF-8 text, not a bearer capability.
  */
 export interface Cursor {
-  field?: HistoryField & string;
+  field?: HistoryField;
   position: HistoryRowAddress;
   offset: number;
 }
@@ -9067,6 +9353,10 @@ export interface HistoryWorkGroup {
    * The first step's tool, when it is one.
    */
   firstToolUseId?: string | null;
+  /**
+   * Presentation key of the group's latest shown tool call, when that tool has one.
+   */
+  lastToolPresentation?: string | null;
   thoughts: number;
   tools: number;
   messages: number;
@@ -9144,6 +9434,7 @@ export interface AgentRoomMessage {
   replyTo?: string | null;
   mentions: string[];
   deliveries: RoomDelivery[];
+  publishedEvidence?: AgentPublishedRoomEvidence[];
   editedAt?: number | null;
   deletedAt?: number | null;
   reactions?: AgentRoomReaction[];
@@ -9154,14 +9445,23 @@ export interface AgentRoomContent {
   text: string;
   attachments: AgentHistoryAttachment[];
 }
+export interface AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
+}
 export interface AgentRoomReaction {
   emoji: string;
   actors: AgentRoomActor[];
 }
 export interface AgentRoomMember {
+  rootId?: string | null;
+  rootName?: string | null;
   sessionId: string;
   title: string;
-  presetName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
   workspacePath: string;
   activity: AgentRoomParticipantActivity;
   pendingInteractions?: number;
@@ -9289,9 +9589,6 @@ export interface Mutation {
   expectedRevision?: number | null;
   data: Data;
 }
-/**
- * Actual callback observation. Neither the source nor receipt is a grant.
- */
 export interface HostObservation {
   source: Identity2;
   operation?: RecoveryRef | null;

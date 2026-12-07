@@ -59,16 +59,20 @@ pub(crate) enum HintAt {
 }
 
 /// The hint of a link to `href`, titled `title` (both tracked: a change
-/// while it shows updates it, and an `href` gone hides it): a child of the
-/// link's element. It shows nothing while `href` is empty or absent.
+/// while it shows updates it, and clearing both hides it): a child of the
+/// link's element. It shows nothing while both `href` and `title` are empty
+/// or absent.
 pub(crate) fn link_hint(
     href: impl Fn() -> Option<SharedString> + Clone + 'static,
     title: impl Fn() -> Option<SharedString> + Clone + 'static,
     at: HintAt,
 ) -> Overlay {
+    let has_href = {
+        let href = href.clone();
+        move || href().is_some_and(|h| !h.trim().is_empty())
+    };
+    let open_href = has_href.clone();
     let shown = move || href().and_then(|href| hint_url(&href, URL_CHARS));
-    let open = shown.clone();
-    let has_href = shown.clone();
     let head = shown.clone();
     let rest = shown;
     let (placement, offset) = match at {
@@ -76,13 +80,16 @@ pub(crate) fn link_hint(
         // Below the cursor's arrow, as the systems' tooltips are.
         HintAt::Pointer => (Placement::Bottom, px(20.0)),
     };
+    let has_title = {
+        let title = title.clone();
+        move || title().is_some_and(|t| !t.trim().is_empty())
+    };
+    let open_title = has_title.clone();
     let title = move || title().filter(|t| !t.trim().is_empty());
-    let has_title = title.clone();
-    let open_title = title.clone();
     overlay()
         .hint(HINT_DELAY)
         // Nothing to show: never shown.
-        .hint_open(move || (open().is_none() && open_title().is_none()).then_some(false))
+        .hint_open(move || (!open_href() && !open_title()).then_some(false))
         .placement(placement)
         .offset(offset)
         .margin(px(4.0))
@@ -106,7 +113,7 @@ pub(crate) fn link_hint(
                         .text_color(move || theme().popover_foreground)
                         .truncate()
                         // No title: no line for it (nor the gap).
-                        .style_when(move || has_title().is_none(), |s| s.hidden()),
+                        .style_when(move || !has_title(), |s| s.hidden()),
                 )
                 .child(
                     view()
@@ -114,7 +121,7 @@ pub(crate) fn link_hint(
                         // A URL reads left to right in every language: the
                         // head first, then the rest, in an RTL app too.
                         .direction(LayoutDirection::Ltr)
-                        .style_when(move || has_href().is_none(), |s| s.hidden())
+                        .style_when(move || !has_href(), |s| s.hidden())
                         .child(
                             // Scheme, host and port: never shrinks or wraps.
                             text(move || head().map(|(head, _)| head).unwrap_or_default())

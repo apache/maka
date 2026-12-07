@@ -16,6 +16,14 @@ prop label:Team accessibilityValue text=Choose a team
 # The app's `trigger` is shown as the app made it.
 expect Owner: Build team
 covers [props] placeholder
+# base-text-view-language-label
+tap id:case-base-text-view-language-label
+# A terminal names a code block's language above its code, unless the app
+# names it itself, in a header of its own (`codeBlockLanguageLabel` off).
+expect toml
+expect Python · 1 line
+absent python
+covers [props] TextView.codeBlockLanguageLabel
 # style-device-variants
 tap id:case-style-device-variants
 # A terminal's pointer is fine, and `terminal:` applies.

@@ -32,13 +32,13 @@ import {
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { tr } from '../../locale';
 import { sendPreview, type createConversationController } from '../../state/chat';
 import { showToast } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { motion, spacing, type } from '../../theme/tokens';
-import { Icon } from '../../ui';
+import { Button, Icon } from '../../ui';
 import { type OnAttachmentPreview, UploadedAttachments } from './AttachmentStrip';
 
 type Controller = ReturnType<typeof createConversationController>;
@@ -323,7 +323,15 @@ export function ComposerPendingDock(props: {
                               }}
                             />
 
-                            <If when={send().state === 'failed'}>
+                            <If
+                              when={(() => {
+                                const pending = failed();
+                                return (
+                                  pending.state === 'failed' ||
+                                  !!(pending.attempt && pending.messageId)
+                                );
+                              })()}
+                            >
                               <DockAction
                                 label={tr('Retry')}
                                 disabled={ctrl.sending() || props.generation === undefined}

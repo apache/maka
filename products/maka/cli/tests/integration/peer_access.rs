@@ -139,7 +139,6 @@ pub(super) async fn open_host(sandbox: &fixture::Sandbox) -> Arc<Host> {
         endpoints: serde_json::from_value(json!({
             "hostLogs":{"consumer":[consumer],"import":"hostLogs","grant":{"methods":["read"],"recovery":false}}
         })).unwrap(),
-        native: Default::default(),
         product_methods: Default::default(),
     };
     store

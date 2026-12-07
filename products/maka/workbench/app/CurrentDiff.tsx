@@ -20,7 +20,6 @@
 import { formatCount } from './numberFormat';
 import { cleanup, computed, effect, inputAction, keymap, Scroll, signal, Text, View } from 'nsh';
 import {
-  Button,
   DiffView,
   type DiffAnnotation,
   type DiffLineRange,
@@ -29,6 +28,7 @@ import {
   type DiffViewRef,
 } from 'nsh/base';
 import type { GitArea } from '../../../../packages/plugin-sdk/src/index.js';
+import { hasOpenModalSurface } from './ModalDialog';
 import {
   createCurrentDiff,
   currentDiffTargetKey,
@@ -66,19 +66,26 @@ import {
 } from './reviewState';
 import { renderText } from './text';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
   codeTextStyle,
   controlDisabledStyle,
-  controlFocusStyle,
-  controlHoverStyle,
   controlStyle,
+  ink,
+  layered,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  raisedControlStyle,
+  stateLayer,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  menuDetailTextStyle,
 } from './ui';
 
 export { createCurrentDiff, type CurrentDiffModel, type CurrentDiffTarget };
@@ -131,9 +138,30 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
   const activeSymbol = signal<string | null>(null);
   const draftNote = signal<DraftAnnotation | null>(null);
   let diffRef: DiffViewRef | undefined;
-  let unbinds: (() => void)[] = [];
-  cleanup(() => {
-    for (const fn of unbinds) fn();
+  const focused = signal(false);
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    cleanup(keymap.bind('v', toggleViewed, { when: 'notEditing' }));
+    cleanup(
+      keymap.bind(
+        '[',
+        () => {
+          const prev = navContext()?.prev;
+          if (prev) props.review?.openDiff?.(prev.target);
+        },
+        { when: 'notEditing' },
+      ),
+    );
+    cleanup(
+      keymap.bind(
+        ']',
+        () => {
+          const next = navContext()?.next;
+          if (next) props.review?.openDiff?.(next.target);
+        },
+        { when: 'notEditing' },
+      ),
+    );
   });
 
   const source = () => resolveDiffSource(model.target);
@@ -471,33 +499,8 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
 
   return (
     <View
-      ref={(node) => {
-        for (const fn of unbinds) fn();
-        unbinds = node
-          ? [
-              keymap.bind('v', toggleViewed, {
-                when: 'notEditing',
-                within: node,
-              }),
-              keymap.bind(
-                '[',
-                () => {
-                  const prev = navContext()?.prev;
-                  if (prev) props.review?.openDiff?.(prev.target);
-                },
-                { when: 'notEditing', within: node },
-              ),
-              keymap.bind(
-                ']',
-                () => {
-                  const next = navContext()?.next;
-                  if (next) props.review?.openDiff?.(next.target);
-                },
-                { when: 'notEditing', within: node },
-              ),
-            ]
-          : [];
-      }}
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       style={{ flex: 1, minHeight: 0, gap: 6 }}
     >
       <View
@@ -508,7 +511,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
           flexWrap: 'wrap',
         }}
       >
-        <Icon name="code" size={14} color={C.muted} />
+        <Icon name="code" size={14} color={C.secondary} />
         <Text
           tooltip={textTooltip(() => model.target.title)}
           style={[
@@ -517,7 +520,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               flex: 1,
               minWidth: 80,
               color: C.text,
-              fontWeight: '500',
+              fontWeight: fontWeights.medium,
             },
             { numberOfLines: 1 },
           ]}
@@ -534,8 +537,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
         >
           <Text
             style={{
-              ...captionTextStyle,
-              fontSize: 12,
+              ...menuDetailTextStyle,
               color: source().kind === 'pr' ? C.accentText : C.secondary,
             }}
           >
@@ -578,7 +580,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                 borderRadius: radius(4),
                 alignItems: 'center',
               }}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
@@ -586,8 +587,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
             </Button>
             <Text
               style={{
-                ...captionTextStyle,
-                fontSize: 12,
+                ...menuDetailTextStyle,
                 paddingHorizontal: 4,
                 color: C.muted,
               }}
@@ -611,7 +611,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                 borderRadius: radius(4),
                 alignItems: 'center',
               }}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
@@ -630,22 +629,22 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               minHeight: 26,
               height: 26,
               paddingHorizontal: 8,
-              borderRadius: radius(6),
+              borderRadius: radius(PILL),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
               backgroundColor: isViewed() ? C.added : C.card,
             }}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
+            surface="filled"
+            fill={isViewed() ? C.added : C.card}
+            focusStyle={quietFocusStyle()}
           >
-            <Icon name="check" size={12} color={isViewed() ? C.success : C.muted} />
+            <Icon name="check" size={12} color={isViewed() ? C.success : C.secondary} />
             <Text
               style={{
-                ...captionTextStyle,
-                fontSize: 12,
+                ...menuDetailTextStyle,
                 color: isViewed() ? C.success : C.secondary,
-                fontWeight: isViewed() ? '500' : '400',
+                fontWeight: isViewed() ? fontWeights.medium : fontWeights.regular,
               }}
             >
               {tr('Viewed')}
@@ -667,9 +666,9 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
             role="tablist"
             style={{
               flexDirection: 'row',
-              backgroundColor: C.card,
+              backgroundColor: ink(0.055),
               padding: 2,
-              borderRadius: radius(6),
+              borderRadius: radius(PILL),
               gap: 2,
             }}
           >
@@ -680,11 +679,11 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               style={{
                 height: 24,
                 paddingHorizontal: 8,
-                borderRadius: radius(4),
+                borderRadius: radius(PILL),
                 justifyContent: 'center',
-                backgroundColor: layout() === 'split' ? C.cardRaised : 'transparent',
+                backgroundColor: 'transparent',
+                ...(layout() === 'split' ? raisedControlStyle() : {}),
               }}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
             >
               <Text
@@ -703,11 +702,11 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               style={{
                 height: 24,
                 paddingHorizontal: 8,
-                borderRadius: radius(4),
+                borderRadius: radius(PILL),
                 justifyContent: 'center',
-                backgroundColor: layout() === 'unified' ? C.cardRaised : 'transparent',
+                backgroundColor: 'transparent',
+                ...(layout() === 'unified' ? raisedControlStyle() : {}),
               }}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
             >
               <Text
@@ -733,7 +732,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               paddingHorizontal: 6,
               alignItems: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
@@ -751,7 +749,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               paddingHorizontal: 6,
               alignItems: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
@@ -774,9 +771,8 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                 minHeight: 28,
                 paddingHorizontal: 6,
                 alignItems: 'center',
-                backgroundColor: expandedAll() ? C.cardRaised : 'transparent',
+                backgroundColor: expandedAll() ? stateLayer('selected') : 'transparent',
               }}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
             >
               <Icon name="compaction" size={14} color={expandedAll() ? C.text : C.secondary} />
@@ -794,9 +790,8 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               minHeight: 28,
               paddingHorizontal: 6,
               alignItems: 'center',
-              backgroundColor: softWrap() ? C.cardRaised : 'transparent',
+              backgroundColor: softWrap() ? stateLayer('selected') : 'transparent',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Icon
@@ -883,7 +878,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               paddingHorizontal: 6,
               alignItems: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="refresh" size={14} color={C.secondary} />
@@ -908,15 +902,14 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               gap: 6,
               paddingVertical: 2,
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
-            <Icon name={showOutdated() ? 'down' : 'right'} size={13} color={C.muted} />
+            <Icon name={showOutdated() ? 'down' : 'right'} size={13} color={C.secondary} />
             <Text
               style={{
                 ...captionTextStyle,
                 color: C.secondary,
-                fontWeight: '500',
+                fontWeight: fontWeights.medium,
               }}
             >
               {tr('{count} outdated review threads', {

@@ -27,7 +27,7 @@ use crate::owner::access::RunAccess;
 use maka_agent_api::{contract::WorkspaceAccess, session::ResolvedConfiguration};
 use maka_agent_authority::permissions::Access;
 use maka_agent_facts::{
-    configuration::mcp::ServerConfiguration,
+    configuration::mcp::{ServerConfiguration, Transport},
     tool_call::ToolRejection,
     tools::{
         PreparationFuture, PreparedEffect, ToolCallContext, ToolError, ToolHandler, ToolNesting,
@@ -94,6 +94,21 @@ impl StartupError {
         }
     }
 }
+pub(crate) async fn capture_http_route(
+    configuration: &maka_config::ConfigurationStore,
+) -> Result<maka_network::Policy, &'static str> {
+    let network = configuration
+        .network_configuration()
+        .await
+        .map_err(|_| "MCP network settings are unavailable")?;
+    maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
+        .await
+        .map_err(|error| match error {
+            maka_network::Error::ProxyDiscovery(_) => "MCP system proxy discovery failed",
+            _ => "MCP network settings are invalid",
+        })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CloseError {
     pub message: String,
@@ -162,13 +177,7 @@ impl Servers {
                 return Err(StartupError::clean("MCP server names must be unique"));
             }
         }
-        let network = configuration
-            .network_configuration()
-            .await
-            .map_err(|_| StartupError::clean("MCP network settings are unavailable"))?;
-        let network =
-            maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-                .map_err(|_| StartupError::clean("MCP network settings are invalid"))?;
+        let mut http_route: Option<maka_network::Policy> = None;
         for config in configurations {
             let kept = previous.and_then(|previous| {
                 previous
@@ -180,17 +189,33 @@ impl Servers {
                 servers.push(kept.clone());
                 continue;
             }
-            let connection = match Connection::connect_cancellable(
-                config.clone(),
-                network.clone(),
-                cancellation.clone(),
-            )
-            .await
-            {
+            let connect = async {
+                let route = match &config.transport {
+                    Transport::Stdio { .. } => maka_network::Policy::default(),
+                    Transport::StreamableHttp { .. } => match &http_route {
+                        Some(route) => route.clone(),
+                        None => {
+                            let route = capture_http_route(configuration)
+                                .await
+                                .map_err(|message| (message.to_owned(), None))?;
+                            http_route = Some(route.clone());
+                            route
+                        }
+                    },
+                };
+                Connection::connect_cancellable(config.clone(), route, cancellation.clone())
+                    .await
+                    .map_err(|error| {
+                        (
+                            format!("MCP server {}: {}", config.name, error.message),
+                            error.material,
+                        )
+                    })
+            };
+            let connection = match connect.await {
                 Ok(connection) => connection,
-                Err(error) => {
-                    let mut message = format!("MCP server {}: {}", config.name, error.message);
-                    let mut original: Vec<_> = error.material.into_iter().collect();
+                Err((mut message, material)) => {
+                    let mut original: Vec<_> = material.into_iter().collect();
                     let started = servers.except(previous);
                     if let Err(cleanup) = started.close().await {
                         message.push_str(&format!("; {}", cleanup.message));
@@ -315,8 +340,33 @@ impl LiveBinding {
     pub(super) fn available(&self) -> bool {
         self.binding.connection.available()
     }
-    pub(super) fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.definition.name
+    }
+    pub(crate) fn description(&self) -> &str {
+        &self.definition.description
+    }
+    pub(crate) fn invoke_background(
+        &self,
+        input: serde_json::Value,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> maka_agent_facts::tools::ToolFuture {
+        let connection = self.binding.connection.clone();
+        let remote = self.binding.remote_name.clone();
+        let input_projection = self.binding.input_projection;
+        Box::pin(async move {
+            if !connection.available() {
+                return Err(ToolError::Failed("MCP server is unavailable".into()));
+            }
+            if cancellation.is_cancelled() {
+                return Err(ToolError::Failed("MCP tool cancelled".into()));
+            }
+            let input = input_projection
+                .decode(input)
+                .map_err(|rejection| ToolError::Failed(rejection.to_string()))?;
+            let success = connection.call(remote, input, cancellation).await?;
+            success.into_json().map_err(ToolError::Failed)
+        })
     }
     pub(super) fn server(&self) -> &str {
         &self.binding.server
@@ -375,7 +425,7 @@ pub(crate) fn require_compatible_floor(floor: &maka_sandbox::Sandbox) -> Result<
         )
     }
 }
-fn permitted(configuration: &ResolvedConfiguration, name: &str) -> bool {
+pub(crate) fn permitted(configuration: &ResolvedConfiguration, name: &str) -> bool {
     matches!(
         configuration.permissions.access,
         WorkspaceAccess::WorkspaceWrite | WorkspaceAccess::DangerFullAccess

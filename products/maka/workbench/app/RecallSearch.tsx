@@ -17,10 +17,20 @@
  * under the License.
  */
 
-import { batch, cleanup, computed, inputAction, List, signal, Text, View } from 'nsh';
+import {
+  batch,
+  cleanup,
+  computed,
+  effect,
+  inputAction,
+  List,
+  platform,
+  signal,
+  Text,
+  View,
+} from 'nsh';
 import { Input } from 'nsh/base';
 import type { InputRef, ListRef } from 'nsh';
-import { Button } from 'nsh/base';
 import { keymap } from 'nsh';
 import type {
   AgentRecallPage,
@@ -35,16 +45,21 @@ import { createText, errorText, renderText, UiError, type UiText } from './text'
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { ModalDialog } from './ModalDialog';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
   compact,
-  controlFocusStyle,
   controlHoverStyle,
   controlStyle,
   inputBorderRadius,
+  layered,
   lineWidth,
+  quietFocusStyle,
   radius,
+  selectedRowStyle,
+  fontSizes,
+  fontWeights,
 } from './ui';
 
 export type RecallAnchor = { messageId: string; position: HistoryRowAddress; through: number };
@@ -118,7 +133,7 @@ export function RecallSearch(props: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let list: ListRef | undefined;
   let input: InputRef | undefined;
-  let removeKeys = () => {};
+  const searchFocused = signal(false);
   const release = (request: Request) => {
     if (!request.stream) return Promise.resolve();
     return (request.closing ??= request.stream.close().catch((reason) => {
@@ -135,7 +150,14 @@ export function RecallSearch(props: {
   cleanup(() => {
     alive = false;
     cancel();
-    removeKeys();
+  });
+  effect(() => {
+    if (!searchFocused()) return;
+    cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
+    // One Escape closes the search, as its close button says; a
+    // text field alone would only lose the focus.
+    cleanup(keymap.bind('escape', close, { when: 'always' }));
   });
   const answer = computed<Answer | null>(() => {
     const current = state();
@@ -326,12 +348,13 @@ export function RecallSearch(props: {
                 disabled={opening()}
                 onPress={inputAction(widen, value())}
                 style={{ ...controlStyle(), paddingHorizontal: 10 }}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                selectedStyle={selectedRowStyle()}
+                focusStyle={quietFocusStyle()}
               >
                 <Text
                   style={{
                     ...captionTextStyle,
+                    fontWeight: within() === value() ? fontWeights.medium : undefined,
                     color: within() === value() ? C.text : C.muted,
                   }}
                 >
@@ -348,27 +371,12 @@ export function RecallSearch(props: {
       <Input
         ref={(node) => {
           input = node;
-          removeKeys();
-          const keys = [
-            keymap.bind('up', () => move(-1), {
-              when: 'always',
-              repeat: true,
-              within: node,
-            }),
-            keymap.bind('down', () => move(1), {
-              when: 'always',
-              repeat: true,
-              within: node,
-            }),
-            // One Escape closes the search, as its close button says; a
-            // text field alone would only lose the focus.
-            keymap.bind('escape', close, { when: 'always', within: node }),
-          ];
-          removeKeys = () => keys.forEach((remove) => remove());
         }}
+        onFocus={() => searchFocused.set(true)}
+        onBlur={() => searchFocused.set(false)}
         testID="recall-search"
         accessibilityLabel={tr('Search conversation history')}
-        autoFocus
+        autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
         value={query()}
         onChange={({ value: text }) => search(text)}
         onSubmit={submit}
@@ -380,10 +388,13 @@ export function RecallSearch(props: {
           placeholderColor: C.muted,
           height: compact() ? 32 : 40,
           backgroundColor: C.background,
+          borderWidth: lineWidth(),
+          borderColor: C.line,
           borderRadius: inputBorderRadius(),
           paddingHorizontal: 12,
-          fontSize: 14,
+          fontSize: platform.idiom === 'phone' || platform.idiom === 'pad' ? 16 : fontSizes.body,
         }}
+        focusStyle={{ borderColor: C.accent }}
       />
       <If when={state().kind === 'empty'}>
         <Text style={{ ...bodyTextStyle, color: C.muted }}>
@@ -458,10 +469,12 @@ export function RecallSearch(props: {
                         borderRadius: radius(8),
                         borderWidth: lineWidth(),
                         borderColor: 'transparent',
-                        backgroundColor: index() === row.index ? C.raised : C.surface,
+                        backgroundColor:
+                          index() === row.index ? layered(C.surface, 'selected') : C.surface,
                       }}
-                      hoverStyle={controlHoverStyle()}
-                      focusStyle={controlFocusStyle()}
+                      surface="filled"
+                      fill={C.surface}
+                      focusStyle={quietFocusStyle()}
                     >
                       <If when={!row.within}>
                         <View
@@ -476,7 +489,7 @@ export function RecallSearch(props: {
                                 ...bodyTextStyle,
                                 flex: 1,
                                 color: C.text,
-                                fontWeight: '500',
+                                fontWeight: fontWeights.medium,
                               },
                               { numberOfLines: 1, textOverflow: 'ellipsis' },
                             ]}
@@ -513,7 +526,7 @@ export function RecallSearch(props: {
                                     ? {
                                         backgroundColor: `${C.accent}33`,
                                         color: C.text,
-                                        fontWeight: '600',
+                                        fontWeight: fontWeights.medium,
                                       }
                                     : {}
                                 }

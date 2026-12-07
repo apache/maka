@@ -20,8 +20,8 @@
 /* Website color, radius and surface tokens. */
 :root {
   color-scheme: light dark;
-  --background: light-dark(oklch(1 0 0), oklch(0.205 0.004 286));
-  --foreground: light-dark(oklch(0.17 0.005 286), oklch(0.95 0.004 286));
+  --background: light-dark(oklch(1 0 0), oklch(0.205 0.01 255));
+  --foreground: light-dark(oklch(0.18 0.012 255), oklch(0.95 0.006 255));
   --accent: light-dark(oklch(0.7 0.135 250), oklch(0.74 0.15 250));
   --success: light-dark(oklch(0.5 0.17 145), oklch(0.6 0.17 145));
   --warning: light-dark(oklch(0.5 0.18 55), oklch(0.66 0.18 55));

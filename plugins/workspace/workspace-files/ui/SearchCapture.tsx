@@ -26,6 +26,7 @@ import {
   captionTextStyle,
   codeTextStyle,
   radius,
+  sectionHeaderTextStyle,
 } from '../../../../products/maka/workbench/app/ui';
 
 function Section(props: { label: string; text: string; warning?: boolean }) {
@@ -38,14 +39,7 @@ function Section(props: { label: string; text: string; warning?: boolean }) {
         borderRadius: radius(8),
       }}
     >
-      <Text
-        style={[
-          { ...captionTextStyle, color: C.secondary, fontWeight: '600' },
-          { userSelect: 'none' },
-        ]}
-      >
-        {props.label}
-      </Text>
+      <Text style={[sectionHeaderTextStyle(), { userSelect: 'none' }]}>{props.label}</Text>
       <Text
         style={[
           { ...codeTextStyle, color: props.warning ? C.warning : C.text },

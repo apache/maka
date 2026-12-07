@@ -29,6 +29,10 @@ pub struct SwitchProps {
     /// What activating the switch does, for screen readers, as a view's
     /// `accessibilityHint`.
     pub accessibility_hint: Prop<Option<SharedString>>,
+    /// The element whose text describes it for screen readers (its error
+    /// or help line), read after its name each time it is focused, as a
+    /// view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// How far outside its bounds presses still count, as a view's
     /// `hitSlop`: one number for every side, or the sides named (each left
     /// out 0). A small switch (a track with no label) takes presses a
@@ -95,6 +99,7 @@ pub fn Switch(props: SwitchProps, cx: Scope<SwitchEvent>) -> impl IntoElement {
         .role(AccessibilityRole::Switch)
         .optional_label(props.accessibility_label)
         .optional_hint(props.accessibility_hint)
+        .accessibility_described_by_target(props.accessibility_described_by)
         .accessibility_state(move || AccessibilityState {
             checked: Some(if props.checked.get() {
                 Checked::True

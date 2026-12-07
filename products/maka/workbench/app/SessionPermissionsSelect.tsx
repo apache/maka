@@ -17,9 +17,9 @@
  * under the License.
  */
 
-import { radius, textTooltip } from './ui';
+import { Button, PILL, radius, stateLayer, textTooltip } from './ui';
 import { inputAction, Scroll, signal, Text, View } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
 import { windowSize } from 'nsh';
 import type {
   AgentSession,
@@ -216,7 +216,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
           )}
           style={
             iconOnly()
-              ? { ...composerIconSlot, borderRadius: radius(8) }
+              ? { ...composerIconSlot, borderRadius: radius(PILL) }
               : {
                   ...composerToolbarControlStyle(),
                   maxWidth: '100%',
@@ -226,8 +226,6 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                   gap: 4,
                 }
           }
-          hoverStyle={{ backgroundColor: C.pressed }}
-          focusStyle={{ backgroundColor: C.pressed }}
           disabledStyle={controlDisabledStyle}
         >
           <If when={access()}>
@@ -274,8 +272,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                       change: { kind: 'access', value: access() },
                     })}
                     style={menuRowStyle()}
-                    hoverStyle={menuRowHoverStyle()}
-                    focusStyle={menuRowHoverStyle()}
+                    focusVisibleStyle={menuRowHoverStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
                     <Icon name={accessIcon[access()]} color={tone() ?? C.secondary} />
@@ -309,8 +306,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                 change: { kind: 'requests', value: !asking() },
               })}
               style={menuRowStyle()}
-              hoverStyle={menuRowHoverStyle()}
-              focusStyle={menuRowHoverStyle()}
+              focusVisibleStyle={menuRowHoverStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Icon name="approval" color={C.secondary} />

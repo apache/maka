@@ -510,3 +510,134 @@ fn panels_in_a_group_too_short_for_their_minimums_share_it() {
     // gives way to the other's.
     app.wait_for("Widths 75 75").unwrap();
 }
+
+/// A full-viewport horizontal group whose handle renders its state and
+/// counts every `onResize` report.
+#[component]
+fn ViewportGroup() -> impl IntoElement {
+    let axis = signal(Axis::Horizontal);
+    let (a, b) = (signal(0.0_f32), signal(0.0_f32));
+    let reports = signal(Vec::<String>::new());
+    let panel_reports = signal(Vec::<String>::new());
+    view()
+        .size_full()
+        .child(
+            view().flex_1().child(
+                h_resizable()
+                    .axis(move || axis.get())
+                    .handle_class("w-px")
+                    .render_handle(|h| text(format!("Handle {:?}", h.state)))
+                    .on_resize(move |sizes: &Vec<Points>| {
+                        reports.update(|r| r.push(shown(sizes)));
+                    })
+                    .child(
+                        resizable_panel()
+                            .size(px(150.0))
+                            .size_range(px(100.0)..px(300.0))
+                            .on_resize(move |size: &Points| {
+                                panel_reports.update(|r| r.push(shown(&[*size])));
+                            })
+                            .child(content(a, Axis::Horizontal)),
+                    )
+                    .child(resizable_panel().child(content(b, Axis::Horizontal))),
+            ),
+        )
+        .child(text(move || format!("Widths {} {}", a.get(), b.get())))
+        .child(text(move || {
+            format!(
+                "Reports {} [{}]",
+                reports.with(Vec::len),
+                reports.get().join("; ")
+            )
+        }))
+        .child(text(move || {
+            format!("PanelReports {}", panel_reports.with(Vec::len))
+        }))
+        .child(view().test_id("flip-axis").h(px(20.0)).on_press(move || {
+            axis.set(match axis.get_untracked() {
+                Axis::Horizontal => Axis::Vertical,
+                Axis::Vertical => Axis::Horizontal,
+            });
+        }))
+}
+
+#[test]
+fn main_axis_resize_ends_active_drag_and_resets_handle_while_cross_axis_keeps_it() {
+    let mut app = start::<ViewportGroup>();
+    app.wait_for("Widths 150 250").unwrap();
+    app.wait_for("Handle Idle").unwrap();
+    app.wait_for("Reports 0 []").unwrap();
+
+    // Start dragging and hold mid-drag (+40px -> 190 / 210).
+    app.drag_and_hold(
+        "role:adjustable",
+        point(px(40.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Widths 190 210").unwrap();
+    app.wait_for("Handle Dragging").unwrap();
+    assert!(app.shows("Reports 0 []"));
+
+    // Cross-axis resize (height only) must keep the drag active and not report.
+    app.set_viewport(Size::new(px(400.0), px(600.0))).unwrap();
+    app.wait_for("Handle Dragging").unwrap();
+    assert!(app.shows("Reports 0 []"));
+
+    // Main-axis resize interrupts the drag: handle resets to Idle and emits once
+    // with the drag's last applied sizes (190, 210).
+    app.set_viewport(Size::new(px(500.0), px(600.0))).unwrap();
+    app.wait_for("Handle Idle").unwrap();
+    app.wait_for("Reports 1 [190, 210]").unwrap();
+    app.wait_for("PanelReports 1").unwrap();
+
+    // Releasing the pointer afterwards must not double-report.
+    app.drop_held().unwrap();
+    app.wait_for("Widths 190 310").unwrap();
+    assert!(app.shows("Reports 1 [190, 210]"));
+    assert!(app.shows("PanelReports 1"));
+
+    // A zero-delta press interrupted by a main-axis resize still resets the
+    // handle to Idle without emitting a redundant resize report.
+    app.drag_and_hold(
+        "role:adjustable",
+        point(px(0.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Handle Pressed").unwrap();
+    app.set_viewport(Size::new(px(420.0), px(600.0))).unwrap();
+    app.wait_for("Handle Idle").unwrap();
+    app.drop_held().unwrap();
+    assert!(app.shows("Reports 1 [190, 210]"));
+    assert!(app.shows("PanelReports 1"));
+}
+
+#[test]
+fn switching_axis_mid_drag_drops_stale_handle_and_does_not_report_old_axis_sizes() {
+    let mut app = start::<ViewportGroup>();
+    app.wait_for("Widths 150 250").unwrap();
+    app.wait_for("Handle Idle").unwrap();
+
+    // Hold a horizontal drag (+40px -> 190 / 210).
+    app.drag_and_hold(
+        "role:adjustable",
+        point(px(40.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Widths 190 210").unwrap();
+    app.wait_for("Handle Dragging").unwrap();
+
+    // Switch axis from Horizontal to Vertical with the same panels in the same
+    // order (unmounting the old horizontal handle), then change the group's height.
+    app.press("id:flip-axis").unwrap();
+    app.wait_for("Handle Idle").unwrap();
+    app.set_viewport(Size::new(px(400.0), px(600.0))).unwrap();
+    app.wait_for("Handle Idle").unwrap();
+
+    // Must neither panic on the disposed handle signal nor emit the old
+    // horizontal widths as vertical heights.
+    assert!(app.shows("Reports 0 []"));
+    assert!(app.shows("PanelReports 0"));
+}

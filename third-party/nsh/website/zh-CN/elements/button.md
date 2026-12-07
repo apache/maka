@@ -67,6 +67,8 @@ fn counter() -> impl IntoElement {
 | `selected` | `.selected(..)` | `boolean` | `false` | 选中：当前项（文件夹、筛选条件）或菜单打开期间的触发按钮。开或关的东西用 `Toggle`。屏幕阅读器会报告。值由应用持有，样式也由应用决定。 |
 | `selectedStyle` | `.selected_style(\|s\| ..)` | `StyleProp<ViewStyle>` | 无 | `selected` 且未禁用时的样式，与 `selected:` 类相同。 |
 | `busy` | `.busy(..)` | `boolean` | `false` | 忙碌：它的操作正在进行，比如“保存中…”按钮。屏幕阅读器会报告。按压仍然有效；要拒绝按压，同时设置 `disabled`。 |
+| `expanded` | `.expanded(..)` | `boolean` | 无 | 展开或收起，用于会打开内容的按钮：打开的内容显示时为 `true`。屏幕阅读器会报告；不设置表示按钮不打开任何内容。 |
+| `hasPopup` | `.has_popup(..)` | `boolean` | `false` | 打开弹出层：应用自己显示的菜单或浮层，是否打开由 `expanded` 表示。不设置时，带 `expanded` 的按钮是就地显示内容的展开按钮。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 内容不足以说明时（比如只有图标），屏幕阅读器读出的文字。 |
 | `accessibilityHint` | `.accessibility_hint(..)` | `string` | 无 | 向屏幕阅读器说明激活按钮会做什么，与视图的 `accessibilityHint` 相同。 |
 | `role` | `.role(..)` | `AccessibilityRole` | `"button"` | 当 `nsh/base` 没有对应的组件时，它对屏幕阅读器而言是什么：`"link"`（打开一个 URL）等。 |
@@ -256,7 +258,8 @@ fn close(open: Signal<bool>) -> impl IntoElement {
 
 - 标签不能说明按下按钮的结果时，设置 `accessibilityHint`。它跟随响应式值变化；设为 `undefined` 会移除提示。
 - 对屏幕阅读器而言，按钮是一个元素，角色为 `"button"`，除非 `role` 另有指定。它的标签是它的文字内容；内容是图标或说明不足时，设置 `accessibilityLabel`。
-- `disabled`、`selected` 和 `busy` 按平台的方式播报（VoiceOver、TalkBack、UI Automation、浏览器的无障碍树）。
+- `disabled`、`selected`、`busy` 和 `expanded` 按平台的方式播报（VoiceOver、TalkBack、UI Automation、浏览器的无障碍树）。
+- 打开应用自己的菜单或浮层的按钮，设置 `hasPopup` 和 `expanded={open()}`，屏幕阅读器就会说它打开弹出层、弹出层是否已打开。`nsh/base` 的 `Menu`、`Popover` 和 `Select` 的触发按钮自己会报告。
 - 在 macOS 和 Web 上，按钮是键盘焦点的一站：Tab 可以到达它，Return 和空格按下它，`focus-visible:` 样式显示焦点所在。
 
 标签、角色和播报的一般用法见[无障碍](../docs/accessibility.md)。

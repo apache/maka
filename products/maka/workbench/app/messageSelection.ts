@@ -32,7 +32,7 @@ export type SelectionMeta = {
 
 /** Explicit selection state owned by a single rendered message row. */
 export type MessageSelection = {
-  /** Live non-blank selection in this message, preserving original whitespace. */
+  /** Live non-empty selection in this message, preserving original whitespace. */
   current(): string | null;
   /** Settled desktop selection with page bounds for anchoring a floating action bar. */
   floating(): { text: string; pageBounds: Bounds } | null;
@@ -99,6 +99,7 @@ export function createMessageSelection(
       menuOpenCount === 0 &&
       !floatingDismissed &&
       current &&
+      current.text.trim() &&
       !current.dragging &&
       current.pageBounds
     ) {
@@ -130,7 +131,7 @@ export function createMessageSelection(
     current: () => menuPassage() ?? live()?.text ?? null,
     floating: () => floatingTarget(),
     set(text: string, source: string, meta?: SelectionMeta) {
-      if (text.trim()) {
+      if (text.length > 0) {
         justCleared = null;
         cancelClearTimer();
         pressOwner = null;

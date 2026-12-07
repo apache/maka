@@ -116,6 +116,7 @@ impl Fixture {
                     reference(name),
                     Declaration {
                         host: Some(entry(provider)),
+                        hosts: BTreeMap::new(),
                         ui: None,
                         composition: None,
                     },
@@ -371,6 +372,7 @@ fn structural_routing_does_not_turn_a_child_dependency_into_whole_product_retire
             reference("product"),
             Declaration {
                 host: None,
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: Some(Template {
                     ui: None,
@@ -425,6 +427,7 @@ fn ui_root_switch_and_ui_only_upgrade_preserve_host_work_but_host_upgrade_retire
                 package.clone(),
                 Declaration {
                     host: None,
+                    hosts: BTreeMap::new(),
                     ui: Some(UiEntry {
                         module: module.into(),
                         configuration: json!({"type":"object"}).into(),
@@ -433,11 +436,18 @@ fn ui_root_switch_and_ui_only_upgrade_preserve_host_work_but_host_upgrade_retire
                             ("app".into(), UiContribution::Root),
                             (
                                 "details".into(),
-                                UiContribution::Panel {
+                                UiContribution::Stage {
                                     title: UiText {
                                         fallback: "Details".into(),
                                         translations: BTreeMap::new(),
                                     },
+                                    icon: None,
+                                    shortcut: None,
+                                    order: None,
+                                    singleton: true,
+                                    launchpad: false,
+                                    schemes: Vec::new(),
+                                    extensions: Vec::new(),
                                 },
                             ),
                         ]),
@@ -459,6 +469,7 @@ fn ui_root_switch_and_ui_only_upgrade_preserve_host_work_but_host_upgrade_retire
         children.insert("steady".into(), steady);
         Declaration {
             host: None,
+            hosts: BTreeMap::new(),
             ui: None,
             composition: Some(Template {
                 ui: None,
@@ -543,6 +554,7 @@ fn ui_root_switch_and_ui_only_upgrade_preserve_host_work_but_host_upgrade_retire
             host_v2.clone(),
             Declaration {
                 host: Some(entry(true)),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },
@@ -687,6 +699,7 @@ fn remote_plan(optional: bool) -> (Fixture, RemoteCapability, Contract, Plan) {
             reference("remote-consumer"),
             Declaration {
                 host: Some(declaration),
+                hosts: BTreeMap::new(),
                 ui: None,
                 composition: None,
             },

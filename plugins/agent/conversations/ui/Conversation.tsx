@@ -93,7 +93,7 @@ import {
   View,
 } from 'nsh';
 import type { ListRef, ReadonlyListSource, ViewRef } from 'nsh';
-import { Button, TextView } from 'nsh/base';
+import { MenuItem, TextView } from 'nsh/base';
 import {
   documentTargets,
   recentLinks,
@@ -119,16 +119,20 @@ import {
   type ScopedHost,
 } from '../../../../products/maka/workbench/app/host';
 import {
+  Button,
   animateDisclosure,
   Disclosure,
   IconButton,
   C,
   Header,
+  menuRowHoverStyle,
+  menuRowStyle,
   ViewSegment,
   captionTextStyle,
   controlStyle,
   toolbarControlStyle,
   type BrowserHeader,
+  fontWeights,
 } from '../../../../products/maka/workbench/app/ui';
 import {
   acceptedSend,
@@ -225,6 +229,7 @@ import {
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
 import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
 import { sameValue } from '../../../shared/value';
+import { SessionAutomationsBadge } from '../../../../products/maka/workbench/app/Automations';
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import {
   botOutlineSources,
@@ -232,7 +237,8 @@ import {
   quoteBotMessage,
   reportedImageSession,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
-import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import type { QuoteRef, StageActiveContext } from '../../../../packages/plugin-sdk/src/index.js';
+import { buildStageContextPayload } from '../../../../products/maka/workbench/app/stage/resources';
 import type { SideQuestionRequest } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import {
   sideAnchor,
@@ -244,6 +250,7 @@ import {
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
 import { InlineSections, MarkdownToc } from '../../../../products/maka/workbench/app/MarkdownToc';
+import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
 import { createTurnToc } from '../../../../products/maka/workbench/app/turnToc';
 import { compactTranscriptSize } from '../../../../products/maka/workbench/app/QuickBar';
 import { FinalActions } from '../../../../products/maka/workbench/app/FinalActions';
@@ -372,6 +379,7 @@ export type ConversationHandle = Omit<
   focus(): void;
   /** A null target follows the current live turn; `reload` reads the tail again. */
   jumpLatest(turnId: string | null, reload?: boolean): void;
+  navigateAdjacentTurn(direction: -1 | 1): void;
   refresh(): Promise<any>;
   sessionRevision(): number;
   workspaceUnavailable(): boolean;
@@ -436,8 +444,8 @@ type ConversationProps = {
     quotes?: readonly QuoteRef[];
   } | null;
   commands(): void;
-  openPreset?(
-    preset: NonNullable<AgentSession['appliedPreset']>,
+  openRole?(
+    role: NonNullable<AgentSession['appliedRole']>,
     backend: AgentSession['backend'] | null | undefined,
   ): void;
   connectionLost(): boolean;
@@ -447,6 +455,7 @@ type ConversationProps = {
   files?(): void;
   changes?(): void;
   stage?(): { open: boolean; toggle(): void } | undefined;
+  activeStageContext?(): StageActiveContext | null;
   activeWorktree?(): string | null;
   selectWorktree?(worktreePath: string | null): void;
   sources?(): readonly WorkspaceSourceItem[];
@@ -466,6 +475,7 @@ type ConversationProps = {
   /** The side question whose card is open beside this conversation. */
   sideQuestionId?(): string | null;
   knownSession?(sessionId: string): AgentSession | undefined;
+  rootName?(rootId: string): string;
   /** Opens a conversation in this pane, for when no side pane fits. */
   openSessionHere?(sessionId: string): void;
   attach(handle: ConversationHandle): void;
@@ -475,8 +485,12 @@ type ConversationProps = {
   /** Starts the Bot over; offered only on the Bot's own conversation. */
   restartBot?(): Promise<void>;
   chooseModel?(): void;
+  /** Opens the Automations workspace scoped to this conversation. */
+  openAutomations?(sessionId: string): void;
   /** Shows only the latest exchange, as tall as its content, with no header. */
   compact?: boolean;
+  /** Reports whether this transcript currently owns notEditing Alt+Up/Down turn navigation. */
+  onTurnNavActive?(active: boolean): void;
 };
 function indexRows(items: readonly Row[]) {
   const byId = new Map<string, Row>();
@@ -509,12 +523,7 @@ const historyFollowThreshold = 24;
 
 export function Conversation(props: ConversationProps) {
   const host = useHost();
-  const root = signal<ViewRef | null>(null);
-  effect(() => {
-    const stop = props.stopAction();
-    const node = root();
-    if (node) return keymap.bind('escape', stop, { when: 'always', within: node });
-  });
+  const focused = signal(false);
   const client = props.client;
   const sessionId = client.sessionId;
   const historyRows = signal(new HistoryRows(), { equals: false });
@@ -557,6 +566,11 @@ export function Conversation(props: ConversationProps) {
   const archived = signal(false);
   const run = signal<ConversationStatus>('loading');
   const runId = signal<RunId | null>(null);
+  effect(() => {
+    const stop = props.stopAction();
+    if (focused() && props.visible() && !hasOpenModalSurface() && runId() !== null)
+      return keymap.bind('escape', stop, { when: 'always' });
+  });
   const runBackend = signal<AgentRunBackend | null>(null);
   const toolProgressById = computed(
     () =>
@@ -1430,6 +1444,7 @@ export function Conversation(props: ConversationProps) {
     senderIds,
     (id) => props.knownSession?.(id),
     () => (canOpenWorker() ? openWorker : undefined),
+    props.rootName,
   );
   const workFold = (turn: TurnPresentation) => turnWorkFold(turn, platform.idiom === 'terminal');
   const turnExpanded = (turn: TurnPresentation) => {
@@ -3424,13 +3439,11 @@ export function Conversation(props: ConversationProps) {
     if (item) void navigateTurn(item).catch(report);
   };
   effect(() => {
-    const node = root();
-    if (!node || props.compact || !props.visible() || !ready()) return;
-    return keymap.bind(
-      { 'alt+up': () => navigateAdjacentTurn(-1), 'alt+down': () => navigateAdjacentTurn(1) },
-      { within: node, when: 'notEditing' },
+    props.onTurnNavActive?.(
+      focused() && !props.compact && props.visible() && !hasOpenModalSurface() && ready(),
     );
   });
+  cleanup(() => props.onTurnNavActive?.(false));
   // A slow disk retains one in-flight snapshot and one replaceable latest
   // edit, rather than one complete draft and Promise closure per keystroke.
   const startSave = () => {
@@ -4130,7 +4143,9 @@ export function Conversation(props: ConversationProps) {
         }
         targetBackend = capturedBackend;
       }
-      const selected = sendSelection(delivery, targetBackend);
+      const baseSelection = sendSelection(delivery, targetBackend);
+      const stageContext = buildStageContextPayload(props.activeStageContext?.() ?? null);
+      const selected = stageContext ? { ...baseSelection, stageContext } : baseSelection;
       const edit = { text, quotes: capturedQuotes, ...attachments.snapshot() };
       const frozen: FrozenSend = {
         id: `draft-send-${++sendSequence}`,
@@ -4219,7 +4234,11 @@ export function Conversation(props: ConversationProps) {
       return;
     try {
       const snapshot = original.correlation;
-      const selected = sendSelection(snapshot.selection.delivery);
+      const baseSelected = sendSelection(snapshot.selection.delivery);
+      const prevStageContext = (snapshot.selection as { stageContext?: unknown }).stageContext;
+      const selected = prevStageContext
+        ? { ...baseSelected, stageContext: prevStageContext }
+        : baseSelected;
       const retry: FrozenSend = {
         id,
         text: snapshot.draft.text,
@@ -4850,6 +4869,7 @@ export function Conversation(props: ConversationProps) {
   const inspectorSideBySide = signal(false);
   const inspectorWidth = 284;
   const ownHandle: ConversationHandle = {
+    navigateAdjacentTurn,
     inspectorInset: () =>
       inspectorOpen() && inspectorSideBySide() && !ownHandle.empty() ? inspectorWidth : 0,
     sessionId,
@@ -5367,7 +5387,10 @@ export function Conversation(props: ConversationProps) {
   // Whether the history list has content scrolled out above or below it.
   const historyAbove = signal(false);
   const historyBelow = signal(false);
-  const awayFromLatest = () => historyBelow() || historyFollowPaused();
+  const historyAwayFromEnd = signal(false);
+  // Show "Latest" only when the reader paused following or content sits genuinely
+  // past the follow threshold, avoiding false flashes from sub-threshold layout drift.
+  const awayFromLatest = () => historyAwayFromEnd() || historyFollowPaused();
   // At the end of a paused group there is nothing below to reach, only
   // following to resume, and nothing to follow once the run has ended.
   const pausedAtEnd = () =>
@@ -5582,7 +5605,7 @@ export function Conversation(props: ConversationProps) {
                     open.set(!open());
                   }}
                 >
-                  <Text style={captionTextStyle}>{label}</Text>
+                  <Text style={{ ...captionTextStyle, color: C.muted }}>{label}</Text>
                 </Disclosure>
                 <If when={open()}>
                   <AnswerSourceList sources={sources} openLink={openLink} />
@@ -6080,13 +6103,14 @@ export function Conversation(props: ConversationProps) {
   if (props.compact)
     return (
       <View
-        ref={(node) => root.set(node)}
+        onFocusIn={() => focused.set(true)}
+        onFocusOut={() => focused.set(false)}
         onLayout={({ bounds: frame }) => readingSize.set(frame.size)}
         style={{
           flexShrink: 1,
           minHeight: 0,
           borderTopWidth: historyList().length && !props.side ? 1 : 0,
-          borderTopColor: C.line,
+          borderTopColor: C.lineSoft,
         }}
       >
         <List
@@ -6125,7 +6149,8 @@ export function Conversation(props: ConversationProps) {
     );
   return (
     <View
-      ref={(node) => root.set(node)}
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       style={{
         flex: ownHandle.empty() ? 0 : 1,
         flexBasis: 'auto',
@@ -6158,13 +6183,13 @@ export function Conversation(props: ConversationProps) {
         commands={props.commands}
         browser={props.browser()}
         files={props.files}
-        preset={
-          permissions.snapshot()?.appliedPreset && props.openPreset
+        role={
+          permissions.snapshot()?.appliedRole && props.openRole
             ? {
-                name: permissions.snapshot()!.appliedPreset!.name,
+                name: permissions.snapshot()!.appliedRole!.name,
                 open: () =>
-                  props.openPreset!(
-                    permissions.snapshot()!.appliedPreset!,
+                  props.openRole!(
+                    permissions.snapshot()!.appliedRole!,
                     permissions.snapshot()?.backend,
                   ),
               }
@@ -6186,6 +6211,12 @@ export function Conversation(props: ConversationProps) {
         actions={
           isBotHeader() && props.restartBot ? (
             <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
+              <If when={props.openAutomations}>
+                <SessionAutomationsBadge
+                  sessionId={sessionId}
+                  open={() => props.openAutomations?.(sessionId)}
+                />
+              </If>
               <DiscoveryPanel
                 host={host}
                 sessionId={sessionId}
@@ -6197,15 +6228,23 @@ export function Conversation(props: ConversationProps) {
               <BotRestart restart={props.restartBot} />
             </View>
           ) : platform.idiom !== 'terminal' ? (
-            <SessionFamilyTrigger
-              children={familyChildren}
-              workspacePath={() => workspace()}
-              openSession={openFamilySession}
-              onSessionAction={props.changeSession ? handleFamilyAction : undefined}
-              canOpenBeside={canOpenFamilyBeside}
-              disabled={familyActionsDisabled}
-              visible={props.visible}
-            />
+            <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
+              <If when={props.openAutomations}>
+                <SessionAutomationsBadge
+                  sessionId={sessionId}
+                  open={() => props.openAutomations?.(sessionId)}
+                />
+              </If>
+              <SessionFamilyTrigger
+                children={familyChildren}
+                workspacePath={() => workspace()}
+                openSession={openFamilySession}
+                onSessionAction={props.changeSession ? handleFamilyAction : undefined}
+                canOpenBeside={canOpenFamilyBeside}
+                disabled={familyActionsDisabled}
+                visible={props.visible}
+              />
+            </View>
           ) : undefined
         }
         views={
@@ -6222,6 +6261,24 @@ export function Conversation(props: ConversationProps) {
                 onPress={inputAction(chooseReading, { owner: sessionId, mode: 'trajectory' })}
               />
             </View>
+          )
+        }
+        overflowItems={
+          platform.idiom === 'terminal' || ownHandle.empty() ? undefined : (
+            <MenuItem
+              accessibilityLabel={reading() === 'chat' ? tr('Trajectory') : tr('Chat')}
+              onSelect={inputAction(chooseReading, {
+                owner: sessionId,
+                mode: reading() === 'chat' ? 'trajectory' : 'chat',
+              })}
+              style={menuRowStyle()}
+              hoverStyle={menuRowHoverStyle()}
+              focusStyle={menuRowHoverStyle()}
+            >
+              <Text style={{ ...captionTextStyle, color: C.text }}>
+                {reading() === 'chat' ? tr('Trajectory') : tr('Chat')}
+              </Text>
+            </MenuItem>
           )
         }
       />
@@ -6254,7 +6311,7 @@ export function Conversation(props: ConversationProps) {
           <Text
             style={{
               color: reading() === 'chat' ? C.accentText : C.muted,
-              fontWeight: reading() === 'chat' ? '700' : '400',
+              fontWeight: reading() === 'chat' ? fontWeights.bold : fontWeights.regular,
             }}
           >
             {tr('Chat')}
@@ -6276,7 +6333,7 @@ export function Conversation(props: ConversationProps) {
           <Text
             style={{
               color: reading() === 'trajectory' ? C.accentText : C.muted,
-              fontWeight: reading() === 'trajectory' ? '700' : '400',
+              fontWeight: reading() === 'trajectory' ? fontWeights.bold : fontWeights.regular,
             }}
           >
             {tr('Trajectory')}
@@ -6422,7 +6479,7 @@ export function Conversation(props: ConversationProps) {
                 selectedTrajectory() === null &&
                 (reading() !== 'trajectory' || trajectoryRange() === null) &&
                 navigation() === null
-                  ? { autoscrollToBottomThreshold: historyEndTolerance }
+                  ? { autoscrollToBottomThreshold: historyFollowThreshold }
                   : {}
               }
               // The list spans the margins too, so the wheel scrolls it anywhere
@@ -6446,6 +6503,7 @@ export function Conversation(props: ConversationProps) {
                 historyMaxOffset = end;
                 historyAbove.set(offset > 1);
                 historyBelow.set(distance > 1);
+                historyAwayFromEnd.set(distance > historyFollowThreshold);
                 if (movement !== 0 && historyScrollInput === 'pending') historyScrollInput = 'idle';
                 if (scrolled && movement < 0) {
                   deferOlderUntilScroll = false;
@@ -6617,9 +6675,9 @@ export function Conversation(props: ConversationProps) {
                   flexShrink: 0,
                   minHeight: 0,
                   borderLeftWidth: trajectorySideBySide() ? 1 : 0,
-                  borderLeftColor: C.line,
+                  borderLeftColor: C.lineSoft,
                   borderTopWidth: trajectorySideBySide() ? 0 : 1,
-                  borderTopColor: C.line,
+                  borderTopColor: C.lineSoft,
                 }}
               >
                 {details}

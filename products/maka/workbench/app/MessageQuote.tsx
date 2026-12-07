@@ -128,7 +128,7 @@ export function MessageQuote(props: {
     }
   };
   const label = () =>
-    props.selection?.current()
+    props.selection?.current()?.trim()
       ? tr('Quote selection')
       : props.row().role === 'user'
         ? tr('Quote user message')
@@ -171,6 +171,7 @@ export function MessageQuote(props: {
       tooltip={busy() ? tr('Reading original message…') : undefined}
       icon="snippet"
       disabled={busy() || target() === null}
+      focusable={props.selection?.current()?.trim() ? false : undefined}
       {...press}
     />
   );

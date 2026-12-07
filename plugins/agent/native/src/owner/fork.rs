@@ -320,11 +320,15 @@ impl Owner {
             .map_err(fork_failure)?;
         let workspace = candidate.reference();
         let stamp = candidate.stamp();
+        let native_access_before_external = parent_session_id
+            .is_none()
+            .then_some(parent.native_access_before_external)
+            .flatten();
         let configuration = StoredSessionConfiguration {
             incognito,
             parent_session_id,
             backend: parent.backend,
-            applied_preset: parent.applied_preset,
+            applied_role: parent.applied_role,
             compaction_prompt: parent.compaction_prompt,
             collaboration_mode: CollaborationMode::Agent,
             tools,
@@ -334,6 +338,7 @@ impl Owner {
             labels: input.labels,
             workspace,
             permissions,
+            native_access_before_external,
             boundary_revision: 0,
         };
 

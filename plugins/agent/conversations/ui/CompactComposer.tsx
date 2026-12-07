@@ -25,7 +25,15 @@ import { DraftQuotes } from '../../composer/ui/DraftQuotes';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { CompactInputBar } from '../../../../products/maka/workbench/app/QuickBar';
-import { C, IconButton, radius } from '../../../../products/maka/workbench/app/ui';
+import {
+  C,
+  IconButton,
+  lineWidth,
+  PILL,
+  radius,
+  fontSizes,
+  fontWeights,
+} from '../../../../products/maka/workbench/app/ui';
 
 /** The conversation's input in the popup's top bar, where the launcher's input was. */
 export function CompactComposer(props: {
@@ -79,7 +87,7 @@ export function CompactComposer(props: {
               <DraftQuotes owner={props.session()!} focusEditor={() => editor.focus()} />
             </If>
             <If when={(props.session()?.attachments.files().length ?? 0) > 0}>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
                 <Each
                   of={props.session()?.attachments.files() ?? []}
                   key={(file: ClientDraftAttachment) => file.id}
@@ -89,14 +97,17 @@ export function CompactComposer(props: {
                       style={{
                         paddingHorizontal: 8,
                         paddingVertical: 4,
-                        borderRadius: radius(6),
-                        backgroundColor: C.raised,
+                        borderRadius: radius(PILL),
+                        backgroundColor: C.card,
+                        borderWidth: lineWidth(),
+                        borderColor: C.lineSoft,
                       }}
                     >
                       <Text
                         style={{
-                          fontSize: 12,
-                          lineHeight: 18,
+                          fontSize: fontSizes.small,
+                          lineHeight: 16,
+                          fontWeight: fontWeights.medium,
                           color: C.secondary,
                           numberOfLines: 1,
                           textOverflow: 'ellipsis',
@@ -123,7 +134,7 @@ export function CompactComposer(props: {
         }
       />
       <If when={unavailable() || failure() !== '' || blockWarning() !== ''}>
-        <View style={{ paddingHorizontal: 12, paddingVertical: 8 }}>
+        <View style={{ paddingHorizontal: 16, paddingVertical: 8 }}>
           <If
             when={unavailable()}
             else={

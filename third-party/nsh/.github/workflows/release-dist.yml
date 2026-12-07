@@ -1,0 +1,412 @@
+name: Release build
+
+# One platform's build of the distribution, for `release.yml`: its `dist`
+# jobs call it on the runner it picked, and its `dist-github` jobs call it
+# again on GitHub's runners for the builds a self-hosted runner did not
+# finish (`fallback`). See `release.yml` for what is built and released.
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: The platform, e.g. linux-x86_64; the artifact is `nsh-<name>`.
+        required: true
+        type: string
+      runs-on:
+        description: The runner, as JSON (a label or a list of labels).
+        required: true
+        type: string
+      ref:
+        description: What to build (`Plan`'s ref).
+        required: true
+        type: string
+      tag:
+        description: The tag being released, if any (`release.yml`'s `TAG`).
+        required: false
+        type: string
+        default: ""
+      nightly:
+        description: A nightly build (`release.yml`'s `NIGHTLY`).
+        required: false
+        type: boolean
+        default: false
+      embed:
+        description: The embedding SDK this build releases, if any.
+        required: false
+        type: string
+        default: ""
+      ios_sdk:
+        description: The oldest iOS SDK accepted (Apple builds).
+        required: false
+        type: string
+        default: ""
+      shared:
+        description: Build the components the same everywhere (Android, web).
+        required: false
+        type: boolean
+        default: false
+      gnullvm:
+        description: Build the release runner for x86_64-pc-windows-gnullvm.
+        required: false
+        type: boolean
+        default: false
+      fallback:
+        description: Build only if this run has no `nsh-<name>` artifact yet.
+        required: false
+        type: boolean
+        default: false
+      skip:
+        description: Build nothing (a platform that has no fallback).
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag }}
+  NIGHTLY: ${{ inputs.nightly }}
+
+jobs:
+  # A fallback build is needed only when the first one left no artifact.
+  check:
+    if: inputs.fallback && !inputs.skip
+    runs-on: ubuntu-latest
+    outputs:
+      missing: ${{ steps.check.outputs.missing }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NAME: nsh-${{ inputs.name }}
+        run: |
+          count=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts?name=$NAME" --jq .total_count)
+          if [[ "$count" == 0 ]]; then
+            echo "$NAME is missing: building it on GitHub's runner."
+            echo "missing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$NAME was built."
+            echo "missing=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: build
+    needs: check
+    if: ${{ !cancelled() && !inputs.skip && (!inputs.fallback || needs.check.outputs.missing == 'true') }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # A release run builds the tag, never the branch it was started on;
+          # the nightly builds the commit of main the plan saw.
+          ref: ${{ inputs.ref }}
+
+      # The Linux archives need glibc 2.39 and GTK 4.14 or newer where they
+      # run, what Ubuntu 24.04 has: a self-hosted runner on another release
+      # fails here, and the build is made again on GitHub's.
+      - name: Check the Linux release
+        if: runner.os == 'Linux'
+        run: |
+          . /etc/os-release
+          echo "$PRETTY_NAME"
+          if [[ "$ID" != ubuntu || "$VERSION_ID" != 24.04 ]]; then
+            echo "::error::the Linux distribution is built on Ubuntu 24.04, not $PRETTY_NAME"
+            exit 1
+          fi
+
+      - name: Check the Apple SDKs
+        if: inputs.ios_sdk
+        run: |
+          xcodebuild -version
+          # Catalyst uses the macOS SDK's iOSSupport. Check all three before
+          # spending time building, even if the runner's default Xcode changes.
+          # Before Xcode 26 the macOS SDK is numbered 3 below the iOS SDK
+          # (Xcode 16.4: iOS 18.5, macOS 15.5).
+          for sdk in iphoneos iphonesimulator macosx; do
+            version=$(xcrun --sdk "$sdk" --show-sdk-version)
+            echo "$sdk SDK: $version ($(xcrun --sdk "$sdk" --show-sdk-path))"
+            min=${{ inputs.ios_sdk }}
+            if [[ $sdk == macosx ]] && (( min < 26 )); then min=$((min - 3)); fi
+            if (( ${version%%.*} < min )); then
+              echo "::error::$sdk SDK $min or newer is required for the iOS distribution"
+              exit 1
+            fi
+          done
+
+      - name: Check the version
+        if: env.TAG != ''
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "::error::tag $TAG does not match the workspace version $version"
+            exit 1
+          fi
+
+      # Temporary directories (tests, tools) outside the checkout.
+      - name: Set up the environment
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+          echo "ARCHIVE=nsh-${{ inputs.name }}" >> "$GITHUB_ENV"
+
+      - name: Set up Windows
+        if: runner.os == 'Windows'
+        run: |
+          # QuickJS is C: bindgen needs libclang, which the image's LLVM has.
+          echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+          # rustc can overflow its default stack on the `windows` crate.
+          echo "RUST_MIN_STACK=268435456" >> "$GITHUB_ENV"
+
+      # QuickJS is C (bindgen needs libclang); the Linux runtime links GTK 4,
+      # the GPUI runtime X11, Wayland, xkbcommon, fontconfig and FreeType,
+      # GTK 3 and WebKitGTK 4.1 (web views) and GStreamer (videos).
+      - name: Install clang, GTK 4 and GPUI's libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev \
+            libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+
+      # The Android runtime: `javac` + `d8` (Java 17), the SDK's
+      # `platforms;android-35` and an NDK (the images have the SDK and NDKs).
+      - uses: actions/setup-java@v4
+        if: ${{ inputs.shared }}
+        with:
+          distribution: temurin
+          java-version: "17"
+      # A self-hosted runner has no Android SDK of its own: one is installed
+      # into the runner's tool cache, which later releases reuse.
+      - name: Install the Android SDK (self-hosted)
+        if: inputs.shared && runner.environment == 'self-hosted' && runner.os == 'Linux'
+        uses: ./.github/actions/android-sdk
+
+      - name: Install the Android platform
+        if: ${{ inputs.shared }}
+        run: |
+          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ]]; then
+            sdkmanager=$(ls "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager* | head -1)
+            yes | "$sdkmanager" "platforms;android-35" > /dev/null || true
+          fi
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          ls "$ANDROID_HOME/ndk" || true
+
+      # rust-toolchain.toml lists Apple silicon's iOS targets; an Intel Mac
+      # builds the simulator and Mac Catalyst runtimes for x86_64.
+      - name: Setup Rust
+        if: runner.environment == 'github-hosted'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown${{ inputs.name == 'macos-x86_64' && ',x86_64-apple-ios,x86_64-apple-ios-macabi' || '' }}${{ inputs.gnullvm && ',x86_64-pc-windows-gnullvm' || '' }}
+          # The macOS runner's link kit (#1644) takes rustc's metadata out of
+          # the rlibs and reads the runner's imports with the LLVM tools.
+          components: ${{ inputs.name == 'macos-arm64' && 'llvm-tools' || '' }}
+
+      # The self-hosted runners are shared: install the toolchain without
+      # making it the machine's default. They build for Linux and Windows on
+      # x86_64 only, so no Apple targets or LLVM tools; the toolchain file's
+      # targets come with `rustup toolchain install` in the checkout.
+      - name: Setup Rust (self-hosted)
+        if: runner.environment == 'self-hosted'
+        env:
+          TARGETS: wasm32-unknown-unknown${{ inputs.gnullvm && ',x86_64-pc-windows-gnullvm' || '' }}
+        run: |
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          export PATH="$bin:$PATH"
+          command -v rustup || curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
+          rustup toolchain install stable --profile minimal -t "$TARGETS"
+          rustup toolchain install
+          echo "$bin" >> "$GITHUB_PATH"
+
+      # The gnullvm runner's C code (QuickJS, zstd, ring) and its link need a
+      # mingw toolchain; bindgen's libclang rejects the gnullvm triple, so it
+      # is given mingw's. `cargo xtask dist` builds the runner for gnullvm
+      # when `CC_x86_64_pc_windows_gnullvm` is set.
+      - name: Set up llvm-mingw
+        if: inputs.gnullvm
+        env:
+          LLVM_MINGW_VERSION: "20261117"
+        run: |
+          name="llvm-mingw-$LLVM_MINGW_VERSION-ucrt-x86_64"
+          curl -sSfL -o "$RUNNER_TEMP/llvm-mingw.zip" \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$name.zip"
+          unzip -q "$RUNNER_TEMP/llvm-mingw.zip" -d "$RUNNER_TEMP"
+          m="$(cygpath -m "$RUNNER_TEMP/$name")"
+          echo "$m/bin" >> "$GITHUB_PATH"
+          {
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=x86_64-w64-mingw32-clang"
+            echo "CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang"
+            echo "CXX_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang++"
+            echo "AR_x86_64_pc_windows_gnullvm=llvm-ar"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnullvm=--target=x86_64-w64-mingw32 -isystem $m/include"
+          } >> "$GITHUB_ENV"
+
+      # The web runtime's C code (zstd) needs upstream LLVM: Apple's clang
+      # does not target wasm32. Check the C tools before building runtimes.
+      - name: Set up WebAssembly C tools
+        if: ${{ inputs.shared }}
+        run: |
+          suffix=""
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            brew list llvm > /dev/null 2>&1 || brew install llvm
+            llvm_bin="$(brew --prefix llvm)/bin"
+          elif [[ "$RUNNER_OS" == Windows ]]; then
+            llvm_bin="C:/Program Files/LLVM/bin"
+            suffix=".exe"
+          else
+            llvm_bin=/usr/bin
+          fi
+          cc="$llvm_bin/clang$suffix"
+          ar="$llvm_bin/llvm-ar$suffix"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # quickjs-jit-sys canonicalizes its vendored WASI include directory
+            # to a verbatim Windows path. Give clang ordinary drive paths
+            # so nested includes such as bits/alltypes.h resolve correctly.
+            cat > "$RUNNER_TEMP/nsh-wasm-clang.py" <<'PYTHON'
+          import os
+          import subprocess
+          import sys
+
+          def normalize(argument):
+              for prefix in ("-isystem", "-I", "-L", ""):
+                  marker = prefix + "\\\\?\\"
+                  if argument.startswith(marker):
+                      path = argument[len(marker):]
+                      if len(path) > 2 and path[1:3] == ":\\":
+                          return prefix + path.replace("\\", "/")
+              return argument
+
+          if __name__ == "__main__":
+              sys.exit(subprocess.call([os.environ["NSH_WASM_CLANG"], *map(normalize, sys.argv[1:])]))
+          PYTHON
+            printf '@echo off\r\npython "%%~dp0nsh-wasm-clang.py" %%*\r\n' > "$RUNNER_TEMP/nsh-wasm-clang.cmd"
+            export NSH_WASM_CLANG="$cc"
+            echo "NSH_WASM_CLANG=$cc" >> "$GITHUB_ENV"
+            cc="$(cygpath -m "$RUNNER_TEMP")/nsh-wasm-clang.cmd"
+          fi
+          printf 'int nsh_wasm_probe(void) { return 0; }\n' | \
+            "$cc" --target=wasm32-unknown-unknown -x c -c - -o "$RUNNER_TEMP/wasm-probe.o"
+          "$ar" rcs "$RUNNER_TEMP/wasm-probe.a" "$RUNNER_TEMP/wasm-probe.o"
+          echo "CC_wasm32_unknown_unknown=$cc" >> "$GITHUB_ENV"
+          echo "AR_wasm32_unknown_unknown=$ar" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-cargo-
+
+      # A self-hosted runner builds with huacnlee/cargo (AGENTS.md
+      # "Commands"), whose build directory outside the checkout survives
+      # the checkout's clean: a release rebuilds only what changed.
+      - name: Cargo
+        if: runner.environment == 'self-hosted'
+        uses: ./.github/actions/cargo
+        with:
+          cache: release-${{ inputs.name }}
+
+      # A nightly CLI knows its channel: `nsh upgrade` stays on it.
+      # The release profile's fat LTO over one codegen unit links each of
+      # the distribution's ~15 executables single-threaded, 5 to 25 minutes
+      # apiece: thin LTO over 16 units takes a fraction of that for little
+      # run-time cost. The web profile, which inherits release, keeps fat
+      # LTO: what pages download is built for size (docs/dev/web.md).
+      - name: Build the distribution
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_WEB_LTO: fat
+          CARGO_PROFILE_WEB_CODEGEN_UNITS: "1"
+          NSH_CHANNEL: ${{ env.NIGHTLY == 'true' && 'nightly' || 'stable' }}
+          NSH_DIST_NO_ANDROID: ${{ !inputs.shared && '1' || '' }}
+          NSH_DIST_NO_WEB: ${{ !inputs.shared && '1' || '' }}
+        # `--locked` for xtask's own run, which resolves the main workspace;
+        # xtask's builds pass it on themselves (crates/xtask/src/cargo.rs).
+        run: cargo --locked xtask dist -v
+
+      - name: Check the iOS runtime build versions
+        if: inputs.ios_sdk
+        run: python3 .github/ci/ios-build-versions.py dist/nsh/runtime/ios ${{ inputs.ios_sdk }} ${{ inputs.embed == 'ios' && 'devices' || 'simulator' }}
+
+      # The packaged CLI makes and bundles a new app.
+      - name: Smoke test
+        run: |
+          nsh=dist/nsh/bin/nsh
+          [[ "$RUNNER_OS" != Windows ]] || nsh=dist/nsh/bin/nsh.exe
+          "$nsh" --version
+          app="$RUNNER_TEMP/smoke-app"
+          "$nsh" init "$app"
+          "$nsh" build "$app" -o "$RUNNER_TEMP/smoke-out" --release
+          ls "$RUNNER_TEMP/smoke-out"
+          find dist/nsh -type f | sort
+
+      - name: Package
+        run: |
+          # `target/` outlives the run on a self-hosted runner: start empty,
+          # never upload the previous release's assets.
+          rm -rf target/release-assets
+          mkdir -p target/release-assets
+          cd target/release-assets
+          cp -R ../../dist/nsh nsh
+          cp ../../README.md ../../LICENSE-APACHE nsh/
+          # The embedding SDKs on their own, for native apps that embed nsh
+          # and need no CLI (iOS from Apple silicon, Android from x86_64
+          # Linux); the CLI's archive holds none.
+          embed() {
+            local name="nsh-embed-$1"
+            mkdir -p "$name"
+            cp -R "nsh/embed/$1/." "$name/"
+            zip -qry "$name.zip" "$name"
+          }
+          [[ -z "${{ inputs.embed }}" ]] || embed "${{ inputs.embed }}"
+          rm -rf nsh/embed
+          # The runtimes of other platforms than this machine's are
+          # components (`nsh component`), each an archive of its own that an
+          # installed nsh adds when it needs one. The archive leaves the CLI
+          # and this machine's runtime.
+          nsh=nsh/bin/nsh
+          [[ "$RUNNER_OS" != Windows ]] || nsh=nsh/bin/nsh.exe
+          "$nsh" component pack --out .
+          # Components the same on every machine come from x86_64 Linux's build.
+          if [[ "${{ inputs.name }}" != linux-x86_64 ]]; then
+            rm -f nsh-android.tar.gz nsh-android-symbols.tar.gz nsh-web.tar.gz
+          fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            7z a -tzip "$ARCHIVE.zip" nsh > /dev/null
+          else
+            tar -czf "$ARCHIVE.tar.gz" nsh
+          fi
+          rm -rf nsh nsh-embed-*/
+          for asset in *.tar.gz *.zip; do
+            [[ -e "$asset" ]] || continue
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              sha256sum "$asset" > "$asset.sha256"
+            else
+              shasum -a 256 "$asset" > "$asset.sha256"
+            fi
+          done
+          ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nsh-${{ inputs.name }}
+          path: target/release-assets/*
+          if-no-files-found: error
+          # Only the release and nightly jobs of this run read it, and the
+          # published copies live on the release. Each build is about 1.5 GB
+          # across platforms, and the organization's artifact storage is
+          # shared, so keep it only long enough to re-run a failed job.
+          retention-days: 3

@@ -22,6 +22,10 @@ pub(crate) struct Mounter {
     pub(crate) layout_animation: Option<LayoutAnimation>,
     /// The surface lays out right to left.
     pub(crate) rtl: bool,
+    /// The inputs whose value from JS this batch dropped as stale: a
+    /// selection JS set with it in the batch is stale too (its offsets are
+    /// for the text JS had, not for what the user typed since).
+    stale_values: Vec<NodeId>,
 }
 
 impl Mounter {
@@ -33,6 +37,7 @@ impl Mounter {
             root,
             layout_animation: None,
             rtl: false,
+            stale_values: Vec::new(),
         }
     }
 
@@ -57,6 +62,7 @@ impl Mounter {
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.layout_animation = None;
+        self.stale_values.clear();
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
         crate::selectable_view::end_batch(surface);
@@ -360,8 +366,11 @@ impl Mounter {
                 }
             }
             MountItem::InputValue { id, text, count } => {
-                if let Some(view) = self.get(*id) {
-                    crate::text_input::value(view, text, *count);
+                let stale = self
+                    .get(*id)
+                    .is_some_and(|view| crate::text_input::value(view, text, *count));
+                if stale {
+                    self.stale_values.push(*id);
                 }
             }
             MountItem::InputContent { id, content } => {
@@ -435,13 +444,19 @@ impl Mounter {
                 Some(view) => crate::key_focus::focus(view),
                 None => {}
             },
+            // A view that is not an input lets go of its own focus only: an
+            // input editing elsewhere keeps it. The root (`dismiss_keyboard`)
+            // ends any editing.
             Command::Blur => match view {
                 Some(view) if view.kind() == ViewKind::Input => crate::text_input::blur(view),
-                Some(view) if crate::key_focus::blur(view) => {}
-                _ => crate::text_input::blur_all(surface),
+                Some(view) if id != ROOT_ID => crate::key_focus::blur(view),
+                _ if id == ROOT_ID => crate::text_input::blur_all(surface),
+                _ => {}
             },
             Command::SetSelection { start, end } => {
-                if let Some(view) = view {
+                if let Some(view) = view
+                    && !self.stale_values.contains(&id)
+                {
                     crate::text_input::set_selection(view, *start, *end);
                 }
             }
@@ -492,10 +507,13 @@ impl Mounter {
             | Command::GoForward
             | Command::StopLoading
             | Command::InjectJavaScript(_)
+            | Command::Evaluate { .. }
+            | Command::CancelEvaluate { .. }
             | Command::PostMessage(_)
             | Command::Load(_)
             | Command::WebViewRequest(_)
             | Command::Seek(_)
+            | Command::CaptureFrame { .. }
             | Command::Native { .. } => {
                 if let Some(view) = view {
                     crate::native::command(surface, view, command);

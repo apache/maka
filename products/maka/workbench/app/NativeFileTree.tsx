@@ -20,7 +20,7 @@
 import { type JSX, computed, effect, signal, Image, platform, Text, View } from 'nsh';
 import { Tree, type TreeItem } from 'nsh/base';
 import { fileIcon } from './pierreIcons.js';
-import { C, DisclosureChevron } from './ui';
+import { C, DisclosureChevron, focusRingColor, fontSizes, stateLayer } from './ui';
 import { Icon } from './Icon';
 
 export function NativeFileTree(props: {
@@ -48,7 +48,7 @@ export function NativeFileTree(props: {
       onAction={({ id }) => props.open(id)}
       style={{ flex: 1, minHeight: 0 }}
       listStyle={{ padding: 4 }}
-      itemClass="group rounded-md hover:bg-accent selected:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      itemClass={`group rounded-md hover:bg-[${stateLayer('hover')}] selected:bg-[${stateLayer('selected')}] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[${focusRingColor()}]`}
       itemStyle={{ height: 28 }}
       renderItem={(entry) => {
         const more = entry.id.startsWith('more:');
@@ -81,7 +81,12 @@ export function NativeFileTree(props: {
             )}
             <Text
               style={[
-                { flex: 1, minWidth: 0, fontSize: 13, color: entry.disabled ? C.muted : C.text },
+                {
+                  flex: 1,
+                  minWidth: 0,
+                  fontSize: fontSizes.secondary,
+                  color: entry.disabled ? C.muted : C.text,
+                },
                 { numberOfLines: 1 },
               ]}
             >

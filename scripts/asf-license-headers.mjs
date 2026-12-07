@@ -163,12 +163,10 @@ const isUnder =
     startsWith(prefix)(path) && hasExtension(...extensions)(path);
 
 // Finite reviewed upstream files, not a blanket third-party directory exemption.
-// New Maka-only files (including platform/cleanup.rs) still require ASF headers.
+// New Maka-only source files still require ASF headers.
 const upstreamFiles = new Set(
   [
     'async-io',
-    'deno-tls',
-    'deno-node-sqlite',
     'gix-index',
     'gix-discover',
     'reqwest',
@@ -238,6 +236,7 @@ export const exclusionRules = [
       isOneOf(
         'products/maka/workbench/app/Icon.tsx',
         'products/maka/workbench/app/lucide.ts',
+        'products/maka/workbench/app/materialSymbols.ts',
         'products/maka/workbench/scripts/lucide.py',
         'products/maka/workbench/tests/fonts/IBMPlexSans-Regular.ttf',
         // Codex Apache-2.0 adaptations; exact origins and modifications in SOURCE.md / LICENSE.

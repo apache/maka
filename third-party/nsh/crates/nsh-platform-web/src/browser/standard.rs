@@ -9,7 +9,7 @@ use std::{
 };
 
 #[cfg(feature = "std-crypto")]
-use hmac::Mac;
+use hmac::{KeyInit as _, Mac};
 use nsh_core::{element::PropError, js::host::HostInput};
 #[cfg(feature = "std-crypto")]
 use sha2::Digest;
@@ -270,7 +270,13 @@ thread_local! {
 /// linked for an app that does not drops them.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_std_url() {
-    URL.with(|u| u.set(Some(domain)));
+    // `black_box`: each slot only ever holds one function, so without it
+    // fat LTO may call that function directly where the slot is read. That
+    // keeps the operations in a runtime linked for an app that never runs
+    // the gate (for zlib: brotli's encoder, zstd and flate2). It happens when
+    // nsh-platform-web is a dependency of the cdylib, as in the runtime `nsh`
+    // builds for an app with Rust components. As `nsh_feature_shader`.
+    URL.with(|u| u.set(Some(std::hint::black_box(domain as Url))));
 }
 
 fn domain(args: &Value) -> Result<Value, PropError> {
@@ -289,7 +295,8 @@ fn domain(args: &Value) -> Result<Value, PropError> {
 #[cfg(feature = "std-crypto")]
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_std_crypto() {
-    CRYPTO.with(|c| c.set(Some(Standard::crypto)));
+    // `black_box`: as in `nsh_std_url`.
+    CRYPTO.with(|c| c.set(Some(std::hint::black_box(Standard::crypto as Crypto))));
 }
 
 #[cfg(feature = "std-zlib")]
@@ -306,7 +313,8 @@ thread_local! {
 #[cfg(feature = "std-zlib")]
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_std_zlib() {
-    ZLIB.with(|z| z.set(Some(compress)));
+    // `black_box`: as in `nsh_std_url`.
+    ZLIB.with(|z| z.set(Some(std::hint::black_box(compress as Compress))));
 }
 
 #[cfg(feature = "std-zlib")]

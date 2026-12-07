@@ -45,11 +45,17 @@ enum Command {
     TerminalShell(crate::terminal_args::Args),
     /// Run a headless Agent prompt, or continue, wait on or answer its Session.
     Run(crate::run::Args),
+    /// Run or inspect one bounded Cloud Session activation.
+    #[command(subcommand)]
+    Activation(crate::activation::Command),
     /// Author, inspect and serve plugin applications.
     #[command(subcommand)]
     Application(crate::application::Command),
     /// Run a self-hosted relay for remote access.
     Relay(crate::relay::Relay),
+    /// Run or manage a self-hosted Maka Server.
+    #[command(subcommand)]
+    Server(crate::server::ServerCommand),
     /// Manage the native runtime host.
     #[command(subcommand)]
     Host(HostCommand),
@@ -67,6 +73,13 @@ enum Command {
     Sandbox(crate::sandbox::Command),
     /// Check for and install updates on this build's release channel.
     Update(crate::update::Args),
+    /// Register this installation's CLI symlink and shell PATH entry (used by installers).
+    #[cfg(unix)]
+    #[command(hide = true, name = "install-cli-path")]
+    InstallCliPath,
+    /// Manage browser extension connector setup and native host registration.
+    #[command(subcommand)]
+    Browser(BrowserCommand),
 }
 
 #[derive(Subcommand)]
@@ -78,6 +91,8 @@ enum HostCommand {
     Access(crate::access::Access),
     /// Initialize an empty native State Root, or verify its existing identity.
     Init(crate::initialize::Init),
+    /// Enroll a State Root with a self-hosted Maka Server.
+    Join(crate::server::HostJoin),
     /// Install this native executable as the root's managed Host.
     Install(crate::deployment::Install),
     /// Install or reuse native code, activate it, and optionally prepare Desktop pairing.
@@ -164,9 +179,11 @@ impl Cli {
                 Command::Host(_)
                     | Command::Application(crate::application::Command::Serve(_))
                     | Command::Relay(_)
+                    | Command::Server(_)
                     | Command::Code(_)
                     | Command::Acp(_)
                     | Command::Run(_)
+                    | Command::Activation(_)
             )
         )
     }
@@ -242,8 +259,10 @@ impl Cli {
                 command_exit(async move { args.run().await.map_err(Into::into) })
             }
             Command::Run(args) => Box::pin(args.run()),
+            Command::Activation(args) => Box::pin(args.run()),
             Command::Application(args) => command_exit(args.run()),
             Command::Relay(args) => command_exit(args.run()),
+            Command::Server(args) => command_exit(args.run()),
             Command::Sandbox(args) => Box::pin(args.run(self.timeout_ms)),
             Command::Host(HostCommand::Fetch(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Access(args)) => command_exit(args.run()),
@@ -268,6 +287,7 @@ impl Cli {
                 command_exit(args.run(crate::deployment::ControlAction::Uninstall))
             }
             Command::Host(HostCommand::Init(args)) => command_exit(args.run()),
+            Command::Host(HostCommand::Join(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Serve(args)) => command_exit(args.run()),
             Command::Host(HostCommand::ServiceRun(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Status(args)) => command_exit(args.run()),
@@ -317,7 +337,139 @@ impl Cli {
                 Ok(())
             }),
             Command::Update(args) => command_exit(args.run()),
+            #[cfg(unix)]
+            Command::InstallCliPath => command_exit(async move {
+                let exe = std::env::current_exe()?;
+                let path_env = std::env::var_os("PATH");
+                let report =
+                    maka_updater::cli_path::register_for_installer(&exe, path_env.as_deref())?;
+                let (stdout, stderr) = maka_updater::cli_path::format_installer_summary(&report);
+                if let Some(message) = stdout {
+                    println!("{message}");
+                }
+                if let Some(message) = stderr {
+                    eprintln!("{message}");
+                }
+                Ok(())
+            }),
+            Command::Browser(args) => Box::pin(args.run()),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum BrowserProvider {
+    Maka,
+    Chatgpt,
+}
+
+impl BrowserProvider {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Maka => "maka",
+            Self::Chatgpt => "chatgpt",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum BrowserFamilyArg {
+    Chrome,
+    Chromium,
+}
+
+impl BrowserFamilyArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome",
+            Self::Chromium => "chromium",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum BrowserCommand {
+    /// Register the current-user native messaging host for a browser extension.
+    Install {
+        /// Browser extension provider adapter (defaults to maka).
+        #[arg(long, value_enum)]
+        provider: Option<BrowserProvider>,
+        /// Installed Chrome/Chromium extension ID (32-character a-p string).
+        #[arg(long)]
+        extension_id: String,
+        /// Configure on-demand ChatGPT host handoff instead of static registration.
+        #[arg(long)]
+        on_demand: bool,
+        /// Browser family for on-demand ChatGPT handoff (defaults to chrome).
+        #[arg(long, value_enum, requires = "on_demand")]
+        browser: Option<BrowserFamilyArg>,
+    },
+    /// Remove exact current-user native messaging host registrations created by Maka.
+    Uninstall {
+        /// Browser extension provider adapter (defaults to maka).
+        #[arg(long, value_enum)]
+        provider: Option<BrowserProvider>,
+    },
+    /// Export the bundled Maka browser extension source into an empty directory.
+    Extension {
+        /// Absolute path to an empty target directory.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Restore any original browser native messaging host captured by on-demand handoff.
+    Restore,
+}
+
+impl BrowserCommand {
+    fn canonical_args(self) -> Result<Vec<std::ffi::OsString>, HostError> {
+        let mut args: Vec<std::ffi::OsString> = vec!["browser".into()];
+        match self {
+            Self::Install {
+                provider,
+                extension_id,
+                on_demand,
+                browser,
+            } => {
+                if on_demand && provider != Some(BrowserProvider::Chatgpt) {
+                    return Err("--on-demand requires --provider chatgpt".into());
+                }
+                args.push("install".into());
+                if let Some(provider) = provider {
+                    args.push("--provider".into());
+                    args.push(provider.as_str().into());
+                }
+                args.push("--extension-id".into());
+                args.push(extension_id.into());
+                if on_demand {
+                    args.push("--on-demand".into());
+                    if let Some(browser) = browser {
+                        args.push("--browser".into());
+                        args.push(browser.as_str().into());
+                    }
+                }
+            }
+            Self::Uninstall { provider } => {
+                args.push("uninstall".into());
+                if let Some(provider) = provider {
+                    args.push("--provider".into());
+                    args.push(provider.as_str().into());
+                }
+            }
+            Self::Extension { output } => {
+                args.push("extension".into());
+                args.push("--output".into());
+                args.push(output.into_os_string());
+            }
+            Self::Restore => {
+                args.push("restore".into());
+            }
+        }
+        Ok(args)
+    }
+
+    async fn run(self) -> Result<ExitCode, HostError> {
+        let args = self.canonical_args()?;
+        Ok(maka_computer_use::extension_browser_host::run_setup(args).await)
     }
 }
 

@@ -5,6 +5,11 @@
 #![cfg(any(target_os = "macos", target_os = "ios"))]
 
 pub mod audio;
+// Each side's part of a box whose border sides differ, for the backends'
+// rings, no API of apps': hidden from the docs, so it stays out of what NSH
+// keeps compatible.
+#[doc(hidden)]
+pub mod border_parts;
 pub mod canvas_image;
 // CoreText attribute keys, RTL decoration spans and truncated-line alignment
 // shared by `nsh-platform-macos` and `nsh-platform-ios`, no API of apps':
@@ -22,6 +27,11 @@ pub mod image_source;
 #[doc(hidden)]
 pub mod network;
 pub mod notifications;
+// ImageIO's decoding and encoding of the images the macOS and iOS pickers
+// prepare, no API of apps': hidden from the docs, so it stays out of what
+// NSH keeps compatible.
+#[doc(hidden)]
+pub mod picked_image;
 // Whether a view shows through the ancestors that clip it, for the backends'
 // view trees, no API of apps': hidden from the docs, so it stays out of what
 // NSH keeps compatible.

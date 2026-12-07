@@ -404,3 +404,34 @@ impl MemoryAdmission {
         matches!(self, Self::Unknown)
     }
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomaticMemoryStatus {
+    pub enabled: bool,
+    pub epoch: u64,
+    pub settled_through: u64,
+    pub pending_through: Option<u64>,
+    pub receipts: Vec<AutomaticMemoryReceipt>,
+    pub next_before_sequence: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomaticMemoryReceipt {
+    pub after_sequence: u64,
+    pub through_sequence: u64,
+    pub outcome: AutomaticMemoryOutcome,
+    pub result: Option<MemoryBatchResult>,
+    pub operation_id: Option<uuid::Uuid>,
+    pub attempts: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AutomaticMemoryOutcome {
+    Saved,
+    Empty,
+    Skipped { reason: String },
+    Failed { reason: String },
+}

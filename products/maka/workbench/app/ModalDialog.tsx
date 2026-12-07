@@ -19,7 +19,9 @@
 
 import {
   cleanup,
+  keyboardFrame,
   platform,
+  safeArea,
   signal,
   Text,
   untracked,
@@ -31,7 +33,7 @@ import {
 } from 'nsh';
 import { Dialog } from 'nsh/base';
 import { dialogTop } from './chrome';
-import { C, floatingShadow, lineWidth, radius } from './ui';
+import { C, dialogElevation, lineWidth, radius, fontSizes, fontWeights } from './ui';
 
 const OPEN_MODAL_SURFACES_KEY = Symbol.for('maka.workbench.openModalSurfaces');
 type GlobalWithOpenModals = typeof globalThis & { [OPEN_MODAL_SURFACES_KEY]?: Signal<number> };
@@ -80,6 +82,8 @@ export function ModalDialog(props: {
   outside?: JSX.Element;
   children: JSX.Element;
 }) {
+  const insets = () => safeArea();
+  const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
   return (
     <WindowDialog
       animation="none"
@@ -96,9 +100,13 @@ export function ModalDialog(props: {
         flex: 1,
         justifyContent: props.launcher ? 'flex-start' : 'center',
         alignItems: 'center',
-        padding: 16,
+        paddingLeft: 16 + insets().left,
+        paddingRight: 16 + insets().right,
+        paddingBottom: 16 + bottomInset(),
         paddingTop:
-          props.launcher && windowSize().height >= 480 ? windowSize().height / 8 : dialogTop(16),
+          (props.launcher && windowSize().height >= 480
+            ? Math.round(windowSize().height / 8)
+            : dialogTop(16)) + insets().top,
         ...(props.launcher ? { pointerEvents: 'box-none' } : { backgroundColor: C.scrim }),
       }}
     >
@@ -124,28 +132,43 @@ export function ModalDialog(props: {
 
 /** The card of a dialog that lays out its own scrim: `ModalDialog` uses it too. */
 export const dialogCardStyle = () => ({
-  backgroundColor: C.surface,
-  borderWidth: lineWidth(),
-  borderColor: C.line,
-  borderRadius: radius(12),
   ...(platform.idiom === 'terminal'
-    ? {}
-    : { boxShadow: floatingShadow(`0 16px 48px ${C.shadow}`) }),
+    ? { backgroundColor: C.surface, borderColor: C.line, borderRadius: radius(12) }
+    : {
+        backgroundColor: C.floating,
+        borderColor: C.lineSoft,
+        borderRadius: radius(24),
+        boxShadow: dialogElevation(),
+      }),
+  borderWidth: lineWidth(),
 });
 
 /** The decision and its object as the title; `detail` adds only what changes it. */
-export function DialogHeader(props: { title: string; detail?: string; wrapTitle?: boolean }) {
+export function DialogHeader(props: {
+  title: string;
+  icon?: JSX.Element;
+  detail?: string;
+  wrapTitle?: boolean;
+}) {
+  const title = (
+    <Text
+      role="header"
+      style={[
+        { ...textStyle, fontWeight: fontWeights.semibold, color: C.text, flexShrink: 1 },
+        props.wrapTitle ? undefined : { numberOfLines: 2 },
+      ]}
+    >
+      {props.title}
+    </Text>
+  );
   return (
     <View style={{ gap: 8 }}>
-      <Text
-        role="header"
-        style={[
-          { ...textStyle, fontWeight: '600', color: C.text },
-          props.wrapTitle ? undefined : { numberOfLines: 2 },
-        ]}
-      >
-        {props.title}
-      </Text>
+      <If when={props.icon} else={title}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          {props.icon}
+          {title}
+        </View>
+      </If>
       <If when={props.detail}>
         <Text style={{ ...textStyle, color: C.secondary }}>{props.detail}</Text>
       </If>
@@ -170,4 +193,4 @@ export function DialogFooter(props: { children: JSX.Element }) {
   );
 }
 
-const textStyle = { fontSize: 14, lineHeight: platform.idiom === 'terminal' ? 16 : 20 };
+const textStyle = { fontSize: fontSizes.body, lineHeight: platform.idiom === 'terminal' ? 16 : 20 };

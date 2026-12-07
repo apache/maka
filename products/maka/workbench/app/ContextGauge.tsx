@@ -18,15 +18,15 @@
  */
 
 import { Canvas, signal, Text, View } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
 import type { ComposerContextUsage } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { composerToolbar } from './composerToolbar';
 import { tr } from './locale';
 import {
+  Button,
   C,
   captionTextStyle,
   floatingStyle,
-  quietFocusStyle,
   quietHoverStyle,
   radius,
   textTooltip,
@@ -76,8 +76,6 @@ export function ContextGauge(props: { usage: () => ComposerContextUsage }) {
           <Button
             accessibilityLabel={summary()}
             tooltip={textTooltip(() => (open() ? undefined : summary()))}
-            hoverStyle={quietHoverStyle()}
-            focusStyle={quietFocusStyle()}
             style={{
               width: 24,
               height: 28,

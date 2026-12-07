@@ -59,6 +59,30 @@ pub(crate) enum Zone {
     Named(u16),
 }
 
+/// How `timeZoneName` writes a zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ZoneName {
+    Short,
+    Long,
+    ShortOffset,
+    LongOffset,
+    ShortGeneric,
+    LongGeneric,
+}
+
+impl ZoneName {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            ZoneName::Short => "short",
+            ZoneName::Long => "long",
+            ZoneName::ShortOffset => "shortOffset",
+            ZoneName::LongOffset => "longOffset",
+            ZoneName::ShortGeneric => "shortGeneric",
+            ZoneName::LongGeneric => "longGeneric",
+        }
+    }
+}
+
 /// Resolved options: the fields to write.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub(crate) struct Format {
@@ -73,7 +97,7 @@ pub(crate) struct Format {
     pub(crate) fraction: u8,
     /// `None`: the locale's.
     pub(crate) hour_cycle: Option<HourCycle>,
-    pub(crate) zone_name: bool,
+    pub(crate) zone_name: Option<ZoneName>,
 }
 
 impl Format {
@@ -138,42 +162,65 @@ fn num(n: impl Into<i64>, style: Num) -> String {
     }
 }
 
-/// The name of a zone's offset (`UTC`, `GMT+8`, `GMT-5:30`), or the
-/// abbreviation the locale writes for it (`EST`).
-fn zone_name(zone: Zone, offset: i32, abbr: Option<&str>) -> String {
-    if zone == Zone::Utc {
-        return "UTC".to_owned();
-    }
-    if let Some(abbr) = abbr.filter(|a| !a.is_empty()) {
-        return abbr.to_owned();
-    }
+/// A zone's offset as browsers write it: `GMT+8` / `GMT-5:30`, and with
+/// `long` the zero-padded `GMT+08:00`.
+fn gmt_name(offset: i32, long: bool) -> String {
     if offset == 0 {
         return "GMT".to_owned();
     }
     let sign = if offset < 0 { '-' } else { '+' };
     let (h, m) = (offset.abs() / 60, offset.abs() % 60);
-    if m == 0 {
+    if long {
+        format!("GMT{sign}{h:02}:{m:02}")
+    } else if m == 0 {
         format!("GMT{sign}{h}")
     } else {
         format!("GMT{sign}{h}:{m:02}")
     }
 }
 
+/// The name `style` writes a zone by: the abbreviation (`EST`) or long name
+/// (`Eastern Standard Time`) the locale writes where it has one, else the
+/// offset (`GMT+5:30`, `GMT+05:30`).
+fn zone_name(
+    zone: Zone,
+    offset: i32,
+    abbr: Option<&str>,
+    long: Option<&str>,
+    style: ZoneName,
+) -> String {
+    if zone == Zone::Utc {
+        return "UTC".to_owned();
+    }
+    match style {
+        ZoneName::Short | ZoneName::ShortGeneric | ZoneName::LongGeneric => abbr
+            .filter(|a| !a.is_empty())
+            .map_or_else(|| gmt_name(offset, false), str::to_owned),
+        ZoneName::Long => long
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| gmt_name(offset, true), str::to_owned),
+        ZoneName::ShortOffset => gmt_name(offset, false),
+        ZoneName::LongOffset => gmt_name(offset, true),
+    }
+}
+
 /// The parts of the time `ms` (milliseconds since the epoch), written
 /// `offset` minutes east of UTC (the zone's offset at that time), the zone
-/// named by `abbr` where it has one (a named zone's: `EST`).
+/// named by `abbr` where it has one (a named zone's: `EST`) and by `long`
+/// where the data has that (`Eastern Standard Time`).
 pub(crate) fn format(
     ms: f64,
     offset: i32,
     zone: Zone,
     abbr: Option<&str>,
+    long: Option<&str>,
     f: &Format,
     dates: &Dates,
 ) -> Vec<Part> {
     let c = civil(ms + f64::from(offset) * 60_000.0);
     let mut parts = Vec::new();
     let date = date_parts(&c, f, dates);
-    let time = time_parts(&c, f, dates, zone, offset, abbr);
+    let time = time_parts(&c, f, dates, zone, offset, abbr, long);
     let has_date = !date.is_empty();
     parts.extend(date);
     if has_date && !time.is_empty() {
@@ -318,6 +365,7 @@ fn time_parts(
     zone: Zone,
     offset: i32,
     abbr: Option<&str>,
+    long: Option<&str>,
 ) -> Vec<Part> {
     let mut parts = Vec::new();
     let cycle = f.cycle(dates);
@@ -374,8 +422,12 @@ fn time_parts(
         );
     }
     if clock.is_empty() {
-        if f.zone_name {
-            field(&mut parts, "timeZoneName", zone_name(zone, offset, abbr));
+        if let Some(style) = f.zone_name {
+            field(
+                &mut parts,
+                "timeZoneName",
+                zone_name(zone, offset, abbr, long, style),
+            );
         }
         return parts;
     }
@@ -403,9 +455,13 @@ fn time_parts(
             literal(&mut parts, &dates.hour_suffix);
         }
     }
-    if f.zone_name {
+    if let Some(style) = f.zone_name {
         literal(&mut parts, " ");
-        field(&mut parts, "timeZoneName", zone_name(zone, offset, abbr));
+        field(
+            &mut parts,
+            "timeZoneName",
+            zone_name(zone, offset, abbr, long, style),
+        );
     }
     parts
 }
@@ -420,7 +476,7 @@ mod tests {
 
     fn fmt(tag: &str, f: Format) -> String {
         let locale = resolve(&[tag.to_owned()], "en-US");
-        format(T, 0, Zone::Utc, None, &f, &locale.dates)
+        format(T, 0, Zone::Utc, None, None, &f, &locale.dates)
             .into_iter()
             .map(|p| p.value)
             .collect()
@@ -436,7 +492,7 @@ mod tests {
         second: None,
         fraction: 0,
         hour_cycle: None,
-        zone_name: false,
+        zone_name: None,
     };
 
     const TIME: Format = Format {
@@ -449,7 +505,7 @@ mod tests {
         second: Some(Num::Numeric),
         fraction: 0,
         hour_cycle: None,
-        zone_name: false,
+        zone_name: None,
     };
 
     #[test]
@@ -612,7 +668,7 @@ mod tests {
         };
         assert_eq!(fmt("en-US", fraction), "15:04:05.67");
         let zone = Format {
-            zone_name: true,
+            zone_name: Some(ZoneName::Short),
             ..TIME
         };
         assert_eq!(fmt("en-US", zone), "3:04:05 PM UTC");
@@ -635,8 +691,9 @@ mod tests {
             8 * 60,
             Zone::Offset(480),
             None,
+            None,
             &Format {
-                zone_name: true,
+                zone_name: Some(ZoneName::Short),
                 ..TIME
             },
             &locale.dates,

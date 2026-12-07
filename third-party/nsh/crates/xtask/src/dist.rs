@@ -6,7 +6,9 @@
 //! dist/nsh/runtime/ios/iphonesimulator/{nsh-ios-app,nsh-ios-host}
 //! dist/nsh/runtime/ios/maccatalyst/nsh-ios-host                development host
 //! dist/nsh/runtime/macos/{nsh-macos-host,nsh-macos-app}        development host, packaged app runner
+//! dist/nsh/runtime/macos/nsh-macos-app.link/                   the runner's link kit (arm64), linker/ its linker
 //! dist/nsh/runtime/linux/{nsh-linux-host,nsh-linux-app}        development host, packaged app runner
+//! dist/nsh/runtime/linux/nsh-linux-app.link/                   the runner's link kit (x86_64), linker/ its linker
 //! dist/nsh/runtime/windows/{nsh-windows-host,nsh-windows-app}.exe  development host, packaged app runner
 //! dist/nsh/runtime/windows/nsh-windows-app.link/               the runner's link kit (x86_64), bin/ld.lld.exe its linker
 //! dist/nsh/runtime/gpui/nsh-gpui-host[.exe]                   development host (GPUI; apps embed it, never package it)
@@ -71,7 +73,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
     if out.exists() {
         fs::remove_dir_all(&out)?;
     }
-    let release = root.join("target");
+    let release = crate::cargo::target_dir()?.to_owned();
 
     // The GPUI host comes after every other build, `--locked` as they all
     // are: its workspace's lock is checked first, so that a stale one fails
@@ -98,16 +100,16 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         ios_runtimes(&release, &out)?;
     }
     if cfg!(target_os = "macos") {
-        for (package, what) in [
-            ("nsh-macos-host", "the development host for macOS"),
-            ("nsh-macos-app", "the release runner for macOS"),
-        ] {
-            cargo(&["build", "--release", "-p", package], what)?;
-            copy_executable(
-                &release.join("release").join(package),
-                &out.join("runtime/macos").join(package),
-            )?;
-        }
+        let package = "nsh-macos-host";
+        cargo(
+            &["build", "--release", "-p", package],
+            "the development host for macOS",
+        )?;
+        copy_executable(
+            &release.join("release").join(package),
+            &out.join("runtime/macos").join(package),
+        )?;
+        macos_runner(&root, &release, &out.join("runtime/macos"))?;
     }
     if cfg!(target_os = "linux") {
         // Web views need WebKitGTK 6.0 to build (and then to run packaged
@@ -122,27 +124,17 @@ pub(crate) fn dist() -> anyhow::Result<()> {
                 "no WebKitGTK 6.0 (libwebkitgtk-6.0-dev): the Linux runtime shows placeholders for web views",
             );
         }
-        for (package, what) in [
-            ("nsh-linux-host", "the development host for Linux"),
-            ("nsh-linux-app", "the release runner for Linux"),
-        ] {
-            let mut args = vec!["build", "--release", "-p", package];
-            if !webkit {
-                args.push("--no-default-features");
-                // Without web views only: the release runner keeps the rest.
-                if package == "nsh-linux-app" {
-                    args.extend([
-                        "--features",
-                        "js,shader,editor,highlight,math,plot,rich-editor,zlib,crypto,websocket,updater,svg,net,sound",
-                    ]);
-                }
-            }
-            cargo(&args, what)?;
-            copy_executable(
-                &release.join("release").join(package),
-                &out.join("runtime/linux").join(package),
-            )?;
+        let package = "nsh-linux-host";
+        let mut args = vec!["build", "--release", "-p", package];
+        if !webkit {
+            args.push("--no-default-features");
         }
+        cargo(&args, "the development host for Linux")?;
+        copy_executable(
+            &release.join("release").join(package),
+            &out.join("runtime/linux").join(package),
+        )?;
+        linux_runner(&root, &release, &out.join("runtime/linux"), webkit)?;
     }
     if cfg!(windows) {
         let package = "nsh-windows-host";
@@ -162,25 +154,26 @@ pub(crate) fn dist() -> anyhow::Result<()> {
     if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         let package = "nsh-gpui-host";
         // The GPUI backend is a workspace of its own (`crates/gpui`), built
-        // into the same `target/`; huacnlee/cargo ignores `--target-dir`
-        // and puts it in the GPUI workspace's own `target/`. The host is
-        // taken from whichever of the two the build wrote.
+        // into the same target directory; huacnlee/cargo ignores
+        // `--target-dir` and puts it in the GPUI workspace's own `target/`.
+        // The host is taken from whichever of the two the build wrote.
         let built = [release.clone(), root.join("crates/gpui/target")]
             .map(|dir| dir.join("release").join(exe(package)));
         for file in &built {
             remove(file)?;
         }
-        cargo(
-            &[
-                "build",
-                "--release",
-                "--manifest-path",
-                "crates/gpui/Cargo.toml",
-                "--target-dir",
-                "target",
-                "-p",
-                package,
-            ],
+        term::cargo(
+            crate::cargo::command("build")
+                .current_dir(&root)
+                .args([
+                    "--release",
+                    "--manifest-path",
+                    "crates/gpui/Cargo.toml",
+                    "-p",
+                    package,
+                    "--target-dir",
+                ])
+                .arg(&release),
             "the development host for GPUI",
         )?;
         let host = built
@@ -573,6 +566,159 @@ fn windows_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result
     )?;
     copy(&rust_lld()?, &kit.join("bin/ld.lld.exe"))?;
     step.done("made the Windows runner's link kit");
+    Ok(())
+}
+
+/// The macOS release runner. On Apple silicon it is linked from the one
+/// object of a fat LTO build, and its link kit made next to it (#1644): `nsh
+/// package` links it again with only the parts an app imports, with the
+/// kit's `rust-lld` (the component `macos-linker`) and no Xcode. On Intel
+/// Macs it is built as before, with no kit.
+fn macos_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result<()> {
+    let package = "nsh-macos-app";
+    let what = "the release runner for macOS";
+    let built = release.join("release");
+    let runner = built.join(package);
+    if !cfg!(target_arch = "aarch64") {
+        cargo(&["build", "--release", "-p", package], what)?;
+        return copy_executable(&runner, &runtime.join(package));
+    }
+    let link_args = built.join("nsh-macos-app.link-args.txt");
+    // Cargo runs rustc again, which prints the link's arguments, only when
+    // the runner is not there.
+    remove(&runner)?;
+    remove(&link_args)?;
+    // Fat LTO over one codegen unit, as the release profile has it: the
+    // kit holds the one object it makes, and ld64 still drops what only a
+    // part's gate reaches (each function is an atom of its own,
+    // `.subsections_via_symbols`), a part an app does not import with it.
+    // A fifth smaller than without LTO, its kit under half the size.
+    // `--config` wins over the release workflow's `CARGO_PROFILE_RELEASE_*`.
+    let print = format!("link-args={}", link_args.display());
+    cargo(
+        &[
+            "rustc",
+            "--release",
+            "-p",
+            package,
+            "--bin",
+            package,
+            "--config",
+            "profile.release.lto=\"fat\"",
+            "--config",
+            "profile.release.codegen-units=1",
+            "--",
+            "-C",
+            "save-temps",
+            "--print",
+            &print,
+        ],
+        what,
+    )?;
+    copy_executable(&runner, &runtime.join(package))?;
+
+    let kit = runtime.join("nsh-macos-app.link");
+    let step = term::Step::start("making the macOS runner's link kit");
+    term::run(
+        Command::new("node")
+            .arg(root.join("crates/nsh-macos-app/script/link-kit.js"))
+            .arg(&link_args)
+            .arg(&runner)
+            .arg(&kit),
+    )?;
+    // rust-lld loads the toolchain's libLLVM through `@loader_path/../lib`.
+    let lld = rust_lld()?;
+    let llvm = lld
+        .ancestors()
+        .nth(5)
+        .map(|sysroot| sysroot.join("lib/libLLVM.dylib"))
+        .filter(|dylib| dylib.is_file())
+        .context("no libLLVM.dylib in the toolchain's lib/ for rust-lld")?;
+    copy(&lld, &kit.join("linker/bin/rust-lld"))?;
+    copy(&llvm, &kit.join("linker/lib/libLLVM.dylib"))?;
+    step.done("made the macOS runner's link kit");
+    Ok(())
+}
+
+/// The Linux release runner, into `runtime`, with every part of
+/// `nsh/base` (without WebKitGTK, web views are placeholders). On x86_64 it
+/// is built without LTO and comes with its link kit `nsh-linux-app.link/`
+/// (objects and static libraries without rustc's metadata, glibc's start
+/// files, `link.rsp`) and the linker in the kit's `linker/` (the
+/// toolchain's `rust-lld` and its LLVM library, the `linux-linker`
+/// component): `nsh package`
+/// links it again with only the parts an app imports (#1644). On arm64 it
+/// is built as before, without a kit.
+fn linux_runner(root: &Path, release: &Path, runtime: &Path, webkit: bool) -> anyhow::Result<()> {
+    let package = "nsh-linux-app";
+    let what = "the release runner for Linux";
+    let mut features = Vec::new();
+    if !webkit {
+        // Without web views only: the release runner keeps the rest.
+        features.extend([
+            "--no-default-features",
+            "--features",
+            "js,shader,editor,highlight,math,plot,rich-editor,zlib,crypto,websocket,updater,svg,net,sound",
+        ]);
+    }
+    let built = release.join("release");
+    let runner = built.join(package);
+    if !cfg!(target_arch = "x86_64") {
+        let mut args = vec!["build", "--release", "-p", package];
+        args.extend(&features);
+        cargo(&args, what)?;
+        return copy_executable(&runner, &runtime.join(package));
+    }
+    let link_args = built.join("nsh-linux-app.link-args.txt");
+    // Cargo runs rustc again, which prints the link's arguments, only when
+    // the runner is not there.
+    remove(&runner)?;
+    remove(&link_args)?;
+    // Without LTO: the kit's objects stay per crate, and the link drops the
+    // sections of a part an app does not import. `--config` wins over the
+    // release workflow's `CARGO_PROFILE_RELEASE_*`.
+    let print = format!("link-args={}", link_args.display());
+    let mut args = vec!["rustc", "--release", "-p", package, "--bin", package];
+    args.extend(&features);
+    args.extend([
+        "--config",
+        "profile.release.lto=false",
+        "--config",
+        "profile.release.codegen-units=16",
+        "--",
+        "-C",
+        "save-temps",
+        "--print",
+        &print,
+    ]);
+    cargo(&args, what)?;
+    copy_executable(&runner, &runtime.join(package))?;
+
+    let kit = runtime.join("nsh-linux-app.link");
+    let step = term::Step::start("making the Linux runner's link kit");
+    term::run(
+        Command::new("node")
+            .arg(root.join("crates/nsh-linux-app/script/link-kit.js"))
+            .arg(&link_args)
+            .arg(&kit),
+    )?;
+    // `rust-lld` loads the toolchain's LLVM library (its RUNPATH has
+    // `$ORIGIN/../lib`).
+    let lld = rust_lld()?;
+    copy(&lld, &kit.join("linker/bin/ld.lld"))?;
+    let toolchain_lib = lld
+        .ancestors()
+        .nth(5)
+        .context("rust-lld's sysroot")?
+        .join("lib");
+    for entry in fs::read_dir(&toolchain_lib)? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with("libLLVM") && name.contains(".so") {
+            copy(&path, &kit.join("linker/lib").join(&*name))?;
+        }
+    }
+    step.done("made the Linux runner's link kit");
     Ok(())
 }
 

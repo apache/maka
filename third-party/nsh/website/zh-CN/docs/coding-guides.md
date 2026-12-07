@@ -194,7 +194,7 @@ NSH 使用持久状态与声明式构建，采用 Solid 的模型（[响应式](
 | `computed(fn)` | 创建时 | 它读取的 signal 变化时 |
 | `effect(fn)` | 本轮的元素创建之后 | 它读取的 signal 变化时 |
 | `each` / `<Each>` 的一行 | 它的 key 第一次出现时 | 从不；变化的是它的 item 和 index signal |
-| `virtual_list` / `<List>` 的一个单元格 | 每个单元格一次 | 从不；单元格会被分配给其他行 |
+| `list` / `<List>` 的一个单元格 | 每个单元格一次 | 从不；单元格会被分配给其他行 |
 
 - 正在运行的组件是**归属者**：它运行期间创建的 effect、computed 值、任务、定时器、按键绑定和 cleanup 都属于它，随它一起
   释放；
@@ -626,8 +626,10 @@ view()
 通过应用的主题文件（`nsh.json` 的 `"theme"`）修改主题，或让嵌入应用提供它自己的主题：主题变化时，引用 token 的类名和读取
 `theme()` 的 Rust 绑定都会原生地重新设置样式，无需运行任何 JavaScript。把 token 的值复制到自己的 signal 中的代码就不再跟随它。
 
-向外绘制的焦点环需要空间，带 `overflow: hidden`（`overflow-hidden`）的祖先会裁掉它。优先让布局留出空间；产品确实需要大量
-裁剪时，在控件内部绘制获得焦点的状态，不能悄悄消除键盘焦点。
+向外绘制的焦点环需要空间：会裁剪的祖先（`overflow: hidden`、滚动视图、列表）会裁掉超出其边缘的部分。视图处于焦点状态
+（`focus:`、`focus-visible:`、`focus-within:`）时，NSH 会对照这些祖先检查它向外的焦点环（`outline`、`ring-*`），会被裁掉的
+焦点环改画在视图边框内侧，键盘焦点不会消失。滚动视图按内容的边缘计算，而不是按可视区域。仍应优先让布局留出空间：
+画在内侧的焦点环会盖住控件边缘，也不如外侧醒目。
 
 ### 用户的字号就是应用的缩放
 
@@ -787,7 +789,7 @@ view()
 
 ## 列表、表格与大数据集
 
-数据可能超过小型有界集合时，使用 [`List`](./lists.md)（Rust 中的 `virtual_list`）。行的标识与可见位置分开，不要在每次
+数据可能超过小型有界集合时，使用 [`List`](./lists.md)（Rust 中的 `list`）。行的标识与可见位置分开，不要在每次
 更新时复制全量数据。让列表拥有复用、滚动协调与可见范围，行函数拥有行的表现。
 
 分离以下状态：
@@ -824,7 +826,7 @@ const liked = signal<Set<number>>(new Set());
 ```rust tabs
 let liked = signal(HashSet::<u32>::new());
 
-virtual_list(move || posts.with(Vec::len), move |at| {
+list(move || posts.with(Vec::len), move |at| {
     let post = computed(move || posts.with(|p| p[at.index()].clone()));
     view()
         .flex_row()

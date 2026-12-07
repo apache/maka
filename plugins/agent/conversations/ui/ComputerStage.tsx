@@ -31,14 +31,15 @@ import {
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import {
+  Button,
   C,
-  controlFocusStyle,
   controlHoverStyle,
   floatingShadow,
+  quietFocusStyle,
   radius,
+  fontSizes,
 } from '../../../../products/maka/workbench/app/ui';
 import { errorMessage } from '../../../../products/maka/workbench/app/text';
 import type {
@@ -295,7 +296,8 @@ export function ComputerStage(props: {
                           transitionTimingFunction: 'ease-out',
                         }}
                         hoverStyle={{ opacity: 0.95 }}
-                        focusStyle={controlFocusStyle()}
+                        activeStyle={{ opacity: 0.85 }}
+                        focusStyle={quietFocusStyle()}
                       >
                         <View
                           style={{
@@ -347,7 +349,9 @@ export function ComputerStage(props: {
                   backgroundColor: C.raised,
                 }}
               >
-                <Text style={{ fontSize: 11, color: error() ? C.warning : C.secondary }}>
+                <Text
+                  style={{ fontSize: fontSizes.caption, color: error() ? C.warning : C.secondary }}
+                >
                   {tr(
                     stage.hidden()
                       ? 'computer.title'
@@ -357,7 +361,7 @@ export function ComputerStage(props: {
                   )}
                 </Text>
                 <If when={!stage.hidden() && error()}>
-                  <Text style={{ fontSize: 10, color: C.secondary, numberOfLines: 3 }}>
+                  <Text style={{ fontSize: fontSizes.micro, color: C.secondary, numberOfLines: 3 }}>
                     {error()}
                   </Text>
                 </If>
@@ -368,8 +372,7 @@ export function ComputerStage(props: {
                 accessibilityLabel={tr('computer.retry_live_view')}
                 onPress={stage.retry}
                 style={iconButton()}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                focusStyle={quietFocusStyle()}
               >
                 <Icon name="refresh" size={14} color={C.secondary} />
               </Button>
@@ -377,7 +380,7 @@ export function ComputerStage(props: {
             <If when={!stage.hidden() && presented() !== null}>
               <Text
                 style={{
-                  fontSize: 10,
+                  fontSize: fontSizes.micro,
                   color: C.secondary,
                   maxWidth: 120,
                   flexShrink: 1,
@@ -393,8 +396,7 @@ export function ComputerStage(props: {
                 )}
                 onPress={inputAction(stage.togglePin, null)}
                 style={iconButton()}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                focusStyle={quietFocusStyle()}
               >
                 <Icon name="pin" size={14} color={stage.pinned() ? C.accentText : C.secondary} />
               </Button>
@@ -403,8 +405,7 @@ export function ComputerStage(props: {
                   accessibilityLabel={tr('computer.follow_agent')}
                   onPress={inputAction(stage.follow, null)}
                   style={iconButton()}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
+                  focusStyle={quietFocusStyle()}
                 >
                   <Icon name="play" size={14} color={C.secondary} />
                 </Button>
@@ -416,8 +417,7 @@ export function ComputerStage(props: {
               )}
               onPress={inputAction(() => stage.hidden.set(!stage.hidden()), null)}
               style={iconButton()}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
             >
               <Icon name={stage.hidden() ? 'expand' : 'close'} size={14} color={C.secondary} />
             </Button>

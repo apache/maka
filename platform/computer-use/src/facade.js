@@ -675,9 +675,45 @@ const observation = async (method, options = {}) => {
   await showTopics(observationTopics(method));
   return value;
 };
+const validateAppReference = (target) => {
+  if (typeof target === 'string' && target.trim().length > 0) return target;
+  if (
+    target &&
+    typeof target === 'object' &&
+    !Array.isArray(target) &&
+    typeof target.windowId === 'number' &&
+    Number.isInteger(target.windowId) &&
+    target.windowId >= 0
+  ) {
+    return { windowId: target.windowId };
+  }
+  throw new ErrorClass(
+    'cua.getApp expects a non-empty app name/bundle ID/path string or { windowId: number } (e.g. cua.getApp("Notes") or cua.getApp({ windowId: 60059 }); call cua.listWindows() or cua.rewriteDocumentation() for help)',
+  );
+};
+const validatePosition = (position, method, allowStringId = false) => {
+  if (typeof position === 'number' && Number.isInteger(position) && position >= 0) return position;
+  if (allowStringId && typeof position === 'string' && position.trim().length > 0) return position;
+  if (
+    Array.isArray(position) &&
+    position.length === 2 &&
+    typeof position[0] === 'number' &&
+    Number.isFinite(position[0]) &&
+    typeof position[1] === 'number' &&
+    Number.isFinite(position[1])
+  ) {
+    return position;
+  }
+  throw new ErrorClass(
+    `${method} expects an element index (number) or [x, y] coordinates (e.g. ${method}(9) or ${method}([400, 300]))`,
+  );
+};
 const nativeDirection = (value) => {
-  if (nativePlatform === 'mac' && typeof value === 'string') value = value.trim().toLowerCase();
-  switch (value) {
+  if (typeof value !== 'string') {
+    throw new ErrorClass("scroll direction must be 'up', 'down', 'left', or 'right'");
+  }
+  const normalized = nativePlatform === 'mac' ? value.trim().toLowerCase() : value;
+  switch (normalized) {
     case 'u':
       return 'up';
     case 'd':
@@ -686,8 +722,13 @@ const nativeDirection = (value) => {
       return 'left';
     case 'r':
       return 'right';
+    case 'up':
+    case 'down':
+    case 'left':
+    case 'right':
+      return normalized;
     default:
-      return value;
+      throw new ErrorClass("scroll direction must be 'up', 'down', 'left', or 'right'");
   }
 };
 const nativeClickOptions = (options) => {
@@ -713,7 +754,30 @@ const nativeClickOptions = (options) => {
   }
   return { ...options, mouseButton: value };
 };
-const bind = async (method, args, document = true) => {
+const nativeDragOptions = (options) => {
+  if (!options || options.button === undefined) return options;
+  let value = options.button;
+  if (nativePlatform === 'mac') {
+    if (typeof value === 'number') {
+      if (value === 0) value = 'left';
+      else if (value === 1) value = 'right';
+      else if (value === 2) value = 'middle';
+    } else if (typeof value === 'string') value = value.trim().toLowerCase();
+  }
+  switch (value) {
+    case 'l':
+      value = 'left';
+      break;
+    case 'r':
+      value = 'right';
+      break;
+    case 'm':
+      value = 'middle';
+      break;
+  }
+  return { ...options, button: value };
+};
+const bind = async (method, args, document = true, emit = true) => {
   const result = await invoke(method, args);
   if (result === null) return undefined;
   const handle = result.handle;
@@ -721,7 +785,18 @@ const bind = async (method, args, document = true) => {
     const value = await invoke('observe', { handle, kind, options });
     if (options.emit !== false) {
       if (value.state !== undefined) write(value.state);
-      if (value.image) await emitImage(value.image);
+      if (value.image) {
+        await emitImage(value.image);
+        if (value.imageDimensions?.width > 0 && value.imageDimensions?.height > 0) {
+          write(
+            'Screenshot: ' +
+              value.imageDimensions.width +
+              'x' +
+              value.imageDimensions.height +
+              ' px',
+          );
+        }
+      }
     }
     const screenshot = value.image ? decode(value.image.data) : undefined;
     if (kind === 'screenshot' && screenshot === undefined)
@@ -767,8 +842,14 @@ const bind = async (method, args, document = true) => {
     getScreenshot: (options) => observe('screenshot', options),
     getAXStateAndScreenshot: (options) => observe('both', options),
     click: (target, options = {}) => action('click', { target, options }),
-    drag: (from, to) => action('drag', { from, to }),
-    scroll: (target, direction, distance) => action('scroll', { target, direction, distance }),
+    drag: (from, to, options = {}) =>
+      action('drag', { from, to, options: nativeDragOptions(options) }),
+    scroll: (target, direction, distance) =>
+      action('scroll', {
+        target: validatePosition(target, 'scroll'),
+        direction: nativeDirection(direction),
+        distance,
+      }),
     setValue: (index, value) => action('setValue', { index, value }),
     selectText: (index, text, options = {}) => action('selectText', { index, text, options }),
     performSecondaryAction: (index, actionName) =>
@@ -813,7 +894,7 @@ const bind = async (method, args, document = true) => {
                 }
               },
               click: (position, options) => target.click(position, options),
-              drag: (from, to) => target.drag(from, to),
+              drag: (from, to, options) => target.drag(from, to, options),
               paste: (index, text, options) =>
                 target.paste(index, text, { format: options?.format }),
               performSecondaryAction: (index, name) => target.performSecondaryAction(index, name),
@@ -832,7 +913,7 @@ const bind = async (method, args, document = true) => {
         : {}),
       click: (position, options = {}) =>
         action('click', {
-          target: position,
+          target: validatePosition(position, 'click'),
           options: nativeClickOptions({
             ...(options?.mouseButton === undefined ? {} : { mouseButton: options.mouseButton }),
             ...(options?.clickCount === undefined ? {} : { clickCount: options.clickCount }),
@@ -1062,9 +1143,15 @@ const bind = async (method, args, document = true) => {
     if (nativePlatform === 'linux') {
       Object.assign(target, {
         click: (position, options = {}) => {
-          const input = Array.isArray(position)
-            ? { x: position[0], y: position[1] }
-            : { element_id: String(position) };
+          if (options?.deliveryMode !== undefined && options.deliveryMode !== 'background') {
+            throw new ErrorClass(
+              'unsupported: Linux click does not support foreground deliveryMode; call app.bringToFront() before app.click(...)',
+            );
+          }
+          const validated = validatePosition(position, 'click', true);
+          const input = Array.isArray(validated)
+            ? { x: validated[0], y: validated[1] }
+            : { element_id: String(validated) };
           const projected = {};
           const mouseButton = options?.mouseButton;
           if (mouseButton !== undefined) projected.mouseButton = mouseButton;
@@ -1085,13 +1172,14 @@ const bind = async (method, args, document = true) => {
           return action('linuxDrag', { input: parse(stringify(input)) });
         },
         scroll: (position, direction, distance) => {
+          const validated = validatePosition(position, 'scroll', true);
           if (typeof distance === 'number')
             throw new ErrorClass('Linux scroll accepts { pixels }, not pages.');
           const input = { direction: nativeDirection(direction) };
-          if (Array.isArray(position)) {
-            input.x = position[0];
-            input.y = position[1];
-          } else input.element_id = String(position);
+          if (Array.isArray(validated)) {
+            input.x = validated[0];
+            input.y = validated[1];
+          } else input.element_id = String(validated);
           if (distance !== undefined) input.pixels = distance.pixels;
           return action('linuxScroll', { input: parse(stringify(input)) });
         },
@@ -1100,12 +1188,12 @@ const bind = async (method, args, document = true) => {
       Object.assign(target, {
         click: (position, options = {}) =>
           action('click', {
-            target: position,
+            target: validatePosition(position, 'click'),
             options: nativeClickOptions(options),
           }),
         scroll: (position, direction, distance) =>
           action('scroll', {
-            target: position,
+            target: validatePosition(position, 'scroll'),
             direction: nativeDirection(direction),
             distance,
           }),
@@ -1121,7 +1209,7 @@ const bind = async (method, args, document = true) => {
     });
   }
   if (result.kind === 'tab') target.capabilities = tabCapabilities(result, handle);
-  if (result.state !== undefined) write(result.state);
+  if (emit && result.state !== undefined) write(result.state);
   if (document)
     await showTopics(result.kind === 'app' ? ['core', 'actions'] : ['core', 'actions', 'browser']);
   return Object.freeze(target);
@@ -1747,7 +1835,23 @@ Object.defineProperty(globalThis, 'cua', {
     getState: (options) => observation('getState', options),
     listApps: (options) => observation('listApps', options),
     listWindows: (options) => observation('listWindows', options),
-    getApp: (target) => bind('getApp', { target }),
+    getApp: (target, options = {}) => {
+      if (
+        options !== undefined &&
+        (typeof options !== 'object' || options === null || Array.isArray(options))
+      ) {
+        throw new ErrorClass('cua.getApp options must be an object (e.g. { emit: false })');
+      }
+      if (options?.emit !== undefined && typeof options.emit !== 'boolean') {
+        throw new ErrorClass('cua.getApp options.emit must be a boolean');
+      }
+      return bind(
+        'getApp',
+        { target: validateAppReference(target) },
+        true,
+        options?.emit !== false,
+      );
+    },
     listBrowsers: (options) => observation('listBrowsers', options),
     listTabs: (options) => observation('listTabs', options),
     browsers,

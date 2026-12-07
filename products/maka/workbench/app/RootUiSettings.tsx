@@ -19,12 +19,13 @@
 
 import { inputAction, List, platform, signal, Text, View, windowSize } from 'nsh';
 import { cardRaisedActiveStyle, cardRaisedHoverStyle, SettingsRow } from './SettingsPage';
-import { Button, Input, Popover } from 'nsh/base';
+import { Input, Popover } from 'nsh/base';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { rootUiTitle, type RootUiSettingsOwner } from './rootUiSettingsState';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -34,6 +35,7 @@ import {
   inputBorderRadius,
   inputTextStyle,
   menuRowHoverStyle,
+  PILL,
   quietFocusStyle,
   radius,
 } from './ui';
@@ -78,7 +80,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
                 minHeight: platform.idiom === 'terminal' ? 16 : 28,
                 paddingLeft: platform.idiom === 'terminal' ? 0 : 10,
                 paddingRight: platform.idiom === 'terminal' ? 0 : 6,
-                borderRadius: radius(8),
+                borderRadius: platform.idiom === 'terminal' ? radius(8) : radius(PILL),
                 backgroundColor: platform.idiom === 'terminal' ? undefined : C.cardRaised,
                 flexDirection: 'row',
                 gap: 6,
@@ -97,7 +99,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
           <If when={open()}>
             <Input
               accessibilityLabel={tr('Search interfaces')}
-              autoFocus
+              autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
               value={owner.query()}
               onChange={({ value }) => owner.query.set(value)}
               placeholder={tr('Search interfaces…')}
@@ -143,7 +145,6 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
                     alignItems: 'center',
                   }}
                   selectedStyle={menuRowHoverStyle()}
-                  hoverStyle={menuRowHoverStyle()}
                   focusStyle={menuRowHoverStyle()}
                   disabledStyle={controlDisabledStyle}
                 >

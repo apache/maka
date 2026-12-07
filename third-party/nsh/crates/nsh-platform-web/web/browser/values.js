@@ -1,5 +1,7 @@
 // Browser values held across the Wasm boundary. IDs include a generation:
-// a delayed callback cannot accidentally address a recycled slot.
+// a delayed callback cannot accidentally address a recycled slot. A slot
+// whose generations are used up rests until the next accounting (`collect`),
+// which runs outside every call into Wasm, and starts over then (`release`).
 const INDEX_BITS = 20;
 const INDEX_MASK = (1 << INDEX_BITS) - 1;
 const MAX_GENERATION = (1 << (32 - INDEX_BITS)) - 1;
@@ -29,6 +31,9 @@ export class Values {
   constructor() {
     this.slots = [undefined, null, false, true].map(value => ({ value, refs: Infinity, generation: 0 }));
     this.freeSlots = [];
+    // Slots whose generations were used up, back in `freeSlots` at the next
+    // accounting.
+    this.resting = [];
     this.closed = false;
     this.error = null;
     this.hasError = false;
@@ -73,6 +78,7 @@ export class Values {
   }
   slot(id) {
     if (this.closed) throw new Error("the app was disposed");
+    id >>>= 0;
     const slot = this.slots[id & INDEX_MASK];
     if (!slot || slot.refs === 0 || slot.generation !== (id >>> INDEX_BITS)) {
       throw new ReferenceError("a browser value was released");
@@ -172,6 +178,8 @@ export class Values {
       this.mirrors = mirrors;
       this.edges = null;
     } finally {
+      // No call into Wasm runs now, so no frame holds a released id.
+      if (this.resting.length) { this.freeSlots.push(...this.resting); this.resting.length = 0; }
       this.depth--;
       this.lastCollectCost = pageNow() - this.lastCollect;
     }
@@ -184,8 +192,10 @@ export class Values {
         ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value,
     ]));
   }
-  retain(id) { this.slot(id).refs++; return id; }
+  retain(id) { id >>>= 0; this.slot(id).refs++; return id; }
   release(id) {
+    // Wasm passes ids as i32: from generation 2048 on they arrive negative.
+    id >>>= 0;
     if (this.closed || id < 4) return;
     const slot = this.slot(id);
     if (--slot.refs !== 0) return;
@@ -193,10 +203,18 @@ export class Values {
     slot.symbol = undefined;
     slot.value = undefined;
     slot.weak = undefined;
-    // Retire slots at generation exhaustion instead of allowing ABA.
     if (slot.generation < MAX_GENERATION) {
       slot.generation++;
       this.freeSlots.push(id & INDEX_MASK);
+    } else {
+      // Retired for good, a slot that keeps being reused (a canvas or a
+      // signal updated every frame) grew the table by one every few seconds
+      // until it ran out of ids (#3725). Its generations start over once no
+      // call into Wasm runs: a released id is only ever held by the frames
+      // of the call that released it, and Rust's handles are counted
+      // (`refs`), so their slots are never free.
+      slot.generation = 0;
+      this.resting.push(id & INDEX_MASK);
     }
   }
   with(values, body) {
@@ -224,6 +242,7 @@ export class Values {
     this.collectTimer = 0;
     this.slots.length = 0;
     this.freeSlots.length = 0;
+    this.resting.length = 0;
     this.nodes.clear();
     this.classPeers.clear();
     this.accessors.clear();
@@ -244,7 +263,7 @@ export class Values {
   imports(memory) {
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
-    const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr, length);
+    const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length);
     const text = (ptr, length) => decoder.decode(bytes(ptr, length));
     // Op 49 packs an array's items (or an object's fields) into `scratch`
     // for one copy into Rust's buffer (`unpack` in values.rs reads it); a
@@ -325,7 +344,7 @@ export class Values {
             return this.put(description ?? String(value));
           }
           case 14: return this.slot(a).node ?? 0;
-          case 15: return this.put(this.nodes.get(a)?.deref() ?? null);
+          case 15: return this.put(this.nodes.get(a >>> 0)?.deref() ?? null);
           case 16: return this.retain(a);
           case 17: this.release(a); return 0;
           case 18: return this.put(number);
@@ -351,8 +370,8 @@ export class Values {
             if (identity === undefined) { identity = this.nextIdentity++; this.identities.set(v, identity); }
             return identity;
           }
-          case 34: this.attach(this.get(a), b); return 0;
-          case 35: this.settle(b, this.get(a)); return 0;
+          case 34: this.attach(this.get(a), b >>> 0); return 0;
+          case 35: this.settle(b >>> 0, this.get(a)); return 0;
           case 36: { const ErrorType = { Error, TypeError, RangeError }[this.get(a)] ?? Error; return this.put(new ErrorType(this.get(b))); }
           case 37: this.error = this.get(a); this.hasError = true; return EXCEPTION;
           case 38: {
@@ -364,14 +383,15 @@ export class Values {
             } catch { /* Preserve the original exception, including hostile getters. */ }
             return this.put(message);
           }
-          case 39: return this.put(this.makeNode(a, b !== 0));
+          case 39: return this.put(this.makeNode(a >>> 0, b !== 0));
           case 42: { const error = this.hasError ? this.error : new Error(text(b, c)); this.error = null; this.hasError = false; this.report(error); return 0; }
           case 41: return this.put(new File([this.get(a)], this.get(b), { type: this.get(c), lastModified: Number.isNaN(number) ? Date.now() : number }));
           // A `Blob` of the bytes `a` of MIME type `b` (`OffscreenCanvas.convertToBlob`'s).
           case 51: return this.put(new Blob([this.get(a)], { type: this.get(b) }));
+          case 52: return this.put(this.rustSignal(this.get(a)));
           case 43: return this.put(String(this.get(a)));
           case 45: return Number(this.hasError);
-          case 46: this.edges?.push([a, b, c, number >>> 0]); return 0;
+          case 46: this.edges?.push([a, b >>> 0, c >>> 0, number >>> 0]); return 0;
           // An object's keys as one string, apart by NUL (null when a key
           // holds one): a row of many fields crosses once.
           case 50: { const keys = Object.keys(this.get(a)); return this.put(keys.some(k => k.includes("\0")) ? null : keys.join("\0")); }
@@ -383,10 +403,11 @@ export class Values {
             const outer = packing ? [scratch, view] : null;
             if (outer) { scratch = new Uint8Array(1024); view = new DataView(scratch.buffer); packed = -1; }
             try {
-              if (packed !== a || packedMode !== number) {
+              const packedKey = a >>> 0;
+              if (packed !== packedKey || packedMode !== number) {
                 packed = -1; packing = true;
                 packedLength = pack(v, number);
-                packed = a; packedMode = number;
+                packed = packedKey; packedMode = number;
               }
               if (packedLength > c) return -packedLength;
               bytes(b, packedLength).set(scratch.subarray(0, packedLength));

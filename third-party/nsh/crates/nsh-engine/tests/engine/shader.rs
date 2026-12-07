@@ -260,3 +260,39 @@ mount(() => (
         assert!(inputs.contains(ShaderInput::From) && inputs.contains(ShaderInput::To));
     }
 }
+
+#[test]
+fn render_scale_is_a_fills_and_changes_with_its_signal() {
+    let (_engine, rx) = start(
+        r##"import { mount, signal, Shader, ShaderEffect, Text } from "nsh";
+const scale = signal(0.5);
+setTimeout(() => scale.set(0.25), 50);
+mount(() => (
+  <>
+    <Shader
+      source="fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }"
+      renderScale={scale()}
+      style={{ width: 100, height: 50 }}
+    >
+      <Text>21°</Text>
+    </Shader>
+    <ShaderEffect
+      source="fn shade(uv: vec2f) -> vec4f { return sample_content(uv); }"
+      {...({ renderScale: 0.5 } as {})}
+      style={{ width: 100, height: 50 }}
+    />
+  </>
+));
+"##,
+    );
+    let (layers, _) = layers(&rx, 3);
+    let scales: Vec<(ShaderRole, f32)> = layers
+        .iter()
+        .flatten()
+        .map(|l| (l.role, l.render_scale))
+        .collect();
+    assert!(scales.contains(&(ShaderRole::Fill, 0.5)), "{scales:?}");
+    assert!(scales.contains(&(ShaderRole::Fill, 0.25)), "{scales:?}");
+    // An effect pictures its children at full resolution.
+    assert!(scales.contains(&(ShaderRole::Effect, 1.0)), "{scales:?}");
+}

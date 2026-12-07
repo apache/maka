@@ -59,5 +59,54 @@
       "weekdaysShort": ["sön", "mån", "tis", "ons", "tors", "fre", "lör"]
     },
     "cjk": false
+  },
+  "lists": {
+    "conjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} och {1}", "pair": "{0} och {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} och {1}", "pair": "{0} och {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"}
+    },
+    "disjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} eller {1}", "pair": "{0} eller {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} eller {1}", "pair": "{0} eller {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} eller {1}", "pair": "{0} eller {1}"}
+    },
+    "unit": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"},
+      "narrow": {"start": "{0} {1}", "middle": "{0} {1}", "end": "{0} {1}", "pair": "{0} {1}"}
+    }
+  },
+  "relative": {
+    "long": {
+      "second": {"past": {"one": "för {0} sekund sedan", "other": "för {0} sekunder sedan"}, "future": {"one": "om {0} sekund", "other": "om {0} sekunder"}, "relative": {"0": "nu"}},
+      "minute": {"past": {"one": "för {0} minut sedan", "other": "för {0} minuter sedan"}, "future": {"one": "om {0} minut", "other": "om {0} minuter"}, "relative": {"0": "denna minut"}},
+      "hour": {"past": {"one": "för {0} timme sedan", "other": "för {0} timmar sedan"}, "future": {"one": "om {0} timme", "other": "om {0} timmar"}, "relative": {"0": "denna timme"}},
+      "day": {"past": {"one": "för {0} dag sedan", "other": "för {0} dagar sedan"}, "future": {"one": "om {0} dag", "other": "om {0} dagar"}, "relative": {"0": "i dag", "1": "i morgon", "2": "i övermorgon", "-2": "i förrgår", "-1": "i går"}},
+      "week": {"past": {"one": "för {0} vecka sedan", "other": "för {0} veckor sedan"}, "future": {"one": "om {0} vecka", "other": "om {0} veckor"}, "relative": {"0": "denna vecka", "1": "nästa vecka", "-1": "förra veckan"}},
+      "month": {"past": {"one": "för {0} månad sedan", "other": "för {0} månader sedan"}, "future": {"one": "om {0} månad", "other": "om {0} månader"}, "relative": {"0": "den här månaden", "1": "nästa månad", "-1": "förra månaden"}},
+      "quarter": {"past": {"other": "för {0} kvartal sedan"}, "future": {"other": "om {0} kvartal"}, "relative": {"0": "detta kvartal", "1": "nästa kvartal", "-1": "förra kvartalet"}},
+      "year": {"past": {"other": "för {0} år sedan"}, "future": {"other": "om {0} år"}, "relative": {"0": "i år", "1": "nästa år", "-1": "förra året"}}
+    },
+    "short": {
+      "second": {"past": {"other": "för {0} s sen"}, "future": {"one": "om {0} sek", "other": "om {0} sek"}, "relative": {"0": "nu"}},
+      "minute": {"past": {"other": "för {0} min sen"}, "future": {"other": "om {0} min"}, "relative": {"0": "denna minut"}},
+      "hour": {"past": {"other": "för {0} tim sedan"}, "future": {"other": "om {0} tim"}, "relative": {"0": "denna timme"}},
+      "day": {"past": {"one": "för {0} d sedan", "other": "för {0} d sedan"}, "future": {"other": "om {0} d"}, "relative": {"0": "i dag", "1": "i morgon", "2": "i övermorgon", "-2": "i förrgår", "-1": "i går"}},
+      "week": {"past": {"other": "för {0} v. sedan"}, "future": {"other": "om {0} v."}, "relative": {"0": "denna v.", "1": "nästa v.", "-1": "förra v."}},
+      "month": {"past": {"other": "för {0} mån. sen"}, "future": {"other": "om {0} mån."}, "relative": {"0": "denna mån.", "1": "nästa mån.", "-1": "förra mån."}},
+      "quarter": {"past": {"other": "för {0} kv. sen"}, "future": {"other": "om {0} kv."}, "relative": {"0": "detta kv.", "1": "nästa kv.", "-1": "förra kv."}},
+      "year": {"past": {"other": "för {0} år sen"}, "future": {"other": "om {0} år"}, "relative": {"0": "i år", "1": "nästa år", "-1": "förra året"}}
+    },
+    "narrow": {
+      "second": {"past": {"other": "−{0} s"}, "future": {"other": "+{0} s"}, "relative": {"0": "nu"}},
+      "minute": {"past": {"other": "−{0} min"}, "future": {"other": "+{0} min"}, "relative": {"0": "denna minut"}},
+      "hour": {"past": {"other": "−{0} h"}, "future": {"other": "+{0} h"}, "relative": {"0": "denna timme"}},
+      "day": {"past": {"other": "−{0} d"}, "future": {"other": "+{0} d"}, "relative": {"0": "idag", "1": "imorgon", "2": "i övermorgon", "-2": "i förrgår", "-1": "igår"}},
+      "week": {"past": {"other": "−{0} v"}, "future": {"other": "+{0} v."}, "relative": {"0": "denna v.", "1": "nästa v.", "-1": "förra v."}},
+      "month": {"past": {"other": "−{0} mån"}, "future": {"other": "+{0} mån."}, "relative": {"0": "denna mån.", "1": "nästa mån.", "-1": "förra mån."}},
+      "quarter": {"past": {"other": "−{0} kv"}, "future": {"other": "+{0} kv."}, "relative": {"0": "detta kv.", "1": "nästa kv.", "-1": "förra kv."}},
+      "year": {"past": {"other": "−{0} år"}, "future": {"other": "+{0} år"}, "relative": {"0": "i år", "1": "nästa år", "-1": "förra året"}}
+    }
   }
 }

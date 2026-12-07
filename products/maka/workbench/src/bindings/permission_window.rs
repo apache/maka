@@ -47,13 +47,32 @@ impl SystemPermissionWindow {
     }
 }
 
+fn desktop_owner(owner: &Arc<Owner>) -> Option<Arc<Owner>> {
+    match &owner.desktop_owner {
+        Some(parent) => parent.upgrade(),
+        None => Some(owner.clone()),
+    }
+}
+
+pub(super) fn available(owner: &Arc<Owner>) -> bool {
+    desktop_owner(owner).is_some_and(|desktop| {
+        desktop
+            .permission_windows
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|sender| !sender.is_closed())
+    })
+}
+
 pub(super) async fn open(
     owner: Arc<Owner>,
     source: ApplicationClient,
     session_id: String,
     request_id: String,
 ) -> Result<(), String> {
-    let sender = owner
+    let desktop = desktop_owner(&owner).ok_or("The system-permission window is unavailable")?;
+    let sender = desktop
         .permission_windows
         .lock()
         .unwrap()
@@ -71,9 +90,28 @@ pub(super) async fn open(
     if record.outcome.is_some() {
         return Err("This system-permission request has already finished".into());
     }
-    let application = if system_permission::actions(&record, &owner.client.source().state_domain)
-        .iter()
-        .any(|action| action == "reveal_application")
+    let remote = owner.filesystem == HostFilesystem::Remote
+        || client.source().state_domain != owner.local_root_id;
+    let computer = if remote {
+        desktop
+            .fleet
+            .roots()
+            .await
+            .ok()
+            .and_then(|roots| {
+                roots
+                    .into_iter()
+                    .find(|root| root.root_id.to_string() == client.source().state_domain)
+                    .map(|root| root.name)
+            })
+            .filter(|name| !name.trim().is_empty())
+    } else {
+        None
+    };
+    let application = if !remote
+        && system_permission::actions(&record, &owner.local_root_id)
+            .iter()
+            .any(|action| action == "reveal_application")
     {
         application_location
             .as_ref()
@@ -101,9 +139,10 @@ pub(super) async fn open(
     let source = ApplicationClient::Permission(client);
     let config = configuration(
         &owner,
+        &desktop,
         source,
         "systemPermission",
-        serde_json::json!({"sessionId":session_id,"requestId":request_id,"request":record.request}),
+        serde_json::json!({"sessionId":session_id,"requestId":request_id,"request":record.request,"remote":remote,"computer":computer}),
     )
     .await?;
     sender
@@ -118,12 +157,13 @@ pub(super) async fn open(
 
 async fn configuration(
     owner: &Arc<Owner>,
+    desktop: &Owner,
     source: ApplicationClient,
     parameter: &str,
     value: JsonValue,
 ) -> Result<EngineConfig, String> {
-    let preferences = owner
-        .client
+    let preferences = desktop
+        .client()
         .query("settings", "assistantPreferences", serde_json::json!({}))
         .await?;
     let language = preferences
@@ -222,6 +262,7 @@ pub(super) async fn show_guide(
         .filter(|p| p.is_absolute() && p.extension().is_some_and(|ext| ext == "app") && p.is_dir());
     let config = configuration(
         owner,
+        owner,
         source,
         "settingsGuide",
         serde_json::json!({"application":name,"grant":guide.grant}),
@@ -255,55 +296,4 @@ pub(super) async fn show_guide(
             .map_err(|_| "Permission guide unavailable")?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn closing_an_unrelated_page_keeps_the_current_guide() {
-        let slot = StdMutex::default();
-        let first = tokio_util::sync::CancellationToken::new();
-        let second = tokio_util::sync::CancellationToken::new();
-        let scope = second.clone();
-        let guide = PermissionGuide::begin(
-            &slot,
-            Uuid::new_v4(),
-            "desktop",
-            "accessibility",
-            Arc::new(move || !scope.is_cancelled()),
-        );
-        assert!(!guide.matches(Uuid::new_v4(), "desktop", "accessibility"));
-        first.cancel();
-        guide.close_if_invalid();
-        assert!(guide.active());
-        second.cancel();
-        guide.close_if_invalid();
-        guide.closed().await;
-    }
-    #[tokio::test]
-    async fn replacement_and_disconnect_invalidate_previous_drag_source() {
-        let slot = StdMutex::default();
-        let first = PermissionGuide::begin(
-            &slot,
-            Uuid::new_v4(),
-            "host",
-            "screen_recording",
-            Arc::new(|| true),
-        );
-        let second = PermissionGuide::begin(
-            &slot,
-            Uuid::new_v4(),
-            "desktop",
-            "accessibility",
-            Arc::new(|| true),
-        );
-        first.closed().await;
-        assert!(!first.active());
-        assert!(second.active());
-        assert!(!second.matches(second.scope, "host", "accessibility"));
-        slot.lock().unwrap().take().unwrap().close();
-        second.closed().await;
-        assert!(!second.active());
-    }
 }

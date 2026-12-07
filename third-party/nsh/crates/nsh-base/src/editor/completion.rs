@@ -25,8 +25,11 @@
 //! Accepting replaces the item's `range` (default: the query) with its
 //! `insertText` (default its label) as one undo step at the primary caret,
 //! and at every other caret preceded by the same text, as VS Code does; a
-//! caret preceded by something else is left as it is. The text goes in as
-//! it is: snippet placeholders (`$1`) are not expanded.
+//! caret preceded by something else is left as it is. An item of kind
+//! `snippet` is inserted as its LSP snippet: its placeholders are expanded
+//! and the first is selected, Tab and Shift+Tab walk them (`snippet.rs`),
+//! and Escape or an edit outside them ends the walk. Other items go in as
+//! their text is.
 
 use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
 
@@ -40,10 +43,13 @@ use nsh_core::{
 
 use super::{
     EditorEvent, EditorPart, EditorPosition, EditorRange,
-    buffer::Change,
+    buffer::{Bias, Change, map_offset},
+    commands::Outcome,
     controller::Ed,
     hooks::{rows_in_view, utf16_offset},
+    snippet,
     state::State,
+    types::{Selection, Selections},
     view::parts,
 };
 use crate::theme;
@@ -468,6 +474,45 @@ struct Session {
     menu: Option<Menu>,
 }
 
+/// A snippet the accepted item inserted, and the placeholders Tab walks.
+#[derive(Debug)]
+struct SnippetSession {
+    /// The placeholders by tab stop: each stop has the ranges of every
+    /// placeholder with its number, selected together.
+    stops: Vec<Vec<Range<usize>>>,
+    /// Which stop the selections are on.
+    at: usize,
+    /// The last stop is the text's end, put there without a `$0`: it is a
+    /// place to put the caret, not a placeholder an edit may land in.
+    implicit_final: bool,
+}
+
+impl SnippetSession {
+    /// Whether every change is inside a placeholder (an insertion at its
+    /// edge included): the walk goes on. An edit outside them ends it.
+    fn contains(&self, changes: &[Change]) -> bool {
+        let stops = match self.implicit_final {
+            true => &self.stops[..self.stops.len().saturating_sub(1)],
+            false => &self.stops[..],
+        };
+        changes.iter().all(|change| {
+            stops
+                .iter()
+                .flatten()
+                .any(|range| change.range.start >= range.start && change.range.end <= range.end)
+        })
+    }
+
+    /// The placeholders moved with `changes`.
+    fn update(&mut self, changes: &[Change]) {
+        for range in self.stops.iter_mut().flatten() {
+            let start = map_offset(changes, range.start, Bias::Right);
+            let end = map_offset(changes, range.end, Bias::Left);
+            *range = start.min(end)..start.max(end);
+        }
+    }
+}
+
 /// An inline completion: asked for, or shown.
 #[derive(Debug, Clone)]
 struct Inline {
@@ -488,6 +533,7 @@ struct Inner {
     last_id: u32,
     last_inline_id: u32,
     session: Option<Session>,
+    snippet: Option<SnippetSession>,
     inline: Option<Inline>,
     /// When the pause before an inline request ends.
     inline_due: Option<Instant>,
@@ -509,6 +555,8 @@ pub(crate) struct Completion {
     open: Signal<bool>,
     /// An inline completion shows.
     ghost: Signal<bool>,
+    /// A snippet's placeholders are being walked.
+    snippet: Signal<bool>,
     /// The list's scroll offset.
     list_y: Signal<Points>,
     /// What the list is placed against: the query's start on the caret's
@@ -524,6 +572,7 @@ impl Completion {
             rev: signal(0),
             open: signal(false),
             ghost: signal(false),
+            snippet: signal(false),
             list_y: signal(px(0.0)),
             anchor: element_ref(),
             list: element_ref(),
@@ -546,10 +595,9 @@ impl Ed {
             if !ed.completion.open.get() {
                 return;
             }
-            let input = ed.input;
             let bind = |keys: &str, repeat: bool, f: Rc<dyn Fn(&Ed)>| {
                 let e = ed.clone();
-                input.on_key_with(
+                on_key_with(
                     keys,
                     KeyOptions {
                         when: When::Always,
@@ -581,14 +629,25 @@ impl Ed {
         });
         let ed = self.clone();
         effect(move || {
+            if !ed.completion.snippet.get() {
+                return;
+            }
+            let e = ed.clone();
+            on_key_with("tab", always(), move |_| e.snippet_tab(false));
+            let e = ed.clone();
+            on_key_with("shift+tab", always(), move |_| e.snippet_tab(true));
+            let e = ed.clone();
+            on_key_with("escape", always(), move |_| e.end_snippet());
+        });
+        let ed = self.clone();
+        effect(move || {
             if !ed.completion.ghost.get() || ed.completion.open.get() {
                 return;
             }
-            let input = ed.input;
             let e = ed.clone();
-            input.on_key_with("tab", always(), move |_| e.accept_inline_completion());
+            on_key_with("tab", always(), move |_| e.accept_inline_completion());
             let e = ed.clone();
-            input.on_key_with("escape", always(), move |_| e.hide_inline_completion());
+            on_key_with("escape", always(), move |_| e.hide_inline_completion());
         });
         let ed = self.clone();
         effect(move || {
@@ -761,10 +820,38 @@ impl Ed {
         }
     }
 
+    /// The text changed under a snippet: its placeholders move with the
+    /// edits, and an edit outside them ends the walk.
+    pub(crate) fn snippet_edited(&self, changes: &[Change]) {
+        if changes.is_empty() {
+            return;
+        }
+        let ended = {
+            let mut inner = self.completion.inner.borrow_mut();
+            if inner.inserting {
+                return;
+            }
+            let Some(snippet) = inner.snippet.as_mut() else {
+                return;
+            };
+            if snippet.contains(changes) {
+                snippet.update(changes);
+                None
+            } else {
+                inner.snippet = None;
+                Some(())
+            }
+        };
+        if ended.is_some() {
+            self.completion.snippet.set(false);
+        }
+    }
+
     /// The editor lost the focus.
     pub(crate) fn completion_blurred(&self) {
         self.hide_completions();
         self.hide_inline_completion();
+        self.end_snippet();
     }
 
     // Requests and answers.
@@ -998,16 +1085,105 @@ impl Ed {
                 .insert_text
                 .clone()
                 .unwrap_or_else(|| item.label.clone());
-            Some((item, completion_edits(&st, range, text.as_ref())))
+            let snippet = (item.kind == Some(EditorCompletionKind::Snippet))
+                .then(|| snippet::Parsed::parse(text.as_ref()));
+            let edits = match &snippet {
+                Some(parsed) => vec![(range.clone(), parsed.text.clone())],
+                None => completion_edits(&st, range.clone(), text.as_ref()),
+            };
+            Some((item, range.start, edits, snippet))
         };
         self.completion.open.set(false);
         self.completion.rev.update(|r| *r += 1);
-        let Some((item, edits)) = found else { return };
+        let Some((item, at, edits, snippet)) = found else {
+            return;
+        };
+        // A new acceptance replaces whatever the last one left selected.
+        self.end_snippet();
         self.insert_completion(edits);
+        if let Some(parsed) = snippet {
+            self.start_snippet(at, &parsed);
+        }
         self.cx
             .emit(EditorEvent::CompletionAccept(EditorCompletionAcceptEvent {
                 item,
             }));
+    }
+
+    /// Starts walking the placeholders of `parsed`, inserted at `at`: the
+    /// first stop is selected.
+    fn start_snippet(&self, at: usize, parsed: &snippet::Parsed) {
+        let stops: Vec<Vec<Range<usize>>> = parsed
+            .stops()
+            .into_iter()
+            .map(|stop| {
+                stop.into_iter()
+                    .map(|range| at + range.start..at + range.end)
+                    .collect()
+            })
+            .collect();
+        let Some(first) = stops.first().cloned() else {
+            return;
+        };
+        let implicit_final = !parsed.has_final();
+        self.completion.inner.borrow_mut().snippet = Some(SnippetSession {
+            stops,
+            at: 0,
+            implicit_final,
+        });
+        self.completion.snippet.set(true);
+        self.select_snippet(first);
+    }
+
+    /// Tab in a snippet: the next placeholder, or with `back` the one
+    /// before. Tab after the last stop ends the walk.
+    fn snippet_tab(&self, back: bool) {
+        let ranges = {
+            let mut inner = self.completion.inner.borrow_mut();
+            let Some(snippet) = inner.snippet.as_mut() else {
+                return;
+            };
+            if back {
+                if snippet.at == 0 {
+                    return;
+                }
+                snippet.at -= 1;
+            } else {
+                if snippet.at + 1 >= snippet.stops.len() {
+                    drop(inner);
+                    self.end_snippet();
+                    return;
+                }
+                snippet.at += 1;
+            }
+            snippet.stops[snippet.at].clone()
+        };
+        self.select_snippet(ranges);
+    }
+
+    /// The placeholders of `ranges` selected, so typing replaces every one
+    /// of a linked stop.
+    fn select_snippet(&self, ranges: Vec<Range<usize>>) {
+        if ranges.is_empty() {
+            return;
+        }
+        let all = ranges
+            .into_iter()
+            .map(|range| Selection::new(range.start, range.end))
+            .collect();
+        {
+            let mut st = self.st.borrow_mut();
+            st.selections = Selections::new(all, 0);
+        }
+        self.after(Outcome::Moved);
+    }
+
+    /// Escape: the snippet's placeholders are no longer walked.
+    pub(crate) fn end_snippet(&self) {
+        let had = self.completion.inner.borrow_mut().snippet.take().is_some();
+        if had {
+            self.completion.snippet.set(false);
+        }
     }
 
     /// Runs `edit`, out of the typing hooks' way.
@@ -1188,6 +1364,7 @@ impl Ed {
         };
         self.hide_inline_completion();
         let Some((at, text)) = found else { return };
+        self.end_snippet();
         self.insert_completion(vec![(at..at, text)]);
     }
 }

@@ -1,9 +1,9 @@
 //! WebView and Video: WKWebView / WebView, AVPlayer / MediaPlayer (as the TSX
 //! gallery's `demos/Media.tsx`): an inline page in the gallery's colors
 //! with messages both ways and the gallery's logo, which the app serves to
-//! the page itself (`gallery:logo`), a web site with its navigation state,
-//! back and forward, and a video with controls of the demo's own or the
-//! system's.
+//! the page itself (`gallery://app/logo`), a web site with its navigation
+//! state, back and forward, and a video with controls of the demo's own or
+//! the system's.
 
 use nsh_core::{
     prelude::*,
@@ -21,16 +21,18 @@ const SITE: &str = "https://nsh.dev";
 /// The video.
 const FLOWER: &str = "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4";
 
-/// The scheme of the URLs the app serves the inline page (`gallery:logo`).
+/// The scheme of the URLs the app serves the inline page
+/// (`gallery://app/logo`).
 const SCHEME: &str = "gallery";
 
-/// The gallery's logo, which the inline page shows from `gallery:logo`.
+/// The gallery's logo, which the inline page shows from
+/// `gallery://app/logo`.
 const LOGO: &[u8] = include_bytes!("../../assets/logo@2x.png");
 
 /// Answers the inline page's requests for `gallery:` URLs: the logo, and
 /// nothing else.
 fn serve(request: WebResourceRequest) {
-    if request.url() == "gallery:logo" {
+    if request.url() == "gallery://app/logo" {
         request.respond(WebResource::new("image/png", LOGO));
     } else {
         request.fail();
@@ -72,7 +74,7 @@ fn page(dark: bool) -> String {
   #got {{ margin-top: 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid {border}; color: {muted}; font-size: 15px; }}
 </style></head>
 <body>
-<header><img src="gallery:logo" alt=""><h3>An inline page</h3></header>
+<header><img src="gallery://app/logo" alt=""><h3>An inline page</h3></header>
 <p>HTML from a string. It sends messages to the app and receives them.</p>
 <button onclick="window.nsh.postMessage('hello from the page')">Post to the app</button>
 <div id="got">No message from the app yet.</div>

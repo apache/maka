@@ -221,7 +221,7 @@ distinction explicit:
 | `computed(fn)` | When created | A signal it read changes |
 | `effect(fn)` | After the elements of the pass exist | A signal it read changes |
 | A row of `each` / `<Each>` | When its key first appears | Never; its item and index signals change |
-| A cell of `virtual_list` / `<List>` | Once per cell | Never; the cell is given other rows |
+| A cell of `list` / `<List>` | Once per cell | Never; the cell is given other rows |
 
 - the component that runs is the **owner**: effects, computed values, tasks, timers, key bindings and cleanups created
   while it runs belong to it and are disposed with it;
@@ -710,9 +710,11 @@ Change the theme through the app's theme file (`nsh.json` `"theme"`), or let the
 naming tokens and Rust bindings reading `theme()` are restyled natively whenever it changes, with no JavaScript
 running. Code that copies a token's value into a signal of its own stops following it.
 
-An outward focus ring needs physical room. An ancestor with `overflow: hidden` (`overflow-hidden`) clips it. Prefer
-layouts that leave room; if a product must clip heavily, draw the focused state inside the control instead of silently
-hiding all keyboard focus.
+An outward focus ring needs physical room: an ancestor that clips (`overflow: hidden`, a scroll view, a list) cuts the
+part past its edge. While a view shows a focus state (`focus:`, `focus-visible:`, `focus-within:`), NSH checks its
+outward ring (`outline`, `ring-*`) against those ancestors and draws a ring that would be cut inside the view's border
+instead, so the keyboard focus never disappears. A scroll view counts by its content's edges, not its viewport's.
+Still prefer layouts that leave room: a ring drawn inside covers the control's edge and reads weaker.
 
 ### The user's text size is the app's zoom
 
@@ -910,7 +912,7 @@ padding and margin (read the values with their accessors), which follow rotation
 
 ## Lists, tables, and large data
 
-Prefer [`List`](./lists.md) (`virtual_list` in Rust) for collections that can grow, including chat timelines, feeds and history. Reserve a scroll view with ordinary children for small, bounded content. Keep row
+Prefer [`List`](./lists.md) (`list` in Rust) for collections that can grow, including chat timelines, feeds and history. Reserve a scroll view with ordinary children for small, bounded content. Keep row
 identity separate from visible position and avoid copying the full data set on every update. Let the list own
 recycling, scroll coordination and the visible range while row functions own row presentation.
 
@@ -951,7 +953,7 @@ const liked = signal<Set<number>>(new Set());
 ```rust tabs
 let liked = signal(HashSet::<u32>::new());
 
-virtual_list(move || posts.with(Vec::len), move |at| {
+list(move || posts.with(Vec::len), move |at| {
     let post = computed(move || posts.with(|p| p[at.index()].clone()));
     view()
         .flex_row()

@@ -640,7 +640,7 @@ input()
 
 ### 滚动视图内：自动处理
 
-当键盘弹出、而获得焦点的输入框位于滚动视图或列表中时，NSH 会给滚动视图加上与键盘等高的底部 inset，并把输入框滚动到可见位置。这是原生完成的，不需要任何代码。长表单就是一个装满输入框的滚动视图：
+当键盘弹出、而获得焦点的输入框位于滚动视图或列表中时，NSH 会给滚动视图加上底部 inset，高度等于应用按键盘排版之后键盘仍盖住的那一段，并把输入框滚动到可见位置。应用已经把滚动视图让到键盘上方时（例如下文用 `env(keyboard-inset-height)` 加了底部内边距的页面），不再加 inset。这是原生完成的，不需要任何代码。长表单就是一个装满输入框的滚动视图：
 
 ```tsx tabs
 <Scroll style={{ flex: 1 }} keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled">

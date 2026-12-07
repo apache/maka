@@ -13,13 +13,20 @@
 //! ([`Description::from_json`]). The document carries its format
 //! ([`FORMAT`]) and the version of nsh-core that wrote it ([`VERSION`]):
 //! `nsh` takes only its own.
+//!
+//! A set `#[native_module]` splits into parts, one per component its
+//! function registers on its own, has its parts described too, under a key
+//! of their own that only nsh's tools read: the describe program, on the
+//! machine that builds the app, makes the set both ways and keeps them
+//! only when they register the same.
 
 use serde_json::{Map, Value, json};
 
 use super::Registry;
 
-/// The version of the JSON format of a [`Description`]: bumped whenever
-/// what it holds or means changes.
+/// The version of the JSON format of a [`Description`]: bumped when a
+/// reader of the previous format would misread it. What such a reader
+/// can skip, an optional key, does not bump it.
 pub const FORMAT: u32 = 2;
 
 /// The version of nsh-core that writes descriptions: the version of nsh
@@ -116,7 +123,9 @@ pub struct SetDescription {
 
 impl SetDescription {
     /// The description of `registry`, if it is a set apps import (it has a
-    /// specifier).
+    /// specifier). A file whose path the build did not keep is left out;
+    /// the description to ship files from is `SetDescription::from`, which
+    /// refuses one.
     pub fn of(registry: &Registry) -> Option<SetDescription> {
         let specifier = registry.specifier()?;
         let specs = registry.specs();
@@ -169,12 +178,19 @@ impl SetDescription {
             reexported_values: strings(values),
             reexported_types: strings(types),
             native_values: strings(registry.native_value_names()),
+            // The JSX compiler of the web runtime describes sets in a
+            // release build that keeps no paths and ships no files: what
+            // it reads are the exports, so a file without a path is left
+            // out here. What the toolchain ships files from,
+            // `From<&Registry>` and so `Description::of`, refuses one.
             assets: registry
                 .scoped_asset_files()
-                .map(|(targets, file)| AssetDescription {
-                    path: file.path().to_owned(),
-                    source: file.source.to_owned(),
-                    targets: targets.to_vec(),
+                .filter_map(|(targets, file)| {
+                    Some(AssetDescription {
+                        path: file.path().to_owned(),
+                        source: file.source?.to_owned(),
+                        targets: targets.to_vec(),
+                    })
                 })
                 .collect(),
             undocumented: registry.undocumented(),
@@ -276,14 +292,38 @@ impl SetDescription {
 }
 
 impl From<&Registry> for SetDescription {
-    /// [`SetDescription::of`] a UI set.
+    /// [`SetDescription::of`] a UI set, with every file it ships: the
+    /// description `nsh` serves and packages the files from.
     ///
     /// # Panics
     ///
-    /// When `registry` has no specifier: it is no set apps import.
+    /// When `registry` has no specifier: it is no set apps import. When
+    /// the build kept no path of one of its files ([`AssetFile::source`]
+    /// is `None`, a release build without nsh-core's `declarations`): the
+    /// apps would ship without the file.
+    ///
+    /// [`AssetFile::source`]: super::AssetFile::source
     #[track_caller]
     fn from(registry: &Registry) -> Self {
-        SetDescription::of(registry).expect("a UI set: a registry with a specifier")
+        let set = SetDescription::of(registry).expect("a UI set: a registry with a specifier");
+        let unknown: Vec<&str> = registry
+            .asset_files()
+            .filter(|file| file.source.is_none())
+            .map(|file| file.uri)
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "{}: this build of UI set {} kept no path of {}; describe UI sets in a \
+             development build or with nsh-core's `declarations` feature",
+            unknown.join(", "),
+            set.specifier,
+            if unknown.len() == 1 {
+                "the file"
+            } else {
+                "these files"
+            },
+        );
+        set
     }
 }
 
@@ -310,7 +350,8 @@ impl Description {
     ///
     /// # Panics
     ///
-    /// When one of `sets` has no specifier (it is no UI set).
+    /// When one of `sets` has no specifier (it is no UI set), or the build
+    /// kept no path of one of their files (`SetDescription::from`).
     #[track_caller]
     pub fn of(sets: &[Registry]) -> Description {
         Description {
@@ -356,6 +397,244 @@ impl Description {
         Ok(Description {
             nsh: string(doc, "nsh", "the description")?,
             sets,
+        })
+    }
+}
+
+/// What `#[native_module]` lists of a set it split into parts
+/// (`app::__nsh_native_module_split`): the set's specifier, and each
+/// part's name and function, `__set` (the rest of the function, for the
+/// set as a whole) first.
+#[doc(hidden)]
+pub type Split = (&'static str, &'static [(&'static str, fn(&mut Registry))]);
+
+/// A part of a UI set `#[native_module]` split: one per component its
+/// function registers directly, and `__set`, the rest of the function.
+/// A web runtime made for an app links each on its own
+/// ([`describe_split`]).
+///
+/// For nsh's tools; it may change.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PartDescription {
+    /// Its name: the component's type as registered, or `__set`.
+    pub name: String,
+    /// The names of the exports it registers.
+    pub exports: Vec<String>,
+    /// Whether it registers for the set as a whole (`__set`): an app that
+    /// imports the set, or one of its submodules, in any way needs it.
+    pub set_level: bool,
+    /// The specifiers of the sets it serves under its set's
+    /// ([`Registry::submodule`]): what an app imports from them is this
+    /// part's.
+    pub submodules: Vec<String>,
+}
+
+/// The parts of one of the sets of a description ([`describe_split`],
+/// [`parts_from_json`]).
+///
+/// For nsh's tools; it may change.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SetParts {
+    /// The set's specifier.
+    pub specifier: String,
+    /// Its parts, in order; none: the set is linked whole.
+    pub parts: Vec<PartDescription>,
+    /// Whether `#[native_module]` split the set's function, but its parts
+    /// do not register what the function does as written: they are
+    /// dropped, and the set is linked whole.
+    pub split_changes: bool,
+}
+
+/// What an app's describe program prints: [`Description::to_json`] of the
+/// sets `sets` make, with the parts of each one `split` (in the same
+/// order) lists. The parts are kept only when the set they make, one after
+/// the other as a web runtime that links them all makes it, describes as
+/// the function's does, submodules and all, and has what the description
+/// leaves out (`Registry::undescribed`); otherwise the set is written
+/// with `"split_changes"`, and linked whole. The program makes the set of
+/// parts again in a process of its own (`--split <index>`), so each way of
+/// making a set runs once in its process.
+///
+/// For nsh's tools; it may change.
+#[doc(hidden)]
+pub fn describe_split(sets: &[fn() -> Registry], split: &[fn() -> Option<Split>]) -> String {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--split") {
+        let split = args
+            .next()
+            .and_then(|i| split.get(i.parse::<usize>().ok()?)?());
+        let made = split.map(|split| compared(&made_of_parts(split)));
+        return made.unwrap_or_default().to_string();
+    }
+    describe_with(sets, split, |i| {
+        let out = std::process::Command::new(std::env::current_exe().ok()?)
+            .args(["--split", &i.to_string()])
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .ok()?;
+        out.status.success().then_some(())?;
+        serde_json::from_slice(&out.stdout).ok()
+    })
+}
+
+/// [`describe_split`], `parted(i)` [`compared`] of the set the parts of
+/// `split[i]` make (none when making it fails).
+fn describe_with(
+    sets: &[fn() -> Registry],
+    split: &[fn() -> Option<Split>],
+    parted: impl Fn(usize) -> Option<Value>,
+) -> String {
+    let mut written = Vec::new();
+    for (i, set) in sets.iter().enumerate() {
+        let set = set();
+        let described = Description::of(std::slice::from_ref(&set)).sets;
+        let mut values: Vec<Value> = described.iter().map(SetDescription::to_value).collect();
+        if let Some(split) = split.get(i).and_then(|split| split()) {
+            if parted(i).is_some_and(|parted| parted == compared(&set)) {
+                values[0]["parts"] = parts_of(split, &described)
+                    .iter()
+                    .map(PartDescription::to_value)
+                    .collect();
+            } else {
+                values[0]["split_changes"] = Value::Bool(true);
+            }
+        }
+        written.extend(values);
+    }
+    json!({
+        "format": FORMAT,
+        "nsh": VERSION,
+        "sets": written,
+    })
+    .to_string()
+}
+
+/// What the describe program compares of a set made two ways: its
+/// description, submodules and all, and what the description leaves out
+/// ([`Registry::undescribed`]).
+fn compared(set: &Registry) -> Value {
+    let described = Description::of(std::slice::from_ref(set)).sets;
+    json!({
+        "sets": described.iter().map(SetDescription::to_value).collect::<Vec<_>>(),
+        "undescribed": set.undescribed(),
+    })
+}
+
+/// The set the parts of `split` make, one after the other.
+fn made_of_parts((specifier, parts): Split) -> Registry {
+    let mut set = Registry::ui_set(specifier);
+    for (_, register) in parts {
+        register(&mut set);
+    }
+    set
+}
+
+/// The parts `split` lists of the set `described` (its description, then
+/// its submodules'): a component's part exports what it registers into a
+/// set alone; `__set` the rest, with the submodules.
+fn parts_of((specifier, parts): Split, described: &[SetDescription]) -> Vec<PartDescription> {
+    let Some((set, submodules)) = described.split_first() else {
+        return Vec::new();
+    };
+    let mut out: Vec<PartDescription> = parts
+        .iter()
+        .map(|&(name, register)| {
+            let mut part = PartDescription {
+                name: name.to_owned(),
+                ..PartDescription::default()
+            };
+            if name == "__set" {
+                part.set_level = true;
+                part.submodules = submodules.iter().map(|s| s.specifier.clone()).collect();
+            } else {
+                let mut alone = Registry::ui_set(specifier);
+                register(&mut alone);
+                part.exports = SetDescription::of(&alone)
+                    .map(|s| s.exports.into_iter().map(|e| e.name).collect())
+                    .unwrap_or_default();
+            }
+            part
+        })
+        .collect();
+    let taken: Vec<String> = out.iter().flat_map(|p| p.exports.clone()).collect();
+    if let Some(rest) = out.iter_mut().find(|p| p.set_level) {
+        rest.exports = set
+            .exports
+            .iter()
+            .map(|e| e.name.clone())
+            .filter(|e| !taken.contains(e))
+            .collect();
+    }
+    out
+}
+
+/// The parts of the sets of a description [`describe_split`] wrote, of
+/// those that have parts or `"split_changes"`, in order.
+///
+/// For nsh's tools; it may change.
+#[doc(hidden)]
+pub fn parts_from_json(text: &str) -> Result<Vec<SetParts>, String> {
+    let value: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+    let doc = object(&value, "the description")?;
+    let mut out = Vec::new();
+    for (i, set) in array(doc, "sets", "the description")?.iter().enumerate() {
+        let at = format!("sets[{i}]");
+        let set = object(set, &at)?;
+        let split_changes = match set.get("split_changes") {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| format!("{at}.split_changes is not a boolean"))?,
+        };
+        let parts = match set.get("parts") {
+            None => Vec::new(),
+            Some(_) => array(set, "parts", &at)?
+                .iter()
+                .enumerate()
+                .map(|(i, p)| PartDescription::from_value(p, &format!("{at}.parts[{i}]")))
+                .collect::<Result<Vec<_>, String>>()?,
+        };
+        if parts.is_empty() && !split_changes {
+            continue;
+        }
+        out.push(SetParts {
+            specifier: string(set, "specifier", &at)?,
+            parts,
+            split_changes,
+        });
+    }
+    Ok(out)
+}
+
+impl PartDescription {
+    fn to_value(&self) -> Value {
+        json!({
+            "name": self.name,
+            "exports": self.exports,
+            "set_level": self.set_level,
+            "submodules": self.submodules,
+        })
+    }
+
+    fn from_value(value: &Value, at: &str) -> Result<PartDescription, String> {
+        let p = object(value, at)?;
+        Ok(PartDescription {
+            name: string(p, "name", at)?,
+            exports: strings(p, "exports", at)?,
+            set_level: match p.get("set_level") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| format!("{at}.set_level is not a boolean"))?,
+            },
+            submodules: match p.get("submodules") {
+                None => Vec::new(),
+                Some(_) => strings(p, "submodules", at)?,
+            },
         })
     }
 }
@@ -534,18 +813,93 @@ mod tests {
         assert_eq!(parsed, description);
     }
 
+    /// A set with a file whose path the build did not keep (a release
+    /// build without `declarations`).
+    fn set_with_a_file_without_a_path() -> Registry {
+        use super::super::{AssetFile, AssetKind};
+        static FILES: &[AssetFile] = &[
+            AssetFile {
+                uri: "asset:/@app/a.png",
+                source: Some("/app/assets/a.png"),
+                kind: AssetKind::Image,
+            },
+            AssetFile {
+                uri: "asset:/@app/b.png",
+                source: None,
+                kind: AssetKind::Image,
+            },
+        ];
+        let mut registry = Registry::ui_set("test/paths");
+        registry.assets(FILES);
+        registry
+    }
+
+    /// The description the toolchain ships a set's files from refuses a
+    /// file without a path, naming it, rather than leaving it out of the
+    /// app.
+    #[test]
+    fn a_file_without_a_path_fails_the_description() {
+        let registry = set_with_a_file_without_a_path();
+        for describe in [
+            (|r: &Registry| drop(SetDescription::from(r))) as fn(&Registry),
+            |r: &Registry| drop(Description::of(std::slice::from_ref(r))),
+        ] {
+            let panic =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| describe(&registry)))
+                    .unwrap_err();
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            assert!(message.contains("asset:/@app/b.png"), "{message}");
+            assert!(!message.contains("asset:/@app/a.png"), "{message}");
+            assert!(message.contains("`declarations`"), "{message}");
+        }
+    }
+
+    /// Files with their paths are described with them.
+    #[test]
+    fn files_with_a_path_are_described() {
+        use super::super::{AssetFile, AssetKind};
+        static FILES: &[AssetFile] = &[AssetFile {
+            uri: "asset:/@app/a.png",
+            source: Some("/app/assets/a.png"),
+            kind: AssetKind::Image,
+        }];
+        let mut registry = Registry::ui_set("test/paths");
+        registry.assets(FILES);
+        let set = SetDescription::from(&registry);
+        let described: Vec<_> = set
+            .assets
+            .iter()
+            .map(|a| (a.path.as_str(), a.source.as_str()))
+            .collect();
+        assert_eq!(described, [("@app/a.png", "/app/assets/a.png")]);
+    }
+
+    /// [`SetDescription::of`] serves the JSX compiler of the web runtime,
+    /// a release build without paths that ships no files: it describes the
+    /// exports and leaves such files out.
+    #[test]
+    fn the_compilers_description_leaves_out_files_without_a_path() {
+        let set = SetDescription::of(&set_with_a_file_without_a_path()).unwrap();
+        let described: Vec<_> = set.assets.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(described, ["@app/a.png"]);
+    }
+
     #[test]
     fn assets_for_scopes_files_to_targets() {
         use super::super::{AssetFile, AssetKind};
         use crate::platform::Os;
         static ALL: &[AssetFile] = &[AssetFile {
             uri: "asset:/@app/a.png",
-            source: "/app/assets/a.png",
+            source: Some("/app/assets/a.png"),
             kind: AssetKind::Image,
         }];
         static WEB: &[AssetFile] = &[AssetFile {
             uri: "asset:/@app/zh-CN.json",
-            source: "/app/assets/zh-CN.json",
+            source: Some("/app/assets/zh-CN.json"),
             kind: AssetKind::File,
         }];
         let mut registry = Registry::ui_set("test/assets");
@@ -588,5 +942,124 @@ mod tests {
                 .unwrap_err()
                 .contains("no format")
         );
+    }
+
+    /// A part of a [`SetParts`].
+    fn part(name: &str, exports: &[&str], set_level: bool, submodules: &[&str]) -> PartDescription {
+        PartDescription {
+            name: name.into(),
+            exports: exports.iter().map(|e| (*e).to_owned()).collect(),
+            set_level,
+            submodules: submodules.iter().map(|e| (*e).to_owned()).collect(),
+        }
+    }
+
+    /// The rest of the function of the test's split set: a value and a
+    /// submodule.
+    fn rest(r: &mut Registry) {
+        let mut charts = Registry::ui_set("test/split/charts");
+        charts.register::<Plain>();
+        r.native_values(&["Stack"]).submodule(charts);
+    }
+
+    fn badges(r: &mut Registry) {
+        r.register::<Badge>();
+    }
+
+    /// The set of the test as its function makes it.
+    fn whole() -> Registry {
+        let mut set = Registry::ui_set("test/split");
+        set.register::<Badge>();
+        rest(&mut set);
+        set
+    }
+
+    /// `whole` in parts, as `#[native_module]` splits it.
+    fn split() -> Option<Split> {
+        Some(("test/split", &[("__set", rest), ("Badge", badges)]))
+    }
+
+    /// `describe_split` of `sets` and `split`, each set of parts made in
+    /// this process (none for `fails`).
+    fn describe(sets: &[fn() -> Registry], split: &[fn() -> Option<Split>]) -> String {
+        describe_with(sets, split, |i| {
+            let (specifier, parts) = split[i]()?;
+            (specifier != "test/fails").then(|| compared(&made_of_parts((specifier, parts))))
+        })
+    }
+
+    /// The describe program keeps the parts of a set only when they
+    /// register what its function does: the parts' description is the
+    /// set's, submodules and all, and so is what it leaves out (a setup).
+    /// Otherwise, or when making the parts fails, the set is described
+    /// whole, saying so. A component's part
+    /// exports what it registers, `__set` the rest. The document reads as
+    /// before.
+    #[test]
+    fn a_split_set_keeps_its_parts_only_when_they_register_the_same() {
+        fn none() -> Option<Split> {
+            None
+        }
+        fn other() -> Option<Split> {
+            Some(("test/split", &[("Badge", badges)]))
+        }
+        fn fails() -> Option<Split> {
+            Some(("test/fails", &[("Badge", badges)]))
+        }
+        fn set_up(r: &mut Registry) {
+            rest(r);
+            r.setup(|| {});
+        }
+        fn setup() -> Option<Split> {
+            Some(("test/split", &[("__set", set_up), ("Badge", badges)]))
+        }
+        let sets: [fn() -> Registry; 5] = [whole, set, whole, whole, whole];
+        let json = describe(&sets, &[split, none, other, fails, setup]);
+        // What any reader of the format reads.
+        let made: Vec<Registry> = sets.iter().map(|set| set()).collect();
+        assert_eq!(
+            Description::from_json(&json).unwrap(),
+            Description::of(&made)
+        );
+        let changes = SetParts {
+            specifier: "test/split".into(),
+            parts: Vec::new(),
+            split_changes: true,
+        };
+        assert_eq!(
+            parts_from_json(&json).unwrap(),
+            [
+                SetParts {
+                    specifier: "test/split".into(),
+                    parts: vec![
+                        part("__set", &["Stack"], true, &["test/split/charts"]),
+                        part("Badge", &["Badge"], false, &[]),
+                    ],
+                    split_changes: false,
+                },
+                changes.clone(),
+                changes.clone(),
+                changes,
+            ]
+        );
+        // A set not split, and a description without parts, have none.
+        let plain = Description::of(&[whole()]).to_json();
+        assert!(parts_from_json(&plain).unwrap().is_empty());
+        let value: serde_json::Value = serde_json::from_str(&describe(&[set], &[none])).unwrap();
+        assert!(value["sets"][0].get("parts").is_none());
+        assert!(value["sets"][0].get("split_changes").is_none());
+    }
+
+    /// A part written without what a later format added reads as one with
+    /// no set-level registration.
+    #[test]
+    fn a_part_without_later_keys_is_read() {
+        let json = describe(&[whole], &[split]);
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let badge = value["sets"][0]["parts"][1].as_object_mut().unwrap();
+        badge.remove("set_level");
+        badge.remove("submodules");
+        let read = parts_from_json(&value.to_string()).unwrap();
+        assert_eq!(read[0].parts[1], part("Badge", &["Badge"], false, &[]));
     }
 }

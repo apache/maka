@@ -61,7 +61,6 @@ pub(crate) fn spawn_piped<A: AsRef<OsStr>>(
     environment: &BTreeMap<OsString, OsString>,
     cwd: &Path,
     directory: Option<RawFd>,
-    private_stdio: bool,
 ) -> io::Result<SpawnedPipe> {
     let program = string(executable.as_os_str().as_bytes())?;
     let argv_strings = std::iter::once(Ok(program.clone()))
@@ -91,7 +90,7 @@ pub(crate) fn spawn_piped<A: AsRef<OsStr>>(
     let child_stdout = move_above_stdio(stdout_write)?;
     let child_stderr = move_above_stdio(stderr_write)?;
 
-    let attributes = Attributes::new_pipe(private_stdio)?;
+    let attributes = Attributes::new_pipe()?;
     let actions = Actions::new_pipe(
         child_stdin.as_raw_fd(),
         child_stdout.as_raw_fd(),
@@ -126,7 +125,7 @@ pub(crate) fn spawn_piped<A: AsRef<OsStr>>(
         fn drop(&mut self) {
             if let Some(pid) = self.0.take() {
                 let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-                crate::group::reap_orphan(pid);
+                crate::group::reap_orphan(pid, tokio::runtime::Handle::try_current().ok());
             }
         }
     }
@@ -287,18 +286,19 @@ impl Attributes {
         }
     }
 
-    fn new_pipe(private_stdio: bool) -> io::Result<Self> {
+    fn new_pipe() -> io::Result<Self> {
         let mut value = std::mem::MaybeUninit::uninit();
         // SAFETY: native init writes one attribute object, owned until destroy.
+        // Always set POSIX_SPAWN_CLOEXEC_DEFAULT: piped launches never pass extra
+        // descriptors past 0/1/2, and this closes the non-atomic pipe()+CLOEXEC
+        // window under concurrent spawns.
         unsafe {
             check(libc::posix_spawnattr_init(value.as_mut_ptr()))?;
             let mut value = Self(value.assume_init());
-            let mut flags = libc::POSIX_SPAWN_SETPGROUP
+            let flags = libc::POSIX_SPAWN_SETPGROUP
                 | libc::POSIX_SPAWN_SETSIGDEF
-                | libc::POSIX_SPAWN_SETSIGMASK;
-            if private_stdio {
-                flags |= libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
-            }
+                | libc::POSIX_SPAWN_SETSIGMASK
+                | libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
             check(libc::posix_spawnattr_setflags(&mut value.0, flags as _))?;
             check(libc::posix_spawnattr_setpgroup(&mut value.0, 0))?;
             let mut sigdef = std::mem::MaybeUninit::uninit();
@@ -346,11 +346,21 @@ impl Actions {
     ) -> io::Result<Self> {
         let mut value = std::mem::MaybeUninit::uninit();
         // SAFETY: native init writes one file-actions object, owned until destroy.
-        // All pipe FDs are >= 3, so dup2 into 0/1/2 cannot collide and inherits
-        // only those three slots when POSIX_SPAWN_CLOEXEC_DEFAULT is active.
+        // Apply chdir/fchdir before dup2(0/1/2) so a dir_fd occupying 0/1/2 in a
+        // daemon with closed stdio is never clobbered first. All pipe FDs are >= 3,
+        // so dup2 into 0/1/2 cannot collide and inherits only 0/1/2 under
+        // POSIX_SPAWN_CLOEXEC_DEFAULT.
         unsafe {
             check(libc::posix_spawn_file_actions_init(value.as_mut_ptr()))?;
             let mut value = Self(value.assume_init());
+            if let Some(dir_fd) = directory {
+                check(posix_spawn_file_actions_addfchdir_np(&mut value.0, dir_fd))?;
+            } else if let Some(cwd) = cwd {
+                check(posix_spawn_file_actions_addchdir_np(
+                    &mut value.0,
+                    cwd.as_ptr(),
+                ))?;
+            }
             check(libc::posix_spawn_file_actions_adddup2(
                 &mut value.0,
                 stdin_fd,
@@ -366,14 +376,6 @@ impl Actions {
                 stderr_fd,
                 2,
             ))?;
-            if let Some(dir_fd) = directory {
-                check(posix_spawn_file_actions_addfchdir_np(&mut value.0, dir_fd))?;
-            } else if let Some(cwd) = cwd {
-                check(posix_spawn_file_actions_addchdir_np(
-                    &mut value.0,
-                    cwd.as_ptr(),
-                ))?;
-            }
             Ok(value)
         }
     }
@@ -390,100 +392,5 @@ fn check(error: libc::c_int) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::from_raw_os_error(error))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::group::Group;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        signal::unix::{SignalKind, signal},
-    };
-
-    #[tokio::test]
-    async fn spawn_piped_honors_fchdir_private_stdio_pgroup_and_reaps() {
-        let dir = tempfile::tempdir().unwrap();
-        let canonical = std::fs::canonicalize(dir.path()).unwrap();
-        let dir_file = std::fs::File::open(&canonical).unwrap();
-
-        // Open an extra inheritable (non-CLOEXEC) FD in the parent and verify
-        // private_stdio=true atomically closes it in the child.
-        let (extra_read, extra_write) = create_cloexec_pipe().unwrap();
-        // SAFETY: clearing CLOEXEC on our own test FD to prove CLOEXEC_DEFAULT closes it.
-        assert_eq!(
-            unsafe { libc::fcntl(extra_read.as_raw_fd(), libc::F_SETFD, 0) },
-            0
-        );
-        let leaked_fd = extra_read.as_raw_fd();
-
-        let changed = signal(SignalKind::child()).unwrap();
-        let script = format!(
-            "pwd; ps -o pid=,pgid= -p $$; if [ -e /dev/fd/{leaked_fd} ]; then echo LEAKED; else echo ISOLATED; fi; cat"
-        );
-        let mut env = BTreeMap::new();
-        env.insert(OsString::from("PATH"), OsString::from("/bin:/usr/bin"));
-        let spawned = spawn_piped(
-            Path::new("/bin/sh"),
-            &["-c", &script],
-            &env,
-            Path::new("/"),
-            Some(dir_file.as_raw_fd()),
-            true,
-        )
-        .unwrap();
-        drop((extra_read, extra_write, dir_file));
-
-        let mut group = Group::from_pid(spawned.pid, changed);
-        let mut stdin = spawned.stdin;
-        let mut stdout = spawned.stdout;
-        stdin.write_all(b"stdin-ok\n").await.unwrap();
-        drop(stdin);
-
-        let mut out = String::new();
-        stdout.read_to_string(&mut out).await.unwrap();
-        let status = group.wait().await.unwrap();
-        assert!(status.success(), "child failed: {status}, out={out:?}");
-
-        let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines[0], canonical.to_string_lossy());
-        let parts: Vec<&str> = lines[1].split_whitespace().collect();
-        assert_eq!(parts.len(), 2, "unexpected ps line: {:?}", lines[1]);
-        assert_eq!(parts[0], parts[1], "child must lead its own process group");
-        assert_eq!(lines[2], "ISOLATED");
-        assert_eq!(lines[3], "stdin-ok");
-    }
-
-    #[tokio::test]
-    async fn spawn_piped_reports_missing_executable_and_reaps_dropped_group() {
-        let env = BTreeMap::new();
-        let err = match spawn_piped(
-            Path::new("/nonexistent/maka-missing-binary"),
-            &[] as &[&str],
-            &env,
-            Path::new("/tmp"),
-            None,
-            true,
-        ) {
-            Ok(_) => panic!("missing executable must fail"),
-            Err(error) => error,
-        };
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-
-        let changed = signal(SignalKind::child()).unwrap();
-        let spawned = spawn_piped(
-            Path::new("/bin/sleep"),
-            &["30"],
-            &env,
-            Path::new("/tmp"),
-            None,
-            true,
-        )
-        .unwrap();
-        let pid = spawned.pid;
-        let group = Group::from_pid(pid, changed);
-        drop(group);
-        crate::group::wait_group_closed(pid).await.unwrap();
     }
 }

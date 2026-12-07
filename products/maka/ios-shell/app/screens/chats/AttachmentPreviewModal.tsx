@@ -18,11 +18,11 @@
  */
 
 import { Image, reduceMotion, Scroll, signal, Text, View, token } from 'nsh';
-import { Button, Dialog } from 'nsh/base';
+import { Dialog } from 'nsh/base';
 import { tr } from '../../locale';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { spacing, type } from '../../theme/tokens';
-import { glassSurfaceStyle, Icon } from '../../ui';
+import { Button, glassSurfaceStyle, Icon } from '../../ui';
 import { sizeLabel } from './AttachmentStrip';
 
 function previewGlass() {

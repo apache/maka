@@ -19,7 +19,7 @@
 
 import { sameHistoryRow } from './history';
 import { createPendingRecovery } from './pendingRecovery';
-import { lineWidth, radius, textTooltip } from './ui';
+import { actionFocusStyle, Button, lineWidth, radius, textTooltip, fontWeights } from './ui';
 import {
   createText,
   UiError,
@@ -33,9 +33,11 @@ import { cleanup, effect, inputAction, platform, signal, Scroll, Text, View } fr
 import { Input } from 'nsh/base';
 import type { ViewRef } from 'nsh';
 import { useHost } from './host';
+import { hasOpenModalSurface } from './ModalDialog';
+import type { RootClient } from './rootClient';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
-import { Button } from 'nsh/base';
+
 import type {
   InteractionAnswer,
   AgentInteractionRespond,
@@ -58,6 +60,8 @@ import {
   controlStyle,
   inputBorderRadius,
   inputTextStyle,
+  layered,
+  sheetStyle,
   shortcut,
 } from './ui';
 import { ChoiceIndicator } from './ChoiceIndicator';
@@ -113,14 +117,14 @@ export function InteractionAction(props: {
         alignItems: 'center',
         gap: 8,
         backgroundColor: primaryFill()
-          ? C.accentText
-          : props.selected || (props.primary && props.disabled)
-            ? C.cardRaised
+          ? C.action
+          : props.selected
+            ? layered(C.card, 'selected')
             : C.card,
       }}
-      hoverStyle={{ backgroundColor: props.primary ? C.accentHover : C.cardRaised }}
-      focusStyle={props.primary ? { backgroundColor: C.accentHover } : cardFocusStyle()}
-      disabledStyle={controlDisabledStyle}
+      surface={props.primary ? 'action' : 'filled'}
+      fill={C.card}
+      focusVisibleStyle={props.primary ? actionFocusStyle() : cardFocusStyle()}
     >
       <If when={props.kind}>
         <ChoiceIndicator kind="radio" checked={!!props.selected} disabled={props.disabled} />
@@ -128,7 +132,7 @@ export function InteractionAction(props: {
       <If when={props.icon}>
         <Icon
           name={props.icon!}
-          color={primaryFill() ? C.onAccent : terminalDisabled() ? C.muted : C.secondary}
+          color={primaryFill() ? C.onAction : terminalDisabled() ? C.muted : C.secondary}
         />
       </If>
       <If when={!props.iconOnly}>
@@ -136,8 +140,8 @@ export function InteractionAction(props: {
           style={{
             ...bodyTextStyle,
             flexShrink: 1,
-            color: primaryFill() ? C.onAccent : terminalDisabled() ? C.muted : C.text,
-            fontWeight: props.primary ? '600' : '400',
+            color: primaryFill() ? C.onAction : terminalDisabled() ? C.muted : C.text,
+            fontWeight: props.primary ? fontWeights.medium : fontWeights.regular,
           }}
         >
           {props.label}
@@ -202,6 +206,7 @@ export function InteractionComposer({
   focusComposer,
   confirming,
   openBeside,
+  root,
 }: {
   sessionId: string;
   requestId: string;
@@ -209,8 +214,10 @@ export function InteractionComposer({
   focusComposer(): void;
   confirming(): boolean;
   openBeside?: (sessionId: string) => void;
+  root?: RootClient;
 }) {
   const host = useHost();
+  const query = root?.query ?? host.query;
   const record = signal<InteractionRecord | null>(null);
   const child = signal<InteractionRecord | null>(null);
   const childTitle = signal('');
@@ -342,6 +349,7 @@ export function InteractionComposer({
         })
       : null;
   const originalPending = async () => {
+    if (root) return false;
     const matches = (original: any) =>
       original.method === 'respond' &&
       original.sessionId === sessionId &&
@@ -415,7 +423,7 @@ export function InteractionComposer({
     argumentError.set('');
     const offset = interactionBytes(argumentsText());
     try {
-      const page = await host.query('agent', 'source', {
+      const page = await query('agent', 'source', {
         sessionId: detailSessionId(),
         through: original.through,
         source: { kind: 'tool_use', toolUseId: original.toolUseId },
@@ -474,8 +482,8 @@ export function InteractionComposer({
     try {
       const unresolved = await originalPending();
       const [canonical, list] = await Promise.all([
-        host.query('agent', 'interaction', { sessionId, requestId }),
-        host.query('agent', 'pendingInteractions', { sessionId }),
+        query('agent', 'interaction', { sessionId, requestId }),
+        query('agent', 'pendingInteractions', { sessionId }),
       ]);
       if (!alive) return;
       if (!sameRecord(canonical)) throw new UiError('The Host returned a different request.');
@@ -484,11 +492,11 @@ export function InteractionComposer({
       if (canonical.request.kind === 'session_approval' && !canonical.outcome) {
         const target = canonical.request;
         const [original, observed] = await Promise.all([
-          host.query('agent', 'interaction', {
+          query('agent', 'interaction', {
             sessionId: target.sessionId,
             requestId: target.requestId,
           }),
-          host.query('agent', 'observe', { sessionId: target.sessionId }),
+          query('agent', 'observe', { sessionId: target.sessionId }),
         ]);
         if (!alive) return;
         if (
@@ -563,6 +571,13 @@ export function InteractionComposer({
         uncertain.set(true);
       }
     } catch (reason) {
+      if (root) {
+        if (alive) {
+          uncertain.set(true);
+          error.set(errorText(reason, 'Could not submit the answer.'));
+        }
+        return;
+      }
       let unresolved = true;
       try {
         unresolved = await originalPending();
@@ -685,24 +700,22 @@ export function InteractionComposer({
       sourceJSON: sourceIdentity(),
       requestJSON: responseIdentity(),
     });
-  let unbindKeys = () => {};
-  cleanup(() => unbindKeys());
-  const attach = (node: ViewRef) => {
-    unbindKeys();
-    const bindings = [
-      keymap.bind('mod+enter', submit, { when: 'always', within: node }),
-      keymap.bind('mod+r', () => void refresh(), { when: 'always', within: node }),
-      keymap.bind('d', deny, { when: 'notEditing', within: node }),
+  const focused = signal(false);
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    cleanup(keymap.bind('mod+enter', submit, { when: 'always' }));
+    cleanup(keymap.bind('mod+r', () => void refresh(), { when: 'always' }));
+    cleanup(keymap.bind('d', deny, { when: 'notEditing' }));
+    cleanup(
       keymap.bind(
         'escape',
         () => {
           if (alive) focusComposer();
         },
-        { when: 'always', within: node },
+        { when: 'always' },
       ),
-    ];
-    unbindKeys = () => bindings.forEach((remove) => remove());
-  };
+    );
+  });
   // Start once after construction, without tracking refresh's loading guards
   // as effect dependencies (which would create a request loop).
   effect(() => {
@@ -727,7 +740,9 @@ export function InteractionComposer({
   };
   return (
     <View
-      ref={attach}
+      focusable
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       accessibilityLabel={tr('Pending request')}
       style={{
         minHeight: 0,
@@ -739,10 +754,7 @@ export function InteractionComposer({
         style={{
           minHeight: 0,
           flexShrink: 1,
-          backgroundColor: C.card,
-          borderRadius: radius(16),
-          borderWidth: lineWidth(),
-          borderColor: C.line,
+          ...sheetStyle(16),
         }}
       >
         <View
@@ -753,7 +765,7 @@ export function InteractionComposer({
             paddingHorizontal: 16,
             paddingVertical: 12,
             borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            borderBottomColor: C.lineSoft,
             flexShrink: 0,
           }}
         >
@@ -767,7 +779,9 @@ export function InteractionComposer({
           >
             <Icon name="shield" color={C.secondary} />
           </If>
-          <Text style={{ ...bodyTextStyle, flex: 1, color: C.text, fontWeight: '600' }}>
+          <Text
+            style={{ ...bodyTextStyle, flex: 1, color: C.text, fontWeight: fontWeights.semibold }}
+          >
             {title()}
           </Text>
         </View>
@@ -811,7 +825,7 @@ export function InteractionComposer({
                   <View style={{ gap: 4 }}>
                     <Text
                       style={[
-                        { ...bodyTextStyle, color: C.text, fontWeight: '600' },
+                        { ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium },
                         { userSelect: 'text' },
                       ]}
                     >
@@ -941,7 +955,7 @@ export function InteractionComposer({
                       <View style={{ gap: 8 }}>
                         <Text
                           style={[
-                            { ...bodyTextStyle, color: C.text, fontWeight: '600' },
+                            { ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium },
                             { userSelect: 'text' },
                           ]}
                         >{`${index() + 1}. ${question().question}`}</Text>
@@ -967,11 +981,12 @@ export function InteractionComposer({
                                 gap: 12,
                                 backgroundColor:
                                   answers()[index()]?.value === option().label
-                                    ? C.cardRaised
+                                    ? layered(C.card, 'selected')
                                     : C.card,
                               }}
-                              hoverStyle={{ backgroundColor: C.cardRaised }}
-                              focusStyle={cardFocusStyle()}
+                              surface="filled"
+                              fill={C.card}
+                              focusVisibleStyle={cardFocusStyle()}
                               disabledStyle={controlDisabledStyle}
                             >
                               {/* As tall as the label's line, so the mark centres on it. */}
@@ -1112,7 +1127,7 @@ export function InteractionComposer({
                       flex: 1,
                       minWidth: 0,
                       color: C.text,
-                      fontWeight: '600',
+                      fontWeight: fontWeights.medium,
                     },
                     { userSelect: 'text' },
                   ]}
@@ -1154,7 +1169,7 @@ export function InteractionComposer({
             gap: 8,
             padding: 12,
             borderTopWidth: 1,
-            borderTopColor: C.line,
+            borderTopColor: C.lineSoft,
             flexShrink: 0,
           }}
         >

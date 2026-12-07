@@ -101,13 +101,7 @@ export function createSideDraft(
       const pending = request.pendingModel();
       if (pending && !(await pending)) throw new Error('Model selection was not committed');
       if (!current()) return;
-      observed = await hostQuery<AgentObservation>(
-        'agent',
-        'observe',
-        { sessionId },
-        undefined,
-        rootId,
-      );
+      observed = await hostQuery<AgentObservation>('agent', 'observe', { sessionId }, rootId);
       if (!current()) return;
       if (
         observed.session.id !== sessionId ||

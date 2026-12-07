@@ -99,6 +99,21 @@ canvas::hit::point_in_path(slot)                                 # a generic num
 canvas::hit::point_in_stroke(slot)                               # a generic number (a JS value, a recorded slot)
 canvas::render::RenderRequest.scale                              # pixels per point, a ratio
 canvas::render::RenderOptions.scale                              # pixels per point, a ratio
+canvas::tiles::budget_for(pixel_ratio)                           # a pixel density (device pixels per point)
+canvas::tiles::content_bounds(slots)                             # a generic number (a JS value, a recorded slot)
+canvas::tiles::fitting_level(pixel_ratio)                        # a pixel density (device pixels per point)
+canvas::tiles::fitting_level(zoom)                               # a zoom factor (a scale, a recorded slot)
+canvas::tiles::level_for(zoom)                                   # a zoom factor (a scale, a recorded slot)
+canvas::tiles::level_scale ->                                    # a zoom factor (a scale, a recorded slot)
+canvas::tiles::PaintIndex::build(slots)                          # a generic number (a JS value, a recorded slot)
+canvas::tiles::tile_cull_rect(pixel_ratio)                       # a pixel density (device pixels per point)
+canvas::tiles::tile_rect(pixel_ratio)                            # a pixel density (device pixels per point)
+canvas::tiles::tile_transform ->                                 # a transform matrix (scales, and offsets in device pixels)
+canvas::tiles::tile_transform(pixel_ratio)                       # a pixel density (device pixels per point)
+canvas::tiles::TileCache::set_pixel_ratio(pixel_ratio)           # a pixel density (device pixels per point)
+canvas::tiles::visible_tiles(pan)                                # a pan read from recorded slots (generic numbers, the view's points)
+canvas::tiles::visible_tiles(pixel_ratio)                        # a pixel density (device pixels per point)
+canvas::tiles::visible_tiles(zoom)                               # a zoom factor (a scale, a recorded slot)
 ops::CoalescedSample.pressure                                    # a pressure, 0..1 as the DOM PointerEvent's
 ops::CoalescedSample.tilt_x                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::CoalescedSample.tilt_y                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
@@ -140,12 +155,12 @@ effects::compose_color_matrices ->                               # color compone
 filesystem::FileMetadata.atime_ms                                # time (milliseconds since the epoch)
 filesystem::FileMetadata.birthtime_ms                            # time (milliseconds since the epoch)
 filesystem::FileMetadata.mtime_ms                                # time (milliseconds since the epoch)
-image::decoded::Natural::points(density)                         # a pixel density (device pixels per point)
 image::decoded::Want.scale                                       # a pixel density (device pixels per point)
 image::decoded::Want::longest(density)                           # a pixel density (device pixels per point)
 image::decoded::Want::natural(scale)                             # a pixel density (device pixels per point)
 image::density ->                                                # a pixel density (a file name's @2x)
 image::loader::Location::density ->                              # a pixel density (a file name's @2x)
+image::natural::Natural::points(density)                         # a pixel density (device pixels per point)
 input::LONG_PRESS                                                # time (milliseconds)
 input::Pinch::at ->                                              # a scale factor (the rotation is typed)
 input::Press.long_delay                                          # time (milliseconds)
@@ -188,6 +203,7 @@ navigation::modal_in_offset(e)                                   # eased transit
 navigation::modal_out_offset(e)                                  # eased transition progress (easing curve coordinates, unit square)
 navigation::pop_offsets(e)                                       # eased transition progress (easing curve coordinates, unit square)
 navigation::push_offsets(e)                                      # eased transition progress (easing curve coordinates, unit square)
+ops::Command::CaptureFrame.time                                  # time
 ops::Command::Seek.0                                             # time
 ops::Command::ZoomTo.scale                                       # a zoom scale factor
 ops::EventPayload::Pan.velocity_x                                # a rate or a physical constant of an animation
@@ -288,6 +304,9 @@ ops::WheelDelta::xy ->                                           # a delta in it
 shader::NavShaderSpec.duration                                   # time (milliseconds, as JS gives it)
 shader::builtins(scale)                                          # pixels per point, a ratio
 shader::builtins(time)                                           # time
+shader::ShaderLayer.render_scale                                 # a fraction of the device's pixels per point, a ratio
+shader::ShaderLayer::with_render_scale(scale)                    # a fraction of the device's pixels per point, a ratio
+ops::Prop::ShaderRenderScale.0                                   # a fraction of the device's pixels per point, a ratio
 shape::SMOOTHING                                                 # a corner smoothing factor
 style::Color::to_f64 ->                                          # color components
 style::LineHeight::Em.0                                          # a multiple of the element's font size
@@ -300,6 +319,7 @@ style::PropertyValue::FontSize.1                                 # a multiple of
 style::PropertyValue::Ms.0                                       # time
 style::PropertyValue::Number.0                                   # a unitless style number (a flex factor, an opacity, a z-index)
 style::PropertyValue::OptNumber.0                                # an aspect ratio
+style::PropertyValue::TextIndent.1                               # ems of the font size
 style::PropertyValue::Transform.0                                # transform operands (any of their kinds' units)
 style::StyleKey::number_value(n)                                 # a style number as TSX writes it (points or a factor, by property)
 style::StyleDecl::Transform.1                                    # a transform operand (any of its kinds' units)
@@ -307,6 +327,7 @@ style::StyleDecl::SetTransform.1                                 # transform ope
 style::Style::set_transform(steps)                               # transform operands (any of their kinds' units)
 style::StyleValue::Number.0                                      # a generic number (a JS value, a recorded slot)
 style::TextStyle.letter_spacing_em                               # a multiple of the font size (em)
+style::TextStyle.text_indent_em                                  # a multiple of the font size (em)
 style::TextStyle.font_size_em                                    # a multiple of the inherited font size (em)
 style::TextStyle.line_height_multiple                            # a multiple of the font's line height
 style::ViewStyle.opacity                                         # an opacity, 0..1
@@ -407,6 +428,7 @@ element::builder::Image::fade_duration(ms)                            # time
 element::builder::Interactive::long_press_delay(ms)                   # time
 element::builder::Text::max_font_size_multiplier(multiplier)          # a font scale factor
 element::builder::Text::shrink_to_fit(min_scale)                      # a font scale factor
+element::element_ref::ElementRef::capture_frame(time)                 # time
 element::element_ref::ElementRef::seek(seconds)                       # time
 element::element_ref::ElementRef::zoom_to(scale)                      # a zoom scale factor
 element::env::Environment.font_scale                                  # a font scale factor
@@ -427,6 +449,7 @@ element::host::Painter::miter_limit(limit)                            # a ratio 
 element::host::Scroll::zoom(scale)                                    # a zoom scale factor
 element::host::Scroll::zoom_range(max)                                # a zoom scale factor
 element::host::Scroll::zoom_range(min)                                # a zoom scale factor
+element::host::ShaderView::render_scale(scale)                        # a fraction of the device's pixels per point, a ratio
 element::host::Video::progress_interval(ms)                           # time
 element::host::Video::rate(rate)                                      # a playback rate multiplier
 element::host::Video::volume(volume)                                  # audio volume, 0..1
@@ -476,8 +499,8 @@ element::tokens::Tokens::number ->                                    # a design
 element::tokens::Tokens::numbers ->                                   # a design token: a generic number (a radius, a size, a ratio)
 element::tokens::Tokens::set_number(value)                            # a design token: a generic number (a radius, a size, a ratio)
 element::tokens::Token::Number.0                                      # a design token: a generic number (a radius, a size, a ratio)
-element::virtual_list::VirtualList::load_more_at_start_threshold(viewports)  # in viewport lengths (a ratio)
-element::virtual_list::VirtualList::load_more_threshold(viewports)  # in viewport lengths (a ratio)
+element::virtual_list::List::load_more_at_start_threshold(viewports)  # in viewport lengths (a ratio)
+element::virtual_list::List::load_more_threshold(viewports)  # in viewport lengths (a ratio)
 animation::animator::Animator::value ->                          # a generic animated value (any prop: opacity, a color channel, a length)
 scroll::ScrollState::sticky_shifts_with(value)                  # a generic animated value read from the graph (a sticky cell's offset)
 element::rows::Rows::column ->                                        # the app's data: numbers of any unit, which a component scales

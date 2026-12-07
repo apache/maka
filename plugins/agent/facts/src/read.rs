@@ -25,7 +25,7 @@ mod source;
 mod tool_result;
 pub use page::{PageBudget, ReadPage, TextPageScan};
 pub use resource::{
-    ResourceAddress, SESSION_RESOURCE_PREFIX, imported_tool_result_path,
+    QualifiedResourceAddress, ResourceAddress, SESSION_RESOURCE_PREFIX, imported_tool_result_path,
     parse_imported_tool_result_path,
 };
 pub use shell::{ReadMetadata, read_shell_page};
@@ -197,9 +197,12 @@ impl ReadRequest {
         if self.is_continuation() {
             return Err(ReadError::InvalidContinuation);
         }
-        self.path = address
-            .canonical_path()
-            .map_err(|_| ReadError::InvalidInput)?;
+        let qualified = ResourceAddress::parse(&self.path).map_err(|_| ReadError::InvalidInput)?;
+        self.path = match qualified.as_ref().and_then(ResourceAddress::root_id) {
+            Some(root) if address.root_id().is_none() => address.format_qualified(root),
+            _ => address.canonical_path(),
+        }
+        .map_err(|_| ReadError::InvalidInput)?;
         Ok(())
     }
 

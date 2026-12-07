@@ -189,6 +189,8 @@ pub(crate) struct State {
     pub(crate) annotation_heights: HashMap<SharedString, Points>,
     /// A patch's files (none for two texts).
     pub(crate) files: Files,
+    /// Lines that differ only in whitespace are unchanged (`ignoreWhitespace`).
+    pub(crate) ignore_whitespace: bool,
     /// Each change's last row takes a row below it for the app's hunk
     /// actions (a terminal's: placed over the rows, they would cover code).
     pub(crate) action_rows: bool,
@@ -219,6 +221,7 @@ impl State {
             placed: Vec::new(),
             annotation_heights: HashMap::new(),
             files: Files::default(),
+            ignore_whitespace: false,
             action_rows: false,
         }
     }
@@ -226,7 +229,7 @@ impl State {
     /// Diffs `old` and `new` again (`numbers`: a patch's numbering of each
     /// side, `headers` its hunks' headers).
     fn set_texts(&mut self, old: String, new: String, numbers: Numbers, headers: Vec<Header>) {
-        self.model = DiffModel::compute(&old, &new);
+        self.model = DiffModel::compute_with(&old, &new, self.ignore_whitespace);
         self.old = Side::new(old, numbers.0);
         self.new = Side::new(new, numbers.1);
         self.patch = !headers.is_empty();
@@ -549,6 +552,23 @@ fn drawn_font(family: SharedString, size: Points, line_height: Points) -> Font {
     }
 }
 
+fn clamp_inset_side(p: Points) -> Points {
+    if p.0.is_finite() {
+        p.max(Points::ZERO)
+    } else {
+        Points::ZERO
+    }
+}
+
+pub(crate) fn clamp_inset(inset: EdgeInsets) -> EdgeInsets {
+    EdgeInsets {
+        top: clamp_inset_side(inset.top),
+        right: clamp_inset_side(inset.right),
+        bottom: clamp_inset_side(inset.bottom),
+        left: clamp_inset_side(inset.left),
+    }
+}
+
 /// The width of a number column up to the number `last`, at least two digits
 /// wide, in columns of `column`.
 fn number_column(column: Points, last: usize) -> Points {
@@ -839,11 +859,17 @@ impl Dv {
             let new = dv.props.new_value.get();
             let patch_text = dv.props.patch.get();
             let language = dv.props.language.get();
+            let ignore_whitespace = dv.props.ignore_whitespace.get();
             {
                 let mut st = dv.st.borrow_mut();
+                st.ignore_whitespace = ignore_whitespace;
                 match (old, new, patch_text) {
                     (None, None, Some(text)) => {
-                        let joined = files::join(&text, language.as_ref().map(|l| l.as_str()));
+                        let joined = files::join(
+                            &text,
+                            language.as_ref().map(|l| l.as_str()),
+                            ignore_whitespace,
+                        );
                         let name = language.map(|l| l.to_string()).or(joined.path.clone());
                         st.syntax = languages::resolve(name.as_deref().unwrap_or("")).1;
                         st.set_patch(joined);
@@ -888,13 +914,20 @@ impl Dv {
         });
     }
 
+    pub(crate) fn content_inset(&self) -> EdgeInsets {
+        clamp_inset(self.props.content_inset.get())
+    }
+
+    pub(crate) fn content_inset_untracked(&self) -> EdgeInsets {
+        clamp_inset(self.props.content_inset.get_untracked())
+    }
+
     /// The rows in view, and a few around them.
     pub(crate) fn visible_rows(&self) -> Range<usize> {
         self.geo.get();
         let st = self.st.borrow();
         let lh = st.font.line_height.max(px(1.0));
-        let y =
-            (self.content_scroll_y.get() - self.props.scroll_padding_top.get()).max(Points::ZERO);
+        let y = (self.content_scroll_y.get() - self.content_inset().top).max(Points::ZERO);
         let height = self.viewport.get().height.max(lh * 40.0);
         let visible = st.geometry.range(y, height, 0);
         self.rows_window.rows(visible, st.geometry.rows())
@@ -1109,7 +1142,7 @@ impl Dv {
             else {
                 return;
             };
-            st.font.line_height * row as f32
+            st.geometry.top(row)
         };
         self.scroll_to_y(y, None);
     }

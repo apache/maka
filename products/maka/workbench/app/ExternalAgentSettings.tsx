@@ -19,16 +19,16 @@
 
 import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
-import { inputAction } from 'nsh';
+import { computed, inputAction } from 'nsh';
 import type { AgentExternalRuntime } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import { InlineSkeletonLine, SettingsSkeleton } from './Loading';
 import { tr } from './locale';
 import { UsageLimits } from './UsageLimits';
 import {
-  SettingsBody,
   SettingsButton,
-  SettingsLede,
+  SettingsConfirm,
+  SettingsConsentCheck,
   SettingsProblem,
   SettingsSection,
   SettingsSwitch,
@@ -102,6 +102,9 @@ export function ExternalAgentSection(props: {
         )
       : enabled;
   };
+  const showRefresh = computed(
+    () => !props.runtimeId && owner.runtimes().some((runtime) => runtime.enabled),
+  );
   return (
     <>
       <If when={filtered().length > 0}>
@@ -111,14 +114,14 @@ export function ExternalAgentSection(props: {
           <SettingsSection
             title={props.runtimeId ? undefined : tr('External agents')}
             trailing={
-              <If when={!props.runtimeId && owner.runtimes().some((runtime) => runtime.enabled)}>
+              showRefresh() ? (
                 <SettingsButton
                   label={tr('Refresh')}
                   tone="quiet"
                   disabled={owner.disabled() || owner.checking()}
                   onPress={inputAction(owner.reload, owner.action())}
                 />
-              </If>
+              ) : undefined
             }
           >
             <Each of={filtered()} key={(runtime) => runtime.id}>
@@ -169,11 +172,12 @@ export function ExternalAgentSection(props: {
       <If when={unavailable()}>
         <SettingsProblem
           message={unavailable()!}
-          retry={inputAction(owner.reload, owner.action())}
+          retry={
+            owner.loading() || owner.writeBlocked()
+              ? undefined
+              : inputAction(owner.reload, owner.action())
+          }
         />
-      </If>
-      <If when={!owner.loading() && !owner.basis() && !unavailable()}>
-        <SettingsProblem retry={inputAction(owner.reloadConflict, owner.action())} />
       </If>
     </>
   );
@@ -183,43 +187,30 @@ export function ExternalAgentConfirmation(props: { owner: ExternalAgentSettingsO
   const owner = props.owner;
   const confirmation = () => owner.confirmation()!;
   return (
-    <SettingsBody
-      accessibilityLabel={tr('External agent runtimes')}
-      footer={
-        <>
-          <SettingsButton
-            label={tr('Cancel')}
-            accessibilityLabel={tr('Cancel enabling external agents')}
-            tone="quiet"
-            disabled={owner.disabled()}
-            onPress={inputAction(owner.cancel, owner.action())}
-          />
-          <SettingsButton
-            label={tr('Confirm permissions and enable')}
-            tone="primary"
-            disabled={owner.disabled() || !confirmation().acknowledged}
-            onPress={inputAction(owner.enable, owner.action())}
-          />
-        </>
-      }
+    <SettingsConfirm
+      title={tr('Enable {name}', { name: confirmation().name })}
+      titleIcon={<BrandIcon agent id={confirmation().runtime} />}
+      body={tr(
+        'This agent runs in its native full-access mode. It can read and write files, run commands and access the network outside the Maka sandbox.',
+      )}
+      note={tr('Other Maka permissions stay unchanged.')}
+      confirm={tr('Confirm permissions and enable')}
+      confirmDisabled={!confirmation().acknowledged}
+      cancelAccessibilityLabel={tr('Cancel enabling external agents')}
+      disabled={owner.disabled()}
+      onConfirm={inputAction(owner.enable, owner.action())}
+      onCancel={inputAction(owner.cancel, owner.action())}
     >
-      <SettingsLede>
-        {tr(
-          'This agent runs in its native full-access mode. It can read and write files, run commands and access the network outside the Maka sandbox.',
-        )}
-      </SettingsLede>
-      <SettingsSection note={tr('Other Maka permissions stay unchanged.')}>
-        <SettingsSwitch
-          label={tr('I understand and accept these permissions')}
-          accessibilityLabel={tr('I understand and accept the external agent permissions')}
-          checked={confirmation().acknowledged}
-          disabled={owner.disabled()}
-          onPress={inputAction(owner.acknowledge, {
-            ...owner.action(),
-            value: !confirmation().acknowledged,
-          })}
-        />
-      </SettingsSection>
-    </SettingsBody>
+      <SettingsConsentCheck
+        label={tr('I understand and accept these permissions')}
+        accessibilityLabel={tr('I understand and accept the external agent permissions')}
+        checked={confirmation().acknowledged}
+        disabled={owner.disabled()}
+        onChange={inputAction(owner.acknowledge, {
+          ...owner.action(),
+          value: !confirmation().acknowledged,
+        })}
+      />
+    </SettingsConfirm>
   );
 }

@@ -38,24 +38,40 @@ import {
   type ScrollRef,
   type Signal,
 } from 'nsh';
-import { Button, Input, Menu, MenuItem, MenuSeparator } from 'nsh/base';
+import { Input, Menu, MenuItem, MenuSeparator } from 'nsh/base';
 import type {
   AgentCreated,
   AgentSession,
   AgentSessionPosition,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
 import { roomResult } from './roomMessage';
 import { createQuickQuestion, type QuickThread } from './quickQuestion';
+import { supportsLauncherCommand, watchLauncherCommand } from './launcherCommand';
 import { inputEditor } from './ComposerEditor';
 import { attachDictation } from './InlineDictation';
-import { dictationPreferences } from './dictationPreferences';
+import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
 import { QuickQuestionPanel } from './QuickQuestionPanel';
 import type { ConversationLauncher } from '../../../../plugins/agent/conversations/ui/QuickConversations';
-import { rememberInput, historyAtSelection } from './quick-input-history';
-import { GlobalShortcut, Window, currentWindow } from 'nsh/desktop';
+import { rememberInput, historyAtSelection, shouldRememberQuery } from './quick-input-history';
+import {
+  clearUnavailableQuickToolSurfaces,
+  hasQuickPanelContribution,
+  openQuickToolPanel,
+  openQuickToolSettings,
+  openQuickToolSurface,
+  quickPanelTarget,
+} from './quick-tool-host';
+import {
+  GlobalShortcut,
+  Window,
+  currentWindow,
+  isAvailable as desktopAvailable,
+} from 'nsh/desktop';
 import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/workbench.js';
 import {
+  quickPanelView,
   quickToolView,
   type QuickIcon,
   type QuickAction,
@@ -72,6 +88,7 @@ import {
   QUICK_ROW_HEIGHT,
   QUICK_SECTION_HEIGHT,
   QuickFooter,
+  QuickKeycap,
   QuickRow,
   QuickSectionTitle,
   quickBarStyle,
@@ -103,9 +120,9 @@ import {
 } from './quick-results';
 import { errorText, renderText } from './text';
 import {
+  Button,
   bodyTextStyle,
   C,
-  controlHoverStyle,
   floatingStyle,
   inputBorderRadius,
   inputTextStyle,
@@ -115,12 +132,20 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  PILL,
   radius,
+  selectedRowStyle,
   textTooltip,
+  titleTextStyle,
+  topHighlightStyle,
+  fontSizes,
+  fontWeights,
+  secondaryTextStyle,
 } from './ui';
 
 const MAX_HEIGHT = 560;
 const MAX_LIST_HEIGHT = 360;
+const LIST_PADDING_Y = 4;
 /** Settings pages scroll inside a fixed height, so the popup does not jump with their content. */
 const SETTINGS_HEIGHT = 440;
 const USAGE_KEY = 'maka.quick-launcher.usage';
@@ -140,10 +165,11 @@ type Navigation = {
 
 const frameStyle = () =>
   ({
-    backgroundColor: C.panel,
-    borderRadius: radius(12),
+    backgroundColor: C.floating,
+    borderRadius: radius(16),
     borderWidth: lineWidth(),
-    borderColor: C.line,
+    borderColor: C.lineSoft,
+    ...topHighlightStyle(),
     overflow: 'hidden',
   }) as const;
 
@@ -188,6 +214,7 @@ function createUsageStore(): UsageStore {
 type Row = {
   actions?: (() => Promise<readonly QuickAction[]>) | undefined;
   itemId?: string;
+  privateQuery?: boolean | undefined;
   key: string;
   icon: QuickIcon | 'maka';
   image?: (() => string | undefined) | undefined;
@@ -255,18 +282,32 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
         flex: 1,
         minWidth: 0,
         padding: 16,
-        gap: 10,
-        borderLeftWidth: 1,
-        borderColor: C.line,
+        gap: 12,
+        backgroundColor: C.chrome,
+        borderLeftWidth: lineWidth(),
+        borderColor: C.lineSoft,
       }}
     >
       <If when={props.value !== undefined}>
-        <View style={{ flex: 1, minHeight: 0 }}>
+        <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
           <If when={props.value?.image}>
-            <Image
-              src={props.value!.image!}
-              style={[{ flex: 1, minHeight: 0, width: '100%' }, { objectFit: 'contain' }]}
-            />
+            <View
+              style={{
+                flex: 1,
+                minHeight: 0,
+                width: '100%',
+                borderRadius: radius(8),
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                backgroundColor: C.sheet,
+                overflow: 'hidden',
+              }}
+            >
+              <Image
+                src={props.value!.image!}
+                style={[{ flex: 1, minHeight: 0, width: '100%' }, { objectFit: 'contain' }]}
+              />
+            </View>
           </If>
           <If when={props.value?.text}>
             <Scroll style={{ maxHeight: props.value?.image ? 48 : '100%' }}>
@@ -276,16 +317,51 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
             </Scroll>
           </If>
         </View>
-        <View style={{ gap: 5, paddingTop: 9, borderTopWidth: 1, borderColor: C.line }}>
-          <Each of={props.value?.fields ?? []} key={(f: QuickPreview['fields'][number]) => f.label}>
-            {(field) => (
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
-                <Text style={{ fontSize: 12, color: C.muted }}>{field().label}</Text>
-                <Text style={{ fontSize: 12, color: C.text }}>{field().value}</Text>
-              </View>
-            )}
-          </Each>
-        </View>
+        <If when={(props.value?.fields?.length ?? 0) > 0}>
+          <View
+            style={{
+              gap: 4,
+              paddingTop: 12,
+              borderTopWidth: lineWidth(),
+              borderColor: C.lineSoft,
+            }}
+          >
+            <Each
+              of={props.value?.fields ?? []}
+              key={(f: QuickPreview['fields'][number]) => f.label}
+            >
+              {(field) => (
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 12 }}>
+                  <Text
+                    style={{
+                      fontSize: fontSizes.small,
+                      lineHeight: 16,
+                      color: C.muted,
+                      flexShrink: 0,
+                    }}
+                  >
+                    {field().label}
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: fontSizes.small,
+                      lineHeight: 16,
+                      fontWeight: fontWeights.medium,
+                      color: C.secondary,
+                      flexShrink: 1,
+                      minWidth: 0,
+                      textAlign: 'right',
+                      numberOfLines: 1,
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {field().value}
+                  </Text>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
       </If>
     </View>
   );
@@ -309,10 +385,10 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
           alignItems: 'center',
           gap: 8,
           height: 52,
-          paddingLeft: 10,
+          paddingLeft: 12,
           paddingRight: 16,
-          borderBottomWidth: 1,
-          borderBottomColor: C.line,
+          borderBottomWidth: lineWidth(),
+          borderBottomColor: C.lineSoft,
         }}
       >
         <Button
@@ -323,17 +399,21 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
           style={{
             width: 28,
             height: 28,
-            borderRadius: radius(6),
+            borderRadius: radius(PILL),
             alignItems: 'center',
             justifyContent: 'center',
           }}
-          hoverStyle={controlHoverStyle()}
         >
-          <Icon name="back" color={C.secondary} size={16} />
+          <Icon name="back" color={C.muted} size={16} />
         </Button>
         <Text
           style={[
-            { ...bodyTextStyle, flex: 1, minWidth: 0, fontWeight: '600', color: C.text },
+            {
+              ...titleTextStyle,
+              flex: 1,
+              minWidth: 0,
+              color: C.text,
+            },
             { numberOfLines: 1, textOverflow: 'ellipsis' },
           ]}
         >
@@ -344,10 +424,21 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
             accessibilityLabel={action()!.label}
             disabled={busy() || action()!.disabled === true}
             onPress={() => action()!.run()}
-            style={{ paddingVertical: 4, paddingHorizontal: 10, borderRadius: radius(6) }}
-            hoverStyle={controlHoverStyle()}
+            style={{
+              height: 28,
+              paddingHorizontal: 12,
+              borderRadius: radius(PILL),
+              justifyContent: 'center',
+            }}
           >
-            <Text style={{ fontSize: 13, lineHeight: 18, color: C.accentText }}>
+            <Text
+              style={{
+                fontSize: fontSizes.secondary,
+                lineHeight: 18,
+                fontWeight: fontWeights.medium,
+                color: C.accentText,
+              }}
+            >
               {action()!.label}
             </Text>
           </Button>
@@ -374,8 +465,8 @@ function isQuickHistory(entry: ToolEntry | null) {
 export function Launcher(props: {
   quick: QuickTools;
   usage: UsageStore;
-  visible(): boolean;
   focused(): boolean;
+  commandHeld(): boolean;
   overlay: Signal<boolean>;
   listenOnOpen: Signal<VoiceRequest>;
   history(): string[];
@@ -391,31 +482,9 @@ export function Launcher(props: {
   enter(item: ToolEntry, text: string): void;
   leave(): void;
 }) {
-  // A window that does not activate leaves the keyboard with the app in use until focused.
-  const popup = currentWindow();
-  effect(() => {
-    if (props.visible()) popup.focus();
-  });
-  const commandHeld = signal(false);
-  if (platform.os === 'macos') {
-    let awaitingInitial = true;
-    const off = shell.on('quickLauncher.commandChanged', (held: boolean) => {
-      awaitingInitial = false;
-      commandHeld.set(held);
-    });
-    void shell
-      .call<boolean>('quickLauncher.commandHeld', {})
-      .then((held) => {
-        if (awaitingInitial) commandHeld.set(held);
-      })
-      .catch(() => {});
-    cleanup(() => {
-      awaitingInitial = false;
-      off();
-    });
-  }
+  const popup = desktopAvailable ? currentWindow() : null;
   const shortcut = (index: number) =>
-    commandHeld() && index < 9 ? keymap.label(`mod+${index + 1}`) : undefined;
+    props.commandHeld() && index < 9 ? keymap.label(`mod+${index + 1}`) : undefined;
   const { query, failure, selection } = props;
   const problem = () => failure() ?? props.usage.failure();
 
@@ -431,6 +500,7 @@ export function Launcher(props: {
           return {
             key,
             itemId: item.id,
+            privateQuery: item.privateQuery,
             actions: item.actions,
             icon: item.icon,
             image: item.image,
@@ -453,6 +523,7 @@ export function Launcher(props: {
       }),
   );
   const input = signal<InputRef | undefined>(undefined);
+  const inputFocused = signal(false);
   const syncedValue = signal<string | null>(null);
   const refocus = () => input()?.focus();
   // A tool can be entered from a result row while the query does not have focus.
@@ -577,16 +648,23 @@ export function Launcher(props: {
   // Where each listed row sits; a section's first row reveals its title with it.
   const placement = computed(() => {
     const spans: { top: number; bottom: number }[] = [];
-    let y = 0;
-    for (const section of sections()) {
+    const current = sections();
+    if (!current.length) return { spans, height: 0 };
+    let y = LIST_PADDING_Y;
+    for (const section of current) {
       const top = y;
       if (section.title !== null) y += QUICK_SECTION_HEIGHT;
       section.rows.forEach((_, index) => {
         y += QUICK_ROW_HEIGHT;
-        spans.push({ top: index === 0 ? top : y - QUICK_ROW_HEIGHT, bottom: y });
+        spans.push({
+          top: index === 0 ? (top === LIST_PADDING_Y ? 0 : top) : y - QUICK_ROW_HEIGHT,
+          bottom: y,
+        });
       });
     }
-    return { spans, height: y };
+    const height = y + LIST_PADDING_Y;
+    if (spans.length) spans[spans.length - 1]!.bottom = height;
+    return { spans, height };
   });
   const listHeight = computed(() => Math.min(placement().height, MAX_LIST_HEIGHT));
   let list: ScrollRef | undefined;
@@ -598,8 +676,9 @@ export function Launcher(props: {
   effect(() => {
     const span = placement().spans[selected()];
     if (span === undefined) return;
+    const viewport = previewer() ? MAX_LIST_HEIGHT : listHeight();
     if (span.top < scrolled) reveal(span.top);
-    else if (span.bottom > scrolled + listHeight()) reveal(span.bottom - listHeight());
+    else if (span.bottom > scrolled + viewport) reveal(span.bottom - viewport);
   });
   const confirm = signal<QuickAction | null>(null);
   const menuOpen = signal(false);
@@ -609,15 +688,21 @@ export function Launcher(props: {
     cleanup(keymap.bind('escape', props.leave, { when: 'always' }));
   });
   effect(() => {
-    const node = input();
-    if (!node || props.scope() === null || props.page() !== null || menuOpen() || confirm()) return;
+    if (
+      !inputFocused() ||
+      props.scope() === null ||
+      props.page() !== null ||
+      menuOpen() ||
+      confirm()
+    )
+      return;
     cleanup(
       keymap.bind(
         'backspace',
         () => {
           if (query() === '') props.leave();
         },
-        { when: 'always', within: node, passThrough: true },
+        { when: 'always', passThrough: true },
       ),
     );
   });
@@ -640,7 +725,7 @@ export function Launcher(props: {
   const executeRow = (row: Row) => {
     if (menuOpen() || confirm()) return;
     cancelVoice();
-    if (!props.scope()) props.remember(query());
+    if (shouldRememberQuery(props.scope() !== null, row.privateQuery)) props.remember(query());
     row.run();
   };
   const activate = () => {
@@ -649,7 +734,7 @@ export function Launcher(props: {
     if (row) executeRow(row);
     refocus();
   };
-  /** Cmd+1 to Cmd+9 run the row with that number, counting from the top. */
+  /** Mod+1 to Mod+9 run the row with that number, counting from the top. */
   const runNumbered = (index: number) => {
     const row = rows()[index];
     if (!row) return;
@@ -657,12 +742,11 @@ export function Launcher(props: {
     executeRow(row);
     refocus();
   };
-  const macDictation = platform.os === 'macos' && platform.idiom !== 'terminal';
   const voiceRange = signal({ start: 0, end: 0 });
   const composing = signal(false);
   const preferencesReady = signal(false);
   const voiceAvailable = () =>
-    macDictation &&
+    supportsDictation() &&
     quick.attached().some(({ tool }) => dictationTool(tool)) &&
     dictationPreferences.enabled() &&
     props.page() === null &&
@@ -680,6 +764,7 @@ export function Launcher(props: {
           selection: voiceRange,
           setSelection: voiceRange.set,
           composing,
+          focused: inputFocused,
         })
       : null;
   });
@@ -731,7 +816,8 @@ export function Launcher(props: {
         return tr('Dictation');
     }
   };
-  if (macDictation) void dictationPreferences.initialize().then(() => preferencesReady.set(true));
+  if (supportsDictation())
+    void dictationPreferences.initialize().then(() => preferencesReady.set(true));
   effect(() => {
     if (!voiceActive()) {
       untracked(() => {
@@ -750,6 +836,7 @@ export function Launcher(props: {
   cleanup(() => voice.cancel());
   const actionQuery = signal('');
   const actionInput = signal<InputRef | null>(null);
+  const actionFocused = signal(false);
   const actionComposing = signal(false);
   const activeAction = signal(0);
   const choices = signal<readonly QuickAction[]>([]);
@@ -769,7 +856,7 @@ export function Launcher(props: {
     const ticket = ++menuRequest;
     menuOpen.set(open);
     if (!open) {
-      refocus();
+      if (props.page() === null) refocus();
       return;
     }
     const row = rows()[selected()];
@@ -820,29 +907,34 @@ export function Launcher(props: {
     cleanup(keymap.bind('escape', () => confirm.set(null), { when: 'always' }));
   });
   effect(() => {
+    if (props.page() === null) return;
+    untracked(() => {
+      setMenu(false);
+      confirm.set(null);
+    });
+  });
+  effect(() => {
     props.overlay.set(Boolean(confirm()) || menuOpen() || composing());
   });
   cleanup(() => props.overlay.set(false));
   effect(() => {
-    const node = input();
     if (props.page() || confirm() || composing() || actionComposing()) return;
     cleanup(keymap.bind('mod+k', () => setMenu(!menuOpen()), { when: 'always' }));
-    if (!node) return;
     if (menuOpen()) {
       cleanup(keymap.bind('escape', () => setMenu(false), { when: 'always' }));
-      const within = actionInput();
-      if (within) {
+      if (actionFocused()) {
         const move = (delta: number) =>
           activeAction.set(
             Math.max(0, Math.min(visibleActions().length - 1, activeAction() + delta)),
           );
-        const opts = { within, when: 'always', repeat: true } as const;
+        const opts = { when: 'always', repeat: true } as const;
         cleanup(keymap.bind('up', () => move(-1), opts));
         cleanup(keymap.bind('down', () => move(1), opts));
       }
       return;
     }
-    const options = { when: 'always', within: node } as const;
+    if (!inputFocused()) return;
+    const options = { when: 'always' } as const;
     cleanup(keymap.bind('up', () => navigate(-1), { ...options, repeat: true }));
     cleanup(keymap.bind('down', () => navigate(1), { ...options, repeat: true }));
     cleanup(
@@ -867,9 +959,9 @@ export function Launcher(props: {
     );
   });
   effect(() => {
-    const node = input();
-    if (!node || props.page() || confirm() || composing() || actionComposing()) return;
+    if (props.page() || confirm() || composing() || actionComposing()) return;
     const inMenu = menuOpen();
+    if (!inMenu && !inputFocused()) return;
     for (let i = 0; i < 9; i++)
       cleanup(
         keymap.bind(
@@ -878,7 +970,7 @@ export function Launcher(props: {
             inMenu
               ? selectAction(visibleActions().find(({ slot }) => slot === i)?.action)
               : runNumbered(i),
-          inMenu ? { when: 'always' } : { when: 'always', within: node },
+          { when: 'always' },
         ),
       );
   });
@@ -907,27 +999,76 @@ export function Launcher(props: {
             <MakaMark />
           </View>
           <If when={props.scope() !== null}>
-            <View style={{ height: 24, marginTop: 8, justifyContent: 'center' }}>
-              <Text
+            <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
+              <Button
+                focusable={false}
+                surface="filled"
+                fill={C.floatingRaised}
+                accessibilityLabel={`${props.scope()!.entry.title} · ${tr('Back')}`}
+                tooltip={textTooltip(() => `${tr('Back')} (${keymap.label('escape')})`)}
+                onPress={() => {
+                  props.leave();
+                  refocus();
+                }}
                 style={{
-                  fontSize: 13,
-                  lineHeight: 20,
+                  height: 28,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
-                  backgroundColor: C.raised,
-                  color: C.text,
+                  borderRadius: radius(PILL),
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  backgroundColor: C.floatingRaised,
+                  borderWidth: lineWidth(),
+                  borderColor: C.lineSoft,
                 }}
               >
-                {props.scope()!.entry.title}
-              </Text>
+                <If
+                  when={props.scope()!.entry.image?.() !== undefined}
+                  else={
+                    <If
+                      when={props.scope()!.entry.icon === 'maka'}
+                      else={
+                        <Icon
+                          name={props.scope()!.entry.icon as QuickIcon}
+                          size={14}
+                          color={C.secondary}
+                        />
+                      }
+                    >
+                      <MakaMark size={14} />
+                    </If>
+                  }
+                >
+                  <Image
+                    src={props.scope()!.entry.image!()!}
+                    style={[
+                      { width: 14, height: 14, borderRadius: radius(4), flexShrink: 0 },
+                      { objectFit: 'contain' },
+                    ]}
+                  />
+                </If>
+                <Text
+                  style={{
+                    fontSize: fontSizes.small,
+                    lineHeight: 16,
+                    fontWeight: fontWeights.medium,
+                    color: C.text,
+                  }}
+                >
+                  {props.scope()!.entry.title}
+                </Text>
+                <Icon name="close" size={12} color={C.muted} />
+              </Button>
             </View>
           </If>
           <Input
             ref={input.set}
+            onFocus={() => inputFocused.set(true)}
+            onBlur={() => inputFocused.set(false)}
             onLayout={() => {
               if (!returningFromSettings) return;
               returningFromSettings = false;
-              popup.focus();
+              popup?.focus();
               refocus();
             }}
             submitBehavior="submit"
@@ -978,42 +1119,76 @@ export function Launcher(props: {
             style={{ ...quickInputStyle(), flex: 1, minWidth: 0, marginTop: 8 }}
           />
           <If when={voiceAvailable()}>
-            <Button
-              accessibilityLabel={voiceLabel()}
-              tooltip={textTooltip(() =>
-                voice.phase() === 'recording' ? tr('Finish and transcribe') : voiceLabel(),
-              )}
-              onPress={useVoice}
-              style={{
-                height: QUICK_BAR_SLOT,
-                paddingHorizontal: 6,
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 5,
-              }}
-            >
-              <Icon
-                name="mic"
-                size={16}
-                color={voice.phase() === 'recording' ? C.danger : C.secondary}
-              />
-              <If when={voice.phase() !== 'idle'}>
-                <Text style={{ color: C.secondary, fontSize: 12 }}>{voiceLabel()}</Text>
-              </If>
-            </Button>
+            <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
+              <Button
+                accessibilityLabel={voiceLabel()}
+                tooltip={textTooltip(() =>
+                  voice.phase() === 'recording' ? tr('Finish and transcribe') : voiceLabel(),
+                )}
+                selected={voice.phase() !== 'idle'}
+                onPress={useVoice}
+                style={{
+                  height: 28,
+                  minWidth: 28,
+                  paddingHorizontal: voice.phase() !== 'idle' ? 8 : 0,
+                  borderRadius: radius(PILL),
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 4,
+                }}
+                selectedStyle={selectedRowStyle()}
+              >
+                <Icon
+                  name="mic"
+                  size={16}
+                  filled={voice.phase() === 'recording'}
+                  color={voice.phase() === 'recording' ? C.danger : C.muted}
+                />
+                <If when={voice.phase() !== 'idle'}>
+                  <Text
+                    style={{
+                      color: C.text,
+                      fontSize: fontSizes.small,
+                      lineHeight: 16,
+                      fontWeight: fontWeights.medium,
+                    }}
+                  >
+                    {voiceLabel()}
+                  </Text>
+                </If>
+              </Button>
+            </View>
           </If>
           <If
             when={conversationCommands()?.askQuestion && props.scope() === null && !!query().trim()}
           >
-            <Button
-              accessibilityLabel={tr('Quick question')}
-              onPress={() => conversationCommands()?.askQuestion?.(query().trim())}
-              style={{ height: QUICK_BAR_SLOT, justifyContent: 'center', paddingHorizontal: 8 }}
-            >
-              <Text style={{ color: C.secondary, fontSize: 12 }}>
-                {keymap.label('mod+enter')} {tr('Quick question')}
-              </Text>
-            </Button>
+            <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
+              <Button
+                accessibilityLabel={tr('Quick question')}
+                onPress={() => conversationCommands()?.askQuestion?.(query().trim())}
+                style={{
+                  height: 28,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(PILL),
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                }}
+              >
+                <Text
+                  style={{
+                    color: C.secondary,
+                    fontSize: fontSizes.small,
+                    lineHeight: 16,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
+                  {tr('Quick question')}
+                </Text>
+                <QuickKeycap label={keymap.label('mod+enter')} />
+              </Button>
+            </View>
           </If>
         </View>
         <View
@@ -1027,12 +1202,12 @@ export function Launcher(props: {
                     visibleActions().filter(({ action }) => action.startsGroup).length * 9,
                 )
               : 0,
-            borderTopWidth: 1,
-            borderTopColor: C.line,
+            borderTopWidth: lineWidth(),
+            borderTopColor: C.lineSoft,
             flexDirection: previewer() ? 'row' : 'column',
           }}
         >
-          <View style={{ width: previewer() ? 260 : '100%' }}>
+          <View style={{ width: previewer() ? 264 : '100%' }}>
             <Scroll
               ref={(node) => {
                 list = node;
@@ -1041,6 +1216,10 @@ export function Launcher(props: {
                 scrolled = offset.y;
               }}
               style={{ height: previewer() ? MAX_LIST_HEIGHT : listHeight() }}
+              contentStyle={{
+                paddingHorizontal: 8,
+                paddingVertical: sections().length ? LIST_PADDING_Y : 0,
+              }}
             >
               <Each of={sections()} key={(section: Section) => section.key}>
                 {(section) => (
@@ -1065,13 +1244,22 @@ export function Launcher(props: {
               </Each>
             </Scroll>
             <If when={pinned() !== null}>
-              <LauncherRow
-                row={pinned()!}
-                shortcut={menuOpen() ? undefined : shortcut(listed().length)}
-                selected={selected() === listed().length}
-                pressed={refocus}
-                activate={executeRow}
-              />
+              <View
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderTopWidth: sections().length ? lineWidth() : 0,
+                  borderTopColor: C.lineSoft,
+                }}
+              >
+                <LauncherRow
+                  row={pinned()!}
+                  shortcut={menuOpen() ? undefined : shortcut(listed().length)}
+                  selected={selected() === listed().length}
+                  pressed={refocus}
+                  activate={executeRow}
+                />
+              </View>
             </If>
           </View>
           <If when={previewer() !== undefined}>
@@ -1079,7 +1267,7 @@ export function Launcher(props: {
           </If>
         </View>
         <If when={problem() !== null}>
-          <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>
+          <View style={{ paddingHorizontal: 16, paddingVertical: 8 }}>
             <InlineCallout
               tone="danger"
               message={renderText(problem()!)}
@@ -1092,9 +1280,9 @@ export function Launcher(props: {
           else={
             <Text
               style={{
-                ...bodyTextStyle,
+                ...secondaryTextStyle,
                 paddingHorizontal: 16,
-                paddingVertical: 12,
+                paddingVertical: 24,
                 color: C.muted,
               }}
             >
@@ -1106,12 +1294,27 @@ export function Launcher(props: {
           }
         >
           <If when={confirm() !== null}>
-            <View style={{ padding: 12, gap: 8 }}>
-              <Text style={{ ...bodyTextStyle, color: C.text }}>{confirm()?.confirm}</Text>
+            <View
+              style={{
+                paddingHorizontal: 16,
+                paddingVertical: 12,
+                gap: 12,
+                backgroundColor: C.chrome,
+                borderTopWidth: lineWidth(),
+                borderTopColor: C.lineSoft,
+              }}
+            >
+              <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+                {confirm()?.confirm}
+              </Text>
               <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
-                <SettingsButton label={tr('Cancel')} onPress={() => confirm.set(null)} />
                 <SettingsButton
-                  label={tr('Confirm')}
+                  label={tr('Cancel')}
+                  tone="quiet"
+                  onPress={() => confirm.set(null)}
+                />
+                <SettingsButton
+                  label={confirm()?.title ?? tr('Confirm')}
                   tone="danger"
                   onPress={() => {
                     const action = confirm();
@@ -1134,18 +1337,35 @@ export function Launcher(props: {
                   if (!actionComposing()) setMenu(open);
                 }}
                 popupStyle={{ ...floatingStyle(), width: 224 }}
-                offset={-30}
+                offset={-32}
                 margin={0}
                 placement="top"
                 align="end"
                 trigger={
                   <Button
                     accessibilityLabel={tr('Launcher actions')}
-                    style={{ paddingHorizontal: 8, justifyContent: 'center', height: 28 }}
+                    selected={menuOpen()}
+                    style={{
+                      height: 28,
+                      paddingHorizontal: 8,
+                      borderRadius: radius(PILL),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 4,
+                    }}
+                    selectedStyle={selectedRowStyle()}
                   >
-                    <Text style={{ color: C.secondary, fontSize: 12 }}>
-                      {tr('Launcher actions')} {keymap.label('mod+k')}
+                    <Text
+                      style={{
+                        color: C.secondary,
+                        fontSize: fontSizes.small,
+                        lineHeight: 16,
+                        fontWeight: fontWeights.medium,
+                      }}
+                    >
+                      {tr('Launcher actions')}
                     </Text>
+                    <QuickKeycap label={keymap.label('mod+k')} />
                   </Button>
                 }
               >
@@ -1155,6 +1375,8 @@ export function Launcher(props: {
                 <View style={{ justifyContent: 'center', marginBottom: 4 }}>
                   <Input
                     ref={actionInput.set}
+                    onFocus={() => actionFocused.set(true)}
+                    onBlur={() => actionFocused.set(false)}
                     autoFocus
                     accessibilityLabel={tr('Search actions')}
                     placeholder={tr('Search actions')}
@@ -1176,7 +1398,7 @@ export function Launcher(props: {
                       paddingRight: 8,
                       color: C.text,
                       placeholderColor: C.muted,
-                      backgroundColor: C.panel,
+                      backgroundColor: C.background,
                       borderWidth: lineWidth(),
                       borderColor: C.line,
                       borderRadius: inputBorderRadius(),
@@ -1191,46 +1413,55 @@ export function Launcher(props: {
                   <Text style={menuLabelStyle()}>{tr('No matches.')}</Text>
                 </If>
                 <Each of={visibleActions()} key={(item) => item.slot}>
-                  {(item, index) => (
-                    <>
-                      <If when={item().action.startsGroup}>
-                        <MenuSeparator style={menuSeparatorStyle()} />
-                      </If>
-                      <MenuItem
-                        ref={(node) =>
-                          effect(() => {
-                            if (activeAction() === index()) node.reveal({ vertical: 'nearest' });
-                          })
-                        }
-                        accessibilityLabel={item().action.title}
-                        style={{
-                          ...menuRowStyle(),
-                          minWidth: 184,
-                          ...(activeAction() === index() ? menuRowHoverStyle() : {}),
-                        }}
-                        hoverStyle={menuRowHoverStyle()}
-                        focusStyle={menuRowHoverStyle()}
-                        onSelect={() => selectAction(item().action)}
-                      >
-                        <Icon
-                          name={item().action.icon ?? 'command'}
-                          size={16}
-                          color={C.secondary}
-                        />
-                        <Text style={{ ...menuDetailTextStyle, color: C.text, flex: 1 }}>
-                          {item().action.title}
-                          {item().action.confirm ? '…' : ''}
-                        </Text>
-                        <If
-                          when={activeAction() === index() || shortcut(item().slot) !== undefined}
-                        >
-                          <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                            {shortcut(item().slot) ?? '↵'}
-                          </Text>
+                  {(item, index) => {
+                    const destructive = () => Boolean(item().action.confirm);
+                    const active = () => activeAction() === index();
+                    return (
+                      <>
+                        <If when={item().action.startsGroup}>
+                          <MenuSeparator style={menuSeparatorStyle()} />
                         </If>
-                      </MenuItem>
-                    </>
-                  )}
+                        <MenuItem
+                          ref={(node) =>
+                            effect(() => {
+                              if (activeAction() === index()) node.reveal({ vertical: 'nearest' });
+                            })
+                          }
+                          accessibilityLabel={item().action.title}
+                          style={{
+                            ...menuRowStyle(),
+                            paddingVertical: 2,
+                            minWidth: 184,
+                            ...(active() ? menuRowHoverStyle() : {}),
+                          }}
+                          hoverStyle={menuRowHoverStyle()}
+                          focusStyle={menuRowHoverStyle()}
+                          onSelect={() => selectAction(item().action)}
+                        >
+                          <Icon
+                            name={item().action.icon ?? 'command'}
+                            size={16}
+                            filled={active()}
+                            color={destructive() ? C.danger : active() ? C.text : C.secondary}
+                          />
+                          <Text
+                            style={{
+                              ...menuDetailTextStyle,
+                              color: destructive() ? C.danger : C.text,
+                              flex: 1,
+                              minWidth: 0,
+                            }}
+                          >
+                            {item().action.title}
+                            {item().action.confirm ? '…' : ''}
+                          </Text>
+                          <If when={active() || shortcut(item().slot) !== undefined}>
+                            <QuickKeycap label={shortcut(item().slot) ?? '↵'} />
+                          </If>
+                        </MenuItem>
+                      </>
+                    );
+                  }}
                 </Each>
               </Menu>
             }
@@ -1245,22 +1476,90 @@ export function Launcher(props: {
 function QuickEditor(props: { editor: QuickTextEditor; back(): void }) {
   cleanup(keymap.bind('escape', props.back, { when: 'always' }));
   return (
-    <View style={[frameStyle(), { height: 380, padding: 14, gap: 10 }]}>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-        <SettingsButton label={tr('Back')} onPress={props.back} />
-        <Text style={{ color: C.text, fontSize: 16 }}>{props.editor.title}</Text>
+    <View style={[frameStyle(), { height: 380 }]}>
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+          height: 52,
+          paddingLeft: 12,
+          paddingRight: 16,
+          borderBottomWidth: lineWidth(),
+          borderBottomColor: C.lineSoft,
+        }}
+      >
+        <Button
+          accessibilityLabel={tr('Back')}
+          tooltip={textTooltip(() => tr('Back'))}
+          onPress={props.back}
+          style={{
+            width: 28,
+            height: 28,
+            borderRadius: radius(PILL),
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name="back" color={C.muted} size={16} />
+        </Button>
+        <Text
+          style={[
+            {
+              ...titleTextStyle,
+              flex: 1,
+              minWidth: 0,
+              color: C.text,
+            },
+            { numberOfLines: 1, textOverflow: 'ellipsis' },
+          ]}
+        >
+          {props.editor.title}
+        </Text>
       </View>
-      <SettingsEditor
-        autoFocus
-        label={tr('Content')}
-        value={props.editor.value()}
-        change={(value) => props.editor.change(value)}
-      />
-      <If when={Boolean(props.editor.error())}>
-        <InlineCallout tone="danger" message={props.editor.error() ?? ''} />
-      </If>
+      <View style={{ flex: 1, minHeight: 0, padding: 16, gap: 12 }}>
+        <SettingsEditor
+          autoFocus
+          label={tr('Content')}
+          value={props.editor.value()}
+          change={(value) => props.editor.change(value)}
+        />
+        <If when={Boolean(props.editor.error())}>
+          <InlineCallout tone="danger" message={props.editor.error() ?? ''} />
+        </If>
+      </View>
     </View>
   );
+}
+
+function QuickToolPanel(props: {
+  runtime: QuickTools['runtime'];
+  tool: UiContributionRef;
+  viewId: string;
+  back(): void;
+}) {
+  // Fallback Escape binding: plugin panels mounted underneath win in LIFO order.
+  cleanup(keymap.bind('escape', props.back, { when: 'always' }));
+  return (
+    <View style={[frameStyle(), { maxHeight: MAX_HEIGHT }]}>
+      {props.runtime.renderView(
+        quickPanelTarget(props.tool.instance.path, props.viewId),
+        quickPanelView,
+        { back: props.back },
+      )}
+    </View>
+  );
+}
+
+function QuickPopupSurface(props: { visible(): boolean; children: JSX.Element }) {
+  // A window that does not activate leaves the keyboard with the app in use until focused.
+  const popup = desktopAvailable ? currentWindow() : null;
+  if (popup) {
+    effect(() => {
+      if (props.visible()) popup.focus();
+    });
+  }
+  return <View style={{ width: '100%' }}>{props.children}</View>;
 }
 
 export function QuickLauncher(
@@ -1376,17 +1675,30 @@ export function QuickLauncher(
       if (request === loadingLibrary) libraryStatus.set(String(reason));
     }
   };
-  const createSession = async (sessionId: string, quickQuestion: boolean) => {
-    const bot = await quickHost.query('agent', 'observe', { sessionId });
+  const createSession = async (sessionId: string, quickQuestion: boolean, role?: RoleSummary) => {
+    const source = await quickHost.query('agent', 'observe', { sessionId });
+    const workspace =
+      role?.workspace === 'worktree' && source.session.workspace.path
+        ? ({ kind: 'isolated_git', path: source.session.workspace.path } as const)
+        : ({ kind: 'session', sessionId } as const);
     const receipt = await quickHost.control('create', {
-      title: quickQuestion ? tr('New quick question') : tr('New conversation'),
+      title: role ? role.name : quickQuestion ? tr('New quick question') : tr('New conversation'),
       automaticTitle: true,
       labels: quickQuestion ? ['quick-question'] : [],
-      workspace: { kind: 'session', sessionId },
-      backend: bot.session.backend ?? bot.rememberedBackend,
+      workspace,
+      ...(role
+        ? {
+            role: role.slug,
+            roleLocation: role.location,
+            ...(!role.backendDisplay
+              ? { backend: source.session.backend ?? source.rememberedBackend }
+              : {}),
+          }
+        : { backend: source.session.backend ?? source.rememberedBackend }),
     });
     const result = roomResult<AgentCreated>(receipt.reply);
     if (result.kind !== 'created') throw Error(result.reason);
+    if (role) rememberUsedRole(role.slug);
     return result.session.id;
   };
   const askQuestion = async (text: string) => {
@@ -1443,6 +1755,15 @@ export function QuickLauncher(
 
   // Tools live as long as the app, not the popup, so their commands run from shortcuts too.
   const tools = computed(() => quick.tools().filter(quick.toolEnabled));
+  const hasActiveTool = (target: UiContributionRef) =>
+    tools().some((item) => item.key === target.key);
+  const hasPanelContribution = (target: UiContributionRef, id: string) =>
+    hasQuickPanelContribution(
+      quick.runtime.contributions(),
+      target.instance.path,
+      id,
+      quickPanelView.id,
+    );
   const tool = signal<ToolScope | null>(null);
   const scope = () => tool()?.entry ?? null;
   const inQuickHistory = () => isQuickHistory(scope());
@@ -1450,7 +1771,46 @@ export function QuickLauncher(
     if (props.opened() && inQuickHistory() && !reading()) void openHistory();
     else ++loadingLibrary;
   });
-  const editor = signal<QuickTextEditor | null>(null);
+  type Panel = { editor: QuickTextEditor } | { tool: UiContributionRef; viewId: string };
+  const panel = signal<Panel | null>(null);
+  const back = () => panel.set(null);
+  // Drop open tool panels or settings pages if their tool is disabled or reloaded away.
+  effect(() => {
+    clearUnavailableQuickToolSurfaces({
+      enabled: quick.enabled,
+      hasActiveTool,
+      hasPanel: hasPanelContribution,
+      hasSettings: (target) => quick.configurable(target),
+      panel: () => {
+        const current = panel();
+        return current !== null && 'tool' in current ? current : null;
+      },
+      clearPanel: back,
+      page,
+      clearPage: () => page.set(null),
+    });
+  });
+  function renderPanel(current: Panel) {
+    if ('editor' in current) return <QuickEditor editor={current.editor} back={back} />;
+    return (
+      <QuickToolPanel
+        runtime={quick.runtime}
+        tool={current.tool}
+        viewId={current.viewId}
+        back={back}
+      />
+    );
+  }
+  const focused = () => props.opened() && !panelBlurred();
+  const commandHeld = signal(false);
+  if (supportsLauncherCommand(platform.os)) {
+    const watcher = watchLauncherCommand(shell, (held) => commandHeld.set(held), false);
+    cleanup(watcher.close);
+    effect(() =>
+      watcher.focus(focused() && quick.enabled() && !reading() && !props.conversing() && !panel()),
+    );
+  }
+
   const enter = (entry: ToolEntry, text: string) =>
     batch(() => {
       const previous = tool()?.previous ?? {
@@ -1510,13 +1870,13 @@ export function QuickLauncher(
       running = false;
     }
   };
-  const openOrdinarySession = async (id: string | null) => {
+  const openOrdinarySession = async (id: string | null, role?: RoleSummary) => {
     if (creating) return;
     creating = true;
     try {
       if (id === null) {
         const source = props.currentSession() ?? (await questionBot());
-        id = await createSession(source, false);
+        id = await createSession(source, false, role);
       }
       if (props.opened() && (await props.vacate(id)) && props.opened()) props.open(id);
     } catch (reason) {
@@ -1524,6 +1884,22 @@ export function QuickLauncher(
     } finally {
       creating = false;
     }
+  };
+  const clearSurface = () => {
+    listenOnOpen.set(null);
+    back();
+    reading.set(false);
+    failure.set(null);
+    page.set(null);
+  };
+  const surfaceHost = {
+    enabled: quick.enabled,
+    opened: props.opened,
+    conversing: props.conversing,
+    close: props.close,
+    show: () => show(null),
+    clearSurface,
+    batch,
   };
   const toolView = (tool: UiContributionRef) => {
     cleanup(() => {
@@ -1541,12 +1917,14 @@ export function QuickLauncher(
         ? {
             startDictation: async () => {
               await dictationPreferences.initialize();
-              if (!quick.toolEnabled(tool)) return;
+              if (!hasActiveTool(tool)) return;
               if (dictationPreferences.enabled()) show(null, 'manual');
-              else {
-                show(null);
-                page.set(tool);
-              }
+              else
+                await openQuickToolSurface(
+                  surfaceHost,
+                  () => hasActiveTool(tool) && quick.page(tool) !== undefined,
+                  () => page.set(tool),
+                );
             },
           }
         : {}),
@@ -1555,13 +1933,14 @@ export function QuickLauncher(
             conversations: {
               visible: props.opened,
               home: () => scope() === null && !query().trim(),
+              currentSession: props.currentSession,
               askQuestion: (text) => void askQuestion(text),
               sessionQuery: () =>
                 props.opened() && scope()?.tool.key === tool.key && scope()?.entry.id === 'sessions'
                   ? query()
                   : null,
               openBot: () => void askBot(''),
-              openSession: (id) => void openOrdinarySession(id),
+              openSession: (id, role) => void openOrdinarySession(id, role),
               historyItems: () => {
                 if (!inQuickHistory() || scope()?.tool.key !== tool.key) return [];
                 const text = query().trim();
@@ -1596,8 +1975,24 @@ export function QuickLauncher(
             } satisfies ConversationLauncher,
           }
         : {}),
+      openSettings: () => {
+        void openQuickToolSettings(tool, {
+          ...surfaceHost,
+          hasPage: (target) =>
+            quick.enabled() && hasActiveTool(target) && quick.page(target) !== undefined,
+          setPage: (target) => page.set(target),
+        });
+      },
+      openPanel: (viewId) => {
+        void openQuickToolPanel(tool, viewId, {
+          ...surfaceHost,
+          canOpen: (target, id) =>
+            quick.enabled() && hasActiveTool(target) && hasPanelContribution(target, id),
+          setPanel: (next) => panel.set(next),
+        });
+      },
       openSystemPermissions: props.openSystemPermissions,
-      editText: (next) => editor.set(next),
+      editText: (editor) => panel.set({ editor }),
       enter: (id, text) => {
         const entry = quick
           .entries()
@@ -1617,7 +2012,7 @@ export function QuickLauncher(
       query.set('');
       selection.set(null);
       tool.set(null);
-      editor.set(null);
+      back();
       reading.set(false);
       failure.set(null);
       page.set(null);
@@ -1698,8 +2093,9 @@ export function QuickLauncher(
           !props.conversing() &&
           page() === null &&
           scope() === null &&
-          editor() === null
+          panel() === null
         }
+        // Like Raycast and QuickEditor, quickPanelView dismisses on blur; QuickSettings stays open.
         closeOnBlur={!props.conversing() && page() === null}
         onFocusChange={({ focused }) => {
           panelBlurred.set(!focused);
@@ -1713,14 +2109,14 @@ export function QuickLauncher(
           if (open) return;
           listenOnOpen.set(null);
           panelBlurred.set(true);
-          editor.set(null);
+          back();
           reading.set(false);
           page.set(null);
           tool.set(null);
           props.closed();
         }}
       >
-        <View style={{ width: '100%' }}>
+        <QuickPopupSurface visible={() => props.opened() && quick.enabled()}>
           <If
             when={reading()}
             else={
@@ -1728,7 +2124,7 @@ export function QuickLauncher(
                 when={props.conversing()}
                 else={
                   <If
-                    when={editor() !== null}
+                    when={panel() !== null}
                     else={
                       <Launcher
                         overlay={launcherOverlay}
@@ -1737,8 +2133,8 @@ export function QuickLauncher(
                         askBot={(text) => void askBot(text)}
                         quick={quick}
                         usage={usage}
-                        visible={props.opened}
-                        focused={() => props.opened() && !panelBlurred()}
+                        focused={focused}
+                        commandHeld={commandHeld}
                         listenOnOpen={listenOnOpen}
                         query={query}
                         failure={failure}
@@ -1750,7 +2146,7 @@ export function QuickLauncher(
                       />
                     }
                   >
-                    <QuickEditor editor={editor()!} back={() => editor.set(null)} />
+                    {renderPanel(panel()!)}
                   </If>
                 }
               >
@@ -1782,7 +2178,7 @@ export function QuickLauncher(
           <If when={props.opened() && quick.enabled()}>
             <Toaster top={12} right={12} maxWidth={340} />
           </If>
-        </View>
+        </QuickPopupSurface>
       </Window>
     </>
   );

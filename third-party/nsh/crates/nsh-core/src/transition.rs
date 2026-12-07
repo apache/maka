@@ -31,9 +31,9 @@
 use std::sync::Arc;
 
 use crate::{
-    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Filter, Gradient, KeyframeAnimation,
-    Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points, Transform, Transition,
-    TransitionProps, ViewStyle,
+    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, Gradient,
+    KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points, Transform,
+    Transition, TransitionProps, ViewStyle,
     geometry::{Percentage, Point, Radians, Size, deg},
 };
 
@@ -379,26 +379,46 @@ pub fn restyle(
     style: &mut Box<ViewStyle>,
     reduce_motion: bool,
 ) -> Option<Restyle> {
+    restyle_supported(
+        old,
+        style,
+        reduce_motion,
+        TransitionProps(TransitionProps::ALL),
+    )
+}
+
+/// Like [`restyle`], but restricts animated properties to `supported` without
+/// altering `style.transition` so final-frame writes keep the declared policy.
+#[doc(hidden)]
+pub fn restyle_supported(
+    old: &ViewStyle,
+    style: &mut Box<ViewStyle>,
+    reduce_motion: bool,
+    supported: TransitionProps,
+) -> Option<Restyle> {
     // Keyframes restart only when the animation itself changes, as in CSS.
     let keyframes_changed = style.animation != old.animation;
-    let transition = style.transition.filter(|t| {
-        !reduce_motion
+    let transition = style.transition.and_then(|t| {
+        let props = TransitionProps(t.properties.0 & supported.0);
+        (!reduce_motion
             && t.run_ms() + t.delay > 0.0
-            && differs(old, style, t.properties)
+            && props.0 != 0
+            && differs(old, style, props)
             // A view's first style does not transition from the defaults.
-            && *old != ViewStyle::default()
+            && *old != ViewStyle::default())
+        .then_some((t, props))
     });
     if transition.is_none() && !keyframes_changed {
         return None;
     }
     let keyframes = keyframes_changed.then(|| style.animation.filter(|_| !reduce_motion));
-    let track = transition.map(|t| {
+    let track = transition.map(|(t, props)| {
         let to = style.clone();
-        lerp_style(style, old, &to, t.properties, 0.0);
+        lerp_style(style, old, &to, props, 0.0);
         StyleTrack {
             from: Box::new(old.clone()),
             to,
-            props: t.properties,
+            props,
             timing: Timing::transition(&t),
         }
     });
@@ -933,7 +953,8 @@ fn box_shadows(s: &ViewStyle) -> &[BoxShadow] {
     s.effects.as_deref().map_or(&[], |e| &e.box_shadows)
 }
 
-// Only a lone blur has a scalar contract here. Other filter lists apply at once.
+/// Only a lone `blur()` (or `none`) has a scalar radius here; other filter
+/// lists apply at once.
 fn blur_radius(style: &ViewStyle) -> Option<Points> {
     match style
         .effects
@@ -1030,8 +1051,16 @@ fn lerp_style(
         && a != b
     {
         // Preserve other effects already interpolated, including box shadows.
-        let effects = Arc::make_mut(out.effects.get_or_insert_with(Default::default));
-        effects.filters = vec![Filter::Blur(lerp_points(a, b, t).max(Points::ZERO))];
+        let radius = lerp_points(a, b, t).max(Points::ZERO);
+        if radius > Points::ZERO {
+            Arc::make_mut(out.effects.get_or_insert_with(Default::default)).filters =
+                vec![Filter::Blur(radius)];
+        } else if let Some(effects) = out.effects.as_mut() {
+            Arc::make_mut(effects).filters.clear();
+            if **effects == Effects::default() {
+                out.effects = None;
+            }
+        }
     }
     if props.has(TransitionProps::CLIP_PATH)
         && let (Some(a), Some(b)) = (from.clip_path(), to.clip_path())
@@ -1045,9 +1074,8 @@ fn lerp_style(
         if ma != mb
             && let Some(masks) = lerp_masks(ma, mb, t)
         {
-            let mut effects = out.effects.as_deref().cloned().unwrap_or_default();
+            let effects = Arc::make_mut(out.effects.get_or_insert_with(Default::default));
             effects.mask_images = masks;
-            out.effects = Some(Arc::new(effects));
         }
     }
     if props.has(TransitionProps::SHAPE) {
@@ -1161,6 +1189,51 @@ mod tests {
         assert!(restyle(&old, &mut style, false).is_none());
         let mut style = foreground_style("brightness(0.5) blur(18px)");
         assert!(restyle(&old, &mut style, false).is_none());
+    }
+
+    #[test]
+    fn foreground_blur_preserves_sibling_effects_and_zero_clears_effects() {
+        let mut from = crate::Style::default();
+        from.set("boxShadow", crate::StyleValue::Str("0 2px 4px #000000"))
+            .unwrap();
+        from.set("filter", crate::StyleValue::Str("blur(16px)"))
+            .unwrap();
+        from.set("transitionProperty", crate::StyleValue::Str("all"))
+            .unwrap();
+        from.set("transitionDuration", crate::StyleValue::Number(200.0))
+            .unwrap();
+        from.set("transitionTimingFunction", crate::StyleValue::Str("linear"))
+            .unwrap();
+
+        let mut to = crate::Style::default();
+        to.set("boxShadow", crate::StyleValue::Str("0 10px 20px #000000"))
+            .unwrap();
+        to.set("filter", crate::StyleValue::Str("none")).unwrap();
+        to.set("transitionProperty", crate::StyleValue::Str("all"))
+            .unwrap();
+        to.set("transitionDuration", crate::StyleValue::Number(200.0))
+            .unwrap();
+        to.set("transitionTimingFunction", crate::StyleValue::Str("linear"))
+            .unwrap();
+
+        let mut style = Box::new(to.view);
+        let mut live = Live::default();
+        live.restyle(restyle(&from.view, &mut style, false).unwrap());
+        let mut frame = Bounds::default();
+        live.step(0.0, &mut frame, &mut style);
+        live.step(100.0, &mut frame, &mut style);
+        assert!(close(blur_radius(&style).unwrap().0, 8.0));
+        let shadow = &style.effects.as_ref().unwrap().box_shadows[0];
+        assert!(close(shadow.offset_y.0, 6.0));
+        assert!(close(shadow.blur.0, 12.0));
+
+        // Transitioning from `none` to `blur(18px)` starts with `effects: None`
+        // at t = 0 instead of attaching a zero-radius blur layer during a delay.
+        let mut delayed = foreground_style("blur(18px)");
+        delayed.transition.as_mut().unwrap().delay = 100.0;
+        let old_none = foreground_style("none");
+        let _ = restyle(&old_none, &mut delayed, false).unwrap();
+        assert!(delayed.effects.is_none());
     }
 
     #[test]

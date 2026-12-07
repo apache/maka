@@ -386,3 +386,35 @@ fn a_software_keyboards_return_is_the_programs_enter() {
     app.press_key("enter").unwrap();
     assert_eq!(sent(&mut app), record(&["l", "s", "\r", "\r"]));
 }
+
+/// A software keyboard's Delete edits the hidden input's text (no key the
+/// terminal binds): the program gets a backspace for each character taken
+/// off. On an empty input it changes nothing and is reported as a key.
+#[test]
+fn a_software_keyboards_delete_is_the_programs_backspace() {
+    let mut app = start("$ abc");
+    let mut sink = Sink::of(&app);
+    sink.change(&mut app, "ab");
+    sink.change(&mut app, "a");
+    sink.change(&mut app, "");
+    app.engine().control().dispatch_event(
+        sink.id,
+        EventKind::KeyPress,
+        EventPayload::Map(vec![("key", PayloadValue::Str("Backspace".to_owned()))]),
+    );
+    assert_eq!(
+        sent(&mut app),
+        record(&["ab", "\u{7f}", "\u{7f}", "\u{7f}"])
+    );
+}
+
+/// A hardware Backspace is the key binding's, sent once, also on an
+/// empty input.
+#[test]
+fn a_hardware_backspace_is_sent_once() {
+    let mut app = start("$ abc");
+    app.type_text("label:Shell", "l").unwrap();
+    app.press_key("backspace").unwrap();
+    app.press_key("backspace").unwrap();
+    assert_eq!(sent(&mut app), record(&["l", "\u{7f}", "\u{7f}"]));
+}

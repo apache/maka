@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! Endpoint-bound decisions over explicit JEV and OpenAI protocols.
+//! Endpoint-bound decisions over explicit JEV, OpenAI, and Gemini protocols.
 use maka_workspace_api::decisions_api as contract;
 mod network;
 use contract::*;
@@ -185,7 +185,6 @@ impl Handler for Service {
                             headers: vec![HeaderPatch { name, change }],
                         },
                     };
-                    // Validate against the stored key as well, for Authorization conflicts.
                     let result = owner
                         .repository
                         .patch_credentials(input.url, input.revision, patch)

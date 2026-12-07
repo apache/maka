@@ -96,6 +96,16 @@ test('a scroll view\'s content takes the reading order it has on screen', { skip
           // The DOM, which is the paint order, is left alone.
           const dom=[...list.querySelectorAll('[tabindex]')].map(c=>c._id);
           if (dom.join()!=='2,4,6,8') throw Error('dom order: '+dom.join());
+          // Scrolling on binds the cell of row 4 to row 6: the cells that
+          // stay keep the order they had, only the rebound one is written.
+          const holder=id=>[...list.children].find(c=>(c._list?c.firstElementChild:c)._id===id);
+          const kept=[6,8,4].map(id=>holder(id).style.readingOrder);
+          player.apply([['f',2,...frame(6)]]);
+          const after=[...list.children].filter(c=>c._id!==undefined||c._list)
+            .sort((a,b)=>Number(a.style.readingOrder)-Number(b.style.readingOrder))
+            .map(c=>(c._list?c.firstElementChild:c)._id);
+          if (after.join()!=='6,8,4,2') throw Error('reading order after rebinding: '+after.join());
+          if ([6,8,4].some((id,i)=>holder(id).style.readingOrder!==kept[i])) throw Error('kept cells were reordered');
           list.remove();
         }
         document.body.dataset.result='passed';

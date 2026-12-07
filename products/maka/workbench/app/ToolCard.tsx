@@ -32,7 +32,6 @@ import {
   View,
   type ViewRef,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import type { HistoryTool } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Row } from './history';
 import type { MessageSenders } from './messageSenders';
@@ -65,6 +64,7 @@ import {
 import { ToolReader } from './ToolReader';
 import { ProviderSearchCard } from './ProviderSearchCard';
 import {
+  Button,
   C,
   captionTextStyle,
   controlFocusStyle,
@@ -74,7 +74,8 @@ import {
   disclosureContentInset,
   disclosureTitleStyle,
   IconButton,
-  radius,
+  lineWidth,
+  sheetStyle,
   textTooltip,
 } from './ui';
 import { LoadingIndicator, ShimmerText } from './Loading';
@@ -97,14 +98,14 @@ const cardPadding = {
   bottom: 12,
   left: disclosureContentInset(0) + cardOutset,
 };
+/** A sheet; its padding gives back the line's width so the text stays on its lane. */
 const cardStyle = () => ({
-  backgroundColor: C.card,
-  borderRadius: radius(12),
+  ...sheetStyle(12),
   marginHorizontal: -cardOutset,
-  paddingTop: cardPadding.top,
-  paddingRight: cardPadding.right,
-  paddingBottom: cardPadding.bottom,
-  paddingLeft: cardPadding.left,
+  paddingTop: cardPadding.top - lineWidth(),
+  paddingRight: cardPadding.right - lineWidth(),
+  paddingBottom: cardPadding.bottom - lineWidth(),
+  paddingLeft: cardPadding.left - lineWidth(),
 });
 
 type StatusKind =
@@ -418,10 +419,9 @@ function Field(props: {
               alignItems: 'center',
               gap: 6,
             }}
-            hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
           >
-            <Icon name="terminal" size={14} color={C.muted} />
+            <Icon name="terminal" size={14} color={C.secondary} />
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('View terminal')}</Text>
           </Button>
         </If>

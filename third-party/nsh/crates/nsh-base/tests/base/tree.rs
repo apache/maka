@@ -618,6 +618,20 @@ fn typeahead_selects_the_next_row_whose_label_starts_with_what_was_typed() {
 }
 
 #[test]
+fn space_while_typing_does_not_expand_and_after_a_pause_it_does() {
+    let mut app = start(props());
+    enter(&mut app);
+    key(&mut app, "d");
+    see(&mut app, "selected:docs");
+    key(&mut app, "space");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(!log(&app).contains("expand=docs"), "{}", log(&app));
+    app.wait(Duration::from_millis(1100)).unwrap();
+    key(&mut app, "space");
+    see(&mut app, "expanded:src,docs");
+}
+
+#[test]
 fn the_tree_is_one_stop_and_tab_comes_back_to_the_selection() {
     let mut app = start(props());
     enter(&mut app);
@@ -1211,4 +1225,102 @@ fn the_header_scrolls_with_the_rows_and_empty_shows_while_no_item_does() {
         header.bounds.origin.y + header.bounds.size.height,
         "the first row is under the header"
     );
+}
+
+#[test]
+fn expandable_empty_folder_expands_by_press_and_keyboard_without_acting() {
+    #[component]
+    fn LazyTree() -> impl IntoElement {
+        let items = signal(vec![
+            TreeItem::new("empty", "Empty").expandable(true),
+            TreeItem::new("lazy", "Lazy").expandable(true),
+            TreeItem::new("README.md", "README.md"),
+        ]);
+        let expanded = signal(Vec::<SharedString>::new());
+        let selected = signal(String::new());
+        let actions = signal(Vec::<String>::new());
+        view()
+            .child(text(move || {
+                format!(
+                    "expanded:{}",
+                    expanded
+                        .get()
+                        .iter()
+                        .map(SharedString::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            }))
+            .child(text(move || format!("selected:{}", selected.get())))
+            .child(text(move || format!("actions:{}", actions.get().join(","))))
+            .child(
+                tree()
+                    .items(move || items.get())
+                    .expanded(move || expanded.get())
+                    .on_selected_change(move |id: &SharedString| selected.set(id.to_string()))
+                    .on_expanded_change(move |ids: &Vec<SharedString>| {
+                        expanded.set(ids.clone());
+                        if ids.iter().any(|id| id == "lazy") {
+                            items.update(|list| {
+                                if list[1].children.is_empty() {
+                                    list[1]
+                                        .children
+                                        .push(TreeItem::new("lazy/child.rs", "child.rs"));
+                                }
+                            });
+                        }
+                    })
+                    .on_action(move |id: &SharedString| {
+                        actions.update(|list| list.push(id.to_string()));
+                    })
+                    .render_item(|e: &TreeEntry| {
+                        let kind = if e.folder { "dir" } else { "file" };
+                        text(format!("{kind}:{}", e.label))
+                    })
+                    .w(px(300.0))
+                    .h(px(300.0)),
+            )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<LazyTree>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+
+    // Empty expandable items render as folders, while items without children or
+    // expandable=true remain leaves.
+    see(&mut app, "dir:Empty");
+    see(&mut app, "dir:Lazy");
+    see(&mut app, "file:README.md");
+
+    // Keyboard Right expands an empty folder; a second Right stays on it
+    // (does not jump to the next sibling); Return collapses it without acting.
+    app.press_key("tab").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:empty").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:expanded:empty").unwrap();
+    app.press_key("right").unwrap();
+    app.wait(Duration::from_millis(20)).unwrap();
+    see(&mut app, "selected:empty");
+    app.press_key("enter").unwrap();
+    app.wait_for("text:expanded:").unwrap();
+    see(&mut app, "actions:");
+
+    // Pressing an empty expandable folder expands it so the app can load its
+    // children lazily without firing onAction.
+    app.press("role:treeitem[Lazy]").unwrap();
+    app.wait_for("text:expanded:lazy").unwrap();
+    see(&mut app, "file:child.rs");
+    see(&mut app, "actions:");
+
+    // Return on a leaf still fires onAction.
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:lazy/child.rs").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:actions:lazy/child.rs").unwrap();
 }

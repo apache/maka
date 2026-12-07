@@ -64,7 +64,7 @@ impl Directory {
         expected_version: Option<&str>,
         cancel: &AtomicBool,
     ) -> io::Result<FileCapture> {
-        expose(self.capture_file(path, expected_version, cancel))
+        expose(self.capture_file(path, expected_version, false, cancel))
     }
 
     pub fn read_permitted_file(
@@ -72,8 +72,18 @@ impl Directory {
         path: &WorkspacePath,
         version: Option<&str>,
         policy: Option<&maka_sandbox::filesystem::Compiled>,
+        image_only: bool,
         cancel: &AtomicBool,
     ) -> io::Result<FileCapture> {
+        self.check_read_policy(path, policy)?;
+        expose(self.capture_file(path, version, image_only, cancel))
+    }
+
+    fn check_read_policy(
+        &self,
+        path: &WorkspacePath,
+        policy: Option<&maka_sandbox::filesystem::Compiled>,
+    ) -> io::Result<()> {
         if let Some(policy) = policy {
             let relative =
                 gix::path::from_bstring(path.bytes()?).map_err(|_| error("files_invalid_path"))?;
@@ -81,13 +91,14 @@ impl Directory {
                 return Err(error("files_private"));
             }
         }
-        self.read_file(path, version, cancel)
+        Ok(())
     }
 
     fn capture_file(
         &self,
         path: &WorkspacePath,
         expected_version: Option<&str>,
+        image_only: bool,
         cancel: &AtomicBool,
     ) -> io::Result<FileCapture> {
         let (directory, name) = match self.file_parent(path, cancel) {
@@ -128,16 +139,32 @@ impl Directory {
         if !same_file(&before, &visible) {
             return Ok(FileCapture::Changed);
         }
+        if image_only && before.len() == 0 {
+            return Ok(FileCapture::Binary { bytes: 0 });
+        }
         let mut bytes = Vec::new();
         let mut buffer = [0_u8; 8192];
         let mut reader = (&mut file).take(before.len());
+        let mut checked_prefix = false;
         while reader.limit() != 0 {
             interrupted(cancel)?;
             let count = reader.read(&mut buffer)?;
             if count == 0 {
                 return Ok(FileCapture::Changed);
             }
-            bytes.extend_from_slice(&buffer[..count]);
+            let chunk = &buffer[..count];
+            if image_only && !checked_prefix {
+                checked_prefix = true;
+                if !matches!(
+                    maka_agent_facts::attachment::sniff_binary_mime(chunk),
+                    Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+                ) {
+                    return Ok(FileCapture::Binary {
+                        bytes: before.len(),
+                    });
+                }
+            }
+            bytes.extend_from_slice(chunk);
         }
         interrupted(cancel)?;
         let after = file.metadata()?;
@@ -179,6 +206,36 @@ impl Directory {
             content,
             data: bytes,
         }))
+    }
+
+    /// Select an existing, non-link workspace entry without reading its contents.
+    pub fn reveal_target(
+        &self,
+        path: &WorkspacePath,
+        policy: Option<&maka_sandbox::filesystem::Compiled>,
+        cancel: &AtomicBool,
+    ) -> io::Result<PathBuf> {
+        self.check_read_policy(path, policy)?;
+        let (parent, name) = self.file_parent(path, cancel)?;
+        let target = parent.anchors.last().expect("file parent");
+        let absolute = target.path.join(&name);
+        let meta = target.directory.symlink_metadata(&name)?;
+        if meta.file_type().is_symlink() || !(meta.is_file() || meta.is_dir()) {
+            return Err(error("files_private"));
+        }
+        let canonical = dunce::canonicalize(&absolute)?;
+        // On case-insensitive filesystems the leaf spelling may change.
+        // Check the resolved entry against the same access boundaries.
+        if canonical.parent() != Some(target.path.as_path())
+            || canonical
+                .file_name()
+                .is_none_or(|name| parent.excluded_child(&target.path, name))
+            || policy.is_some_and(|p| !p.access(&canonical).can_read())
+        {
+            return Err(error("files_private"));
+        }
+        parent.validate_inner()?;
+        Ok(canonical)
     }
 
     fn file_parent(

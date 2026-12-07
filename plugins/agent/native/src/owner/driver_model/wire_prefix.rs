@@ -59,7 +59,7 @@ impl Scope {
             provider: maka_agent_engine::digest(&(
                 preparation::route_identity(&model.provider)?,
                 &model.options,
-                model.supports_vision,
+                model.allows_image_input(),
                 model.main_output_limit,
                 view.spec.language,
             ))?,

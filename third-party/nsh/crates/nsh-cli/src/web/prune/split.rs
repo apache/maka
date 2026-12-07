@@ -313,7 +313,7 @@ pub(crate) fn split(
 /// they import it: the memory and the function table, at least as large,
 /// the table's slots `main` fills and no other (the side modules fill the
 /// others), each with a function of the same type (side modules call them
-/// by it), and the `__nsh_g*` globals and `__nsh_f*` functions, of the
+/// by it) unless wasm-bindgen put an import of its glue there, and the `__nsh_g*` globals and `__nsh_f*` functions, of the
 /// same types, the globals with the same initial values (the stack
 /// pointer's among them). Its data stays where `main`'s was: the side
 /// modules' data is at fixed addresses next to it.
@@ -339,10 +339,14 @@ pub(crate) fn check_processed(main: &[u8], processed: &[u8]) -> anyhow::Result<(
         before.slots.keys().eq(after.slots.keys()),
         "wasm-bindgen changed which slots of the main module's function table it fills"
     );
+    // wasm-bindgen replaces the functions describing a closure or a cast
+    // with imports of the JS it makes for them, of other types, in their
+    // slots too: it does so without the split, and only its glue calls
+    // them, so the side modules do not.
     if let Some(slot) = before
         .slots
         .iter()
-        .find(|&(slot, ty)| after.slots[slot] != *ty)
+        .find(|&(slot, ty)| after.slots[slot] != *ty && !after.glue.contains(slot))
         .map(|(slot, _)| slot)
     {
         bail!(
@@ -389,6 +393,9 @@ struct SharedExports {
     /// The slots of the exported function table its element segments fill,
     /// with the type of the function in each, when it names one.
     slots: BTreeMap<u32, Option<wasmparser::FuncType>>,
+    /// The slots of the exported function table filled with an imported
+    /// function.
+    glue: std::collections::BTreeSet<u32>,
     /// Where its active data segments are in memory 0: start, end.
     data: Vec<(u64, u64)>,
 }
@@ -402,6 +409,7 @@ impl SharedExports {
         let mut tables = Vec::new();
         let mut exports = Vec::new();
         let mut segments = Vec::new();
+        let mut imported = 0;
         let mut data = Vec::new();
         for payload in Parser::new(0).parse_all(wasm) {
             match payload? {
@@ -413,7 +421,10 @@ impl SharedExports {
                 Payload::ImportSection(reader) => {
                     for import in reader.into_imports() {
                         match import?.ty {
-                            TypeRef::Func(ty) | TypeRef::FuncExact(ty) => funcs.push(ty),
+                            TypeRef::Func(ty) | TypeRef::FuncExact(ty) => {
+                                funcs.push(ty);
+                                imported += 1;
+                            }
                             TypeRef::Memory(memory) => memories.push(memory.initial),
                             TypeRef::Table(table) => tables.push(table.initial),
                             TypeRef::Global(_) => bail!("the main module imports globals"),
@@ -471,18 +482,30 @@ impl SharedExports {
                             ty.cloned()
                                 .context("a function of the main module has no type")
                         };
+                        let mut glue = Vec::new();
                         let filled: Vec<Option<Option<wasmparser::FuncType>>> = match element.items
                         {
                             wasmparser::ElementItems::Functions(items) => items
                                 .into_iter()
-                                .map(|f| anyhow::Ok(Some(Some(type_of(f?)?))))
+                                .enumerate()
+                                .map(|(at, f)| {
+                                    let f = f?;
+                                    if f < imported {
+                                        glue.push(at as u32);
+                                    }
+                                    anyhow::Ok(Some(Some(type_of(f)?)))
+                                })
                                 .collect::<Result<_, _>>()?,
                             wasmparser::ElementItems::Expressions(_, items) => items
                                 .into_iter()
-                                .map(|item| {
+                                .enumerate()
+                                .map(|(at, item)| {
                                     Ok(match item?.get_operators_reader().read()? {
                                         Operator::RefNull { .. } => None,
                                         Operator::RefFunc { function_index } => {
+                                            if function_index < imported {
+                                                glue.push(at as u32);
+                                            }
                                             Some(Some(type_of(function_index)?))
                                         }
                                         _ => Some(None),
@@ -491,7 +514,7 @@ impl SharedExports {
                                 .collect::<anyhow::Result<_>>()?,
                         };
                         let offset = super::i32_const(&offset_expr)? as u32;
-                        segments.push((table_index.unwrap_or(0), offset, filled));
+                        segments.push((table_index.unwrap_or(0), offset, filled, glue));
                     }
                 }
                 Payload::DataSection(reader) => {
@@ -513,6 +536,7 @@ impl SharedExports {
         let mut shared = SharedExports {
             exports: BTreeMap::new(),
             slots: BTreeMap::new(),
+            glue: Default::default(),
             data,
         };
         for (name, kind, index) in exports {
@@ -520,8 +544,9 @@ impl SharedExports {
             let item = match kind {
                 ExternalKind::Memory if name == "memory" => Shared::Memory(memories[index]),
                 ExternalKind::Table if name == TABLE => {
-                    for (table, offset, filled) in &segments {
+                    for (table, offset, filled, glue) in &segments {
                         if *table as usize == index {
+                            shared.glue.extend(glue.iter().map(|at| offset + at));
                             shared.slots.extend(filled.iter().zip(*offset..).filter_map(
                                 |(item, slot)| item.as_ref().map(|ty| (slot, ty.clone())),
                             ));

@@ -30,7 +30,7 @@ import {
   HOUR_SECONDS,
   MINUTE_SECONDS,
   remainingShare,
-  USAGE_BAR_MAX_WIDTH,
+  TABLE_GRID_COLUMNS,
   usageSeverity,
   WEEK_SECONDS,
   type UsageLayoutMode,
@@ -39,14 +39,12 @@ import {
   type UsageTone,
 } from './usageLimitsPresentation';
 import {
-  peekUsageLimits,
-  usageTargetKey,
-  watchUsageLimits,
+  createUsageLimitsSubscription,
   type UsageLimitsHost,
   type UsageObservation,
   type UsageTarget,
 } from './usageLimitsReading';
-import { C, captionTextStyle, textTooltip } from './ui';
+import { C, captionTextStyle, textTooltip, fontWeights } from './ui';
 import { SkeletonBlock, SkeletonGroup } from './Loading';
 import { TokenCount } from './TokenCount';
 
@@ -143,42 +141,12 @@ const formatQuantityText = (q: UsageQuantity) => {
 export function useUsageLimits(target: () => UsageTarget | null) {
   const host = useHost();
   const observation = signal<UsageObservation | null>(null);
-  let activeKey: string | null = null;
-  let activeRevision: number | undefined;
-  let stop: (() => void) | undefined;
-  const detach = () => {
-    stop?.();
-    stop = undefined;
-  };
-  cleanup(detach);
+  const subscription = createUsageLimitsSubscription(host as unknown as UsageLimitsHost, (next) =>
+    observation.set(next),
+  );
+  cleanup(subscription.dispose);
   effect(() => {
-    const current = target();
-    if (!current) {
-      detach();
-      activeKey = null;
-      activeRevision = undefined;
-      observation.set(null);
-      return;
-    }
-    const key = usageTargetKey(current);
-    const revision = current.kind === 'connection' ? current.basis?.revision : undefined;
-    if (lifecycle() !== 'active') {
-      detach();
-      if (key !== activeKey || revision !== activeRevision) {
-        activeKey = key;
-        activeRevision = revision;
-        observation.set(peekUsageLimits(host, current));
-      }
-      return;
-    }
-    if (key === activeKey && revision === activeRevision && stop !== undefined) return;
-    detach();
-    activeKey = key;
-    activeRevision = revision;
-    observation.set(null);
-    stop = watchUsageLimits(host as unknown as UsageLimitsHost, current, (next) => {
-      observation.set(next);
-    });
+    subscription.sync(target(), lifecycle() === 'active');
   });
   return observation;
 }
@@ -229,8 +197,10 @@ function UsageLimitsSkeleton() {
       delay={0}
       label={tr('Loading usage limits…')}
       style={{
+        width: '100%',
+        minWidth: 0,
         display: 'grid',
-        gridTemplateColumns: `84px minmax(48px, ${USAGE_BAR_MAX_WIDTH}px) 32px 54px`,
+        gridTemplateColumns: TABLE_GRID_COLUMNS,
         columnGap: 12,
         rowGap: 8,
         alignItems: 'center',
@@ -244,8 +214,8 @@ function UsageLimitsSkeleton() {
             <SkeletonBlock width={i === 0 ? 84 : 56} height={11} radius={3} />
           </View>
           <SkeletonBlock width="100%" height={4} radius={2} />
-          <SkeletonBlock width={32} height={11} radius={3} />
-          <SkeletonBlock width={54} height={11} radius={3} />
+          <SkeletonBlock width={32} height={11} radius={3} style={{ justifySelf: 'end' }} />
+          <SkeletonBlock width={54} height={11} radius={3} style={{ justifySelf: 'end' }} />
         </>
       ))}
     </SkeletonGroup>
@@ -292,7 +262,7 @@ function UsageQuantityRow(props: { quantity: () => UsageQuantity | null; interac
 
 export function UsageLimitsList(props: {
   limits: () => UsageLimit[];
-  /** `compact` places group names on sub-header rows for narrow popovers; ignored in terminal mode. */
+  /** `compact` uses fluid tracks for narrow popovers; ignored in terminal mode. */
   layout?: UsageLayoutMode;
 }) {
   if (platform.idiom === 'terminal') {
@@ -360,7 +330,6 @@ export function UsageLimitsList(props: {
         style={{
           width: '100%',
           minWidth: 0,
-          maxWidth: mode() === 'table' && !layout().hasWindow ? 360 : undefined,
           display: 'grid',
           gridTemplateColumns: layout().gridTemplateColumns,
           columnGap: columnGap(),
@@ -375,6 +344,11 @@ export function UsageLimitsList(props: {
               const r = entry();
               return r.kind === 'summary' ? r.limit : null;
             };
+            const summaryLabel = () =>
+              summary()?.label ||
+              (summary()?.kind === 'balance' ? tr('Balance') : tr('Usage limit'));
+            const summaryValue = () => (summary() ? formatSummaryValue(summary()!) : '');
+            const summaryColor = () => (summary()?.kind === 'balance' ? C.secondary : C.muted);
             const metric = () => {
               const r = entry();
               return r.kind === 'metric' ? r : null;
@@ -392,13 +366,13 @@ export function UsageLimitsList(props: {
 
             return (
               <>
-                <If when={mode() === 'compact' && group() === 'head'}>
+                <If when={group() === 'head'}>
                   <Text
                     style={[
                       {
                         gridColumn: '1 / -1',
                         ...secondaryCaption(),
-                        fontWeight: '500',
+                        fontWeight: fontWeights.medium,
                         marginTop: index() > 0 ? 4 : 0,
                       },
                       truncate,
@@ -418,54 +392,38 @@ export function UsageLimitsList(props: {
                       minWidth: 0,
                     }}
                   >
-                    <Text style={[{ ...secondaryCaption(), flexShrink: 1 }, truncate]}>
-                      {summary()?.label ||
-                        (summary()?.kind === 'balance' ? tr('Balance') : tr('Usage limit'))}
+                    <Text style={[{ ...secondaryCaption(), flexShrink: 1, minWidth: 0 }, truncate]}>
+                      {summaryLabel()}
                     </Text>
                     <Text
                       style={[
                         {
                           ...numericRight,
-                          color: summary()?.kind === 'balance' ? C.secondary : C.muted,
+                          color: summaryColor(),
                           flexShrink: 0,
                         },
                         singleLine,
                       ]}
                     >
-                      {summary() ? formatSummaryValue(summary()!) : ''}
+                      {summaryValue()}
                     </Text>
                   </View>
                 </If>
                 <If when={metric() !== null}>
-                  <If
-                    when={Boolean(layout().groupedInline && group() !== null)}
-                    else={
-                      <Text
-                        style={[
-                          {
-                            gridColumn: layout().groupedInline ? 'span 2' : undefined,
-                            ...captionTextStyle,
-                            color: group() !== null ? C.muted : C.secondary,
-                            maxWidth:
-                              mode() === 'compact' ? 112 : layout().groupedInline ? 260 : 220,
-                          },
-                          truncate,
-                        ]}
-                      >
-                        {group() !== null
-                          ? period()
-                          : metric()?.limit.label || period() || tr('Usage limit')}
-                      </Text>
-                    }
+                  <Text
+                    style={[
+                      {
+                        ...captionTextStyle,
+                        color: group() !== null ? C.muted : C.secondary,
+                        maxWidth: mode() === 'compact' ? 112 : undefined,
+                      },
+                      truncate,
+                    ]}
                   >
-                    <Text
-                      accessibilityElementsHidden={!heading()}
-                      style={[{ ...secondaryCaption(), maxWidth: 220 }, truncate]}
-                    >
-                      {heading()}
-                    </Text>
-                    <Text style={[mutedCaption(), singleLine]}>{period()}</Text>
-                  </If>
+                    {group() !== null
+                      ? period()
+                      : metric()?.limit.label || period() || tr('Usage limit')}
+                  </Text>
                   <If
                     when={win() !== null}
                     else={
@@ -514,7 +472,7 @@ export function UsageLimitsList(props: {
                         tooltip={textTooltip(() =>
                           resetAt() !== null ? formatResetTooltip(resetAt()!) : undefined,
                         )}
-                        style={[{ ...numericRight, color: C.muted }, singleLine]}
+                        style={[{ ...numericRight, color: C.muted }, truncate]}
                       >
                         {resetAt() !== null ? formatResetText(resetAt()!) : ''}
                       </Text>

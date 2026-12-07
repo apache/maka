@@ -114,6 +114,8 @@ final class InputBox extends FrameLayout implements Node {
         if (pointerEvents == 1 || pointerEvents == 2) return false;
         // Where its clip path cuts it away, the touch goes to the views below.
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) return false;
+        // Under a sibling box that takes touches there, the touch is that box's (Box.covered).
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             // A touch on the padding is the field's, at the nearest point
@@ -198,7 +200,7 @@ final class InputBox extends FrameLayout implements Node {
             @Override
             protected void onSelectionChanged(int start, int end) {
                 super.onSelectionChanged(start, end);
-                if (mounter != null && mounter.wants(InputBox.this.id, Native.SELECTION_CHANGE)) {
+                if (!applying && mounter != null && mounter.wants(InputBox.this.id, Native.SELECTION_CHANGE)) {
                     mounter.eventMap(InputBox.this.id, Native.SELECTION_CHANGE, new String[] {"start", "end"},
                             new Object[] {(double) start, (double) end});
                 }
@@ -931,23 +933,39 @@ final class InputBox extends FrameLayout implements Node {
     /**
      * Sets the text from JS unless the user typed since JS saw `count`. During
      * a composition the newest value waits for its end (see
-     * {@link #syncComposition}), where `count` is checked again.
+     * {@link #syncComposition}), where `count` is checked again. True when it
+     * is dropped as stale now: a selection JS set with it is stale too.
      */
-    void setValue(String text, int count) {
+    boolean setValue(String text, int count) {
         if (inComposition) {
             pendingText = text;
             pendingCount = count;
-            return;
+            return false;
         }
         // A newer value replaces one still waiting for the composition's end.
         pendingText = null;
-        if (count != this.count || text.contentEquals(edit.getText())) return;
+        if (count != this.count) return true;
+        if (text.contentEquals(edit.getText())) return false;
         applying = true;
         known = text;
-        int selection = edit.getSelectionEnd();
+        int start = edit.getSelectionStart(), selection = edit.getSelectionEnd();
+        // A caret at the end stays at the end, as UIKit's and the web's do:
+        // a value that grows (an editor's hidden input holding the text
+        // before its caret) keeps the caret after it, where an input method
+        // reads the text it moves through.
+        boolean atEnd = start == selection && selection == edit.length();
         edit.setText(text);
-        edit.setSelection(Math.min(Math.max(selection, 0), text.length()));
+        edit.setSelection(atEnd ? text.length() : Math.min(Math.max(selection, 0), text.length()));
         applying = false;
+        // `setText` puts the caret at 0 on the way, which is not a move to
+        // report: only where it ends up, when that changed.
+        int newStart = edit.getSelectionStart(), newEnd = edit.getSelectionEnd();
+        if ((newStart != start || newEnd != selection) && mounter != null
+                && mounter.wants(id, Native.SELECTION_CHANGE)) {
+            mounter.eventMap(id, Native.SELECTION_CHANGE, new String[] {"start", "end"},
+                    new Object[] {(double) newStart, (double) newEnd});
+        }
+        return false;
     }
 
     /**

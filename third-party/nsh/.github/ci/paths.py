@@ -14,6 +14,7 @@ workspace's dependency graph (`cargo metadata --no-deps`, no download).
 import fnmatch
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -46,6 +47,7 @@ WORKFLOWS = {
         "packages": [
             "nsh-core", "nsh-macros", "nsh-js", "nsh-engine",
             "nsh-bundler", "nsh-package", "nsh-updater", "nsh-base", "nsh-testing",
+            "compat-app-dirs",
         ],
         # The fonts nsh-core's, nsh-macros', nsh-bundler's and nsh-engine's
         # tests read.
@@ -95,6 +97,19 @@ WORKFLOWS = {
             "examples/gallery/icon.png",
         ],
     },
+    # The mobile backends, built for one target: the dependencies only other
+    # targets build (`[target.'cfg(target_os = ...)'.dependencies]`) are left
+    # out.
+    "ios.yml": {
+        "packages": ["nsh-platform-ios", "nsh-ios-host", "nsh-ios-app", "nsh-extra"],
+        "files": [],
+        "target_os": "ios",
+    },
+    "android.yml": {
+        "packages": ["nsh-platform-android", "nsh-extra", "xtask"],
+        "files": [],
+        "target_os": "android",
+    },
     "rust-app.yml": {
         # The macOS check also tests nsh-platform-apple; every check tests
         # nsh-extra with its modules on.
@@ -116,7 +131,8 @@ ALWAYS = ["Cargo.toml", "Cargo.lock", ".cargo/**", "rust-toolchain.toml", ".gith
 
 
 def crates():
-    """Workspace members: name -> (directory, names of the members it depends on)."""
+    """Workspace members: name -> (directory, the members it depends on, each with the
+    `cfg(...)` it is limited to, or None)."""
     out = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
         cwd=ROOT, check=True, capture_output=True, text=True,
@@ -126,7 +142,10 @@ def crates():
     return {
         p["name"]: (
             pathlib.Path(p["manifest_path"]).parent.relative_to(ROOT).as_posix(),
-            {d["name"] for d in p["dependencies"] if d["name"] in members and d.get("path")},
+            {
+                (d["name"], d.get("target"))
+                for d in p["dependencies"] if d["name"] in members and d.get("path")
+            },
         )
         for p in packages
     }
@@ -138,10 +157,20 @@ def needed(name, spec, graph):
         package = stack.pop()
         if package not in seen:
             seen.add(package)
-            stack.extend(graph[package][1])
+            stack.extend(d for d, target in graph[package][1] if builds(target, spec))
     dirs = sorted(f"{graph[p][0]}/**" for p in seen)
     dirs = [d for d in dirs if not covered(d, spec["files"])]
     return dirs + spec["files"] + ALWAYS + [f".github/workflows/{name}"]
+
+
+def builds(target, spec):
+    """Whether a dependency limited to `target` (a `cfg(...)`, or None) is built
+    for the workflow's `target_os` (all of them when it names none)."""
+    os = spec.get("target_os")
+    if os is None or target is None or "not(" in target:
+        return True
+    names = re.findall(r'target_os\s*=\s*"(\w+)"', target)
+    return not names or os in names
 
 
 def covered(path, patterns):
