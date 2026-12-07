@@ -1008,8 +1008,20 @@ impl Owner {
                 .map_err(humanize_agent_error)?;
         }
 
+        let system_prompt = if !is_room && summary.has_system_prompt {
+            self.system_prompt(SessionRead {
+                session_id: session_id.clone(),
+            })
+            .await
+            .ok()
+            .and_then(|value| value.prompt)
+        } else {
+            None
+        };
+
         Ok(SessionReadOutput {
             session: summary,
+            system_prompt,
             run: run_overview,
             pending_interactions,
             queued_messages,
@@ -1348,9 +1360,10 @@ impl Owner {
                 || input.backend.is_some()
                 || input.tools.is_some()
                 || input.automatic_title.is_some()
+                || input.system_prompt.is_some()
             {
                 return Err(
-                    "forkFrom clones the source conversation's workspace, backend, and tool configuration; omit workspace, kind, role, roleLocation, backend, tools, and automaticTitle when forking".into(),
+                    "forkFrom clones the source conversation's workspace, backend, tool, and systemPrompt configuration; omit workspace, kind, role, roleLocation, backend, tools, automaticTitle, and systemPrompt when forking".into(),
                 );
             }
             let expected_revision = match fork_source.expected_revision {
@@ -1467,6 +1480,7 @@ impl Owner {
                 backend: input.backend,
                 automatic_title,
                 tools: input.tools,
+                system_prompt: input.system_prompt,
                 title: input.title,
                 labels: input.labels,
                 workspace,
@@ -1617,6 +1631,49 @@ impl Owner {
                             labels: new_labels,
                             pinned,
                             permissions: None,
+                        },
+                        scope,
+                        operation,
+                    )
+                    .await
+                    .map_err(humanize_agent_error)?;
+                res.map_fixed(|m| match m {
+                    MetadataResult::Committed { session } => SessionManageOutput::Updated {
+                        session: Box::new(SessionSummary::from(*session)),
+                    },
+                    MetadataResult::RevisionConflict { expected, actual } => {
+                        SessionManageOutput::RevisionConflict { expected, actual }
+                    }
+                    MetadataResult::Rejected { reason } => SessionManageOutput::Rejected { reason },
+                })
+            }
+            SessionManageAction::SetSystemPrompt {
+                prompt,
+                expected_revision,
+            } => {
+                if scope.identity.agent().is_some()
+                    && !self
+                        .may_control(scope, &session_id)
+                        .await
+                        .map_err(humanize_agent_error)?
+                {
+                    return Err(humanize_agent_error("agent_not_your_worker".into()));
+                }
+                let rev = match expected_revision {
+                    Some(r) => r,
+                    None => {
+                        self.scoped_session(scope, &session_id)
+                            .await
+                            .map_err(humanize_agent_error)?
+                            .revision
+                    }
+                };
+                let res = self
+                    .set_system_prompt(
+                        SetSessionSystemPrompt {
+                            session_id,
+                            expected_revision: rev,
+                            prompt,
                         },
                         scope,
                         operation,

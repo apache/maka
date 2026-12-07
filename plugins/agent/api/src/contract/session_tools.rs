@@ -56,6 +56,8 @@ pub struct SessionSummary {
     pub role_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<BackendPreference>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_system_prompt: bool,
     pub permissions: WorkspacePermissions,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
@@ -85,6 +87,7 @@ impl From<Session> for SessionSummary {
             role_name: session.applied_role.as_ref().map(|role| role.name.clone()),
             role_slug: session.applied_role.map(|role| role.slug.0),
             backend: session.backend,
+            has_system_prompt: session.has_system_prompt,
             permissions: session.permissions,
             labels: session.labels,
             pinned: session.pinned,
@@ -372,6 +375,8 @@ pub enum SessionTranscript {
 pub struct SessionReadOutput {
     pub session: SessionSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<SessionRunOverview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_interactions: Vec<InteractionRecord>,
@@ -466,6 +471,9 @@ pub struct SessionCreateInput {
     #[serde(default)]
     #[schemars(extend("uniqueItems" = true))]
     pub tools: Option<Vec<String>>,
+    /// Optional conversation-specific instructions appended after workspace and role rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     /// Seed the new conversation from an existing Session prefix instead of starting empty.
     #[serde(default)]
     pub fork_from: Option<SessionForkFrom>,
@@ -556,6 +564,16 @@ pub enum SessionManageAction {
         labels: Option<Vec<String>>,
         #[serde(default)]
         pinned: Option<bool>,
+        #[serde(default)]
+        #[schemars(range(min = 1, max = MAX_SAFE_INT))]
+        expected_revision: Option<u64>,
+    },
+    SetSystemPrompt {
+        /// Conversation-specific instructions appended after workspace and role rules.
+        /// Pass null or an empty/whitespace string to clear.
+        #[serde(default)]
+        #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+        prompt: Option<String>,
         #[serde(default)]
         #[schemars(range(min = 1, max = MAX_SAFE_INT))]
         expected_revision: Option<u64>,

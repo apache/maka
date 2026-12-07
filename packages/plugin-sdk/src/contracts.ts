@@ -10139,6 +10139,11 @@ export const contracts: {
                 default: null,
                 uniqueItems: true,
               },
+              systemPrompt: {
+                description:
+                  'Optional conversation-specific instructions appended after workspace and role rules.',
+                type: ['string', 'null'],
+              },
               title: {
                 description:
                   'A concise, specific task name people can recognize in navigation; avoid generic worker numbers.',
@@ -12130,6 +12135,11 @@ export const contracts: {
                     },
                     default: null,
                     uniqueItems: true,
+                  },
+                  systemPrompt: {
+                    description:
+                      'Optional conversation-specific instructions appended after workspace and role rules.',
+                    type: ['string', 'null'],
                   },
                   forkFrom: {
                     description:
@@ -29571,6 +29581,9 @@ export const contracts: {
                         type: 'null',
                       },
                     ],
+                  },
+                  hasSystemPrompt: {
+                    type: 'boolean',
                   },
                   permissions: {
                     $ref: '#/$defs/AgentWorkspacePermissions',
@@ -55143,6 +55156,11 @@ export const contracts: {
                 default: null,
                 uniqueItems: true,
               },
+              systemPrompt: {
+                description:
+                  'Optional conversation-specific instructions appended after workspace and role rules.',
+                type: ['string', 'null'],
+              },
               forkFrom: {
                 description:
                   'Seed the new conversation from an existing Session prefix instead of starting empty.',
@@ -56334,6 +56352,9 @@ export const contracts: {
                       },
                     ],
                   },
+                  hasSystemPrompt: {
+                    type: 'boolean',
+                  },
                   permissions: {
                     $ref: '#/$defs/AgentWorkspacePermissions',
                   },
@@ -56561,6 +56582,30 @@ export const contracts: {
                       },
                       pinned: {
                         type: ['boolean', 'null'],
+                        default: null,
+                      },
+                      expectedRevision: {
+                        type: ['integer', 'null'],
+                        format: 'uint64',
+                        minimum: 1,
+                        maximum: 9007199254740991,
+                        default: null,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'set_system_prompt',
+                      },
+                      prompt: {
+                        description:
+                          'Conversation-specific instructions appended after workspace and role rules.\nPass null or an empty/whitespace string to clear.',
+                        type: ['string', 'null'],
                         default: null,
                       },
                       expectedRevision: {
@@ -57073,6 +57118,9 @@ export const contracts: {
                         type: 'null',
                       },
                     ],
+                  },
+                  hasSystemPrompt: {
+                    type: 'boolean',
                   },
                   permissions: {
                     $ref: '#/$defs/AgentWorkspacePermissions',
@@ -59004,6 +59052,9 @@ export const contracts: {
               session: {
                 $ref: '#/$defs/AgentSessionSummary',
               },
+              systemPrompt: {
+                type: ['string', 'null'],
+              },
               run: {
                 anyOf: [
                   {
@@ -59098,6 +59149,9 @@ export const contracts: {
                         type: 'null',
                       },
                     ],
+                  },
+                  hasSystemPrompt: {
+                    type: 'boolean',
                   },
                   permissions: {
                     $ref: '#/$defs/AgentWorkspacePermissions',

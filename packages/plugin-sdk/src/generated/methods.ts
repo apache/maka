@@ -2588,6 +2588,15 @@ export type AgentSessionManageInput_AgentSessionManageAction =
       expectedRevision?: number | null;
     }
   | {
+      kind: 'set_system_prompt';
+      /**
+       * Conversation-specific instructions appended after workspace and role rules.
+       * Pass null or an empty/whitespace string to clear.
+       */
+      prompt?: string | null;
+      expectedRevision?: number | null;
+    }
+  | {
       kind: 'archive';
       expectedRevision?: number | null;
     }
@@ -5879,6 +5888,10 @@ export interface ServiceMethods {
         automaticTitle?: boolean | null;
         tools?: string[] | null;
         /**
+         * Optional conversation-specific instructions appended after workspace and role rules.
+         */
+        systemPrompt?: string | null;
+        /**
          * Seed the new conversation from an existing Session prefix instead of starting empty.
          */
         forkFrom?: AgentSessionCreateInput_AgentSessionForkFrom | null;
@@ -6017,6 +6030,7 @@ export interface ServiceMethods {
       };
       output: {
         session: AgentSessionReadOutput_AgentSessionSummary;
+        systemPrompt?: string | null;
         run?: AgentSessionReadOutput_AgentSessionRunOverview | null;
         pendingInteractions?: AgentSessionReadOutput_InteractionRecord[];
         queuedMessages?: AgentSessionReadOutput_AgentQueuedMessageOverview[];
@@ -8093,6 +8107,10 @@ export interface AgentDeliverRootOperationInput_AgentSessionCreateInput {
   automaticTitle?: boolean | null;
   tools?: string[] | null;
   /**
+   * Optional conversation-specific instructions appended after workspace and role rules.
+   */
+  systemPrompt?: string | null;
+  /**
    * Seed the new conversation from an existing Session prefix instead of starting empty.
    */
   forkFrom?: AgentDeliverRootOperationInput_AgentSessionForkFrom | null;
@@ -8553,6 +8571,7 @@ export interface AgentListRootSessionsOutput_AgentSessionSummary {
   roleName?: string | null;
   roleSlug?: string | null;
   backend?: AgentListRootSessionsOutput_AgentBackendPreference | null;
+  hasSystemPrompt?: boolean;
   permissions: AgentListRootSessionsOutput_AgentWorkspacePermissions;
   labels?: string[];
   pinned: boolean;
@@ -9302,6 +9321,7 @@ export interface AgentSessionListOutput_AgentSessionSummary {
   roleName?: string | null;
   roleSlug?: string | null;
   backend?: AgentSessionListOutput_AgentBackendPreference | null;
+  hasSystemPrompt?: boolean;
   permissions: AgentSessionListOutput_AgentWorkspacePermissions;
   labels?: string[];
   pinned: boolean;
@@ -9350,6 +9370,7 @@ export interface AgentSessionManageOutput_AgentSessionSummary {
   roleName?: string | null;
   roleSlug?: string | null;
   backend?: AgentSessionManageOutput_AgentBackendPreference | null;
+  hasSystemPrompt?: boolean;
   permissions: AgentSessionManageOutput_AgentWorkspacePermissions;
   labels?: string[];
   pinned: boolean;
@@ -9480,6 +9501,7 @@ export interface AgentSessionReadOutput_AgentSessionSummary {
   roleName?: string | null;
   roleSlug?: string | null;
   backend?: AgentSessionReadOutput_AgentBackendPreference | null;
+  hasSystemPrompt?: boolean;
   permissions: AgentSessionReadOutput_AgentWorkspacePermissions;
   labels?: string[];
   pinned: boolean;

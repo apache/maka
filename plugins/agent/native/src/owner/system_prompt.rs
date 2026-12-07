@@ -56,8 +56,8 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
         _operation: &maka_plugin_core::operation::RecoveryRef,
     ) -> Result<NativeMutation<MetadataResult>, String> {
-        if scope.identity.agent().is_some() {
-            return Err("agent_system_prompt_requires_user".into());
+        if scope.identity.agent().is_some() && !self.may_control(scope, &input.session_id).await? {
+            return Err("agent_not_your_worker".into());
         }
         let rejected = |reason| {
             Ok(NativeMutation::Returned(MetadataResult::Rejected {
@@ -478,6 +478,9 @@ mod tests {
                                 "create",
                                 "systemPrompt",
                                 "setSystemPrompt",
+                                "sessionCreate",
+                                "sessionManage",
+                                "sessionRead",
                                 "changeSession",
                                 "send",
                                 "fork",
@@ -744,7 +747,6 @@ mod tests {
             json!({ "kind": "revision_conflict", "expected": 1, "actual": 2 })
         );
 
-        // Agent identity may read systemPrompt (matching compactionPrompt) but cannot mutate it.
         let agent = harness.agent_req(&session_id);
         let agent_read = harness
             .query(&agent, "systemPrompt", json!({ "sessionId": session_id }))
@@ -755,22 +757,35 @@ mod tests {
             json!({ "revision": 2, "prompt": "Prefer concise Rust answers." })
         );
 
-        let agent_write_err = harness
+        let agent_self_update = harness
             .mutate(
                 &agent,
-                "setSystemPrompt",
+                "sessionManage",
                 json!({
                     "sessionId": session_id,
-                    "expectedRevision": 2,
-                    "prompt": "Injected by agent"
+                    "action": {
+                        "kind": "set_system_prompt",
+                        "expectedRevision": 2,
+                        "prompt": "Updated by agent itself."
+                    }
                 }),
             )
             .await
-            .expect_err("agent identity must be denied setSystemPrompt");
-        assert!(
-            agent_write_err.contains("agent_system_prompt_requires_user"),
-            "unexpected agent write error: {agent_write_err}"
-        );
+            .expect("agent may update its own session system prompt");
+        assert_eq!(agent_self_update["kind"], "updated", "{agent_self_update}");
+        assert_eq!(agent_self_update["session"]["revision"], 3);
+        assert_eq!(agent_self_update["session"]["hasSystemPrompt"], true);
+
+        let read_via_tool = harness
+            .query(
+                &user,
+                "sessionRead",
+                json!({ "sessionId": session_id, "view": "status_only" }),
+            )
+            .await
+            .expect("sessionRead returns systemPrompt");
+        assert_eq!(read_via_tool["session"]["hasSystemPrompt"], true);
+        assert_eq!(read_via_tool["systemPrompt"], "Updated by agent itself.");
 
         let cleared = harness
             .mutate(
@@ -778,14 +793,14 @@ mod tests {
                 "setSystemPrompt",
                 json!({
                     "sessionId": session_id,
-                    "expectedRevision": 2,
+                    "expectedRevision": 3,
                     "prompt": "   \n\t  "
                 }),
             )
             .await
             .expect("clear system prompt");
         assert_eq!(cleared["kind"], "committed", "{cleared}");
-        assert_eq!(cleared["session"]["revision"], 3);
+        assert_eq!(cleared["session"]["revision"], 4);
         assert!(
             cleared["session"].get("hasSystemPrompt").is_none()
                 || cleared["session"]["hasSystemPrompt"] == false,
@@ -798,7 +813,7 @@ mod tests {
                 "changeSession",
                 json!({
                     "sessionId": session_id,
-                    "expectedRevision": 3,
+                    "expectedRevision": 4,
                     "action": "archive"
                 }),
             )
@@ -1090,5 +1105,132 @@ mod tests {
             .await
             .expect("query parent after fork update");
         assert_eq!(parent_after["prompt"], "Inherited parent rule.");
+    }
+
+    #[tokio::test]
+    async fn session_create_and_manage_configure_and_deliver_system_prompt() {
+        let harness = TestHarness::new(Some(Arc::new(|_request| {
+            TurnPlan::new()
+                .push_text_chunked("agent-ok", 4)
+                .with_usage(Usage::new(10, 4))
+                .finish(FinishReason::Stop)
+        })))
+        .await;
+
+        let user = harness.user_req();
+        let created_worker = harness
+            .mutate(
+                &user,
+                "sessionCreate",
+                json!({
+                    "title": "Specialized worker",
+                    "labels": [],
+                    "tools": [],
+                    "workspace": {
+                        "kind": "directory",
+                        "path": harness.ws_dir.to_string_lossy()
+                    },
+                    "systemPrompt": "  Always audit error paths first.  ",
+                    "backend": {
+                        "kind": "model",
+                        "connectionId": harness.connection_id.as_deref().expect("connection"),
+                        "modelId": "fixture-default"
+                    }
+                }),
+            )
+            .await
+            .expect("sessionCreate with systemPrompt");
+        assert_eq!(created_worker["kind"], "created", "{created_worker}");
+        assert_eq!(created_worker["session"]["hasSystemPrompt"], true);
+        let worker_id = created_worker["session"]["id"].as_str().expect("worker id");
+
+        let read_worker = harness
+            .query(
+                &user,
+                "sessionRead",
+                json!({ "sessionId": worker_id, "view": "status_only" }),
+            )
+            .await
+            .expect("read worker");
+        assert_eq!(
+            read_worker["systemPrompt"],
+            "Always audit error paths first."
+        );
+
+        let msg1 = harness.send_message(worker_id, "worker-turn-1").await;
+        harness.wait_run_completed(worker_id, &msg1).await;
+        {
+            let prompts = harness.captured_system_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 1);
+            let delivered = prompts[0].as_deref().expect("worker system text");
+            assert!(
+                delivered.contains(
+                    "<session_instructions>\nAlways audit error paths first.\n</session_instructions>"
+                ),
+                "worker turn 1 missing created systemPrompt: {delivered}"
+            );
+        }
+
+        let agent = harness.agent_req(worker_id);
+        let updated_by_agent = harness
+            .mutate(
+                &agent,
+                "setSystemPrompt",
+                json!({
+                    "sessionId": worker_id,
+                    "expectedRevision": 1,
+                    "prompt": "Agent updated its own prompt."
+                }),
+            )
+            .await
+            .expect("agent setSystemPrompt on own session");
+        assert_eq!(updated_by_agent["kind"], "committed", "{updated_by_agent}");
+
+        let msg2 = harness.send_message(worker_id, "worker-turn-2").await;
+        harness.wait_run_completed(worker_id, &msg2).await;
+        {
+            let prompts = harness.captured_system_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 2);
+            let delivered = prompts[1].as_deref().expect("worker system text on turn 2");
+            assert!(
+                delivered.contains(
+                    "<session_instructions>\nAgent updated its own prompt.\n</session_instructions>"
+                ),
+                "worker turn 2 missing agent-updated prompt: {delivered}"
+            );
+        }
+
+        let cleared_worker = harness
+            .mutate(
+                &user,
+                "sessionManage",
+                json!({
+                    "sessionId": worker_id,
+                    "action": {
+                        "kind": "set_system_prompt",
+                        "prompt": null
+                    }
+                }),
+            )
+            .await
+            .expect("sessionManage clears worker systemPrompt");
+        assert_eq!(cleared_worker["kind"], "updated", "{cleared_worker}");
+        assert!(
+            cleared_worker["session"].get("hasSystemPrompt").is_none()
+                || cleared_worker["session"]["hasSystemPrompt"] == false,
+            "cleared worker must not advertise hasSystemPrompt: {cleared_worker}"
+        );
+
+        let msg3 = harness.send_message(worker_id, "worker-turn-3").await;
+        harness.wait_run_completed(worker_id, &msg3).await;
+        {
+            let prompts = harness.captured_system_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 3);
+            let delivered = prompts[2].as_deref().unwrap_or_default();
+            assert!(
+                !delivered.contains("<session_instructions>"),
+                "worker turn 3 leaked cleared systemPrompt: {delivered}"
+            );
+        }
     }
 }

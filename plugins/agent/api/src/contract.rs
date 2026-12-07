@@ -356,6 +356,9 @@ pub struct Create {
     #[serde(default)]
     #[schemars(extend("uniqueItems" = true))]
     pub tools: Option<Vec<String>>,
+    /// Optional conversation-specific instructions appended after workspace and role rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     /// A concise, specific task name people can recognize in navigation; avoid generic worker numbers.
     #[schemars(length(min = 1))]
     pub title: String,

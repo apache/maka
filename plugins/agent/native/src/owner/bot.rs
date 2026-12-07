@@ -807,6 +807,7 @@ impl Owner {
             backend: None,
             automatic_title: false,
             tools: None,
+            system_prompt: None,
             title: input.title.unwrap_or_else(|| "Bot".into()),
             labels: vec![],
             workspace,

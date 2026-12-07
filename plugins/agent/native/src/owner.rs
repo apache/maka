@@ -1374,6 +1374,11 @@ impl Owner {
                 ));
             }
         }
+        let system_prompt = matches!(input.kind, SessionKind::Agent)
+            .then(|| {
+                maka_agent_api::session::normalize_system_prompt(input.system_prompt.as_deref())
+            })
+            .flatten();
         self.prepare_created_session(
             &id,
             operation,
@@ -1389,7 +1394,7 @@ impl Owner {
                 backend: backend.clone(),
                 applied_role: applied_role.clone(),
                 compaction_prompt: None,
-                system_prompt: None,
+                system_prompt: system_prompt.clone(),
                 collaboration_mode: CollaborationMode::Agent,
                 tools: tools.clone(),
                 title: input.title.clone(),
