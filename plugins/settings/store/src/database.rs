@@ -82,6 +82,11 @@ static MIGRATIONS: &[Migration] = &[
         "memory epoch",
         include_str!("../migrations/0008_memory_epoch.sql"),
     ),
+    Migration::sql(
+        9,
+        "decisions policy",
+        include_str!("../migrations/0009_decisions_policy.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {

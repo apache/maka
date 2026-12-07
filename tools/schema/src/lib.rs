@@ -88,6 +88,7 @@ pub fn catalog() -> Value {
         root::<maka_workspace_api::decisions_api::Credential>(&mut g),
         root::<maka_workspace_api::decisions_api::Update>(&mut g),
         root::<maka_workspace_api::decisions_api::Evaluation>(&mut g),
+        root::<maka_workspace_api::decisions_api::Status>(&mut g),
         root::<maka_workspace_api::decisions_api::ResultValue>(&mut g),
         root::<maka_web_api::contract::Configuration>(&mut g),
         root::<maka_web_api::contract::Capture>(&mut g),

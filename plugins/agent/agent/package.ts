@@ -41,6 +41,10 @@ export default localizePackage({
         },
         computer: { contract: sdk.contracts.workspaceComputer, cardinality: { kind: 'optional' } },
         web: { contract: sdk.contracts.workspaceWeb, cardinality: { kind: 'optional' } },
+        decisions_api: {
+          contract: sdk.contracts.workspaceDecisionsApi,
+          cardinality: { kind: 'optional' },
+        },
         skills: { contract: sdk.contracts.skillLibrary, cardinality: { kind: 'optional' } },
         notes: { contract: sdk.contracts.notes, cardinality: { kind: 'optional' } },
         forms: { contract: sdk.contracts.forms, cardinality: { kind: 'optional' } },

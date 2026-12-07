@@ -420,6 +420,31 @@ pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> Me
         if content.stage_context.is_some() {
             result.stage_context = content.stage_context.clone();
         }
+        if let Some(recommendations) = &content.turn_recommendations
+            && !recommendations.is_empty()
+        {
+            let target = result
+                .turn_recommendations
+                .get_or_insert_with(Default::default);
+            for tool in &recommendations.tools {
+                if !target
+                    .tools
+                    .iter()
+                    .any(|existing| existing.name == tool.name)
+                {
+                    target.tools.push(tool.clone());
+                }
+            }
+            for skill in &recommendations.skills {
+                if !target
+                    .skills
+                    .iter()
+                    .any(|existing| existing.reference == skill.reference)
+                {
+                    target.skills.push(skill.clone());
+                }
+            }
+        }
         offset = offset.saturating_add(visible.encode_utf16().count() as u64 + 2);
     }
     if display != result.text {
@@ -432,5 +457,72 @@ fn append<T: Clone>(target: &mut Option<Vec<T>>, source: Option<&[T]>) {
         target
             .get_or_insert_with(Vec::new)
             .extend_from_slice(source);
+    }
+}
+
+#[cfg(test)]
+mod turn_recommendations_tests {
+    use super::*;
+    use crate::input::{
+        RecommendedSkill, RecommendedTool, TurnRecommendations, render_turn_recommendations,
+    };
+
+    #[test]
+    fn legacy_message_input_deserializes_and_aggregate_deduplicates_recommendations() {
+        let legacy: MessageInput =
+            serde_json::from_value(serde_json::json!({ "text": "hello", "display_text": null }))
+                .expect("legacy MessageInput without turn_recommendations");
+        assert!(legacy.turn_recommendations.is_none());
+
+        let mut first = MessageInput::from("first");
+        first.turn_recommendations = Some(TurnRecommendations {
+            tools: vec![RecommendedTool {
+                name: "NoteRead".into(),
+                declaration: "NoteRead(input: { id: string }): Promise<unknown>;".into(),
+            }],
+            skills: vec![RecommendedSkill {
+                reference: "user:agents:review".into(),
+                name: "deep-code-review".into(),
+                description: "Code review".into(),
+                revision: "sha256:abc".into(),
+                load_tool: Some("Skill".into()),
+            }],
+        });
+        let mut second = MessageInput::from("second");
+        second.turn_recommendations = Some(TurnRecommendations {
+            tools: vec![
+                RecommendedTool {
+                    name: "NoteRead".into(),
+                    declaration: "NoteRead(input: { id: string }): Promise<unknown>;".into(),
+                },
+                RecommendedTool {
+                    name: "WebFetch".into(),
+                    declaration: "WebFetch(input: { url: string }): Promise<unknown>;".into(),
+                },
+            ],
+            skills: vec![RecommendedSkill {
+                reference: "user:agents:review".into(),
+                name: "deep-code-review".into(),
+                description: "Code review".into(),
+                revision: "sha256:abc".into(),
+                load_tool: Some("Skill".into()),
+            }],
+        });
+
+        let merged = aggregate([&first, &second]);
+        let rec = merged
+            .turn_recommendations
+            .as_ref()
+            .expect("merged recommendations");
+        let tool_names: Vec<_> = rec.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(tool_names, vec!["NoteRead", "WebFetch"]);
+        assert_eq!(rec.skills.len(), 1);
+
+        let rendered = render_turn_recommendations(rec).expect("rendered block");
+        assert!(rendered.contains("<recommended_tools>"));
+        assert!(rendered.contains("NoteRead(input:"));
+        assert!(rendered.contains("<recommended_skills>"));
+        assert!(rendered.contains("user:agents:review"));
+        assert!(render_turn_recommendations(&TurnRecommendations::default()).is_none());
     }
 }

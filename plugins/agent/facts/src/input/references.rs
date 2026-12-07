@@ -452,6 +452,95 @@ impl StageContextRef {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecommendedTool {
+    pub name: String,
+    pub declaration: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecommendedSkill {
+    pub reference: String,
+    pub name: String,
+    pub description: String,
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_tool: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnRecommendations {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<RecommendedTool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<RecommendedSkill>,
+}
+
+impl TurnRecommendations {
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty() && self.skills.is_empty()
+    }
+
+    pub fn text_bytes(&self) -> usize {
+        let tool_bytes = self.tools.iter().fold(0usize, |acc, tool| {
+            acc.saturating_add(tool.name.len())
+                .saturating_add(tool.declaration.len())
+        });
+        self.skills.iter().fold(tool_bytes, |acc, skill| {
+            acc.saturating_add(skill.reference.len())
+                .saturating_add(skill.name.len())
+                .saturating_add(skill.description.len())
+                .saturating_add(skill.revision.len())
+                .saturating_add(skill.load_tool.as_ref().map_or(0, String::len))
+        })
+    }
+}
+
+pub fn render_turn_recommendations(recommendations: &TurnRecommendations) -> Option<String> {
+    if recommendations.is_empty() {
+        return None;
+    }
+    let mut sections = Vec::new();
+    if !recommendations.tools.is_empty() {
+        let mut block = String::from(
+            "<recommended_tools>\nDeferred Code Mode tools likely relevant to this turn (callable directly via tools.<name>(input) without inspecting ALL_TOOLS):\n",
+        );
+        for (index, tool) in recommendations.tools.iter().enumerate() {
+            if index > 0 && !block.ends_with('\n') {
+                block.push('\n');
+            }
+            block.push_str(tool.declaration.trim_end());
+            block.push('\n');
+        }
+        block.push_str("</recommended_tools>");
+        sections.push(block);
+    }
+    if !recommendations.skills.is_empty() {
+        let mut block = String::from(
+            "<recommended_skills>\nSkills likely relevant to this turn (load with the skill tool using the exact name and revision below if applicable):\n",
+        );
+        for skill in &recommendations.skills {
+            let entry = serde_json::json!({
+                "ref": skill.reference,
+                "name": skill.name,
+                "revision": skill.revision,
+                "description": skill.description,
+                "loadTool": skill.load_tool,
+            });
+            if let Ok(line) = serde_json::to_string(&entry) {
+                escape_xml_json(&line, &mut block);
+                block.push('\n');
+            }
+        }
+        block.push_str("</recommended_skills>");
+        sections.push(block);
+    }
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
 pub fn render_stage_context(ctx: &StageContextRef) -> Result<String, String> {
     ctx.validate().map_err(str::to_owned)?;
     let mut meta = serde_json::Map::new();

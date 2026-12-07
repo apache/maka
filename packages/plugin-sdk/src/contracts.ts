@@ -81760,6 +81760,9 @@ export const contracts: {
               shell: {
                 $ref: '#/$defs/ShellPolicy',
               },
+              decisions: {
+                $ref: '#/$defs/DecisionPolicy',
+              },
             },
             additionalProperties: false,
             required: [
@@ -81776,6 +81779,7 @@ export const contracts: {
               'memory',
               'defaultSandboxMode',
               'shell',
+              'decisions',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -81868,6 +81872,19 @@ export const contracts: {
               ShellPreference: {
                 type: 'string',
                 enum: ['auto', 'git_bash'],
+              },
+              DecisionPolicy: {
+                type: 'object',
+                properties: {
+                  recommendTools: {
+                    type: 'boolean',
+                  },
+                  recommendSkills: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['recommendTools', 'recommendSkills'],
               },
             },
           },
@@ -87813,6 +87830,20 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'value'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'decisions',
+                      },
+                      value: {
+                        $ref: '#/$defs/DecisionPolicy',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
                 ],
               },
               MessagePredictionSettings: {
@@ -87897,6 +87928,19 @@ export const contracts: {
               ShellPreference: {
                 type: 'string',
                 enum: ['auto', 'git_bash'],
+              },
+              DecisionPolicy: {
+                type: 'object',
+                properties: {
+                  recommendTools: {
+                    type: 'boolean',
+                  },
+                  recommendSkills: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['recommendTools', 'recommendSkills'],
               },
             },
           },
@@ -100918,6 +100962,42 @@ export const contracts: {
                 },
                 required: ['protocol', 'enabled', 'url', 'model', 'timeoutMs'],
               },
+              DecisionsProtocol: {
+                type: 'string',
+                enum: ['jev', 'openai_decisions', 'gemini_decisions'],
+              },
+            },
+          },
+          resources: {},
+        },
+        status: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              available: {
+                type: 'boolean',
+              },
+              protocol: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/DecisionsProtocol',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+            },
+            required: ['available'],
+            title: 'DecisionsApiStatus',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
               DecisionsProtocol: {
                 type: 'string',
                 enum: ['jev', 'openai_decisions', 'gemini_decisions'],

@@ -2814,6 +2814,11 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             prefs["compactionPrompt"], COMPACTION_PROMPT,
             "assistantPreferences lost across upgrade: {prefs}"
         );
+        assert!(
+            prefs["decisions"]["recommendTools"].is_boolean()
+                && prefs["decisions"]["recommendSkills"].is_boolean(),
+            "assistantPreferences missing decisions policy after upgrade: {prefs}"
+        );
 
         // Sessions & full history deserialization.
         for session_id in [
@@ -3124,6 +3129,35 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert_eq!(prefs_after["language"], "zh-HK", "{prefs_after}");
         assert_eq!(prefs_after["resolvedLanguage"], "zh-HK", "{prefs_after}");
 
+        let decisions_updated = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs_after["revision"],
+                "mutation": {
+                    "kind": "decisions",
+                    "value": { "recommendTools": false, "recommendSkills": true }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(decisions_updated["kind"], "committed", "{decisions_updated}");
+        let prefs_decisions = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            prefs_decisions["decisions"],
+            json!({ "recommendTools": false, "recommendSkills": true }),
+            "{prefs_decisions}"
+        );
+
         let updated_conn = call(
             &client,
             "settings",
@@ -3142,12 +3176,22 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         .await;
         assert_eq!(updated_conn["kind"], "committed", "{updated_conn}");
 
+        let decisions_status = call(
+            &client,
+            "decisions_api",
+            "status",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(decisions_status, json!({ "available": false }), "{decisions_status}");
+
         let enabled = call(
             &client,
             "settings",
             "updateAssistantPreferences",
             json!({
-                "expectedRevision": prefs_after["revision"],
+                "expectedRevision": prefs_decisions["revision"],
                 "mutation": {"kind": "memory", "value": {"enabled": true, "agentReadEnabled": true}}
             }),
             Attachments::new(),

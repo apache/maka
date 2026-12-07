@@ -87,7 +87,7 @@ impl Owner {
                 skills: None,
             }));
         }
-        let (message, required_tools) = match self
+        let (mut message, required_tools) = match self
             .prepare_skills(
                 unprepared.clone(),
                 basis.language,
@@ -113,6 +113,8 @@ impl Owner {
                 }));
             }
         };
+        self.prepare_turn_recommendations(session, basis, &mut message, parent)
+            .await;
         let source = RootSourceMessage {
             message: DeliveredMessage {
                 origin,

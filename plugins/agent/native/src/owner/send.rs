@@ -752,7 +752,7 @@ impl Owner {
         self.check_pinned_model(&id, &basis)?;
         basis.memory = None;
         basis.memory_admission = queued_eligibility;
-        let (message, required_tools) = match self
+        let (mut message, required_tools) = match self
             .prepare_skills(
                 unprepared.clone(),
                 basis.language,
@@ -778,6 +778,8 @@ impl Owner {
                 }));
             }
         };
+        self.prepare_turn_recommendations(&id, &basis, &mut message, parent)
+            .await;
         let independent_append = matches!(
             &origin,
             Some(MessageOrigin::Room {

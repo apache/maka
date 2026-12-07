@@ -207,6 +207,20 @@ impl CodeCells {
         ])
     }
 
+    pub fn render_tool_declaration(
+        tool: &ToolDefinition,
+        language: maka_agent_facts::execution::CodeLanguage,
+    ) -> String {
+        match language {
+            maka_agent_facts::execution::CodeLanguage::JavaScript => {
+                super::declarations::render_entry(tool)
+            }
+            maka_agent_facts::execution::CodeLanguage::Python => {
+                super::declarations::python_entry(tool, true)
+            }
+        }
+    }
+
     pub fn cell_definitions(&self, availability: &Availability) -> Vec<ToolDefinition> {
         Self::cell_definitions_for(availability, self.0.executor.language())
     }

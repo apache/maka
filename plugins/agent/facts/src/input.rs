@@ -24,9 +24,10 @@ mod selections;
 mod sources;
 pub use references::{
     CaptureTime, DirectoryReference, InlineReference, InlineReferenceKind, QuoteNote, QuoteRef,
-    SessionQuoteSource, SessionReference, SessionReferenceKind, StageContextRef,
-    extract_room_session_references, extract_session_references, render_directory_references,
-    render_quotes, render_session_references, render_stage_context,
+    RecommendedSkill, RecommendedTool, SessionQuoteSource, SessionReference, SessionReferenceKind,
+    StageContextRef, TurnRecommendations, extract_room_session_references,
+    extract_session_references, render_directory_references, render_quotes,
+    render_session_references, render_stage_context, render_turn_recommendations,
 };
 pub use selections::{Selections, validate_selections};
 pub use sources::{
@@ -116,6 +117,8 @@ pub struct MessageInput {
     pub inline_references: Option<Vec<InlineReference>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_context: Option<StageContextRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_recommendations: Option<TurnRecommendations>,
 }
 
 impl MessageInput {
@@ -167,6 +170,11 @@ impl MessageInput {
                     .flat_map(|reference| [reference.value.as_str(), reference.label.as_str()]),
             )
             .fold(0usize, |bytes, text| bytes.saturating_add(text.len()));
+        let bytes = bytes.saturating_add(
+            self.turn_recommendations
+                .as_ref()
+                .map_or(0, TurnRecommendations::text_bytes),
+        );
         self.attachments
             .iter()
             .flatten()
@@ -212,6 +220,7 @@ impl From<String> for MessageInput {
             directory_references: None,
             inline_references: None,
             stage_context: None,
+            turn_recommendations: None,
         }
     }
 }

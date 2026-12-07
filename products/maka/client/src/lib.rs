@@ -163,6 +163,7 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
             ))
         || (endpoint == "authentication" && method == "loginCredential")
         || (endpoint == "web" && matches!(method, "save" | "saveKey" | "deleteKey" | "checkKey"))
+        || (endpoint == "decisions_api" && matches!(method, "save" | "credential"))
         || (endpoint == "notes"
             && matches!(
                 method,
@@ -820,6 +821,27 @@ impl Client {
                     return Err("settings mutation does not accept resources".into());
                 }
                 _ => return Err("settings network credential action is invalid".into()),
+            }
+        } else if endpoint == "decisions_api" && method == "credential" {
+            match input.get("change").and_then(Value::as_str) {
+                Some("replace") => {
+                    if resources.len() != 1
+                        || !resources.get("secret").is_some_and(|secret| {
+                            secret.resource_type() == text_resource_type()
+                                && secret.encoding() == ResourceEncoding::Utf8
+                        })
+                    {
+                        return Err(
+                            "decisions_api credential replace requires one UTF-8 secret resource"
+                                .into(),
+                        );
+                    }
+                }
+                Some("remove") if resources.is_empty() => {}
+                Some("remove") => {
+                    return Err("settings mutation does not accept resources".into());
+                }
+                _ => return Err("decisions_api credential action is invalid".into()),
             }
         } else if endpoint == "notes" && method == "appendAssetChunk" {
             if !resources.is_empty()

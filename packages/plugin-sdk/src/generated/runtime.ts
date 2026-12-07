@@ -69,6 +69,7 @@ export type RuntimeProtocol =
   | DecisionsApiCredential
   | DecisionsApiUpdate
   | DecisionsEvaluation
+  | DecisionsApiStatus
   | DecisionsApiResult
   | WorkspaceWebConfiguration
   | WebCapture
@@ -1730,6 +1731,10 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'shell';
       value: ShellPolicy;
+    }
+  | {
+      kind: 'decisions';
+      value: DecisionPolicy;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -6371,6 +6376,10 @@ export interface DecisionsLevel {
   label: string;
   description?: unknown;
 }
+export interface DecisionsApiStatus {
+  available: boolean;
+  protocol?: DecisionsProtocol | null;
+}
 export interface DecisionsEvaluationResult {
   model: string;
   answers: {
@@ -7132,6 +7141,7 @@ export interface SettingsAssistantPreferences {
   memory: MemoryPolicy;
   defaultSandboxMode: Mode;
   shell: ShellPolicy;
+  decisions: DecisionPolicy;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -7151,6 +7161,10 @@ export interface ShellPolicy {
   preference: ShellPreference;
   executable: string;
   titles: boolean;
+}
+export interface DecisionPolicy {
+  recommendTools: boolean;
+  recommendSkills: boolean;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;

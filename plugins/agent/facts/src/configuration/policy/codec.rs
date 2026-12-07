@@ -86,7 +86,8 @@ fn normalize_operation(operation: &mut RuntimePolicyMutation) -> Result<(), Stri
         | RuntimePolicyMutation::PatchAgentSettings { .. }
         | RuntimePolicyMutation::SetMemory { .. }
         | RuntimePolicyMutation::SetWorkspaceInstructions { .. }
-        | RuntimePolicyMutation::SetChatDefaults { .. } => Ok(()),
+        | RuntimePolicyMutation::SetChatDefaults { .. }
+        | RuntimePolicyMutation::SetDecisions { .. } => Ok(()),
     }
 }
 fn external_agents(value: &ExternalAgents) -> Result<(), String> {

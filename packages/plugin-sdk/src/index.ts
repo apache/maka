@@ -27,6 +27,7 @@ export {
   type PickedContract,
   type ServiceContract,
 } from './contract-subset.js';
+export { decisionsApiImport, probeDecisionModel } from './decisions.js';
 export { configurations } from './configurations.js';
 export type * from './workbench.js';
 export type * from './stage.js';

@@ -413,6 +413,136 @@ impl Owner {
         })
     }
 }
+pub(super) struct AvailableSkill {
+    pub reference: String,
+    pub name: String,
+    pub description: String,
+    pub scope: String,
+    pub source: String,
+}
+
+pub(super) struct AvailableSkillInventory {
+    pub revision: String,
+    pub load_tool: Option<String>,
+    pub skills: Vec<AvailableSkill>,
+}
+
+pub(super) fn invoked_skill_references(message: &MessageInput) -> BTreeSet<String> {
+    let mut invoked = BTreeSet::new();
+    for receipt in &message.preparation {
+        if receipt.source.name != SOURCE {
+            continue;
+        }
+        if let Ok(record) = serde_json::from_value::<PreparationRecord>(receipt.receipt.clone()) {
+            for entry in record.invocation.receipts {
+                if let maka_skills::SkillInvocationReceipt::Loaded(loaded) = entry {
+                    invoked.insert(loaded.skill_ref);
+                }
+            }
+        }
+    }
+    invoked
+}
+
+impl Owner {
+    pub(super) async fn available_skills_for_decisions(
+        &self,
+        workspace: Option<crate::contract::Workspace>,
+        tools: Vec<String>,
+        parent: &Scope,
+    ) -> Option<AvailableSkillInventory> {
+        if parent.cancellation.is_cancelled() {
+            return None;
+        }
+        let library = self.skills.as_ref()?;
+        let load_tool = library
+            .load
+            .as_ref()
+            .filter(|name| tools.contains(name))
+            .cloned();
+        let payload = serde_json::to_value(SkillToolRequest {
+            workspace,
+            tools,
+            input: maka_skills_api::contract::ModelSearch {
+                query: String::new(),
+                limit: None,
+            },
+        })
+        .ok()?;
+        let import = library.selected.import.clone();
+        let services = library
+            .services
+            .select_import_method(&import, 0, "search")
+            .ok()?;
+        let mut ticket = parent.resources.reserve().ok()?;
+        let request = match parent.work_custody() {
+            Some(custody) => services.request_with_work(
+                parent.identity.clone(),
+                parent.cancellation.child_token(),
+                custody.clone(),
+            ),
+            None => services.request(parent.identity.clone(), parent.cancellation.child_token()),
+        }
+        .ok()?
+        .with_sandbox_floor(parent.sandbox_floor())
+        .ok()?;
+        let value = self
+            .workers
+            .spawn(async move {
+                ticket.start();
+                let result = AssertUnwindSafe(async {
+                    request
+                        .call(&import, 0, "search".into(), payload, Attachments::default())?
+                        .await
+                })
+                .catch_unwind()
+                .await;
+                let cleanup = request.finish().await;
+                ticket.complete(cleanup.clone());
+                cleanup.ok()?;
+                result.ok()?.ok()
+            })
+            .await
+            .ok()??;
+        if parent.cancellation.is_cancelled() {
+            return None;
+        }
+        #[derive(Deserialize)]
+        struct Page {
+            revision: String,
+            matches: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            #[serde(rename = "ref")]
+            reference: String,
+            name: String,
+            description: String,
+            scope: String,
+            source: String,
+        }
+        let page: Page = serde_json::from_value(value).ok()?;
+        if !maka_agent_facts::archive::valid_projection_digest(&page.revision) {
+            return None;
+        }
+        Some(AvailableSkillInventory {
+            revision: page.revision,
+            load_tool,
+            skills: page
+                .matches
+                .into_iter()
+                .map(|entry| AvailableSkill {
+                    reference: entry.reference,
+                    name: entry.name,
+                    description: entry.description,
+                    scope: entry.scope,
+                    source: entry.source,
+                })
+                .collect(),
+        })
+    }
+}
+
 pub(super) fn has_receipt(message: &MessageInput) -> bool {
     message
         .preparation

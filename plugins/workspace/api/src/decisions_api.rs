@@ -89,7 +89,16 @@ pub enum Update {
     Invalid,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "DecisionsApiStatus")]
+pub struct Status {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<Protocol>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "DecisionsApiResult")]
 pub enum ResultValue {
@@ -118,6 +127,13 @@ pub fn contract() -> Contract {
                     Method {
                         input: json!({"type":"object","additionalProperties":false}).into(),
                         ..method::<Value, Snapshot>(MethodMode::Query)
+                    },
+                ),
+                (
+                    "status".into(),
+                    Method {
+                        input: json!({"type":"object","additionalProperties":false}).into(),
+                        ..method::<Value, Status>(MethodMode::Query)
                     },
                 ),
                 ("save".into(), method::<Set, Update>(MethodMode::Mutation)),
