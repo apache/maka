@@ -620,12 +620,14 @@ impl Owner {
         if !unprepared.has_content() {
             return Err("agent_message_invalid".into());
         }
+        // Probe readiness outside the global lifecycle read guard; no user content leaves the Host.
+        let decisions_policy = self.decisions_enabled_and_ready(parent).await;
         let mut admission = Some(self.runs.session(&id).await);
         if admission.as_ref().expect("admission").state().await.closing || self.stop.is_cancelled()
         {
             return Err("agent_closed".into());
         }
-        let mut latest = self.latest_session_run(&id).await?;
+        let latest = self.latest_session_run(&id).await?;
         let mut handoff = match (&latest, delivery) {
             (Some(view), SendDelivery::Steer) => self
                 .durable
@@ -657,12 +659,22 @@ impl Owner {
                 skills: None,
             }));
         }
+        let mut latest_stopped = latest.as_ref().is_some_and(|view| view.stopped);
         let mut active = if handoff.is_some() {
-            latest.clone()
-        } else if latest.as_ref().is_some_and(|view| view.stopped) {
+            latest
+        } else if latest_stopped {
+            if admission
+                .as_ref()
+                .expect("admission")
+                .state()
+                .await
+                .busy(&id)
+            {
+                return Err("agent_admission_failed".into());
+            }
             None
         } else {
-            latest.clone().filter(|view| view.terminal.is_none())
+            latest.filter(|view| view.terminal.is_none())
         };
         let mut active_delivery = match (&active, delivery, &handoff) {
             (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
@@ -732,11 +744,7 @@ impl Owner {
             &basis,
             basis.model.as_ref().and_then(|m| m.editing_tools),
         )?;
-        let decisions_policy = if basis.model.is_some() {
-            self.decisions_enabled_and_ready(parent).await
-        } else {
-            None
-        };
+        let decisions_policy = decisions_policy.filter(|_| basis.model.is_some());
         let (mut message, required_tools, available_skills) = match self
             .prepare_skills(
                 unprepared.clone(),
@@ -795,7 +803,7 @@ impl Owner {
             {
                 return Err("agent_closed".into());
             }
-            latest = self.latest_session_run(&id).await?;
+            let latest = self.latest_session_run(&id).await?;
             handoff = match (&latest, delivery) {
                 (Some(view), SendDelivery::Steer) => self
                     .durable
@@ -827,33 +835,41 @@ impl Owner {
                     skills: None,
                 }));
             }
+            latest_stopped = latest.as_ref().is_some_and(|view| view.stopped);
             active = if handoff.is_some() {
-                latest.clone()
-            } else if latest.as_ref().is_some_and(|view| view.stopped) {
+                latest
+            } else if latest_stopped {
                 None
             } else {
-                latest.clone().filter(|view| view.terminal.is_none())
+                latest.filter(|view| view.terminal.is_none())
             };
             active_delivery = match (&active, delivery, &handoff) {
                 (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
                 _ => ActiveDelivery::Queue,
             };
-            followup = active.as_ref().map(|view| {
-                if handoff.is_some() || matches!(active_delivery, ActiveDelivery::InterruptResume) {
+            followup = match active.as_ref() {
+                Some(view)
+                    if handoff.is_some()
+                        || matches!(active_delivery, ActiveDelivery::InterruptResume) =>
+                {
+                    if matches!(&view.spec.backend, BackendSpec::Executor { .. }) {
+                        return Err("agent_admission_failed".into());
+                    }
                     if let Some(handoff) = handoff {
-                        return Followup::Resume(handoff);
+                        Some(Followup::Resume(handoff))
+                    } else {
+                        Some(Followup::Interrupt {
+                            run: view.run,
+                            stop: self.control_id(operation, &format!("{key}:steering_interrupt")),
+                        })
                     }
-                    Followup::Interrupt {
-                        run: view.run,
-                        stop: self.control_id(operation, &format!("{key}:steering_interrupt")),
-                    }
-                } else {
-                    Followup::Queued(view.run)
                 }
-            });
+                Some(view) => Some(Followup::Queued(view.run)),
+                None => None,
+            };
         }
         let mut after_stop = None;
-        if handoff.is_none() && latest.as_ref().is_some_and(|view| view.stopped) {
+        if handoff.is_none() && latest_stopped {
             if admission
                 .as_ref()
                 .expect("admission")
