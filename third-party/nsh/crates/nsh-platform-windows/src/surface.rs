@@ -326,7 +326,10 @@ pub(crate) struct Surface {
     /// Keys the window takes before anything focused sees them (the
     /// standalone app's full screen, the dev host's reload).
     pub(crate) shortcuts: RefCell<Vec<ShortcutHandler>>,
+    generation: Cell<u64>,
     events_handled: Cell<u64>,
+    pub(crate) input_paused: Cell<bool>,
+    pub(crate) paused_focus: RefCell<Option<NodeId>>,
     /// The app's own windows besides this one (`Window.open`).
     pub(crate) windows: RefCell<Vec<Rc<crate::app_window::AppWindow>>>,
     /// The popup windows its windows' anchored overlays show in
@@ -421,7 +424,10 @@ impl Surface {
             on_resized: RefCell::default(),
             resize_late: Cell::new(false),
             shortcuts: RefCell::default(),
+            generation: Cell::new(0),
             events_handled: Cell::new(0),
+            input_paused: Cell::new(false),
+            paused_focus: RefCell::new(None),
             windows: RefCell::default(),
             popups: Default::default(),
             notification_badge: Cell::new(0),
@@ -651,6 +657,8 @@ impl Surface {
             return;
         }
         self.stop_deferred.set(false);
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.paused_focus.borrow_mut().take();
         crate::quit_request::stopped(self);
         crate::text_input::stopped(self);
         // Dropping the engine joins its thread.
@@ -726,6 +734,62 @@ impl Surface {
 
     pub(crate) fn events_handled(&self) -> u64 {
         self.events_handled.get()
+    }
+
+    pub(crate) fn input_barrier(
+        self: &Rc<Self>,
+        done: impl FnOnce(Result<(), String>) + Send + 'static,
+    ) {
+        Self::step_input_barrier(self, self.generation.get(), false, Box::new(done));
+    }
+
+    fn step_input_barrier(
+        self: &Rc<Self>,
+        generation: u64,
+        blurred: bool,
+        done: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) {
+        let Some(control) = self.control.borrow().clone() else {
+            done(Err("the UI engine is not running".into()));
+            return;
+        };
+        let key = self.key;
+        let ui_thread = self.ui_thread;
+        let sent_before = control.events_sent();
+        control.advance_clock(std::time::Duration::ZERO, move || {
+            ui_thread.invoke(move || {
+                let Some(surface) =
+                    Self::by_key(key).filter(|surface| surface.generation.get() == generation)
+                else {
+                    done(Err("the UI engine changed while pausing input".into()));
+                    return;
+                };
+                surface.drain();
+                if surface.events_sent() != sent_before
+                    || surface.events_handled() < surface.events_sent()
+                    || crate::text_input::has_pending_auto_focus(&surface)
+                {
+                    Self::step_input_barrier(&surface, generation, blurred, done);
+                    return;
+                }
+                if crate::text_input::has_pending(&surface) {
+                    crate::text_input::disarm(&surface);
+                    done(Err("pending input has no editable focus target".into()));
+                    return;
+                }
+                if !blurred && surface.input_paused.get() {
+                    *surface.paused_focus.borrow_mut() =
+                        crate::text_input::focused(&surface).map(|view| view.id());
+                    crate::text_input::blur_all(&surface);
+                    if surface.events_sent() != sent_before {
+                        Self::step_input_barrier(&surface, generation, true, done);
+                        return;
+                    }
+                }
+                crate::text_input::disarm(&surface);
+                done(Ok(()));
+            });
+        });
     }
 
     /// A queue as an engine's ([`Surface::start`]'s sink) for a test

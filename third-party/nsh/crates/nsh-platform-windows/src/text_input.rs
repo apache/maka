@@ -2250,7 +2250,15 @@ pub(crate) fn has_pending(surface: &Surface) -> bool {
     })
 }
 
-fn is_replaying(surface: &Surface) -> bool {
+pub(crate) fn has_pending_auto_focus(surface: &Surface) -> bool {
+    FOCUS.with(|f| {
+        f.borrow()
+            .get(&surface.key())
+            .is_some_and(|focus| focus.auto_focus.is_some())
+    })
+}
+
+pub(crate) fn is_replaying(surface: &Surface) -> bool {
     FOCUS.with(|f| {
         f.borrow()
             .get(&surface.key())
@@ -2433,6 +2441,9 @@ pub(crate) fn ime(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
+    if surface.input_paused.get() && !is_replaying(surface) {
+        return Some(LRESULT(0));
+    }
     let view = focused(surface)?;
     let input = input_of(&view)?;
     let lparam = if msg == WM_IME_SETCONTEXT {
@@ -3028,6 +3039,9 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
 /// Characters typed (`WM_CHAR`, the script's `type`). Control characters
 /// are keys ([`key`] handles Return, Backspace and Tab).
 pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) {
+    if surface.input_paused.get() && !is_replaying(surface) {
+        return;
+    }
     if queue_if_unsettled(surface, || Held::Char(text.to_owned())) {
         return;
     }

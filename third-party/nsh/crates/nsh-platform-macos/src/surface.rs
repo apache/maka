@@ -260,9 +260,13 @@ pub(crate) struct Surface {
     /// The text selection ([`crate::text::Selected`]).
     pub(crate) selection: crate::text::Selected,
     engine: RefCell<Option<Engine>>,
+    generation: Cell<u64>,
     pub(crate) capture_revision: Cell<u64>,
     pub(crate) focus_generation: Cell<u64>,
     events_handled: Cell<u64>,
+    pub(crate) input_paused: Cell<bool>,
+    pub(crate) blurring_for_pause: Cell<bool>,
+    pub(crate) paused_focus: RefCell<Option<NodeId>>,
     pub(crate) terminal: Cell<bool>,
     pub(crate) terminal_scale: Cell<f32>,
     pub(crate) terminal_clipboard: RefCell<TerminalClipboard>,
@@ -465,9 +469,13 @@ impl Surface {
             input: Default::default(),
             selection: Default::default(),
             engine: RefCell::new(None),
+            generation: Cell::new(0),
             capture_revision: Cell::new(0),
             focus_generation: Cell::new(0),
             events_handled: Cell::new(0),
+            input_paused: Cell::new(false),
+            blurring_for_pause: Cell::new(false),
+            paused_focus: RefCell::new(None),
             terminal: Cell::new(false),
             terminal_scale: Cell::new(1.0),
             terminal_clipboard: RefCell::default(),
@@ -629,6 +637,9 @@ impl Surface {
 
     /// Stops the app and removes its views.
     pub(crate) fn stop(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.blurring_for_pause.set(false);
+        self.paused_focus.borrow_mut().take();
         // The confirmation and policy belong to the engine being replaced,
         // not its successor. Approval takes the request before stopping.
         crate::app::set_quit_request_options(self.key, Default::default());
@@ -677,6 +688,62 @@ impl Surface {
 
     pub(crate) fn events_handled(&self) -> u64 {
         self.events_handled.get()
+    }
+
+    pub(crate) fn input_barrier(
+        self: &Rc<Self>,
+        done: impl FnOnce(Result<(), String>) + Send + 'static,
+    ) {
+        Self::step_input_barrier(self, self.generation.get(), false, Box::new(done));
+    }
+
+    fn step_input_barrier(
+        self: &Rc<Self>,
+        generation: u64,
+        blurred: bool,
+        done: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) {
+        let Some(control) = self.control.borrow().clone() else {
+            done(Err("the UI engine is not running".into()));
+            return;
+        };
+        let key = self.key;
+        let sent_before = control.events_sent();
+        control.advance_clock(Duration::ZERO, move || {
+            DispatchQueue::main().exec_async(move || {
+                let Some(surface) =
+                    Self::with_key(key).filter(|surface| surface.generation.get() == generation)
+                else {
+                    done(Err("the UI engine changed while pausing input".into()));
+                    return;
+                };
+                surface.drain();
+                if surface.events_sent() != sent_before
+                    || surface.events_handled() < surface.events_sent()
+                    || crate::text_input::has_pending_auto_focus(&surface)
+                {
+                    Self::step_input_barrier(&surface, generation, blurred, done);
+                    return;
+                }
+                if crate::text_input::has_pending(&surface) {
+                    crate::text_input::disarm(&surface);
+                    done(Err("pending input has no editable focus target".into()));
+                    return;
+                }
+                if !blurred && surface.input_paused.get() {
+                    *surface.paused_focus.borrow_mut() = crate::text_input::focused_id(&surface);
+                    surface.blurring_for_pause.set(true);
+                    crate::text_input::blur_all(&surface);
+                    surface.blurring_for_pause.set(false);
+                    if surface.events_sent() != sent_before {
+                        Self::step_input_barrier(&surface, generation, true, done);
+                        return;
+                    }
+                }
+                crate::text_input::disarm(&surface);
+                done(Ok(()));
+            });
+        });
     }
 
     /// Calls `f` with the engine's control, if an app runs.

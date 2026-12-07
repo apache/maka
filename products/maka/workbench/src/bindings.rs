@@ -163,9 +163,18 @@ enum ApplicationClient {
 }
 
 impl ApplicationClient {
+    async fn root_client(owner: &Owner) -> Result<Client, String> {
+        let client = owner.client().clone();
+        let generation = client.refresh_generation();
+        if client.binding_retired() {
+            client.refresh_if_stale(generation).await?;
+        }
+        Ok(client)
+    }
+
     async fn resolve(&self, owner: &Owner) -> Result<Client, String> {
         match self {
-            Self::Root => Ok(owner.client().clone()),
+            Self::Root => Self::root_client(owner).await,
             Self::Ui(services) => services.client().await,
             Self::Permission(client) => Ok(client.clone()),
         }
@@ -177,15 +186,22 @@ impl ApplicationClient {
         Fut: Future<Output = Result<T, String>>,
     {
         let client = self.resolve(owner).await?;
+        let generation = client.refresh_generation();
         let was_retired = client.binding_retired();
         match operation(client.clone()).await {
             Ok(value) => Ok(value),
+            Err(_)
+                if matches!(self, Self::Root)
+                    && (client.binding_retired() || client.refresh_generation() != generation) =>
+            {
+                if client.binding_retired() {
+                    client.refresh_if_stale(client.refresh_generation()).await?;
+                }
+                operation(owner.client().clone()).await
+            }
             Err(error) if !was_retired && client.binding_retired() => {
                 let fresh = match self {
-                    Self::Root => {
-                        owner.client().refresh().await?;
-                        owner.client().clone()
-                    }
+                    Self::Root => unreachable!("Self::Root handled above"),
                     Self::Ui(services) => services.client().await?,
                     Self::Permission(_) => return Err(error),
                 };
@@ -211,7 +227,7 @@ impl ApplicationClient {
 
     async fn local(&self, owner: &Owner) -> Result<Client, String> {
         match self {
-            Self::Root => Ok(owner.client().clone()),
+            Self::Root => Self::root_client(owner).await,
             Self::Ui(services) => services.local_client().await,
             Self::Permission(client) => Ok(client.clone()),
         }
@@ -238,7 +254,7 @@ impl ApplicationClient {
         endpoint: String,
     ) -> Result<(Client, String, JsonValue), String> {
         match self {
-            Self::Root => Ok((owner.client().clone(), endpoint, JsonValue::Null)),
+            Self::Root => Ok((Self::root_client(owner).await?, endpoint, JsonValue::Null)),
             Self::Ui(services) => services.mutation_context(&endpoint).await,
             Self::Permission(_) => Err(
                 "Permission setup uses the original human controls, not generic UI mutations"

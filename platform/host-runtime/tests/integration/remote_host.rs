@@ -1499,3 +1499,103 @@ async fn pre_v82_legacy_peer_pairing_is_upgraded_in_place_by_v82_migration() {
         upgraded.drain().await;
     }
 }
+
+#[tokio::test]
+async fn stale_registration_epoch_returns_binding_retired_and_recovers_after_refresh() {
+    let (dir, host, _configuration, store) = logs_host_with_store().await;
+    let (socket, local) = local_listener(dir.path());
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn({
+        let host = host.clone();
+        let cancel = cancel.clone();
+        async move { host.serve_with_peers(local, None, None, cancel).await }
+    });
+
+    let mut client = Client::connect(&socket, None).await.unwrap();
+    let initial_epoch = client
+        .catalogue()
+        .describe("hostLogs")
+        .unwrap()
+        .registration_epoch
+        .expect("hostLogs endpoint should have an initial registration epoch");
+    finish_log_read(read_call(&client).await.unwrap()).await;
+
+    // Capture a call carrying the pre-reload registration epoch before updating the service.
+    let mut stale_call = read_call(&client).await.unwrap();
+
+    let source = client.publication().await.unwrap().source;
+    let loaded = store
+        .load_application(source.deployment)
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut loaded, mut packages, _, _) = loaded.into_parts();
+    let logs_v2 = Package::new(BTreeMap::from([(
+        "maka.extension.json".into(),
+        serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "id": "test.logs",
+            "description": "reloaded",
+            "application": {
+                "host": {
+                    "implementation": {"kind": "native", "implementation": logs::HOST_LOGS},
+                    "configuration": {"type": "object"},
+                    "imports": {},
+                    "exports": {"HostLogs": {"contract": logs::contract(), "availability": "required"}}
+                }
+            }
+        }))
+        .unwrap(),
+    )]))
+    .unwrap();
+    loaded
+        .input
+        .instances
+        .get_mut("logs")
+        .expect("logs instance")
+        .package = maka_plugin_core::package::PackageSelection::Pinned {
+        package: logs_v2.application_ref(),
+    };
+    packages.push(logs_v2);
+    store
+        .commit_application(
+            source.deployment,
+            source.revision,
+            loaded.input,
+            loaded.remote_exports,
+            packages,
+        )
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        client.refresh().await.unwrap();
+        let refreshed_epoch = client
+            .catalogue()
+            .describe("hostLogs")
+            .unwrap()
+            .registration_epoch;
+        if refreshed_epoch.is_some() && refreshed_epoch != Some(initial_epoch) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "hostLogs registration_epoch did not advance after package reload: initial={initial_epoch}, current={refreshed_epoch:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(
+        stale_call.start().await.unwrap_err(),
+        "original Host registration is no longer available"
+    );
+    assert!(stale_call.binding_retired());
+    stale_call.close().await.unwrap();
+
+    finish_log_read(read_call(&client).await.unwrap()).await;
+
+    client.close().await.unwrap();
+    cancel.cancel();
+    wait_for_server(server).await;
+}

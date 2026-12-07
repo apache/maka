@@ -540,6 +540,28 @@ impl AppView {
         };
         self.surface.native.set_access(Arc::new(access));
         self.surface.start(config);
+        self.resume_input();
+    }
+
+    /// Refuses physical input and drains already admitted native edits before
+    /// acknowledging the host's reload transaction.
+    pub fn pause_input(&self, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+        if self.surface.input_paused.replace(true) {
+            done(Err("input is already paused".into()));
+            return;
+        }
+        crate::input::reset(&self.surface);
+        self.surface.input_barrier(done);
+    }
+
+    /// Restores input after a cancelled or completed reload.
+    pub fn resume_input(&self) {
+        self.surface.input_paused.set(false);
+        if let Some(id) = self.surface.paused_focus.borrow_mut().take()
+            && let Some(view) = self.surface.view(id)
+        {
+            crate::text_input::focus(&view);
+        }
     }
 
     /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,

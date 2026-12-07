@@ -132,7 +132,7 @@ export function createScopedCatalog(
         } catch (reason) {
           if (stopped) return;
           ready.set(false);
-          if (isObservationCancelled(reason) && reconnects < 3) {
+          if (isObservationCancelled(reason) && reconnects < 5) {
             reconnects += 1;
             if (reconnects > 1)
               await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));

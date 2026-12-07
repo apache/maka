@@ -179,7 +179,15 @@ export function createTerminals(
               for (;;) {
                 const outcome = await opened.next();
                 if (!current()) return;
-                if (!outcome) throw new UiError('The Host closed the terminal list.');
+                if (!outcome) {
+                  if (reconnects < 5) {
+                    reconnects += 1;
+                    if (reconnects > 1)
+                      await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                    break;
+                  }
+                  throw new UiError('The Host closed the terminal list.');
+                }
                 reconnects = 0;
                 const page = completed(outcome);
                 const resources = [...page.resources];
@@ -202,7 +210,7 @@ export function createTerminals(
             }
           } catch (reason) {
             if (!current()) return;
-            if (isObservationCancelled(reason) && reconnects < 3) {
+            if (isObservationCancelled(reason) && reconnects < 5) {
               reconnects += 1;
               if (reconnects > 1)
                 await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));

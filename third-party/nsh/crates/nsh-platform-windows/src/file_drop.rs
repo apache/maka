@@ -356,6 +356,13 @@ impl IDropTarget_Impl for Destination_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         if let Some(surface) = self.surface.upgrade() {
+            if surface.input_paused.get() {
+                if !effect.is_null() {
+                    // SAFETY: OLE's callback output pointer.
+                    unsafe { *effect = DROPEFFECT_NONE };
+                }
+                return Ok(());
+            }
             // SAFETY: QueryGetData checks availability without reading files.
             let offered = data
                 .as_ref()
@@ -385,6 +392,14 @@ impl IDropTarget_Impl for Destination_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         if let Some(surface) = self.surface.upgrade() {
+            if surface.input_paused.get() {
+                set_target(&surface, None);
+                if !effect.is_null() {
+                    // SAFETY: OLE's callback output pointer.
+                    unsafe { *effect = DROPEFFECT_NONE };
+                }
+                return Ok(());
+            }
             update(&surface, self.place(), point, effect);
         } else if !effect.is_null() {
             // SAFETY: OLE's callback output pointer.
@@ -410,6 +425,16 @@ impl IDropTarget_Impl for Destination_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         if let Some(surface) = self.surface.upgrade() {
+            if surface.input_paused.get() {
+                surface.file_drop.offered.set(false);
+                surface.file_drop.uris.borrow_mut().clear();
+                set_target(&surface, None);
+                if !effect.is_null() {
+                    // SAFETY: OLE's callback output pointer.
+                    unsafe { *effect = DROPEFFECT_NONE };
+                }
+                return Ok(());
+            }
             update(&surface, self.place(), point, effect);
             let target = surface.file_drop.target.borrow().clone();
             let uris = if target.is_some() {

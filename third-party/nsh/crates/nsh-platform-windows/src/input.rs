@@ -1381,6 +1381,9 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
 
 /// A pointer event from the window.
 pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
+    if surface.input_paused.get() {
+        return;
+    }
     // Before the press acts: the focus it moves does not show
     // (`focus-visible:`).
     if event.kind == PointerKind::Down {
@@ -1666,6 +1669,9 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
 
 /// A wheel event from the window.
 pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
+    if surface.input_paused.get() {
+        return;
+    }
     let (x, y) = (event.x, event.y);
     if raw_wheel(surface, &event) {
         return;
@@ -1705,6 +1711,9 @@ pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
 /// is reported to the focused custom view (or heard for Alt's release)
 /// and runs nothing else.
 pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
+    if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
+        return true;
+    }
     if event.down && event.vk == 0x1B && !crate::text_input::composing_focused(surface) {
         crate::text_input::disarm(surface);
     }

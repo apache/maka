@@ -52,6 +52,7 @@ import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
 import { tr, currentLocale } from './locale';
+import { isObservationCancelled } from './text';
 import {
   Button,
   durations,
@@ -1402,6 +1403,7 @@ export function RoomTimeline(props: {
     }
   };
 
+  let immediateRetry = true;
   const start = async (force = false) => {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
@@ -1413,6 +1415,7 @@ export function RoomTimeline(props: {
     }
     error.set('');
     streamBroken.set(false);
+    let retryNow = false;
     try {
       // Subscribe and capture the baseline watch revision BEFORE reading history so any edit or
       // retraction committed around the initial read emits a newer revision on this same stream.
@@ -1427,7 +1430,11 @@ export function RoomTimeline(props: {
       stream = opened;
       const first = await opened.next();
       if (!alive) return;
-      if (first === null || first.kind !== 'room') throw new Error(tr('Live updates ended.'));
+      if (first === null)
+        throw immediateRetry
+          ? new Error('client subscription cancelled')
+          : new Error(tr('Live updates ended.'));
+      if (first.kind !== 'room') throw new Error(tr('Live updates ended.'));
       await runTimeline(async () => {
         const [page] = await Promise.all([read({ kind: 'tail' }), loadState()]);
         if (!alive) return;
@@ -1435,11 +1442,15 @@ export function RoomTimeline(props: {
         watchState.revision = first.revision;
       });
       if (!alive) return;
+      immediateRetry = true;
       reconnectBackoff = 1000;
       for (;;) {
         const update = await opened.next();
         if (!alive) break;
-        if (update === null) throw new Error(tr('Live updates ended.'));
+        if (update === null)
+          throw immediateRetry
+            ? new Error('client subscription cancelled')
+            : new Error(tr('Live updates ended.'));
         if (update.kind === 'room') {
           const ok = await runTimeline(() =>
             applyRoomWatchUpdate(watchState, update, {
@@ -1457,17 +1468,23 @@ export function RoomTimeline(props: {
       }
     } catch (reason) {
       if (alive) {
-        error.set(reasonText(reason));
-        streamBroken.set(true);
-        const waitMs = reconnectBackoff;
-        reconnectBackoff = Math.min(reconnectBackoff * 2, 10_000);
-        reconnectTimer = setTimeout(() => {
-          if (alive) void start(true);
-        }, waitMs);
+        if (immediateRetry && isObservationCancelled(reason)) {
+          immediateRetry = false;
+          retryNow = true;
+        } else {
+          error.set(reasonText(reason));
+          streamBroken.set(true);
+          const waitMs = reconnectBackoff;
+          reconnectBackoff = Math.min(reconnectBackoff * 2, 10_000);
+          reconnectTimer = setTimeout(() => {
+            if (alive) void start(true);
+          }, waitMs);
+        }
       }
     } finally {
       await closeStream();
     }
+    if (retryNow && alive) void start(true);
   };
   void start();
 

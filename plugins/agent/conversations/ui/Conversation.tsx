@@ -3067,7 +3067,10 @@ export function Conversation(props: ConversationProps) {
       for (;;) {
         const page = await stream.next();
         if (!alive) return;
-        if (page === null) throw new UiError('Live updates ended.');
+        if (page === null)
+          throw immediateTranscriptRetry
+            ? new Error('client subscription cancelled')
+            : new UiError('Live updates ended.');
         batch(() => deliver(page));
       }
     } catch (reason) {

@@ -42,7 +42,7 @@ import {
   type CatalogSession,
   type RootInfo,
 } from './scopedRoots';
-import { errorMessage, UiError } from './text';
+import { errorMessage, isObservationCancelled, UiError } from './text';
 
 const PAGE_SIZE = 32;
 type Window = {
@@ -217,67 +217,92 @@ export function createRootCatalog(
 
   const watch = async (read: RootRead) => {
     try {
-      const stream = await rootClient(read.root.rootId).subscribe(
-        'catalog',
-        listInput(read.filter),
-      );
-      if (!owns(read)) {
-        await close(stream);
-        return;
-      }
-      read.stream = stream;
-      while (owns(read)) {
-        const page = await stream.next();
-        if (!owns(read)) return;
-        if (page === null) throw new UiError('Conversation updates ended. Refresh to reconnect.');
-        if (read.window?.page.revision === page.revision) continue;
-        // Assemble the currently visible page range on this single revision before replacing
-        // the mounted window, re-checking the live window count after every await so an
-        // in-flight extension on the previous revision cannot cause a shrink on swap.
-        const targetCount = () =>
-          read.window ? Math.min(extent(), read.window.sessions.length) : PAGE_SIZE;
-        let tail = page;
-        const rows = new Map(page.sessions.map((session) => [session.id, session]));
-        const seenCursors = new Set<string>();
-        let conflicted = false;
-        while (rows.size < targetCount() && tail.after) {
-          const cursor = tail.after;
-          try {
-            const next = await rootClient(read.root.rootId).query(
-              'agent',
-              'list',
-              listInput(read.filter, { kind: 'after', revision: page.revision, cursor }),
-            );
+      for (let reconnects = 0; owns(read); ) {
+        let stream: RootSubscription<AgentSessionPage> | undefined;
+        try {
+          stream = await rootClient(read.root.rootId).subscribe('catalog', listInput(read.filter));
+          if (!owns(read)) {
+            await close(stream);
+            return;
+          }
+          read.stream = stream;
+          while (owns(read)) {
+            const page = await stream.next();
             if (!owns(read)) return;
-            if (next.revision !== page.revision) {
-              conflicted = true;
-              break;
+            if (page === null) {
+              if (reconnects < 5) {
+                reconnects += 1;
+                if (reconnects > 1)
+                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                break;
+              }
+              throw new UiError('Conversation updates ended. Refresh to reconnect.');
             }
-            if (
-              next.sessions.length === 0 ||
-              next.after === cursor ||
-              (next.after && seenCursors.has(next.after))
-            ) {
-              throw new UiError('Conversation paging did not advance. Refresh to continue.');
+            reconnects = 0;
+            if (read.window?.page.revision === page.revision) continue;
+            // Assemble the currently visible page range on this single revision before replacing
+            // the mounted window, re-checking the live window count after every await so an
+            // in-flight extension on the previous revision cannot cause a shrink on swap.
+            const targetCount = () =>
+              read.window ? Math.min(extent(), read.window.sessions.length) : PAGE_SIZE;
+            let tail = page;
+            const rows = new Map(page.sessions.map((session) => [session.id, session]));
+            const seenCursors = new Set<string>();
+            let conflicted = false;
+            while (rows.size < targetCount() && tail.after) {
+              const cursor = tail.after;
+              try {
+                const next = await rootClient(read.root.rootId).query(
+                  'agent',
+                  'list',
+                  listInput(read.filter, { kind: 'after', revision: page.revision, cursor }),
+                );
+                if (!owns(read)) return;
+                if (next.revision !== page.revision) {
+                  conflicted = true;
+                  break;
+                }
+                if (
+                  next.sessions.length === 0 ||
+                  next.after === cursor ||
+                  (next.after && seenCursors.has(next.after))
+                ) {
+                  throw new UiError('Conversation paging did not advance. Refresh to continue.');
+                }
+                seenCursors.add(cursor);
+                tail = next;
+                for (const session of next.sessions) rows.set(session.id, session);
+              } catch (reason) {
+                if (!owns(read)) return;
+                if (errorMessage(reason).endsWith('agent_catalog_changed')) {
+                  conflicted = true;
+                  break;
+                }
+                throw reason;
+              }
             }
-            seenCursors.add(cursor);
-            tail = next;
-            for (const session of next.sessions) rows.set(session.id, session);
-          } catch (reason) {
-            if (!owns(read)) return;
-            if (errorMessage(reason).endsWith('agent_catalog_changed')) {
-              conflicted = true;
-              break;
-            }
-            throw reason;
+            if (conflicted) continue;
+            read.window = { page: tail, sessions: [...rows.values()] };
+            read.catalogError = undefined;
+            read.cursors = seenCursors;
+            read.superseded = undefined;
+            publish();
+          }
+        } catch (reason) {
+          if (!owns(read)) return;
+          if (isObservationCancelled(reason) && reconnects < 5) {
+            reconnects += 1;
+            if (reconnects > 1)
+              await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+            continue;
+          }
+          throw reason;
+        } finally {
+          if (stream && read.stream === stream) {
+            read.stream = undefined;
+            await close(stream);
           }
         }
-        if (conflicted) continue;
-        read.window = { page: tail, sessions: [...rows.values()] };
-        read.catalogError = undefined;
-        read.cursors = seenCursors;
-        read.superseded = undefined;
-        publish();
       }
     } catch (reason) {
       if (owns(read)) {
@@ -285,10 +310,6 @@ export function createRootCatalog(
         publish();
         checkConnections();
       }
-    } finally {
-      const stream = read.stream;
-      read.stream = undefined;
-      await close(stream);
     }
   };
 

@@ -152,6 +152,9 @@ pub(crate) fn install(surface: &Rc<Surface>) {
 
 /// The monitor's decision: whether `event` is consumed.
 fn press(surface: &Rc<Surface>, event: &NSEvent) -> bool {
+    if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
+        return matches!(event.r#type(), NSEventType::KeyDown | NSEventType::KeyUp);
+    }
     match event.r#type() {
         NSEventType::KeyDown => {
             // The app's shortcuts keep their precedence: a binding that
@@ -179,6 +182,9 @@ fn press(surface: &Rc<Surface>, event: &NSEvent) -> bool {
 /// whether the mounted capture rules consumed it (then no default, menu or
 /// text follows). Called by the monitor and by `NshView::keyDown:`.
 pub(crate) fn key_down(surface: &Surface, event: &NSEvent) -> bool {
+    if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
+        return true;
+    }
     reconcile(surface, event.modifierFlags(), None);
     let Some(view) = focused(surface, event) else {
         return false;
@@ -316,6 +322,9 @@ fn type_into(surface: &Surface, event: &NSEvent) {
 /// capture decision of this transition. Returns whether it was captured
 /// (nothing follows a release either way).
 pub(crate) fn key_up(surface: &Surface, event: &NSEvent) -> bool {
+    if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
+        return true;
+    }
     reconcile(surface, event.modifierFlags(), None);
     let Some(view) = focused(surface, event) else {
         return false;
