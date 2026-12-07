@@ -20,6 +20,7 @@
 import { cleanup, keymap, List, openUrl, signal, Text, View, type ListRef } from 'nsh';
 import { Menu, MenuItem } from 'nsh/base';
 import { compactTranscriptSize, CompactInputBar } from './QuickBar';
+import type { Row } from './history';
 import type { createQuickQuestion } from './quickQuestion';
 import { MessageRow } from './MessageRow';
 import { BotWorking } from './BotWorking';
@@ -67,8 +68,12 @@ export function QuickQuestionPanel(props: {
   };
   let list: ListRef | undefined;
   const transcriptSize = compactTranscriptSize();
-  const rows = () =>
-    (question.thread()?.turns ?? []).flatMap((turn, i) =>
+  const rows = (): Row[] => {
+    const thread = question.thread();
+    if (!thread) return [];
+    const streaming = question.running();
+    const lastTurn = thread.turns.length - 1;
+    return thread.turns.flatMap((turn, i) =>
       (
         [
           ['user', turn.question],
@@ -77,14 +82,22 @@ export function QuickQuestionPanel(props: {
       )
         .filter(([, text]) => text.length > 0)
         .map(([role, text]) => ({
-          key: question.thread()!.id + '/' + i + '-' + role,
+          key: thread.id + '/' + i + '-' + role,
           timestamp: role === 'assistant' ? turn.answeredAt : turn.askedAt,
           role,
           text,
           field: 'body',
+          prefix: true,
           replyInfo: role === 'assistant' ? turn.replyInfo : undefined,
+          closedAt:
+            role === 'assistant'
+              ? streaming && i === lastTurn && turn.answeredAt === undefined
+                ? null
+                : turn.answeredAt
+              : undefined,
         })),
     );
+  };
   const listHeight = () => {
     const current = rows();
     return transcriptSize.height(current.length, (index) => current[index]!.key);
