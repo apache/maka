@@ -722,7 +722,7 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
     }
     // Scroll and touchpad gesture events carry no position in GTK 4: they
     // happen where the pointer is.
-    let point = match root_point(&event_root(surface), event) {
+    let pos = match root_point(&event_root(surface), event) {
         Some(p) => {
             surface.input.last.set(Some(p));
             Some(p)
@@ -735,7 +735,7 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
     if !event.is_pointer_emulated() {
         record_button(surface, event);
     }
-    let Some((x, y)) = point else {
+    let Some((x, y)) = pos else {
         return glib::Propagation::Proceed;
     };
     let time = event.time() as f64;
