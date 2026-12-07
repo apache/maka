@@ -77,6 +77,10 @@ async fn activate(context: NativeContext, configuration: Value) -> NativeActivat
             tokio::task::spawn_blocking(move || Library::open(configuration, managed, preferences))
                 .await
                 .map_err(|_| "skills_open_failed")??;
+        library.plugin_packages = Some(PluginSkillStore::new(
+            persistence.store().clone(),
+            persistence.source().deployment,
+        ));
         if manage {
             library.managed = Some(management::Managed::open(root, persistence.store().clone()));
         }
@@ -103,6 +107,141 @@ async fn activate(context: NativeContext, configuration: Value) -> NativeActivat
         },
     }
 }
+struct CachedPluginSkills {
+    revision: u64,
+    skills: Arc<Vec<maka_skills::PluginSkillSource>>,
+}
+
+#[derive(Clone)]
+struct PluginSkillStore {
+    store: Arc<maka_event_log::root_store::RootStore>,
+    deployment: uuid::Uuid,
+    cache: Arc<tokio::sync::Mutex<Option<CachedPluginSkills>>>,
+}
+
+impl PluginSkillStore {
+    fn new(store: Arc<maka_event_log::root_store::RootStore>, deployment: uuid::Uuid) -> Self {
+        Self {
+            store,
+            deployment,
+            cache: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+
+    async fn load(
+        &self,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<Arc<Vec<maka_skills::PluginSkillSource>>, String> {
+        if cancellation.is_cancelled() {
+            return Err("skills_cancelled".into());
+        }
+        let Some(head) = self
+            .store
+            .application_head(self.deployment)
+            .await
+            .map_err(|_| "skills_discovery_unavailable".to_owned())?
+        else {
+            return Ok(Arc::new(Vec::new()));
+        };
+        if let Some(cached) = self.cache.lock().await.as_ref()
+            && cached.revision == head.revision
+        {
+            return Ok(cached.skills.clone());
+        }
+        let Some(loaded) = self
+            .store
+            .load_application_at(&head)
+            .await
+            .map_err(|_| "skills_discovery_unavailable".to_owned())?
+        else {
+            return Ok(Arc::new(Vec::new()));
+        };
+        let skills = tokio::task::spawn_blocking(move || extract_plugin_skills(&loaded))
+            .await
+            .map_err(|_| "skills_discovery_unavailable".to_owned())?;
+        let skills = Arc::new(skills);
+        let mut guard = self.cache.lock().await;
+        if guard
+            .as_ref()
+            .is_none_or(|cached| cached.revision < head.revision)
+        {
+            *guard = Some(CachedPluginSkills {
+                revision: head.revision,
+                skills: skills.clone(),
+            });
+        }
+        Ok(skills)
+    }
+}
+
+fn extract_plugin_skills(
+    loaded: &maka_event_log::applications::LoadedDeployment,
+) -> Vec<maka_skills::PluginSkillSource> {
+    let enabled_packages: BTreeSet<(&str, &str)> = loaded
+        .plan()
+        .instances()
+        .values()
+        .filter(|instance| !instance.disabled)
+        .map(|instance| {
+            (
+                instance.package.id.as_str(),
+                instance.package.revision.as_str(),
+            )
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut skills = Vec::new();
+    for package in loaded.packages() {
+        let manifest = package.manifest();
+        if manifest.skills.is_empty() {
+            continue;
+        }
+        let key = (manifest.id.as_str(), package.digest());
+        if !enabled_packages.contains(&key) || !seen.insert(key) {
+            continue;
+        }
+        let package_label = if manifest.display_name.trim().is_empty() {
+            manifest.id.clone()
+        } else {
+            manifest.display_name.clone()
+        };
+        for dir in &manifest.skills {
+            let Some(skill_id) = dir.rsplit('/').next().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let entry_path = format!("{dir}/SKILL.md");
+            let Some(skill_markdown) = package.file(&entry_path) else {
+                continue;
+            };
+            let prefix = format!("{dir}/");
+            let resources = package
+                .files()
+                .iter()
+                .filter_map(|(path, bytes)| {
+                    let relative = path.strip_prefix(&prefix)?;
+                    if relative == "SKILL.md" {
+                        return None;
+                    }
+                    Some((relative.to_owned(), bytes.clone()))
+                })
+                .collect();
+            skills.push(maka_skills::PluginSkillSource {
+                package_id: manifest.id.clone(),
+                package_label: package_label.clone(),
+                skill_id: skill_id.to_owned(),
+                skill_markdown: skill_markdown.to_vec(),
+                resources,
+            });
+        }
+    }
+    skills.sort_by(|a, b| {
+        a.package_id
+            .cmp(&b.package_id)
+            .then_with(|| a.skill_id.cmp(&b.skill_id))
+    });
+    skills
+}
+
 #[derive(Clone)]
 struct Library {
     bundled: bool,
@@ -114,6 +253,7 @@ struct Library {
     preferences: preferences::Store,
     preferences_writable: bool,
     managed: Option<Arc<management::Managed>>,
+    plugin_packages: Option<PluginSkillStore>,
 }
 impl Library {
     fn open(
@@ -173,9 +313,24 @@ impl Library {
             preferences,
             preferences_writable: configuration.preferences,
             managed: None,
+            plugin_packages: None,
         })
     }
     async fn discover(&self, scope: &Scope) -> Result<maka_skills::DiscoverySnapshot, String> {
+        self.discover_with_plugins(scope)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+    async fn discover_with_plugins(
+        &self,
+        scope: &Scope,
+    ) -> Result<
+        (
+            maka_skills::DiscoverySnapshot,
+            Arc<Vec<maka_skills::PluginSkillSource>>,
+        ),
+        String,
+    > {
         let sources: Vec<_> = self
             .sources
             .iter()
@@ -187,28 +342,52 @@ impl Library {
             maka_skills::scan(&sources, &scope.cancellation).await
         };
         let mut snapshot = snapshot.map_err(|_| "skills_discovery_unavailable".to_owned())?;
+        let plugin_skills = match &self.plugin_packages {
+            Some(store) => store.load(&scope.cancellation).await?,
+            None => Arc::new(Vec::new()),
+        };
         let root = self.private.clone();
-        let precedence = sources.len() + usize::from(self.bundled);
-        tokio::task::spawn_blocking(move || {
-            snapshot.include_shared_skills(&root, precedence)?;
-            Ok(snapshot)
+        let plugin_precedence = sources.len() + usize::from(self.bundled);
+        let shared_precedence = plugin_precedence + usize::from(!plugin_skills.is_empty());
+        let plugin_for_scan = plugin_skills.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            if !plugin_for_scan.is_empty() {
+                snapshot
+                    .include_plugin_skills(&plugin_for_scan, plugin_precedence)
+                    .map_err(|_| "skills_discovery_unavailable".to_owned())?;
+            }
+            snapshot.include_shared_skills(&root, shared_precedence)?;
+            Ok::<_, String>(snapshot)
         })
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())??;
+        Ok((snapshot, plugin_skills))
     }
     async fn snapshot(&self, scope: &Scope) -> Result<Snapshot, String> {
-        let discovery = self.discover(scope).await?;
+        let (discovery, plugin_skills) = self.discover_with_plugins(scope).await?;
         let installations = match &self.managed {
             Some(managed) => managed.registrations.list().await?,
             None => BTreeMap::new(),
         };
         let preferences = self.preferences.read(scope).await?;
+        let plugin_labels: BTreeMap<String, &str> = plugin_skills
+            .iter()
+            .map(|skill| {
+                (
+                    format!("plugin:{}:{}", skill.package_id, skill.skill_id),
+                    skill.package_label.as_str(),
+                )
+            })
+            .collect();
         let label = |reference: &str| {
             if reference.starts_with("bundled:") {
                 return "Built-in";
             }
             if reference.starts_with("shared:") {
                 return "Maka Server";
+            }
+            if let Some(plugin_label) = plugin_labels.get(reference) {
+                return *plugin_label;
             }
             self.sources
                 .iter()
@@ -600,5 +779,206 @@ impl NativeOwner for Library {
         // All reads retain their original call's resource group. No independent
         // background scan, process, watcher or mutable catalog is owned here.
         Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+mod plugin_skills_tests {
+    use super::*;
+    use maka_event_log::{
+        ROOT_MIGRATIONS,
+        root::{RootNamespaces, RootOwner, private_directory},
+        root_store::RootStore,
+    };
+    use maka_packages::Package;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn active_plugin_skills_appear_in_snapshot_and_vanish_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("root");
+        private_directory(&root_dir).unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &root_dir,
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(
+            RootStore::open(root.clone(), ROOT_MIGRATIONS)
+                .await
+                .unwrap(),
+        );
+
+        let pkg = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "community.open-artifacts",
+                    "displayName": "Open Artifacts",
+                    "description": "Artifacts plugin",
+                    "skills": ["skills/open-artifacts"],
+                    "application": {
+                        "host": {
+                            "implementation": { "kind": "native", "implementation": "example.host" },
+                            "configuration": { "type": "object" }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            (
+                "skills/open-artifacts/SKILL.md".into(),
+                b"---
+name: open-artifacts
+description: Author interactive artifacts
+---
+Call CreateArtifact."
+                    .to_vec(),
+            ),
+            (
+                "skills/open-artifacts/references/api.md".into(),
+                b"CreateArtifact accepts html and title.".to_vec(),
+            ),
+        ]))
+        .unwrap();
+
+        let deployment = Uuid::new_v4();
+        let instance_key = Uuid::new_v4();
+        let commit_state = |store: &Arc<RootStore>, expected: u64, disabled: bool| {
+            let pkg = pkg.clone();
+            let store = store.clone();
+            async move {
+                store
+                    .commit_application(
+                        deployment,
+                        expected,
+                        serde_json::from_value(json!({
+                            "instances": {
+                                "artifacts": {
+                                    "key": instance_key,
+                                    "package": { "source": "pinned", "package": pkg.application_ref() },
+                                    "usePackage": "host",
+                                    "disabled": disabled
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                        vec![],
+                        vec![pkg],
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let rev1 = commit_state(&store, 0, false).await;
+        assert_eq!(rev1.revision, 1);
+
+        let managed = root.canonical_path().to_owned();
+        let preferences = preferences::Store::new(store.clone(), "skills:test:".into());
+        let mut library = Library::open(
+            Configuration {
+                bundled: false,
+                home: None,
+                sources: vec![],
+                project_roots: vec![],
+                preferences: true,
+                manage: false,
+            },
+            managed,
+            preferences,
+        )
+        .unwrap();
+        library.plugin_packages = Some(PluginSkillStore::new(store.clone(), deployment));
+
+        let issuer = maka_capabilities::call::Issuer::default();
+        let scope = issuer
+            .issue(
+                maka_capabilities::call::Identity::Native,
+                CancellationToken::new(),
+            )
+            .unwrap();
+
+        // 1. Enabled plugin contributes its skill and bundled resources.
+        let snap1 = library.snapshot(&scope).await.unwrap();
+        let (entry, _, body) = snap1
+            .entries
+            .iter()
+            .find(|(e, _, _)| e.reference == "plugin:community.open-artifacts:open-artifacts")
+            .expect("plugin skill must be discovered when plugin is enabled");
+        assert_eq!(entry.source, "Open Artifacts");
+        assert_eq!(entry.name, "open-artifacts");
+        assert!(!entry.bundled);
+        assert!(entry.location.is_none());
+        assert!(body.contains("Call CreateArtifact."));
+
+        let snap1_rev = snap1.revision.clone();
+        let doc = snap1
+            .read(Read {
+                workspace: None,
+                revision: snap1_rev,
+                reference: "plugin:community.open-artifacts:open-artifacts".into(),
+                offset: 0,
+            })
+            .unwrap();
+        let Document::Page {
+            writable,
+            preferences_writable,
+            ..
+        } = doc
+        else {
+            panic!("expected Document::Page");
+        };
+        assert!(!writable, "plugin skill must not be editable on disk");
+        assert!(preferences_writable);
+
+        let disc1 = library.discover(&scope).await.unwrap();
+        let skill = disc1
+            .inventory
+            .iter()
+            .find(|s| s.location.reference == "plugin:community.open-artifacts:open-artifacts")
+            .unwrap();
+        let (_, page) = skill
+            .resources
+            .page(
+                &skill.location.reference,
+                &maka_agent_facts::read::ReadInput {
+                    path: "references/api.md".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .unwrap();
+        assert!(page.content.contains("CreateArtifact accepts html"));
+
+        // 2. Disabling the plugin invalidates the revision cache and removes the skill.
+        let rev2 = commit_state(&store, 1, true).await;
+        assert_eq!(rev2.revision, 2);
+        let snap2 = library.snapshot(&scope).await.unwrap();
+        assert!(
+            !snap2
+                .entries
+                .iter()
+                .any(|(e, _, _)| e.reference == "plugin:community.open-artifacts:open-artifacts")
+        );
+
+        // 3. Re-enabling restores the skill immediately.
+        let rev3 = commit_state(&store, 2, false).await;
+        assert_eq!(rev3.revision, 3);
+        let snap3 = library.snapshot(&scope).await.unwrap();
+        assert!(
+            snap3
+                .entries
+                .iter()
+                .any(|(e, _, _)| e.reference == "plugin:community.open-artifacts:open-artifacts")
+        );
     }
 }

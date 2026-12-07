@@ -271,7 +271,61 @@ impl Scan {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PluginSkillSource {
+    pub package_id: String,
+    pub package_label: String,
+    pub skill_id: String,
+    pub skill_markdown: Vec<u8>,
+    pub resources: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
 impl DiscoverySnapshot {
+    /// Include immutable skills declared by active, enabled plugin packages.
+    /// Paths are purely logical; no host filesystem capability is created.
+    pub fn include_plugin_skills(
+        &mut self,
+        skills: &[PluginSkillSource],
+        precedence: usize,
+    ) -> Result<(), ScanError> {
+        for skill in skills {
+            let root = PathBuf::from("plugin").join(&skill.package_id);
+            let location = SkillLocation {
+                reference: format!("plugin:{}:{}", skill.package_id, skill.skill_id),
+                id: skill.skill_id.clone(),
+                path: root.join(&skill.skill_id),
+                discovery_root: root,
+                scope: SkillScope::Custom,
+                source: SkillSource::Maka,
+                precedence,
+            };
+            let content_sha256 = maka_agent_facts::artifact::content_digest(&skill.skill_markdown);
+            match crate::parse(&String::from_utf8_lossy(&skill.skill_markdown)) {
+                Ok(document) => {
+                    let resources = crate::Resources::from_package_files(
+                        skill.resources.iter().map(|(k, v)| (k.clone(), v.clone())),
+                    )?;
+                    self.inventory.push(DiscoveredSkill {
+                        location,
+                        document,
+                        content_sha256,
+                        shadowed_by: None,
+                        resources,
+                    });
+                }
+                Err(document) => {
+                    self.rejected.push(RejectedSkill {
+                        location,
+                        document: *document,
+                        content_sha256,
+                    });
+                }
+            }
+        }
+        self.resolve_precedence();
+        Ok(())
+    }
+
     fn diagnostic(
         &mut self,
         source: &Source,
@@ -294,5 +348,143 @@ pub(crate) fn check_cancelled(token: &CancellationToken) -> Result<(), ScanError
         Err(ScanError::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod plugin_skill_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn plugin_skills_load_resources_reject_invalid_and_never_shadow_higher_precedence() {
+        let mut snapshot = DiscoverySnapshot::default();
+        let existing_md = "---
+name: shared-name
+description: user skill
+---
+User instructions";
+        snapshot.inventory.push(DiscoveredSkill {
+            location: SkillLocation {
+                reference: "user:maka:shared-name".into(),
+                id: "shared-name".into(),
+                path: PathBuf::from("/tmp/user/shared-name"),
+                discovery_root: PathBuf::from("/tmp/user"),
+                scope: SkillScope::User,
+                source: SkillSource::Maka,
+                precedence: 0,
+            },
+            document: crate::parse(existing_md).unwrap(),
+            content_sha256: maka_agent_facts::artifact::content_digest(existing_md.as_bytes()),
+            shadowed_by: None,
+            resources: Default::default(),
+        });
+
+        let plugin_skills = vec![
+            PluginSkillSource {
+                package_id: "community.open-artifacts".into(),
+                package_label: "Open Artifacts".into(),
+                skill_id: "artifacts-guide".into(),
+                skill_markdown: b"---
+name: artifacts-guide
+description: Artifact authoring
+---
+Use CreateArtifact."
+                    .to_vec(),
+                resources: BTreeMap::from([
+                    (
+                        "references/guide.md".into(),
+                        b"Line 1
+Line 2"
+                            .to_vec(),
+                    ),
+                    (".hidden/secret.txt".into(), b"hidden".to_vec()),
+                    ("binary.bin".into(), vec![0xff, 0xfe]),
+                ]),
+            },
+            PluginSkillSource {
+                package_id: "community.open-artifacts".into(),
+                package_label: "Open Artifacts".into(),
+                skill_id: "shared-name".into(),
+                skill_markdown: b"---
+name: shared-name
+description: plugin attempt
+---
+Plugin instructions"
+                    .to_vec(),
+                resources: BTreeMap::new(),
+            },
+            PluginSkillSource {
+                package_id: "community.open-artifacts".into(),
+                package_label: "Open Artifacts".into(),
+                skill_id: "broken-skill".into(),
+                skill_markdown: b"no frontmatter".to_vec(),
+                resources: BTreeMap::new(),
+            },
+        ];
+
+        snapshot.include_plugin_skills(&plugin_skills, 1).unwrap();
+        assert_eq!(snapshot.inventory.len(), 3);
+        assert_eq!(snapshot.rejected.len(), 1);
+        assert_eq!(
+            snapshot.rejected[0].location.reference,
+            "plugin:community.open-artifacts:broken-skill"
+        );
+
+        let guide = snapshot
+            .inventory
+            .iter()
+            .find(|s| s.location.reference == "plugin:community.open-artifacts:artifacts-guide")
+            .unwrap();
+        assert!(guide.shadowed_by.is_none());
+        let (path, page) = guide
+            .resources
+            .page(
+                &guide.location.reference,
+                &maka_agent_facts::read::ReadInput {
+                    path: "references/guide.md".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(path, "references/guide.md");
+        assert!(page.content.contains("Line 1"));
+        assert!(
+            guide
+                .resources
+                .page(
+                    &guide.location.reference,
+                    &maka_agent_facts::read::ReadInput {
+                        path: ".hidden/secret.txt".into(),
+                        offset: None,
+                        limit: None,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            guide
+                .resources
+                .page(
+                    &guide.location.reference,
+                    &maka_agent_facts::read::ReadInput {
+                        path: "binary.bin".into(),
+                        offset: None,
+                        limit: None,
+                    },
+                )
+                .is_err()
+        );
+
+        let shadowed = snapshot
+            .inventory
+            .iter()
+            .find(|s| s.location.reference == "plugin:community.open-artifacts:shared-name")
+            .unwrap();
+        assert_eq!(
+            shadowed.shadowed_by.as_deref(),
+            Some("user:maka:shared-name")
+        );
     }
 }

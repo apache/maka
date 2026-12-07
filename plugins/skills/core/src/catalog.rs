@@ -201,6 +201,7 @@ impl DiscoverySnapshot {
     pub(crate) fn resolve_precedence(&mut self) {
         let mut names = HashMap::<String, String>::new();
         for skill in &mut self.inventory {
+            skill.shadowed_by = None;
             let name = skill.document.manifest.name.to_lowercase();
             if let Some(reference) = names.get(&name) {
                 skill.shadowed_by = Some(reference.clone());

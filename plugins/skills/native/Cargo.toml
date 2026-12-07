@@ -34,6 +34,7 @@ maka-config.workspace = true
 maka-network.workspace = true
 maka-process.workspace = true
 maka-fs-tools.workspace = true
+maka-packages.workspace = true
 maka-plugin-core.workspace = true
 maka-host-runtime.workspace = true
 maka-sandbox.workspace = true

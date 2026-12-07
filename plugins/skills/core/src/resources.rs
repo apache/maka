@@ -70,6 +70,28 @@ impl EmbeddedText {
 }
 
 impl Resources {
+    pub(crate) fn from_package_files(
+        files: impl IntoIterator<Item = (String, Vec<u8>)>,
+    ) -> Result<Self, ScanError> {
+        let mut result = Self::default();
+        for (path, bytes) in files {
+            if path == "SKILL.md" || path.split('/').any(|part| part.starts_with('.')) {
+                continue;
+            }
+            if !valid_path(&path) {
+                continue;
+            }
+            let resource = match String::from_utf8(bytes) {
+                Ok(content) => Resource::Text {
+                    hash: maka_agent_facts::artifact::content_digest(content.as_bytes()),
+                    content: content.into(),
+                },
+                Err(_) => Resource::Unavailable(DiscoveryFailure::ReadFailed),
+            };
+            result.files.insert(path, resource);
+        }
+        Ok(result)
+    }
     pub(crate) fn embedded(
         files: &[(&str, Option<&'static EmbeddedText>)],
     ) -> Result<Self, ScanError> {
