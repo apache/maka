@@ -1693,29 +1693,7 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
     // move such a line down to the strut's baseline; a taller span or
     // attachment already reaches at least that far and is left as laid out.
     if let Some(strut_up) = prepared.strut_up {
-        let origins_y: Vec<CGFloat> = lines.iter().map(|l| l.origin.y).collect();
-        let bounds: Vec<(CGFloat, CGFloat, CGFloat)> = lines
-            .iter()
-            .map(|l| {
-                let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
-                // SAFETY: a valid line and out pointers.
-                unsafe {
-                    l.line
-                        .typographic_bounds(&mut ascent, &mut descent, &mut leading)
-                };
-                (ascent, descent, leading)
-            })
-            .collect();
-        let line_tops = fixed_line_tops(
-            height,
-            prepared.line_height,
-            prepared.max_line_height,
-            &origins_y,
-            &bounds,
-        );
-        for ((line, &(ascent, descent, leading)), line_top) in
-            lines.iter_mut().zip(&bounds).zip(line_tops)
-        {
+        let align_line = |line: &mut LaidLine, (ascent, descent, leading), line_top| {
             let unexpanded = ascent + descent + leading < prepared.line_height - 0.01;
             let placed_ascent = placed_line_ascent(
                 ascent,
@@ -1737,6 +1715,42 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
                 // `typographic_bounds` unexpanded; record the placed ascent so
                 // `lines()` and `LineBox::of()` still report a full-height box.
                 line.strut_ascent = Some(placed_ascent);
+            }
+        };
+        if prepared.max_line_height <= prepared.line_height + 1e-4 {
+            for (i, line) in lines.iter_mut().enumerate() {
+                let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+                // SAFETY: a valid line and out pointers.
+                unsafe {
+                    line.line
+                        .typographic_bounds(&mut ascent, &mut descent, &mut leading)
+                };
+                let line_top = height - i as CGFloat * prepared.line_height;
+                align_line(line, (ascent, descent, leading), line_top);
+            }
+        } else {
+            let origins_y: Vec<CGFloat> = lines.iter().map(|l| l.origin.y).collect();
+            let bounds: Vec<(CGFloat, CGFloat, CGFloat)> = lines
+                .iter()
+                .map(|l| {
+                    let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+                    // SAFETY: a valid line and out pointers.
+                    unsafe {
+                        l.line
+                            .typographic_bounds(&mut ascent, &mut descent, &mut leading)
+                    };
+                    (ascent, descent, leading)
+                })
+                .collect();
+            let line_tops = fixed_line_tops(
+                height,
+                prepared.line_height,
+                prepared.max_line_height,
+                &origins_y,
+                &bounds,
+            );
+            for ((line, &b), line_top) in lines.iter_mut().zip(&bounds).zip(line_tops) {
+                align_line(line, b, line_top);
             }
         }
     }

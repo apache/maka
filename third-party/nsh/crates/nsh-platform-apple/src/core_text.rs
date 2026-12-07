@@ -574,18 +574,17 @@ unsafe fn line_slot(source: &CFAttributedString, line: &CTLine) -> (CGFloat, CGF
 }
 
 /// Whether `line_height` equals `font`'s natural rounded integer height
-/// (`round(ascent) + round(descent) + floor(leading)`). When
-/// `MinimumLineHeight` equals a font's natural rounded line height, CoreText
-/// skips expanding `CTLine` typographic bounds to `line_height`, which can
-/// leave a fallback-font last line (such as pure CJK falling back from the
-/// system UI font to PingFang) 1–2 pt shorter than `line_height`.
+/// (`round(ascent) + round(descent)`). When `MinimumLineHeight` equals a
+/// font's natural rounded line height, CoreText skips expanding `CTLine`
+/// typographic bounds to `line_height`, which can leave a fallback-font last
+/// line (such as pure CJK falling back from the system UI font to PingFang)
+/// 1–2 pt shorter than `line_height`.
 pub fn is_near_natural_line_height(font: &CTFont, line_height: CGFloat) -> bool {
     if line_height <= 0.0 || (line_height - line_height.round()).abs() > 1e-4 {
         return false;
     }
     // SAFETY: `font` is a valid CoreText font reference.
-    let natural =
-        unsafe { font.ascent().round() + font.descent().round() + font.leading().floor() };
+    let natural = unsafe { font.ascent().round() + font.descent().round() };
     (line_height - natural).abs() <= 1e-4
 }
 
@@ -1259,6 +1258,21 @@ mod tests {
         assert!(is_near_natural_line_height(&sys28, 33.0));
         assert!(!is_near_natural_line_height(&sys28, 32.0));
         assert!(!is_near_natural_line_height(&sys28, 34.0));
+        // Fonts with leading >= 1pt (e.g. Times New Roman 28pt) still take the
+        // fast path at round(ascent) + round(descent), excluding leading.
+        let times_name = CFString::from_static_str("Times New Roman");
+        // SAFETY: valid font name and positive size.
+        let times28 = unsafe { CTFont::with_name(&times_name, 28.0, std::ptr::null()) };
+        // SAFETY: valid font reference.
+        let (ta, td, tl) = unsafe { (times28.ascent(), times28.descent(), times28.leading()) };
+        let times_natural = ta.round() + td.round();
+        assert!(is_near_natural_line_height(&times28, times_natural));
+        if tl >= 1.0 {
+            assert!(!is_near_natural_line_height(
+                &times28,
+                times_natural + tl.floor(),
+            ));
+        }
 
         let make_attr = |content: &str, font: &CTFont, min_lh: CGFloat, max_lh: CGFloat| {
             let attr =
