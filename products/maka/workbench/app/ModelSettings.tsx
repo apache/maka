@@ -101,7 +101,6 @@ const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> 
   storage: 'folder',
   'remote-access': 'inspector',
   plugins: 'app',
-  marketplace: 'archive',
   'system-permissions': 'shield',
   [quickToolsSettings]: 'command',
 };
@@ -171,7 +170,7 @@ export function ModelSettings(props: {
     if (current?.leave) current.leave(next);
     else next();
   };
-  const choose = (request: { from: string | null; to: string }) => {
+  const choose = (request: { from: string | null; to: string; revealId?: string | null }) => {
     const valid = () =>
       alive &&
       !busy() &&
@@ -186,7 +185,11 @@ export function ModelSettings(props: {
         operations.notice.set('');
       }
       anchor.set(null);
-      pending.set(null);
+      pending.set(
+        request.revealId
+          ? { page: target.key, id: request.revealId, title: '', group: '', keywords: [] }
+          : null,
+      );
       props.route.set({ instance: target.instance.instance, id: target.id });
     });
   };
@@ -361,23 +364,32 @@ export function ModelSettings(props: {
       const targetRoute =
         requestedPage === 'external-agents'
           ? props.defaultRoute
-          : { instance: props.context.instance, id: requestedPage };
+          : requestedPage === 'marketplace'
+            ? { instance: props.context.instance, id: 'plugins' }
+            : { instance: props.context.instance, id: requestedPage };
       const target =
         pages().find((item) => matches(item, targetRoute)) ??
         pages().find((item) => item.id === requestedPage);
       if (!target) return;
+      const revealId =
+        requestedPage === 'marketplace'
+          ? 'marketplace'
+          : requestedPage === 'plugins'
+            ? 'installed'
+            : null;
       const from = contributed()?.key ?? null;
       if (from === target.key) {
         const current = page();
-        if (current?.nested() && current.returnToRoot) {
+        if (current?.nested() || revealId !== null) {
           leave(() => {
             if (!alive || busy() || (contributed()?.key ?? null) !== target.key) return;
-            current.returnToRoot?.();
+            if (current?.nested()) current.returnToRoot?.();
+            if (revealId !== null) page()?.revealTarget?.(revealId);
           });
         }
         return;
       }
-      choose({ from, to: target.key });
+      choose({ from, to: target.key, revealId });
     });
   });
   const closeNow = () => {

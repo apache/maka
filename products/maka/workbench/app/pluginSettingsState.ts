@@ -77,6 +77,9 @@ const initialValue = (field: SettingField): SettingValue =>
         ? { kind: 'null' }
         : { kind: 'text', text: '' });
 
+export type PluginSettingsTab = 'installed' | 'marketplace';
+export type CommunityPluginCategory = 'all' | 'quick' | 'other';
+
 // This is a read projection and an unsaved field, never another deployment
 // manager. The original Host source and Settings journal own every change.
 export type PluginSettingsSnapshot = {
@@ -87,6 +90,8 @@ export type PluginSettingsSnapshot = {
   query: string;
   interfaceQuery: string;
   communityQuery?: string;
+  tab?: PluginSettingsTab;
+  communityCategory?: CommunityPluginCategory;
 };
 export function createPluginSettings(
   host: Host,
@@ -101,9 +106,11 @@ export function createPluginSettings(
   const fields = signal<Fields | null>(restored?.fields ?? null);
   const editor = signal<Editor | null>(restored?.editor ?? null);
   const query = signal(restored?.query ?? '');
+  const tab = signal<PluginSettingsTab>(restored?.tab ?? 'installed');
   const installingCommunity = signal<string | null>(null);
   const installedCommunityIds = signal<Record<string, string>>({});
   const communityQuery = signal(restored?.communityQuery ?? '');
+  const communityCategory = signal<CommunityPluginCategory>(restored?.communityCategory ?? 'all');
   const loading = signal(false);
   const view = signal(0);
   const enabled = signal(false);
@@ -268,7 +275,12 @@ export function createPluginSettings(
   });
   return {
     rootUi,
+    tab,
+    setTab(next: PluginSettingsTab) {
+      tab.set(next);
+    },
     communityQuery,
+    communityCategory,
     snapshot(): PluginSettingsSnapshot {
       return {
         inventory: inventory(),
@@ -278,6 +290,8 @@ export function createPluginSettings(
         query: query(),
         interfaceQuery: rootUi.query(),
         communityQuery: communityQuery(),
+        tab: tab(),
+        communityCategory: communityCategory(),
       };
     },
     inventory,
@@ -291,11 +305,7 @@ export function createPluginSettings(
     action,
     navigation: () => JSON.stringify(action()),
     title: () =>
-      editor()
-        ? tr('Plugin setting')
-        : selected()
-          ? pluginTitle(selected()!)
-          : tr('Installed plugins'),
+      editor() ? tr('Plugin setting') : selected() ? pluginTitle(selected()!) : tr('Plugins'),
     installingCommunity,
     communityInstance(repo: string, packageId?: string | null) {
       const resolvedId = packageId || installedCommunityIds()[repo];
