@@ -48,6 +48,7 @@ import { WebSearchSettings } from '../../../products/maka/workbench/app/WebSearc
 import { createWebSearchSettings } from '../../../products/maka/workbench/app/webSearchSettingsState';
 import { PluginSettings } from '../../../products/maka/workbench/app/PluginSettings';
 import { SkillSettings } from '../../../products/maka/workbench/app/SkillSettings';
+import { createDecisionModelSettings } from '../../../products/maka/workbench/app/decisionModelSettingsState';
 import { createExternalAgentSettings } from '../../../products/maka/workbench/app/externalAgentSettingsState';
 import { McpSettings } from '../../../products/maka/workbench/app/McpSettings';
 import { createSkillSettings } from '../../../products/maka/workbench/app/skillSettingsState';
@@ -202,23 +203,33 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         connections.reset();
     },
   );
+  const decisionModel = createDecisionModelSettings(host, operations, active('connections'));
   const modelsOwner: PageOwner = {
     activate() {
       connections.activate();
       externalAgents.activate();
+      decisionModel.activate();
     },
     deactivate() {
       connections.deactivate();
       externalAgents.deactivate();
+      decisionModel.deactivate();
     },
-    navigation: () => JSON.stringify([connections.navigation(), externalAgents.navigation()]),
+    navigation: () =>
+      JSON.stringify([
+        connections.navigation(),
+        externalAgents.navigation(),
+        decisionModel.navigation(),
+      ]),
     back() {
+      if (decisionModel.editing()) return decisionModel.back();
       if (externalAgents.confirmation()) return externalAgents.back();
       return connections.back();
     },
     refresh() {
       connections.refresh();
       externalAgents.refresh();
+      decisionModel.refresh();
     },
   };
   const configurationWorkspace = createConfigurationWorkspace(operations);
@@ -286,6 +297,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       )
         await roles.recovered(value);
       else if (original.endpoint === 'web') await webSearch.load();
+      else if (original.endpoint === 'decisions_api') await decisionModel.load();
       else if (original.endpoint === 'skills') skills.recovered();
       else if (
         original.endpoint === 'agent' &&
@@ -300,8 +312,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           plugins.reset();
           externalAgents.reset();
         }
-      } else if (original.method === 'updateAssistantPreferences') general.reset();
-      else if (original.method === 'updateNetwork') network.reset();
+      } else if (original.method === 'updateAssistantPreferences') {
+        general.reset();
+        await decisionModel.loadPreferences();
+      } else if (original.method === 'updateNetwork') network.reset();
       else if (original.method === 'storageCleanup') storage.reload();
       else {
         connections.reset();
@@ -359,6 +373,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               if (input.page) {
                 if (input.page === 'external-agents') {
                   route.set(defaultRoute);
+                  decisionModel.close();
                   if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
                   connections.leave(() => {
                     connections.connectionQuery.set('');
@@ -371,7 +386,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               } else if (restoreOpen) restoreOpen = false;
               else {
                 route.set(defaultRoute);
-                if (input.model) connections.openModel(input.model);
+                if (input.model) {
+                  decisionModel.close();
+                  connections.openModel(input.model);
+                }
               }
             });
           });
@@ -545,6 +563,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 </If>
               ),
               title: () => {
+                if (decisionModel.editing()) return tr('Decision model');
                 const editor = connections.editor();
                 const model = connections.model();
                 switch (connections.page()) {
@@ -569,28 +588,38 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 }
               },
               action: () =>
-                connections.page() === 'connections'
+                !decisionModel.editing() && connections.page() === 'connections'
                   ? {
                       label: tr('Add connection'),
                       run: connections.newConnection,
                       disabled: connections.loading() || connections.openingProvider() !== null,
                     }
                   : null,
-              nested: () => connections.page() !== 'connections',
+              nested: () => decisionModel.editing() || connections.page() !== 'connections',
               navigation: modelsOwner.navigation,
               back: modelsOwner.back,
               revealTarget: (id) => (id === 'external-agents' && openExt.set(true), id),
-              returnToRoot: () => (openExt.set(false), connections.reset()),
+              returnToRoot: () => {
+                openExt.set(false);
+                decisionModel.close();
+                connections.reset();
+              },
               leave: (next) => {
                 openExt.set(false);
                 if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
-                connections.leave(next);
+                decisionModel.leave(() => connections.leave(next));
               },
               backLabel: () => tr('Back from connection settings'),
               busy: operations.navigationBusy,
               ownsError: () => connections.page() === 'providers' || !!connections.confirmation(),
             },
-            () => <ConnectionSettings owner={connections} externalAgents={externalAgents} />,
+            () => (
+              <ConnectionSettings
+                owner={connections}
+                externalAgents={externalAgents}
+                decisionModel={decisionModel}
+              />
+            ),
           );
         },
       },

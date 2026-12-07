@@ -6485,6 +6485,7 @@ export interface ServiceMethods {
         memory: SettingsAssistantPreferencesOutput_MemoryPolicy;
         defaultSandboxMode: SettingsAssistantPreferencesOutput_Mode;
         shell: SettingsAssistantPreferencesOutput_ShellPolicy;
+        decisions: SettingsAssistantPreferencesOutput_DecisionPolicy;
       };
     };
     catalogModels: {
@@ -7731,6 +7732,33 @@ export interface ServiceMethods {
       mode: 'query';
       input: {};
       output: Runtime.WebSnapshot;
+    };
+  };
+  workspaceDecisionsApi: {
+    credential: {
+      mode: 'mutation';
+      input: Runtime.DecisionsApiCredential;
+      output: Runtime.DecisionsApiUpdate;
+    };
+    evaluate: {
+      mode: 'mutation';
+      input: Runtime.DecisionsEvaluation;
+      output: Runtime.DecisionsApiResult;
+    };
+    save: {
+      mode: 'mutation';
+      input: Runtime.DecisionsApiSet;
+      output: Runtime.DecisionsApiUpdate;
+    };
+    snapshot: {
+      mode: 'query';
+      input: {};
+      output: Runtime.DecisionsSnapshot;
+    };
+    status: {
+      mode: 'query';
+      input: {};
+      output: Runtime.DecisionsApiStatus;
     };
   };
 }
@@ -9966,6 +9994,10 @@ export interface SettingsAssistantPreferencesOutput_ShellPolicy {
   preference: SettingsAssistantPreferencesOutput_ShellPreference;
   executable: string;
   titles: boolean;
+}
+export interface SettingsAssistantPreferencesOutput_DecisionPolicy {
+  recommendTools: boolean;
+  recommendSkills: boolean;
 }
 export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
   reference: SettingsCatalogModelsOutput_CatalogModelReference;

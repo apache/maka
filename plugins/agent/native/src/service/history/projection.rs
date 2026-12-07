@@ -112,6 +112,7 @@ fn base(
             citation_anchor: None,
             has_references: false,
             quotes: Vec::new(),
+            recommendations: None,
             final_output: false,
             reply_info: None,
             final_answer: false,
@@ -300,6 +301,21 @@ fn user(
     row.chunk.message_id = message_id;
     row.chunk.origin = origin;
     row.chunk.quotes = quotes(content.quotes.as_deref().unwrap_or_default());
+    row.chunk.recommendations = content
+        .turn_recommendations
+        .as_ref()
+        .filter(|rec| !rec.is_empty())
+        .map(|rec| wire::HistoryTurnRecommendations {
+            tools: rec.tools.iter().map(|tool| tool.name.clone()).collect(),
+            skills: rec
+                .skills
+                .iter()
+                .map(|skill| wire::HistoryRecommendedSkill {
+                    reference: skill.reference.clone(),
+                    name: skill.name.clone(),
+                })
+                .collect(),
+        });
     let has_references = content
         .quotes
         .as_ref()

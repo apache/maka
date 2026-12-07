@@ -264,3 +264,63 @@ async fn automatic_memory_authority_orders_independent_connections_and_survives_
     assert!(current.enabled);
     assert_eq!(epoch, current.epoch);
 }
+
+#[tokio::test]
+async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+
+    let initial = store.runtime_policy().await.unwrap();
+    assert_eq!(
+        initial.policy.decisions,
+        DecisionPolicy {
+            recommend_tools: true,
+            recommend_skills: true,
+        }
+    );
+
+    let updated = DecisionPolicy {
+        recommend_tools: false,
+        recommend_skills: true,
+    };
+    assert!(matches!(
+        store.set_decisions(99, updated).await.unwrap(),
+        RuntimePolicyMutationResult::RevisionConflict {
+            expected_revision: 99,
+            actual_revision: 0,
+        }
+    ));
+    assert_eq!(
+        store.set_decisions(0, updated).await.unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 1 }
+    );
+    store.close().await.unwrap();
+
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        reopened.runtime_policy().await.unwrap().policy.decisions,
+        updated
+    );
+    reopened.close().await.unwrap();
+
+    // Simulate a pre-0009 database lacking $.policy.decisions and migration 9.
+    let db = database(&owner);
+    db.execute(
+        "UPDATE runtime_policy SET document = json_remove(document, '$.policy.decisions') WHERE singleton = 1",
+        [],
+    )
+    .unwrap();
+    db.execute("DELETE FROM _sqlx_migrations WHERE version = 9", [])
+        .unwrap();
+    drop(db);
+
+    let migrated = ConfigurationStore::for_root(owner).await.unwrap();
+    assert_eq!(
+        migrated.runtime_policy().await.unwrap().policy.decisions,
+        DecisionPolicy {
+            recommend_tools: true,
+            recommend_skills: true,
+        }
+    );
+}

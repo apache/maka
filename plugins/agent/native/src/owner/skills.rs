@@ -43,6 +43,7 @@ pub(super) enum Input {
     Ready {
         message: Box<MessageInput>,
         required_tools: BTreeSet<String>,
+        available_skills: Option<AvailableSkillInventory>,
     },
     Rejected {
         reason: SendRejection,
@@ -281,6 +282,7 @@ impl Owner {
         workspace: Option<crate::contract::Workspace>,
         parent: &Scope,
         tools: Vec<String>,
+        include_available_skills: bool,
     ) -> Result<Input, String> {
         if parent.cancellation.is_cancelled() {
             return Err("agent_skill_call_cancelled".into());
@@ -302,28 +304,31 @@ impl Owner {
                 maka_skills::PreparedInvocation::Passthrough => Ok(Input::Ready {
                     message: Box::new(message),
                     required_tools: Default::default(),
+                    available_skills: None,
                 }),
                 maka_skills::PreparedInvocation::Ready { .. } => {
                     Err("agent_skill_preparation_invalid".into())
                 }
             };
         };
+        let load_tool = library
+            .load
+            .as_ref()
+            .filter(|name| tools.contains(name))
+            .cloned();
         let input = serde_json::to_value(SkillToolRequest {
             workspace,
             tools: tools.clone(),
             input: Prepare {
                 language,
                 message: message.text.clone(),
-                load_tool: library
-                    .load
-                    .as_ref()
-                    .filter(|name| tools.contains(name))
-                    .cloned(),
+                load_tool: load_tool.clone(),
                 search_tool: library
                     .search
                     .as_ref()
                     .filter(|name| tools.contains(name))
                     .cloned(),
+                include_available_skills,
             },
         })
         .map_err(|_| "agent_skill_preparation_invalid")?;
@@ -370,12 +375,13 @@ impl Owner {
                 .map_err(|_| "agent_skill_preparation_invalid")?,
             Err(_) => return reject(SendRejection::SkillsUnavailable, None),
         };
-        let (text, record, required_tools) = match result {
+        let (text, record, required_tools, available_skills) = match result {
             Preparation::Ready {
                 text,
                 record,
                 required_tools,
-            } => (text, record, required_tools),
+                available_skills,
+            } => (text, record, required_tools, available_skills),
             Preparation::Blocked { invocation } => {
                 return reject(SendRejection::SkillsUnavailable, Some(invocation));
             }
@@ -389,6 +395,7 @@ impl Owner {
         {
             return Err("agent_skill_preparation_invalid".into());
         }
+        let revision = record.revision.clone();
         if let Some(text) = text {
             message.display_text = Some(message.text.clone());
             let references =
@@ -407,12 +414,67 @@ impl Owner {
         });
         maka_agent_facts::input::validate_receipts(&message.preparation)
             .map_err(|_| "agent_skill_preparation_invalid")?;
+        let available_skills =
+            load_tool
+                .filter(|_| !available_skills.is_empty())
+                .map(|load_tool| AvailableSkillInventory {
+                    revision,
+                    load_tool,
+                    skills: available_skills
+                        .into_iter()
+                        .map(|entry| AvailableSkill {
+                            reference: entry.reference,
+                            name: entry.name,
+                            description: entry.description,
+                            scope: serde_json::to_value(&entry.scope)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .unwrap_or_else(|| format!("{:?}", entry.scope)),
+                            source: serde_json::to_value(&entry.source)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .unwrap_or_else(|| format!("{:?}", entry.source)),
+                        })
+                        .collect(),
+                });
         Ok(Input::Ready {
             message: Box::new(message),
             required_tools,
+            available_skills,
         })
     }
 }
+pub(super) struct AvailableSkill {
+    pub reference: String,
+    pub name: String,
+    pub description: String,
+    pub scope: String,
+    pub source: String,
+}
+
+pub(super) struct AvailableSkillInventory {
+    pub revision: String,
+    pub load_tool: String,
+    pub skills: Vec<AvailableSkill>,
+}
+
+pub(super) fn invoked_skill_references(message: &MessageInput) -> BTreeSet<String> {
+    let mut invoked = BTreeSet::new();
+    for receipt in &message.preparation {
+        if receipt.source.name != SOURCE {
+            continue;
+        }
+        if let Ok(record) = serde_json::from_value::<PreparationRecord>(receipt.receipt.clone()) {
+            for entry in record.invocation.receipts {
+                if let maka_skills::SkillInvocationReceipt::Loaded(loaded) = entry {
+                    invoked.insert(loaded.skill_ref);
+                }
+            }
+        }
+    }
+    invoked
+}
+
 pub(super) fn has_receipt(message: &MessageInput) -> bool {
     message
         .preparation

@@ -35,6 +35,7 @@ mod context;
 mod continuation;
 mod creation;
 mod cross_root;
+mod decisions;
 mod discovery;
 mod execution;
 mod submission;
@@ -300,6 +301,7 @@ pub(crate) struct Owner {
     tool_basis: Arc<Vec<crate::tools::SelectedTool>>,
     editing_tools: Vec<(String, maka_agent_facts::execution::EditingTools)>,
     skills: Option<skills::Library>,
+    decisions: Option<decisions::Client>,
     pub(super) executors: crate::executor::Executors,
     runs: Arc<runs::Registry>,
     workers: TaskTracker,
@@ -530,6 +532,7 @@ impl Owner {
         let configured_locale = LanguagePreference::from_locale(&settings.locale);
         let native_language = maka_agent_facts::language::Language::system();
         let skills = skills::Library::select(&context, &settings, revision.clone())?;
+        let decisions = decisions::Client::select(&context)?;
         let instruction_home = assistant::open_home(settings.assistant.as_ref())?;
         let executors = crate::executor::Executors::capture(
             &context,
@@ -785,6 +788,7 @@ impl Owner {
             tool_basis: Arc::new(tool_basis),
             editing_tools,
             skills,
+            decisions,
             executors,
             runs: Arc::default(),
             titles: title::Registry::default(),

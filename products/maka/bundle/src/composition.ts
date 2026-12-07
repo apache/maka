@@ -182,6 +182,7 @@ const settingsUiImports = [
   'receipts',
   'skills',
   'web',
+  'decisions_api',
 ];
 const workspaceUiImports = ['agent', 'terminal'];
 
@@ -525,6 +526,9 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
         : {}),
       ...(computerMethods.length ? { computer: [local('workspace-computer', 'computer')] } : {}),
       ...(webMethods.length ? { web: [local('workspace-web', 'web')] } : {}),
+      ...(configuration.decisions_api
+        ? { decisions_api: [local('workspace-decisions-api', 'decisions_api')] }
+        : {}),
       ...(skillCalls.length ? { skills: [local('skills', 'skills')] } : {}),
       ...(noteMethods.length ? { notes: [local('notes', 'notes')] } : {}),
       ...(uiMethods.length ? { ui: [local('host-deployment-manager', 'Management')] } : {}),
@@ -632,7 +636,7 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
       decisions_api: expose(
         'gateway',
         'decisions_api',
-        ['snapshot', 'save', 'credential', 'evaluate'],
+        ['snapshot', 'status', 'save', 'credential', 'evaluate'],
         true,
       ),
     });

@@ -20782,6 +20782,18 @@ export const contracts: {
                       $ref: '#/$defs/HistoryQuote',
                     },
                   },
+                  recommendations: {
+                    description:
+                      'Turn-level Decision Model tool/skill recommendations, present only on the first user fragment.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HistoryTurnRecommendations',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   finalOutput: {
                     description:
                       "Part of the successfully completed native Turn's final output at `through`.\nIncludes body text and source citations; never a Thinking field.",
@@ -21089,6 +21101,37 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['text'],
+              },
+              HistoryTurnRecommendations: {
+                type: 'object',
+                properties: {
+                  tools: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/HistoryRecommendedSkill',
+                    },
+                  },
+                },
+                additionalProperties: false,
+              },
+              HistoryRecommendedSkill: {
+                type: 'object',
+                properties: {
+                  reference: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['reference', 'name'],
               },
               QuickReplyInfo: {
                 description:
@@ -31594,6 +31637,18 @@ export const contracts: {
                       $ref: '#/$defs/HistoryQuote',
                     },
                   },
+                  recommendations: {
+                    description:
+                      'Turn-level Decision Model tool/skill recommendations, present only on the first user fragment.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HistoryTurnRecommendations',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   finalOutput: {
                     description:
                       "Part of the successfully completed native Turn's final output at `through`.\nIncludes body text and source citations; never a Thinking field.",
@@ -31901,6 +31956,37 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['text'],
+              },
+              HistoryTurnRecommendations: {
+                type: 'object',
+                properties: {
+                  tools: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/HistoryRecommendedSkill',
+                    },
+                  },
+                },
+                additionalProperties: false,
+              },
+              HistoryRecommendedSkill: {
+                type: 'object',
+                properties: {
+                  reference: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['reference', 'name'],
               },
               QuickReplyInfo: {
                 description:
@@ -75060,6 +75146,10 @@ export const contracts: {
                     type: ['string', 'null'],
                     minLength: 1,
                   },
+                  includeAvailableSkills: {
+                    type: 'boolean',
+                    default: false,
+                  },
                 },
                 required: ['language', 'message'],
               },
@@ -75094,6 +75184,12 @@ export const contracts: {
                     uniqueItems: true,
                     items: {
                       type: 'string',
+                    },
+                  },
+                  availableSkills: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/SkillAvailableSummary',
                     },
                   },
                 },
@@ -75277,6 +75373,28 @@ export const contracts: {
               SkillSource: {
                 type: 'string',
                 enum: ['maka', 'agents', 'custom'],
+              },
+              SkillAvailableSummary: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  reference: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                  },
+                  scope: {
+                    $ref: '#/$defs/SkillScope',
+                  },
+                  source: {
+                    $ref: '#/$defs/SkillSource',
+                  },
+                },
+                required: ['reference', 'name', 'description', 'scope', 'source'],
               },
             },
           },
@@ -81760,6 +81878,9 @@ export const contracts: {
               shell: {
                 $ref: '#/$defs/ShellPolicy',
               },
+              decisions: {
+                $ref: '#/$defs/DecisionPolicy',
+              },
             },
             additionalProperties: false,
             required: [
@@ -81776,6 +81897,7 @@ export const contracts: {
               'memory',
               'defaultSandboxMode',
               'shell',
+              'decisions',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -81868,6 +81990,19 @@ export const contracts: {
               ShellPreference: {
                 type: 'string',
                 enum: ['auto', 'git_bash'],
+              },
+              DecisionPolicy: {
+                type: 'object',
+                properties: {
+                  recommendTools: {
+                    type: 'boolean',
+                  },
+                  recommendSkills: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['recommendTools', 'recommendSkills'],
               },
             },
           },
@@ -87813,6 +87948,20 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'value'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'decisions',
+                      },
+                      value: {
+                        $ref: '#/$defs/DecisionPolicy',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
                 ],
               },
               MessagePredictionSettings: {
@@ -87897,6 +88046,19 @@ export const contracts: {
               ShellPreference: {
                 type: 'string',
                 enum: ['auto', 'git_bash'],
+              },
+              DecisionPolicy: {
+                type: 'object',
+                properties: {
+                  recommendTools: {
+                    type: 'boolean',
+                  },
+                  recommendSkills: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['recommendTools', 'recommendSkills'],
               },
             },
           },
@@ -101317,6 +101479,42 @@ export const contracts: {
                 },
                 required: ['protocol', 'enabled', 'url', 'model', 'timeoutMs'],
               },
+              DecisionsProtocol: {
+                type: 'string',
+                enum: ['jev', 'openai_decisions', 'gemini_decisions'],
+              },
+            },
+          },
+          resources: {},
+        },
+        status: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              available: {
+                type: 'boolean',
+              },
+              protocol: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/DecisionsProtocol',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+            },
+            required: ['available'],
+            title: 'DecisionsApiStatus',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
               DecisionsProtocol: {
                 type: 'string',
                 enum: ['jev', 'openai_decisions', 'gemini_decisions'],

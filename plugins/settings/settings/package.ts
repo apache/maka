@@ -37,6 +37,10 @@ export default localizePackage({
         agent: one(sdk.contracts.agent),
         skills: { contract: sdk.contracts.skillLibrary, cardinality: { kind: 'optional' } },
         web: { contract: sdk.contracts.workspaceWeb, cardinality: { kind: 'optional' } },
+        decisions_api: {
+          contract: sdk.contracts.workspaceDecisionsApi,
+          cardinality: { kind: 'optional' },
+        },
         management: one(sdk.contracts.deploymentManager),
         receipts: one(sdk.contracts.receiptReader),
       },

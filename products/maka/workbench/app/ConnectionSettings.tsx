@@ -20,9 +20,11 @@
 import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
 import { computed, inputAction, signal } from 'nsh';
+import type { DecisionModelSettingsOwner } from './decisionModelSettingsState';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import { settingsModelKey, type ModelSettingsOwner } from './settings';
 import { ConnectionAdvanced, ConnectionForm } from './ConnectionForm';
+import { DecisionModelEditor, DecisionModelSection } from './DecisionModelSettings';
 import { ExternalAgentConfirmation, ExternalAgentSection } from './ExternalAgentSettings';
 import { CatalogProviderRow, ProviderPicker } from './ProviderPicker';
 import { ConnectionModel } from './ConnectionModel';
@@ -48,23 +50,32 @@ import { sameValue } from '../../../../plugins/shared/value';
 export function ConnectionSettings(props: {
   owner: ModelSettingsOwner;
   externalAgents?: ExternalAgentSettingsOwner;
+  decisionModel?: DecisionModelSettingsOwner;
 }) {
   const owner = props.owner;
+  const editingDecision = () => !!props.decisionModel?.editing();
   return (
     <>
-      <If when={owner.page() === 'connections'}>
-        <ConnectionList owner={owner} externalAgents={props.externalAgents} />
+      <If when={editingDecision()}>
+        <DecisionModelEditor owner={props.decisionModel!} />
       </If>
-      <If when={owner.page() === 'providers'}>
+      <If when={!editingDecision() && owner.page() === 'connections'}>
+        <ConnectionList
+          owner={owner}
+          externalAgents={props.externalAgents}
+          decisionModel={props.decisionModel}
+        />
+      </If>
+      <If when={!editingDecision() && owner.page() === 'providers'}>
         <ProviderPicker owner={owner} externalAgents={props.externalAgents} />
       </If>
-      <If when={owner.page() === 'connection' && owner.editor()}>
+      <If when={!editingDecision() && owner.page() === 'connection' && owner.editor()}>
         <ConnectionForm settings={owner} externalAgents={props.externalAgents} />
       </If>
-      <If when={owner.page() === 'advanced' && owner.editor()}>
+      <If when={!editingDecision() && owner.page() === 'advanced' && owner.editor()}>
         <ConnectionAdvanced settings={owner} />
       </If>
-      <If when={owner.page() === 'model' && owner.editor() && owner.model()}>
+      <If when={!editingDecision() && owner.page() === 'model' && owner.editor() && owner.model()}>
         <ConnectionModel settings={owner} />
       </If>
       <If when={props.externalAgents?.confirmation() && !owner.discardTarget()}>
@@ -86,6 +97,7 @@ export function ConnectionSettings(props: {
 function ConnectionList(props: {
   owner: ModelSettingsOwner;
   externalAgents?: ExternalAgentSettingsOwner;
+  decisionModel?: DecisionModelSettingsOwner;
 }) {
   const owner = props.owner;
   const unavailable = () =>
@@ -239,6 +251,9 @@ function ConnectionList(props: {
             </If>
           </SettingsSection>
         </SettingsAnchor>
+      </If>
+      <If when={props.decisionModel && !owner.connectionQuery().trim()}>
+        <DecisionModelSection owner={props.decisionModel!} />
       </If>
       <If when={props.externalAgents}>
         <ExternalAgentSection owner={props.externalAgents!} query={owner.connectionQuery()} />

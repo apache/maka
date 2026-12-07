@@ -117,6 +117,7 @@ export type Row = {
   attachments?: AgentHistoryAttachment[];
   hasReferences?: boolean;
   quotes?: (HistoryQuote | QuoteRef)[];
+  recommendations?: AgentHistoryChunk['recommendations'];
   /** The Host's attribution of a message it generated; absent when the user wrote it. */
   origin?: MessageOrigin;
   turnId?: string;
@@ -328,6 +329,10 @@ export function historyMetadata(
       'offset' in chunk && chunk.offset === 0
         ? (chunk.quotes ?? [])
         : (previous?.quotes ?? chunk.quotes),
+    recommendations:
+      'offset' in chunk && chunk.offset === 0
+        ? (chunk.recommendations ?? undefined)
+        : (previous?.recommendations ?? chunk.recommendations),
     hasReferences:
       'offset' in chunk && chunk.offset === 0
         ? (chunk.hasReferences ?? false)

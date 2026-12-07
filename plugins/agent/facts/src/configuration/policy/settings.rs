@@ -61,6 +61,21 @@ pub struct MemoryPolicy {
     pub enabled: bool,
     pub agent_read_enabled: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "DecisionPolicy")]
+pub struct DecisionPolicy {
+    pub recommend_tools: bool,
+    pub recommend_skills: bool,
+}
+impl Default for DecisionPolicy {
+    fn default() -> Self {
+        Self {
+            recommend_tools: true,
+            recommend_skills: true,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnabledPolicy {

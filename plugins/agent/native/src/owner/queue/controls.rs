@@ -178,8 +178,8 @@ impl Owner {
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
     ) -> Result<NativeMutation<QueueMutationResult>, String> {
-        let admission = self.runs.session(&input.session_id).await;
-        let runs = admission.state().await;
+        let mut admission = Some(self.runs.session(&input.session_id).await);
+        let runs = admission.as_ref().expect("admission").state().await;
         let rejected = |reason| {
             Ok(NativeMutation::Returned(QueueMutationResult::Rejected {
                 reason,
@@ -342,10 +342,10 @@ impl Owner {
                     .map_err(|error| error.to_string())?;
                 let selection: crate::tools::SelectionSnapshot =
                     serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-                let tools = selection
+                let tools: Vec<String> = selection
                     .definitions
-                    .into_iter()
-                    .map(|definition| definition.name)
+                    .iter()
+                    .map(|definition| definition.name.clone())
                     .collect();
                 let configuration = self.session(&input.session_id).await?.configuration;
                 if configuration.workspace.path != entry.request.spec.workspace {
@@ -370,22 +370,92 @@ impl Owner {
                         None
                     }
                 };
-                let (message, required_tools) = match self
+                let frozen_model = match &entry.request.spec.backend {
+                    BackendSpec::Model { descriptor, .. } => self
+                        .durable
+                        .queue()
+                        .content(
+                            input.session_id.clone(),
+                            entry.request.id.clone(),
+                            descriptor.clone(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|bytes| {
+                            crate::model::AcceptedModel::from_backend(
+                                &entry.request.spec.backend,
+                                &bytes,
+                            )
+                            .ok()
+                        }),
+                    _ => None,
+                };
+                // Release the global lifecycle read guard before optional Decisions API I/O.
+                drop(admission.take());
+                let decisions_policy = if frozen_model.is_some() {
+                    self.decisions_enabled_and_ready(parent).await
+                } else {
+                    None
+                };
+                let include_available_skills =
+                    decisions_policy.is_some_and(|policy| policy.recommend_skills);
+                let (mut message, required_tools, available_skills) = match self
                     .prepare_skills(
                         source.unprepared_content.clone(),
                         entry.request.spec.language,
                         Some(configuration.workspace),
                         parent,
                         tools,
+                        include_available_skills,
                     )
                     .await?
                 {
                     skills::Input::Ready {
                         message,
                         required_tools,
-                    } => (*message, required_tools),
+                        available_skills,
+                    } => (*message, required_tools, available_skills),
                     skills::Input::Rejected { .. } => return rejected(QueueRejection::InvalidEdit),
                 };
+                if let (Some(model), Some(decisions_policy)) =
+                    (frozen_model.as_ref(), decisions_policy)
+                {
+                    let deferred_tools = if entry.request.spec.tool_discovery {
+                        self.deferred_tools_from_snapshot(
+                            &selection,
+                            entry.request.spec.mcp_revision.as_deref(),
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    self.prepare_turn_recommendations(
+                        decisions_policy,
+                        decisions::RecommendationContext {
+                            tool_mode: model.tool_mode,
+                            code_language: model.code_language,
+                            tool_discovery: entry.request.spec.tool_discovery,
+                            deferred_tools,
+                            available_skills: available_skills.as_ref(),
+                        },
+                        &mut message,
+                        parent,
+                    )
+                    .await;
+                }
+                let reacquired = self.runs.session(&input.session_id).await;
+                if reacquired.state().await.closing {
+                    return rejected(QueueRejection::Closed);
+                }
+                let latest_queue = self.pending_queue(&input.session_id).await?;
+                if latest_queue.revision != input.expected_revision {
+                    return Ok(NativeMutation::Returned(
+                        QueueMutationResult::RevisionConflict {
+                            expected: input.expected_revision,
+                            actual: latest_queue.revision,
+                        },
+                    ));
+                }
+                admission = Some(reacquired);
                 source.message.content = message;
                 let source_blob = ContentBlob::json(&source).map_err(|error| error.to_string())?;
                 let input_bytes = self
@@ -439,7 +509,7 @@ impl Owner {
                     work_fence: None,
                 },
                 completion: None,
-                order: Some(Arc::new(admission.into_ordered())),
+                order: Some(Arc::new(admission.expect("admission").into_ordered())),
             }),
             None => queue.prepare(input.session_id, command, contents),
         };

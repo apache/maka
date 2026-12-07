@@ -192,6 +192,15 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn set_decisions(
+        &self,
+        expected_revision: u64,
+        value: maka_agent_facts::configuration::policy::DecisionPolicy,
+    ) -> Result<RuntimePolicyMutationResult> {
+        self.update_policy(expected_revision, move |policy| policy.decisions = value)
+            .await
+    }
+
     pub async fn set_shell(
         &self,
         expected_revision: u64,

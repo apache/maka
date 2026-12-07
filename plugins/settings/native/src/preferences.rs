@@ -48,6 +48,7 @@ pub struct Preferences {
     pub memory: maka_agent_facts::configuration::policy::MemoryPolicy,
     pub default_sandbox_mode: SandboxMode,
     pub shell: maka_agent_facts::configuration::policy::ShellPolicy,
+    pub decisions: maka_agent_facts::configuration::policy::DecisionPolicy,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -90,6 +91,9 @@ pub enum Mutation {
     },
     Shell {
         value: maka_agent_facts::configuration::policy::ShellPolicy,
+    },
+    Decisions {
+        value: maka_agent_facts::configuration::policy::DecisionPolicy,
     },
 }
 #[derive(Serialize, JsonSchema)]
@@ -146,6 +150,7 @@ pub(crate) async fn read(
         memory: snapshot.policy.memory,
         default_sandbox_mode: snapshot.policy.chat_defaults.sandbox_mode,
         shell: snapshot.policy.shell,
+        decisions: snapshot.policy.decisions,
     })
 }
 pub(crate) async fn update(
@@ -213,6 +218,7 @@ pub(crate) async fn update(
                 .set_workspace_instructions(input.expected_revision, EnabledPolicy { enabled })
                 .await
         }
+        Mutation::Decisions { value } => store.set_decisions(input.expected_revision, value).await,
     };
     let result = match result {
         Ok(RuntimePolicyMutationResult::Committed { revision }) => Updated::Committed { revision },

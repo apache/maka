@@ -89,7 +89,16 @@ pub enum Update {
     Invalid,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "DecisionsApiStatus")]
+pub struct Status {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<Protocol>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "DecisionsApiResult")]
 pub enum ResultValue {
@@ -120,6 +129,13 @@ pub fn contract() -> Contract {
                         ..method::<Value, Snapshot>(MethodMode::Query)
                     },
                 ),
+                (
+                    "status".into(),
+                    Method {
+                        input: json!({"type":"object","additionalProperties":false}).into(),
+                        ..method::<Value, Status>(MethodMode::Query)
+                    },
+                ),
                 ("save".into(), method::<Set, Update>(MethodMode::Mutation)),
                 (
                     "credential".into(),
@@ -142,6 +158,15 @@ pub fn contract() -> Contract {
             ]),
         },
     }
+}
+
+/// Narrowed consumer contract granting only read-only availability probing and evaluation.
+pub fn evaluate_contract() -> Contract {
+    let mut full = contract();
+    if let Interface::Service { methods } = &mut full.interface {
+        methods.retain(|name, _| matches!(name.as_str(), "status" | "evaluate"));
+    }
+    full
 }
 
 pub const IMPLEMENTATION: &str = "maka.workspace.decisions_api";

@@ -84,6 +84,13 @@ pub(super) fn text(
                 .map_err(RunError::Internal)?,
         );
     }
+    if let Some(recommendations) = &content.turn_recommendations
+        && let Some(rendered) =
+            maka_agent_facts::input::render_turn_recommendations(recommendations)
+    {
+        text.push_str("\n\n");
+        text.push_str(&rendered);
+    }
     Ok(text)
 }
 

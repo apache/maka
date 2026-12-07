@@ -167,6 +167,7 @@ const services = Object.fromEntries(
     'notes',
     'workspaceComputer',
     'workspaceWeb',
+    'workspaceDecisionsApi',
   ].map((service) => [
     service,
     object(
