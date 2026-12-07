@@ -212,7 +212,9 @@ import {
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
 import { BotWorkerPills } from '../../../../products/maka/workbench/app/BotWorkerPills';
 import {
+  hasWorkerReferenceInDraft,
   insertWorkerReferenceDraft,
+  workerReferenceToken,
   type WorkerPillDragState,
 } from '../../../../products/maka/workbench/app/botWorkerStatus';
 import { createScopedCatalog } from '../../../../products/maka/workbench/app/scopedCatalog';
@@ -1748,7 +1750,7 @@ export function createConversationUi(
   const botWorkers = createBotWorkers(
     host,
     () => botSession() ?? null,
-    () => platform.idiom !== 'terminal' || selected() === botSession(),
+    () => platform.idiom !== 'terminal' || (Boolean(botSession()) && selected() === botSession()),
   );
   const activeBotWorkers = computed(() => {
     const botId = botSession();
@@ -1775,8 +1777,25 @@ export function createConversationUi(
     void shell()?.openSession(workerId).catch(report);
   };
   const referenceBotWorker = (worker: ActiveWorker) => {
+    const botId = botSession();
     const owner = handle();
-    if (!owner?.editable()) return;
+    if (!botId || !owner || owner.sessionId !== botId || !owner.editable()) return;
+    if (hasWorkerReferenceInDraft(owner.draft(), worker.id)) {
+      owner.focus();
+      return;
+    }
+    const token = workerReferenceToken(worker);
+    if (editor?.insertReference) {
+      void editor.insertReference(token).then((result) => {
+        if (result === 'applied' || result === 'composing') return;
+        const latest = handle();
+        if (!latest || latest.sessionId !== botSession() || !latest.editable()) return;
+        const { next, inserted } = insertWorkerReferenceDraft(latest.draft(), worker);
+        if (inserted) latest.changeDraft(next);
+        latest.focus();
+      });
+      return;
+    }
     const { next, inserted } = insertWorkerReferenceDraft(owner.draft(), worker);
     if (inserted) owner.changeDraft(next);
     owner.focus();

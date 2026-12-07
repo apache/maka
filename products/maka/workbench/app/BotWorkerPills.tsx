@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, Overlay, platform, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, Overlay, platform, signal, Text, View, windowSize } from 'nsh';
 import { ContextMenu, MenuItem, Tooltip } from 'nsh/base';
 import type { ComposerDropBounds } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { ActiveWorker } from './botTranscriptCore';
@@ -36,9 +36,10 @@ import {
   Button,
   C,
   captionTextStyle,
+  filledActiveStyle,
+  filledHoverStyle,
   floatingStyle,
   fontWeights,
-  layered,
   lineWidth,
   menuDetailTextStyle,
   menuRowHoverStyle,
@@ -87,10 +88,15 @@ export function BotWorkerPills(props: {
   const expanded = signal(false);
   const dragging = signal<WorkerPillDragState | null>(null);
   let suppressedPressId: string | null = null;
+  let suppressedPressTimer: ReturnType<typeof setTimeout> | null = null;
 
   const canReference = () => Boolean(props.reference) && (props.canReference?.() ?? true);
   const canDrag = () =>
     platform.idiom !== 'terminal' && canReference() && Boolean(props.measureDropTarget);
+
+  const visibleWorkers = computed(() =>
+    shownWorkers(props.workers(), expanded(), DEFAULT_VISIBLE_WORKER_PILLS),
+  );
 
   const publishDrag = (next: WorkerPillDragState | null) => {
     dragging.set(next);
@@ -102,7 +108,29 @@ export function BotWorkerPills(props: {
     onDrop: (worker) => props.reference?.(worker),
   });
 
+  const clearSuppressedPressTimer = () => {
+    if (suppressedPressTimer !== null) {
+      clearTimeout(suppressedPressTimer);
+      suppressedPressTimer = null;
+    }
+  };
+
+  const suppressPress = (id: string) => {
+    clearSuppressedPressTimer();
+    suppressedPressId = id;
+  };
+
+  const clearSuppressedPress = (id: string) => {
+    clearSuppressedPressTimer();
+    suppressedPressTimer = setTimeout(() => {
+      suppressedPressTimer = null;
+      if (suppressedPressId === id) suppressedPressId = null;
+    }, 0);
+  };
+
   cleanup(() => {
+    clearSuppressedPressTimer();
+    suppressedPressId = null;
     dragController.cancel();
     props.onDragChange?.(null);
   });
@@ -113,15 +141,23 @@ export function BotWorkerPills(props: {
     }
   });
 
+  // NSH responder-owning views do not emit onResponderTerminate when unmounted mid-drag.
+  effect(() => {
+    const current = dragging();
+    if (!current) return;
+    if (!canDrag() || !visibleWorkers().some((worker) => worker.id === current.worker.id)) {
+      dragController.cancel();
+    }
+  });
+
+  effect(() => {
+    windowSize();
+    if (dragging() !== null) dragController.refresh();
+  });
+
   const hiddenCount = () => Math.max(0, props.workers().length - DEFAULT_VISIBLE_WORKER_PILLS);
   const toggleLabel = () =>
     expanded() ? tr('Collapse tasks') : tr('Show {count} more tasks', { count: hiddenCount() });
-
-  const clearSuppressedPress = (id: string) => {
-    queueMicrotask(() => {
-      if (suppressedPressId === id) suppressedPressId = null;
-    });
-  };
 
   return (
     <If when={props.workers().length > 0}>
@@ -137,11 +173,17 @@ export function BotWorkerPills(props: {
           flexShrink: 0,
         }}
       >
-        <Each
-          of={shownWorkers(props.workers(), expanded(), DEFAULT_VISIBLE_WORKER_PILLS)}
-          key={(worker) => worker.id}
-        >
+        <Each of={visibleWorkers()} key={(worker) => worker.id}>
           {(worker) => {
+            const initialId = worker().id;
+            cleanup(() => {
+              if (dragging()?.worker.id === initialId) dragController.cancel();
+              if (suppressedPressId === initialId) {
+                clearSuppressedPressTimer();
+                suppressedPressId = null;
+              }
+            });
+
             const parsed = () => parseWorkerPillTitle(worker().title);
             const status = () => workerStatus(worker(), tr);
             const label = () => parsed().shortLabel || status();
@@ -193,6 +235,7 @@ export function BotWorkerPills(props: {
                 onPress={() => {
                   const id = worker().id;
                   if (suppressedPressId === id) {
+                    clearSuppressedPressTimer();
                     suppressedPressId = null;
                     return;
                   }
@@ -203,6 +246,9 @@ export function BotWorkerPills(props: {
                     canReference() &&
                     (event.key === '@' || (event.key === 'Enter' && event.shiftKey))
                   ) {
+                    const id = worker().id;
+                    suppressPress(id);
+                    clearSuppressedPress(id);
                     props.reference?.(worker());
                   }
                 }}
@@ -212,12 +258,12 @@ export function BotWorkerPills(props: {
                 onResponderTerminationRequest={() => false}
                 onResponderGrant={(event) => {
                   const current = worker();
-                  suppressedPressId = current.id;
+                  suppressPress(current.id);
                   dragController.start(
                     current,
                     label(),
                     { pageX: event.pageX, pageY: event.pageY },
-                    props.measureDropTarget?.() ?? Promise.resolve(null),
+                    () => props.measureDropTarget?.() ?? Promise.resolve(null),
                   );
                   return true;
                 }}
@@ -251,8 +297,8 @@ export function BotWorkerPills(props: {
                   opacity: isDragging() ? 0.38 : 1,
                   cursor: isDragging() ? 'grabbing' : canDrag() ? 'grab' : 'pointer',
                 }}
-                hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
-                activeStyle={quietActiveStyle()}
+                hoverStyle={filledHoverStyle(C.card)}
+                activeStyle={filledActiveStyle(C.card)}
                 focusStyle={quietFocusStyle()}
               >
                 <View style={{ flexShrink: 0 }}>

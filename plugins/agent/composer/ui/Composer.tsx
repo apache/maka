@@ -54,6 +54,7 @@ import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer
 import type {
   ComposerBackend,
   ComposerDropBounds,
+  ComposerReferenceInsertResult,
   ComposerSession,
   ComposerShelfStatus,
   ComposerViewInput,
@@ -88,6 +89,7 @@ import {
 import { FileDropHint } from '../../../../products/maka/workbench/app/FileDropHint';
 import { DraftQuotes } from './DraftQuotes';
 import { ComposerCompletion, createComposerCompletion } from './ComposerCompletion';
+import { referenceEdit, validSelection } from './composerCompletionSyntax';
 import {
   dictationPreferences,
   supportsDictation,
@@ -992,7 +994,41 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                       <SkillInput
                         ref={(node) => {
                           editor.set(node);
-                          props.attach(node);
+                          const target = owner ?? local;
+                          props.attach({
+                            focus: () => node.focus(),
+                            bindKey: (key, action, options) => node.bindKey(key, action, options),
+                            insertReference: async (
+                              token: string,
+                            ): Promise<ComposerReferenceInsertResult> => {
+                              if (
+                                !target ||
+                                (props.session() ?? pending()) !== target ||
+                                (owner && !owner.editable()) ||
+                                (local && local.sending())
+                              ) {
+                                return 'rejected';
+                              }
+                              if (node.composing() || completion.composing()) return 'composing';
+                              const text = target.draft();
+                              const currentSelection = selection();
+                              if (!validSelection(text, currentSelection)) return 'rejected';
+                              const edit = referenceEdit(text, currentSelection, null, token);
+                              completion.close();
+                              const applied = await node.replaceRange({
+                                ...edit,
+                                expectedText: text,
+                                expectedSelection: currentSelection,
+                              });
+                              if (!applied) {
+                                return node.composing() || completion.composing()
+                                  ? 'composing'
+                                  : 'rejected';
+                              }
+                              node.focus();
+                              return 'applied';
+                            },
+                          });
                           node.bindKey('mod+u', toggleAttachments);
                           completion.attach(owner?.sessionId ?? null, node);
                           predictionEditor.set(owner ? { owner, node } : null);

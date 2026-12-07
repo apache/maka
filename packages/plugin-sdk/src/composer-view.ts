@@ -43,9 +43,12 @@ import type {
 import type { ServiceMethods } from './generated/methods.js';
 import type { UiSubscription } from './workbench.js';
 
+export type ComposerReferenceInsertResult = 'applied' | 'composing' | 'rejected';
+
 export interface ComposerFocusHandle {
   focus(): void;
   bindKey(key: string, action: () => void, options?: { fallback?: boolean }): () => void;
+  insertReference?(token: string): Promise<ComposerReferenceInsertResult>;
 }
 
 export interface ComposerCommand {

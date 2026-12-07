@@ -26,6 +26,11 @@ export const DEFAULT_VISIBLE_WORKER_PILLS = 6;
 const DEFAULT_PILL_LABEL_MAX_CHARS = 24;
 const DROP_HIT_SLOP = 8;
 
+const graphemeSegmenter =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
 export type WorkerPillTitle = {
   readonly shortLabel: string;
   readonly detail: string;
@@ -45,13 +50,38 @@ export type WorkerPillDragState = {
   readonly overComposer: boolean;
 };
 
+function splitGraphemes(text: string): string[] {
+  if (!graphemeSegmenter) return Array.from(text);
+  return Array.from(graphemeSegmenter.segment(text), (part) => part.segment);
+}
+
 function truncatePillLabel(text: string, maxChars: number): string {
-  const chars = Array.from(text);
-  if (chars.length <= maxChars) return text;
-  return `${chars
+  const graphemes = splitGraphemes(text);
+  if (graphemes.length <= maxChars) return text;
+  return `${graphemes
     .slice(0, Math.max(1, maxChars - 1))
     .join('')
     .trimEnd()}…`;
+}
+
+function findTitleSeparator(text: string): number {
+  for (let i = 1; i < text.length; i++) {
+    const ch = text[i];
+    if (ch !== ':' && ch !== '：') continue;
+    const prefix = text.slice(0, i).trim();
+    if (prefix.length === 0) continue;
+    if (ch === '：') return i;
+    if (
+      i + 1 < text.length &&
+      /\s/.test(text[i + 1]) &&
+      !prefix.includes('://') &&
+      !/^\d+$/.test(prefix) &&
+      !/^[A-Za-z]$/.test(prefix)
+    ) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 export function parseWorkerPillTitle(
@@ -60,7 +90,7 @@ export function parseWorkerPillTitle(
 ): WorkerPillTitle {
   const normalized = title.replace(/\s+/g, ' ').trim();
   if (!normalized) return { shortLabel: '', detail: '', hasPrefix: false };
-  const separator = normalized.search(/[:：](?!\/\/)/);
+  const separator = findTitleSeparator(normalized);
   if (separator > 0) {
     const prefix = normalized.slice(0, separator).trim();
     if (prefix.length > 0) {
@@ -155,19 +185,27 @@ export function shownWorkers(
   return expanded ? workers : workers.slice(0, cap);
 }
 
-export function insertWorkerReferenceDraft(
-  draft: string,
-  worker: Pick<ActiveWorker, 'id' | 'title'>,
-): { next: string; inserted: boolean } {
-  if (draft.includes(`](maka://session/${worker.id})`)) {
-    return { next: draft, inserted: false };
-  }
+export function hasWorkerReferenceInDraft(draft: string, workerId: string): boolean {
+  return draft.includes(`](maka://session/${workerId})`);
+}
+
+export function workerReferenceToken(worker: Pick<ActiveWorker, 'id' | 'title'>): string {
   const parsed = parseWorkerPillTitle(worker.title);
-  const token = sessionInvocation({
+  return sessionInvocation({
     id: worker.id,
     title: parsed.shortLabel || worker.title,
     kind: 'agent',
   });
+}
+
+export function insertWorkerReferenceDraft(
+  draft: string,
+  worker: Pick<ActiveWorker, 'id' | 'title'>,
+): { next: string; inserted: boolean } {
+  if (hasWorkerReferenceInDraft(draft, worker.id)) {
+    return { next: draft, inserted: false };
+  }
+  const token = workerReferenceToken(worker);
   const next =
     draft === '' ? `${token} ` : /\s$/.test(draft) ? `${draft}${token} ` : `${draft} ${token} `;
   return { next, inserted: true };
@@ -191,6 +229,7 @@ export function createWorkerPillDragController(callbacks: {
   onDrop(worker: ActiveWorker): void;
 }) {
   let generation = 0;
+  let measureSerial = 0;
   let active: {
     id: number;
     worker: ActiveWorker;
@@ -198,6 +237,7 @@ export function createWorkerPillDragController(callbacks: {
     latestPoint: WorkerDragPoint;
     released: boolean;
     target: ComposerDropBounds | null;
+    measure: () => Promise<ComposerDropBounds | null>;
   } | null = null;
 
   const project = (
@@ -213,14 +253,22 @@ export function createWorkerPillDragController(callbacks: {
     overComposer: target !== null && isPointInComposerDropBounds(point, target),
   });
 
-  const commitIfReady = () => {
-    if (!active || !active.released || !active.target) return;
-    const { worker, latestPoint, target } = active;
-    active = null;
-    callbacks.onState(null);
-    if (isPointInComposerDropBounds(latestPoint, target)) {
-      callbacks.onDrop(worker);
-    }
+  const refreshTarget = () => {
+    if (!active || active.released) return;
+    const { id, measure } = active;
+    const seq = ++measureSerial;
+    void measure()
+      .then((bounds) => {
+        if (!active || active.id !== id || active.released || seq !== measureSerial) return;
+        active.target = bounds;
+        callbacks.onState(project(active.worker, active.shortLabel, active.latestPoint, bounds));
+      })
+      .catch(() => {
+        if (active && active.id === id && !active.released && seq === measureSerial) {
+          active.target = null;
+          callbacks.onState(project(active.worker, active.shortLabel, active.latestPoint, null));
+        }
+      });
   };
 
   return {
@@ -228,32 +276,23 @@ export function createWorkerPillDragController(callbacks: {
       worker: ActiveWorker,
       shortLabel: string,
       point: WorkerDragPoint,
-      measure: Promise<ComposerDropBounds | null>,
+      measure: () => Promise<ComposerDropBounds | null>,
     ) {
       const id = ++generation;
-      active = { id, worker, shortLabel, latestPoint: point, released: false, target: null };
+      active = {
+        id,
+        worker,
+        shortLabel,
+        latestPoint: point,
+        released: false,
+        target: null,
+        measure,
+      };
       callbacks.onState(project(worker, shortLabel, point, null));
-      void measure
-        .then((bounds) => {
-          if (!active || active.id !== id) return;
-          if (!bounds) {
-            active = null;
-            callbacks.onState(null);
-            return;
-          }
-          active.target = bounds;
-          if (active.released) commitIfReady();
-          else
-            callbacks.onState(
-              project(active.worker, active.shortLabel, active.latestPoint, bounds),
-            );
-        })
-        .catch(() => {
-          if (active && active.id === id) {
-            active = null;
-            callbacks.onState(null);
-          }
-        });
+      refreshTarget();
+    },
+    refresh() {
+      refreshTarget();
     },
     move(point: WorkerDragPoint) {
       if (!active || active.released) return;
@@ -261,14 +300,27 @@ export function createWorkerPillDragController(callbacks: {
       callbacks.onState(project(active.worker, active.shortLabel, point, active.target));
     },
     release(point?: WorkerDragPoint) {
-      if (!active) return;
+      if (!active || active.released) return;
       if (point) active.latestPoint = point;
       active.released = true;
-      if (active.target) commitIfReady();
-      else callbacks.onState(null);
+      const { id, worker, latestPoint, target: cachedTarget, measure } = active;
+      active = null;
+      callbacks.onState(null);
+      void measure()
+        .then(
+          (freshBounds) => freshBounds ?? cachedTarget,
+          () => cachedTarget,
+        )
+        .then((bounds) => {
+          if (generation !== id || !bounds) return;
+          if (isPointInComposerDropBounds(latestPoint, bounds)) {
+            callbacks.onDrop(worker);
+          }
+        });
     },
     cancel() {
       generation++;
+      measureSerial++;
       active = null;
       callbacks.onState(null);
     },
