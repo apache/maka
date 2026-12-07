@@ -476,18 +476,25 @@ async fn width_subtyping_enforces_declared_method_subset_across_native_ui_and_en
             "unexpected UI error: {ui_err}"
         );
 
-        // Provider is confirmed active above; verify Catalogue describes only the declared subset
-        // and that live configure() rejects widening the active Ready binding to "secret".
+        // Provider is confirmed active above; Catalogue preserves the exact v1 Description wire
+        // shape and full provider contract identity (keeping v1 clients & RecoveryContract intact),
+        // while live configure() still enforces the consumer's narrowed import subset.
         let svc_desc = client.catalogue().describe("svc").unwrap();
-        let Interface::Service {
-            methods: described_methods,
-        } = &svc_desc.contract.interface
-        else {
-            panic!("expected service description for svc");
-        };
+        let svc_wire = serde_json::to_value(svc_desc).unwrap();
         assert_eq!(
-            described_methods.keys().cloned().collect::<Vec<_>>(),
-            vec!["ping".to_string()]
+            svc_wire
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from([
+                "contract",
+                "export",
+                "provider",
+                "registration_epoch",
+            ]),
+            "Description wire shape must stay strictly v1-compatible"
         );
 
         let overbroad_config = Configuration::PublicHost {

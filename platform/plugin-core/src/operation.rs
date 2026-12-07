@@ -47,30 +47,8 @@ pub struct RecoveryContract {
 
 impl RecoveryContract {
     /// Called after validating the original service contract at admission.
-    pub fn is_valid_digest(digest: &str) -> bool {
-        crate::content_hash(digest)
-    }
-
-    pub fn contract_digest(contract: &Contract) -> Result<String, crate::Error> {
-        use sha2::{Digest, Sha256};
-        let mut value =
-            serde_json::to_value(contract).map_err(|e| crate::Error::Contract(e.to_string()))?;
-        value.sort_all_objects();
-        let bytes =
-            serde_json::to_vec(&value).map_err(|e| crate::Error::Contract(e.to_string()))?;
-        Ok(format!("sha256-{}", hex::encode(Sha256::digest(bytes))))
-    }
-
     pub fn for_method(contract: &Contract, method: &str) -> Result<Self, crate::Error> {
-        let digest = Self::contract_digest(contract)?;
-        Self::for_method_with_digest(contract, method, &digest)
-    }
-
-    pub fn for_method_with_digest(
-        contract: &Contract,
-        method: &str,
-        digest: &str,
-    ) -> Result<Self, crate::Error> {
+        use sha2::{Digest, Sha256};
         let Interface::Service { methods } = &contract.interface else {
             return Err(crate::Error::Contract(
                 "operation requires a service contract".into(),
@@ -82,16 +60,19 @@ impl RecoveryContract {
             .ok_or_else(|| {
                 crate::Error::Contract("operation requires a declared mutation method".into())
             })?;
-        if !crate::content_hash(digest) {
-            return Err(crate::Error::Contract(
-                "invalid operation contract digest".into(),
-            ));
+        fn digest(value: &impl Serialize) -> Result<String, crate::Error> {
+            let mut value =
+                serde_json::to_value(value).map_err(|e| crate::Error::Contract(e.to_string()))?;
+            value.sort_all_objects();
+            let bytes =
+                serde_json::to_vec(&value).map_err(|e| crate::Error::Contract(e.to_string()))?;
+            Ok(format!("sha256-{}", hex::encode(Sha256::digest(bytes))))
         }
         Ok(Self {
             name: contract.name.clone(),
             version: contract.version,
             transport: contract.transport,
-            digest: digest.into(),
+            digest: digest(contract)?,
         })
     }
 

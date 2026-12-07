@@ -101,9 +101,6 @@ impl OperationTemplate {
             })
             .collect()
     }
-    pub fn contract_digest(&self) -> &str {
-        &self.contract.digest
-    }
     pub fn prepare(&self, request: OperationRequest<()>) -> Result<PreparedOperation, StoreError> {
         if request.method != self.method {
             return Err(invalid("operation template method mismatch"));

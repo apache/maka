@@ -222,17 +222,11 @@ impl Peers {
 pub struct Endpoint {
     pub(super) binding: Binding,
     pub(super) grant: Grant,
-    pub(super) contract_digest: Option<String>,
 }
 impl Endpoint {
     pub fn new(binding: Binding, grant: Grant) -> Result<Self> {
         check_grant(binding.contract(), binding.allowed_methods(), &grant)?;
-        let contract_digest = binding.narrowed_contract_digest()?;
-        Ok(Self {
-            binding,
-            grant,
-            contract_digest,
-        })
+        Ok(Self { binding, grant })
     }
 }
 pub(super) fn check_grant(

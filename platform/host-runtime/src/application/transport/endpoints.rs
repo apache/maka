@@ -22,10 +22,7 @@ use super::Grant;
 use super::{Description, Endpoint};
 use crate::application::Result;
 use crate::application::{CapturedImport, Client};
-use maka_plugin_core::{
-    composition::InstanceId,
-    contract::{Contract, Interface},
-};
+use maka_plugin_core::{composition::InstanceId, contract::Interface};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,7 +54,10 @@ pub struct Endpoints {
 #[derive(Clone)]
 enum Entry {
     Ready(Endpoint),
-    Unavailable(Description),
+    Unavailable {
+        description: Description,
+        allowed_methods: Option<std::sync::Arc<BTreeSet<String>>>,
+    },
 }
 impl From<BTreeMap<String, Endpoint>> for Endpoints {
     fn from(endpoints: BTreeMap<String, Endpoint>) -> Self {
@@ -125,22 +125,15 @@ impl Endpoints {
                 allowed_methods,
             } => {
                 super::policy::check_grant(&contract, allowed_methods.as_deref(), &grant)?;
-                let narrowed = is_strictly_narrowed(&contract, allowed_methods.as_deref());
-                let contract_digest = if narrowed {
-                    Some(
-                        maka_plugin_core::operation::RecoveryContract::contract_digest(&contract)
-                            .map_err(|e| e.to_string())?,
-                    )
-                } else {
-                    None
-                };
-                Entry::Unavailable(Description {
-                    provider,
-                    export,
-                    contract: narrow_contract(&contract, allowed_methods.as_deref()),
-                    contract_digest,
-                    registration_epoch: None,
-                })
+                Entry::Unavailable {
+                    description: Description {
+                        provider,
+                        export,
+                        contract,
+                        registration_epoch: None,
+                    },
+                    allowed_methods,
+                }
             }
         };
         if self.entries.insert(name, entry).is_some() {
@@ -157,8 +150,33 @@ impl Endpoints {
     pub(super) fn get(&self, name: &str) -> Option<&Endpoint> {
         match self.entries.get(name)? {
             Entry::Ready(endpoint) => Some(endpoint),
-            Entry::Unavailable(_) => None,
+            Entry::Unavailable { .. } => None,
         }
+    }
+    /// Methods authorized for this endpoint by the consumer's declared import surface.
+    pub(crate) fn authorized_methods(&self, name: &str) -> Result<BTreeSet<String>> {
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or("unknown Application endpoint")?;
+        let (contract, allowed) = match entry {
+            Entry::Ready(endpoint) => (
+                endpoint.binding.contract(),
+                endpoint.binding.allowed_methods(),
+            ),
+            Entry::Unavailable {
+                description,
+                allowed_methods,
+            } => (&description.contract, allowed_methods.as_deref()),
+        };
+        let Interface::Service { methods } = &contract.interface else {
+            return Err("Application endpoint requires a service".into());
+        };
+        Ok(methods
+            .keys()
+            .filter(|method| allowed.is_none_or(|subset| subset.contains(method.as_str())))
+            .cloned()
+            .collect())
     }
     pub fn epochs(&self) -> BTreeMap<String, Option<uuid::Uuid>> {
         self.entries
@@ -168,7 +186,7 @@ impl Endpoints {
                     name.clone(),
                     match entry {
                         Entry::Ready(endpoint) => Some(endpoint.binding.registration_epoch()),
-                        Entry::Unavailable(_) => None,
+                        Entry::Unavailable { .. } => None,
                     },
                 )
             })
@@ -184,48 +202,13 @@ impl Endpoints {
                         Entry::Ready(endpoint) => Description {
                             provider: endpoint.binding.provider().instance().clone(),
                             export: endpoint.binding.export().into(),
-                            contract: narrow_contract(
-                                endpoint.binding.contract(),
-                                endpoint.binding.allowed_methods(),
-                            ),
-                            contract_digest: endpoint.contract_digest.clone(),
+                            contract: endpoint.binding.contract().clone(),
                             registration_epoch: Some(endpoint.binding.registration_epoch()),
                         },
-                        Entry::Unavailable(description) => description.clone(),
+                        Entry::Unavailable { description, .. } => description.clone(),
                     },
                 )
             })
             .collect()
-    }
-}
-
-fn is_strictly_narrowed(contract: &Contract, allowed: Option<&BTreeSet<String>>) -> bool {
-    let Some(allowed) = allowed else {
-        return false;
-    };
-    let Interface::Service { methods } = &contract.interface else {
-        return false;
-    };
-    methods.keys().any(|name| !allowed.contains(name))
-}
-
-fn narrow_contract(contract: &Contract, allowed: Option<&BTreeSet<String>>) -> Contract {
-    let Some(allowed) = allowed else {
-        return contract.clone();
-    };
-    let Interface::Service { methods } = &contract.interface else {
-        return contract.clone();
-    };
-    Contract {
-        name: contract.name.clone(),
-        version: contract.version,
-        transport: contract.transport,
-        interface: Interface::Service {
-            methods: methods
-                .iter()
-                .filter(|(name, _)| allowed.contains(*name))
-                .map(|(name, method)| (name.clone(), method.clone()))
-                .collect(),
-        },
     }
 }

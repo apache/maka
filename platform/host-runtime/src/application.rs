@@ -250,7 +250,6 @@ pub(super) struct Method {
 }
 pub(super) struct Service {
     contract: Arc<Contract>,
-    contract_digest: Arc<std::sync::OnceLock<String>>,
     methods: BTreeMap<String, Method>,
     implementation: Arc<dyn Handler>,
 }
@@ -262,10 +261,6 @@ impl Service {
         let mut operations =
             maka_event_log::applications::operations::OperationTemplate::for_contract(&contract)
                 .map_err(|e| e.to_string())?;
-        let contract_digest = Arc::new(std::sync::OnceLock::new());
-        if let Some(template) = operations.values().next() {
-            let _ = contract_digest.set(template.contract_digest().to_owned());
-        }
         let compiled = methods
             .iter()
             .map(|(name, method)| {
@@ -290,7 +285,6 @@ impl Service {
             .collect::<Result<_>>()?;
         Ok(Self {
             contract: Arc::new(contract),
-            contract_digest,
             methods: compiled,
             implementation,
         })
@@ -305,7 +299,6 @@ pub struct Binding(
     Arc<maka_plugin_core::package::PackageRef>,
     Arc<AtomicBool>,
     Option<Arc<BTreeSet<String>>>,
-    Arc<std::sync::OnceLock<String>>,
 );
 impl Clone for Binding {
     fn clone(&self) -> Self {
@@ -316,7 +309,6 @@ impl Clone for Binding {
             self.3.clone(),
             self.4.clone(),
             self.5.clone(),
-            self.6.clone(),
         )
     }
 }
@@ -330,26 +322,6 @@ impl Binding {
     }
     pub(super) fn allowed_methods(&self) -> Option<&BTreeSet<String>> {
         self.5.as_deref()
-    }
-    /// Full provider contract digest, cached once per provider registration and
-    /// populated only when this binding narrows the provider's method set.
-    pub(super) fn narrowed_contract_digest(&self) -> Result<Option<String>> {
-        let Some(allowed) = self.5.as_deref() else {
-            return Ok(None);
-        };
-        let Interface::Service { methods } = &self.1.interface else {
-            return Ok(None);
-        };
-        if methods.keys().all(|name| allowed.contains(name)) {
-            return Ok(None);
-        }
-        if let Some(digest) = self.6.get() {
-            return Ok(Some(digest.clone()));
-        }
-        let digest = maka_plugin_core::operation::RecoveryContract::contract_digest(&self.1)
-            .map_err(|e| e.to_string())?;
-        let _ = self.6.set(digest.clone());
-        Ok(Some(digest))
     }
     /// Read-only facts from the exact captured registration, never a grant.
     pub fn consumer(&self) -> &Activation {

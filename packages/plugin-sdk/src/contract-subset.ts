@@ -37,14 +37,14 @@ type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : 
 
 type DefiniteKey<K> = string extends K ? never : IsUnion<K> extends true ? never : K;
 
-type DefiniteTupleKeys<T extends readonly string[]> = T extends readonly [
-  infer Head extends string,
-  ...infer Tail extends readonly string[],
-]
-  ? DefiniteKey<Head> | DefiniteTupleKeys<Tail>
+type DefiniteTupleKeys<
+  T extends readonly string[],
+  Acc extends string = never,
+> = T extends readonly [infer Head extends string, ...infer Tail extends readonly string[]]
+  ? DefiniteTupleKeys<Tail, Acc | DefiniteKey<Head>>
   : T extends readonly [...infer Init extends readonly string[], infer Last extends string]
-    ? DefiniteTupleKeys<Init> | DefiniteKey<Last>
-    : never;
+    ? DefiniteTupleKeys<Init, Acc | DefiniteKey<Last>>
+    : Acc;
 
 type ContractKeyFor<C extends ServiceContract> = {
   [K in keyof typeof contracts & keyof ServiceMethods]: Exact<

@@ -405,7 +405,7 @@ impl Host {
         }
         let Configuration::PublicHost { endpoints, .. } = &configuration;
         let resolved = Endpoints::capture(&self.application.client(), endpoints).await?;
-        configuration.validate_product_methods(&previous, &Catalogue::captured(&resolved))?;
+        configuration.validate_product_methods(&previous, &resolved)?;
         let current = self.configuration.lock().unwrap().clone();
         let current = serde_json::to_value(current).map_err(|error| error.to_string())?;
         let previous = serde_json::to_value(previous).map_err(|error| error.to_string())?;

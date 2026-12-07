@@ -995,12 +995,7 @@ impl Owner {
                     .map_err(|e| e.to_string())?;
                 Ok((
                     name.clone(),
-                    self.capture_binding(
-                        capability,
-                        Arc::new(declaration.contract.clone()),
-                        None,
-                        Arc::new(std::sync::OnceLock::new()),
-                    )?,
+                    self.capture_binding(capability, Arc::new(declaration.contract.clone()), None)?,
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
@@ -1271,15 +1266,15 @@ impl Owner {
             .map_err(|e| e.to_string())?
             .into_iter()
             .map(|capability| {
-                let service = self
+                let contract = self
                     .runtime
                     .inspect(&capability)
-                    .map_err(|e| e.to_string())?;
-                let contract = service.contract.clone();
-                let contract_digest = service.contract_digest.clone();
+                    .map_err(|e| e.to_string())?
+                    .contract
+                    .clone();
                 let allowed_methods =
                     Self::import_allowed_methods(consumer_instance, import, &contract)?;
-                self.capture_binding(capability, contract, allowed_methods, contract_digest)
+                self.capture_binding(capability, contract, allowed_methods)
             })
             .collect()
     }
@@ -1288,7 +1283,6 @@ impl Owner {
         capability: Capability<Service>,
         contract: Arc<Contract>,
         allowed_methods: Option<Arc<BTreeSet<String>>>,
-        contract_digest: Arc<std::sync::OnceLock<String>>,
     ) -> Result<Binding> {
         let instance = self
             .runtime
@@ -1350,7 +1344,6 @@ impl Owner {
             Arc::new(instance.package.clone()),
             Arc::new(AtomicBool::new(false)),
             allowed_methods,
-            contract_digest,
         ))
     }
     fn capture_ui(
