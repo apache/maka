@@ -18,7 +18,7 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { inputAction, List } from 'nsh';
+import { inputAction, List, platform, View } from 'nsh';
 import { tr } from './locale';
 import type {
   ManagedInstance,
@@ -27,13 +27,19 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { sameValue } from '../../../../plugins/shared/value';
 import { pluginDescription, pluginTitle, settingCaption } from './pluginSettingsState.ts';
-import type { PluginSettingsOwner, PluginAction } from './pluginSettingsState.ts';
+import type {
+  PluginAction,
+  PluginSettingsOwner,
+  PluginSettingsTab,
+} from './pluginSettingsState.ts';
+import { CommunityPlugins } from './CommunityPlugins';
 import { PluginIcon } from './PluginIcon';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { SettingsSkeleton } from './Loading';
 import { RootUiSettings } from './RootUiSettings';
 import {
   SettingsBody,
+  SettingsButton,
   SettingsDiscard,
   SettingsFormFooter,
   SettingsInput,
@@ -46,48 +52,109 @@ import {
   SettingsSelect,
   SettingsSwitch,
   SettingsTextArea,
+  settingsColumnStyle,
+  settingsInset,
 } from './SettingsPage';
+import { ink, PILL, radius } from './ui';
+
+const terminal = platform.idiom === 'terminal';
 
 /** Whether a plugin is a quick tool, living in the quick launcher rather than in Maka itself. */
 export type QuickToolCheck = (instance: ManagedInstance) => boolean;
+
+function PluginsLoadingOrProblem(props: { owner: PluginSettingsOwner }) {
+  const owner = props.owner;
+  return (
+    <SettingsBody>
+      <If
+        when={owner.loading()}
+        else={<SettingsProblem retry={inputAction(owner.reload, owner.action())} />}
+      >
+        <SettingsSkeleton padded={false} sections={2} rows={3} label={tr('Reading plugins…')} />
+      </If>
+    </SettingsBody>
+  );
+}
 
 export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: QuickToolCheck }) {
   const owner = props.owner;
   return (
     <>
       <If
-        when={owner.inventory()}
+        when={owner.selected()}
         else={
-          <SettingsBody>
-            <If
-              when={owner.loading()}
-              else={<SettingsProblem retry={inputAction(owner.reload, owner.action())} />}
+          <View style={{ flex: 1, minHeight: 0 }}>
+            <View
+              style={{
+                ...settingsColumnStyle(),
+                paddingBottom: terminal ? 16 : 4,
+              }}
             >
-              <SettingsSkeleton
-                padded={false}
-                sections={2}
-                rows={3}
-                label={tr('Reading plugins…')}
-              />
+              <View style={{ paddingHorizontal: settingsInset, alignItems: 'flex-start' }}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    gap: terminal ? 4 : 2,
+                    ...(terminal
+                      ? {}
+                      : { padding: 2, borderRadius: radius(PILL), backgroundColor: ink(0.055) }),
+                  }}
+                >
+                  <Each<readonly [PluginSettingsTab, string]>
+                    of={[
+                      ['installed', tr('Installed')],
+                      ['marketplace', tr('Marketplace')],
+                    ]}
+                    key={([id]) => id}
+                  >
+                    {(item) => {
+                      const active = () => owner.tab() === item()[0];
+                      return (
+                        <SettingsButton
+                          label={item()[1]}
+                          selected={active()}
+                          tone={active() ? undefined : 'quiet'}
+                          onPress={() => owner.setTab(item()[0])}
+                        />
+                      );
+                    }}
+                  </Each>
+                </View>
+              </View>
+            </View>
+            <If
+              when={owner.tab() === 'marketplace'}
+              else={
+                <If when={owner.inventory()} else={<PluginsLoadingOrProblem owner={owner} />}>
+                  <Each of={[owner.navigation()]} key={(identity) => identity}>
+                    {() => (
+                      <PluginList
+                        owner={owner}
+                        request={owner.action()}
+                        quickTool={props.quickTool}
+                      />
+                    )}
+                  </Each>
+                </If>
+              }
+            >
+              <CommunityPlugins owner={owner} />
             </If>
-          </SettingsBody>
+          </View>
         }
       >
-        <Each of={[owner.navigation()]} key={(identity) => identity}>
-          {() => {
-            const request = owner.action();
-            return (
-              <If
-                when={owner.selected()}
-                else={<PluginList owner={owner} request={request} quickTool={props.quickTool} />}
-              >
+        <If when={owner.inventory()} else={<PluginsLoadingOrProblem owner={owner} />}>
+          <Each of={[owner.navigation()]} key={(identity) => identity}>
+            {() => {
+              const request = owner.action();
+              return (
                 <If when={owner.editor()} else={<PluginDetail owner={owner} request={request} />}>
                   <PluginField owner={owner} request={request} />
                 </If>
-              </If>
-            );
-          }}
-        </Each>
+              );
+            }}
+          </Each>
+        </If>
       </If>
       <If when={owner.discarding.asking()}>
         <SettingsDiscard

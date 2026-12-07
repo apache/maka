@@ -84,11 +84,7 @@ export default localizePackage({
         },
         plugins: {
           kind: 'settings',
-          title: localizedTitle('Installed plugins'),
-        },
-        marketplace: {
-          kind: 'settings',
-          title: localizedTitle('Plugin marketplace'),
+          title: localizedTitle('Plugins'),
         },
         appearanceTextSize: {
           kind: 'command',
