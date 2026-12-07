@@ -18,7 +18,7 @@
  */
 
 import type { ComposerDropBounds } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import { sessionInvocation } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax';
+import { sessionInvocation } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
 import type { tr as translate } from './locale';
 import type { ActiveWorker } from './botTranscriptCore';
 
@@ -66,21 +66,20 @@ function truncatePillLabel(text: string, maxChars: number): string {
 }
 
 function findTitleSeparator(text: string): number {
-  for (let i = 1; i < text.length; i++) {
+  for (let i = 1; i < text.length - 1; i++) {
     const ch = text[i];
     if (ch !== ':' && ch !== '：') continue;
+    if (ch === ':' && (text[i - 1] === ':' || !/\s/.test(text[i + 1]))) continue;
     const prefix = text.slice(0, i).trim();
-    if (prefix.length === 0) continue;
-    if (ch === '：') return i;
     if (
-      i + 1 < text.length &&
-      /\s/.test(text[i + 1]) &&
-      !prefix.includes('://') &&
-      !/^\d+$/.test(prefix) &&
-      !/^[A-Za-z]$/.test(prefix)
+      prefix.length === 0 ||
+      prefix.includes('://') ||
+      /^\d+$/.test(prefix) ||
+      /^[A-Za-z]$/.test(prefix)
     ) {
-      return i;
+      continue;
     }
+    return i;
   }
   return -1;
 }

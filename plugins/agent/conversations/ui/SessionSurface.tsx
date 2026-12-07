@@ -1750,7 +1750,9 @@ export function createConversationUi(
   const botWorkers = createBotWorkers(
     host,
     () => botSession() ?? null,
-    () => platform.idiom !== 'terminal' || (Boolean(botSession()) && selected() === botSession()),
+    () =>
+      (!side && platform.idiom !== 'terminal') ||
+      (Boolean(botSession()) && selected() === botSession()),
   );
   const activeBotWorkers = computed(() => {
     const botId = botSession();
@@ -3691,6 +3693,11 @@ export function createConversationUi(
                   compactInput = node;
                 }}
               />
+              <If when={activeBotWorkers().length > 0}>
+                <View style={{ paddingHorizontal: 12 }}>
+                  <BotWorkerPills workers={activeBotWorkers} open={openBotWorker} />
+                </View>
+              </If>
             </If>
             <View
               style={

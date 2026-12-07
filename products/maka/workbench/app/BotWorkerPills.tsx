@@ -21,6 +21,7 @@ import {
   cleanup,
   computed,
   effect,
+  keymap,
   Overlay,
   platform,
   reduceMotion,
@@ -54,6 +55,7 @@ import {
   filledHoverStyle,
   floatingStyle,
   fontWeights,
+  isTouchIdiom,
   lineWidth,
   menuDetailTextStyle,
   menuRowHoverStyle,
@@ -126,7 +128,10 @@ export function BotWorkerPills(props: {
 
   const canReference = () => Boolean(props.reference) && (props.canReference?.() ?? true);
   const canDrag = () =>
-    platform.idiom !== 'terminal' && canReference() && Boolean(props.measureDropTarget);
+    platform.idiom !== 'terminal' &&
+    !isTouchIdiom() &&
+    canReference() &&
+    Boolean(props.measureDropTarget);
 
   const visibleWorkers = computed(() =>
     shownWorkers(props.workers(), expanded(), DEFAULT_VISIBLE_WORKER_PILLS),
@@ -183,6 +188,12 @@ export function BotWorkerPills(props: {
     if (!current) return;
     if (!allowed || !visible.some((worker) => worker.id === current.worker.id)) {
       dragController.cancel();
+    }
+  });
+
+  effect(() => {
+    if (dragging() !== null) {
+      return keymap.bind('escape', () => dragController.cancel(), { when: 'always' });
     }
   });
 
@@ -284,7 +295,7 @@ export function BotWorkerPills(props: {
                 onKeyDown={(event) => {
                   if (
                     canReference() &&
-                    (event.key === '@' || (event.key === 'Enter' && event.shiftKey))
+                    (event.key === '@' || (event.key === 'Enter' && event.modifiers.shift))
                   ) {
                     const id = worker().id;
                     suppressPress(id);
@@ -398,8 +409,6 @@ export function BotWorkerPills(props: {
                       fontWeight: hasTitle() ? fontWeights.regular : fontWeights.medium,
                     }}
                     color={hasTitle() ? statusColor() : C.text}
-                    shimmer={worker().activity === 'working'}
-                    surface={C.card}
                   />
                 </View>
               </View>

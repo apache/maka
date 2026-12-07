@@ -359,12 +359,7 @@ export function SettingsSkeleton(props?: {
  * text is drawn bright and a dimming veil of the panel's color slides across
  * it with a clear gap, so only the content's background may sit behind it.
  */
-export function ShimmerText(props: {
-  text: string;
-  style: object;
-  color?: string;
-  surface?: string;
-}) {
+export function ShimmerText(props: { text: string; style: object }) {
   const width = signal(0);
   const sweep = createAnimatedValue(0);
   const still = () => platform.idiom === 'terminal' || reduceMotion();
@@ -380,18 +375,14 @@ export function ShimmerText(props: {
     });
     cleanup(() => sweep.stop());
   });
-  const bg = () => props.surface ?? C.panel;
-  const veil = () => `${bg()}66`;
+  const veil = () => `${C.panel}66`;
   return (
     <View
       style={{ flexShrink: 1, minWidth: 0, overflow: 'hidden' }}
       onLayout={({ bounds }) => width.set(Math.round(bounds.size.width))}
     >
       <Text
-        style={[
-          { ...props.style, color: props.color ?? (still() ? C.secondary : C.text) },
-          { numberOfLines: 1, textOverflow: 'ellipsis' },
-        ]}
+        style={[{ ...props.style, color: still() ? C.secondary : C.text }, { numberOfLines: 1 }]}
       >
         {props.text}
       </Text>
@@ -405,7 +396,7 @@ export function ShimmerText(props: {
               bottom: 0,
               left: 0,
               width: 3 * width(),
-              backgroundImage: `linear-gradient(90deg, ${veil()} 0%, ${veil()} 38%, ${bg()}00 50%, ${veil()} 62%, ${veil()} 100%)`,
+              backgroundImage: `linear-gradient(90deg, ${veil()} 0%, ${veil()} 38%, ${C.panel}00 50%, ${veil()} 62%, ${veil()} 100%)`,
               transform: [{ translateX: sweep }],
             },
             { pointerEvents: 'none' },
@@ -426,7 +417,6 @@ export function FadingText(props: {
   style: object;
   color: string;
   shimmer?: boolean;
-  surface?: string;
 }) {
   const still = () => platform.idiom === 'terminal' || reduceMotion();
   const shown = signal(props.text);
@@ -486,7 +476,7 @@ export function FadingText(props: {
             </Text>
           }
         >
-          <ShimmerText text={shown()} style={props.style} surface={props.surface} />
+          <ShimmerText text={shown()} style={props.style} />
         </If>
       </View>
       <If when={leaving() !== null}>
