@@ -477,9 +477,16 @@ pub async fn serve_front() -> io::Result<()> {
                                     break None;
                                 }
                                 result = &mut write_fut => break Some(result),
-                                next = host_in.next(), if queued_host.len() < MAX_QUEUED_HOST_FRAMES => {
+                                next = host_in.next() => {
                                     match next {
-                                        Some(Ok(next_row)) => queued_host.push_back(next_row),
+                                        Some(Ok(next_row)) if queued_host.len() < MAX_QUEUED_HOST_FRAMES => {
+                                            queued_host.push_back(next_row);
+                                        }
+                                        Some(Ok(_)) => {
+                                            return Err(io::Error::other(
+                                                "agy ACP host input queue overflow while child stdin is stalled",
+                                            ));
+                                        }
                                         Some(Err(_)) | None => {
                                             host_detached = true;
                                             break None;
