@@ -73,5 +73,8 @@ mod journal_recovery;
 #[path = "../mainline_reopen.rs"]
 mod mainline_reopen;
 #[cfg(unix)]
+#[path = "../notes_move_folder.rs"]
+mod notes_move_folder;
+#[cfg(unix)]
 #[path = "../producer_reopen.rs"]
 mod producer_reopen;

@@ -96710,9 +96710,50 @@ export const contracts: {
                 },
                 required: ['kind', 'fromId', 'toId', 'revision'],
               },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'folder_moved',
+                  },
+                  fromPath: {
+                    type: 'string',
+                  },
+                  toPath: {
+                    type: 'string',
+                  },
+                  movedNotes: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/NotesMovedNoteRef',
+                    },
+                  },
+                },
+                required: ['kind', 'fromPath', 'toPath', 'movedNotes'],
+              },
             ],
             title: 'NotesWatchEvent',
             $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NotesMovedNoteRef: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  fromId: {
+                    type: 'string',
+                  },
+                  toId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                },
+                required: ['fromId', 'toId', 'revision'],
+              },
+            },
           },
           resources: {},
         },

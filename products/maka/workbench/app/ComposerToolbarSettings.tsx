@@ -18,7 +18,7 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { Canvas, computed, signal, Text, View } from 'nsh';
+import { Canvas, computed, effect, signal, Text, View } from 'nsh';
 import {
   composerToolbar,
   isDefaultComposerToolbarLayout,
@@ -105,7 +105,7 @@ function GripDots(props: { color: string }) {
   );
 }
 
-export function ComposerToolbarSettings() {
+export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {}) {
   const selected = signal<ComposerToolbarWidget | null>(null);
 
   const isOff = (widget: ComposerToolbarWidget) =>
@@ -121,6 +121,10 @@ export function ComposerToolbarSettings() {
     onCommit: (slot, targetIndex) => {
       if (slot !== 'spacer') composerToolbar.moveWidget(slot, targetIndex);
     },
+  });
+  effect(() => {
+    props.scrollTick?.();
+    reorder.invalidate();
   });
   const drag = () => reorder.state();
   const overSpacer = () => drag()?.insideTrack && drag()?.hoveredSlotId === 'spacer';

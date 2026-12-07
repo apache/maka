@@ -977,12 +977,12 @@ impl NotesStore {
         for item in &moved_notes {
             self.invalidate_summary(&item.from_id);
             self.invalidate_summary(&item.to_id);
-            let _ = self.events.send(WatchEvent::Moved {
-                from_id: item.from_id.clone(),
-                to_id: item.to_id.clone(),
-                revision: item.revision.clone(),
-            });
         }
+        let _ = self.events.send(WatchEvent::FolderMoved {
+            from_path: src,
+            to_path: dst.clone(),
+            moved_notes: moved_notes.clone(),
+        });
         Ok(MoveFolderOutput {
             path: dst,
             moved_notes,
@@ -2743,7 +2743,8 @@ mod tests {
             "got {desc_err}"
         );
 
-        // Valid move relocates entire folder atomically and reports all moved notes.
+        // Valid move relocates entire folder atomically and emits one FolderMoved event.
+        let mut rx = store.events.subscribe();
         let moved = store
             .move_folder(MoveFolderInput {
                 path: "a/specs".into(),
@@ -2770,5 +2771,50 @@ mod tests {
                 .note
                 .is_some()
         );
+        match rx.try_recv().unwrap() {
+            WatchEvent::FolderMoved {
+                from_path,
+                to_path,
+                moved_notes,
+            } => {
+                assert_eq!(from_path, "a/specs");
+                assert_eq!(to_path, "archive/specs");
+                assert_eq!(moved_notes.len(), 2);
+            }
+            other => panic!("expected FolderMoved event, got {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "folder move must emit a single event"
+        );
+
+        // Moving an empty folder still emits one FolderMoved event so peer windows refresh.
+        store
+            .create_folder(CreateFolderInput {
+                path: "empty_src".into(),
+            })
+            .await
+            .unwrap();
+        let empty_moved = store
+            .move_folder(MoveFolderInput {
+                path: "empty_src".into(),
+                target_path: "archive/empty_dst".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(empty_moved.path, "archive/empty_dst");
+        assert!(empty_moved.moved_notes.is_empty());
+        match rx.try_recv().unwrap() {
+            WatchEvent::FolderMoved {
+                from_path,
+                to_path,
+                moved_notes,
+            } => {
+                assert_eq!(from_path, "empty_src");
+                assert_eq!(to_path, "archive/empty_dst");
+                assert!(moved_notes.is_empty());
+            }
+            other => panic!("expected FolderMoved for empty folder, got {other:?}"),
+        }
     }
 }

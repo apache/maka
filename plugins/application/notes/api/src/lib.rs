@@ -260,7 +260,7 @@ pub struct MoveFolderInput {
     pub target_path: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "NotesMovedNoteRef")]
 pub struct MovedNoteRef {
@@ -513,6 +513,12 @@ pub enum WatchEvent {
         from_id: String,
         to_id: String,
         revision: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    FolderMoved {
+        from_path: String,
+        to_path: String,
+        moved_notes: Vec<MovedNoteRef>,
     },
 }
 

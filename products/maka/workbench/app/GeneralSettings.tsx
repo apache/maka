@@ -137,8 +137,9 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
     inputAction(owner.toggle, { request, kind });
   const open = (kind: 'personalization' | 'compaction' | 'shell' | 'predictions') =>
     inputAction(owner.open, { request, kind });
+  const scrollTick = signal(0);
   return (
-    <SettingsBody>
+    <SettingsBody onScroll={() => scrollTick.set(scrollTick() + 1)}>
       <SettingsSection>
         <SettingsAnchor id="personalization">
           <SettingsRow
@@ -185,7 +186,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
         </SettingsSection>
       </SettingsAnchor>
       <If when={composerToolbar.supported}>
-        <ComposerToolbarSettings />
+        <ComposerToolbarSettings scrollTick={scrollTick} />
       </If>
       <If
         when={facts()}

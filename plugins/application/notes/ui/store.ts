@@ -189,6 +189,17 @@ export function createPersonalNotesStore(host: Host) {
             } else {
               contentCache.delete(event.toId);
             }
+          } else if (event.kind === 'folder_moved') {
+            for (const moved of event.movedNotes) {
+              activeVault.migratePersonalId(moved.fromId, moved.toId);
+              const prev = contentCache.get(moved.fromId);
+              contentCache.delete(moved.fromId);
+              if (prev && prev.revision === moved.revision) {
+                contentCache.set(moved.toId, prev);
+              } else {
+                contentCache.delete(moved.toId);
+              }
+            }
           } else if (event.kind === 'changed') {
             const cached = contentCache.get(event.id);
             if (cached && cached.revision !== event.revision) {

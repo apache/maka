@@ -1337,6 +1337,10 @@ export function NotesStageView(props: {
       docSession.handlePersonalWatchChanged(event.id, event.revision);
     } else if (event.kind === 'moved') {
       docSession.handlePersonalWatchMoved(event.fromId, event.toId, event.revision);
+    } else if (event.kind === 'folder_moved') {
+      for (const moved of event.movedNotes) {
+        docSession.handlePersonalWatchMoved(moved.fromId, moved.toId, moved.revision);
+      }
     } else if (event.kind === 'deleted') {
       docSession.handlePersonalWatchDeleted(event.id);
     }
@@ -2125,7 +2129,6 @@ export function NotesStageView(props: {
               <Button
                 accessibilityLabel={tr('Delete note')}
                 tooltip={textTooltip(() => tr('Delete note'))}
-                onPress={() => confirmDelete.set(!confirmDelete())}
                 style={{
                   height: 26,
                   width: 26,

@@ -7500,6 +7500,12 @@ export interface ServiceMethods {
             fromId: string;
             toId: string;
             revision: string;
+          }
+        | {
+            kind: 'folder_moved';
+            fromPath: string;
+            toPath: string;
+            movedNotes: NotesWatchOutput_NotesMovedNoteRef[];
           };
     };
     write: {
@@ -10461,6 +10467,11 @@ export interface NotesResolveAssetOutput_NotesResolvedAsset {
   mimeType: string;
   byteLength: number;
   playbackUrl: string;
+}
+export interface NotesWatchOutput_NotesMovedNoteRef {
+  fromId: string;
+  toId: string;
+  revision: string;
 }
 export interface NotesWriteOutput_NoteDocument {
   id: string;
