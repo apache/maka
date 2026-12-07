@@ -138,6 +138,8 @@ export function RoomComposer(props: {
   searchSessions(query: string): Promise<AgentSession[]>;
   openAgent(id: string): void;
   posted(): Promise<void>;
+  /** Shows the message being sent in the timeline until the Host has posted it. */
+  sending?(message: AgentRoomMessage | null): void;
   preview(image: ImagePreview): void;
   attach(handle: RoomComposerHandle | null): void;
 }) {
@@ -151,6 +153,8 @@ export function RoomComposer(props: {
   const delivery = signal<AgentSendDelivery>('steer');
   const ready = signal(false);
   const busy = signal(false);
+  // The Host owns a reserved send while the room post settles; the composer stays editable.
+  const confirming = signal(false);
   const error = signal('');
   const pending = signal<SendOperation | null>(null);
   const choosing = signal(false);
@@ -378,10 +382,9 @@ export function RoomComposer(props: {
     if (alive) pending.set(operations[0] ?? null);
   };
 
-  const accept = async (reply: unknown) => {
-    const result = roomResult<AgentSendResult>(reply);
-    if (result.kind !== 'posted')
-      throw new Error(result.kind === 'rejected' ? result.reason : result.kind);
+  const reloadDraft = async () => {
+    // Typing kept during a failed confirm must be saved before the reload reads the draft back.
+    await flush();
     const draft = await loadDraft(client);
     if (!alive) return;
     const inlineIds = new Set(extractInlineMentionIds(draft.text));
@@ -393,11 +396,21 @@ export function RoomComposer(props: {
       if (!draft.replyTo) replyQuote.set(null);
       delivery.set('steer');
       attachments.restore(draft.attachments);
+    });
+  };
+
+  const accept = async (reply: unknown, reload = true) => {
+    const result = roomResult<AgentSendResult>(reply);
+    if (result.kind !== 'posted')
+      throw new Error(result.kind === 'rejected' ? result.reason : result.kind);
+    if (reload) await reloadDraft();
+    if (!alive) return;
+    batch(() => {
       pending.set(null);
       error.set('');
     });
     await props.posted();
-    editor()?.focus();
+    if (reload) editor()?.focus();
   };
 
   const pendingRoleSessions = new Map<string, { id: string; title: string }>();
@@ -488,20 +501,51 @@ export function RoomComposer(props: {
     if (!canSend()) return;
     busy.set(true);
     error.set('');
+    const outgoing = (): AgentRoomMessage => ({
+      id: 'sending',
+      sequence: 0,
+      at: Date.now(),
+      author: { kind: 'human' },
+      content: { text: text(), attachments: [] },
+      replyTo: replyTo(),
+      mentions: [],
+      deliveries: [],
+    });
+    // Attachment-only messages stay in the composer until posted: their preview needs Host copies.
+    const show = () => {
+      if (text().trim()) props.sending?.(outgoing());
+    };
+    show();
     try {
       await materializeRoleMentions();
+      show();
       await flush();
       const stageContext = buildStageContextPayload(props.activeStageContext?.() ?? null);
       const id = await reserveSend(client, revision, {
         delivery: delivery(),
         ...(stageContext ? { stageContext } : {}),
       });
-      await accept((await confirmSend(client, id)).reply);
+      // Reserving consumed the saved draft, so the composer can clear and take the next
+      // message while the Host prepares delivery.
+      await reloadDraft();
+      if (!alive) return;
+      batch(() => {
+        confirming.set(true);
+        busy.set(false);
+      });
+      editor()?.focus();
+      await accept((await confirmSend(client, id)).reply, false);
     } catch (reason) {
       if (alive) error.set(describe(reason));
       await refreshPending();
     } finally {
-      if (alive) busy.set(false);
+      if (alive) {
+        batch(() => {
+          busy.set(false);
+          confirming.set(false);
+        });
+        props.sending?.(null);
+      }
     }
   };
 
@@ -768,6 +812,7 @@ export function RoomComposer(props: {
   const canSend = () =>
     ready() &&
     !busy() &&
+    !confirming() &&
     pending() === null &&
     attachmentBlock() === null &&
     (Boolean(text().trim()) || attachments.ids().length > 0);

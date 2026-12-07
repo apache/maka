@@ -23,6 +23,7 @@ import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index
 import { HistoryAttachments } from './Attachments';
 import { Icon } from './Icon';
 import type { ImagePreview } from './ImageThumbnail';
+import { LoadingIndicator } from './Loading';
 import { MarkdownBody } from './MarkdownBody';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import { createMessageSelection } from './messageSelection';
@@ -107,6 +108,8 @@ export function RoomMessageRow(props: {
   onOpenLink(target: string, restoreFocus: () => boolean): Promise<void>;
   onPreviewImage(image: ImagePreview): void;
   onUserScroll(): void;
+  /** A message the Host has not posted yet: no actions, and progress in place of the time. */
+  sending?: boolean;
 }) {
   const pickerOpen = signal(false);
   const editComposing = signal(false);
@@ -141,7 +144,7 @@ export function RoomMessageRow(props: {
   const isInspected = () => Boolean(authorId() && props.inspecting() === authorId());
 
   const handleDoubleClick = (event: { clickCount?: number }) => {
-    if (event.clickCount !== 2 || isDeleted() || props.isEditing()) return;
+    if (event.clickCount !== 2 || isDeleted() || props.isEditing() || props.sending) return;
     const emoji = defaultDoubleClickReaction();
     recordRecentReaction(emoji);
     props.onReact(props.message().id, emoji);
@@ -213,6 +216,7 @@ export function RoomMessageRow(props: {
           offset={4}
           margin={8}
           popupStyle={floatingStyle()}
+          disabled={props.sending}
           onOpenChange={({ open }) => selection.holdForMenu(open)}
           trigger={
             <View
@@ -405,6 +409,7 @@ export function RoomMessageRow(props: {
         offset={4}
         margin={8}
         popupStyle={floatingStyle()}
+        disabled={props.sending}
         onOpenChange={({ open }) => selection.holdForMenu(open)}
         trigger={
           <View
@@ -437,7 +442,7 @@ export function RoomMessageRow(props: {
               }}
             />
 
-            <If when={!isDeleted() && !props.isEditing()}>
+            <If when={!isDeleted() && !props.isEditing() && !props.sending}>
               <RoomQuickReactBar
                 pickerOpen={pickerOpen}
                 setPickerOpen={(v) => pickerOpen.set(v)}
@@ -606,7 +611,7 @@ export function RoomMessageRow(props: {
                 >
                   <View
                     class={
-                      platform.idiom === 'terminal' || isTouchIdiom()
+                      platform.idiom === 'terminal' || isTouchIdiom() || props.sending
                         ? undefined
                         : 'opacity-0 group-hover:opacity-100'
                     }
@@ -626,10 +631,13 @@ export function RoomMessageRow(props: {
                         {tr('Edited')}
                       </Text>
                     </If>
+                    <If when={props.sending}>
+                      <LoadingIndicator size={12} color={C.muted} label={tr('Sending…')} />
+                    </If>
                     <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
-                      {props.timeLabel}
+                      {props.sending ? tr('Sending…') : props.timeLabel}
                     </Text>
-                    <If when={isTouchIdiom() && !isDeleted()}>
+                    <If when={isTouchIdiom() && !isDeleted() && !props.sending}>
                       <Menu
                         offset={4}
                         margin={8}
