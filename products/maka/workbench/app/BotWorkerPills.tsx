@@ -312,6 +312,7 @@ export function BotWorkerPills(props: {
                 onResponderMove={dragHandlers.onResponderMove}
                 onResponderRelease={(event) => {
                   const id = worker().id;
+                  dropSession.invalidate();
                   dragHandlers.onResponderRelease(event);
                   clearSuppressedPress(id);
                 }}
