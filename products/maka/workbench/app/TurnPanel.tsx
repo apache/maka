@@ -61,7 +61,14 @@ import { ToolImageStrip, type ImagePreview, type ToolImageRef } from './ToolImag
 import type { HistoryTool } from '../../../../packages/plugin-sdk/src/index.js';
 import { LiveToolRow } from './ToolCard';
 import { toolActivitySummary, type ToolActivity } from './toolActivity';
-import { activityIcon, activityPresentation, activityTitle } from './toolActivityPresentation';
+import { viewRuntimeContext } from './plugins/viewContext';
+import {
+  activityIcon,
+  activityPresentation,
+  activityTitle,
+  rendererTitle,
+  type ToolRendererLookup,
+} from './toolActivityPresentation';
 import { cardFamily, type ToolFamily } from './toolCards';
 
 // On the desktop a group sits close under the turn's summary, so the two read
@@ -179,16 +186,55 @@ function activityCountLabel({
 
 const thinkingMark = () => <ThinkingMark />;
 
+export function canonicalCallForTool(
+  tool: ToolActivity,
+  groups: readonly ProcessGroup[],
+  row: (id: string) => Row | undefined,
+) {
+  for (let g = groups.length - 1; g >= 0; g -= 1) {
+    const rowIds = groups[g].rowIds;
+    for (let i = rowIds.length - 1; i >= 0; i -= 1) {
+      const candidate = row(rowIds[i])?.tool;
+      if (candidate?.toolUseId === tool.toolUseId && candidate.call) return candidate.call;
+    }
+  }
+  return undefined;
+}
+
+type CanonicalCall =
+  | (NonNullable<Parameters<typeof activityTitle>[0]> & {
+      dispatched?: boolean;
+    })
+  | null
+  | undefined;
+
+function runningToolTitle(
+  tool: ToolActivity,
+  call: CanonicalCall,
+  plugins?: ToolRendererLookup | null,
+): string {
+  const phase =
+    tool.phase === 'preparing' && !call?.dispatched ? tr('Preparing tool') : tr('Running tool');
+  const title = tool.title
+    ? displayText(tool.title)
+    : call?.presentation
+      ? activityTitle(call, plugins)
+      : tool.source === 'native'
+        ? ''
+        : undefined;
+  return toolActivitySummary(tool, phase, title);
+}
+
 /** What a turn at work is doing: its wait, its tool, or its thinking. */
-export function liveActivityTitle(activity: LiveActivity, tool: ToolActivity | undefined): string {
+export function liveActivityTitle(
+  activity: LiveActivity,
+  tool: ToolActivity | undefined,
+  call?: CanonicalCall,
+  plugins?: ToolRendererLookup | null,
+): string {
   if (activity.kind === 'waiting_for_user') return tr('Waiting for your response');
   if (activity.kind === 'retrying') return tr('Waiting to retry');
-  if (tool)
-    return toolActivitySummary(
-      tool,
-      tool.phase === 'preparing' ? tr('Preparing tool') : tr('Running tool'),
-      tool.title ? displayText(tool.title) : tool.source === 'native' ? '' : undefined,
-    );
+  if (tool) return runningToolTitle(tool, call, plugins);
   return activity.kind === 'thinking' ? tr('Analyzing the request') : tr('Working…');
 }
 
@@ -786,16 +832,25 @@ const familyVerbs = {
   webSearch: 'Searched the web',
 } as const satisfies Partial<Record<NonNullable<ToolFamily>, string>>;
 
-function stepVerb(kind: StepKind): string {
+function stepVerb(kind: StepKind, plugins: ToolRendererLookup | null): string {
   if (kind.kind === 'thought') return tr('Thought');
   if (kind.kind === 'message') return tr('Agent messages');
   const family = cardFamily(kind.presentation);
   const verb = family ? familyVerbs[family as keyof typeof familyVerbs] : undefined;
-  return verb ? tr(verb) : (activityPresentation(kind.presentation)?.title() ?? tr('Used tools'));
+  return (
+    (verb ? tr(verb) : undefined) ??
+    rendererTitle(kind.presentation, plugins) ??
+    activityPresentation(kind.presentation)?.title() ??
+    tr('Used tools')
+  );
 }
 
 /** What a finished group did, one phrase per kind of step in the order they first came. */
-function activityVerbs(group: ProcessGroup, row: (id: string) => Row | undefined): string {
+function activityVerbs(
+  group: ProcessGroup,
+  row: (id: string) => Row | undefined,
+  plugins: ToolRendererLookup | null,
+): string {
   const work = groupWork(group, row);
   const ids = work ? group.rowIds.filter((id) => liveStepRow(row(id))) : group.rowIds;
   const kinds = [
@@ -805,7 +860,7 @@ function activityVerbs(group: ProcessGroup, row: (id: string) => Row | undefined
       return kind ? [kind] : [];
     }),
   ];
-  return [...new Set(kinds.map(stepVerb))].join(tr(', '));
+  return [...new Set(kinds.map((kind) => stepVerb(kind, plugins)))].join(tr(', '));
 }
 
 function GroupHeader(props: TurnPanelProps) {
@@ -823,8 +878,9 @@ function GroupHeader(props: TurnPanelProps) {
     const timer = setInterval(() => clock.set(Date.now()), 1000);
     cleanup(() => clearInterval(timer));
   });
+  const plugins = viewRuntimeContext();
   const counts = () =>
-    (desktop ? activityVerbs(props.group(), props.row) : '') ||
+    (desktop ? activityVerbs(props.group(), props.row, plugins) : '') ||
     activityCounts([props.group()], props.row) ||
     tr('Process');
   const desiredTitle = computed(() => {
@@ -834,10 +890,10 @@ function GroupHeader(props: TurnPanelProps) {
     if (activity.kind === 'retrying') return tr('Waiting to retry');
     const tool = props.toolActivity();
     if (tool)
-      return toolActivitySummary(
+      return runningToolTitle(
         tool,
-        tool.phase === 'preparing' ? tr('Preparing tool') : tr('Running tool'),
-        tool.title ? displayText(tool.title) : tool.source === 'native' ? '' : undefined,
+        canonicalCallForTool(tool, [props.group()], props.row),
+        plugins,
       );
     if (
       activity.kind === 'thinking' &&
@@ -852,7 +908,7 @@ function GroupHeader(props: TurnPanelProps) {
     if (groupLatestIsThought(props.group(), props.row)) return tr('Analyzing the request');
     const work = latestWork(props.group(), props.row);
     const latest = work ? work.lastCall : props.row(props.group().rowIds.at(-1) ?? '')?.tool?.call;
-    return latest ? activityTitle(latest) : tr('Working…');
+    return latest ? activityTitle(latest, plugins) : tr('Working…');
   });
   // On the desktop a title stays long enough to be read: one that is replaced
   // sooner is never shown, so the row does not flicker through every state.
@@ -881,7 +937,7 @@ function GroupHeader(props: TurnPanelProps) {
   // down every row would be read as a pattern, not as what each group did.
   const icon = () => {
     const presentation = groupLatestToolPresentation(props.group(), props.row);
-    return presentation === undefined ? undefined : activityIcon(presentation);
+    return presentation === undefined ? undefined : activityIcon(presentation, plugins);
   };
   if (desktop)
     return (

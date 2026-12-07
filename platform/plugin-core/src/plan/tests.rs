@@ -1416,3 +1416,157 @@ fn named_host_entries_form_acyclic_dag_and_reject_reserved_names() {
         "expected missing host entry diagnostic, got: {err}"
     );
 }
+
+#[test]
+fn upgraded_consumer_accepts_legacy_provider_with_omitted_optional_output_field() {
+    use crate::contract::{Method, MethodMode};
+
+    let tool_provider_contract = |with_presentation: bool| {
+        let mut props = json!({
+            "name": { "type": "string", "minLength": 1 },
+            "description": { "type": "string", "minLength": 1 },
+            "inputSchema": true,
+            "nestable": { "type": "boolean", "default": true }
+        });
+        if with_presentation {
+            props["presentation"] = json!({ "type": ["string", "null"] });
+        }
+        Contract {
+            name: "maka.agent.ToolProvider".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([(
+                    "listTools".into(),
+                    Method {
+                        mode: MethodMode::Query,
+                        progress: None,
+                        input: json!({ "type": "object", "additionalProperties": false }).into(),
+                        output: json!({
+                            "$defs": {
+                                "AgentToolProviderTool": {
+                                    "type": "object",
+                                    "properties": props,
+                                    "additionalProperties": false,
+                                    "required": ["name", "description", "inputSchema"]
+                                }
+                            },
+                            "type": "object",
+                            "properties": {
+                                "tools": {
+                                    "type": "array",
+                                    "items": { "$ref": "#/$defs/AgentToolProviderTool" }
+                                }
+                            },
+                            "additionalProperties": false,
+                            "required": ["tools"]
+                        })
+                        .into(),
+                        resources: BTreeMap::new(),
+                    },
+                )]),
+            },
+        }
+    };
+
+    let make_host =
+        |id: &str, imports: BTreeMap<String, Import>, exports: BTreeMap<String, Export>| {
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: id.into(),
+                    },
+                    configuration: json!({ "type": "object" }).into(),
+                    imports,
+                    exports,
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            }
+        };
+    let make_agent = |c: Contract| {
+        make_host(
+            "maka.agent.agent",
+            BTreeMap::from([(
+                "toolProviders".into(),
+                Import {
+                    contract: c,
+                    cardinality: Cardinality::Many { min: 0, max: 32 },
+                },
+            )]),
+            BTreeMap::new(),
+        )
+    };
+    let make_provider = |c: Contract| {
+        make_host(
+            "community.legacy-plugin",
+            BTreeMap::new(),
+            BTreeMap::from([(
+                "tools".into(),
+                Export {
+                    contract: c,
+                    availability: Availability::Required,
+                },
+            )]),
+        )
+    };
+
+    let input: Input = serde_json::from_value(json!({
+        "instances": {
+            "agent": {
+                "key": Uuid::from_u128(201),
+                "package": { "source": "pinned", "package": package("agent", 2) },
+                "usePackage": "host",
+                "bindings": {
+                    "toolProviders": [{ "kind": "instance", "path": ["legacy-plugin"], "export": "tools" }]
+                }
+            },
+            "legacy-plugin": {
+                "key": Uuid::from_u128(202),
+                "package": { "source": "pinned", "package": package("legacy-plugin", 1) },
+                "usePackage": "host"
+            }
+        }
+    }))
+    .unwrap();
+
+    // Upgraded Agent (accepts optional `presentation`) cleanly plans existing legacy ToolProvider@1 binding.
+    let mut upgraded = Packages::default();
+    upgraded
+        .insert(
+            package("agent", 2),
+            make_agent(tool_provider_contract(true)),
+        )
+        .unwrap();
+    upgraded
+        .insert(
+            package("legacy-plugin", 1),
+            make_provider(tool_provider_contract(false)),
+        )
+        .unwrap();
+    let plan = Plan::prepare(&input, &upgraded, &RemoteExports::new()).unwrap();
+    assert_eq!(
+        instance(&plan, &["agent"]).bindings["toolProviders"].len(),
+        1
+    );
+
+    // Reverse: legacy Agent (denies unknown fields) rejects newer ToolProvider@1 that may emit `presentation`.
+    let mut reverse = Packages::default();
+    reverse
+        .insert(
+            package("agent", 2),
+            make_agent(tool_provider_contract(false)),
+        )
+        .unwrap();
+    reverse
+        .insert(
+            package("legacy-plugin", 1),
+            make_provider(tool_provider_contract(true)),
+        )
+        .unwrap();
+    assert!(matches!(
+        Plan::prepare(&input, &reverse, &RemoteExports::new()),
+        Err(Error::Contract(_))
+    ));
+}

@@ -72008,6 +72008,9 @@ export const contracts: {
                     type: 'boolean',
                     default: true,
                   },
+                  presentation: {
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['name', 'description', 'inputSchema'],
@@ -90421,6 +90424,9 @@ export const contracts: {
                   description: {
                     type: 'string',
                   },
+                  icon: {
+                    type: ['string', 'null'],
+                  },
                   localizations: {
                     type: 'object',
                     additionalProperties: {
@@ -92094,6 +92100,9 @@ export const contracts: {
                   },
                   description: {
                     type: 'string',
+                  },
+                  icon: {
+                    type: ['string', 'null'],
                   },
                   localizations: {
                     type: 'object',
@@ -93829,6 +93838,9 @@ export const contracts: {
                   description: {
                     type: 'string',
                   },
+                  icon: {
+                    type: ['string', 'null'],
+                  },
                   localizations: {
                     type: 'object',
                     additionalProperties: {
@@ -93983,6 +93995,19 @@ export const contracts: {
                       },
                       presentation: {
                         type: 'string',
+                      },
+                      title: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/UiText',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                      icon: {
+                        type: ['string', 'null'],
                       },
                     },
                     additionalProperties: false,

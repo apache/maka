@@ -49,6 +49,7 @@ struct ProviderBinding {
     provider_index: usize,
     tool_name: String,
     input_projection: Projection,
+    presentation: Option<String>,
 }
 
 pub(super) struct Registry {
@@ -152,7 +153,8 @@ impl ToolPreparer for RunProviderTool {
                     message: "plugin tool is outside the current session permissions".into(),
                 });
             }
-            Ok(PreparedEffect::new(move |cancel| {
+            let presentation = binding.presentation.clone();
+            let prepared = PreparedEffect::new(move |cancel| {
                 Box::pin(async move {
                     access.target_for_context(&context).await?;
                     let floor = access.sandbox_floor(&context.call.origin).await?;
@@ -193,7 +195,11 @@ impl ToolPreparer for RunProviderTool {
                     )
                     .await
                 })
-            }))
+            });
+            Ok(match presentation {
+                Some(key) => prepared.presented(key),
+                None => prepared,
+            })
         })
     }
 }
@@ -455,6 +461,19 @@ async fn load_with_timeout(
                 );
                 continue;
             }
+            if let Some(key) = tool.presentation.as_deref()
+                && let Err(error) = maka_agent_facts::display::validate_presentation(key)
+            {
+                tracing::warn!(
+                    target: "maka_agent_native::tool_providers",
+                    provider_index,
+                    tool = %tool.name,
+                    presentation = %key,
+                    %error,
+                    "skipping plugin tool with invalid presentation key"
+                );
+                continue;
+            }
             let (input_projection, input_schema) = Projection::project(tool.input_schema);
             let definition = ToolDefinition {
                 provider: None,
@@ -486,6 +505,7 @@ async fn load_with_timeout(
                         provider_index,
                         tool_name: tool.name,
                         input_projection,
+                        presentation: tool.presentation,
                     });
                 }
                 Err(error) => {
@@ -572,24 +592,37 @@ mod tests {
                                     description: "colliding builtin".into(),
                                     input_schema: json!({"type": "object"}),
                                     nestable: false,
+                                    presentation: None,
                                 },
                                 ProvidedTool {
                                     name: "exec".into(),
                                     description: "reserved code mode name".into(),
                                     input_schema: json!({"type": "object"}),
                                     nestable: true,
+                                    presentation: None,
                                 },
                                 ProvidedTool {
                                     name: "BadSchemaTool".into(),
                                     description: "broken schema".into(),
                                     input_schema: json!({"type": 12345}),
                                     nestable: true,
+                                    presentation: None,
+                                },
+                                ProvidedTool {
+                                    name: "BadPresentationTool".into(),
+                                    description: "invalid presentation key".into(),
+                                    input_schema: json!({"type": "object"}),
+                                    nestable: true,
+                                    presentation: Some("invalid presentation key".into()),
                                 },
                                 ProvidedTool {
                                     name: "ArtifactCreate".into(),
                                     description: "create artifact".into(),
                                     input_schema: json!({"type": "object"}),
                                     nestable: true,
+                                    presentation: Some(
+                                        "openartifacts.open-artifacts@1/ArtifactCreate".into(),
+                                    ),
                                 },
                             ],
                         })
@@ -1001,8 +1034,13 @@ mod tests {
         assert_eq!(defs[0].name, "ArtifactCreate");
         assert!(catalog.as_catalog().contains("ArtifactCreate"));
         assert!(!catalog.as_catalog().contains("BadSchemaTool"));
+        assert!(!catalog.as_catalog().contains("BadPresentationTool"));
         assert!(!catalog.as_catalog().contains("exec"));
         assert_eq!(registry.bindings.len(), 1);
+        assert_eq!(
+            registry.bindings[0].presentation.as_deref(),
+            Some("openartifacts.open-artifacts@1/ArtifactCreate")
+        );
         let bound_id = frozen_bindings
             .get("ArtifactCreate")
             .and_then(|v| v.as_deref())

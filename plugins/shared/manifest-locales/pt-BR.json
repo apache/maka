@@ -87,6 +87,7 @@
   "title.Goal": "Meta",
   "title.Interface scale": "Escala da interface",
   "title.Jump to latest": "Ir para a mais recente",
+  "title.List notes": "Listar notas",
   "title.MCP servers": "Servidores MCP",
   "title.Manage a Goal, or start one with /goal followed by an objective": "Gerencie uma Meta ou inicie uma com /goal seguido de um objetivo",
   "title.Models": "Modelos",
@@ -98,6 +99,7 @@
   "title.Plugins": "Plugins",
   "title.Quick Links": "Links Rápidos",
   "title.Quick tools": "Ferramentas rápidas",
+  "title.Read note": "Ler nota",
   "title.Read this turn’s independent activity panel": "Ler o painel de atividade independente deste turno",
   "title.Remote Access": "Acesso remoto",
   "title.Reset interface scale to 100%": "Redefinir escala da interface para 100%",
@@ -119,5 +121,6 @@
   "title.System permissions": "Permissões do sistema",
   "title.Text Snippets": "Trechos de texto",
   "title.Web search": "Pesquisa na web",
+  "title.Write note": "Escrever nota",
   "title.Your persistent Bot conversation, created on first use": "Sua conversa persistente com o Bot, criada no primeiro uso"
 }

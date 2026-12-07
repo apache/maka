@@ -235,6 +235,7 @@ function PluginGroup(props: {
               leading={
                 <PluginIcon
                   packageId={row().package.id}
+                  icon={row().presentation?.icon}
                   muted={row().disabled || row().parentDisabled}
                 />
               }
