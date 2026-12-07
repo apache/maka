@@ -24,17 +24,65 @@ use nsh_platform_macos::{
     ComponentContext, Components, NativeComponent,
     objc2::{
         AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-        rc::Retained, runtime::ProtocolObject,
+        rc::Retained,
+        runtime::{AnyObject, ProtocolObject},
     },
     objc2_app_kit::{
         NSCompositingOperation, NSDragOperation, NSDraggingContext, NSDraggingItem,
         NSDraggingSession, NSDraggingSource, NSEvent, NSImage, NSResponder, NSView, NSWorkspace,
     },
     objc2_foundation::{
-        NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
+        NSArray, NSDictionary, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
     },
 };
 use std::{cell::Cell, path::Path, rc::Rc};
+
+// AppKit's IconServices cache can keep serving the old placeholder icon for a
+// replaced helper bundle at the same path; reading the declared `.icns` file
+// directly bypasses that stale cache while preserving Workspace fallback for
+// bundles whose icons live in asset catalogs.
+fn bundle_icon(application: &Path) -> Option<Retained<NSImage>> {
+    let plist_path = application.join("Contents/Info.plist");
+    let plist_url = NSURL::fileURLWithPath(&NSString::from_str(plist_path.to_str()?));
+    // SAFETY: Property-list dictionaries always use NSString keys; AnyObject
+    // accepts any plist value object, and the looked-up entry is checked via downcast.
+    let info = unsafe {
+        NSDictionary::<NSString, AnyObject>::dictionaryWithContentsOfURL_error(&plist_url)
+    }
+    .ok()?;
+    let key = NSString::from_str("CFBundleIconFile");
+    let icon_name = info
+        .objectForKey(&key)?
+        .downcast::<NSString>()
+        .ok()?
+        .to_string();
+    let icon_name = icon_name.trim();
+    if icon_name.is_empty() {
+        return None;
+    }
+    let mut components = Path::new(icon_name).components();
+    let std::path::Component::Normal(name) = components.next()? else {
+        return None;
+    };
+    if components.next().is_some() {
+        return None;
+    }
+    let resources = application.join("Contents/Resources");
+    let icon_path = if Path::new(name).extension().is_some() {
+        resources.join(name)
+    } else {
+        let icns = resources.join(format!("{}.icns", name.to_string_lossy()));
+        if icns.is_file() {
+            icns
+        } else {
+            resources.join(name)
+        }
+    };
+    let icon_path = NSString::from_str(icon_path.to_str()?);
+    let image = NSImage::initWithContentsOfFile(NSImage::alloc(), &icon_path)?;
+    let size = image.size();
+    (image.isValid() && size.width > 0.0 && size.height > 0.0).then_some(image)
+}
 
 /// The caller supplies the verified Host application; UI props cannot choose it.
 pub(crate) fn register(
@@ -47,7 +95,8 @@ pub(crate) fn register(
         .to_str()
         .ok_or("the permission application's path is not valid UTF-8")?;
     let path = NSString::from_str(path);
-    let icon = NSWorkspace::sharedWorkspace().iconForFile(&path);
+    let icon = bundle_icon(application)
+        .unwrap_or_else(|| NSWorkspace::sharedWorkspace().iconForFile(&path));
     let url = NSURL::fileURLWithPath(&path);
     components.register(
         "maka.permissionApplication",

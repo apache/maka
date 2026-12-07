@@ -594,6 +594,10 @@ mod tests {
                 "bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/Info.plist",
                 b"<plist version=\"1.0\"/>\n",
             );
+            append(
+                "bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/Resources/Maka.icns",
+                b"icns",
+            );
             append(target.host_shell().unwrap(), &binary);
             for name in [
                 "bin/Maka.app/Contents/_CodeSignature/CodeResources",
@@ -916,6 +920,12 @@ mod tests {
                 Some(
                     "bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/_CodeSignature/CodeResources",
                 ),
+            ),
+            (
+                macos,
+                None,
+                false,
+                Some("bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/Resources/Maka.icns"),
             ),
             (
                 macos,

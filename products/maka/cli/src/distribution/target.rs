@@ -116,6 +116,7 @@ impl Target {
                 "bin/Maka.app/Contents/Resources/NOTICE",
                 "bin/Maka.app/Contents/Resources/THIRD_PARTY_NOTICES.txt",
                 "bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/Info.plist",
+                "bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/Resources/Maka.icns",
                 "bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/_CodeSignature/CodeResources",
             ],
             _ => &[],
