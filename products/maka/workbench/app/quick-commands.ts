@@ -37,8 +37,11 @@ const isChoice = (value: unknown): value is CommandChoice => {
   );
 };
 
-const LEGACY_QUICK_QA_HISTORY_KEY = 'conversations-ui/quickConversations/history';
-const CURRENT_QUICK_QA_HISTORY_KEY = 'quick-qa-ui/tool/history';
+const LEGACY_ENTRY_KEYS: readonly (readonly [legacy: string, current: string])[] = [
+  ['conversations-ui/quickConversations/history', 'quick-qa-ui/tool/history'],
+  ['conversations-ui/quickConversations/bot', 'quick-chat-ui/tool/bot'],
+  ['conversations-ui/quickConversations/sessions', 'quick-chat-ui/tool/sessions'],
+];
 
 /** Stored choices; damaged data is an error, not an empty set that would drop them on save. */
 export function parseChoices(stored: string | null): CommandChoices {
@@ -55,15 +58,19 @@ export function migrateChoices(choices: CommandChoices): {
   value: CommandChoices;
   migrated: boolean;
 } {
-  if (!Object.hasOwn(choices, LEGACY_QUICK_QA_HISTORY_KEY)) {
-    return { value: choices, migrated: false };
+  let migrated = false;
+  let next: Record<string, CommandChoice> | null = null;
+  for (const [legacyKey, currentKey] of LEGACY_ENTRY_KEYS) {
+    if (!Object.hasOwn(choices, legacyKey)) continue;
+    if (next === null) next = { ...choices };
+    const legacy = next[legacyKey];
+    delete next[legacyKey];
+    if (legacy !== undefined && !Object.hasOwn(next, currentKey)) {
+      next[currentKey] = legacy;
+    }
+    migrated = true;
   }
-  const { [LEGACY_QUICK_QA_HISTORY_KEY]: legacy, ...rest } = choices;
-  const value =
-    legacy !== undefined && !Object.hasOwn(rest, CURRENT_QUICK_QA_HISTORY_KEY)
-      ? { ...rest, [CURRENT_QUICK_QA_HISTORY_KEY]: legacy }
-      : rest;
-  return { value, migrated: true };
+  return { value: next ?? choices, migrated };
 }
 
 /** `choices` with `key`'s choice changed; an emptied choice is dropped. */

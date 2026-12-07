@@ -317,11 +317,22 @@ const INLINE_MENTION_RE =
 const INLINE_ROLE_MENTION_RE =
   /\[@(?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka:\/\/role\/([a-z0-9][a-z0-9_-]*)\)/g;
 
-/** Extract deduplicated Agent session IDs referenced via inline [@Title](maka://session/<id>) tokens. */
+function isBlockquoteLine(line: string): boolean {
+  return line.trimStart().startsWith('>');
+}
+
+function stripBlockquoteLines(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .filter((line) => !isBlockquoteLine(line))
+    .join('\n');
+}
+
+/** Extract deduplicated Agent session IDs referenced via inline [@Title](maka://session/<id>) tokens outside blockquotes. */
 export function extractInlineMentionIds(text: string): string[] {
   const ids: string[] = [];
   const seen = new Set<string>();
-  for (const match of text.matchAll(INLINE_MENTION_RE)) {
+  for (const match of stripBlockquoteLines(text).matchAll(INLINE_MENTION_RE)) {
     const id = match[1] ?? match[2];
     if (id && !seen.has(id)) {
       seen.add(id);
@@ -331,11 +342,11 @@ export function extractInlineMentionIds(text: string): string[] {
   return ids;
 }
 
-/** Extract deduplicated Role slugs referenced via inline [@Role](maka://role/<slug>) tokens. */
+/** Extract deduplicated Role slugs referenced via inline [@Role](maka://role/<slug>) tokens outside blockquotes. */
 export function extractInlineRoleMentions(text: string): string[] {
   const slugs: string[] = [];
   const seen = new Set<string>();
-  for (const match of text.matchAll(INLINE_ROLE_MENTION_RE)) {
+  for (const match of stripBlockquoteLines(text).matchAll(INLINE_ROLE_MENTION_RE)) {
     const slug = match[1];
     if (slug && !seen.has(slug)) {
       seen.add(slug);
@@ -345,7 +356,7 @@ export function extractInlineRoleMentions(text: string): string[] {
   return slugs;
 }
 
-/** Replace inline [@...](maka://role/<slug>) tokens with concrete [@Title](maka://session/<id>) links. */
+/** Replace inline [@...](maka://role/<slug>) tokens outside blockquotes with concrete [@Title](maka://session/<id>) links. */
 export function replaceInlineRoleMention(
   text: string,
   slug: string,
@@ -358,7 +369,12 @@ export function replaceInlineRoleMention(
     'g',
   );
   const replacement = formatInlineMention(sessionId, title, 'agent').trimEnd();
-  return text.replace(re, replacement);
+  return text
+    .split(/(\r?\n)/)
+    .map((part, idx) =>
+      idx % 2 === 1 || isBlockquoteLine(part) ? part : part.replace(re, replacement),
+    )
+    .join('');
 }
 
 /** Remove all inline mention tokens targeting a given sessionId from draft text. */

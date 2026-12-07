@@ -586,9 +586,10 @@ pub(crate) fn catalog(
                 (None, Group::PluginManagement, None)
             } else if contract.name == "maka.notes.Notes" && contract.version == 1 {
                 let kind = match selection.method.as_str() {
-                    "list" => Some(Kind::ListNotes),
+                    "list" | "search" => Some(Kind::ListNotes),
                     "read" => Some(Kind::ReadNote),
                     "write" => Some(Kind::WriteNote),
+                    "applyPatch" => Some(Kind::PatchNote),
                     _ => None,
                 };
                 (kind, Group::Other, None)

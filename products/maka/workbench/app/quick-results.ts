@@ -28,8 +28,11 @@ export type Usage = Readonly<Record<string, Used>>;
 const weight = (used: Used | undefined) =>
   used === undefined ? 0 : Math.min(used.uses, 50) + Math.min(used.lastUsed / 1e13, 1);
 
-const LEGACY_QUICK_QA_HISTORY_KEY = 'conversations-ui/quickConversations/history';
-const CURRENT_QUICK_QA_HISTORY_KEY = 'quick-qa-ui/tool/history';
+const LEGACY_USAGE_KEYS: readonly (readonly [legacy: string, current: string])[] = [
+  ['conversations-ui/quickConversations/history', 'quick-qa-ui/tool/history'],
+  ['conversations-ui/quickConversations/bot', 'quick-chat-ui/tool/bot'],
+  ['conversations-ui/quickConversations/sessions', 'quick-chat-ui/tool/sessions'],
+];
 
 export function parseUsage(stored: string | null): Usage {
   if (stored === null) return {};
@@ -40,15 +43,19 @@ export function parseUsage(stored: string | null): Usage {
 }
 
 export function migrateUsage(usage: Usage): { value: Usage; migrated: boolean } {
-  if (!Object.hasOwn(usage, LEGACY_QUICK_QA_HISTORY_KEY)) {
-    return { value: usage, migrated: false };
+  let migrated = false;
+  let next: Record<string, Used> | null = null;
+  for (const [legacyKey, currentKey] of LEGACY_USAGE_KEYS) {
+    if (!Object.hasOwn(usage, legacyKey)) continue;
+    if (next === null) next = { ...usage };
+    const legacy = next[legacyKey];
+    delete next[legacyKey];
+    if (legacy !== undefined && !Object.hasOwn(next, currentKey)) {
+      next[currentKey] = legacy;
+    }
+    migrated = true;
   }
-  const { [LEGACY_QUICK_QA_HISTORY_KEY]: legacy, ...rest } = usage;
-  const value =
-    legacy !== undefined && !Object.hasOwn(rest, CURRENT_QUICK_QA_HISTORY_KEY)
-      ? { ...rest, [CURRENT_QUICK_QA_HISTORY_KEY]: legacy }
-      : rest;
-  return { value, migrated: true };
+  return { value: next ?? usage, migrated };
 }
 
 export function recordUse(usage: Usage, key: string, at: number): Usage {
@@ -97,11 +104,11 @@ export function recommended<
 export const isFrequent = (used: Used) => used.uses >= FREQUENT_USES;
 
 export const STARTER_COMMANDS: readonly string[] = [
-  'maka.conversations/bot',
+  'maka.quick-chat/bot',
   'maka.applications/search',
   'maka.clipboard-history/history',
   'maka.screenshot/capture',
-  'maka.conversations/sessions',
+  'maka.quick-chat/sessions',
   'maka.file-search/search',
   'maka.symbols/symbols',
 ];

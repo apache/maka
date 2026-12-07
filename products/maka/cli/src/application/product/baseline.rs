@@ -206,8 +206,13 @@ mod tests {
     use maka_event_log::applications::PreparedApplication;
     use maka_plugin_core::composition::PackageUse;
 
-    #[tokio::test]
-    async fn rebase_adds_quick_qa_ui_in_place_while_preserving_existing_identities() {
+    async fn assert_rebase_adds_ui_child(
+        legacy_release: &str,
+        package_id: &str,
+        child_slot: &str,
+        identity_slots: &[&str],
+        expected_contributions: &[&str],
+    ) -> PreparedApplication {
         let (bundled, authoring) = super::super::load_product().unwrap();
         let release = super::super::bundle_fingerprint().unwrap();
         let workspace = tempfile::tempdir().unwrap();
@@ -237,9 +242,10 @@ mod tests {
         let mut legacy_files = current_baseline.files().clone();
         let mut legacy_meta: Metadata =
             serde_json::from_slice(legacy_files.get(METADATA).unwrap()).unwrap();
-        legacy_meta.release = "pre-quick-qa-baseline".into();
-        legacy_meta.identities.remove("quick-qa");
-        legacy_meta.identities.remove("quick-qa-ui");
+        legacy_meta.release = legacy_release.into();
+        for slot in identity_slots {
+            legacy_meta.identities.remove(*slot);
+        }
         let preserved_identities = legacy_meta.identities.clone();
         legacy_files.insert(METADATA.into(), serde_json::to_vec(&legacy_meta).unwrap());
 
@@ -248,7 +254,7 @@ mod tests {
         legacy_manifest["application"]["composition"]["children"]
             .as_object_mut()
             .unwrap()
-            .remove("quick-qa-ui");
+            .remove(child_slot);
         legacy_files.insert(
             "maka.extension.json".into(),
             serde_json::to_vec(&legacy_manifest).unwrap(),
@@ -258,7 +264,7 @@ mod tests {
         let legacy_input = wrapped(&legacy_baseline);
         let legacy_installed: Vec<Package> = bundled
             .values()
-            .filter(|pkg| pkg.application_ref().id != "maka.quick-qa")
+            .filter(|pkg| pkg.application_ref().id != package_id)
             .cloned()
             .chain([legacy_baseline])
             .collect();
@@ -270,7 +276,7 @@ mod tests {
                 .plan()
                 .instances()
                 .values()
-                .all(|inst| inst.package.id != "maka.quick-qa")
+                .all(|inst| inst.package.id != package_id)
         );
 
         let (rebased_input, rebased_baseline) = rebase(
@@ -294,8 +300,12 @@ mod tests {
                 "rebase must preserve identity for slot {slot}"
             );
         }
-        assert!(rebased_meta.identities.contains_key("quick-qa"));
-        assert!(rebased_meta.identities.contains_key("quick-qa-ui"));
+        for slot in identity_slots {
+            assert!(
+                rebased_meta.identities.contains_key(*slot),
+                "rebased metadata must allocate identity for slot {slot}"
+            );
+        }
 
         let upgraded_packages: Vec<Package> = bundled
             .values()
@@ -304,23 +314,67 @@ mod tests {
             .collect();
         let upgraded =
             PreparedApplication::new(rebased_input, Vec::new(), upgraded_packages).unwrap();
-        let quick_qa = upgraded
+        let instance = upgraded
             .plan()
             .instances()
             .values()
-            .find(|inst| inst.path == ["quick-qa-ui"])
-            .expect("rebased deployment must include quick-qa-ui");
-        assert_eq!(quick_qa.package.id, "maka.quick-qa");
-        assert_eq!(quick_qa.use_package, PackageUse::Ui);
+            .find(|inst| inst.path == [child_slot])
+            .unwrap_or_else(|| panic!("rebased deployment must include {child_slot}"));
+        assert_eq!(instance.package.id, package_id);
+        assert_eq!(instance.use_package, PackageUse::Ui);
         assert!(
-            !quick_qa.bindings.get("agent").map_or(true, Vec::is_empty),
-            "quick-qa-ui must bind the agent service"
+            !instance.bindings.get("agent").map_or(true, Vec::is_empty),
+            "{child_slot} must bind the agent service"
         );
-        let ui = quick_qa
+        let ui = instance
             .ui_entry()
-            .expect("quick-qa-ui must expose a UI entry");
-        assert!(ui.contributions.contains_key("tool"));
-        assert!(ui.contributions.contains_key("question"));
-        assert!(ui.contributions.contains_key("preferences"));
+            .unwrap_or_else(|| panic!("{child_slot} must expose a UI entry"));
+        for contribution in expected_contributions {
+            assert!(
+                ui.contributions.contains_key(*contribution),
+                "{child_slot} must contribute {contribution}"
+            );
+        }
+        upgraded
+    }
+
+    #[tokio::test]
+    async fn rebase_adds_quick_qa_ui_in_place_while_preserving_existing_identities() {
+        assert_rebase_adds_ui_child(
+            "pre-quick-qa-baseline",
+            "maka.quick-qa",
+            "quick-qa-ui",
+            &["quick-qa", "quick-qa-ui"],
+            &["tool", "question", "preferences"],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rebase_adds_quick_chat_ui_in_place_while_preserving_existing_identities() {
+        let upgraded = assert_rebase_adds_ui_child(
+            "pre-quick-chat-baseline",
+            "maka.quick-chat",
+            "quick-chat-ui",
+            &["quick-chat", "quick-chat-ui"],
+            &["tool"],
+        )
+        .await;
+
+        let conversations = upgraded
+            .plan()
+            .instances()
+            .values()
+            .find(|inst| inst.path == ["conversations-ui"])
+            .expect("rebased deployment must keep conversations-ui");
+        let conversations_ui = conversations
+            .ui_entry()
+            .expect("conversations-ui must expose a UI entry");
+        assert!(
+            !conversations_ui
+                .contributions
+                .contains_key("quickConversations"),
+            "conversations-ui must no longer contribute quickConversations"
+        );
     }
 }

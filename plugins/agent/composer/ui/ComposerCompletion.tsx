@@ -36,6 +36,7 @@ import { matchComposerCommand } from '../../../../products/maka/workbench/app/co
 import {
   completionToken,
   fileInvocation,
+  noteInvocation,
   referenceEdit,
   sessionInvocation,
   validSelection,
@@ -462,11 +463,40 @@ export function createComposerCompletion(options: Options) {
       true,
     );
   };
+  const lookupNotes = async (read: Read) => {
+    const searchNotes = read.owner.completion.notes;
+    if (!searchNotes) return;
+    let notes: readonly { id: string; title: string; uri: string }[];
+    try {
+      notes = await searchNotes(read.inputQuery);
+    } catch {
+      return;
+    }
+    if (notes.length === 0) return;
+    appendRows(
+      read,
+      notes.slice(0, 8).map((note) =>
+        row(read, {
+          id: `note:${note.id}`,
+          kind: 'insert',
+          insert: noteInvocation(note),
+          title: note.title || note.id,
+          detail: note.id !== note.title ? note.id : undefined,
+          get heading() {
+            return tr('Notes');
+          },
+          icon: 'note',
+        }),
+      ),
+      true,
+    );
+  };
   const lookup = async (read: Read): Promise<void> => {
     if (read.source === 'files') return lookupFiles(read);
     if (read.source === 'references') {
       for (const result of await Promise.allSettled([
         lookupRoles(read),
+        lookupNotes(read),
         lookupSessions(read),
         lookupFiles(read),
       ])) {

@@ -4116,6 +4116,25 @@ export type TerminalReadDisplayOutput_Color =
        */
       rgb: [number, number, number];
     };
+export type NotesApplyPatchOutput_NotesApplyPatchChange =
+  | {
+      kind: 'added';
+      note: NotesApplyPatchOutput_NoteDocument;
+    }
+  | {
+      kind: 'updated';
+      note: NotesApplyPatchOutput_NoteDocument;
+    }
+  | {
+      kind: 'deleted';
+      id: string;
+    }
+  | {
+      kind: 'moved';
+      fromId: string;
+      note: NotesApplyPatchOutput_NoteDocument;
+    };
+export type NotesReadInput_NotesReadMode = 'full' | 'outline';
 export type NotesWriteInput_NotesWriteAction = 'write' | 'patch' | 'move';
 
 export interface ServiceMethods {
@@ -7285,6 +7304,31 @@ export interface ServiceMethods {
         receivedBytes: number;
       };
     };
+    applyPatch: {
+      mode: 'mutation';
+      input: {
+        patch?: string | null;
+        moves?: NotesApplyPatchInput_NoteMoveOp[];
+        expectedRevisions?: {
+          [k: string]: string | undefined;
+        };
+      };
+      output:
+        | {
+            kind: 'applied';
+            changes: NotesApplyPatchOutput_NotesApplyPatchChange[];
+          }
+        | {
+            kind: 'conflict';
+            id: string;
+            expectedRevision: string;
+            current: NotesApplyPatchOutput_NoteDocument;
+          }
+        | {
+            kind: 'not_found';
+            id: string;
+          };
+    };
     beginAssetUpload: {
       mode: 'mutation';
       input: {
@@ -7462,9 +7506,17 @@ export interface ServiceMethods {
       mode: 'query';
       input: {
         id: string;
+        mode?: NotesReadInput_NotesReadMode;
+        heading?: string | null;
+        startLine?: number | null;
+        endLine?: number | null;
       };
       output: {
         note?: NotesReadOutput_NoteDocument | null;
+        outline?: NotesReadOutput_NoteOutlineHeading[] | null;
+        totalLines?: number | null;
+        startLine?: number | null;
+        endLine?: number | null;
       };
     };
     readAsset: {
@@ -7499,6 +7551,23 @@ export interface ServiceMethods {
       };
       output: {
         asset?: NotesResolveAssetOutput_NotesResolvedAsset | null;
+      };
+    };
+    search: {
+      mode: 'query';
+      input: {
+        query?: string | null;
+        folder?: string | null;
+        tag?: string | null;
+        status?: string | null;
+        limit?: number | null;
+        offset?: number | null;
+      };
+      output: {
+        notes: NotesSearchOutput_NoteSearchHit[];
+        folders?: string[];
+        totalMatches: number;
+        truncated: boolean;
       };
     };
     storeAsset: {
@@ -10466,6 +10535,18 @@ export interface TerminalReadDisplayOutput_Style {
 export interface SkillLibraryCandidatesInput_SkillLibraryCandidateDirectory {
   path: string;
 }
+export interface NotesApplyPatchInput_NoteMoveOp {
+  from: string;
+  to: string;
+}
+export interface NotesApplyPatchOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
+}
 export interface NotesCreateOutput_NoteDocument {
   id: string;
   title: string;
@@ -10534,6 +10615,12 @@ export interface NotesReadOutput_NoteDocument {
   revision: string;
   updatedAt: number;
 }
+export interface NotesReadOutput_NoteOutlineHeading {
+  level: number;
+  text: string;
+  startLine: number;
+  endLine: number;
+}
 export interface NotesReadAssetOutput_NoteAsset {
   id: string;
   uri: string;
@@ -10547,6 +10634,22 @@ export interface NotesResolveAssetOutput_NotesResolvedAsset {
   mimeType: string;
   byteLength: number;
   playbackUrl: string;
+}
+export interface NotesSearchOutput_NoteSearchHit {
+  id: string;
+  title: string;
+  uri: string;
+  status: string;
+  tags: string[];
+  priority?: string | null;
+  links: string[];
+  revision: string;
+  updatedAt: number;
+  matches?: NotesSearchOutput_NoteSearchMatch[];
+}
+export interface NotesSearchOutput_NoteSearchMatch {
+  line: number;
+  snippet: string;
 }
 export interface NotesWatchOutput_NotesMovedNoteRef {
   fromId: string;

@@ -52,10 +52,10 @@ export function CompactComposer(props: {
     if (!session) return '';
     return session.error() || session.sends().find((send) => send.state === 'failed')?.detail || '';
   };
-  const blockWarning = sendBlockNotice(() => props.session()?.sendBlock() ?? null, [
-    'attachments',
-    'draft',
-  ]);
+  const blockWarning = sendBlockNotice(
+    () => props.session()?.sendBlock() ?? null,
+    ['attachments', 'draft'],
+  );
   const send = () => {
     const session = props.session();
     if (!session || unavailable()) return;

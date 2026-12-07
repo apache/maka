@@ -40,6 +40,7 @@ export const packageNames = [
   'calculator',
   'applications',
   'quick-library',
+  'quick-chat',
   'quick-qa',
   'notes',
   'screenshot',
@@ -78,6 +79,7 @@ export const instanceNames = [
   'calculator-ui',
   'applications-ui',
   'quick-library-ui',
+  'quick-chat-ui',
   'quick-qa-ui',
   'notes-ui',
   'screenshot-ui',
@@ -153,6 +155,7 @@ const defaultUi = {
   'calculator-ui': { package: 'calculator', views: {} },
   'applications-ui': { package: 'applications', views: {} },
   'quick-library-ui': { package: 'quick-library', views: {} },
+  'quick-chat-ui': { package: 'quick-chat', views: {} },
   'quick-qa-ui': { package: 'quick-qa', views: {} },
   'notes-ui': { package: 'notes', views: {} },
   'screenshot-ui': { package: 'screenshot', views: {} },
@@ -342,14 +345,14 @@ export function composition(configuration: CompositionConfiguration): Applicatio
     ],
     receipts: [{ kind: 'instance' as const, path: ['receipts'], export: 'Receipts' }],
   };
-  const { notes: _notes, ...conversationsBindings } = bindings;
-  source.host.instances['conversations-ui']!.bindings = conversationsBindings;
+  source.host.instances['conversations-ui']!.bindings = bindings;
   source.host.instances['settings-ui']!.bindings = selectUiBindings(bindings, settingsUiImports);
   source.host.instances['workspace-files-ui']!.bindings = selectUiBindings(
     bindings,
     workspaceUiImports,
   );
   source.host.instances['notes-ui']!.bindings = selectUiBindings(bindings, ['agent', 'notes']);
+  source.host.instances['quick-chat-ui']!.bindings = selectUiBindings(bindings, ['agent']);
   source.host.instances['quick-qa-ui']!.bindings = selectUiBindings(bindings, ['agent']);
   return source;
 }

@@ -631,3 +631,137 @@ pub fn render_session_references(
     out.push_str("</session_references>");
     Some(out)
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteReference {
+    pub label: String,
+    pub note_id: String,
+}
+
+fn decode_note_uri_segment(raw: &str) -> String {
+    let without_fragment = raw.split(['#', '?']).next().unwrap_or(raw);
+    let bytes = without_fragment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[idx + 1]), hex(bytes[idx + 2]))
+        {
+            out.push((hi << 4) | lo);
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| without_fragment.to_owned())
+}
+
+/// Extract `[@Title](note://<id>)` and `[Title](note://<id>)` links in message text.
+pub fn extract_note_references(text: &str) -> Vec<NoteReference> {
+    const PREFIX: &str = "](note://";
+    let mut found: Vec<NoteReference> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while let Some(rel) = text[i..].find(PREFIX) {
+        let marker = i + rel;
+        let id_start = marker + PREFIX.len();
+        let Some(rel_end) = text[id_start..].find(')') else {
+            break;
+        };
+        let encoded_id = text[id_start..id_start + rel_end].trim();
+        let decoded_id = decode_note_uri_segment(encoded_id);
+        let valid_id = !encoded_id.is_empty()
+            && !decoded_id.is_empty()
+            && decoded_id.len() <= 512
+            && !encoded_id.chars().any(char::is_whitespace);
+        if valid_id && seen.insert(decoded_id.clone()) {
+            // Walk back to the opening '[' on the same line, skipping escaped '\]'.
+            let mut open = marker;
+            let mut label_start = None;
+            while open > 0 {
+                open -= 1;
+                if bytes[open] == b'\n' || bytes[open] == b'\r' {
+                    break;
+                }
+                if bytes[open] == b'[' && (open == 0 || bytes[open - 1] != b'\\') {
+                    label_start = Some(open + 1);
+                    break;
+                }
+            }
+            let raw_label = label_start.map_or("", |s| &text[s..marker]);
+            let unescaped = raw_label.replace("\\]", "]").replace("\\\\", "\\");
+            let clean = unescaped
+                .trim()
+                .strip_prefix('@')
+                .unwrap_or(unescaped.trim())
+                .trim();
+            let label = if clean.is_empty() {
+                decoded_id.clone()
+            } else {
+                clean.to_owned()
+            };
+            found.push(NoteReference {
+                label,
+                note_id: decoded_id,
+            });
+        }
+        i = id_start + rel_end + 1;
+    }
+    found
+}
+
+pub fn render_note_references(message_text: &str) -> Option<String> {
+    let refs = extract_note_references(message_text);
+    if refs.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "<note_references>\nReferenced personal Notes (metadata grants no read authority; read via NoteRead when needed):\n",
+    );
+    for r in refs {
+        let read_arg = serde_json::json!({"id": r.note_id});
+        let label = serde_json::to_string(&r.label).expect("label string");
+        out.push_str(&format!("- Note {label}: NoteRead({read_arg})\n"));
+    }
+    out.push_str("</note_references>");
+    Some(out)
+}
+
+#[cfg(test)]
+mod note_ref_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_and_renders_note_mentions_deduplicated() {
+        let msg = "Compare [@Architecture](note://specs/arch) with [Draft](note://Meeting%20Notes/v1%20%28draft%29) and [@Architecture](note://specs/arch).";
+        let refs = extract_note_references(msg);
+        assert_eq!(
+            refs,
+            vec![
+                NoteReference {
+                    label: "Architecture".into(),
+                    note_id: "specs/arch".into(),
+                },
+                NoteReference {
+                    label: "Draft".into(),
+                    note_id: "Meeting Notes/v1 (draft)".into(),
+                },
+            ]
+        );
+        let rendered = render_note_references(msg).unwrap();
+        assert!(rendered.contains("<note_references>"));
+        assert!(rendered.contains(r#"NoteRead({"id":"specs/arch"})"#));
+        assert!(rendered.contains(r#"NoteRead({"id":"Meeting Notes/v1 (draft)"})"#));
+    }
+}

@@ -7926,6 +7926,7 @@ dependencies = [
 name = "maka-notes-native"
 version = "0.3.0"
 dependencies = [
+ "apply-patch",
  "base64 0.23.1",
  "futures-util",
  "hex",

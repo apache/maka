@@ -55,6 +55,8 @@
   "pkg.maka.file-search.displayName": "ファイル検索",
   "pkg.maka.notes.description": "リッチメディア、インタラクティブブロック、ワークスペース Markdown の統合編集に対応した Agent ネイティブのライブドキュメント。",
   "pkg.maka.notes.displayName": "ノート",
+  "pkg.maka.quick-chat.description": "クイックランチャーから Maka Bot とチャットしたり、最近のセッションを再開したり、ロールを指定して新しい会話を始められます。",
+  "pkg.maka.quick-chat.displayName": "クイックチャット",
   "pkg.maka.quick-library.description": "設定で管理するスニペット、メモ、リンクをクイックランチャーからすぐに検索できます。",
   "pkg.maka.quick-library.displayName": "クイックライブラリ",
   "pkg.maka.quick-qa.description": "クイックランチャーから素早く質問し、最近の Q&A 履歴を閲覧して、どのスレッドも通常の会話として続けられます。",

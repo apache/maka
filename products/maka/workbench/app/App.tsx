@@ -1317,11 +1317,6 @@ function App(
       },
     };
   }
-  const openBot = async () => {
-    const owner = session();
-    if (!owner) throw new Error(tr('Maka Bot could not be opened'));
-    return owner.openBot();
-  };
   const openAssistant = (id: string, message?: string): boolean => {
     // Navigation or dismissal may have won while the launcher was preparing the draft.
     if (!alive || blocked() || !launcherOpened() || id === selected() || sideFor(id)) return false;
@@ -1557,7 +1552,6 @@ function App(
             if (!(await closeLauncher())) return false;
             return showSession(id);
           }}
-          openBot={openBot}
           vacate={vacate}
           open={openAssistant}
           opened={launcherOpened}

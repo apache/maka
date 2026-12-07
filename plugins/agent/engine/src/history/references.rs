@@ -73,6 +73,10 @@ pub(super) fn text(
         text.push_str("\n\n");
         text.push_str(&session_refs);
     }
+    if let Some(note_refs) = maka_agent_facts::input::render_note_references(&content.text) {
+        text.push_str("\n\n");
+        text.push_str(&note_refs);
+    }
     if let Some(stage_ctx) = &content.stage_context {
         text.push_str("\n\n");
         text.push_str(

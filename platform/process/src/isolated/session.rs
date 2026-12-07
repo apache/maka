@@ -24,13 +24,14 @@ use std::{io, path::PathBuf};
 pub struct SessionSpool {
     resource: PathBuf,
     snapshot: FileIdentity,
+    _lock: std::fs::File,
     pub input: tokio::fs::File,
     pub output: tokio::fs::File,
 }
 impl SessionSpool {
     pub async fn open(resource: Descriptor) -> io::Result<Self> {
         let path = resource.resource_ref.clone();
-        let (snapshot, input, output) = tokio::task::spawn_blocking(move || {
+        let (snapshot, lock, input, output) = tokio::task::spawn_blocking(move || {
             use std::io::Write;
             let pinned = evidence::pin(&path)?;
             let snapshot = evidence::snapshot_identity(&pinned.owner)?;
@@ -53,24 +54,55 @@ impl SessionSpool {
                 #[cfg(windows)]
                 super::fs::create(&pinned.owner, name.as_ref())
             };
-            let mut started = file("started.json")?;
-            started.write_all(
-                &serde_json::to_vec(&Started {
-                    helper_pid: std::process::id(),
-                })
-                .map_err(io::Error::other)?,
-            )?;
-            started.sync_all()?;
-            let input = file("stdin.bin")?;
-            let output = file("stdout.bin")?;
-            file("stderr.bin")?;
-            Ok::<_, io::Error>((snapshot, input, output))
+            // Lock a hidden pending file first, then publish it atomically as
+            // session.lock only after started.json and stream files exist so an
+            // observer never sees an unlocked or half-initialized session.lock.
+            let pending_lock = ".session.lock.pending";
+            let lock = file(pending_lock)?;
+            let published = (|| {
+                lock.try_lock().map_err(io::Error::other)?;
+                let mut started = file("started.json")?;
+                started.write_all(
+                    &serde_json::to_vec(&Started {
+                        helper_pid: std::process::id(),
+                    })
+                    .map_err(io::Error::other)?,
+                )?;
+                started.sync_all()?;
+                let input = file("stdin.bin")?;
+                let output = file("stdout.bin")?;
+                file("stderr.bin")?;
+                #[cfg(unix)]
+                super::fs::rename_noreplace(&pinned.owner, pending_lock, "session.lock")?;
+                #[cfg(windows)]
+                super::fs::rename_noreplace(
+                    &lock,
+                    &pinned.owner,
+                    std::ffi::OsStr::new("session.lock"),
+                )?;
+                Ok::<_, io::Error>((input, output))
+            })();
+            match published {
+                Ok((input, output)) => Ok::<_, io::Error>((snapshot, lock, input, output)),
+                Err(error) => {
+                    #[cfg(unix)]
+                    let _ = rustix::fs::unlinkat(
+                        &pinned.owner,
+                        pending_lock,
+                        rustix::fs::AtFlags::empty(),
+                    );
+                    #[cfg(windows)]
+                    let _ = super::fs::mark_deleted(&lock);
+                    Err(error)
+                }
+            }
         })
         .await
         .map_err(io::Error::other)??;
         Ok(Self {
             resource: resource.resource_ref,
             snapshot,
+            _lock: lock,
             input: tokio::fs::File::from_std(input),
             output: tokio::fs::File::from_std(output),
         })

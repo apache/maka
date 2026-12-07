@@ -4626,6 +4626,17 @@ function projectComposerCompletion(
       ]);
       return [...rooms, ...conversations];
     },
+    async notes(query) {
+      try {
+        const result = await host.query('notes', 'search', {
+          ...(query.trim() ? { query: query.trim() } : {}),
+          limit: 8,
+        });
+        return result.notes.map((n) => ({ id: n.id, title: n.title, uri: n.uri }));
+      } catch {
+        return [];
+      }
+    },
     skills: ({ query, backend }) =>
       host.query('agent', 'skillCandidates', { target, backend, query }),
     async roles(query) {

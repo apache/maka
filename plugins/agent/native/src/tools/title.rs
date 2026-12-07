@@ -65,7 +65,32 @@ impl Kind {
             Self::CreateSession | Self::ForkSession => input["title"].as_str(),
             Self::SendSession => input["message"].as_str(),
             Self::Search | Self::ListNotes => input["query"].as_str(),
-            Self::ReadNote | Self::PatchNote => input["id"].as_str(),
+            Self::ReadNote => input["id"].as_str(),
+            Self::PatchNote => {
+                if let Some(patch) = input["patch"].as_str()
+                    && let Ok(paths) = maka_fs_tools::patch_paths(patch)
+                {
+                    let mut iter = paths.into_iter();
+                    if let Some(first) = iter.next() {
+                        let target = match iter.len() {
+                            0 => first,
+                            extra => format!("{first} (+{extra})"),
+                        };
+                        return self.render_target(&target, false);
+                    }
+                }
+                if let Some(moves) = input["moves"].as_array()
+                    && let Some(first) = moves.first()
+                    && let (Some(from), Some(to)) = (first["from"].as_str(), first["to"].as_str())
+                {
+                    let target = match moves.len() {
+                        1 => format!("{from} → {to}"),
+                        n => format!("{from} → {to} (+{})", n - 1),
+                    };
+                    return self.render_target(&target, false);
+                }
+                input["id"].as_str()
+            }
             Self::WriteNote => match input["action"].as_str() {
                 Some("patch") => return Self::PatchNote.render(input),
                 Some("move") => return Self::MoveNote.render(input),

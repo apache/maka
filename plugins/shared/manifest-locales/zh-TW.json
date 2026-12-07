@@ -55,6 +55,8 @@
   "pkg.maka.file-search.displayName": "檔案搜尋",
   "pkg.maka.notes.description": "Agent 原生即時文件，支援富媒體、互動區塊與工作區 Markdown 統一編輯。",
   "pkg.maka.notes.displayName": "筆記",
+  "pkg.maka.quick-chat.description": "在快速啟動器裡與 Maka Bot 對話、繼續近期對話，或按角色快速開啟新對話。",
+  "pkg.maka.quick-chat.displayName": "快速對話",
   "pkg.maka.quick-library.description": "在設定裡管理片段、筆記和連結，在快速啟動器裡隨時搜尋。",
   "pkg.maka.quick-library.displayName": "快速資料",
   "pkg.maka.quick-qa.description": "在快速啟動器裡快速提問、瀏覽近期快問記錄，並可隨時將任意問答轉為正式對話。",

@@ -1680,18 +1680,19 @@ mod tests {
         Ok(())
     }
 
+    struct RemoveDir(PathBuf);
+    impl Drop for RemoveDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[tokio::test]
     async fn prepare_live_creates_private_task_directories_and_seals_cleanup()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
         if !os::SUPPORTED {
             return Ok(());
-        }
-        struct RemoveDir(PathBuf);
-        impl Drop for RemoveDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
         }
 
         let temp = tempfile::tempdir()?;
@@ -1740,6 +1741,51 @@ mod tests {
             cleanup_evidence(&descriptor).await?,
             Some(CleanupEvidence::NeverLaunched { snapshot: None })
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsealed_session_spool_converges_when_owner_lock_releases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("workspace");
+        let state = root.path().join("state");
+        std::fs::create_dir(&source)?;
+        std::fs::create_dir(&state)?;
+        let owner = TaskOwner::prepare_live(
+            &source,
+            &state,
+            &std::env::current_exe()?,
+            CancellationToken::new(),
+        )
+        .await?;
+        let descriptor = owner.prepare_session(std::env::current_exe()?).await?;
+        let _cleanup = RemoveDir(descriptor.resource_ref.clone());
+
+        let mut watch = EvidenceWatch::open(&descriptor, EvidenceInterest::Cleanup).await?;
+        let d2 = descriptor.clone();
+        // Publish session.lock after the watch starts, then drop without seal() to simulate SIGKILL.
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let spool = SessionSpool::open(d2.clone()).await?;
+            assert!(cleanup_evidence(&d2).await?.is_none());
+            assert!(closed_evidence(&d2).await?.is_none());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(spool);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), watch.wait()).await??;
+        watch.close().await?;
+        releaser
+            .await?
+            .map_err(|e| io::Error::other(e.to_string()))?;
+
+        assert!(!descriptor.resource_ref.join("owner/closure.json").exists());
+        assert!(matches!(
+            cleanup_evidence(&descriptor).await?,
+            Some(CleanupEvidence::TaskClosed { snapshot: None, .. })
+        ));
+        assert!(closed_evidence(&descriptor).await?.is_some());
         Ok(())
     }
 }

@@ -131,11 +131,13 @@ async fn settle(
         _ = crate::timeout(timeout_ms) => Termination::Timeout,
     };
     #[cfg(unix)]
-    let signal_applied = {
-        let applied = child.interrupt().await.map_err(unknown)?;
-        // The original unreaped root pins its group until the final signal.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        applied
+    let signal_applied = match child.interrupt().await {
+        Ok(true) => {
+            // The original unreaped root pins its group until the final signal.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            true
+        }
+        Ok(false) | Err(_) => false,
     };
     child.terminate().await.map_err(unknown)?;
     #[cfg(windows)]
