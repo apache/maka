@@ -2492,15 +2492,8 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
     void (async () => {
       let reconnects = 0;
       while (alive) {
-        let opened: {
-          next(): Promise<{
-            kind: string;
-            active: number;
-            paused: number;
-            hasError: boolean;
-          } | null>;
-          close(): Promise<void>;
-        } | null = null;
+        let opened: Awaited<ReturnType<typeof host.subscribe<'agent', 'watchSchedules'>>> | null =
+          null;
         let retry = false;
         try {
           opened = await host.subscribe('agent', 'watchSchedules', {
@@ -2749,8 +2742,14 @@ export function Automations(props: AutomationsProps) {
               const page = await opened.next();
               if (!alive || !activeSub) return;
               if (page === null) {
-                retry = reconnects < 5;
-                break;
+                if (reconnects < 5) {
+                  retry = true;
+                  break;
+                }
+                if (subGen <= listLoadGen) {
+                  listError.set(message('Could not load automations.'));
+                }
+                return;
               }
               reconnects = 0;
               if (page.kind !== 'page') continue;

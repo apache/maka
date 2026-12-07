@@ -604,11 +604,15 @@ unsafe extern "system" fn on_timer(
 pub(crate) fn cancel_active(surface: &Surface) {
     crate::file_drop::clear(surface);
     let input = &surface.input;
-    input.pointers.borrow_mut().clear();
+    input.window_press.borrow_mut().take();
+    for mut pointer in std::mem::take(&mut *input.pointers.borrow_mut()) {
+        release_pressed(surface, &mut pointer);
+    }
     input.two.borrow_mut().take();
     input.zoom.borrow_mut().take();
     input.wheel.borrow_mut().take();
     input.latch.borrow_mut().take();
+    input.raw.borrow_mut().clear();
     input.js_block.set(false);
 }
 

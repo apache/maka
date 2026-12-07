@@ -90,6 +90,7 @@ enum ShowState {
 pub(crate) struct AppWindow {
     /// The dialog root it shows.
     id: NodeId,
+    name: String,
     hwnd: HWND,
     view: NshView,
     /// Its owner, which it stays above (and disables while it is modal).
@@ -185,11 +186,11 @@ pub(crate) fn hwnds(surface: &Surface) -> Vec<HWND> {
     surface.windows.borrow().iter().map(|w| w.hwnd).collect()
 }
 
-/// Whether any open app window is currently visible (or waiting to show on its
+/// Whether the named app window is currently visible (or waiting to show on its
 /// first frame without having been hidden).
-pub(crate) fn has_visible(surface: &Surface) -> bool {
+pub(crate) fn is_visible(surface: &Surface, name: &str) -> bool {
     surface.windows.borrow().iter().any(|w| {
-        if w.hidden.get() || w.closed.get() {
+        if w.name != name || w.hidden.get() || w.closed.get() {
             return false;
         }
         if !w.is_opened() {
@@ -463,6 +464,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     };
     let window = Rc::new(AppWindow {
         id,
+        name: options.id.clone(),
         hwnd,
         view: view.clone(),
         owner,

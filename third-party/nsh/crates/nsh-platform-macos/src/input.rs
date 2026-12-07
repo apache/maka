@@ -326,7 +326,9 @@ pub(crate) fn cancel_active(surface: &Surface) {
     input.window_press.borrow_mut().take();
     input.window_root.borrow_mut().take();
     input.window_control.borrow_mut().take();
-    input.pointer.borrow_mut().take();
+    if let Some(mut pointer) = input.pointer.borrow_mut().take() {
+        release_pressed(surface, &mut pointer);
+    }
     input.hosted_left_down.set(false);
     input.hosted_last.set(None);
     input.pinch.borrow_mut().take();

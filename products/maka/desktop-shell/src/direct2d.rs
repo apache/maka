@@ -587,7 +587,7 @@ fn handle_reload(request: Request, config: &nsh_engine::EngineConfig) {
         Request::Reload => {
             let config = config.clone();
             with_running_view(move |view| {
-                let visible = view.has_visible_window();
+                let visible = view.is_window_visible("main");
                 let mut params = config.host.params();
                 if visible {
                     params.remove("startHidden");

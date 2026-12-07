@@ -565,9 +565,9 @@ impl AppView {
         }
     }
 
-    /// Whether any app window owned by this view is currently visible.
-    pub fn has_visible_window(&self) -> bool {
-        crate::app_window::has_visible(&self.surface)
+    /// Whether the named app window owned by this view is currently visible.
+    pub fn is_window_visible(&self, id: &str) -> bool {
+        crate::app_window::is_visible(&self.surface, id)
     }
 
     /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
