@@ -176,7 +176,6 @@ function Fixture() {
                   selection.set(previous.selection);
                 })
               }
-              askBot={() => {}}
               usage={{
                 loaded: () => true,
                 current: () => ({}),

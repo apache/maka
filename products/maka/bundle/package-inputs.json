@@ -3,6 +3,7 @@
   "calculator": "plugins/application/calculator",
   "applications": "plugins/application/applications",
   "quick-library": "plugins/application/quick-library",
+  "quick-chat": "plugins/application/quick-chat",
   "quick-qa": "plugins/application/quick-qa",
   "notes": "plugins/application/notes",
   "screenshot": "plugins/application/screenshot",

@@ -194,10 +194,15 @@ export interface QuickEntry {
   run?(): void;
 }
 
-/** A free-text fallback offered in the launcher's input bar while a query is typed on the home screen. */
+/** A free-text fallback offered while a query is typed on the home screen. */
 export interface QuickFallback {
   readonly id: string;
   readonly title: string;
+  /**
+   * Where the fallback appears while a query is typed on the home screen.
+   * Defaults to `'bar'`. When multiple tools offer a `'row'` fallback, the first match wins.
+   */
+  readonly placement?: 'bar' | 'row' | undefined;
   /** Shortcut bound while a query is typed on the home screen; the first matching fallback wins. */
   readonly shortcut?: 'mod+enter' | undefined;
   run(query: string): void;
@@ -237,6 +242,11 @@ export interface QuickOpenSessionOptions {
   readonly target?: 'main' | 'launcher' | undefined;
   /** Optional message to send immediately once opened in the launcher. */
   readonly initialMessage?: string | undefined;
+  /**
+   * When `true` and `initialMessage` is provided, preserve any saved draft or slash command
+   * by appending to the draft instead of sending immediately.
+   */
+  readonly preserveDraft?: boolean | undefined;
 }
 
 export interface QuickPanelInput {
@@ -247,12 +257,19 @@ export interface QuickPanelInput {
 }
 
 export interface QuickToolInput {
+  /**
+   * Open the quick launcher window if it is currently closed, or clear any open
+   * tool sub-surface back to the launcher home screen.
+   */
+  open(): void;
   /** Open this tool's contributed settings inside the launcher. */
   openSettings(): void;
   /** Open a panel contributed by the same instance. */
   openPanel(viewId: string, options?: QuickPanelOptions): void;
   /** Open a conversation session in the launcher or the main window. */
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
+  /** The conversation session currently active in the main window, if any. */
+  currentSession(): string | null;
   /** Whether the quick launcher window is currently open. */
   visible(): boolean;
   /** The entry id currently entered within this tool, or null when not entered. */

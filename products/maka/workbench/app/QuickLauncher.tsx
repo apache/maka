@@ -39,15 +39,11 @@ import {
   type Signal,
 } from 'nsh';
 import { Input, Menu, MenuItem, MenuSeparator } from 'nsh/base';
-import type { AgentCreated } from '../../../../packages/plugin-sdk/src/index.js';
-import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
-import { roomResult } from './roomMessage';
 import { supportsLauncherCommand, watchLauncherCommand } from './launcherCommand';
 import { inputEditor } from './ComposerEditor';
 import { attachDictation } from './InlineDictation';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
-import type { ConversationLauncher } from '../../../../plugins/agent/conversations/ui/QuickConversations';
 import { rememberInput, historyAtSelection, shouldRememberQuery } from './quick-input-history';
 import {
   clearUnavailableQuickToolSurfaces,
@@ -77,7 +73,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { matchOf } from '../../../../plugins/shared/quick-search';
 import { Icon } from './Icon';
-import { createHost, uiHost, loadDraft, saveDraft, type Output } from './host';
+import { loadDraft, saveDraft } from './host';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import {
   MakaMark,
@@ -97,7 +93,6 @@ import { SettingsButton } from './SettingsPage';
 import { toolStoragePath, type ToolEntry } from './QuickCommands';
 import { entryMatch } from './quick-commands';
 import {
-  conversationTool,
   dictationTool,
   quickPluginName,
   QuickToolSettings,
@@ -154,7 +149,6 @@ type ToolScope = {
 };
 
 type Navigation = {
-  openBot(): Promise<string>;
   /** Takes the conversation out of the panes showing it, which saves their draft. */
   vacate(sessionId: string): Promise<boolean>;
   /** `message` goes out once the conversation can send; it must have no draft. */
@@ -482,7 +476,6 @@ export function Launcher(props: {
   listenOnOpen: Signal<VoiceRequest>;
   history(): string[];
   remember(text: string): void;
-  askBot(text: string): void;
   query: Signal<string>;
   failure: Signal<ReturnType<typeof errorText> | null>;
   /** The tool whose settings show in place of the results. */
@@ -570,29 +563,24 @@ export function Launcher(props: {
     }),
   );
   const home = computed(() => query().trim() === '' && props.scope() === null);
-  const conversationPlugin = () => quick.attached().find(({ tool }) => conversationTool(tool));
-  const conversationCommands = () => conversationPlugin()?.handle;
   const fallbacks = computed(() => {
     const text = query().trim();
     if (props.scope() !== null || !text) return [];
     return quick.attached().flatMap(({ tool, handle }) =>
       (handle.fallbacks?.(text) ?? []).map((fallback) => ({
         key: `${tool.key}/fallback/${fallback.id}`,
+        tool,
+        handle,
         fallback,
       })),
     );
   });
+  const barFallbacks = computed(() =>
+    fallbacks().filter(({ fallback }) => (fallback.placement ?? 'bar') === 'bar'),
+  );
   const modEnterFallback = computed(() =>
     fallbacks().find(({ fallback }) => fallback.shortcut === 'mod+enter'),
   );
-  const askRow = (): Row => ({
-    key: 'ask',
-    icon: 'maka',
-    title: tr('Ask Maka'),
-    pluginName: quickPluginName(conversationPlugin()!.tool),
-    action: tr('Ask Maka'),
-    run: () => props.askBot(query().trim()),
-  });
   const results = (): Row[] => {
     const text = query();
     // Inside an entered tool only its results are offered.
@@ -646,11 +634,19 @@ export function Launcher(props: {
     });
   });
   const listed = computed(() => sections().flatMap((section) => section.rows));
-  // A typed query keeps a way to ask the Bot below the rows that scroll, except inside a tool,
-  // whose query is the tool's to search.
-  const pinned = computed(() =>
-    home() || props.scope() !== null || !conversationCommands() ? null : askRow(),
-  );
+  const pinned = computed((): Row | null => {
+    const found = fallbacks().find(({ fallback }) => fallback.placement === 'row');
+    if (!found) return null;
+    return {
+      key: found.key,
+      icon: found.handle.entries()[0]?.icon ?? 'app',
+      title: found.fallback.title,
+      pluginName: quickPluginName(found.tool),
+      action: found.fallback.title,
+      tool: quick.configurable(found.tool) ? found.tool : undefined,
+      run: () => found.fallback.run(query().trim()),
+    };
+  });
   const rows = computed(() => [...listed(), ...(pinned() ? [pinned()!] : [])]);
   const selected = computed(() => selectedRowIndex(rows(), selection()));
   const select = (index: number) => {
@@ -1187,8 +1183,8 @@ export function Launcher(props: {
               </Button>
             </View>
           </If>
-          <If when={fallbacks().length > 0}>
-            <Each of={fallbacks()} key={(item) => item.key}>
+          <If when={barFallbacks().length > 0}>
+            <Each of={barFallbacks()} key={(item) => item.key}>
               {(item) => (
                 <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center', flexShrink: 0 }}>
                   <Button
@@ -1619,41 +1615,8 @@ export function QuickLauncher(
   const { commands, handles } = quick;
   const failure = signal<ReturnType<typeof errorText> | null>(null);
   const usage = createUsageStore();
-  const quickHost = createHost(uiHost);
-  const questionBot = async () => {
-    const receipt = await quickHost.control('openBot', {});
-    const result = roomResult<Output<'agent', 'openBot'>>(receipt.reply);
-    if (result.kind !== 'opened') throw Error(result.reason);
-    return result.sessionId;
-  };
   const launcherOverlay = signal(false);
   let creating = false;
-  const createSession = async (sessionId: string, role?: RoleSummary) => {
-    const source = await quickHost.query('agent', 'observe', { sessionId });
-    const workspace =
-      role?.workspace === 'worktree' && source.session.workspace.path
-        ? ({ kind: 'isolated_git', path: source.session.workspace.path } as const)
-        : ({ kind: 'session', sessionId } as const);
-    const receipt = await quickHost.control('create', {
-      title: role ? role.name : tr('New conversation'),
-      automaticTitle: true,
-      labels: [],
-      workspace,
-      ...(role
-        ? {
-            role: role.slug,
-            roleLocation: role.location,
-            ...(!role.backendDisplay
-              ? { backend: source.session.backend ?? source.rememberedBackend }
-              : {}),
-          }
-        : { backend: source.session.backend ?? source.rememberedBackend }),
-    });
-    const result = roomResult<AgentCreated>(receipt.reply);
-    if (result.kind !== 'created') throw Error(result.reason);
-    if (role) rememberUsedRole(role.slug);
-    return result.session.id;
-  };
   const inputs = signal<string[]>([]);
   const historyKey = 'maka.quick-launcher.search-history';
   let saves = Storage.getItem(historyKey)
@@ -1744,60 +1707,7 @@ export function QuickLauncher(
       selection.set(current.previous.selection);
       failure.set(null);
     });
-  let running = false;
-  const askBot = async (text: string) => {
-    if (running) return;
-    if (!props.opened()) show(null);
-    if (text) remember(text);
-    running = true;
-    failure.set(null);
-    try {
-      const sessionId = await props.openBot();
 
-      if (!(await props.vacate(sessionId))) return;
-      if (!text) {
-        props.open(sessionId);
-        return;
-      }
-      const session = host.session(sessionId);
-      const draft = await loadDraft(session);
-      // A saved draft is unfinished work and a slash command needs the composer: neither is sent.
-      if (
-        !hasComposerContent(draft.text, draft.attachments, draft.quotes) &&
-        !text.startsWith('/')
-      ) {
-        props.open(sessionId, text);
-        return;
-      }
-      await saveDraft(session, draft.revision, {
-        text: draft.text.trim() ? `${draft.text}\n\n${text}` : text,
-        attachments: draft.attachments,
-        quotes: draft.quotes,
-      });
-      // The draft holds it now; a retry after refused navigation must not append it again.
-      if (text && query().trim() === text) query.set('');
-      props.open(sessionId);
-    } catch (reason) {
-      failure.set(errorText(reason, 'Maka Bot could not be opened'));
-    } finally {
-      running = false;
-    }
-  };
-  const openOrdinarySession = async (id: string | null, role?: RoleSummary) => {
-    if (creating) return;
-    creating = true;
-    try {
-      if (id === null) {
-        const source = props.currentSession() ?? (await questionBot());
-        id = await createSession(source, role);
-      }
-      if (props.opened() && (await props.vacate(id)) && props.opened()) props.open(id);
-    } catch (reason) {
-      failure.set(errorText(reason, 'Quick question failed.'));
-    } finally {
-      creating = false;
-    }
-  };
   const clearSurface = () => {
     listenOnOpen.set(null);
     back();
@@ -1816,6 +1726,13 @@ export function QuickLauncher(
   const enterToolEntry = (target: UiContributionRef, id: string, text = '') => {
     const entry = quick.entries().find((row) => row.tool.key === target.key && row.entry.id === id);
     if (entry) enter(entry, text);
+  };
+  const openTool = (target: UiContributionRef) => {
+    void openQuickToolSurface(
+      surfaceHost,
+      () => quick.enabled() && hasActiveTool(target),
+      () => {},
+    );
   };
   const openToolSettings = (target: UiContributionRef) => {
     void openQuickToolSettings(target, {
@@ -1858,9 +1775,32 @@ export function QuickLauncher(
       if (!(await props.vacate(id))) return false;
       if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
         return false;
+      let message = options?.initialMessage;
+      if (message && options?.preserveDraft) {
+        const session = host.session(id);
+        const draft = await loadDraft(session);
+        if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
+          return false;
+        // A saved draft is unfinished work and a slash command needs the composer: neither is sent.
+        if (
+          hasComposerContent(draft.text, draft.attachments, draft.quotes) ||
+          message.startsWith('/')
+        ) {
+          await saveDraft(session, draft.revision, {
+            text: draft.text.trim() ? `${draft.text}\n\n${message}` : message,
+            attachments: draft.attachments,
+            quotes: draft.quotes,
+          });
+          // The draft holds it now; a retry after refused navigation must not append it again.
+          if (query().trim() === message) query.set('');
+          message = undefined;
+          if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
+            return false;
+        }
+      }
       let opened = false;
       batch(() => {
-        if (!props.open(id, options?.initialMessage)) return;
+        if (!props.open(id, message)) return;
         back();
         page.set(null);
         opened = true;
@@ -1916,24 +1856,11 @@ export function QuickLauncher(
             },
           }
         : {}),
-      ...(conversationTool(tool)
-        ? {
-            conversations: {
-              visible: props.opened,
-              home: () => scope() === null && !query().trim(),
-              currentSession: props.currentSession,
-              sessionQuery: () =>
-                props.opened() && scope()?.tool.key === tool.key && scope()?.entry.id === 'sessions'
-                  ? query()
-                  : null,
-              openBot: () => void askBot(''),
-              openSession: (id, role) => void openOrdinarySession(id, role),
-            } satisfies ConversationLauncher,
-          }
-        : {}),
+      open: () => openTool(tool),
       openSettings: () => openToolSettings(tool),
       openPanel: (viewId, options) => openToolPanel(tool, viewId, options),
       openSession: (sessionId, options) => openToolSession(tool, sessionId, options),
+      currentSession: props.currentSession,
       visible: props.opened,
       activeEntry: () => {
         const entered = scope();
@@ -1942,7 +1869,9 @@ export function QuickLauncher(
       openSystemPermissions: props.openSystemPermissions,
       editText: (editor) => panel.set({ editor }),
       enter: (id, text) => enterToolEntry(tool, id, text),
-      close: () => void props.close(),
+      close: () => {
+        void props.close();
+      },
       report: (reason) =>
         failure.set(errorText(reason, 'Could not run {tool}.', { tool: quick.title(tool) })),
       attach: (handle) => handles.set(new Map(handles()).set(tool.key, handle)),
@@ -2067,7 +1996,6 @@ export function QuickLauncher(
                     overlay={launcherOverlay}
                     history={inputs}
                     remember={remember}
-                    askBot={(text) => void askBot(text)}
                     quick={quick}
                     usage={usage}
                     focused={focused}

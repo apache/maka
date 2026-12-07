@@ -55,6 +55,8 @@
   "pkg.maka.file-search.displayName": "File Search",
   "pkg.maka.notes.description": "Agent-native live documents with rich media, interactive blocks, and workspace Markdown unification.",
   "pkg.maka.notes.displayName": "Notes",
+  "pkg.maka.quick-chat.description": "Chat with Maka Bot, resume recent sessions, or start a new conversation with a role from the quick launcher.",
+  "pkg.maka.quick-chat.displayName": "Quick Chat",
   "pkg.maka.quick-library.description": "Snippets, notes and links you manage in Settings, one search away in the quick launcher.",
   "pkg.maka.quick-library.displayName": "Quick Library",
   "pkg.maka.quick-qa.description": "Ask a quick question from the quick launcher, browse recent Q&A history, and continue any thread as a full conversation.",
