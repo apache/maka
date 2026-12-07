@@ -28,6 +28,12 @@ import { tr } from './locale';
 export const ownTitleBar = isAvailable && platform.desktop && platform.idiom !== 'terminal';
 /** The headers' height on macOS, which the system's traffic lights are centered in. */
 export const TITLE_BAR_HEIGHT = 48;
+/**
+ * Where the macOS traffic lights sit, from the window's top left corner: in line with the
+ * sidebar rows' icons, and clear of the content panel's edge while the sidebar is collapsed.
+ * The buttons are 16 points square, so `y` keeps them centered in the title bar.
+ */
+export const WINDOW_CONTROLS_OFFSET = { x: 20, y: (TITLE_BAR_HEIGHT - 16) / 2 } as const;
 /** Dedicated top chrome bar height on Windows/Linux where native window controls live. */
 export const TOP_CHROME_HEIGHT = 38;
 /** Height of inner panel headers (conversation Header / Stage tab bar) below the top chrome bar. */
