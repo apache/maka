@@ -91,7 +91,7 @@ impl DiscoverySnapshot {
                     source: SkillSource::Maka,
                     precedence,
                 },
-                document,
+                document: std::sync::Arc::new(document),
                 content_sha256: content_digest(skill.markdown.as_bytes()),
                 shadowed_by: None,
                 resources: Default::default(),

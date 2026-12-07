@@ -87,6 +87,14 @@ impl Package {
                 }
             }
         }
+        for dir in &manifest.skills {
+            let entry = format!("{dir}/SKILL.md");
+            if !files.contains_key(&entry) {
+                return Err(Error::Invalid(format!(
+                    "package skill entry is missing: {entry}"
+                )));
+            }
+        }
         let digest = content_digest(
             files
                 .iter()
@@ -497,6 +505,90 @@ mod tests {
         })))
         .unwrap_err();
         assert!(unknown.to_string().contains("manifest:"));
+    }
+
+    #[test]
+    fn manifest_skills_validate_entries_uniqueness_and_non_overlap() {
+        let base_app = json!({
+            "host": {
+                "implementation": { "kind": "native", "implementation": "example.host" },
+                "configuration": { "type": "object" }
+            }
+        });
+        let make_files = |skills: serde_json::Value, extra: Vec<(&str, &[u8])>| {
+            let mut files = BTreeMap::from([(
+                MANIFEST_FILE.into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "community.skills-demo",
+                    "displayName": "Skills Demo",
+                    "skills": skills,
+                    "application": base_app
+                }))
+                .unwrap(),
+            )]);
+            for (path, bytes) in extra {
+                files.insert(path.into(), bytes.to_vec());
+            }
+            files
+        };
+
+        let valid = Package::new(make_files(
+            json!(["skills/alpha", "skills/beta"]),
+            vec![
+                (
+                    "skills/alpha/SKILL.md",
+                    b"---
+name: alpha
+description: a
+---
+body",
+                ),
+                (
+                    "skills/beta/SKILL.md",
+                    b"---
+name: beta
+description: b
+---
+body",
+                ),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(valid.manifest().skills, vec!["skills/alpha", "skills/beta"]);
+
+        let missing = Package::new(make_files(json!(["skills/alpha"]), vec![])).unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("package skill entry is missing")
+        );
+
+        let duplicate_id = Package::new(make_files(
+            json!(["skills/Alpha", "more/alpha"]),
+            vec![
+                ("skills/Alpha/SKILL.md", b"body"),
+                ("more/alpha/SKILL.md", b"body"),
+            ],
+        ))
+        .unwrap_err();
+        assert!(
+            duplicate_id
+                .to_string()
+                .contains("duplicate package skill id")
+        );
+
+        // Include an intervening sibling ("alpha-2" sorts between "alpha" and "alpha/nested" in ASCII).
+        let overlapping = Package::new(make_files(
+            json!(["skills/alpha", "skills/alpha-2", "skills/alpha/nested"]),
+            vec![
+                ("skills/alpha/SKILL.md", b"body"),
+                ("skills/alpha-2/SKILL.md", b"body"),
+                ("skills/alpha/nested/SKILL.md", b"body"),
+            ],
+        ))
+        .unwrap_err();
+        assert!(overlapping.to_string().contains("must not overlap"));
     }
 }
 

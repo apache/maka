@@ -22,11 +22,12 @@ use crate::{
     SkillDocument,
     resources::{EmbeddedText, Resources},
 };
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub(super) struct BundledSource {
     pub id: &'static str,
-    pub document: SkillDocument,
+    pub document: Arc<SkillDocument>,
     pub content_sha256: String,
     pub(crate) resources: Resources,
 }
@@ -48,7 +49,9 @@ pub(super) fn bundled() -> Result<Vec<BundledSource>, ScanError> {
                     let Bundled { id, content, files } = source;
                     Ok(BundledSource {
                         id,
-                        document: crate::parse(content).map_err(|_| ScanError::Unavailable)?,
+                        document: Arc::new(
+                            crate::parse(content).map_err(|_| ScanError::Unavailable)?,
+                        ),
                         content_sha256: maka_agent_facts::artifact::content_digest(
                             content.as_bytes(),
                         ),

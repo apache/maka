@@ -8424,6 +8424,7 @@ dependencies = [
  "maka-fs-tools",
  "maka-host-runtime",
  "maka-network",
+ "maka-packages",
  "maka-plugin-core",
  "maka-process",
  "maka-sandbox",

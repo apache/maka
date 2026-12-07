@@ -457,9 +457,10 @@ fn candidates(value: serde_json::Value) -> Result<SkillCandidates, String> {
     struct Entry {
         #[serde(rename = "ref")]
         reference: String,
-        id: String,
         name: String,
         description: String,
+        #[serde(default, rename = "metadataTruncated")]
+        metadata_truncated: bool,
     }
     let page: Page = serde_json::from_value(value).map_err(|_| "agent_skill_query_invalid")?;
     if !maka_agent_facts::archive::valid_projection_digest(&page.revision) {
@@ -470,19 +471,101 @@ fn candidates(value: serde_json::Value) -> Result<SkillCandidates, String> {
         skills: page
             .matches
             .into_iter()
-            .filter(|entry| {
-                !entry.id.is_empty()
-                    && entry
-                        .id
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            })
-            .map(|entry| SkillCandidate {
-                invocation: format!("/skill:{}", entry.id),
-                reference: entry.reference,
-                name: entry.name,
-                description: entry.description,
+            .filter_map(|entry| {
+                let is_part = |part: &str| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                };
+                // Plugin candidates always bind exact ref (short and immune to display-name
+                // truncation or cross-snapshot swap); non-plugin candidates use their unique
+                // visible manifest name to keep composer text free of 64-hex project hashes.
+                let token = if entry.reference.starts_with("plugin:")
+                    || entry.metadata_truncated
+                    || !is_part(&entry.name)
+                {
+                    entry
+                        .reference
+                        .split(':')
+                        .all(is_part)
+                        .then_some(entry.reference.as_str())?
+                } else {
+                    entry.name.as_str()
+                };
+                Some(SkillCandidate {
+                    invocation: format!("/skill:{token}"),
+                    reference: entry.reference,
+                    name: entry.name,
+                    description: entry.description,
+                })
             })
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::candidates;
+    use serde_json::json;
+
+    #[test]
+    fn skill_candidates_emit_unique_resolvable_invocations() {
+        let revision = maka_agent_facts::artifact::content_digest(b"rev");
+        let parsed = candidates(json!({
+            "revision": revision,
+            "matches": [
+                {
+                    "ref": "plugin:community.guide-a:guide",
+                    "id": "guide",
+                    "name": "alpha-guide",
+                    "description": "Alpha"
+                },
+                {
+                    "ref": "plugin:community.guide-b:guide",
+                    "id": "guide",
+                    "name": "beta-guide",
+                    "description": "Beta"
+                },
+                {
+                    "ref": "user:agents:guide",
+                    "id": "guide",
+                    "name": "team-guide",
+                    "description": "User guide whose dir id collides with plugin name"
+                },
+                {
+                    "ref": "plugin:example.books:guide",
+                    "id": "guide",
+                    "name": "Spaced Guide Name",
+                    "description": "Non-token display name falls back to exact ref"
+                },
+                {
+                    "ref": "user:agents:local-guide",
+                    "id": "local-guide",
+                    "name": "x".repeat(127),
+                    "description": "Truncated surrogate-pair display name falls back to exact ref",
+                    "metadataTruncated": true
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.skills.len(), 5);
+        assert_eq!(
+            parsed.skills[0].invocation,
+            "/skill:plugin:community.guide-a:guide"
+        );
+        assert_eq!(
+            parsed.skills[1].invocation,
+            "/skill:plugin:community.guide-b:guide"
+        );
+        assert_eq!(parsed.skills[2].invocation, "/skill:team-guide");
+        assert_eq!(
+            parsed.skills[3].invocation,
+            "/skill:plugin:example.books:guide"
+        );
+        assert_eq!(
+            parsed.skills[4].invocation,
+            "/skill:user:agents:local-guide"
+        );
+    }
 }

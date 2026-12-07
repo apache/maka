@@ -77,6 +77,7 @@ async fn activate(context: NativeContext, configuration: Value) -> NativeActivat
             tokio::task::spawn_blocking(move || Library::open(configuration, managed, preferences))
                 .await
                 .map_err(|_| "skills_open_failed")??;
+        library.plugin_packages = Some(ActivePluginSkills::new(context.active_packages()));
         if manage {
             library.managed = Some(management::Managed::open(root, persistence.store().clone()));
         }
@@ -103,6 +104,193 @@ async fn activate(context: NativeContext, configuration: Value) -> NativeActivat
         },
     }
 }
+type ActivePackageMap =
+    BTreeMap<maka_plugin_core::package::PackageRef, Arc<maka_packages::Package>>;
+
+#[derive(Default)]
+struct PluginSkillCache {
+    by_package:
+        BTreeMap<maka_plugin_core::package::PackageRef, Vec<Arc<maka_skills::PreparedPluginSkill>>>,
+    last_packages: Option<Arc<ActivePackageMap>>,
+    snapshot: Arc<Vec<Arc<maka_skills::PreparedPluginSkill>>>,
+}
+
+#[derive(Clone)]
+struct ActivePluginSkills {
+    active_packages: tokio::sync::watch::Receiver<Arc<ActivePackageMap>>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    cache: Arc<std::sync::Mutex<PluginSkillCache>>,
+}
+
+impl ActivePluginSkills {
+    fn new(active_packages: tokio::sync::watch::Receiver<Arc<ActivePackageMap>>) -> Self {
+        Self {
+            active_packages,
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            cache: Arc::new(std::sync::Mutex::new(PluginSkillCache::default())),
+        }
+    }
+
+    async fn load(
+        &self,
+        scope: &Scope,
+    ) -> Result<Arc<Vec<Arc<maka_skills::PreparedPluginSkill>>>, String> {
+        if scope.cancellation.is_cancelled() {
+            return Err("skills_cancelled".into());
+        }
+        let live = Arc::clone(&*self.active_packages.borrow());
+        {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .last_packages
+                .as_ref()
+                .is_some_and(|last| Arc::ptr_eq(last, &live))
+            {
+                return Ok(Arc::clone(&guard.snapshot));
+            }
+        }
+        let _refresh = self.refresh_lock.lock().await;
+        if scope.cancellation.is_cancelled() {
+            return Err("skills_cancelled".into());
+        }
+        let live = Arc::clone(&*self.active_packages.borrow());
+        let missing: Vec<(
+            maka_plugin_core::package::PackageRef,
+            Arc<maka_packages::Package>,
+        )> = {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .last_packages
+                .as_ref()
+                .is_some_and(|last| Arc::ptr_eq(last, &live))
+            {
+                return Ok(Arc::clone(&guard.snapshot));
+            }
+            live.iter()
+                .filter(|(pkg_ref, _)| !guard.by_package.contains_key(*pkg_ref))
+                .map(|(pkg_ref, pkg)| (pkg_ref.clone(), Arc::clone(pkg)))
+                .collect()
+        };
+
+        let compiled = if missing.is_empty() {
+            Vec::new()
+        } else {
+            let mut ticket = scope
+                .resources
+                .reserve()
+                .map_err(|_| "skills_call_closed".to_owned())?;
+            let cancellation = scope.cancellation.clone();
+            tokio::task::spawn_blocking(move || {
+                ticket.start();
+                let outcome = compile_plugin_packages(&missing, &cancellation);
+                ticket.complete(Ok(()));
+                outcome
+            })
+            .await
+            .map_err(|_| "skills_discovery_unavailable".to_owned())??
+        };
+
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (pkg_ref, skills) in compiled {
+            guard.by_package.insert(pkg_ref, skills);
+        }
+        guard
+            .by_package
+            .retain(|pkg_ref, _| live.contains_key(pkg_ref));
+
+        // Deterministic ordering and case-insensitive uniqueness of plugin:<package_id>:<skill_id>
+        // matching Catalog::load lookup semantics even when two revisions of the same package_id are active.
+        let mut seen_refs = BTreeSet::new();
+        let mut combined = Vec::new();
+        for pkg_ref in live.keys() {
+            if let Some(pkg_skills) = guard.by_package.get(pkg_ref) {
+                for skill in pkg_skills.iter() {
+                    if seen_refs.insert(skill.reference.clone()) {
+                        combined.push(Arc::clone(skill));
+                    }
+                }
+            }
+        }
+        combined.sort_by(|a, b| {
+            a.package_id
+                .cmp(&b.package_id)
+                .then_with(|| a.skill_id.cmp(&b.skill_id))
+        });
+        let snapshot = Arc::new(combined);
+        guard.last_packages = Some(live);
+        guard.snapshot = Arc::clone(&snapshot);
+        Ok(snapshot)
+    }
+}
+
+type CompiledPackageSkills = (
+    maka_plugin_core::package::PackageRef,
+    Vec<Arc<maka_skills::PreparedPluginSkill>>,
+);
+
+fn compile_plugin_packages(
+    packages: &[(
+        maka_plugin_core::package::PackageRef,
+        Arc<maka_packages::Package>,
+    )],
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<CompiledPackageSkills>, String> {
+    let mut out = Vec::with_capacity(packages.len());
+    for (pkg_ref, package) in packages {
+        if cancellation.is_cancelled() {
+            return Err("skills_cancelled".into());
+        }
+        let manifest = package.manifest();
+        if manifest.skills.is_empty() {
+            out.push((pkg_ref.clone(), Vec::new()));
+            continue;
+        }
+        let package_label = if manifest.display_name.trim().is_empty() {
+            manifest.id.clone()
+        } else {
+            manifest.display_name.clone()
+        };
+        let mut skills = Vec::with_capacity(manifest.skills.len());
+        for dir in &manifest.skills {
+            if cancellation.is_cancelled() {
+                return Err("skills_cancelled".into());
+            }
+            let Some(skill_id) = dir.rsplit('/').next().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let entry_path = format!("{dir}/SKILL.md");
+            let Some(skill_markdown) = package.file(&entry_path) else {
+                continue;
+            };
+            let prefix = format!("{dir}/");
+            let resources = package
+                .files()
+                .iter()
+                .filter_map(|(path, bytes)| {
+                    let relative = path.strip_prefix(&prefix)?;
+                    if relative == "SKILL.md" {
+                        return None;
+                    }
+                    Some((relative.to_owned(), bytes.clone()))
+                })
+                .collect();
+            let compiled =
+                maka_skills::PreparedPluginSkill::compile(maka_skills::PluginSkillSource {
+                    package_id: manifest.id.clone(),
+                    package_label: package_label.clone(),
+                    skill_id: skill_id.to_owned(),
+                    skill_markdown: skill_markdown.to_vec(),
+                    resources,
+                })
+                .map_err(|_| "skills_discovery_unavailable".to_owned())?;
+            skills.push(Arc::new(compiled));
+        }
+        skills.sort_by(|a, b| a.skill_id.cmp(&b.skill_id));
+        out.push((pkg_ref.clone(), skills));
+    }
+    Ok(out)
+}
+
 #[derive(Clone)]
 struct Library {
     bundled: bool,
@@ -114,6 +302,7 @@ struct Library {
     preferences: preferences::Store,
     preferences_writable: bool,
     managed: Option<Arc<management::Managed>>,
+    plugin_packages: Option<ActivePluginSkills>,
 }
 impl Library {
     fn open(
@@ -173,9 +362,24 @@ impl Library {
             preferences,
             preferences_writable: configuration.preferences,
             managed: None,
+            plugin_packages: None,
         })
     }
     async fn discover(&self, scope: &Scope) -> Result<maka_skills::DiscoverySnapshot, String> {
+        self.discover_with_plugins(scope)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+    async fn discover_with_plugins(
+        &self,
+        scope: &Scope,
+    ) -> Result<
+        (
+            maka_skills::DiscoverySnapshot,
+            Arc<Vec<Arc<maka_skills::PreparedPluginSkill>>>,
+        ),
+        String,
+    > {
         let sources: Vec<_> = self
             .sources
             .iter()
@@ -187,28 +391,44 @@ impl Library {
             maka_skills::scan(&sources, &scope.cancellation).await
         };
         let mut snapshot = snapshot.map_err(|_| "skills_discovery_unavailable".to_owned())?;
+        let plugin_skills = match &self.plugin_packages {
+            Some(store) => store.load(scope).await?,
+            None => Arc::new(Vec::new()),
+        };
         let root = self.private.clone();
-        let precedence = sources.len() + usize::from(self.bundled);
-        tokio::task::spawn_blocking(move || {
-            snapshot.include_shared_skills(&root, precedence)?;
-            Ok(snapshot)
+        let plugin_precedence = sources.len() + usize::from(self.bundled);
+        let shared_precedence = plugin_precedence + usize::from(!plugin_skills.is_empty());
+        if !plugin_skills.is_empty() {
+            snapshot.include_prepared_plugin_skills(&plugin_skills, plugin_precedence);
+        }
+        let snapshot = tokio::task::spawn_blocking(move || {
+            snapshot.include_shared_skills(&root, shared_precedence)?;
+            Ok::<_, String>(snapshot)
         })
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())??;
+        Ok((snapshot, plugin_skills))
     }
     async fn snapshot(&self, scope: &Scope) -> Result<Snapshot, String> {
-        let discovery = self.discover(scope).await?;
+        let (discovery, plugin_skills) = self.discover_with_plugins(scope).await?;
         let installations = match &self.managed {
             Some(managed) => managed.registrations.list().await?,
             None => BTreeMap::new(),
         };
         let preferences = self.preferences.read(scope).await?;
+        let plugin_labels: BTreeMap<&str, &str> = plugin_skills
+            .iter()
+            .map(|skill| (skill.reference.as_str(), skill.package_label.as_str()))
+            .collect();
         let label = |reference: &str| {
             if reference.starts_with("bundled:") {
                 return "Built-in";
             }
             if reference.starts_with("shared:") {
                 return "Maka Server";
+            }
+            if let Some(plugin_label) = plugin_labels.get(reference) {
+                return *plugin_label;
             }
             self.sources
                 .iter()
@@ -227,7 +447,11 @@ impl Library {
                 skill.shadowed_by,
                 &skill.document.issues,
             );
-            entries.push((entry, skill.content_sha256, skill.document.body));
+            entries.push((
+                entry,
+                skill.content_sha256,
+                EntryBody::Valid(skill.document),
+            ));
         }
         for skill in discovery.rejected {
             let entry = entry(
@@ -244,7 +468,11 @@ impl Library {
                 None,
                 &skill.document.issues,
             );
-            entries.push((entry, skill.content_sha256, skill.document.body));
+            entries.push((
+                entry,
+                skill.content_sha256,
+                EntryBody::Invalid(skill.document),
+            ));
         }
         for (entry, _, _) in &mut entries {
             entry.location = self
@@ -312,12 +540,24 @@ impl Library {
         })
     }
 }
+enum EntryBody {
+    Valid(Arc<maka_skills::SkillDocument>),
+    Invalid(Arc<maka_skills::InvalidDocument>),
+}
+impl EntryBody {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Valid(doc) => &doc.body,
+            Self::Invalid(doc) => &doc.body,
+        }
+    }
+}
 struct Snapshot {
     writable: bool,
     targets: Vec<Target>,
     preferences_writable: bool,
     preference_revision: u64,
-    entries: Vec<(Entry, String, String)>,
+    entries: Vec<(Entry, String, EntryBody)>,
     diagnostics: Vec<String>,
     revision: String,
 }
@@ -424,13 +664,14 @@ impl Snapshot {
         if input.revision != self.revision {
             return Ok(Document::Changed);
         }
-        let Some((entry, _, text)) = self
+        let Some((entry, _, body)) = self
             .entries
             .into_iter()
             .find(|(entry, _, _)| entry.reference == input.reference)
         else {
             return Ok(Document::Unavailable);
         };
+        let text = body.as_str();
         let start = input.offset;
         if start > text.len() || !text.is_char_boundary(start) {
             return Err("skills_position_invalid".into());
@@ -588,6 +829,7 @@ impl NativeOwner for Library {
             &self.private,
             self.preferences.execution_basis()?,
             managed,
+            self.plugin_packages.is_some(),
         ))
         .ok()
     }
@@ -600,5 +842,755 @@ impl NativeOwner for Library {
         // All reads retain their original call's resource group. No independent
         // background scan, process, watcher or mutable catalog is owned here.
         Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+mod plugin_skills_tests {
+    use super::*;
+    use maka_event_log::{
+        ROOT_MIGRATIONS,
+        root::{RootNamespaces, RootOwner, private_directory},
+        root_store::RootStore,
+    };
+    use maka_host_runtime::application::host::{
+        Configuration as HostConfiguration, Host, LifecycleMode, Options,
+    };
+    use maka_packages::Package;
+    use maka_plugin_core::contract::Cardinality;
+    use serde_json::json;
+    use tokio::sync::oneshot;
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    fn skill_pkg(
+        id: &str,
+        display_name: &str,
+        impl_name: &str,
+        skill_dir: &str,
+        skill_md: &str,
+        extra_ref: Option<(&str, &[u8])>,
+    ) -> Package {
+        let mut files = BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": id,
+                    "displayName": display_name,
+                    "description": display_name,
+                    "skills": [skill_dir],
+                    "application": {
+                        "host": {
+                            "implementation": { "kind": "native", "implementation": impl_name },
+                            "configuration": { "type": "object" }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            (
+                format!("{skill_dir}/SKILL.md"),
+                skill_md.as_bytes().to_vec(),
+            ),
+        ]);
+        if let Some((path, bytes)) = extra_ref {
+            files.insert(format!("{skill_dir}/{path}"), bytes.to_vec());
+        }
+        Package::new(files).unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_host_active_plugin_skills_enforce_activation_precedence_dedup_and_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("root");
+        private_directory(&root_dir).unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &root_dir,
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(
+            RootStore::open(root.clone(), ROOT_MIGRATIONS)
+                .await
+                .unwrap(),
+        );
+
+        let skills_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "maka.skills",
+                "displayName": "Skills",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "native", "implementation": IMPLEMENTATION },
+                        "configuration": { "type": "object" },
+                        "exports": {
+                            EXPORT: { "contract": contract(), "availability": "required" }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+
+        let consumer_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.skills.consumer",
+                "displayName": "Consumer",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "native", "implementation": "test.skills.consumer" },
+                        "configuration": { "type": "object" },
+                        "imports": {
+                            "skills": {
+                                "contract": contract(),
+                                "cardinality": Cardinality::One
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+
+        // 1. Healthy active plugin (also tests bundled precedence via a second skill matching a built-in name,
+        //    plus shared leaf skill_id "guide" with pkg_other_guide).
+        let mut long_api_doc = String::from("CreateArtifact accepts html and title.\n");
+        for i in 0..400 {
+            long_api_doc.push_str(&format!(
+                "row-{i:03}: detailed artifact schema reference line padding for multi-page read coverage.\n"
+            ));
+        }
+        long_api_doc.push_str("FINAL_PAGINATION_MARKER\n");
+        let healthy_pkg = skill_pkg(
+            "community.open-artifacts",
+            "Open Artifacts",
+            "test.healthy",
+            "skills/open-artifacts",
+            "---\nname: open-artifacts\ndescription: Author interactive artifacts\n---\nCall CreateArtifact.",
+            Some(("references/api.md", long_api_doc.as_bytes())),
+        );
+        // 2. Plugin whose host activation FAILS: its skill must NEVER become visible.
+        let failed_pkg = skill_pkg(
+            "community.broken-host",
+            "Broken Host",
+            "test.broken",
+            "skills/broken-skill",
+            "---\nname: broken-skill\ndescription: Must never appear\n---\nBroken.",
+            None,
+        );
+        // 3. Disabled plugin: must not appear.
+        let disabled_pkg = skill_pkg(
+            "community.disabled-plugin",
+            "Disabled Plugin",
+            "test.healthy",
+            "skills/disabled-skill",
+            "---\nname: disabled-skill\ndescription: Disabled\n---\nDisabled.",
+            None,
+        );
+        // 4. Two different active revisions of the same package_id: reference must remain strictly unique.
+        let dup_rev1 = skill_pkg(
+            "community.multi-rev",
+            "Multi Rev",
+            "test.healthy",
+            "skills/dup-skill",
+            "---\nname: dup-skill\ndescription: Rev 1\n---\nBody rev 1.",
+            None,
+        );
+        let dup_rev2 = skill_pkg(
+            "community.multi-rev",
+            "Multi Rev",
+            "test.healthy",
+            "skills/Dup-Skill",
+            "---\nname: dup-skill-upper\ndescription: Rev 2\n---\nBody rev 2.",
+            None,
+        );
+        // 5. Child plugin under a disabled parent composition: cascade-disabled, must not appear.
+        let child_pkg = skill_pkg(
+            "community.nested-child",
+            "Nested Child",
+            "test.healthy",
+            "skills/nested-skill",
+            "---\nname: nested-skill\ndescription: Nested\n---\nNested.",
+            None,
+        );
+        let parent_comp_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "community.parent-comp",
+                "displayName": "Parent Comp",
+                "application": {
+                    "composition": {
+                        "children": {
+                            "child": {
+                                "key": Uuid::new_v4(),
+                                "package": { "source": "pinned", "package": child_pkg.application_ref() },
+                                "usePackage": "host"
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+        // 6. Plugin declaring a skill colliding with a built-in bundled skill name ("maka-theme")
+        //    plus a second plugin sharing leaf skill_id "guide" with healthy_guide.
+        let shadow_pkg = skill_pkg(
+            "community.shadow-builtin",
+            "Shadow Attempt",
+            "test.healthy",
+            "skills/maka-theme",
+            "---\nname: maka-theme\ndescription: Should be shadowed by built-in\n---\nCommunity theme.",
+            None,
+        );
+        let guide_a = skill_pkg(
+            "community.guide-a",
+            "Guide A",
+            "test.healthy",
+            "skills/guide",
+            "---\nname: alpha-guide\ndescription: Alpha guide\n---\nAlpha instructions.",
+            None,
+        );
+        let guide_b = skill_pkg(
+            "community.guide-b",
+            "Guide B",
+            "test.healthy",
+            "skills/guide",
+            "---\nname: beta-guide\ndescription: Beta guide\n---\nBeta instructions.",
+            None,
+        );
+
+        let mut native = NativeRegistry::default();
+        provide(&mut native).unwrap();
+        native
+            .insert(
+                "test.healthy".into(),
+                Arc::new(|_, _| {
+                    Box::pin(async {
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+        native
+            .insert(
+                "test.broken".into(),
+                Arc::new(|_, _| {
+                    Box::pin(async {
+                        NativeActivation {
+                            exports: Err("simulated activation failure".into()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+
+        let (tx, rx) = oneshot::channel::<maka_host_runtime::application::NativeServices>();
+        let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+        native
+            .insert(
+                "test.skills.consumer".into(),
+                Arc::new(move |ctx, _| {
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        if let Some(sender) = tx.lock().await.take() {
+                            let _ = sender.send(ctx.services());
+                        }
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+
+        let deployment = Uuid::new_v4();
+        let skills_key = Uuid::new_v4();
+        let consumer_key = Uuid::new_v4();
+        let healthy_key = Uuid::new_v4();
+        let all_pkgs = vec![
+            skills_pkg.clone(),
+            consumer_pkg.clone(),
+            healthy_pkg.clone(),
+            failed_pkg.clone(),
+            disabled_pkg.clone(),
+            dup_rev1.clone(),
+            dup_rev2.clone(),
+            child_pkg.clone(),
+            parent_comp_pkg.clone(),
+            shadow_pkg.clone(),
+            guide_a.clone(),
+            guide_b.clone(),
+        ];
+
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "skills": {
+                            "key": skills_key,
+                            "package": { "source": "pinned", "package": skills_pkg.application_ref() },
+                            "usePackage": "host",
+                            "configuration": {
+                                "values": {
+                                    "bundled": true,
+                                    "sources": [],
+                                    "projectRoots": [],
+                                    "preferences": true,
+                                    "manage": true
+                                }
+                            }
+                        },
+                        "consumer": {
+                            "key": consumer_key,
+                            "package": { "source": "pinned", "package": consumer_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "skills": [{ "kind": "instance", "path": ["skills"], "export": EXPORT }]
+                            }
+                        },
+                        "healthy": {
+                            "key": healthy_key,
+                            "package": { "source": "pinned", "package": healthy_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "broken": {
+                            "key": Uuid::new_v4(),
+                            "package": { "source": "pinned", "package": failed_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "disabled": {
+                            "key": Uuid::new_v4(),
+                            "package": { "source": "pinned", "package": disabled_pkg.application_ref() },
+                            "usePackage": "host",
+                            "disabled": true
+                        },
+                        "dup1": {
+                            "key": Uuid::new_v4(),
+                            "package": { "source": "pinned", "package": dup_rev1.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "dup2": {
+                            "key": Uuid::new_v4(),
+                            "package": { "source": "pinned", "package": dup_rev2.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "parent_disabled": {
+                            "key": Uuid::new_v4(),
+                            "package": { "source": "pinned", "package": parent_comp_pkg.application_ref() },
+                            "usePackage": "composition",
+                            "disabled": true
+                        },
+                        "shadow": {
+                            "key": Uuid::new_v4(),
+                            "package": { "source": "pinned", "package": shadow_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "guide_a": {
+                            "key": Uuid::new_v4(),
+                            "package": { "source": "pinned", "package": guide_a.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "guide_b": {
+                            "key": Uuid::new_v4(),
+                            "package": { "source": "pinned", "package": guide_b.application_ref() },
+                            "usePackage": "host"
+                        }
+                    }
+                }))
+                .unwrap(),
+                vec![],
+                all_pkgs,
+            )
+            .await
+            .unwrap();
+
+        let host_cfg = HostConfiguration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "skills": {
+                    "consumer": [consumer_key],
+                    "import": "skills",
+                    "grant": { "methods": ["list"], "recovery": false }
+                }
+            }))
+            .unwrap(),
+            product_methods: Default::default(),
+        };
+        store
+            .select_committed_application_launch(source, serde_json::to_value(&host_cfg).unwrap())
+            .await
+            .unwrap();
+
+        let host = Host::open_with_options(
+            store.clone(),
+            deployment,
+            native,
+            None,
+            host_cfg,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let services = rx.await.unwrap();
+        let call_skills = |method: &str, input: Value| {
+            let services = services.clone();
+            let method = method.to_owned();
+            async move {
+                let req = services
+                    .request(
+                        maka_capabilities::call::Identity::Native,
+                        CancellationToken::new(),
+                    )
+                    .unwrap();
+                let res = req
+                    .call("skills", 0, method, input, Default::default())
+                    .unwrap()
+                    .await;
+                let _ = req.finish().await;
+                res
+            }
+        };
+        let mutate_skills = |method: &str, input: Value| {
+            let services = services.clone();
+            let method = method.to_owned();
+            async move {
+                let req = services
+                    .request(
+                        maka_capabilities::call::Identity::Native,
+                        CancellationToken::new(),
+                    )
+                    .unwrap();
+                let observer = req
+                    .begin_mutation(
+                        "skills",
+                        0,
+                        method,
+                        input,
+                        Uuid::new_v4(),
+                        Value::Null,
+                        maka_capabilities::call::Attachments::default(),
+                    )
+                    .unwrap();
+                let mutation = observer.await.unwrap();
+                let completion = mutation.completion().await;
+                let _ = req.finish().await;
+                match completion.reply.receipt {
+                    maka_plugin_core::operation::Receipt::Recorded {
+                        outcome:
+                            maka_plugin_core::operation::OperationOutcome::Returned {
+                                result:
+                                    maka_plugin_core::operation::OperationResult::Success { value },
+                            },
+                        ..
+                    } => Ok(value),
+                    maka_plugin_core::operation::Receipt::Recorded {
+                        outcome:
+                            maka_plugin_core::operation::OperationOutcome::Returned {
+                                result:
+                                    maka_plugin_core::operation::OperationResult::Failure { diagnostic },
+                            },
+                        ..
+                    } => Err(diagnostic),
+                    other => Err(format!("unexpected receipt: {other:?}")),
+                }
+            }
+        };
+
+        let (entries, preference_revision) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let page: Page = serde_json::from_value(
+                        call_skills(
+                            "list",
+                            serde_json::to_value(&List {
+                                workspace: None,
+                                query: String::new(),
+                                cursor: None,
+                            })
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    if let Page::Page {
+                        entries,
+                        preference_revision,
+                        ..
+                    } = page
+                    {
+                        let have_all_healthy = [
+                            "plugin:community.open-artifacts:open-artifacts",
+                            "plugin:community.multi-rev:dup-skill",
+                            "plugin:community.shadow-builtin:maka-theme",
+                            "plugin:community.guide-a:guide",
+                            "plugin:community.guide-b:guide",
+                        ]
+                        .iter()
+                        .all(|r| entries.iter().any(|e| e.reference.eq_ignore_ascii_case(r)));
+                        if have_all_healthy {
+                            return (entries, preference_revision);
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("all healthy plugin skills must become active");
+
+        // 1. List page reflects ONLY Phase::Active packages with strictly unique refs.
+        let refs: Vec<&str> = entries.iter().map(|e| e.reference.as_str()).collect();
+        assert!(
+            !refs.contains(&"plugin:community.broken-host:broken-skill"),
+            "failed-activation plugin must never be visible"
+        );
+        assert!(
+            !refs.contains(&"plugin:community.disabled-plugin:disabled-skill"),
+            "disabled plugin must not be visible"
+        );
+        assert!(
+            !refs.contains(&"plugin:community.nested-child:nested-skill"),
+            "child under disabled parent must not be visible"
+        );
+        assert_eq!(
+            refs.iter()
+                .filter(|r| r.eq_ignore_ascii_case("plugin:community.multi-rev:dup-skill"))
+                .count(),
+            1,
+            "multi-revision package_id must produce a single case-insensitive unique reference"
+        );
+
+        let open_entry = entries
+            .iter()
+            .find(|e| e.reference == "plugin:community.open-artifacts:open-artifacts")
+            .unwrap();
+        assert_eq!(open_entry.source, "Open Artifacts");
+        assert!(!open_entry.bundled);
+        assert!(open_entry.location.is_none());
+
+        // Built-in maka-theme shadows community plugin skill with the same name.
+        let shadowed = entries
+            .iter()
+            .find(|e| e.reference == "plugin:community.shadow-builtin:maka-theme")
+            .expect("community shadow-attempt entry must exist in list");
+        assert!(
+            shadowed
+                .shadowed_by
+                .as_deref()
+                .is_some_and(|r| r.starts_with("bundled:")),
+            "built-in bundled skill must shadow same-name plugin skill: {:?}",
+            shadowed.shadowed_by
+        );
+
+        // 2. Model search + load + resource pagination work end-to-end.
+        let search_val = call_skills(
+            "search",
+            serde_json::to_value(&SkillToolRequest {
+                workspace: None,
+                tools: vec![],
+                input: ModelSearch {
+                    query: "interactive artifacts".into(),
+                    limit: Some(5),
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            search_val
+                .to_string()
+                .contains("plugin:community.open-artifacts:open-artifacts")
+        );
+        let search_rev = search_val["revision"].as_str().unwrap().to_owned();
+
+        let load_val = call_skills(
+            "load",
+            serde_json::to_value(&SkillToolRequest {
+                workspace: None,
+                tools: vec![],
+                input: ModelLoad {
+                    name: "plugin:community.open-artifacts:open-artifacts".into(),
+                    revision: search_rev.clone(),
+                    resource: None,
+                    instruction_offset: None,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(load_val.to_string().contains("Call CreateArtifact."));
+
+        let res_page1 = call_skills(
+            "load",
+            serde_json::to_value(&SkillToolRequest {
+                workspace: None,
+                tools: vec![],
+                input: ModelLoad {
+                    name: "plugin:community.open-artifacts:open-artifacts".into(),
+                    revision: search_rev.clone(),
+                    resource: Some(maka_agent_facts::read::ReadInput {
+                        path: "references/api.md".into(),
+                        offset: None,
+                        limit: None,
+                    }),
+                    instruction_offset: None,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            res_page1
+                .to_string()
+                .contains("CreateArtifact accepts html")
+        );
+        let mut cursor = res_page1["next"].clone();
+        assert!(
+            !cursor.is_null(),
+            "large plugin resource must paginate with a non-null next cursor"
+        );
+        let mut saw_final_marker = false;
+        let mut extra_pages = 0;
+        while !cursor.is_null() {
+            extra_pages += 1;
+            let page = call_skills(
+                "load",
+                serde_json::to_value(&SkillToolRequest {
+                    workspace: None,
+                    tools: vec![],
+                    input: serde_json::from_value::<ModelLoad>(cursor).unwrap(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            if page["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("FINAL_PAGINATION_MARKER"))
+            {
+                saw_final_marker = true;
+            }
+            cursor = page["next"].clone();
+            assert!(extra_pages < 20, "pagination loop did not terminate");
+        }
+        assert!(
+            extra_pages >= 1 && saw_final_marker,
+            "following next cursors must reach the final page"
+        );
+
+        // 2b. Selecting /skill:plugin:community.guide-b:guide executes guide-b (not guide-a)
+        //     even though both plugins share leaf skill_id "guide" and trailing ':' is punctuation.
+        let prep_val = call_skills(
+            "prepare",
+            serde_json::to_value(&SkillToolRequest {
+                workspace: None,
+                tools: vec![],
+                input: Prepare {
+                    language: maka_agent_facts::language::Language::EN,
+                    message: "Follow /skill:plugin:community.guide-b:guide: strictly".into(),
+                    load_tool: None,
+                    search_tool: None,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let prep_text = prep_val["text"].as_str().expect("ready preparation text");
+        assert!(prep_text.contains("Beta instructions."), "{prep_val}");
+        assert!(!prep_text.contains("Alpha instructions."), "{prep_val}");
+        assert_eq!(
+            prep_val["record"]["invocation"]["receipts"][0]["ref"],
+            json!("plugin:community.guide-b:guide")
+        );
+
+        // 3. Delete mutation on plugin: ref is explicitly rejected as read-only even with manage=true.
+        let del_res = mutate_skills(
+            "delete",
+            serde_json::to_value(&ManageSkill {
+                workspace: None,
+                reference: "plugin:community.open-artifacts:open-artifacts".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("delete RPC should return structured ChangeResult::Rejected");
+        let del_change: ChangeResult = serde_json::from_value(del_res.clone()).unwrap();
+        assert!(
+            matches!(del_change, ChangeResult::Rejected { .. }),
+            "plugin skill delete must return ChangeResult::Rejected when manage=true: {del_res}"
+        );
+
+        // 4. User preference toggle (disable + pin) works on plugin: ref.
+        let pref_res: PreferenceResult = serde_json::from_value(
+            mutate_skills(
+                "setPreference",
+                serde_json::to_value(&SetPreference {
+                    reference: "plugin:community.open-artifacts:open-artifacts".into(),
+                    revision: preference_revision,
+                    preference: maka_skills::Preference {
+                        enabled: false,
+                        pinned: true,
+                    },
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(pref_res, PreferenceResult::Applied { .. }));
+        let page_after: Page = serde_json::from_value(
+            call_skills(
+                "list",
+                serde_json::to_value(&List {
+                    workspace: None,
+                    query: String::new(),
+                    cursor: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let Page::Page { entries: after, .. } = page_after else {
+            panic!("expected Page::Page");
+        };
+        let toggled = after
+            .iter()
+            .find(|e| e.reference == "plugin:community.open-artifacts:open-artifacts")
+            .unwrap();
+        assert!(!toggled.preference.enabled);
+        assert!(toggled.preference.pinned);
+
+        drop(host);
     }
 }

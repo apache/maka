@@ -141,13 +141,25 @@ impl Catalog<'_> {
         };
         // Resolve the physical reference or effective name before eligibility;
         // disabling an override does not silently enable its shadowed version.
+        let qualified_ref = matches!(
+            key.split_once(':'),
+            Some((
+                "plugin" | "project" | "user" | "source" | "bundled" | "shared",
+                _
+            ))
+        );
         let skill = self
             .discovery
             .inventory
             .iter()
             .find(|skill| skill.location.reference.to_lowercase() == key)
-            .or_else(|| visible().find(|skill| skill.document.manifest.name.to_lowercase() == key))
-            .or_else(|| visible().find(|skill| skill.location.id.to_lowercase() == key))
+            .or_else(|| {
+                (!qualified_ref).then(|| {
+                    visible()
+                        .find(|skill| skill.document.manifest.name.to_lowercase() == key)
+                        .or_else(|| visible().find(|skill| skill.location.id.to_lowercase() == key))
+                })?
+            })
             .ok_or(SkillFailureReason::NotFound)?;
         if skill.shadowed_by.is_some() {
             return Err(SkillFailureReason::NotFound);
@@ -201,6 +213,7 @@ impl DiscoverySnapshot {
     pub(crate) fn resolve_precedence(&mut self) {
         let mut names = HashMap::<String, String>::new();
         for skill in &mut self.inventory {
+            skill.shadowed_by = None;
             let name = skill.document.manifest.name.to_lowercase();
             if let Some(reference) = names.get(&name) {
                 skill.shadowed_by = Some(reference.clone());

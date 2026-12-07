@@ -35,6 +35,8 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub localizations:
         std::collections::BTreeMap<String, maka_plugin_core::package::PackageDescription>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
     pub application: Option<maka_plugin_core::package::CheckedDeclaration>,
 }
 impl Manifest {
@@ -80,6 +82,40 @@ impl Manifest {
                     .all(|c| c.is_ascii_alphanumeric() || c == b'-')
         }) {
             return Err(Error::Invalid("invalid package locale".into()));
+        }
+        let mut skill_ids = std::collections::BTreeSet::new();
+        let mut normalized_dirs = std::collections::BTreeSet::new();
+        for dir in &self.skills {
+            validate_path(dir)?;
+            let id = dir
+                .rsplit('/')
+                .next()
+                .ok_or_else(|| Error::Invalid("invalid package skill directory".into()))?;
+            if id.is_empty()
+                || !id.as_bytes()[0].is_ascii_alphanumeric()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                return Err(Error::Invalid(format!("invalid package skill id: {id}")));
+            }
+            if !skill_ids.insert(id.to_ascii_lowercase()) {
+                return Err(Error::Invalid(format!("duplicate package skill id: {id}")));
+            }
+            if !normalized_dirs.insert(dir.to_lowercase()) {
+                return Err(Error::Invalid(
+                    "package skill directories must not overlap".into(),
+                ));
+            }
+        }
+        for dir in &normalized_dirs {
+            for (index, _) in dir.match_indices('/') {
+                if normalized_dirs.contains(&dir[..index]) {
+                    return Err(Error::Invalid(
+                        "package skill directories must not overlap".into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
