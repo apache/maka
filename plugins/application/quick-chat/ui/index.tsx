@@ -210,6 +210,20 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
   const botId = signal<string | null | undefined>(undefined);
   const unread = signal<{ preview: string; at: number } | null>(null);
 
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  let visibilityEpoch = 0;
+  effect(() => {
+    input.visible();
+    visibilityEpoch += 1;
+  });
+
+  const report = (reason: unknown) => {
+    if (alive) input.report(reason);
+  };
+
   let busy = false;
   const openBotSession = async (): Promise<string> => {
     const receipt = await agent.mutation('openBot', {});
@@ -243,47 +257,50 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
     return result.session.id;
   };
   const askBot = async (text: string) => {
-    if (busy) return;
+    if (!alive || busy) return;
     const trimmed = text.trim();
+    const startEpoch = visibilityEpoch;
     const openLauncher = !trimmed && !input.visible();
     busy = true;
     try {
       const sessionId = await openBotSession();
-      if (!openLauncher && !input.visible()) return;
+      if (!alive) return;
+      const canColdOpen = openLauncher && visibilityEpoch === startEpoch;
+      if (!canColdOpen && !input.visible()) return;
       await input.openSession(sessionId, {
         target: 'launcher',
         ...(trimmed ? { initialMessage: trimmed, preserveDraft: true } : {}),
-        ...(openLauncher ? { openLauncher: true } : {}),
+        ...(canColdOpen ? { openLauncher: true } : {}),
       });
     } catch (reason) {
-      input.report(reason);
+      report(reason);
     } finally {
       busy = false;
     }
   };
   const openExistingSession = async (id: string) => {
-    if (busy) return;
+    if (!alive || busy) return;
     busy = true;
     try {
       await input.openSession(id, { target: 'launcher' });
     } catch (reason) {
-      input.report(reason);
+      report(reason);
     } finally {
       busy = false;
     }
   };
   const createAndOpenSession = async (role?: RoleSummary) => {
-    if (busy) return;
+    if (!alive || busy) return;
     busy = true;
     try {
       const source = input.currentSession() ?? (await openBotSession());
-      if (!input.visible()) return;
+      if (!alive || !input.visible()) return;
       const id = await createSession(source, role);
-      if (!input.visible()) return;
+      if (!alive || !input.visible()) return;
       const opened = await input.openSession(id, { target: 'launcher' });
-      if (opened && role) rememberUsedRole(role.slug);
+      if (alive && opened && role) rememberUsedRole(role.slug);
     } catch (reason) {
-      input.report(reason);
+      report(reason);
     } finally {
       busy = false;
     }
@@ -294,7 +311,7 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
   });
   effect(() => {
     if (!input.visible()) return;
-    const current = watchUnread(host, input.report, (id) => botId.set(id));
+    const current = watchUnread(host, report, (id) => botId.set(id));
     effect(() => unread.set(current()));
   });
 
@@ -309,9 +326,9 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
     sessions.set([]);
     roles.set([]);
     if (text === null) return;
-    let alive = true;
+    let queryAlive = true;
     cleanup(() => {
-      alive = false;
+      queryAlive = false;
     });
     void Promise.all([
       host.query('agent', 'list', {
@@ -327,7 +344,7 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
         .catch(() => ({ roles: [] as RoleSummary[] })),
     ])
       .then(([page, bot, rolePage]) => {
-        if (!alive) return;
+        if (!queryAlive) return;
         sessions.set(page.sessions.filter((s) => s.id !== bot.sessionId));
         const q = text.trim().toLowerCase();
         roles.set(
@@ -343,7 +360,7 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
         );
       })
       .catch((reason) => {
-        if (alive) input.report(reason);
+        if (queryAlive) report(reason);
       });
   });
 
@@ -357,7 +374,7 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
         detail: unread()?.preview,
         unread: unread() !== null,
         trailing: unread() ? messageTime(unread()!.at) : undefined,
-        run: () => void askBot(''),
+        run: () => askBot(''),
       },
       {
         id: 'sessions',
@@ -371,8 +388,6 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
         id: 'ask-maka',
         title: tr('Ask Maka'),
         placement: 'row',
-        icon: 'maka',
-        action: tr('Ask Maka'),
         run: (text) => void askBot(text),
       },
     ],

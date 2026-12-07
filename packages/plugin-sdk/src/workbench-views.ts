@@ -198,12 +198,11 @@ export interface QuickEntry {
 export interface QuickFallback {
   readonly id: string;
   readonly title: string;
-  /** Where the fallback appears while a query is typed on the home screen. Defaults to `'bar'`. */
+  /**
+   * Where the fallback appears while a query is typed on the home screen.
+   * Defaults to `'bar'`. When multiple tools offer a `'row'` fallback, the first match wins.
+   */
   readonly placement?: 'bar' | 'row' | undefined;
-  /** Icon shown when `placement` is `'row'`. Defaults to `'maka'`. */
-  readonly icon?: QuickIcon | 'maka' | undefined;
-  /** Action label shown in the footer when `placement` is `'row'`. Defaults to `title`. */
-  readonly action?: string | undefined;
   /** Shortcut bound while a query is typed on the home screen; the first matching fallback wins. */
   readonly shortcut?: 'mod+enter' | undefined;
   run(query: string): void;

@@ -93,7 +93,6 @@ export function buildWebUiCatalog() {
           receipts: 1,
         },
         contributions: {
-          quickConversations: { kind: 'view', contract: 'maka.quick-launcher.tool' },
           rooms: { kind: 'view', contract: 'maka.conversations.rooms' },
           navigation: { kind: 'view', contract: 'maka.conversations.navigation' },
           session: { kind: 'view', contract: 'maka.conversations.session' },
