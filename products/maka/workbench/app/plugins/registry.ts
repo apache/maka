@@ -29,6 +29,7 @@ import {
 } from 'nsh';
 import { host as nativeHost } from 'maka/host';
 import type {
+  DesktopCapability,
   UiCatalog,
   UiContribution,
   UiInstance as CatalogInstance,
@@ -58,6 +59,8 @@ import type {
   UiStatusItemScrollEvent,
   UiStatusItemSpec,
   UiStatusItemUpsertResult,
+  UiDesktopLeases,
+  UiKeyMapping,
   UiSystemMetrics,
   UiSystemMetricsSnapshot,
   UiViewContract,
@@ -70,9 +73,16 @@ import type {
 } from '../../../../../packages/plugin-sdk/src/stage.js';
 import { UiError } from '../text';
 import { Icon, isIconName } from '../Icon';
-import { currentLocale } from '../locale';
+import { currentLocale, localizedPresentation } from '../locale';
 import { getToastStore } from '../toastStore';
 import { C, isDark, lineWidth, radius } from '../ui';
+import {
+  allocateDesktopLeaseOwner,
+  createDesktopKeyMappingHandle,
+  createDesktopLeasesHandle,
+  leaseInstanceIdKey,
+  setDeployedDesktopCapabilities,
+} from '../desktopLeaseHost';
 import { sameValue } from '../../../../../plugins/shared/value';
 import { renderContribution, renderEmbeddedView } from './RuntimeView';
 
@@ -144,6 +154,15 @@ export function createPlugins(application = nativeHost) {
     | ((contribution: UiContributionRef, options?: StageOpenOptions) => void)
     | undefined;
   const statusHandles = new Map<string, { api: UiStatusItems; dispose(): void }>();
+  const leaseHandles = new Map<
+    string,
+    {
+      owner: string;
+      api: UiDesktopLeases;
+      keyMapping?: { api: UiKeyMapping; dispose(): void };
+      dispose(): void;
+    }
+  >();
   const hasShell = () =>
     Boolean(shell && typeof shell.available === 'function' && shell.available());
   // Owner scoping here is cooperative API-level isolation: UI plugins execute in
@@ -256,6 +275,26 @@ export function createPlugins(application = nativeHost) {
     statusHandles.delete(owner);
     handle.dispose();
   };
+  const disposeDesktopLeases = (entryKey: string) => {
+    const handle = leaseHandles.get(entryKey);
+    if (!handle) return;
+    leaseHandles.delete(entryKey);
+    handle.keyMapping?.dispose();
+    handle.dispose();
+  };
+  const disposeAllDesktopLeases = () => {
+    for (const entryKey of [...leaseHandles.keys()]) {
+      disposeDesktopLeases(entryKey);
+    }
+  };
+  const sameCapabilities = (
+    left?: readonly DesktopCapability[],
+    right?: readonly DesktopCapability[],
+  ) => {
+    const a = left ?? [];
+    const b = right ?? [];
+    return a.length === b.length && a.every((cap, index) => cap === b[index]);
+  };
   const systemMetrics: UiSystemMetrics = {
     snapshot() {
       if (!hasShell()) {
@@ -355,6 +394,7 @@ export function createPlugins(application = nativeHost) {
   const fail = (entry: PluginEntry, reason: unknown) => {
     if (!entry.live) return;
     disposeStatusItems(entry.key);
+    disposeDesktopLeases(entry.key);
     const previous = entry.state();
     entry.state.set({ kind: 'failed', reason });
     if (previous.kind === 'loading' || previous.kind === 'loaded') previous.reject(reason);
@@ -368,6 +408,7 @@ export function createPlugins(application = nativeHost) {
   const retire = (entry: PluginEntry) => {
     entry.live = false;
     disposeStatusItems(entry.key);
+    disposeDesktopLeases(entry.key);
     const state = entry.state();
     if (state.kind === 'loading' || state.kind === 'loaded')
       state.reject(new UiError('Plugin was disabled or replaced.'));
@@ -392,7 +433,11 @@ export function createPlugins(application = nativeHost) {
       const identity = JSON.stringify(instance.instance);
       const existing = old.get(identity);
       old.delete(identity);
-      if (existing && existing.instance.definitionBasis === instance.definitionBasis) {
+      if (
+        existing &&
+        existing.instance.definitionBasis === instance.definitionBasis &&
+        sameCapabilities(existing.instance.desktopCapabilities, instance.desktopCapabilities)
+      ) {
         existing.source = value.source;
         existing.instance = instance;
         return existing;
@@ -411,6 +456,15 @@ export function createPlugins(application = nativeHost) {
       old.forEach(retire);
       entries.set(next);
       catalog.set(value);
+      if (local) {
+        const declared: DesktopCapability[] = [];
+        for (const instance of value.instances) {
+          for (const cap of instance.desktopCapabilities ?? []) {
+            declared.push(cap);
+          }
+        }
+        setDeployedDesktopCapabilities(declared);
+      }
       ready.set(true);
       updateError.set(null);
     });
@@ -425,7 +479,12 @@ export function createPlugins(application = nativeHost) {
     for (const entry of entries()) {
       if (entry.state().kind !== 'active') continue;
       const next = nextInstances.get(entry.identity);
-      if (!next || next.definitionBasis !== entry.instance.definitionBasis) return true;
+      if (
+        !next ||
+        next.definitionBasis !== entry.instance.definitionBasis ||
+        !sameCapabilities(entry.instance.desktopCapabilities, next.desktopCapabilities)
+      )
+        return true;
     }
     const packages = new Set(value.instances.map((instance) => instance.package.revision));
     return [...importedPackages].some((revision) => !packages.has(revision));
@@ -459,6 +518,7 @@ export function createPlugins(application = nativeHost) {
         if (!alive) return;
         validate(desired!);
         if (needsReload(desired!)) {
+          disposeAllDesktopLeases();
           application.reloadUi({ instances: held.instances });
           phase.set({ kind: 'reload_accepted' });
           return;
@@ -671,6 +731,41 @@ export function createPlugins(application = nativeHost) {
           return handle.api;
         })(),
         systemMetrics,
+        ...(local
+          ? (() => {
+              let handle = leaseHandles.get(entry.key);
+              if (!handle) {
+                const owner = allocateDesktopLeaseOwner();
+                const pluginName =
+                  (instance.presentation &&
+                    localizedPresentation(instance.presentation).displayName) ||
+                  instance.path.join(' / ') ||
+                  instance.package.id;
+                const declared = instance.desktopCapabilities ?? [];
+                const leasesHandle = createDesktopLeasesHandle({
+                  owner,
+                  instanceId: leaseInstanceIdKey(instance.instance),
+                  packageId: instance.package.id,
+                  pluginName,
+                  declaredCapabilities: declared,
+                });
+                const keyMapping = declared.includes('keyMapping')
+                  ? createDesktopKeyMappingHandle(owner)
+                  : undefined;
+                handle = {
+                  owner,
+                  api: leasesHandle.api,
+                  keyMapping,
+                  dispose: leasesHandle.dispose,
+                };
+                leaseHandles.set(entry.key, handle);
+              }
+              return {
+                leases: handle.api,
+                ...(handle.keyMapping ? { keyMapping: handle.keyMapping.api } : {}),
+              };
+            })()
+          : {}),
       },
       restored: restoredInstances.get(instanceKey(identityFor(entry))) ?? null,
       asset: (path) => {
@@ -698,6 +793,7 @@ export function createPlugins(application = nativeHost) {
       return;
     cleanup(() => {
       disposeStatusItems(entry.key);
+      disposeDesktopLeases(entry.key);
       closeBindings(pending.bindings);
       const state = entry.state();
       if (entry.live && state.kind === 'active' && state.module === module)
@@ -889,6 +985,7 @@ export function createPlugins(application = nativeHost) {
     alive = false;
     ++watchGeneration;
     entries().forEach(retire);
+    if (local) setDeployedDesktopCapabilities([]);
     const stream = subscription;
     subscription = undefined;
     if (stream) void stream.close().catch((reason) => console.error(reason));

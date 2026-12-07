@@ -417,6 +417,87 @@ mod tests {
             assert!(Package::new(invalid).is_err(), "{path}");
         }
     }
+
+    #[test]
+    fn ui_desktop_capabilities_validate_and_round_trip() {
+        use maka_plugin_core::package::DesktopCapability;
+        let build = |ui_extra: serde_json::Value| {
+            let mut ui = json!({
+                "module": "desktop.mjs",
+                "configuration": { "type": "object" },
+                "contributions": { "main": { "kind": "stage", "title": { "fallback": "Demo" } } }
+            });
+            if let Some(obj) = ui_extra.as_object() {
+                for (k, v) in obj {
+                    ui[k] = v.clone();
+                }
+            }
+            BTreeMap::from([
+                (
+                    MANIFEST_FILE.into(),
+                    serde_json::to_vec(&json!({
+                        "schemaVersion": 1,
+                        "id": "example.desktop-cap",
+                        "application": { "ui": ui }
+                    }))
+                    .unwrap(),
+                ),
+                ("desktop.mjs".into(), b"export default {}".to_vec()),
+            ])
+        };
+
+        let valid = Package::new(build(json!({
+            "desktopCapabilities": ["keyMapping", "menuBarItems"]
+        })))
+        .unwrap();
+        let restored = Package::from_bundle(&valid.to_bundle()).unwrap();
+        assert_eq!(
+            restored
+                .manifest()
+                .application
+                .as_ref()
+                .unwrap()
+                .ui
+                .as_ref()
+                .unwrap()
+                .desktop_capabilities,
+            vec![
+                DesktopCapability::KeyMapping,
+                DesktopCapability::MenuBarItems
+            ]
+        );
+
+        let omitted = Package::new(build(json!({}))).unwrap();
+        let ui_json = serde_json::to_value(
+            omitted
+                .manifest()
+                .application
+                .as_ref()
+                .unwrap()
+                .ui
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(ui_json.get("desktopCapabilities").is_none());
+        assert_ne!(valid.digest(), omitted.digest());
+
+        let duplicate = Package::new(build(json!({
+            "desktopCapabilities": ["keyMapping", "keyMapping"]
+        })))
+        .unwrap_err();
+        assert!(
+            duplicate
+                .to_string()
+                .contains("duplicate desktop capability")
+        );
+
+        let unknown = Package::new(build(json!({
+            "desktopCapabilities": ["rootAccess"]
+        })))
+        .unwrap_err();
+        assert!(unknown.to_string().contains("manifest:"));
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

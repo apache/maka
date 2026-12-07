@@ -57,8 +57,18 @@ export const PermissionApplication = nativeComponent<
   props: [],
   events: ['dragError', 'dragStart'],
 });
-export const systemPermissionName = (grant: SystemPermissionGrant) =>
-  grant === 'accessibility' ? tr('Accessibility') : tr('Screen & System Audio Recording');
+export type SystemPermissionDisplayGrant = SystemPermissionGrant | 'input_monitoring';
+
+export const systemPermissionName = (grant: SystemPermissionDisplayGrant) => {
+  switch (grant) {
+    case 'accessibility':
+      return tr('Accessibility');
+    case 'input_monitoring':
+      return tr('Input Monitoring');
+    case 'screen_recording':
+      return tr('Screen & System Audio Recording');
+  }
+};
 
 /** The same task surface is hosted in a desktop utility window or inline on terminal/non-window clients. */
 export function ComputerPermissionSetup(props: {

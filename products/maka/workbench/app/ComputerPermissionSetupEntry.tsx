@@ -30,13 +30,14 @@ import {
   ComputerPermissionSetup,
   PermissionApplication,
   systemPermissionName,
+  type SystemPermissionDisplayGrant,
 } from './ComputerPermissionSetup';
 import type { SystemPermissionRequest } from './computerPermissionSetupState';
 import { C, captionTextStyle, fontWeights, fontSizes } from './ui';
 
 function ComputerPermissionSetupEntry() {
   const params = shell.params as {
-    settingsGuide?: { application: string; grant: Parameters<typeof systemPermissionName>[0] };
+    settingsGuide?: { application: string; grant: SystemPermissionDisplayGrant };
     systemPermission?: {
       sessionId: string;
       requestId: string;

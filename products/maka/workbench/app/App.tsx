@@ -118,6 +118,7 @@ import {
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { InteractionAction } from './InteractionComposer';
+import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
 import { PluginInstances } from './plugins/RuntimeView';
@@ -1162,6 +1163,11 @@ function App(
     sessionRemoved,
     sessionChanged,
   };
+  cleanup(
+    registerDesktopLeaseSystemPermissionsOpener(() => {
+      shell.openSettings(undefined, 'system-permissions');
+    }),
+  );
   const conversationSidebarDocked = () =>
     sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
   const topChromeSidebar = createTopChromeSidebar({
@@ -1316,15 +1322,16 @@ function App(
     if (!owner) throw new Error(tr('Maka Bot could not be opened'));
     return owner.openBot();
   };
-  const openAssistant = (id: string, message?: string) => {
+  const openAssistant = (id: string, message?: string): boolean => {
     // Navigation or dismissal may have won while the launcher was preparing the draft.
-    if (!alive || blocked() || !launcherOpened() || id === selected() || sideFor(id)) return;
+    if (!alive || blocked() || !launcherOpened() || id === selected() || sideFor(id)) return false;
     assistant.set(
       createSide(id, assistantShell, message, {
         expand: () => void expandAssistant(),
         close: () => void closeLauncher(),
       }),
     );
+    return true;
   };
   const expandAssistant = async () => {
     const id = assistant()?.id();
@@ -1546,8 +1553,9 @@ function App(
             mainWindow?.focus();
           }}
           currentSession={() => (isLocal() ? selected() : null)}
-          showQuestion={async (id) => {
-            if (await closeLauncher()) await showSession(id);
+          openMainSession={async (id) => {
+            if (!(await closeLauncher())) return false;
+            return showSession(id);
           }}
           openBot={openBot}
           vacate={vacate}

@@ -194,6 +194,7 @@ fn run(
     let result = run_app_with_config(attached, window_options(&shell), move |is_active| {
         active.send_replace(is_active);
     });
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     let _ = quit_tx.send(true);
     let _ = runtime.block_on(reload_task);
     updater_exit.wait_for_in_flight_swap();
@@ -270,6 +271,7 @@ pub(crate) fn run_wsl(
     });
     // Only reached if the Direct2D UI thread failed to start; normal shutdown exits
     // inside `run_app_with_config` after `follow_wsl` completes quit + bridge cleanup.
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     let _ = closed_tx.send(true);
     let _ = runtime.block_on(following);
     runtime.shutdown_background();
@@ -405,6 +407,7 @@ async fn follow_wsl(
         if quit {
             break 'connected;
         }
+        crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
         let (report_error, errors) = watch::channel(None);
         let reconnect_data_dir = data_dir.clone();
         if !run_on_view(
@@ -492,6 +495,7 @@ async fn follow_wsl(
         bridge = Some(next.bridge);
         disconnected = next.disconnected;
     }
+    crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     let (stopped_tx, stopped_rx) = oneshot::channel();
     with_running_view(move |view| {
         view.stop();
@@ -595,6 +599,7 @@ fn handle_reload(request: Request, config: &nsh_engine::EngineConfig) {
                     params.insert("startHidden".into(), JsonValue::Bool(true));
                 }
                 config.host.set_params(params);
+                crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
                 view.load_with_config(config);
             });
         }

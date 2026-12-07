@@ -53,6 +53,7 @@ impl Manager {
                     configuration: instance.configuration.clone(),
                     module: entry.module.clone(),
                     contributions: entry.contributions.clone(),
+                    desktop_capabilities: entry.desktop_capabilities.clone(),
                     imports: instance
                         .bindings
                         .iter()
