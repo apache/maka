@@ -106,7 +106,7 @@ export function createDecisionModelSettings(
     timeoutText.set(String(value.settings.timeoutMs));
   };
 
-  const loadPreferences = async () => {
+  const loadPreferences = async (throwOnError = false) => {
     if (!active()) return;
     const request = ++prefGeneration;
     try {
@@ -118,8 +118,8 @@ export function createDecisionModelSettings(
       if (prefGeneration !== request) return;
       preferencesRevision.set(value.revision);
       policy.set(value.decisions ?? DEFAULT_DECISION_POLICY);
-    } catch {
-      // Preferences are also surfaced by General settings; keep defaults if unavailable.
+    } catch (error) {
+      if (throwOnError) throw error;
     }
   };
 
@@ -228,6 +228,7 @@ export function createDecisionModelSettings(
         model: value.model.trim(),
         timeoutMs,
       };
+      const targetUrl = settingsDirty() ? nextSettings.url : current.settings.url;
       if (settingsDirty()) {
         const res = (await operations.mutate('decisions_api', 'save', {
           revision: current.revision ?? null,
@@ -237,11 +238,14 @@ export function createDecisionModelSettings(
       }
       const pendingKey = apiKey().trim();
       if (pendingKey) {
+        if (current.settings.url !== targetUrl) {
+          throw new UiError('Decision model settings changed. Reload and try again.');
+        }
         const res = (await operations.mutate(
           'decisions_api',
           'credential',
           {
-            url: current.settings.url,
+            url: targetUrl,
             revision: current.credentialRevision ?? null,
             target: { kind: 'api_key' },
             change: 'replace',
@@ -285,7 +289,7 @@ export function createDecisionModelSettings(
 
   const toggleFeature = (field: keyof DecisionPolicy) =>
     operations.run(async () => {
-      if (preferencesRevision() === null) await loadPreferences();
+      if (preferencesRevision() === null) await loadPreferences(true);
       const expectedRevision = preferencesRevision();
       if (expectedRevision === null) return;
       const next: DecisionPolicy = { ...policy(), [field]: !policy()[field] };
@@ -297,6 +301,10 @@ export function createDecisionModelSettings(
         preferencesRevision.set(reply.revision);
         policy.set(next);
         return;
+      }
+      if (reply.kind === 'revision_conflict') {
+        preferencesRevision.set(null);
+        await loadPreferences();
       }
       throw settingsRejection(reply);
     });

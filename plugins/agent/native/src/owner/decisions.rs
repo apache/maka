@@ -41,10 +41,25 @@ const MAX_STAGE1_TOOL_GROUPS: usize = 4;
 const MAX_STAGE1_SKILL_GROUPS: usize = 3;
 const MAX_RECOMMENDED_TOOLS: usize = 6;
 const MAX_RECOMMENDED_SKILLS: usize = 2;
+const MAX_TOOL_BUCKET_SIZE: usize = 24;
 const MAX_SKILL_BUCKET_SIZE: usize = 12;
 
 pub(super) struct Client {
     services: NativeServices,
+}
+
+fn validate_binding_contracts(
+    contracts: &[&maka_plugin_core::contract::Contract],
+) -> Result<bool, String> {
+    let contract = match contracts {
+        [] => return Ok(false),
+        [contract] => *contract,
+        _ => return Err("agent_decisions_api_import_ambiguous".into()),
+    };
+    if !maka_workspace_api::decisions_api::evaluate_contract().accepts(contract) {
+        return Err("agent_decisions_api_contract_invalid".into());
+    }
+    Ok(true)
 }
 
 impl Client {
@@ -53,11 +68,9 @@ impl Client {
         let Some((_, bindings)) = services.imports().find(|(name, _)| *name == IMPORT) else {
             return Ok(None);
         };
-        let [binding] = bindings else {
-            return Err("agent_decisions_api_import_ambiguous".into());
-        };
-        if binding.contract() != &maka_workspace_api::decisions_api::contract() {
-            return Err("agent_decisions_api_contract_invalid".into());
+        let contracts: Vec<_> = bindings.iter().map(|b| b.contract()).collect();
+        if !validate_binding_contracts(&contracts)? {
+            return Ok(None);
         }
         Ok(Some(Self { services }))
     }
@@ -259,19 +272,33 @@ fn tool_group(name: &str) -> (String, String) {
 }
 
 fn group_tools(tools: Vec<ToolCandidate>) -> Vec<CandidateGroup<ToolCandidate>> {
-    let mut grouped: BTreeMap<String, CandidateGroup<ToolCandidate>> = BTreeMap::new();
+    let mut by_key: BTreeMap<String, Vec<ToolCandidate>> = BTreeMap::new();
     for tool in tools {
-        grouped
-            .entry(tool.group_key.clone())
-            .or_insert_with(|| CandidateGroup {
-                key: tool.group_key.clone(),
-                label: tool.group_label.clone(),
-                items: Vec::new(),
-            })
-            .items
-            .push(tool);
+        by_key.entry(tool.group_key.clone()).or_default().push(tool);
     }
-    grouped.into_values().collect()
+    let mut groups = Vec::new();
+    for (key, items) in by_key {
+        let base_label = items
+            .first()
+            .map(|t| t.group_label.clone())
+            .unwrap_or_else(|| key.clone());
+        if items.len() <= MAX_TOOL_BUCKET_SIZE {
+            groups.push(CandidateGroup {
+                key,
+                label: base_label,
+                items,
+            });
+        } else {
+            for (chunk_idx, chunk) in items.chunks(MAX_TOOL_BUCKET_SIZE).enumerate() {
+                groups.push(CandidateGroup {
+                    key: format!("{key}#{chunk_idx}"),
+                    label: format!("{base_label} (part {})", chunk_idx + 1),
+                    items: chunk.to_vec(),
+                });
+            }
+        }
+    }
+    groups
 }
 
 fn group_skills(skills: Vec<SkillCandidate>) -> Vec<CandidateGroup<SkillCandidate>> {
@@ -573,89 +600,109 @@ fn turn_input_text(message: &MessageInput) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
+pub(super) struct RecommendationContext<'a> {
+    pub tool_mode: ToolMode,
+    pub code_language: maka_agent_facts::execution::CodeLanguage,
+    pub tool_discovery: bool,
+    pub deferred_tools: Vec<&'a maka_tools::ToolDefinition>,
+    pub available_skills: Option<&'a skills::AvailableSkillInventory>,
+}
+
 impl Owner {
+    pub(super) fn deferred_tools_from_snapshot<'a>(
+        &self,
+        selection: &'a crate::tools::SelectionSnapshot,
+        mcp_revision: Option<&str>,
+    ) -> Vec<&'a maka_tools::ToolDefinition> {
+        let Ok(catalog) = self.mcp_projects.catalog(mcp_revision) else {
+            return Vec::new();
+        };
+        let base_catalog = catalog.tools.as_catalog();
+        selection
+            .definitions
+            .iter()
+            .filter(|def| {
+                !selection.direct_only.contains(&def.name)
+                    && !base_catalog.visible_before_search(&def.name)
+            })
+            .collect()
+    }
+
+    pub(super) async fn decisions_enabled_and_ready(
+        &self,
+        parent: &Scope,
+    ) -> Option<maka_agent_facts::configuration::policy::DecisionPolicy> {
+        let client = self.decisions.as_ref()?;
+        let policy = self
+            .configuration
+            .runtime_policy()
+            .await
+            .ok()?
+            .policy
+            .decisions;
+        if !policy.recommend_tools && !policy.recommend_skills {
+            return None;
+        }
+        if !client.is_ready(&self.workers, parent).await {
+            return None;
+        }
+        Some(policy)
+    }
+
     pub(super) async fn prepare_turn_recommendations(
         &self,
-        session_id: &str,
-        basis: &CapturedRun,
+        decisions_policy: maka_agent_facts::configuration::policy::DecisionPolicy,
+        ctx: RecommendationContext<'_>,
         message: &mut MessageInput,
         parent: &Scope,
     ) {
         let Some(client) = &self.decisions else {
             return;
         };
-        let Some(model) = &basis.model else {
-            return;
-        };
-        let Ok(policy) = self.configuration.runtime_policy().await else {
-            return;
-        };
-        let decisions_policy = policy.policy.decisions;
         let want_tools = decisions_policy.recommend_tools
-            && basis.tool_discovery
-            && model.tool_mode == ToolMode::CodeMode;
-        let want_skills = decisions_policy.recommend_skills && self.skills.is_some();
+            && ctx.tool_discovery
+            && ctx.tool_mode == ToolMode::CodeMode;
+        let want_skills = decisions_policy.recommend_skills && ctx.available_skills.is_some();
         if !want_tools && !want_skills {
             return;
         }
         let Some(input_text) = turn_input_text(message) else {
             return;
         };
-        if !client.is_ready(&self.workers, parent).await {
-            return;
-        }
 
-        let catalog = self
-            .selected_tools(session_id, basis, model.editing_tools)
-            .ok();
-
-        let mut deferred_tool_defs: BTreeMap<String, maka_tools::ToolDefinition> = BTreeMap::new();
+        let mut deferred_tool_defs: BTreeMap<&str, &maka_tools::ToolDefinition> = BTreeMap::new();
         let mut tool_candidates = Vec::new();
-        if let Some(catalog) = catalog.as_ref().map(crate::tools::Declarations::as_catalog) {
-            let nested = catalog.nested();
-            for def in nested.definitions() {
-                if !catalog.visible_before_search(&def.name) {
-                    deferred_tool_defs.insert(def.name.clone(), def.clone());
-                    if want_tools {
-                        let (group_key, group_label) = tool_group(&def.name);
-                        tool_candidates.push(ToolCandidate {
-                            name: def.name.clone(),
-                            summary: first_line_summary(&def.description),
-                            group_key,
-                            group_label,
-                        });
-                    }
-                }
+        if want_tools {
+            for def in &ctx.deferred_tools {
+                deferred_tool_defs.insert(def.name.as_str(), *def);
+                let (group_key, group_label) = tool_group(&def.name);
+                tool_candidates.push(ToolCandidate {
+                    name: def.name.clone(),
+                    summary: first_line_summary(&def.description),
+                    group_key,
+                    group_label,
+                });
             }
         }
 
         let mut skill_candidates = Vec::new();
-        if want_skills {
+        if want_skills && let Some(inventory) = ctx.available_skills {
             let invoked = skills::invoked_skill_references(message);
-            let tool_names = catalog
-                .as_ref()
-                .map(crate::tools::Declarations::names)
-                .unwrap_or_default();
-            if let Some(inventory) = self
-                .available_skills_for_decisions(Some(basis.workspace.clone()), tool_names, parent)
-                .await
-            {
-                for entry in inventory.skills {
-                    if invoked.contains(&entry.reference) {
-                        continue;
-                    }
-                    let group_key = format!("skill:{}:{}", entry.scope, entry.source);
-                    let group_label = format!("{} skills ({})", entry.scope, entry.source);
-                    skill_candidates.push(SkillCandidate {
-                        reference: entry.reference,
-                        name: entry.name,
-                        description: entry.description,
-                        revision: inventory.revision.clone(),
-                        load_tool: inventory.load_tool.clone(),
-                        group_key,
-                        group_label,
-                    });
+            for entry in &inventory.skills {
+                if invoked.contains(&entry.reference) {
+                    continue;
                 }
+                let group_key = format!("skill:{}:{}", entry.scope, entry.source);
+                let group_label = format!("{} skills ({})", entry.scope, entry.source);
+                skill_candidates.push(SkillCandidate {
+                    reference: entry.reference.clone(),
+                    name: entry.name.clone(),
+                    description: entry.description.clone(),
+                    revision: inventory.revision.clone(),
+                    load_tool: Some(inventory.load_tool.clone()),
+                    group_key,
+                    group_label,
+                });
             }
         }
 
@@ -683,7 +730,10 @@ impl Owner {
 
         let stage2_result =
             match build_stage2_evaluation(&input_text, &stage2_tools, &stage2_skills) {
-                Some(eval) => client.evaluate(&self.workers, parent, eval).await,
+                Some(eval) => match client.evaluate(&self.workers, parent, eval).await {
+                    Some(result) => Some(result),
+                    None => return,
+                },
                 None => None,
             };
 
@@ -697,35 +747,43 @@ impl Owner {
 
         let mut recommended_tools = Vec::new();
         let mut included_tool_names = BTreeSet::new();
-        if model.tool_mode == ToolMode::CodeMode {
+        if want_tools {
             for tool in selected_tools {
-                if let Some(def) = deferred_tool_defs.get(&tool.name)
+                if let Some(def) = deferred_tool_defs.get(tool.name.as_str())
                     && included_tool_names.insert(tool.name.clone())
                 {
                     recommended_tools.push(RecommendedTool {
                         name: tool.name,
                         declaration: maka_tools::CodeCells::render_tool_declaration(
                             def,
-                            model.code_language,
-                        ),
-                    });
-                }
-            }
-            for skill in &selected_skills {
-                if let Some(load_tool) = &skill.load_tool
-                    && let Some(def) = deferred_tool_defs.get(load_tool)
-                    && included_tool_names.insert(load_tool.clone())
-                {
-                    recommended_tools.push(RecommendedTool {
-                        name: load_tool.clone(),
-                        declaration: maka_tools::CodeCells::render_tool_declaration(
-                            def,
-                            model.code_language,
+                            ctx.code_language,
                         ),
                     });
                 }
             }
         }
+
+        let skill_load_tool_declaration = if ctx.tool_mode == ToolMode::CodeMode
+            && ctx.tool_discovery
+            && !selected_skills.is_empty()
+        {
+            selected_skills.iter().find_map(|skill| {
+                let load_tool = skill.load_tool.as_deref()?;
+                if included_tool_names.contains(load_tool) {
+                    return None;
+                }
+                let def = ctx
+                    .deferred_tools
+                    .iter()
+                    .find(|def| def.name == load_tool)?;
+                Some(maka_tools::CodeCells::render_tool_declaration(
+                    def,
+                    ctx.code_language,
+                ))
+            })
+        } else {
+            None
+        };
 
         let recommended_skills = selected_skills
             .into_iter()
@@ -741,6 +799,7 @@ impl Owner {
         let recommendations = TurnRecommendations {
             tools: recommended_tools,
             skills: recommended_skills,
+            skill_load_tool_declaration,
         };
         if !recommendations.is_empty() {
             message.turn_recommendations = Some(recommendations);
@@ -869,5 +928,39 @@ mod tests {
         assert!(s1.direct_tools.is_empty());
         assert!(s1.refine_tool_groups.is_empty());
         assert!(build_stage2_evaluation("hi", &[], &[]).is_none());
+    }
+
+    #[test]
+    fn buckets_large_mcp_servers_to_bound_stage2_questions() {
+        let tools: Vec<_> = (0..60)
+            .map(|i| tool(&format!("mcp__mega__op_{i}"), "Operation"))
+            .collect();
+        let groups = group_tools(tools);
+        assert_eq!(groups.len(), 3);
+        assert!(groups.iter().all(|g| g.items.len() <= MAX_TOOL_BUCKET_SIZE));
+    }
+
+    #[test]
+    fn binding_validation_handles_empty_optional_narrowed_status_only_and_ambiguous() {
+        let required = maka_workspace_api::decisions_api::evaluate_contract();
+        let full = maka_workspace_api::decisions_api::contract();
+        assert_eq!(validate_binding_contracts(&[]), Ok(false));
+        assert_eq!(validate_binding_contracts(&[&full]), Ok(true));
+        assert_eq!(validate_binding_contracts(&[&required]), Ok(true));
+        assert_eq!(
+            validate_binding_contracts(&[&full, &required]),
+            Err("agent_decisions_api_import_ambiguous".into())
+        );
+
+        let mut status_only = full;
+        if let maka_plugin_core::contract::Interface::Service { methods } =
+            &mut status_only.interface
+        {
+            methods.retain(|name, _| name == "status");
+        }
+        assert_eq!(
+            validate_binding_contracts(&[&status_only]),
+            Err("agent_decisions_api_contract_invalid".into())
+        );
     }
 }

@@ -450,11 +450,15 @@ export function projectProcessGroups(input: {
   if (input.activeTurnId) turn(input.activeTurnId);
 
   const previousMembership = new Map<string, ProcessGroup>();
+  const previousStandaloneRecommendations = new Map<string, string>();
   for (const entry of input.previous ?? []) {
     if (entry.kind !== 'process') continue;
+    if (entry.members.length === 0 && entry.recommendations) {
+      previousStandaloneRecommendations.set(entry.turnKey, entry.key);
+    }
     for (const member of entry.members) previousMembership.set(memberId(member), entry);
   }
-  const groupKey = (turnKey: string, members: MemberRef[]) => {
+  const groupKey = (turnKey: string, members: MemberRef[], takesRecommendations: boolean) => {
     const ids = members.map(memberId);
     const offset = ids.findIndex((id) => previousMembership.has(id));
     const previous = offset < 0 ? undefined : previousMembership.get(ids[offset]);
@@ -465,6 +469,10 @@ export function projectProcessGroups(input: {
         ids.slice(offset + oldIds.length).every((id) => !previousMembership.has(id))
       )
         return previous.key;
+    }
+    if (takesRecommendations) {
+      const standaloneKey = previousStandaloneRecommendations.get(turnKey);
+      if (standaloneKey) return standaloneKey;
     }
     // The first semantic source owns new groups, including a preview-only
     // group's canonical handoff after a temporary history catchup gap. A split
@@ -505,6 +513,7 @@ export function projectProcessGroups(input: {
               ...members.filter((member) => memberId(member) !== first),
             ]
           : members,
+        Boolean(recommendations),
       ),
       turnKey,
       members,
@@ -698,11 +707,7 @@ export function projectProcessGroups(input: {
       rowIds: [],
       toolIds: [],
       recommendations,
-      closed:
-        !presentation.active ||
-        presentation.imported === true ||
-        Boolean(presentation.timing?.finished) ||
-        presentation.finalOutputIds.length > 0,
+      closed: true,
     });
   }
   return { entries, turns, rowsById };

@@ -176,6 +176,75 @@ fn rebase_admits_new_first_party_product_endpoints_without_overriding_opt_out_or
     assert!(!endpoints.contains_key("notes"));
 }
 
+#[test]
+fn rebase_promotes_unmodified_product_endpoint_for_method_refresh_without_widening_custom_grants() {
+    let old_decisions = endpoint(
+        2,
+        "decisions_api",
+        &["credential", "evaluate", "save", "snapshot"],
+        true,
+    );
+    let new_decisions = endpoint(
+        2,
+        "decisions_api",
+        &["credential", "evaluate", "save", "snapshot", "status"],
+        true,
+    );
+    let previous = BTreeMap::from([
+        ("agent".into(), endpoint(1, "agent", &["list"], true)),
+        ("decisions_api".into(), old_decisions.clone()),
+    ]);
+    let target = BTreeMap::from([
+        ("agent".into(), endpoint(1, "agent", &["list"], true)),
+        ("decisions_api".into(), new_decisions),
+    ]);
+
+    // 1. Product-managed Host with unmodified decisions_api grant joins product_methods.
+    let mut managed = Selection::PublicHost {
+        endpoints: BTreeMap::from([
+            ("agent".into(), endpoint(1, "agent", &["list"], true)),
+            ("decisions_api".into(), old_decisions.clone()),
+        ]),
+        product_methods: ["agent".into()].into_iter().collect(),
+    };
+    rebase_endpoints(&mut managed, &previous, &target);
+    let Selection::PublicHost {
+        product_methods, ..
+    } = &managed;
+    assert!(product_methods.contains("decisions_api"));
+
+    // 2. Product-managed Host whose decisions_api grant was narrowed by the user is preserved.
+    let mut narrowed = Selection::PublicHost {
+        endpoints: BTreeMap::from([
+            ("agent".into(), endpoint(1, "agent", &["list"], true)),
+            (
+                "decisions_api".into(),
+                endpoint(2, "decisions_api", &["snapshot"], true),
+            ),
+        ]),
+        product_methods: ["agent".into()].into_iter().collect(),
+    };
+    rebase_endpoints(&mut narrowed, &previous, &target);
+    let Selection::PublicHost {
+        product_methods, ..
+    } = &narrowed;
+    assert!(!product_methods.contains("decisions_api"));
+
+    // 3. Explicit generic Host never auto-enrolls decisions_api into product_methods.
+    let mut generic = Selection::PublicHost {
+        endpoints: BTreeMap::from([
+            ("agent".into(), endpoint(1, "agent", &["list"], true)),
+            ("decisions_api".into(), old_decisions),
+        ]),
+        product_methods: Default::default(),
+    };
+    rebase_endpoints(&mut generic, &previous, &target);
+    let Selection::PublicHost {
+        product_methods, ..
+    } = &generic;
+    assert!(!product_methods.contains("decisions_api"));
+}
+
 #[tokio::test]
 async fn prepare_live_publication_keeps_narrowed_product_endpoint_current() {
     use maka_event_log::{

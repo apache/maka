@@ -17,7 +17,13 @@
  * under the License.
  */
 
-import { contracts, pickContract, type ServiceContract } from '@maka-agent/plugin-sdk';
+import {
+  contracts,
+  decisionsApiImport,
+  decisionsApiStatusImport,
+  pickContract,
+  type ServiceContract,
+} from '@maka-agent/plugin-sdk';
 
 export const agentSubset = pickContract(contracts.agent, ['watch', 'sessionRead']);
 export const watchMethod = agentSubset.interface.methods.watch;
@@ -158,3 +164,10 @@ export const largeAgentAsContract: { contract: ServiceContract } = { contract: l
 
 // @ts-expect-error unknown method name must be rejected
 export const invalidMethod = pickContract(contracts.agent, ['nonexistentAgentMethod']);
+
+export const decisionsStatusOnly: { contract: ServiceContract } = decisionsApiStatusImport;
+export const decisionsRuntime: { contract: ServiceContract } = decisionsApiImport;
+// @ts-expect-error status-only probe import must not expose evaluate
+export const statusRejectsEvaluate = pickContract(decisionsApiStatusImport.contract, ['evaluate']);
+// @ts-expect-error runtime import must not expose admin save
+export const runtimeRejectsSave = pickContract(decisionsApiImport.contract, ['save']);

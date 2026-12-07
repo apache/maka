@@ -318,12 +318,17 @@ export function TurnSummary(props: {
         : time
           ? tr('Worked for {duration}', { duration: time })
           : '';
-    const counts =
+    const baseCounts =
       platform.idiom !== 'terminal' && props.canFold()
         ? turn.foldedWork
           ? activityCountLabel(turn.foldedWork)
           : activityCounts(props.groups(), props.row)
         : '';
+    const standaloneRec =
+      !baseCounts && platform.idiom !== 'terminal' && props.canFold()
+        ? props.groups().find((group) => group.recommendations)?.recommendations
+        : undefined;
+    const counts = baseCounts || (standaloneRec ? recommendationSummary(standaloneRec) : '');
     const currentUsage = usage();
     const tokens = currentUsage
       ? executorUsageSummary(currentUsage, props.expanded() || !props.canFold())
@@ -774,15 +779,15 @@ function recommendationSummary(recommendations: TurnRecommendations): string {
   const toolCount = recommendations.tools?.length ?? 0;
   const skillCount = recommendations.skills?.length ?? 0;
   if (toolCount > 0 && skillCount > 0) {
-    return tr('Recommended {tools} tools, {skills} skills', {
-      tools: String(toolCount),
-      skills: String(skillCount),
+    return tr('Recommended {tools}, {skills}', {
+      tools: tr('turn.tools_count', { count: toolCount }),
+      skills: tr('turn.skills_count', { count: skillCount }),
     });
   }
   if (toolCount > 0) {
-    return tr('Recommended {count} tools', { count: String(toolCount) });
+    return tr('turn.recommended_tools_count', { count: toolCount });
   }
-  return tr('Recommended {count} skills', { count: String(skillCount) });
+  return tr('turn.recommended_skills_count', { count: skillCount });
 }
 
 const recommendationCardOutset = 8;

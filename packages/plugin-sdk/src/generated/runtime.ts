@@ -2427,6 +2427,7 @@ export type SkillPreparation =
       text?: string | null;
       record: SkillPreparationRecord;
       requiredTools: string[];
+      availableSkills?: SkillAvailableSummary[];
     }
   | {
       kind: 'blocked';
@@ -7826,6 +7827,13 @@ export interface LoadedSkill {
 export interface SkillRequestFailure {
   request: string;
   reason: SkillFailureReason;
+}
+export interface SkillAvailableSummary {
+  reference: string;
+  name: string;
+  description: string;
+  scope: SkillScope;
+  source: SkillSource;
 }
 export interface AgentList {
   /**

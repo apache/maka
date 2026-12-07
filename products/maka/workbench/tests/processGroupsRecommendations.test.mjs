@@ -111,3 +111,70 @@ test('emits a standalone workgroup when a turn has recommendations without tool 
   assert.equal(projected.entries[1].kind, 'process');
   assert.equal(projected.entries[2].kind, 'message');
 });
+
+test('standalone recommendation group stays closed while active and preserves key when first tool arrives', () => {
+  const recommendations = {
+    tools: ['NoteRead'],
+    skills: [{ reference: 'bundled:maka-theme', name: 'maka-theme' }],
+  };
+  const userRow = row({ sequence: 1, role: 'user', text: 'check theme', recommendations });
+
+  const frame1 = projectProcessGroups({
+    rows: [userRow],
+    toolActivity: [],
+    activeTurnId: 'turn-1',
+  });
+  const standalone = frame1.entries.find((entry) => entry.kind === 'process');
+  assert.ok(standalone);
+  assert.equal(standalone.closed, true);
+  assert.deepEqual(standalone.recommendations, recommendations);
+
+  const toolRow1 = row({
+    sequence: 2,
+    role: 'tool_call',
+    field: 'tool',
+    tool: {
+      toolUseId: 'tu-1',
+      call: {
+        name: 'exec',
+        dispatched: true,
+        ancestorToolUseIds: [],
+        position: { kind: 'live', sequence: 2, fact: 'f', itemIndex: 0 },
+      },
+    },
+  });
+  const frame2 = projectProcessGroups({
+    rows: [userRow, toolRow1],
+    toolActivity: [],
+    activeTurnId: 'turn-1',
+    previous: frame1.entries,
+  });
+  const groupAfterFirstTool = frame2.entries.find((entry) => entry.kind === 'process');
+  assert.ok(groupAfterFirstTool);
+  assert.equal(groupAfterFirstTool.key, standalone.key);
+  assert.deepEqual(groupAfterFirstTool.recommendations, recommendations);
+
+  const toolRow2 = row({
+    sequence: 3,
+    role: 'tool_call',
+    field: 'tool',
+    tool: {
+      toolUseId: 'tu-2',
+      call: {
+        name: 'exec',
+        dispatched: true,
+        ancestorToolUseIds: [],
+        position: { kind: 'live', sequence: 3, fact: 'f', itemIndex: 0 },
+      },
+    },
+  });
+  const frame3 = projectProcessGroups({
+    rows: [userRow, toolRow1, toolRow2],
+    toolActivity: [],
+    activeTurnId: 'turn-1',
+    previous: frame2.entries,
+  });
+  const groupAfterSecondTool = frame3.entries.find((entry) => entry.kind === 'process');
+  assert.ok(groupAfterSecondTool);
+  assert.equal(groupAfterSecondTool.key, standalone.key);
+});

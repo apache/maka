@@ -373,6 +373,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               if (input.page) {
                 if (input.page === 'external-agents') {
                   route.set(defaultRoute);
+                  decisionModel.close();
                   if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
                   connections.leave(() => {
                     connections.connectionQuery.set('');
@@ -385,7 +386,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               } else if (restoreOpen) restoreOpen = false;
               else {
                 route.set(defaultRoute);
-                if (input.model) connections.openModel(input.model);
+                if (input.model) {
+                  decisionModel.close();
+                  connections.openModel(input.model);
+                }
               }
             });
           });

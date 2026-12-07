@@ -75182,6 +75182,12 @@ export const contracts: {
                       type: 'string',
                     },
                   },
+                  availableSkills: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/SkillAvailableSummary',
+                    },
+                  },
                 },
                 required: ['kind', 'record', 'requiredTools'],
               },
@@ -75363,6 +75369,28 @@ export const contracts: {
               SkillSource: {
                 type: 'string',
                 enum: ['maka', 'agents', 'custom'],
+              },
+              SkillAvailableSummary: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  reference: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                  },
+                  scope: {
+                    $ref: '#/$defs/SkillScope',
+                  },
+                  source: {
+                    $ref: '#/$defs/SkillSource',
+                  },
+                },
+                required: ['reference', 'name', 'description', 'scope', 'source'],
               },
             },
           },

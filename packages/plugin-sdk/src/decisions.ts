@@ -18,11 +18,18 @@
  */
 
 import { contracts } from './contracts.js';
+import { pickContract } from './contract-subset.js';
 import type { DecisionsApiStatus } from './generated/runtime.js';
 
-/** Optional import descriptor for plugins that can leverage a configured Decision Model. */
+/** Optional read-only import descriptor for plugins that only probe Decision Model availability. */
+export const decisionsApiStatusImport = {
+  contract: pickContract(contracts.workspaceDecisionsApi, ['status']),
+  cardinality: { kind: 'optional' as const },
+} as const;
+
+/** Optional runtime import descriptor for plugins that probe and evaluate with a Decision Model. */
 export const decisionsApiImport = {
-  contract: contracts.workspaceDecisionsApi,
+  contract: pickContract(contracts.workspaceDecisionsApi, ['status', 'evaluate']),
   cardinality: { kind: 'optional' as const },
 } as const;
 

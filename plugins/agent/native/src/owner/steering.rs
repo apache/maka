@@ -58,6 +58,7 @@ impl Owner {
     pub(super) async fn steer_message(
         self: &Arc<Self>,
         unprepared: MessageInput,
+        preprepared: Option<(MessageInput, std::collections::BTreeSet<String>)>,
         origin: Option<MessageOrigin>,
         key: &str,
         target: &RunView,
@@ -87,34 +88,36 @@ impl Owner {
                 skills: None,
             }));
         }
-        let (mut message, required_tools) = match self
-            .prepare_skills(
-                unprepared.clone(),
-                basis.language,
-                Some(basis.workspace.clone()),
-                parent,
-                self.skill_tool_names(
-                    session,
-                    basis,
-                    basis.model.as_ref().and_then(|model| model.editing_tools),
-                )?,
-            )
-            .await?
-        {
-            skills::Input::Ready {
-                message,
-                required_tools,
-            } => (*message, required_tools),
-            skills::Input::Rejected { reason, skills } => {
-                return Ok(PreparedSend::Returned(SendResult::Rejected {
-                    session_id: session.into(),
-                    reason,
-                    skills,
-                }));
-            }
+        let (message, required_tools) = match preprepared {
+            Some(prepared) => prepared,
+            None => match self
+                .prepare_skills(
+                    unprepared.clone(),
+                    basis.language,
+                    Some(basis.workspace.clone()),
+                    parent,
+                    self.skill_tool_names(
+                        session,
+                        basis,
+                        basis.model.as_ref().and_then(|model| model.editing_tools),
+                    )?,
+                )
+                .await?
+            {
+                skills::Input::Ready {
+                    message,
+                    required_tools,
+                    ..
+                } => (*message, required_tools),
+                skills::Input::Rejected { reason, skills } => {
+                    return Ok(PreparedSend::Returned(SendResult::Rejected {
+                        session_id: session.into(),
+                        reason,
+                        skills,
+                    }));
+                }
+            },
         };
-        self.prepare_turn_recommendations(session, basis, &mut message, parent)
-            .await;
         let source = RootSourceMessage {
             message: DeliveredMessage {
                 origin,

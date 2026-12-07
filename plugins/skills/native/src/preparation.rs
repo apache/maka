@@ -45,6 +45,24 @@ pub(super) fn prepare(
                 required_tools,
             } => (Some(text), result, required_tools),
         };
+    let available_skills = if input.load_tool.is_some() {
+        catalog
+            .available()
+            .into_iter()
+            .map(|skill| {
+                let meta = maka_skills::SkillMetadata::from(skill);
+                maka_skills_api::contract::AvailableSkill {
+                    reference: meta.reference.to_owned(),
+                    name: meta.name.to_owned(),
+                    description: meta.description.to_owned(),
+                    scope: meta.scope.clone(),
+                    source: meta.source.clone(),
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let metadata_prompt = match input.load_tool {
         Some(load) => {
             let load = serde_json::to_string(&load).map_err(|_| "skills_encoding_failed")?;
@@ -90,6 +108,7 @@ pub(super) fn prepare(
             invocation,
         },
         required_tools,
+        available_skills,
     })
 }
 fn preparation_json(value: Preparation) -> Result<Value, String> {

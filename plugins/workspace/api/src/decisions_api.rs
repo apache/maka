@@ -160,6 +160,15 @@ pub fn contract() -> Contract {
     }
 }
 
+/// Narrowed consumer contract granting only read-only availability probing and evaluation.
+pub fn evaluate_contract() -> Contract {
+    let mut full = contract();
+    if let Interface::Service { methods } = &mut full.interface {
+        methods.retain(|name, _| matches!(name.as_str(), "status" | "evaluate"));
+    }
+    full
+}
+
 pub const IMPLEMENTATION: &str = "maka.workspace.decisions_api";
 pub const EXPORT: &str = "decisions_api";
 

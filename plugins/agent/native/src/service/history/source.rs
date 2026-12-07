@@ -1079,6 +1079,7 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
     chunk.tool = None;
     chunk.attachments.clear();
     chunk.has_references = false;
+    chunk.recommendations = None;
     chunk.message_id = None;
     chunk.work = Some(Box::new(work));
     Some(Selected {

@@ -477,6 +477,8 @@ pub struct TurnRecommendations {
     pub tools: Vec<RecommendedTool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<RecommendedSkill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_load_tool_declaration: Option<String>,
 }
 
 impl TurnRecommendations {
@@ -489,14 +491,31 @@ impl TurnRecommendations {
             acc.saturating_add(tool.name.len())
                 .saturating_add(tool.declaration.len())
         });
-        self.skills.iter().fold(tool_bytes, |acc, skill| {
-            acc.saturating_add(skill.reference.len())
-                .saturating_add(skill.name.len())
-                .saturating_add(skill.description.len())
-                .saturating_add(skill.revision.len())
-                .saturating_add(skill.load_tool.as_ref().map_or(0, String::len))
-        })
+        let loader_bytes = self
+            .skill_load_tool_declaration
+            .as_ref()
+            .map_or(0, String::len);
+        self.skills
+            .iter()
+            .fold(tool_bytes.saturating_add(loader_bytes), |acc, skill| {
+                acc.saturating_add(skill.reference.len())
+                    .saturating_add(skill.name.len())
+                    .saturating_add(skill.description.len())
+                    .saturating_add(skill.revision.len())
+                    .saturating_add(skill.load_tool.as_ref().map_or(0, String::len))
+            })
     }
+}
+
+fn push_escaped_declaration(declaration: &str, out: &mut String) {
+    // Neutralize XML closing tags in third-party MCP descriptions without mangling TS generics.
+    let mut rest = declaration.trim_end();
+    while let Some(pos) = rest.find("</") {
+        out.push_str(&rest[..pos]);
+        out.push_str("<\\/");
+        rest = &rest[pos + 2..];
+    }
+    out.push_str(rest);
 }
 
 pub fn render_turn_recommendations(recommendations: &TurnRecommendations) -> Option<String> {
@@ -512,7 +531,7 @@ pub fn render_turn_recommendations(recommendations: &TurnRecommendations) -> Opt
             if index > 0 && !block.ends_with('\n') {
                 block.push('\n');
             }
-            block.push_str(tool.declaration.trim_end());
+            push_escaped_declaration(&tool.declaration, &mut block);
             block.push('\n');
         }
         block.push_str("</recommended_tools>");
@@ -520,8 +539,12 @@ pub fn render_turn_recommendations(recommendations: &TurnRecommendations) -> Opt
     }
     if !recommendations.skills.is_empty() {
         let mut block = String::from(
-            "<recommended_skills>\nSkills likely relevant to this turn (load with the skill tool using the exact name and revision below if applicable):\n",
+            "<recommended_skills>\nSkills likely relevant to this turn (if applicable, call the tool named in \"loadTool\" with name = exact \"ref\" and revision = \"revision\" below):\n",
         );
+        if let Some(loader_decl) = &recommendations.skill_load_tool_declaration {
+            push_escaped_declaration(loader_decl, &mut block);
+            block.push('\n');
+        }
         for skill in &recommendations.skills {
             let entry = serde_json::json!({
                 "ref": skill.reference,

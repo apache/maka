@@ -66,16 +66,16 @@ export function ConnectionSettings(props: {
           decisionModel={props.decisionModel}
         />
       </If>
-      <If when={owner.page() === 'providers'}>
+      <If when={!editingDecision() && owner.page() === 'providers'}>
         <ProviderPicker owner={owner} externalAgents={props.externalAgents} />
       </If>
-      <If when={owner.page() === 'connection' && owner.editor()}>
+      <If when={!editingDecision() && owner.page() === 'connection' && owner.editor()}>
         <ConnectionForm settings={owner} externalAgents={props.externalAgents} />
       </If>
-      <If when={owner.page() === 'advanced' && owner.editor()}>
+      <If when={!editingDecision() && owner.page() === 'advanced' && owner.editor()}>
         <ConnectionAdvanced settings={owner} />
       </If>
-      <If when={owner.page() === 'model' && owner.editor() && owner.model()}>
+      <If when={!editingDecision() && owner.page() === 'model' && owner.editor() && owner.model()}>
         <ConnectionModel settings={owner} />
       </If>
       <If when={props.externalAgents?.confirmation() && !owner.discardTarget()}>

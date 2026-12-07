@@ -619,6 +619,82 @@ impl Owner {
         if !unprepared.has_content() {
             return Err("agent_message_invalid".into());
         }
+        let mut preflight = None;
+        if let Some(decisions_policy) = self.decisions_enabled_and_ready(parent).await
+            && let Ok(preflight_basis) = self
+                .capture_current_run(
+                    &id,
+                    backend.clone(),
+                    operation.fingerprint.clone(),
+                    PinCapture::Excluded,
+                    parent,
+                )
+                .await
+            && let Some(model) = &preflight_basis.model
+        {
+            let selected = self
+                .selected_tools(&id, &preflight_basis, model.editing_tools)
+                .ok();
+            let skill_tools = selected
+                .as_ref()
+                .map(crate::tools::Declarations::names)
+                .unwrap_or_default();
+            match self
+                .prepare_skills(
+                    unprepared.clone(),
+                    preflight_basis.language,
+                    Some(preflight_basis.workspace.clone()),
+                    parent,
+                    skill_tools.clone(),
+                )
+                .await?
+            {
+                skills::Input::Ready {
+                    mut message,
+                    required_tools,
+                    available_skills,
+                } => {
+                    let catalog = selected
+                        .as_ref()
+                        .map(crate::tools::Declarations::as_catalog);
+                    let nested = catalog.map(maka_tools::ToolCatalog::nested);
+                    let deferred_tools = match (catalog, nested.as_ref()) {
+                        (Some(catalog), Some(nested)) if preflight_basis.tool_discovery => nested
+                            .definitions()
+                            .filter(|def| !catalog.visible_before_search(&def.name))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    self.prepare_turn_recommendations(
+                        decisions_policy,
+                        decisions::RecommendationContext {
+                            tool_mode: model.tool_mode,
+                            code_language: model.code_language,
+                            tool_discovery: preflight_basis.tool_discovery,
+                            deferred_tools,
+                            available_skills: available_skills.as_ref(),
+                        },
+                        &mut message,
+                        parent,
+                    )
+                    .await;
+                    preflight = Some((
+                        preflight_basis.language,
+                        preflight_basis.workspace.path,
+                        skill_tools,
+                        *message,
+                        required_tools,
+                    ));
+                }
+                skills::Input::Rejected { reason, skills } => {
+                    return Ok(PreparedSend::Returned(SendResult::Rejected {
+                        session_id: id,
+                        reason,
+                        skills,
+                    }));
+                }
+            }
+        }
         let admission = self.runs.session(&id).await;
         if admission.state().await.closing || self.stop.is_cancelled() {
             return Err("agent_closed".into());
@@ -732,11 +808,26 @@ impl Owner {
             }
             Err(error) => return Err(error.into()),
         };
+        let current_skill_tools = self.skill_tool_names(
+            &id,
+            &basis,
+            basis.model.as_ref().and_then(|m| m.editing_tools),
+        )?;
+        let preprepared =
+            preflight
+                .take()
+                .and_then(|(lang, ws_path, tools, message, required_tools)| {
+                    (lang == basis.language
+                        && ws_path == basis.workspace.path
+                        && tools == current_skill_tools)
+                        .then_some((message, required_tools))
+                });
         if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
             basis.memory_admission = queued_eligibility;
             return self
                 .steer_message(
                     unprepared,
+                    preprepared,
                     origin,
                     key,
                     view,
@@ -752,34 +843,32 @@ impl Owner {
         self.check_pinned_model(&id, &basis)?;
         basis.memory = None;
         basis.memory_admission = queued_eligibility;
-        let (mut message, required_tools) = match self
-            .prepare_skills(
-                unprepared.clone(),
-                basis.language,
-                Some(basis.workspace.clone()),
-                parent,
-                self.skill_tool_names(
-                    &id,
-                    &basis,
-                    basis.model.as_ref().and_then(|m| m.editing_tools),
-                )?,
-            )
-            .await?
-        {
-            skills::Input::Ready {
-                message,
-                required_tools,
-            } => (*message, required_tools),
-            skills::Input::Rejected { reason, skills } => {
-                return Ok(PreparedSend::Returned(SendResult::Rejected {
-                    session_id: id,
-                    reason,
-                    skills,
-                }));
-            }
+        let (message, required_tools) = match preprepared {
+            Some(prepared) => prepared,
+            None => match self
+                .prepare_skills(
+                    unprepared.clone(),
+                    basis.language,
+                    Some(basis.workspace.clone()),
+                    parent,
+                    current_skill_tools,
+                )
+                .await?
+            {
+                skills::Input::Ready {
+                    message,
+                    required_tools,
+                    ..
+                } => (*message, required_tools),
+                skills::Input::Rejected { reason, skills } => {
+                    return Ok(PreparedSend::Returned(SendResult::Rejected {
+                        session_id: id,
+                        reason,
+                        skills,
+                    }));
+                }
+            },
         };
-        self.prepare_turn_recommendations(&id, &basis, &mut message, parent)
-            .await;
         let independent_append = matches!(
             &origin,
             Some(MessageOrigin::Room {
