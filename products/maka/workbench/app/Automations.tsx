@@ -86,7 +86,7 @@ import { hasOpenModalSurface } from './ModalDialog';
 import { currentLocale, tr, type MessageKey } from './locale';
 import { SettingsDiscard, SettingsSwitchControl } from './SettingsPage';
 import { settingsValue } from './settingsOperations';
-import { createText, errorText, message, renderText } from './text';
+import { createText, errorText, isObservationCancelled, message, renderText } from './text';
 import { toast } from './toastStore';
 import {
   ActionButton,
@@ -2490,25 +2490,53 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
     let alive = true;
     let subscription: { close(): Promise<void> } | null = null;
     void (async () => {
-      try {
-        const opened = await host.subscribe('agent', 'watchSchedules', {
-          kind: 'session_count',
-          sessionId: sid,
-        });
-        if (!alive) {
-          await opened.close();
-          return;
+      let reconnects = 0;
+      while (alive) {
+        let opened: {
+          next(): Promise<{
+            kind: string;
+            active: number;
+            paused: number;
+            hasError: boolean;
+          } | null>;
+          close(): Promise<void>;
+        } | null = null;
+        let retry = false;
+        try {
+          opened = await host.subscribe('agent', 'watchSchedules', {
+            kind: 'session_count',
+            sessionId: sid,
+          });
+          if (!alive) return;
+          subscription = opened;
+          for (;;) {
+            const msg = await opened.next();
+            if (!alive) return;
+            if (msg === null) {
+              retry = reconnects < 5;
+              break;
+            }
+            reconnects = 0;
+            if (msg.kind !== 'session_count') continue;
+            activeCount.set(msg.active + msg.paused);
+            hasError.set(msg.hasError);
+          }
+        } catch (reason) {
+          if (!alive) return;
+          if (isObservationCancelled(reason) && reconnects < 5) {
+            retry = true;
+          } else {
+            // Silent in header badge; full view reports transport failures.
+            return;
+          }
+        } finally {
+          if (subscription === opened) subscription = null;
+          await opened?.close().catch(() => {});
         }
-        subscription = opened;
-        for (;;) {
-          const msg = await opened.next();
-          if (!alive || msg === null) break;
-          if (msg.kind !== 'session_count') continue;
-          activeCount.set(msg.active + msg.paused);
-          hasError.set(msg.hasError);
-        }
-      } catch {
-        // Silent in header badge; full view reports transport failures.
+        if (!retry) return;
+        const delay = 250 * 2 ** reconnects;
+        reconnects += 1;
+        await new Promise((resolve) => setTimeout(resolve, delay));
       }
     })();
     cleanup(() => {
@@ -2704,43 +2732,66 @@ export function Automations(props: AutomationsProps) {
     serverCounts.set(null);
 
     void (async () => {
+      let reconnects = 0;
       try {
-        const opened = await host.subscribe('agent', 'watchSchedules', {
-          kind: 'list',
-          ...(sid ? { sessionId: sid } : {}),
-        });
-        if (!alive || !activeSub) {
-          await opened.close();
-          return;
-        }
-        subscription = opened;
-        for (;;) {
-          const page = await opened.next();
-          if (!alive || !activeSub || page === null) break;
-          if (page.kind !== 'page') continue;
-          const gen = ++listLoadGen;
-          revision.set(page.revision);
-          serverCounts.set(page.counts ?? null);
-          nextCursor.set(page.nextCursor ?? null);
-          loading.set(false);
-          listError.set('');
-          if (page.nextCursor) {
-            if (!hasCompleteSnapshot) {
-              tasks.set(page.tasks);
+        while (alive && activeSub) {
+          let opened: Awaited<ReturnType<typeof host.subscribe<'agent', 'watchSchedules'>>> | null =
+            null;
+          let retry = false;
+          try {
+            opened = await host.subscribe('agent', 'watchSchedules', {
+              kind: 'list',
+              ...(sid ? { sessionId: sid } : {}),
+            });
+            if (!alive || !activeSub) return;
+            subscription = opened;
+            for (;;) {
+              const page = await opened.next();
+              if (!alive || !activeSub) return;
+              if (page === null) {
+                retry = reconnects < 5;
+                break;
+              }
+              reconnects = 0;
+              if (page.kind !== 'page') continue;
+              const gen = ++listLoadGen;
+              revision.set(page.revision);
+              serverCounts.set(page.counts ?? null);
+              nextCursor.set(page.nextCursor ?? null);
+              loading.set(false);
+              listError.set('');
+              if (page.nextCursor) {
+                if (!hasCompleteSnapshot) {
+                  tasks.set(page.tasks);
+                }
+                void fetchRemainingPages(page.tasks, page.nextCursor, page.revision, sid, gen);
+              } else {
+                pendingContinuation = null;
+                tasks.set(page.tasks);
+                hasCompleteSnapshot = true;
+                listSyncing.set(false);
+                listIncomplete.set(false);
+                listLoadMoreError.set('');
+              }
             }
-            void fetchRemainingPages(page.tasks, page.nextCursor, page.revision, sid, gen);
-          } else {
-            pendingContinuation = null;
-            tasks.set(page.tasks);
-            hasCompleteSnapshot = true;
-            listSyncing.set(false);
-            listIncomplete.set(false);
-            listLoadMoreError.set('');
+          } catch (reason) {
+            if (!alive || !activeSub) return;
+            if (isObservationCancelled(reason) && reconnects < 5) {
+              retry = true;
+            } else {
+              if (subGen <= listLoadGen) {
+                listError.set(errorText(reason, 'Could not load automations.'));
+              }
+              return;
+            }
+          } finally {
+            if (subscription === opened) subscription = null;
+            await opened?.close().catch(() => {});
           }
-        }
-      } catch (reason) {
-        if (alive && activeSub && subGen <= listLoadGen) {
-          listError.set(errorText(reason, 'Could not load automations.'));
+          if (!retry) return;
+          const delay = 250 * 2 ** reconnects;
+          reconnects += 1;
+          await new Promise((resolve) => setTimeout(resolve, delay));
         }
       } finally {
         if (alive && activeSub) loading.set(false);

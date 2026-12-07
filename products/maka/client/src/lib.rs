@@ -484,12 +484,12 @@ impl Client {
         Ok(())
     }
 
-    pub async fn refresh_if_stale(&self, seen_generation: u64) -> Result<()> {
+    pub async fn refresh_if_retired(&self) -> Result<()> {
         let mut host = self.0.host.lock().await;
         if self.0.opening_stop.is_cancelled() {
             return Err("client scope is closing".into());
         }
-        if self.0.refresh_generation.load(Ordering::Acquire) != seen_generation {
+        if !self.binding_retired() {
             return Ok(());
         }
         host.refresh().await?;

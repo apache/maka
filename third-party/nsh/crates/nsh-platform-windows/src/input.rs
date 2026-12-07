@@ -599,6 +599,19 @@ unsafe extern "system" fn on_timer(
 
 // --- The views' hooks ---------------------------------------------------------------
 
+/// Reload pause: ends active pointer, gesture, and drag state while keeping
+/// mounted view registrations so a cancelled reload resumes intact.
+pub(crate) fn cancel_active(surface: &Surface) {
+    crate::file_drop::clear(surface);
+    let input = &surface.input;
+    input.pointers.borrow_mut().clear();
+    input.two.borrow_mut().take();
+    input.zoom.borrow_mut().take();
+    input.wheel.borrow_mut().take();
+    input.latch.borrow_mut().take();
+    input.js_block.set(false);
+}
+
 /// Forgets every gesture and the keyboard focus (the app stopped).
 pub(crate) fn reset(surface: &Surface) {
     crate::file_drop::reset(surface);

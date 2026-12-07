@@ -161,14 +161,20 @@ pub(crate) fn invalidate_subtree(surface: &Surface, view: &NshView) {
     }
 }
 
+/// Ends an active drag hover without revoking HWND drop targets or
+/// clearing mounted view destinations.
+pub(crate) fn clear(surface: &Surface) {
+    surface.file_drop.offered.set(false);
+    surface.file_drop.uris.borrow_mut().clear();
+    set_target(surface, None);
+}
+
 pub(crate) fn reset(surface: &Surface) {
     for hwnd in std::mem::take(&mut *surface.file_drop.registered.borrow_mut()) {
         revoke(hwnd);
     }
     *surface.file_drop.destinations.borrow_mut() = Destinations::default();
-    surface.file_drop.offered.set(false);
-    surface.file_drop.uris.borrow_mut().clear();
-    set_target(surface, None);
+    clear(surface);
 }
 
 fn set_target(surface: &Surface, next: Option<NshView>) {

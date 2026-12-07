@@ -2441,7 +2441,7 @@ pub(crate) fn ime(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
-    if surface.input_paused.get() && !is_replaying(surface) {
+    if surface.input_paused.get() && !surface.blurring_for_pause.get() && !is_replaying(surface) {
         return Some(LRESULT(0));
     }
     let view = focused(surface)?;
@@ -3039,7 +3039,7 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
 /// Characters typed (`WM_CHAR`, the script's `type`). Control characters
 /// are keys ([`key`] handles Return, Backspace and Tab).
 pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) {
-    if surface.input_paused.get() && !is_replaying(surface) {
+    if surface.input_paused.get() && !surface.blurring_for_pause.get() && !is_replaying(surface) {
         return;
     }
     if queue_if_unsettled(surface, || Held::Char(text.to_owned())) {

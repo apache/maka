@@ -267,6 +267,8 @@ pub(crate) struct Surface {
     pub(crate) input_paused: Cell<bool>,
     pub(crate) blurring_for_pause: Cell<bool>,
     pub(crate) paused_focus: RefCell<Option<NodeId>>,
+    pub(crate) pending_drops: Cell<usize>,
+    pending_drop_waiter: RefCell<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) terminal: Cell<bool>,
     pub(crate) terminal_scale: Cell<f32>,
     pub(crate) terminal_clipboard: RefCell<TerminalClipboard>,
@@ -476,6 +478,8 @@ impl Surface {
             input_paused: Cell::new(false),
             blurring_for_pause: Cell::new(false),
             paused_focus: RefCell::new(None),
+            pending_drops: Cell::new(0),
+            pending_drop_waiter: RefCell::new(None),
             terminal: Cell::new(false),
             terminal_scale: Cell::new(1.0),
             terminal_clipboard: RefCell::default(),
@@ -640,6 +644,10 @@ impl Surface {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.blurring_for_pause.set(false);
         self.paused_focus.borrow_mut().take();
+        self.pending_drops.set(0);
+        if let Some(waiter) = self.pending_drop_waiter.borrow_mut().take() {
+            DispatchQueue::main().exec_async(waiter);
+        }
         // The confirmation and policy belong to the engine being replaced,
         // not its successor. Approval takes the request before stopping.
         crate::app::set_quit_request_options(self.key, Default::default());
@@ -686,6 +694,18 @@ impl Surface {
             .map_or(0, EngineControl::events_sent)
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+
+    pub(crate) fn wake_drop_waiter(&self) {
+        if self.pending_drops.get() == 0
+            && let Some(waiter) = self.pending_drop_waiter.borrow_mut().take()
+        {
+            DispatchQueue::main().exec_async(waiter);
+        }
+    }
+
     pub(crate) fn events_handled(&self) -> u64 {
         self.events_handled.get()
     }
@@ -718,6 +738,18 @@ impl Surface {
                     return;
                 };
                 surface.drain();
+                if surface.pending_drops.get() > 0 {
+                    *surface.pending_drop_waiter.borrow_mut() = Some(Box::new(move || {
+                        let Some(surface) = Self::with_key(key)
+                            .filter(|surface| surface.generation.get() == generation)
+                        else {
+                            done(Err("the UI engine changed while pausing input".into()));
+                            return;
+                        };
+                        Self::step_input_barrier(&surface, generation, blurred, done);
+                    }));
+                    return;
+                }
                 if surface.events_sent() != sent_before
                     || surface.events_handled() < surface.events_sent()
                     || crate::text_input::has_pending_auto_focus(&surface)

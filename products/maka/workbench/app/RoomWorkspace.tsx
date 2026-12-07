@@ -1442,7 +1442,6 @@ export function RoomTimeline(props: {
         watchState.revision = first.revision;
       });
       if (!alive) return;
-      immediateRetry = true;
       reconnectBackoff = 1000;
       for (;;) {
         const update = await opened.next();
@@ -1451,6 +1450,7 @@ export function RoomTimeline(props: {
           throw immediateRetry
             ? new Error('client subscription cancelled')
             : new Error(tr('Live updates ended.'));
+        immediateRetry = true;
         if (update.kind === 'room') {
           const ok = await runTimeline(() =>
             applyRoomWatchUpdate(watchState, update, {

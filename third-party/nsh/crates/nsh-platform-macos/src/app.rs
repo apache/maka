@@ -540,7 +540,7 @@ impl AppView {
             done(Err("input is already paused".into()));
             return;
         }
-        crate::input::reset(&self.surface);
+        crate::input::cancel_active(&self.surface);
         self.surface.input_barrier(done);
     }
 

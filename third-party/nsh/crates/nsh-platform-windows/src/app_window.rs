@@ -185,6 +185,21 @@ pub(crate) fn hwnds(surface: &Surface) -> Vec<HWND> {
     surface.windows.borrow().iter().map(|w| w.hwnd).collect()
 }
 
+/// Whether any open app window is currently visible (or waiting to show on its
+/// first frame without having been hidden).
+pub(crate) fn has_visible(surface: &Surface) -> bool {
+    surface.windows.borrow().iter().any(|w| {
+        if w.hidden.get() || w.closed.get() {
+            return false;
+        }
+        if !w.is_opened() {
+            return true;
+        }
+        // SAFETY: `w.hwnd` is an open app window owned by `surface`.
+        unsafe { IsWindowVisible(w.hwnd).as_bool() }
+    })
+}
+
 /// The app window with the keyboard focus (the host is not one): what test
 /// steps act on, and what owns a module's system UI
 /// ([`crate::presenting_window`]).

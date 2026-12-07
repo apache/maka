@@ -329,6 +329,7 @@ pub(crate) struct Surface {
     generation: Cell<u64>,
     events_handled: Cell<u64>,
     pub(crate) input_paused: Cell<bool>,
+    pub(crate) blurring_for_pause: Cell<bool>,
     pub(crate) paused_focus: RefCell<Option<NodeId>>,
     /// The app's own windows besides this one (`Window.open`).
     pub(crate) windows: RefCell<Vec<Rc<crate::app_window::AppWindow>>>,
@@ -427,6 +428,7 @@ impl Surface {
             generation: Cell::new(0),
             events_handled: Cell::new(0),
             input_paused: Cell::new(false),
+            blurring_for_pause: Cell::new(false),
             paused_focus: RefCell::new(None),
             windows: RefCell::default(),
             popups: Default::default(),
@@ -658,6 +660,7 @@ impl Surface {
         }
         self.stop_deferred.set(false);
         self.generation.set(self.generation.get().wrapping_add(1));
+        self.blurring_for_pause.set(false);
         self.paused_focus.borrow_mut().take();
         crate::quit_request::stopped(self);
         crate::text_input::stopped(self);
@@ -780,7 +783,9 @@ impl Surface {
                 if !blurred && surface.input_paused.get() {
                     *surface.paused_focus.borrow_mut() =
                         crate::text_input::focused(&surface).map(|view| view.id());
+                    surface.blurring_for_pause.set(true);
                     crate::text_input::blur_all(&surface);
+                    surface.blurring_for_pause.set(false);
                     if surface.events_sent() != sent_before {
                         Self::step_input_barrier(&surface, generation, true, done);
                         return;

@@ -550,18 +550,24 @@ impl AppView {
             done(Err("input is already paused".into()));
             return;
         }
-        crate::input::reset(&self.surface);
+        crate::input::cancel_active(&self.surface);
         self.surface.input_barrier(done);
     }
 
     /// Restores input after a cancelled or completed reload.
     pub fn resume_input(&self) {
         self.surface.input_paused.set(false);
+        self.surface.blurring_for_pause.set(false);
         if let Some(id) = self.surface.paused_focus.borrow_mut().take()
             && let Some(view) = self.surface.view(id)
         {
             crate::text_input::focus(&view);
         }
+    }
+
+    /// Whether any app window owned by this view is currently visible.
+    pub fn has_visible_window(&self) -> bool {
+        crate::app_window::has_visible(&self.surface)
     }
 
     /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,

@@ -318,6 +318,26 @@ struct Wheel {
 
 // --- The views' hooks ---------------------------------------------------------------
 
+/// Reload pause: ends active pointer, gesture, and drag state while keeping
+/// mounted view registrations so a cancelled reload resumes intact.
+pub(crate) fn cancel_active(surface: &Surface) {
+    crate::file_drop::clear(surface);
+    let input = &surface.input;
+    input.window_press.borrow_mut().take();
+    input.window_root.borrow_mut().take();
+    input.window_control.borrow_mut().take();
+    input.pointer.borrow_mut().take();
+    input.hosted_left_down.set(false);
+    input.hosted_last.set(None);
+    input.pinch.borrow_mut().take();
+    input.rotation.borrow_mut().take();
+    input.zoom.borrow_mut().take();
+    input.wheel.borrow_mut().take();
+    input.momentum.borrow_mut().take();
+    input.latch.borrow_mut().take();
+    input.js_block.set(false);
+}
+
 /// The app stopped: forgets the pointer, hovered views and gestures.
 pub(crate) fn reset(surface: &Surface) {
     crate::file_drop::reset(surface);

@@ -527,25 +527,42 @@ fn drop_contents(
     if taken.is_empty() {
         return false;
     }
-    let (id, key, at) = (destination.id(), surface.key(), point(Points(x), Points(y)));
+    let (id, key, generation, at) = (
+        destination.id(),
+        surface.key(),
+        surface.generation(),
+        point(Points(x), Points(y)),
+    );
+    surface
+        .pending_drops
+        .set(surface.pending_drops.get().saturating_add(1));
     DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
         DispatchQueueGlobalPriority::Default,
     ))
     .exec_async(move || {
         let files = contents_of(taken, &request);
-        if files.is_empty() {
-            return;
-        }
-        let mime_types = files.iter().map(|file| file.mime.clone()).collect();
-        let contents = FileContents::new(files, mime_types, Some(at));
+        let contents = if files.is_empty() {
+            None
+        } else {
+            let mime_types = files.iter().map(|file| file.mime.clone()).collect();
+            Some(FileContents::new(files, mime_types, Some(at)))
+        };
         DispatchQueue::main().exec_async(move || {
-            if let Some(surface) = Surface::with_key(key) {
+            let Some(surface) = Surface::with_key(key).filter(|s| s.generation() == generation)
+            else {
+                return;
+            };
+            if let Some(contents) = contents {
                 surface.event(
                     id,
                     EventKind::FileDrop,
                     EventPayload::FileContents(Box::new(contents)),
                 );
             }
+            surface
+                .pending_drops
+                .set(surface.pending_drops.get().saturating_sub(1));
+            surface.wake_drop_waiter();
         });
     });
     true

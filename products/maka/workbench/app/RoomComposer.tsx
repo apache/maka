@@ -64,6 +64,7 @@ import type { ImagePreview } from './ImageThumbnail';
 import { SkillInput } from './SkillInput';
 import type { ComposerEditor } from './ComposerEditor';
 import { Icon } from './Icon';
+import { isObservationCancelled } from './text';
 import {
   Button,
   actionFocusStyle,
@@ -321,25 +322,45 @@ export function RoomComposer(props: {
   };
   let roleWatch: { close(): Promise<void> } | null = null;
   void (async () => {
-    try {
-      const stream = await host.subscribe('agent', 'watchRoles', { sessionId: props.sessionId });
-      if (!alive) {
-        await stream.close().catch(() => {});
-        return;
-      }
-      roleWatch = stream;
-      for (;;) {
-        const snapshot = await stream.next();
-        if (!alive || snapshot === null) break;
-        roles.set(snapshot.roles);
-      }
-    } catch {
+    let reconnects = 0;
+    while (alive) {
+      let stream: Awaited<ReturnType<typeof host.subscribe<'agent', 'watchRoles'>>> | null = null;
+      let retry = false;
       try {
-        const initial = await host.query('agent', 'roles', { sessionId: props.sessionId });
-        if (alive) roles.set(initial.roles);
-      } catch {
-        // Leave role suggestions empty if the roles catalog is unavailable.
+        stream = await host.subscribe('agent', 'watchRoles', { sessionId: props.sessionId });
+        if (!alive) return;
+        roleWatch = stream;
+        for (;;) {
+          const snapshot = await stream.next();
+          if (!alive) return;
+          if (snapshot === null) {
+            retry = reconnects < 5;
+            break;
+          }
+          reconnects = 0;
+          roles.set(snapshot.roles);
+        }
+      } catch (reason) {
+        if (!alive) return;
+        if (isObservationCancelled(reason) && reconnects < 5) {
+          retry = true;
+        } else {
+          try {
+            const initial = await host.query('agent', 'roles', { sessionId: props.sessionId });
+            if (alive) roles.set(initial.roles);
+          } catch {
+            // Leave role suggestions empty if the roles catalog is unavailable.
+          }
+          return;
+        }
+      } finally {
+        if (roleWatch === stream) roleWatch = null;
+        await stream?.close().catch(() => {});
       }
+      if (!retry) return;
+      const delay = 250 * 2 ** reconnects;
+      reconnects += 1;
+      await new Promise((resolve) => setTimeout(resolve, delay));
     }
   })();
 

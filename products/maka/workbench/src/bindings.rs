@@ -165,9 +165,8 @@ enum ApplicationClient {
 impl ApplicationClient {
     async fn root_client(owner: &Owner) -> Result<Client, String> {
         let client = owner.client().clone();
-        let generation = client.refresh_generation();
         if client.binding_retired() {
-            client.refresh_if_stale(generation).await?;
+            client.refresh_if_retired().await?;
         }
         Ok(client)
     }
@@ -190,24 +189,25 @@ impl ApplicationClient {
         let was_retired = client.binding_retired();
         match operation(client.clone()).await {
             Ok(value) => Ok(value),
-            Err(_)
-                if matches!(self, Self::Root)
-                    && (client.binding_retired() || client.refresh_generation() != generation) =>
-            {
-                if client.binding_retired() {
-                    client.refresh_if_stale(client.refresh_generation()).await?;
+            Err(error) => match self {
+                Self::Root => {
+                    if client.binding_retired() || client.refresh_generation() != generation {
+                        client.refresh_if_retired().await?;
+                        operation(owner.client().clone()).await
+                    } else {
+                        Err(error)
+                    }
                 }
-                operation(owner.client().clone()).await
-            }
-            Err(error) if !was_retired && client.binding_retired() => {
-                let fresh = match self {
-                    Self::Root => unreachable!("Self::Root handled above"),
-                    Self::Ui(services) => services.client().await?,
-                    Self::Permission(_) => return Err(error),
-                };
-                operation(fresh).await
-            }
-            Err(error) => Err(error),
+                Self::Ui(services) => {
+                    if !was_retired && client.binding_retired() {
+                        let fresh = services.client().await?;
+                        operation(fresh).await
+                    } else {
+                        Err(error)
+                    }
+                }
+                Self::Permission(_) => Err(error),
+            },
         }
     }
 

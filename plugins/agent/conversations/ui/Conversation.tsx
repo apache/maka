@@ -3060,7 +3060,6 @@ export function Conversation(props: ConversationProps) {
         }
       }
       if (!alive) return;
-      immediateTranscriptRetry = true;
       if (!preserveNavigationError && !historyDestination.failed) error.set('');
       transcriptStatus.set('live');
       // Replay from the older of the observed fence and the first visible page.
@@ -3071,6 +3070,7 @@ export function Conversation(props: ConversationProps) {
           throw immediateTranscriptRetry
             ? new Error('client subscription cancelled')
             : new UiError('Live updates ended.');
+        immediateTranscriptRetry = true;
         batch(() => deliver(page));
       }
     } catch (reason) {

@@ -26,6 +26,8 @@
 
 #[cfg(any(target_os = "macos", test))]
 use base64::Engine as _;
+#[cfg(target_os = "macos")]
+use nsh_engine::HostSender;
 use nsh_engine::{HostCall, HostChannel, JsonValue};
 #[cfg(any(target_os = "macos", test))]
 use serde::Deserialize;
@@ -877,7 +879,7 @@ pub(crate) fn register(host: &HostChannel, runtime: Option<tokio::runtime::Handl
     host.handle("statusItems.capabilities", handle_capabilities);
     #[cfg(target_os = "macos")]
     {
-        let active_generation: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let active_generation: Arc<Mutex<Option<(u64, HostSender)>>> = Arc::new(Mutex::new(None));
         let upsert_runtime = runtime;
         host.handle("statusItems.upsert", move |call| {
             handle_upsert_macos(call, &active_generation, upsert_runtime.as_ref());
@@ -901,7 +903,7 @@ fn handle_capabilities(call: HostCall) {
 #[cfg(target_os = "macos")]
 fn handle_upsert_macos(
     call: HostCall,
-    active_generation: &Arc<Mutex<Option<u64>>>,
+    active_generation: &Arc<Mutex<Option<(u64, HostSender)>>>,
     runtime: Option<&tokio::runtime::Handle>,
 ) {
     let request: UpsertRequest = match serde_json::from_value(call.data().clone()) {
@@ -919,11 +921,13 @@ fn handle_upsert_macos(
 
     let generation = {
         let mut guard = active_generation.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(generation) = *guard {
-            generation
+        if let Some((generation, existing)) = guard.as_ref()
+            && !existing.is_closed()
+        {
+            *generation
         } else {
             let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-            *guard = Some(generation);
+            *guard = Some((generation, sender.clone()));
             let active = Arc::clone(active_generation);
             let watch_sender = sender.clone();
             if let Some(handle) = runtime
@@ -934,7 +938,10 @@ fn handle_upsert_macos(
                     watch_sender.closed().await;
                     {
                         let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
-                        if *guard == Some(generation) {
+                        if guard
+                            .as_ref()
+                            .is_some_and(|(current, _)| *current == generation)
+                        {
                             *guard = None;
                         }
                     }
