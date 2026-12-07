@@ -3237,9 +3237,15 @@ async fn js_width_subtyping_allows_declared_subset_and_rejects_undeclared_method
         .await
         .unwrap();
 
-        let sock_dir = dir.path().join("sock");
-        private_directory(&sock_dir).unwrap();
-        let address = sock_dir.join("host.sock");
+        #[cfg(unix)]
+        let address = {
+            let sock_dir = dir.path().join("sock");
+            private_directory(&sock_dir).unwrap();
+            sock_dir.join("host.sock")
+        };
+        #[cfg(windows)]
+        let address =
+            std::path::PathBuf::from(format!(r"\\.\pipe\maka-js-cws-test-{}", Uuid::new_v4()));
         let local = LocalListener::bind(&address).unwrap();
         let stop = CancellationToken::new();
         let server = tokio::spawn({

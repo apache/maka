@@ -381,14 +381,17 @@ async fn prepare_live_publication_keeps_narrowed_product_endpoint_current() {
     )
     .await
     .unwrap();
-    let socket_dir = dir.path().join("sock");
-    std::fs::create_dir(&socket_dir).unwrap();
     #[cfg(unix)]
-    {
+    let socket = {
         use std::os::unix::fs::PermissionsExt as _;
+        let socket_dir = dir.path().join("sock");
+        std::fs::create_dir(&socket_dir).unwrap();
         std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let socket = socket_dir.join("host.sock");
+        socket_dir.join("host.sock")
+    };
+    #[cfg(windows)]
+    let socket =
+        std::path::PathBuf::from(format!(r"\\.\pipe\maka-pub-test-{}", uuid::Uuid::new_v4()));
     let listener = maka_host_runtime::ipc::LocalListener::bind(&socket).unwrap();
     let serve_stop = tokio_util::sync::CancellationToken::new();
     let serving = host.clone();
@@ -434,9 +437,7 @@ async fn prepare_live_publication_keeps_narrowed_product_endpoint_current() {
     // with {ping, secret} on the product_methods-owned endpoint. Host must omit
     // authorized_methods for legacy Publication requests, clamp product_methods back to
     // consumer-authorized {ping} without persisting "secret", and keep rejecting explicit grants.
-    let legacy_stream = maka_host_runtime::ipc::LocalStream::connect(&socket)
-        .await
-        .unwrap();
+    let legacy_stream = maka_host_runtime::ipc::connect(&socket).await.unwrap();
     let (legacy_read, mut legacy_write) = tokio::io::split(legacy_stream);
     let legacy_opening = json!({
         "version": maka_host_runtime::application::host::VERSION,

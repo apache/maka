@@ -427,7 +427,11 @@ async fn width_subtyping_enforces_declared_method_subset_across_native_ui_and_en
         .await
         .unwrap();
 
+        #[cfg(unix)]
         let socket = dir.path().join("host.sock");
+        #[cfg(windows)]
+        let socket =
+            std::path::PathBuf::from(format!(r"\\.\pipe\maka-cws-test-{}", Uuid::new_v4()));
         let listener = LocalListener::bind(&socket).unwrap();
         let serving = host.clone();
         let serve_stop = CancellationToken::new();
@@ -932,7 +936,11 @@ async fn binding_candidates_excludes_narrowed_forwarded_export_for_wide_consumer
         .await
         .unwrap();
 
+        #[cfg(unix)]
         let socket = dir.path().join("host.sock");
+        #[cfg(windows)]
+        let socket =
+            std::path::PathBuf::from(format!(r"\\.\pipe\maka-cws-test-{}", Uuid::new_v4()));
         let listener = LocalListener::bind(&socket).unwrap();
         let serving = host.clone();
         let serve_stop = CancellationToken::new();
