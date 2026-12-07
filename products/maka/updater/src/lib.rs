@@ -781,10 +781,18 @@ fn restart_command(new_executable: &Path, root: Option<&Path>, pid: u32) -> Comm
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(script).arg(pid.to_string());
     if cfg!(target_os = "macos")
-        && root.is_none()
         && let Some(bundle) = app_bundle(new_executable)
     {
-        command.args(["/usr/bin/open", "-n"]).arg(bundle);
+        // Launch macOS app bundles via LaunchServices so the restarted process
+        // owns a live responsible PID instead of inheriting the exiting parent's.
+        command.args(["/usr/bin/open", "-n"]);
+        if let Some(root) = root.filter(|root| !root.as_os_str().is_empty()) {
+            let mut env = std::ffi::OsString::from(RESTART_ROOT_ENV);
+            env.push("=");
+            env.push(root);
+            command.arg("--env").arg(env);
+        }
+        command.arg(bundle);
     } else {
         command.arg(new_executable);
     }
@@ -1333,6 +1341,28 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "expected no .part leftovers after abort, found: {leftovers:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_restart_command_uses_open_with_restart_root_env() {
+        let exe = Path::new("/Applications/Maka.app/Contents/MacOS/maka-desktop-shell");
+        let root = Path::new("/tmp/maka root");
+        let command = restart_command(exe, Some(root), 4242);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &args[3..],
+            &[
+                "/usr/bin/open",
+                "-n",
+                "--env",
+                "MAKA_RESTART_ROOT=/tmp/maka root",
+                "/Applications/Maka.app",
+            ]
         );
     }
 }

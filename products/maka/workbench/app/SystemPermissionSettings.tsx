@@ -20,6 +20,7 @@
 import { cleanup, computed, effect, Notifications, Text, untracked, View } from 'nsh';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
+  RowLine,
   SettingsBody,
   SettingsLede,
   SettingsRow,
@@ -262,9 +263,15 @@ export function SystemPermissionSettings({
     if (!state) return false;
     return state !== 'missing' || desktopLeaseHost.hasDeclaredCapability('keyMapping');
   });
+  const showActionError = () =>
+    Boolean(
+      owner.actionError() &&
+        owner.actionError() !== owner.desktopError() &&
+        owner.actionError() !== owner.hostError(),
+    );
   return (
     <SettingsBody>
-      <If when={owner.actionError()}>
+      <If when={showActionError()}>
         <SettingsProblem message={owner.actionError()} />
       </If>
       <If when={desktopAvailable || owner.desktop()?.supported !== false}>
@@ -282,7 +289,10 @@ export function SystemPermissionSettings({
             <NotificationPermissionRow owner={owner} />
           </If>
           <If when={owner.desktopError()}>
-            <SettingsProblem message={owner.desktopError()} retry={owner.refresh} />
+            <View style={{ paddingVertical: 8 }}>
+              <RowLine />
+              <SettingsProblem message={owner.desktopError()} retry={owner.refresh} />
+            </View>
           </If>
           <If when={!owner.desktop() && !owner.desktopError()}>
             <SettingsSkeleton rows={3} />
