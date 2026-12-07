@@ -3949,13 +3949,15 @@ export function Conversation(props: ConversationProps) {
       (ready() && transcriptStatus() !== 'live')
     )
       return { kind: 'transcript', message: tr('Reconnecting updates… Your draft is kept.') };
-    // A live 'opened' event names the Run before observe() reports its backend.
-    if (!ready() || (runId() !== null && runBackend() === null))
+    if (!ready())
       return {
         kind: 'draft',
         message: tr('Loading session history… Your draft is kept.'),
         transient: true,
       };
+    // A live 'opened' event names the Run before observe() reports its backend.
+    if (runId() !== null && runBackend() === null)
+      return { kind: 'draft', message: tr('Connecting…'), transient: true };
     if (archived() && formerBot())
       return {
         kind: 'draft',

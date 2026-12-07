@@ -18,10 +18,6 @@
  */
 
 import { cleanup, effect, signal } from 'nsh';
-import type {
-  ComposerSendBlock,
-  ComposerSendBlockKind,
-} from '../../../../packages/plugin-sdk/src/composer-view.js';
 
 /**
  * Follows `active`, but turns on only after it has stayed on for `ms`, so an
@@ -39,26 +35,4 @@ export function delayed(active: () => boolean, ms = 300) {
     cleanup(() => clearTimeout(timer));
   });
   return shown;
-}
-
-/**
- * The message of a send block whose kind this surface displays. Transient
- * blocks appear only after they have lasted `ms`, so a send or turn start that
- * settles in a frame does not push the layout around.
- */
-export function sendBlockNotice(
-  block: () => ComposerSendBlock | null,
-  kinds: readonly ComposerSendBlockKind[],
-  ms = 300,
-) {
-  const shown = () => {
-    const current = block();
-    return current !== null && kinds.includes(current.kind) ? current : null;
-  };
-  const settled = delayed(() => shown()?.transient === true, ms);
-  return () => {
-    const current = shown();
-    if (current === null || (current.transient && !settled())) return '';
-    return current.message;
-  };
 }

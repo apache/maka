@@ -37,7 +37,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
 import { Icon } from './Icon';
-import { sendBlockNotice } from './delayed';
+import { sendBlockNotice } from '../../../../plugins/agent/composer/ui/sendBlockNotice';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { RoomReactionBurst } from './RoomReactions';

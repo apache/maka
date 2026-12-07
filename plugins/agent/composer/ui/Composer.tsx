@@ -33,7 +33,7 @@ import {
 } from '../../../../products/maka/workbench/app/ui';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
-import { sendBlockNotice } from '../../../../products/maka/workbench/app/delayed';
+import { sendBlockNotice } from './sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { cleanup, effect, inputAction, signal, Text, View, Image } from 'nsh';
 import { ContextMenu, Input, MenuItem } from 'nsh/base';

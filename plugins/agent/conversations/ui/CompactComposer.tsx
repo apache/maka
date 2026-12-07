@@ -23,7 +23,7 @@ import type { ComposerSession } from '../../../../packages/plugin-sdk/src/workbe
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../composer/ui/DraftQuotes';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
-import { sendBlockNotice } from '../../../../products/maka/workbench/app/delayed';
+import { sendBlockNotice } from '../../composer/ui/sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { CompactInputBar } from '../../../../products/maka/workbench/app/QuickBar';
 import {
