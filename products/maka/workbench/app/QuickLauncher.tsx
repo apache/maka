@@ -73,8 +73,11 @@ import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/work
 import {
   quickPanelView,
   quickToolView,
+  type QuickFallback,
   type QuickIcon,
   type QuickAction,
+  type QuickOpenSessionOptions,
+  type QuickPanelOptions,
   type QuickPreview,
   type QuickTextEditor,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
@@ -160,7 +163,7 @@ type Navigation = {
   /** Takes the conversation out of the panes showing it, which saves their draft. */
   vacate(sessionId: string): Promise<boolean>;
   /** `message` goes out once the conversation can send; it must have no draft. */
-  open(sessionId: string, message?: string): void;
+  open(sessionId: string, message?: string): boolean;
 };
 
 const frameStyle = () =>
@@ -462,6 +465,15 @@ function isQuickHistory(entry: ToolEntry | null) {
   return entry !== null && conversationTool(entry.tool) && entry.entry.id === 'history';
 }
 
+function scopeLimit(entry: ToolEntry | null, total: number): number | undefined {
+  const maxItems = entry?.entry.maxItems;
+  if (maxItems === 'unlimited') return total;
+  if (typeof maxItems === 'number' && Number.isFinite(maxItems) && maxItems >= 0) {
+    return Math.floor(maxItems);
+  }
+  return undefined;
+}
+
 export function Launcher(props: {
   quick: QuickTools;
   usage: UsageStore;
@@ -561,6 +573,19 @@ export function Launcher(props: {
   const home = computed(() => query().trim() === '' && props.scope() === null);
   const conversationPlugin = () => quick.attached().find(({ tool }) => conversationTool(tool));
   const conversationCommands = () => conversationPlugin()?.handle;
+  const fallbacks = computed(() => {
+    const text = query().trim();
+    if (props.scope() !== null || !text) return [];
+    return quick.attached().flatMap(({ tool, handle }) =>
+      (handle.fallbacks?.(text) ?? []).map((fallback) => ({
+        key: `${tool.key}/fallback/${fallback.id}`,
+        fallback,
+      })),
+    );
+  });
+  const modEnterFallback = computed(() =>
+    fallbacks().find(({ fallback }) => fallback.shortcut === 'mod+enter'),
+  );
   const askRow = (): Row => ({
     key: 'ask',
     icon: 'maka',
@@ -582,7 +607,8 @@ export function Launcher(props: {
     return ranked(
       matches,
       props.usage.current(),
-      isQuickHistory(props.scope()) ? matches.length : undefined,
+      scopeLimit(props.scope(), matches.length) ??
+        (isQuickHistory(props.scope()) ? matches.length : undefined),
     );
   };
   const recommendations = (): Row[] => {
@@ -727,6 +753,13 @@ export function Launcher(props: {
     cancelVoice();
     if (shouldRememberQuery(props.scope() !== null, row.privateQuery)) props.remember(query());
     row.run();
+  };
+  const runFallback = (entry: { fallback: QuickFallback }) => {
+    const text = query().trim();
+    if (!text || menuOpen() || confirm()) return;
+    cancelVoice();
+    props.remember(text);
+    entry.fallback.run(text);
   };
   const activate = () => {
     if (menuOpen() || confirm() || composing()) return;
@@ -941,8 +974,12 @@ export function Launcher(props: {
       keymap.bind(
         'mod+enter',
         () => {
-          if (!props.scope() && query().trim())
+          const target = modEnterFallback();
+          if (target) {
+            runFallback(target);
+          } else if (!props.scope() && query().trim()) {
             conversationCommands()?.askQuestion?.(query().trim());
+          }
         },
         options,
       ),
@@ -1160,8 +1197,47 @@ export function Launcher(props: {
               </Button>
             </View>
           </If>
+          <If when={fallbacks().length > 0}>
+            <Each of={fallbacks()} key={(item) => item.key}>
+              {(item) => (
+                <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center', flexShrink: 0 }}>
+                  <Button
+                    accessibilityLabel={item().fallback.title}
+                    onPress={() => runFallback(item())}
+                    style={{
+                      height: 28,
+                      paddingHorizontal: 8,
+                      borderRadius: radius(PILL),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 4,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: C.secondary,
+                        fontSize: fontSizes.small,
+                        lineHeight: 16,
+                        fontWeight: fontWeights.medium,
+                      }}
+                    >
+                      {item().fallback.title}
+                    </Text>
+                    <If when={modEnterFallback()?.key === item().key}>
+                      <QuickKeycap label={keymap.label('mod+enter')} />
+                    </If>
+                  </Button>
+                </View>
+              )}
+            </Each>
+          </If>
           <If
-            when={conversationCommands()?.askQuestion && props.scope() === null && !!query().trim()}
+            when={
+              fallbacks().length === 0 &&
+              Boolean(conversationCommands()?.askQuestion) &&
+              props.scope() === null &&
+              Boolean(query().trim())
+            }
           >
             <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
               <Button
@@ -1536,7 +1612,10 @@ function QuickToolPanel(props: {
   runtime: QuickTools['runtime'];
   tool: UiContributionRef;
   viewId: string;
+  params?: unknown;
   back(): void;
+  enter(entryId: string, query?: string): void;
+  openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
 }) {
   // Fallback Escape binding: plugin panels mounted underneath win in LIFO order.
   cleanup(keymap.bind('escape', props.back, { when: 'always' }));
@@ -1545,7 +1624,12 @@ function QuickToolPanel(props: {
       {props.runtime.renderView(
         quickPanelTarget(props.tool.instance.path, props.viewId),
         quickPanelView,
-        { back: props.back },
+        {
+          params: props.params,
+          back: props.back,
+          enter: props.enter,
+          openSession: props.openSession,
+        },
       )}
     </View>
   );
@@ -1565,7 +1649,7 @@ function QuickPopupSurface(props: { visible(): boolean; children: JSX.Element })
 export function QuickLauncher(
   props: Navigation & {
     openSystemPermissions(): void;
-    showQuestion(id: string): Promise<void>;
+    openMainSession(id: string): Promise<boolean>;
     currentSession(): string | null;
     opened: Signal<boolean>;
     conversing(): boolean;
@@ -1643,7 +1727,7 @@ export function QuickLauncher(
         id = result.session.id;
       }
       await question.remove(item.id);
-      await props.showQuestion(id);
+      await props.openMainSession(id);
     } catch (reason) {
       question.error.set(String(reason));
     } finally {
@@ -1771,7 +1855,9 @@ export function QuickLauncher(
     if (props.opened() && inQuickHistory() && !reading()) void openHistory();
     else ++loadingLibrary;
   });
-  type Panel = { editor: QuickTextEditor } | { tool: UiContributionRef; viewId: string };
+  type Panel =
+    | { editor: QuickTextEditor }
+    | { tool: UiContributionRef; viewId: string; params?: unknown };
   const panel = signal<Panel | null>(null);
   const back = () => panel.set(null);
   // Drop open tool panels or settings pages if their tool is disabled or reloaded away.
@@ -1790,17 +1876,6 @@ export function QuickLauncher(
       clearPage: () => page.set(null),
     });
   });
-  function renderPanel(current: Panel) {
-    if ('editor' in current) return <QuickEditor editor={current.editor} back={back} />;
-    return (
-      <QuickToolPanel
-        runtime={quick.runtime}
-        tool={current.tool}
-        viewId={current.viewId}
-        back={back}
-      />
-    );
-  }
   const focused = () => props.opened() && !panelBlurred();
   const commandHeld = signal(false);
   if (supportsLauncherCommand(platform.os)) {
@@ -1901,6 +1976,82 @@ export function QuickLauncher(
     clearSurface,
     batch,
   };
+  const enterToolEntry = (target: UiContributionRef, id: string, text = '') => {
+    const entry = quick.entries().find((row) => row.tool.key === target.key && row.entry.id === id);
+    if (entry) enter(entry, text);
+  };
+  const openToolSettings = (target: UiContributionRef) => {
+    void openQuickToolSettings(target, {
+      ...surfaceHost,
+      hasPage: (current) =>
+        quick.enabled() && hasActiveTool(current) && quick.page(current) !== undefined,
+      setPage: (current) => page.set(current),
+    });
+  };
+  const openToolPanel = (
+    target: UiContributionRef,
+    viewId: string,
+    options?: QuickPanelOptions,
+  ) => {
+    void openQuickToolPanel(
+      target,
+      viewId,
+      {
+        ...surfaceHost,
+        canOpen: (current, id) =>
+          quick.enabled() && hasActiveTool(current) && hasPanelContribution(current, id),
+        setPanel: (next) => panel.set(next),
+      },
+      options,
+    );
+  };
+  const openToolSession = async (
+    target: UiContributionRef,
+    sessionId: string,
+    options?: QuickOpenSessionOptions,
+  ): Promise<boolean> => {
+    const id = sessionId.trim();
+    if (creating || !id || !quick.enabled() || !hasActiveTool(target)) return false;
+    creating = true;
+    try {
+      if (options?.target === 'main') {
+        return await props.openMainSession(id);
+      }
+      if (!props.opened() || props.conversing()) return false;
+      if (!(await props.vacate(id))) return false;
+      if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
+        return false;
+      let opened = false;
+      batch(() => {
+        if (!props.open(id, options?.initialMessage)) return;
+        back();
+        page.set(null);
+        opened = true;
+      });
+      return opened;
+    } finally {
+      creating = false;
+    }
+  };
+  function renderPanel(current: Panel) {
+    if ('editor' in current) return <QuickEditor editor={current.editor} back={back} />;
+    return (
+      <QuickToolPanel
+        runtime={quick.runtime}
+        tool={current.tool}
+        viewId={current.viewId}
+        params={current.params}
+        back={back}
+        enter={(id, text) =>
+          batch(() => {
+            back();
+            enterToolEntry(current.tool, id, text);
+          })
+        }
+        openSession={(sessionId, options) => openToolSession(current.tool, sessionId, options)}
+      />
+    );
+  }
   const toolView = (tool: UiContributionRef) => {
     cleanup(() => {
       const remaining = new Map(handles());
@@ -1975,30 +2126,17 @@ export function QuickLauncher(
             } satisfies ConversationLauncher,
           }
         : {}),
-      openSettings: () => {
-        void openQuickToolSettings(tool, {
-          ...surfaceHost,
-          hasPage: (target) =>
-            quick.enabled() && hasActiveTool(target) && quick.page(target) !== undefined,
-          setPage: (target) => page.set(target),
-        });
-      },
-      openPanel: (viewId) => {
-        void openQuickToolPanel(tool, viewId, {
-          ...surfaceHost,
-          canOpen: (target, id) =>
-            quick.enabled() && hasActiveTool(target) && hasPanelContribution(target, id),
-          setPanel: (next) => panel.set(next),
-        });
+      openSettings: () => openToolSettings(tool),
+      openPanel: (viewId, options) => openToolPanel(tool, viewId, options),
+      openSession: (sessionId, options) => openToolSession(tool, sessionId, options),
+      visible: props.opened,
+      activeEntry: () => {
+        const entered = scope();
+        return entered?.tool.key === tool.key ? entered.entry.id : null;
       },
       openSystemPermissions: props.openSystemPermissions,
       editText: (editor) => panel.set({ editor }),
-      enter: (id, text) => {
-        const entry = quick
-          .entries()
-          .find((row) => row.tool.key === tool.key && row.entry.id === id);
-        if (entry) enter(entry, text);
-      },
+      enter: (id, text) => enterToolEntry(tool, id, text),
       close: () => void props.close(),
       report: (reason) =>
         failure.set(errorText(reason, 'Could not run {tool}.', { tool: quick.title(tool) })),

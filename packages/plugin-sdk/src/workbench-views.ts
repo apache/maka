@@ -188,8 +188,19 @@ export interface QuickEntry {
   readonly trailing?: string | undefined;
   /** Searched; the first is shown beside the entry. */
   readonly keywords: readonly string[];
+  /** Maximum ranked results shown while entered into this entry; defaults to the launcher limit. */
+  readonly maxItems?: number | 'unlimited' | undefined;
   /** Runs at once; without it, choosing the entry types the first keyword. */
   run?(): void;
+}
+
+/** A free-text fallback offered in the launcher's input bar while a query is typed on the home screen. */
+export interface QuickFallback {
+  readonly id: string;
+  readonly title: string;
+  /** Shortcut bound while a query is typed on the home screen; the first matching fallback wins. */
+  readonly shortcut?: 'mod+enter' | undefined;
+  run(query: string): void;
 }
 
 export interface QuickPreview {
@@ -201,6 +212,8 @@ export interface QuickPreview {
 export interface QuickToolHandle {
   /** A direct question from the launcher's query, when offered by its conversation tool. */
   askQuestion?(text: string): void;
+  /** Free-text fallback actions offered while a query is typed on the home screen. */
+  fallbacks?(query: string): readonly QuickFallback[];
   emptyMessage?(): string;
   /** Opts the entered tool into a two-column list and detail view. */
   preview?(itemId: string): QuickPreview | undefined;
@@ -217,15 +230,35 @@ export interface QuickTextEditor {
   error(): string | undefined;
 }
 
+export interface QuickPanelOptions {
+  readonly params?: unknown;
+}
+
+export interface QuickOpenSessionOptions {
+  /** Where to open the session. Defaults to `'launcher'`. */
+  readonly target?: 'main' | 'launcher' | undefined;
+  /** Optional message to send immediately once opened in the launcher. */
+  readonly initialMessage?: string | undefined;
+}
+
 export interface QuickPanelInput {
+  readonly params?: unknown;
   back(): void;
+  enter(entryId: string, query?: string): void;
+  openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
 }
 
 export interface QuickToolInput {
   /** Open this tool's contributed settings inside the launcher. */
   openSettings(): void;
   /** Open a panel contributed by the same instance. */
-  openPanel(viewId: string): void;
+  openPanel(viewId: string, options?: QuickPanelOptions): void;
+  /** Open a conversation session in the launcher or the main window. */
+  openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
+  /** Whether the quick launcher window is currently open. */
+  visible(): boolean;
+  /** The entry id currently entered within this tool, or null when not entered. */
+  activeEntry(): string | null;
   openSystemPermissions(): void;
   editText(editor: QuickTextEditor): void;
   enter(entryId: string, query: string): void;
