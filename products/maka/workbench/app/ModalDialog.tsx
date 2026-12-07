@@ -75,7 +75,7 @@ export function ModalDialog(props: {
   accessibilityDescription?: string;
   height?: number;
   launcher?: boolean;
-  /** Whether clicking the backdrop scrim triggers `onCancel`. Defaults to true except for alert dialogs. */
+  /** Whether clicking the backdrop scrim triggers `onCancel`. Defaults to `Boolean(props.launcher)`; opt in explicitly for read-only/browse modals so form and alert dialogs stay protected. */
   dismissOnBackdrop?: boolean;
   onOpen?(): void;
   onCancel(): void;
@@ -86,8 +86,7 @@ export function ModalDialog(props: {
 }) {
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
-  const dismissOnBackdrop =
-    props.dismissOnBackdrop ?? (props.role !== 'alertdialog' && props.size !== 'alert');
+  const dismissOnBackdrop = props.dismissOnBackdrop ?? Boolean(props.launcher);
   return (
     <WindowDialog
       animation="none"

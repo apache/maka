@@ -29,6 +29,7 @@ import {
   untracked,
   View,
   type JSX,
+  type ViewRef,
 } from 'nsh';
 import {
   command,
@@ -866,29 +867,11 @@ export function NotesStageView(props: {
     const dstPath = cleanTarget ? `${cleanTarget}/${leaf}` : leaf;
     if (dstPath === cleanFrom || dstPath.startsWith(`${cleanFrom}/`)) return;
     try {
-      const prefix = `${cleanFrom}/`;
-      const affectedFolders = store
-        .folders()
-        .filter((f) => f === cleanFrom || f.startsWith(prefix))
-        .sort((a, b) => a.length - b.length);
-      await store.createFolder(dstPath);
-      for (const f of affectedFolders) {
-        if (f === cleanFrom) continue;
-        await store.createFolder(`${dstPath}/${f.slice(prefix.length)}`);
-      }
-      const affectedNotes = store.notes().filter((n) => n.id.startsWith(prefix));
-      for (const n of affectedNotes) {
-        const nextId = `${dstPath}/${n.id.slice(prefix.length)}`;
-        const moved = await store.moveNote(n.id, nextId);
-        if (alive) {
-          docSession.handlePersonalWatchMoved(n.id, moved.id, moved.revision);
+      const out = await store.moveFolder(cleanFrom, dstPath);
+      if (alive) {
+        for (const moved of out.movedNotes) {
+          docSession.handlePersonalWatchMoved(moved.fromId, moved.toId, moved.revision);
         }
-      }
-      for (const f of [...affectedFolders].reverse()) {
-        await store.deleteFolder(f);
-      }
-      if (!affectedFolders.includes(cleanFrom)) {
-        await store.deleteFolder(cleanFrom);
       }
     } catch (reason) {
       if (alive) {
@@ -1771,38 +1754,52 @@ export function NotesStageView(props: {
                 </Button>
               }
             >
-              <Scroll style={{ maxHeight: 340 }}>
-                <NotesDocList
-                  notes={store.notes}
-                  folders={store.folders}
-                  workspaceDocs={workspaceDocs}
-                  isPersonalSelected={(id) => docMode() === 'personal' && activePersonalId() === id}
-                  isWorkspaceSelected={(label) =>
-                    docMode() === 'workspace' && workspaceTarget()?.title === label
-                  }
-                  onCreateNew={(folder) => void createNewPersonalNote(tr('Untitled'), folder)}
-                  onCreateFolder={handleCreateFolder}
-                  onDeleteFolder={handleDeleteFolder}
-                  onMoveNote={handleMoveNote}
-                  onMoveFolder={handleMoveFolder}
-                  onOpenPersonal={(id) => {
-                    switcherOpen.set(false);
-                    void openPersonalNote(id);
-                  }}
-                  onOpenWorkspace={(file) => {
-                    switcherOpen.set(false);
-                    openCollectionItem({
-                      key: `ws:${file.label}`,
-                      scope: 'workspace',
-                      title: file.title,
-                      subtitle: file.label,
-                      links: file.links,
-                      workspacePath: file.path,
-                      workspaceLabel: file.label,
-                    });
-                  }}
-                />
-              </Scroll>
+              {(() => {
+                const switcherScrollViewport = signal<ViewRef | null>(null);
+                const switcherScrollTick = signal(0);
+                return (
+                  <Scroll
+                    ref={(node) => switcherScrollViewport.set(node)}
+                    onScroll={() => switcherScrollTick.set(switcherScrollTick() + 1)}
+                    style={{ maxHeight: 340 }}
+                  >
+                    <NotesDocList
+                      scrollViewport={switcherScrollViewport}
+                      scrollTick={switcherScrollTick}
+                      notes={store.notes}
+                      folders={store.folders}
+                      workspaceDocs={workspaceDocs}
+                      isPersonalSelected={(id) =>
+                        docMode() === 'personal' && activePersonalId() === id
+                      }
+                      isWorkspaceSelected={(label) =>
+                        docMode() === 'workspace' && workspaceTarget()?.title === label
+                      }
+                      onCreateNew={(folder) => void createNewPersonalNote(tr('Untitled'), folder)}
+                      onCreateFolder={handleCreateFolder}
+                      onDeleteFolder={handleDeleteFolder}
+                      onMoveNote={handleMoveNote}
+                      onMoveFolder={handleMoveFolder}
+                      onOpenPersonal={(id) => {
+                        switcherOpen.set(false);
+                        void openPersonalNote(id);
+                      }}
+                      onOpenWorkspace={(file) => {
+                        switcherOpen.set(false);
+                        openCollectionItem({
+                          key: `ws:${file.label}`,
+                          scope: 'workspace',
+                          title: file.title,
+                          subtitle: file.label,
+                          links: file.links,
+                          workspacePath: file.path,
+                          workspaceLabel: file.label,
+                        });
+                      }}
+                    />
+                  </Scroll>
+                );
+              })()}
             </Popover>
           }
         >
@@ -2112,39 +2109,77 @@ export function NotesStageView(props: {
         </Button>
 
         <If when={docMode() === 'personal' && activePersonalId() !== null}>
-          <View onFocusOut={() => confirmDelete.set(false)}>
-            <Button
-              accessibilityLabel={confirmDelete() ? tr('Confirm delete note') : tr('Delete note')}
-              tooltip={textTooltip(() =>
-                confirmDelete() ? tr('Click again to delete note') : tr('Delete note'),
-              )}
-              onPress={() => {
-                if (!confirmDelete()) {
-                  confirmDelete.set(true);
-                  return;
-                }
-                confirmDelete.set(false);
-                void docSession.deleteCurrentPersonal();
-              }}
-              style={{
-                height: 26,
-                paddingHorizontal: confirmDelete() ? 8 : 0,
-                width: confirmDelete() ? undefined : 26,
-                borderRadius: radius(6),
-                backgroundColor: confirmDelete() ? C.danger : 'transparent',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <If when={confirmDelete()} else={<Icon name="trash" size={14} color={C.muted} />}>
+          <Popover
+            open={confirmDelete()}
+            onOpenChange={({ open }) => confirmDelete.set(open)}
+            placement="bottom"
+            align="end"
+            offset={6}
+            margin={8}
+            popupStyle={{
+              ...floatingStyle(),
+              padding: 10,
+              gap: 8,
+            }}
+            trigger={
+              <Button
+                accessibilityLabel={tr('Delete note')}
+                tooltip={textTooltip(() => tr('Delete note'))}
+                onPress={() => confirmDelete.set(!confirmDelete())}
+                style={{
+                  height: 26,
+                  width: 26,
+                  borderRadius: radius(6),
+                  backgroundColor: confirmDelete() ? stateLayer('selected') : 'transparent',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="trash" size={14} color={confirmDelete() ? C.danger : C.muted} />
+              </Button>
+            }
+          >
+            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+              {tr('Delete?')}
+            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <Button
+                accessibilityLabel={tr('Cancel')}
+                onPress={() => confirmDelete.set(false)}
+                style={{
+                  height: 24,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(6),
+                  backgroundColor: stateLayer('hover'),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Cancel')}</Text>
+              </Button>
+              <Button
+                accessibilityLabel={tr('Confirm delete note')}
+                onPress={() => {
+                  confirmDelete.set(false);
+                  void docSession.deleteCurrentPersonal();
+                }}
+                style={{
+                  height: 24,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(6),
+                  backgroundColor: C.danger,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
                 <Text
                   style={{ ...captionTextStyle, color: C.onAccent, fontWeight: fontWeights.medium }}
                 >
-                  {tr('Delete?')}
+                  {tr('Delete')}
                 </Text>
-              </If>
-            </Button>
-          </View>
+              </Button>
+            </View>
+          </Popover>
         </If>
 
         <If when={docMode() === 'workspace' && workspaceTarget() !== null}>

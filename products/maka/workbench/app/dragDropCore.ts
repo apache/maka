@@ -69,8 +69,20 @@ export function pointInRect(point: DragPoint, rect: RectBox, margin = 0): boolea
   );
 }
 
+/** Returns the overlapping portion of two rects, or null when disjoint. */
+export function intersectRect(a: RectBox, b: RectBox): RectBox | null {
+  const left = Math.max(a.left, b.left);
+  const top = Math.max(a.top, b.top);
+  const right = Math.min(a.left + a.width, b.left + b.width);
+  const bottom = Math.min(a.top + a.height, b.top + b.height);
+  const width = right - left;
+  const height = bottom - top;
+  if (width <= 0 || height <= 0) return null;
+  return { left, top, width, height };
+}
+
 /**
- * Resolves the best drop target under `point`. Higher `priority` wins;
+ * Resolves the topmost drop target under `point`. Higher `priority` wins;
  * ties break toward the smaller area so nested targets beat enclosing containers.
  */
 export function hitDropTarget<T>(
@@ -176,6 +188,7 @@ export function createDropCore<Item, TargetData>(callbacks: {
   let generation = 0;
   let active: {
     id: number;
+    measureVersion: number;
     item: Item;
     label: string;
     point: DragPoint;
@@ -183,15 +196,17 @@ export function createDropCore<Item, TargetData>(callbacks: {
     targets: readonly DropTargetBox<TargetData>[] | null;
   } | null = null;
 
+  // Pick the topmost geometric target first, then validate with canDrop.
+  // A rejected higher-priority target must never fall through to an enclosing container.
   const resolveTarget = (
     item: Item,
     point: DragPoint,
     targets: readonly DropTargetBox<TargetData>[],
   ): DropTargetBox<TargetData> | null => {
-    const allowed = callbacks.canDrop
-      ? targets.filter((t) => callbacks.canDrop!(item, t))
-      : targets;
-    return hitDropTarget(point, allowed, callbacks.slop ?? 0);
+    const top = hitDropTarget(point, targets, callbacks.slop ?? 0);
+    if (!top) return null;
+    if (callbacks.canDrop && !callbacks.canDrop(item, top)) return null;
+    return top;
   };
 
   const emit = () => {
@@ -217,6 +232,27 @@ export function createDropCore<Item, TargetData>(callbacks: {
     if (target) callbacks.onDrop(item, target);
   };
 
+  const acceptMeasure = (
+    id: number,
+    version: number,
+    measureTargets: Promise<readonly DropTargetBox<TargetData>[]>,
+  ) => {
+    void measureTargets.then(
+      (targets) => {
+        if (!active || active.id !== id || active.measureVersion !== version) return;
+        active.targets = targets;
+        if (active.released) commitIfReady();
+        else emit();
+      },
+      () => {
+        if (active && active.id === id && active.measureVersion === version) {
+          active = null;
+          callbacks.onChange(null);
+        }
+      },
+    );
+  };
+
   return {
     start(
       item: Item,
@@ -225,32 +261,23 @@ export function createDropCore<Item, TargetData>(callbacks: {
       measureTargets: Promise<readonly DropTargetBox<TargetData>[]>,
     ) {
       const id = ++generation;
-      active = { id, item, label, point, released: false, targets: null };
+      active = {
+        id,
+        measureVersion: 1,
+        item,
+        label,
+        point,
+        released: false,
+        targets: null,
+      };
       emit();
-      void measureTargets
-        .then((targets) => {
-          if (!active || active.id !== id) return;
-          active.targets = targets;
-          if (active.released) commitIfReady();
-          else emit();
-        })
-        .catch(() => {
-          if (active && active.id === id) {
-            active = null;
-            callbacks.onChange(null);
-          }
-        });
+      acceptMeasure(id, 1, measureTargets);
     },
-    refreshTargets(measureTargets: Promise<readonly DropTargetBox<TargetData>[]>) {
+    invalidate(measureTargets: Promise<readonly DropTargetBox<TargetData>[]>) {
       if (!active || active.released) return;
-      const id = active.id;
-      void measureTargets
-        .then((targets) => {
-          if (!active || active.id !== id || active.released) return;
-          active.targets = targets;
-          emit();
-        })
-        .catch(() => {});
+      active.measureVersion += 1;
+      active.targets = null;
+      acceptMeasure(active.id, active.measureVersion, measureTargets);
     },
     move(point: DragPoint) {
       if (!active || active.released) return;
@@ -294,6 +321,7 @@ export function createReorderCore<Id extends string>(callbacks: {
   let generation = 0;
   let active: {
     gen: number;
+    measureVersion: number;
     id: Id;
     label: string;
     initialIndex: number;
@@ -349,6 +377,32 @@ export function createReorderCore<Id extends string>(callbacks: {
     if (p) callbacks.onCommit(id, p.targetIndex);
   };
 
+  const acceptMeasure = (
+    gen: number,
+    version: number,
+    measureTrack: Promise<MeasuredReorderTrack | null>,
+  ) => {
+    void measureTrack.then(
+      (measured) => {
+        if (!active || active.gen !== gen || active.measureVersion !== version) return;
+        if (!measured) {
+          active = null;
+          callbacks.onChange(null);
+          return;
+        }
+        active.measured = measured;
+        if (active.released) commitIfReady();
+        else emit();
+      },
+      () => {
+        if (active && active.gen === gen && active.measureVersion === version) {
+          active = null;
+          callbacks.onChange(null);
+        }
+      },
+    );
+  };
+
   return {
     start(
       id: Id,
@@ -358,26 +412,24 @@ export function createReorderCore<Id extends string>(callbacks: {
       measureTrack: Promise<MeasuredReorderTrack | null>,
     ) {
       const gen = ++generation;
-      active = { gen, id, label, initialIndex, point, released: false, measured: null };
+      active = {
+        gen,
+        measureVersion: 1,
+        id,
+        label,
+        initialIndex,
+        point,
+        released: false,
+        measured: null,
+      };
       emit();
-      void measureTrack
-        .then((track) => {
-          if (!active || active.gen !== gen) return;
-          if (!track || !track.slots.length) {
-            active = null;
-            callbacks.onChange(null);
-            return;
-          }
-          active.measured = track;
-          if (active.released) commitIfReady();
-          else emit();
-        })
-        .catch(() => {
-          if (active && active.gen === gen) {
-            active = null;
-            callbacks.onChange(null);
-          }
-        });
+      acceptMeasure(gen, 1, measureTrack);
+    },
+    invalidate(measureTrack: Promise<MeasuredReorderTrack | null>) {
+      if (!active || active.released) return;
+      active.measureVersion += 1;
+      active.measured = null;
+      acceptMeasure(active.gen, active.measureVersion, measureTrack);
     },
     move(point: DragPoint) {
       if (!active || active.released) return;

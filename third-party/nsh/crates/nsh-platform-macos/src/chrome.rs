@@ -1219,6 +1219,7 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
     let Some(window) = crate::input::event_root(surface).ns().window() else {
         return false;
     };
+    crate::input::dismiss_overlays_at(surface, x, y);
     if event.clickCount() == 2 {
         let action = NSUserDefaults::standardUserDefaults()
             .stringForKey(ns_string!("AppleActionOnDoubleClick"))

@@ -146,7 +146,7 @@ export function SpecBlockView(props: RichNodeViewProps) {
             autoFocus
             value={draft()}
             onChange={({ value }) => draft.set(value)}
-            onKeyDown={({ key }) => {
+            onKeyPress={({ key }) => {
               if (key === 'Escape') editing.set(false);
             }}
             style={{

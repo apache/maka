@@ -260,6 +260,7 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
           }
         >
           <View
+            focusable={false}
             onFocusOut={() => {
               if (url() && editing()) editing.set(false);
             }}
@@ -274,7 +275,7 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                   if (urlError()) urlError.set('');
                 }}
                 onSubmit={commitUrl}
-                onKeyDown={({ key }) => {
+                onKeyPress={({ key }) => {
                   if (key === 'Escape' && url()) editing.set(false);
                 }}
                 placeholder="https://example.com"
@@ -298,6 +299,9 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                 value={titleDraft()}
                 onChange={({ value }) => titleDraft.set(value)}
                 onSubmit={commitUrl}
+                onKeyPress={({ key }) => {
+                  if (key === 'Escape' && url()) editing.set(false);
+                }}
                 placeholder={tr('Optional title…')}
                 style={{
                   ...captionTextStyle,

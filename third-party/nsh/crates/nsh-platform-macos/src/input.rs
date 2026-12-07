@@ -218,6 +218,8 @@ pub(crate) struct Input {
     /// a hosted view forwards up the responder chain or a synthetic test
     /// invokes `mouseDown:` directly.
     hosted_last: Cell<Option<MouseMark>>,
+    /// Latest hosted secondary/other press that already dismissed overlays.
+    hosted_dismissed: Cell<Option<MouseMark>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1221,7 +1223,6 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
                     || window_press(surface, event, x, y, time)
                     || crate::chrome::mouse_down(surface, event, x, y))
             {
-                dismiss_overlays_at(surface, x, y);
                 return;
             }
             remember_pointer(surface, position, event);
@@ -1294,7 +1295,9 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
             leave_pointer_root(surface, root.id(), Mouse::of(event), true);
         }
         NSEventType::OtherMouseDown => {
-            dismiss_overlays_at(surface, x, y);
+            if surface.input.hosted_dismissed.get() != Some(MouseMark::of(event)) {
+                dismiss_overlays_at(surface, x, y);
+            }
             if event.buttonNumber() == BACK_BUTTON {
                 crate::navigation::go_back(surface);
             }
@@ -2580,6 +2583,7 @@ fn window_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
     let Some(hit) = pick(&event_root(surface), x, y) else {
         return false;
     };
+    dismiss_overlays_at(surface, x, y);
     cancel_pointer(surface);
     *surface.input.window_press.borrow_mut() = Some(WindowPress {
         view: hit.view,
@@ -2686,6 +2690,7 @@ fn window_part_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) -> 
             let Some(window) = event_root(surface).ns().window() else {
                 return false;
             };
+            dismiss_overlays_at(surface, x, y);
             cancel_pointer(surface);
             let _ = event;
             resize_window(&window, edge);
@@ -3766,6 +3771,7 @@ fn hosted_mouse(surface: &Rc<Surface>, raw: &NSEvent) {
             let p = crate::popup::event_point(&root, e)
                 .unwrap_or_else(|| root.ns().convertPoint_fromView(e.locationInWindow(), None));
             if native_at(&root, p.x as f32, p.y as f32).is_some() {
+                surface.input.hosted_dismissed.set(Some(MouseMark::of(raw)));
                 enter(surface, window_root);
                 dismiss_overlays_at(surface, p.x as f32, p.y as f32);
             }
@@ -4414,7 +4420,7 @@ fn in_hidden_title_bar(surface: &Surface, y: f32) -> bool {
     top > 0.0 && y >= 0.0 && y < top
 }
 
-fn dismiss_overlays_at(surface: &Surface, x: f32, y: f32) {
+pub(crate) fn dismiss_overlays_at(surface: &Surface, x: f32, y: f32) {
     let root = event_root(surface);
     let page = point(Points(x), Points(y));
     if let Some(hit) = pick(&root, x, y) {

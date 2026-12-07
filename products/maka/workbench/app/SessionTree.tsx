@@ -196,6 +196,7 @@ export function SessionTree(props: {
     <ModalDialog
       size="editor"
       height={640}
+      dismissOnBackdrop
       onCancel={close}
       outside={
         // Create menus inside the tree's modal scope.

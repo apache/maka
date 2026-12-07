@@ -24,8 +24,26 @@ import {
   createDropCore,
   createReorderCore,
   hitDropTarget,
+  intersectRect,
   moveArrayItem,
 } from '../app/dragDropCore.ts';
+
+test('intersectRect clips overlapping rects and rejects disjoint ones', () => {
+  assert.deepEqual(
+    intersectRect(
+      { left: 10, top: 80, width: 200, height: 40 },
+      { left: 0, top: 100, width: 240, height: 200 },
+    ),
+    { left: 10, top: 100, width: 200, height: 20 },
+  );
+  assert.equal(
+    intersectRect(
+      { left: 10, top: 10, width: 200, height: 40 },
+      { left: 0, top: 100, width: 240, height: 200 },
+    ),
+    null,
+  );
+});
 
 test('hitDropTarget prefers higher priority and smaller nested areas', () => {
   const targets = [
@@ -55,7 +73,123 @@ test('hitDropTarget prefers higher priority and smaller nested areas', () => {
   assert.equal(hitDropTarget({ pageX: 300, pageY: 200 }, targets), null);
 });
 
-test('createDropCore commits fast release after async measure and respects canDrop & cancel', async () => {
+test('createDropCore does not fall through to enclosing container when topmost target rejects drop', async () => {
+  const drops = [];
+  const states = [];
+  const core = createDropCore({
+    canDrop: (item, target) => target.data !== item.parent,
+    onChange: (s) => states.push(s),
+    onDrop: (item, target) => drops.push([item.id, target.id]),
+  });
+
+  const targets = [
+    { id: 'root:area', data: '', priority: 0, rect: { left: 0, top: 0, width: 240, height: 400 } },
+    {
+      id: 'folder:specs',
+      data: 'specs',
+      priority: 10,
+      rect: { left: 0, top: 40, width: 240, height: 28 },
+    },
+    {
+      id: 'note-folder:specs/other',
+      data: 'specs',
+      priority: 8,
+      rect: { left: 0, top: 68, width: 240, height: 28 },
+    },
+  ];
+
+  // Dragging a note already in "specs" onto "folder:specs" or a sibling note inside "specs"
+  // must stay a no-op instead of falling through to "root:area".
+  core.start(
+    { id: 'specs/a', parent: 'specs' },
+    'A',
+    { pageX: 40, pageY: 50 },
+    Promise.resolve(targets),
+  );
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(states.at(-1)?.target, null);
+
+  core.move({ pageX: 40, pageY: 80 });
+  assert.equal(states.at(-1)?.target, null);
+
+  core.release({ pageX: 40, pageY: 50 });
+  assert.equal(drops.length, 0);
+
+  // Moving below the folder rows into root:area itself still succeeds.
+  core.start(
+    { id: 'specs/a', parent: 'specs' },
+    'A',
+    { pageX: 40, pageY: 50 },
+    Promise.resolve(targets),
+  );
+  await new Promise((r) => setTimeout(r, 0));
+  core.move({ pageX: 40, pageY: 200 });
+  assert.equal(states.at(-1)?.target?.id, 'root:area');
+  core.release({ pageX: 40, pageY: 200 });
+  assert.deepEqual(drops, [['specs/a', 'root:area']]);
+});
+
+test('createDropCore invalidation drops stale bounds and release waits for fresh measure', async () => {
+  const drops = [];
+  const core = createDropCore({
+    onChange: () => {},
+    onDrop: (item, target) => drops.push([item.id, target.id]),
+  });
+
+  core.start(
+    { id: 'note-1' },
+    'Note 1',
+    { pageX: 50, pageY: 50 },
+    Promise.resolve([
+      {
+        id: 'old-folder',
+        data: 'old',
+        priority: 10,
+        rect: { left: 0, top: 40, width: 200, height: 30 },
+      },
+    ]),
+  );
+  await new Promise((r) => setTimeout(r, 0));
+
+  let resolveStale;
+  const stalePromise = new Promise((resolve) => {
+    resolveStale = resolve;
+  });
+  let resolveFresh;
+  const freshPromise = new Promise((resolve) => {
+    resolveFresh = resolve;
+  });
+
+  core.invalidate(stalePromise);
+  core.invalidate(freshPromise);
+  // Release before re-measure settles: must NOT commit against old-folder or stalePromise.
+  core.release({ pageX: 50, pageY: 50 });
+  assert.equal(drops.length, 0);
+
+  resolveStale([
+    {
+      id: 'stale-folder',
+      data: 'stale',
+      priority: 10,
+      rect: { left: 0, top: 40, width: 200, height: 30 },
+    },
+  ]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(drops.length, 0);
+
+  resolveFresh([
+    {
+      id: 'new-folder',
+      data: 'new',
+      priority: 10,
+      rect: { left: 0, top: 40, width: 200, height: 30 },
+    },
+  ]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(drops, [['note-1', 'new-folder']]);
+});
+
+test('createDropCore commits fast release after async measure and respects cancel', async () => {
   const drops = [];
   const states = [];
   const core = createDropCore({
@@ -132,7 +266,7 @@ test('computeReorderProjection and moveArrayItem handle horizontal/vertical slot
   assert.deepEqual(moveArrayItem(['a', 'b', 'c'], 1, 1), ['a', 'b', 'c']);
 });
 
-test('createReorderCore commits after async track measure and cancels cleanly', async () => {
+test('createReorderCore commits after async track measure and invalidates on scroll', async () => {
   const commits = [];
   const core = createReorderCore({
     onChange: () => {},
@@ -157,4 +291,45 @@ test('createReorderCore commits after async track measure and cancels cleanly', 
   });
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(commits, [['a', 3]]);
+
+  // Invalidation after horizontal scroll replaces stale slot coordinates before release commits.
+  core.start(
+    'a',
+    'Tab A',
+    0,
+    { pageX: 100, pageY: 20 },
+    Promise.resolve({
+      axis: 'horizontal',
+      rect: { left: 100, top: 10, width: 300, height: 30 },
+      slots: [
+        { id: 'a', start: 100, size: 90 },
+        { id: 'b', start: 194, size: 90 },
+        { id: 'c', start: 288, size: 90 },
+      ],
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 0));
+  let resolveScrolled;
+  core.invalidate(
+    new Promise((resolve) => {
+      resolveScrolled = resolve;
+    }),
+  );
+  core.release({ pageX: 140, pageY: 20 });
+  assert.equal(commits.length, 1);
+  // After scrolling left by 100px, pageX=140 now lands after slot b (index 2).
+  resolveScrolled({
+    axis: 'horizontal',
+    rect: { left: 0, top: 10, width: 300, height: 30 },
+    slots: [
+      { id: 'a', start: 0, size: 90 },
+      { id: 'b', start: 94, size: 90 },
+      { id: 'c', start: 188, size: 90 },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(commits, [
+    ['a', 3],
+    ['a', 2],
+  ]);
 });

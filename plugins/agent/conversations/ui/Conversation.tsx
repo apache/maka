@@ -566,11 +566,6 @@ export function Conversation(props: ConversationProps) {
   const archived = signal(false);
   const run = signal<ConversationStatus>('loading');
   const runId = signal<RunId | null>(null);
-  effect(() => {
-    const stop = props.stopAction();
-    if (focused() && props.visible() && !hasOpenModalSurface() && runId() !== null)
-      return keymap.bind('escape', stop, { when: 'always' });
-  });
   const runBackend = signal<AgentRunBackend | null>(null);
   const toolProgressById = computed(
     () =>
@@ -4868,15 +4863,22 @@ export function Conversation(props: ConversationProps) {
   };
   const inspectorSideBySide = signal(false);
   const inspectorWidth = 284;
+  const floatingInspector = () => inspectorOpen() && !inspectorSideBySide();
   effect(() => {
+    if (focused() && props.visible() && !hasOpenModalSurface() && floatingInspector()) {
+      return keymap.bind('escape', () => inspectorOpen.set(false), { when: 'always' });
+    }
+  });
+  effect(() => {
+    const stop = props.stopAction();
     if (
       focused() &&
       props.visible() &&
       !hasOpenModalSurface() &&
-      inspectorOpen() &&
-      !inspectorSideBySide()
+      !floatingInspector() &&
+      runId() !== null
     ) {
-      return keymap.bind('escape', () => inspectorOpen.set(false), { when: 'always' });
+      return keymap.bind('escape', stop, { when: 'always' });
     }
   });
   const ownHandle: ConversationHandle = {

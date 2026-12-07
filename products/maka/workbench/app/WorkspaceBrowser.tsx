@@ -487,13 +487,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       );
     },
   });
-  effect(() => {
-    const active = sessionDrop.state();
-    if (active && !active.item.pinned && !hasPinned()) {
-      const timer = setTimeout(() => sessionDrop.refreshTargets(), 20);
-      cleanup(() => clearTimeout(timer));
-    }
-  });
   const isDropTargetHovered = (id: string) => sessionDrop.hoveredTargetId() === id;
   const renderedSessionIds = computed(() =>
     platform.idiom === 'terminal'
@@ -1392,6 +1385,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             { kind: 'pin' },
             { label: tr('Pinned'), priority: 10 },
           )}
+          onLayout={() => sessionDrop.invalidate()}
           style={{
             height: 30,
             marginBottom: 6,
@@ -1427,7 +1421,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       <List
         ref={(node) => {
           list = node;
+          sessionDrop.registerClip('list')(node);
         }}
+        onScroll={() => sessionDrop.invalidate()}
         each={rowIds()}
         // The scrollbar floats over the list's trailing edge; reach into the
         // sidebar padding so it runs there, clear of the rows' times and buttons,
@@ -1576,7 +1572,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     ref={sessionDrop.registerTarget(
                       'drop:projects',
                       { kind: 'unpin' },
-                      { label: tr('Unpin'), priority: 10 },
+                      { label: tr('Unpin'), priority: 10, clip: 'list' },
                     )}
                     style={{
                       flexDirection: 'row',
@@ -1689,7 +1685,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       ref={sessionDrop.registerTarget(
                         `drop:${group().key}`,
                         { kind: 'unpin' },
-                        { label: tr('Unpin'), priority: 10 },
+                        { label: tr('Unpin'), priority: 10, clip: 'list' },
                       )}
                       style={{
                         height: 28,
@@ -1757,7 +1753,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     ref={sessionDrop.registerTarget(
                       dropId,
                       { kind: pinned ? 'pin' : 'unpin' },
-                      { label: pinned ? tr('Pinned') : tr('Unpin'), priority: 10 },
+                      { label: pinned ? tr('Pinned') : tr('Unpin'), priority: 10, clip: 'list' },
                     )}
                     style={{
                       flexDirection: 'row',
@@ -2052,25 +2048,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   }),
                           }}
                         >
-                          <Button
-                            accessibilityLabel={tr('Open conversation {title}', {
-                              title: session()?.title || tr('Untitled conversation'),
-                            })}
-                            disabled={props.switching() || !session()}
-                            selected={highlightedId() === key()}
-                            tooltip={
-                              platform.idiom === 'terminal'
-                                ? undefined
-                                : textTooltip(() => {
-                                    const parentLabel = creatorTitle();
-                                    return parentLabel
-                                      ? tr('From {title}', { title: parentLabel })
-                                      : botWorker()
-                                        ? tr('From {title}', { title: tr('Maka Bot') })
-                                        : undefined;
-                                  })
-                            }
-                            onPress={inputAction(select, { id: key(), origin: props.selected() })}
+                          <View
                             {...sessionDrop.draggableProps(
                               () => session()!,
                               () => ({
@@ -2084,115 +2062,139 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   props.switching(),
                               }),
                             )}
-                            style={{
-                              flex: 1,
-                              minWidth: 0,
-                              paddingLeft: inProject() && !nested() ? 8 + projectIndent : 8,
-                              // Reserve proportional clearance ahead of the trailing timestamp lane
-                              // (inset 8pt from the row's right edge) across both in-app and OS
-                              // accessibility text scales so titles and captions never shift or
-                              // collide with timestamps across idle/hover/focus/selected states.
-                              paddingRight:
-                                platform.idiom === 'terminal' || isBubble()
-                                  ? 8
-                                  : Math.max(16, Math.ceil(40 * fontScale()) - 24),
-                              justifyContent: 'center',
-                              borderRadius: radius(8),
-                              opacity: sessionDrop.state()?.item.id === key() ? 0.35 : 1,
-                              backgroundColor:
-                                platform.idiom === 'terminal'
-                                  ? highlightedId() === key()
-                                    ? C.line
-                                    : C.surface
-                                  : 'transparent',
-                            }}
-                            hoverStyle={
-                              platform.idiom === 'terminal'
-                                ? { backgroundColor: C.line }
-                                : undefined
-                            }
-                            activeStyle={{ backgroundColor: stateLayer('press') }}
-                            focusStyle={quietFocusStyle()}
+                            style={{ flex: 1, minWidth: 0, flexDirection: 'row' }}
                           >
-                            <View
-                              style={[
-                                { flexDirection: 'row', alignItems: 'center', gap: 8 },
-                                { pointerEvents: 'none' },
-                              ]}
-                            >
-                              <Text
-                                style={[
+                            <Button
+                              accessibilityLabel={tr('Open conversation {title}', {
+                                title: session()?.title || tr('Untitled conversation'),
+                              })}
+                              disabled={props.switching() || !session()}
+                              selected={highlightedId() === key()}
+                              tooltip={
+                                platform.idiom === 'terminal'
+                                  ? undefined
+                                  : textTooltip(() => {
+                                      const parentLabel = creatorTitle();
+                                      return parentLabel
+                                        ? tr('From {title}', { title: parentLabel })
+                                        : botWorker()
+                                          ? tr('From {title}', { title: tr('Maka Bot') })
+                                          : undefined;
+                                    })
+                              }
+                              onPress={inputAction(select, { id: key(), origin: props.selected() })}
+                              style={{
+                                flex: 1,
+                                minWidth: 0,
+                                paddingLeft: inProject() && !nested() ? 8 + projectIndent : 8,
+                                // Reserve proportional clearance ahead of the trailing timestamp lane
+                                // (inset 8pt from the row's right edge) across both in-app and OS
+                                // accessibility text scales so titles and captions never shift or
+                                // collide with timestamps across idle/hover/focus/selected states.
+                                paddingRight:
+                                  platform.idiom === 'terminal' || isBubble()
+                                    ? 8
+                                    : Math.max(16, Math.ceil(40 * fontScale()) - 24),
+                                justifyContent: 'center',
+                                borderRadius: radius(8),
+                                opacity: sessionDrop.state()?.item.id === key() ? 0.35 : 1,
+                                backgroundColor:
                                   platform.idiom === 'terminal'
-                                    ? {
-                                        color:
-                                          current() || session()?.hasUnread ? C.accentText : C.text,
-                                        flex: 1,
-                                      }
-                                    : {
-                                        color: C.text,
-                                        fontWeight: current() ? fontWeights.medium : undefined,
-                                        flex: 1,
-                                      },
-                                  { numberOfLines: 1 },
-                                ]}
-                              >
-                                {session()?.title || tr('Untitled conversation')}
-                              </Text>
-                              <If when={bubbleWaiting()}>
-                                <Text
-                                  style={[
-                                    {
-                                      ...captionTextStyle,
-                                      color: C.accentText,
-                                      fontWeight: fontWeights.medium,
-                                      flexShrink: 0,
-                                    },
-                                    { numberOfLines: 1 },
-                                  ]}
-                                >
-                                  {sessionStatusCaption.waiting}
-                                </Text>
-                              </If>
-                              <If when={platform.idiom !== 'terminal' && desktopCaption()}>
-                                <Text
-                                  style={[
-                                    { ...captionTextStyle, color: C.muted, flexShrink: 1 },
-                                    { numberOfLines: 1 },
-                                  ]}
-                                >
-                                  {desktopCaption()}
-                                </Text>
-                              </If>
-                              <If when={platform.idiom !== 'terminal' && botWorker()}>
-                                <Icon name="bot" color={C.muted} />
-                              </If>
-                              <If when={platform.idiom === 'terminal' && session()?.hasUnread}>
-                                <Icon name="unread" color={C.accentText} />
-                              </If>
-                            </View>
-                            <If when={platform.idiom === 'terminal'}>
-                              <Text
+                                    ? highlightedId() === key()
+                                      ? C.line
+                                      : C.surface
+                                    : 'transparent',
+                              }}
+                              hoverStyle={
+                                platform.idiom === 'terminal'
+                                  ? { backgroundColor: C.line }
+                                  : undefined
+                              }
+                              activeStyle={{ backgroundColor: stateLayer('press') }}
+                              focusStyle={quietFocusStyle()}
+                            >
+                              <View
                                 style={[
-                                  { color: C.muted, ...menuDetailTextStyle },
-                                  { numberOfLines: 1 },
+                                  { flexDirection: 'row', alignItems: 'center', gap: 8 },
+                                  { pointerEvents: 'none' },
                                 ]}
                               >
-                                {props.connectionLost() || browser.error()
-                                  ? ''
-                                  : session()?.activity === 'waiting'
-                                    ? `${sessionStatusCaption.waiting} · `
-                                    : session()?.activity === 'working' ||
-                                        session()?.hasActiveChildren
-                                      ? `${sessionStatusCaption.working} · `
-                                      : ''}
-                                {session() && branchCaption(session()!)
-                                  ? `${branchCaption(session()!)} · `
-                                  : ''}
-                                {session()?.workspace.path.split('/').filter(Boolean).at(-1) ||
-                                  session()?.workspace.path}
-                              </Text>
-                            </If>
-                          </Button>
+                                <Text
+                                  style={[
+                                    platform.idiom === 'terminal'
+                                      ? {
+                                          color:
+                                            current() || session()?.hasUnread
+                                              ? C.accentText
+                                              : C.text,
+                                          flex: 1,
+                                        }
+                                      : {
+                                          color: C.text,
+                                          fontWeight: current() ? fontWeights.medium : undefined,
+                                          flex: 1,
+                                        },
+                                    { numberOfLines: 1 },
+                                  ]}
+                                >
+                                  {session()?.title || tr('Untitled conversation')}
+                                </Text>
+                                <If when={bubbleWaiting()}>
+                                  <Text
+                                    style={[
+                                      {
+                                        ...captionTextStyle,
+                                        color: C.accentText,
+                                        fontWeight: fontWeights.medium,
+                                        flexShrink: 0,
+                                      },
+                                      { numberOfLines: 1 },
+                                    ]}
+                                  >
+                                    {sessionStatusCaption.waiting}
+                                  </Text>
+                                </If>
+                                <If when={platform.idiom !== 'terminal' && desktopCaption()}>
+                                  <Text
+                                    style={[
+                                      { ...captionTextStyle, color: C.muted, flexShrink: 1 },
+                                      { numberOfLines: 1 },
+                                    ]}
+                                  >
+                                    {desktopCaption()}
+                                  </Text>
+                                </If>
+                                <If when={platform.idiom !== 'terminal' && botWorker()}>
+                                  <Icon name="bot" color={C.muted} />
+                                </If>
+                                <If when={platform.idiom === 'terminal' && session()?.hasUnread}>
+                                  <Icon name="unread" color={C.accentText} />
+                                </If>
+                              </View>
+                              <If when={platform.idiom === 'terminal'}>
+                                <Text
+                                  style={[
+                                    { color: C.muted, ...menuDetailTextStyle },
+                                    { numberOfLines: 1 },
+                                  ]}
+                                >
+                                  {props.connectionLost() || browser.error()
+                                    ? ''
+                                    : session()?.activity === 'waiting'
+                                      ? `${sessionStatusCaption.waiting} · `
+                                      : session()?.activity === 'working' ||
+                                          session()?.hasActiveChildren
+                                        ? `${sessionStatusCaption.working} · `
+                                        : ''}
+                                  {session() && branchCaption(session()!)
+                                    ? `${branchCaption(session()!)} · `
+                                    : ''}
+                                  {session()?.workspace.path.split('/').filter(Boolean).at(-1) ||
+                                    session()?.workspace.path}
+                                </Text>
+                              </If>
+                            </Button>
+                          </View>
                           <If
                             when={
                               platform.idiom !== 'terminal' && lane() !== null && !actionsShown()

@@ -7381,6 +7381,17 @@ export interface ServiceMethods {
         unreferencedCount: number;
       };
     };
+    moveFolder: {
+      mode: 'mutation';
+      input: {
+        path: string;
+        targetPath: string;
+      };
+      output: {
+        path: string;
+        movedNotes: NotesMoveFolderOutput_NotesMovedNoteRef[];
+      };
+    };
     moveNote: {
       mode: 'mutation';
       input: {
@@ -10407,6 +10418,11 @@ export interface NotesListAssetsOutput_NotesAssetInfo {
 export interface NotesListAssetsOutput_NotesAssetRef {
   id: string;
   title: string;
+}
+export interface NotesMoveFolderOutput_NotesMovedNoteRef {
+  fromId: string;
+  toId: string;
+  revision: string;
 }
 export interface NotesMoveNoteOutput_NoteDocument {
   id: string;

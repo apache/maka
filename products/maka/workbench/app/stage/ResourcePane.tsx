@@ -338,7 +338,15 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             return null;
           }}
         />
-        <Scroll horizontal focusable={false} style={{ flex: 1, minWidth: 0 }}>
+        <Scroll
+          horizontal
+          focusable={false}
+          onScroll={() => {
+            sectionReorder.invalidate();
+            tabReorder.invalidate();
+          }}
+          style={{ flex: 1, minWidth: 0 }}
+        >
           <View
             style={{
               flexDirection: 'row',
@@ -384,67 +392,71 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                           opacity: dragging() ? 0.35 : 1,
                         }}
                       >
-                        <Button
-                          ref={
-                            idx() === 0
-                              ? (node) => {
-                                  firstControl = node;
-                                  if (resources.focusRequest()) {
-                                    resources.focusHandled();
-                                    if (props.docked) node.focus();
-                                  }
-                                }
-                              : undefined
-                          }
-                          selected={selected()}
-                          accessibilityLabel={meta().a11y}
-                          onPress={inputAction(resources.inventory, {
-                            sessionId,
-                            kind: sec(),
-                          })}
+                        <View
                           {...dragHandlers}
-                          style={{
-                            minHeight: 26,
-                            height: 26,
-                            paddingLeft: 8,
-                            paddingRight: 4,
-                            borderRadius: radius(8),
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            justifyContent: 'flex-start',
-                            gap: 6,
-                            maxWidth: 176,
-                            cursor:
-                              resources.openSections().length > 1
-                                ? dragging()
-                                  ? 'grabbing'
-                                  : 'grab'
-                                : 'pointer',
-                          }}
-                          hoverStyle={{ opacity: 0.9 }}
-                          activeStyle={{ opacity: 0.78 }}
-                          focusStyle={{ backgroundColor: C.pressed }}
+                          style={{ flexDirection: 'row', alignItems: 'center' }}
                         >
-                          <Icon
-                            name={meta().icon}
-                            size={13}
-                            color={selected() ? C.text : C.secondary}
-                          />
-                          <Text
-                            style={[
-                              {
-                                ...captionTextStyle,
-                                color: selected() ? C.text : C.secondary,
-                                fontWeight: selected() ? fontWeights.medium : undefined,
-                                flexShrink: 1,
-                                minWidth: 0,
-                              },
-                              { numberOfLines: 1 },
-                            ]}
+                          <Button
+                            ref={
+                              idx() === 0
+                                ? (node) => {
+                                    firstControl = node;
+                                    if (resources.focusRequest()) {
+                                      resources.focusHandled();
+                                      if (props.docked) node.focus();
+                                    }
+                                  }
+                                : undefined
+                            }
+                            selected={selected()}
+                            accessibilityLabel={meta().a11y}
+                            onPress={inputAction(resources.inventory, {
+                              sessionId,
+                              kind: sec(),
+                            })}
+                            style={{
+                              minHeight: 26,
+                              height: 26,
+                              paddingLeft: 8,
+                              paddingRight: 4,
+                              borderRadius: radius(8),
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'flex-start',
+                              gap: 6,
+                              maxWidth: 176,
+                              cursor:
+                                resources.openSections().length > 1
+                                  ? dragging()
+                                    ? 'grabbing'
+                                    : 'grab'
+                                  : 'pointer',
+                            }}
+                            hoverStyle={{ opacity: 0.9 }}
+                            activeStyle={{ opacity: 0.78 }}
+                            focusStyle={{ backgroundColor: C.pressed }}
                           >
-                            {meta().label}
-                          </Text>
-                        </Button>
+                            <Icon
+                              name={meta().icon}
+                              size={13}
+                              color={selected() ? C.text : C.secondary}
+                            />
+                            <Text
+                              style={[
+                                {
+                                  ...captionTextStyle,
+                                  color: selected() ? C.text : C.secondary,
+                                  fontWeight: selected() ? fontWeights.medium : undefined,
+                                  flexShrink: 1,
+                                  minWidth: 0,
+                                },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {meta().label}
+                            </Text>
+                          </Button>
+                        </View>
                         <Button
                           accessibilityLabel={tr('Close {name}', { name: meta().label })}
                           onPress={inputAction(resources.closeSection, {
@@ -520,72 +532,80 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                           opacity: dragging() ? 0.35 : 1,
                         }}
                       >
-                        <Button
-                          ref={
-                            resources.openSections().length === 0 && idx() === 0
-                              ? (node) => {
-                                  firstControl = node;
-                                  if (resources.focusRequest()) {
-                                    resources.focusHandled();
-                                    if (props.docked) node.focus();
-                                  }
-                                }
-                              : undefined
-                          }
-                          selected={selected()}
-                          onPress={inputAction(resources.select, {
-                            sessionId: tab().sessionId,
-                            instance: tab().instance,
-                          })}
+                        <View
                           {...dragHandlers}
-                          accessibilityLabel={tr('Preview {name}', {
-                            name: tab().title,
-                          })}
-                          tooltip={textTooltip(() => tab().title, 'bottom')}
-                          style={{
-                            minHeight: 26,
-                            height: 26,
-                            paddingLeft: 8,
-                            paddingRight: 4,
-                            borderRadius: radius(8),
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            justifyContent: 'flex-start',
-                            gap: 6,
-                            maxWidth: 192,
-                            cursor:
-                              nonTerminalTabs().length > 1
-                                ? dragging()
-                                  ? 'grabbing'
-                                  : 'grab'
-                                : 'pointer',
-                          }}
-                          hoverStyle={{ opacity: 0.9 }}
-                          activeStyle={{ opacity: 0.78 }}
-                          focusStyle={{ backgroundColor: C.pressed }}
+                          style={{ flexDirection: 'row', alignItems: 'center' }}
                         >
-                          <Icon
-                            name={tabIcon(tab())}
-                            size={13}
-                            color={
-                              tab().kind === 'pr' ? C.accentText : selected() ? C.text : C.secondary
+                          <Button
+                            ref={
+                              resources.openSections().length === 0 && idx() === 0
+                                ? (node) => {
+                                    firstControl = node;
+                                    if (resources.focusRequest()) {
+                                      resources.focusHandled();
+                                      if (props.docked) node.focus();
+                                    }
+                                  }
+                                : undefined
                             }
-                          />
-                          <Text
-                            style={[
-                              {
-                                ...captionTextStyle,
-                                color: selected() ? C.text : C.secondary,
-                                fontWeight: selected() ? fontWeights.medium : undefined,
-                                flexShrink: 1,
-                                minWidth: 0,
-                              },
-                              { numberOfLines: 1 },
-                            ]}
+                            selected={selected()}
+                            onPress={inputAction(resources.select, {
+                              sessionId: tab().sessionId,
+                              instance: tab().instance,
+                            })}
+                            accessibilityLabel={tr('Preview {name}', {
+                              name: tab().title,
+                            })}
+                            tooltip={textTooltip(() => tab().title, 'bottom')}
+                            style={{
+                              minHeight: 26,
+                              height: 26,
+                              paddingLeft: 8,
+                              paddingRight: 4,
+                              borderRadius: radius(8),
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'flex-start',
+                              gap: 6,
+                              maxWidth: 192,
+                              cursor:
+                                nonTerminalTabs().length > 1
+                                  ? dragging()
+                                    ? 'grabbing'
+                                    : 'grab'
+                                  : 'pointer',
+                            }}
+                            hoverStyle={{ opacity: 0.9 }}
+                            activeStyle={{ opacity: 0.78 }}
+                            focusStyle={{ backgroundColor: C.pressed }}
                           >
-                            {shortTitle()}
-                          </Text>
-                        </Button>
+                            <Icon
+                              name={tabIcon(tab())}
+                              size={13}
+                              color={
+                                tab().kind === 'pr'
+                                  ? C.accentText
+                                  : selected()
+                                    ? C.text
+                                    : C.secondary
+                              }
+                            />
+                            <Text
+                              style={[
+                                {
+                                  ...captionTextStyle,
+                                  color: selected() ? C.text : C.secondary,
+                                  fontWeight: selected() ? fontWeights.medium : undefined,
+                                  flexShrink: 1,
+                                  minWidth: 0,
+                                },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {shortTitle()}
+                            </Text>
+                          </Button>
+                        </View>
                         <Button
                           onPress={inputAction(resources.closeTab, {
                             sessionId: tab().sessionId,

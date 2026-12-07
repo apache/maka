@@ -36,11 +36,11 @@ use maka_notes_api::{
     CreateFolderOutput, CreateInput, CreateOutput, DeleteAssetsInput, DeleteAssetsOutput,
     DeleteFolderInput, DeleteFolderOutput, DeleteInput, DeleteOutput, EXPORT, EditInput,
     EditOutput, FinishAssetUploadInput, IMPLEMENTATION, ImportAssetInput, ListAssetsInput,
-    ListAssetsOutput, ListInput, ListOutput, MoveInput, MoveOutput, NoteAsset, NoteAssetInfo,
-    NoteAssetRef, NoteDocument, NoteSummary, PatchInput, ReadAssetChunkInput, ReadAssetChunkOutput,
-    ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput, ResolveAssetInput, ResolveAssetOutput,
-    ResolvedAsset, StoreAssetInput, StoreAssetOutput, WatchEvent, WatchInput, WriteAction,
-    WriteInput, WriteOutput, contract,
+    ListAssetsOutput, ListInput, ListOutput, MoveFolderInput, MoveFolderOutput, MoveInput,
+    MoveOutput, MovedNoteRef, NoteAsset, NoteAssetInfo, NoteAssetRef, NoteDocument, NoteSummary,
+    PatchInput, ReadAssetChunkInput, ReadAssetChunkOutput, ReadAssetInput, ReadAssetOutput,
+    ReadInput, ReadOutput, ResolveAssetInput, ResolveAssetOutput, ResolvedAsset, StoreAssetInput,
+    StoreAssetOutput, WatchEvent, WatchInput, WriteAction, WriteInput, WriteOutput, contract,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -335,6 +335,13 @@ impl Handler for Service {
                         .delete_folder(input)
                         .await
                         .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "moveFolder" => {
+                    let input: MoveFolderInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_move_folder_invalid: {e}"))
+                    })?;
+                    let output = store.move_folder(input).await.map_err(HandlerError::from)?;
                     encode(output)
                 }
                 "delete" => {
@@ -889,6 +896,97 @@ impl NotesStore {
         .await
         .map_err(|_| "notes_delete_folder_join_failed".to_owned())??;
         Ok(DeleteFolderOutput { deleted })
+    }
+
+    async fn move_folder(&self, input: MoveFolderInput) -> Result<MoveFolderOutput, String> {
+        let src = normalize_folder_path(&input.path)?;
+        let dst = normalize_folder_path(&input.target_path)?;
+        if dst == src || dst.starts_with(&format!("{src}/")) {
+            return Err(format!(
+                "notes_move_folder_invalid: cannot move `{src}` into `{dst}`"
+            ));
+        }
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let src_clone = src.clone();
+        let dst_clone = dst.clone();
+        let moved_notes = tokio::task::spawn_blocking(move || {
+            let src_dir = folder_path(&dir, &src_clone);
+            if !src_dir.is_dir() {
+                return Err(format!("notes_folder_not_found: {src_clone}"));
+            }
+            let dst_dir = folder_path(&dir, &dst_clone);
+            if dst_dir.exists() {
+                return Err(format!(
+                    "notes_folder_already_exists: target folder `{dst_clone}` already exists"
+                ));
+            }
+            let mut moved = Vec::new();
+            let mut stack = vec![(src_dir.clone(), String::new())];
+            while let Some((cur_dir, rel_dir)) = stack.pop() {
+                let entries =
+                    fs::read_dir(&cur_dir).map_err(|e| format!("notes_read_dir_failed: {e}"))?;
+                for entry in entries {
+                    let entry = entry.map_err(|e| format!("notes_read_dir_failed: {e}"))?;
+                    let file_name = entry.file_name();
+                    let Some(name) = file_name.to_str() else {
+                        continue;
+                    };
+                    let child_path = entry.path();
+                    let ft = entry
+                        .file_type()
+                        .map_err(|e| format!("notes_stat_failed: {e}"))?;
+                    if ft.is_dir() {
+                        let next_rel = if rel_dir.is_empty() {
+                            name.to_owned()
+                        } else {
+                            format!("{rel_dir}/{name}")
+                        };
+                        normalize_folder_path(&format!("{dst_clone}/{next_rel}"))?;
+                        stack.push((child_path, next_rel));
+                    } else if ft.is_file()
+                        && let Some(stem) = name.strip_suffix(".md")
+                    {
+                        let rel_id = if rel_dir.is_empty() {
+                            stem.to_owned()
+                        } else {
+                            format!("{rel_dir}/{stem}")
+                        };
+                        let from_id = format!("{src_clone}/{rel_id}");
+                        let to_id = format!("{dst_clone}/{rel_id}");
+                        validate_id(&to_id)?;
+                        let content = fs::read_to_string(&child_path)
+                            .map_err(|e| format!("notes_read_failed: {e}"))?;
+                        moved.push(MovedNoteRef {
+                            from_id,
+                            to_id,
+                            revision: revision_of(&content),
+                        });
+                    }
+                }
+            }
+            if let Some(parent) = dst_dir.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("notes_mkdir_failed: {e}"))?;
+            }
+            fs::rename(&src_dir, &dst_dir).map_err(|e| format!("notes_move_folder_failed: {e}"))?;
+            Ok::<_, String>(moved)
+        })
+        .await
+        .map_err(|_| "notes_move_folder_join_failed".to_owned())??;
+
+        for item in &moved_notes {
+            self.invalidate_summary(&item.from_id);
+            self.invalidate_summary(&item.to_id);
+            let _ = self.events.send(WatchEvent::Moved {
+                from_id: item.from_id.clone(),
+                to_id: item.to_id.clone(),
+                revision: item.revision.clone(),
+            });
+        }
+        Ok(MoveFolderOutput {
+            path: dst,
+            moved_notes,
+        })
     }
 
     async fn delete(&self, id: &str) -> Result<DeleteOutput, String> {
@@ -2577,5 +2675,100 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("notes_write_unexpected_fields"));
+    }
+
+    #[tokio::test]
+    async fn move_folder_is_atomic_and_rejects_collisions() {
+        let (_guard, store) = test_store();
+
+        store
+            .create(CreateInput {
+                id: Some("a/specs/one".into()),
+                title: Some("One".into()),
+                content: Some(
+                    "# One
+"
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("a/specs/two".into()),
+                title: Some("Two".into()),
+                content: Some(
+                    "# Two
+"
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("b/specs/two".into()),
+                title: Some("Existing".into()),
+                content: Some(
+                    "# Existing
+"
+                    .into(),
+                ),
+            })
+            .await
+            .unwrap();
+
+        // Collision rejects upfront without moving a/specs/one.
+        let err = store
+            .move_folder(MoveFolderInput {
+                path: "a/specs".into(),
+                target_path: "b/specs".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("notes_folder_already_exists"), "got {err}");
+        assert!(store.read("a/specs/one").await.unwrap().note.is_some());
+        assert!(store.read("a/specs/two").await.unwrap().note.is_some());
+
+        // Self/descendant move rejected.
+        let desc_err = store
+            .move_folder(MoveFolderInput {
+                path: "a/specs".into(),
+                target_path: "a/specs/nested".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            desc_err.contains("notes_move_folder_invalid"),
+            "got {desc_err}"
+        );
+
+        // Valid move relocates entire folder atomically and reports all moved notes.
+        let moved = store
+            .move_folder(MoveFolderInput {
+                path: "a/specs".into(),
+                target_path: "archive/specs".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(moved.path, "archive/specs");
+        assert_eq!(moved.moved_notes.len(), 2);
+        assert!(store.read("a/specs/one").await.unwrap().note.is_none());
+        assert!(
+            store
+                .read("archive/specs/one")
+                .await
+                .unwrap()
+                .note
+                .is_some()
+        );
+        assert!(
+            store
+                .read("archive/specs/two")
+                .await
+                .unwrap()
+                .note
+                .is_some()
+        );
     }
 }

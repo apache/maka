@@ -26,7 +26,6 @@ import {
   signal,
   Text,
   View,
-  windowSize,
   type GestureResponderEvent,
   type ResponderGestureState,
   type ViewRef,
@@ -36,10 +35,12 @@ import {
   createDropCore,
   createReorderCore,
   DRAG_SLOP,
+  intersectRect,
   type DragPoint,
   type DropDragState,
   type DropTargetBox,
   type MeasuredReorderTrack,
+  type RectBox,
   type ReorderAxis,
   type ReorderDragState,
   type ReorderSlotBox,
@@ -64,50 +65,69 @@ export interface DropTargetRegistration<TargetData> {
   readonly label?: string;
   readonly data: TargetData;
   readonly priority?: number;
+  readonly clip?: string;
   readonly node: ViewRef;
 }
 
 export interface DropSessionOptions<Item, TargetData> {
   canDrop?: (item: Item, target: DropTargetBox<TargetData>) => boolean;
   onDrop(item: Item, target: DropTargetBox<TargetData>): void;
-  /** Invoked when pointer stays over a target for `dwellMs` (e.g. auto-expanding a folder). */
+  /** Optional spring-load callback fired after hovering a target continuously for `dwellMs`. */
   onHoverDwell?: (target: DropTargetBox<TargetData>) => boolean | void;
   dwellMs?: number;
   slop?: number;
 }
 
 /**
- * Reusable container/tree drag-and-drop session (e.g. dragging notes into folders
- * or conversations into pinned/project groups).
+ * Reactive drag-and-drop session for dragging items onto registered drop targets
+ * (e.g. notes into folders, conversations into Pinned/Unpinned sections).
  */
 export function createDropSession<Item, TargetData>(options: DropSessionOptions<Item, TargetData>) {
   const state = signal<DropDragState<Item, TargetData> | null>(null);
   const icon = signal<IconName | undefined>(undefined);
   const targets = new Map<string, DropTargetRegistration<TargetData>>();
-  let dwellTargetId: string | null = null;
+  const clipNodes = new Map<string, ViewRef>();
   let dwellTimer: ReturnType<typeof setTimeout> | null = null;
+  let dwellTargetId: string | null = null;
+  let invalidateScheduled = false;
 
   const clearDwell = () => {
-    dwellTargetId = null;
     if (dwellTimer !== null) {
       clearTimeout(dwellTimer);
       dwellTimer = null;
     }
+    dwellTargetId = null;
   };
 
   const measureAllTargets = (): Promise<readonly DropTargetBox<TargetData>[]> => {
     const entries = [...targets.values()];
-    return Promise.all(
+    const activeClips = [...clipNodes.entries()];
+    const clipPromise = Promise.all(
+      activeClips.map(([key, node]) =>
+        node.measure().then(
+          (box): [string, RectBox] | null =>
+            box
+              ? [
+                  key,
+                  {
+                    left: box.pagePosition.x,
+                    top: box.pagePosition.y,
+                    width: box.bounds.size.width,
+                    height: box.bounds.size.height,
+                  },
+                ]
+              : null,
+          () => null,
+        ),
+      ),
+    );
+    const targetPromise = Promise.all(
       entries.map((entry) =>
-        entry.node
-          .measure()
-          .then((box): DropTargetBox<TargetData> | null =>
+        entry.node.measure().then(
+          (box) =>
             box
               ? {
-                  id: entry.id,
-                  label: entry.label,
-                  data: entry.data,
-                  priority: entry.priority,
+                  entry,
                   rect: {
                     left: box.pagePosition.x,
                     top: box.pagePosition.y,
@@ -116,45 +136,84 @@ export function createDropSession<Item, TargetData>(options: DropSessionOptions<
                   },
                 }
               : null,
-          )
-          .catch(() => null),
+          () => null,
+        ),
       ),
-    ).then((boxes) => boxes.filter((b): b is DropTargetBox<TargetData> => b !== null));
+    );
+    return Promise.all([clipPromise, targetPromise]).then(([measuredClips, measuredTargets]) => {
+      const clips = new Map<string, RectBox>();
+      for (const pair of measuredClips) {
+        if (pair) clips.set(pair[0], pair[1]);
+      }
+      const boxes: DropTargetBox<TargetData>[] = [];
+      for (const item of measuredTargets) {
+        if (!item) continue;
+        let rect: RectBox | null = item.rect;
+        if (item.entry.clip) {
+          const clipRect = clips.get(item.entry.clip);
+          if (clipRect) {
+            rect = intersectRect(rect, clipRect);
+          } else if (clipNodes.has(item.entry.clip)) {
+            rect = null;
+          }
+        }
+        if (!rect) continue;
+        boxes.push({
+          id: item.entry.id,
+          label: item.entry.label,
+          data: item.entry.data,
+          priority: item.entry.priority,
+          rect,
+        });
+      }
+      return boxes;
+    });
   };
 
   const core = createDropCore<Item, TargetData>({
     canDrop: options.canDrop,
     slop: options.slop,
-    onChange(next) {
+    onChange: (next) => {
       state.set(next);
-      const nextTarget = next?.target ?? null;
-      if (!next || !nextTarget || !options.onHoverDwell) {
+      const target = next?.target ?? null;
+      if (!target || !options.onHoverDwell) {
         clearDwell();
         return;
       }
-      if (dwellTargetId !== nextTarget.id) {
-        clearDwell();
-        dwellTargetId = nextTarget.id;
-        dwellTimer = setTimeout(() => {
-          dwellTimer = null;
-          if (!core.isActive()) return;
-          const expanded = options.onHoverDwell?.(nextTarget);
-          if (expanded) {
-            setTimeout(() => {
-              if (core.isActive()) core.refreshTargets(measureAllTargets());
-            }, 40);
-          }
-        }, options.dwellMs ?? 550);
-      }
+      if (target.id === dwellTargetId) return;
+      clearDwell();
+      dwellTargetId = target.id;
+      dwellTimer = setTimeout(() => {
+        dwellTimer = null;
+        if (!core.isActive()) return;
+        const expanded = options.onHoverDwell?.(target);
+        if (expanded) invalidate();
+      }, options.dwellMs ?? 550);
     },
-    onDrop(item, target) {
+    onDrop: (item, target) => {
       clearDwell();
       icon.set(undefined);
       options.onDrop(item, target);
     },
   });
 
+  const invalidate = () => {
+    invalidateScheduled = false;
+    if (!core.isActive()) return;
+    core.invalidate(measureAllTargets());
+  };
+
+  const scheduleInvalidate = () => {
+    if (!core.isActive() || invalidateScheduled) return;
+    invalidateScheduled = true;
+    queueMicrotask(() => {
+      if (!invalidateScheduled) return;
+      invalidate();
+    });
+  };
+
   const cancel = () => {
+    invalidateScheduled = false;
     clearDwell();
     icon.set(undefined);
     core.cancel();
@@ -168,21 +227,46 @@ export function createDropSession<Item, TargetData>(options: DropSessionOptions<
 
   cleanup(cancel);
 
+  // NSH ref callbacks run on mount only, never with null on unmount.
+  // Register per-owner cleanup so removed rows do not linger in the hit map.
   const registerTarget =
-    (id: string, data: TargetData, opts?: { label?: string; priority?: number }) =>
+    (id: string, data: TargetData, meta?: { label?: string; priority?: number; clip?: string }) =>
     (node: ViewRef | null) => {
       if (node) {
         targets.set(id, {
           id,
           data,
-          label: opts?.label,
-          priority: opts?.priority,
+          label: meta?.label,
+          priority: meta?.priority,
+          clip: meta?.clip,
           node,
         });
-      } else {
-        targets.delete(id);
+        scheduleInvalidate();
+        cleanup(() => {
+          if (targets.get(id)?.node === node) {
+            targets.delete(id);
+            scheduleInvalidate();
+          }
+        });
+      } else if (targets.delete(id)) {
+        scheduleInvalidate();
       }
     };
+
+  const registerClip = (key: string) => (node: ViewRef | null) => {
+    if (node) {
+      clipNodes.set(key, node);
+      scheduleInvalidate();
+      cleanup(() => {
+        if (clipNodes.get(key) === node) {
+          clipNodes.delete(key);
+          scheduleInvalidate();
+        }
+      });
+    } else if (clipNodes.delete(key)) {
+      scheduleInvalidate();
+    }
+  };
 
   const draggableProps = (
     getItem: () => Item,
@@ -207,6 +291,7 @@ export function createDropSession<Item, TargetData>(options: DropSessionOptions<
       core.move({ pageX: event.pageX, pageY: event.pageY });
     },
     onResponderRelease: (event: GestureResponderEvent) => {
+      if (invalidateScheduled) invalidate();
       core.release({ pageX: event.pageX, pageY: event.pageY });
     },
     onResponderTerminate: cancel,
@@ -218,14 +303,15 @@ export function createDropSession<Item, TargetData>(options: DropSessionOptions<
     isDragging: () => state() !== null,
     hoveredTargetId: () => state()?.target?.id ?? null,
     registerTarget,
+    registerClip,
+    invalidate,
     draggableProps,
-    refreshTargets: () => core.refreshTargets(measureAllTargets()),
     cancel,
   };
 }
 
 export interface ReorderSessionOptions<Id extends string> {
-  axis: ReorderAxis;
+  readonly axis: ReorderAxis;
   getOrder(): readonly Id[];
   onCommit(id: Id, targetIndex: number): void;
   alongMargin?: number;
@@ -233,42 +319,45 @@ export interface ReorderSessionOptions<Id extends string> {
 }
 
 /**
- * Reusable 1D drag-to-reorder session (e.g. Stage tabs, Composer toolbar widgets,
- * pinned sidebar rows).
+ * Reactive drag-to-reorder session for horizontal or vertical item strips
+ * (e.g. Stage tabs, Composer toolbar settings).
  */
 export function createReorderSession<Id extends string>(options: ReorderSessionOptions<Id>) {
   const state = signal<ReorderDragState<Id> | null>(null);
   const icon = signal<IconName | undefined>(undefined);
   const slotRefs = new Map<Id, ViewRef>();
   let trackRef: ViewRef | null = null;
+  let invalidateScheduled = false;
 
   const measureTrack = (order: readonly Id[]): Promise<MeasuredReorderTrack | null> => {
     const track = trackRef;
     if (!track) return Promise.resolve(null);
     return Promise.all([
       track.measure().catch(() => null),
-      ...order.map(
-        (id) =>
-          slotRefs
-            .get(id)
-            ?.measure()
-            .catch(() => null) ?? Promise.resolve(null),
-      ),
+      ...order.map((id) => {
+        const node = slotRefs.get(id);
+        return node
+          ? node.measure().then(
+              (box): ReorderSlotBox | null =>
+                box
+                  ? {
+                      id,
+                      start:
+                        options.axis === 'horizontal' ? box.pagePosition.x : box.pagePosition.y,
+                      size:
+                        options.axis === 'horizontal'
+                          ? box.bounds.size.width
+                          : box.bounds.size.height,
+                    }
+                  : null,
+              () => null,
+            )
+          : Promise.resolve(null);
+      }),
     ]).then(([trackBox, ...slotBoxes]) => {
       if (!trackBox) return null;
-      const slots: ReorderSlotBox[] = [];
-      for (let i = 0; i < order.length; i += 1) {
-        const box = slotBoxes[i];
-        const start =
-          options.axis === 'horizontal'
-            ? (box?.pagePosition.x ?? trackBox.pagePosition.x)
-            : (box?.pagePosition.y ?? trackBox.pagePosition.y);
-        const size =
-          options.axis === 'horizontal'
-            ? (box?.bounds.size.width ?? 0)
-            : (box?.bounds.size.height ?? 0);
-        slots.push({ id: order[i]!, start, size });
-      }
+      const slots = slotBoxes.filter((slot): slot is ReorderSlotBox => slot !== null);
+      if (!slots.length) return null;
       return {
         axis: options.axis,
         rect: {
@@ -292,7 +381,23 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
     },
   });
 
+  const invalidate = () => {
+    invalidateScheduled = false;
+    if (!core.isActive()) return;
+    core.invalidate(measureTrack(options.getOrder()));
+  };
+
+  const scheduleInvalidate = () => {
+    if (!core.isActive() || invalidateScheduled) return;
+    invalidateScheduled = true;
+    queueMicrotask(() => {
+      if (!invalidateScheduled) return;
+      invalidate();
+    });
+  };
+
   const cancel = () => {
+    invalidateScheduled = false;
     icon.set(undefined);
     core.cancel();
   };
@@ -306,8 +411,31 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
   cleanup(cancel);
 
   const registerSlot = (id: Id) => (node: ViewRef | null) => {
-    if (node) slotRefs.set(id, node);
-    else slotRefs.delete(id);
+    if (node) {
+      slotRefs.set(id, node);
+      scheduleInvalidate();
+      cleanup(() => {
+        if (slotRefs.get(id) === node) {
+          slotRefs.delete(id);
+          scheduleInvalidate();
+        }
+      });
+    } else if (slotRefs.delete(id)) {
+      scheduleInvalidate();
+    }
+  };
+
+  const setTrackRef = (node: ViewRef | null) => {
+    trackRef = node;
+    if (node) {
+      scheduleInvalidate();
+      cleanup(() => {
+        if (trackRef === node) {
+          trackRef = null;
+          scheduleInvalidate();
+        }
+      });
+    }
   };
 
   const draggableProps = (
@@ -338,6 +466,7 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
       core.move({ pageX: event.pageX, pageY: event.pageY });
     },
     onResponderRelease: (event: GestureResponderEvent) => {
+      if (invalidateScheduled) invalidate();
       core.release({ pageX: event.pageX, pageY: event.pageY });
     },
     onResponderTerminate: cancel,
@@ -347,17 +476,17 @@ export function createReorderSession<Id extends string>(options: ReorderSessionO
     state: () => state(),
     icon: () => icon(),
     isDragging: () => state() !== null,
-    setTrackRef: (node: ViewRef | null) => {
-      trackRef = node;
-    },
+    setTrackRef,
     registerSlot,
+    invalidate,
     draggableProps,
     cancel,
   };
 }
 
 /**
- * Floating pointer-following drag ghost rendered in an unclipped non-interactive Overlay.
+ * Floating pointer-following drag ghost rendered in an anchored non-interactive
+ * Overlay so it stays above open Popovers on desktop backends.
  */
 export function DragGhostOverlay(props: {
   active(): {
@@ -368,33 +497,29 @@ export function DragGhostOverlay(props: {
   } | null;
 }) {
   const ghost = () => props.active();
-  const position = () => {
-    const g = ghost();
-    if (!g) return { left: 0, top: 0 };
-    const win = windowSize();
-    const maxW = 240;
-    const left = Math.max(8, Math.min(win.width - maxW - 8, Math.round(g.point.pageX + 12)));
-    const top = Math.max(8, Math.min(win.height - 44, Math.round(g.point.pageY - 14)));
-    return { left, top };
-  };
 
   return (
     <If when={ghost() !== null}>
       <Overlay
+        anchor={{
+          origin: {
+            x: Math.round(ghost()!.point.pageX + 12),
+            y: Math.round(ghost()!.point.pageY - 12),
+          },
+          size: { width: 1, height: 1 },
+        }}
+        placement="bottom"
+        align="start"
+        offset={0}
+        margin={8}
         focusable={false}
-        style={[
-          { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 },
-          { pointerEvents: 'none' },
-        ]}
+        style={{ pointerEvents: 'none' }}
       >
         <View
           accessibilityElementsHidden
           style={[
             {
               ...floatingStyle(),
-              position: 'absolute',
-              left: position().left,
-              top: position().top,
               maxWidth: 240,
               paddingHorizontal: 10,
               paddingVertical: 6,

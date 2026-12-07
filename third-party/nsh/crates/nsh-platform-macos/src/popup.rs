@@ -684,10 +684,6 @@ fn pressed(window: Option<&NSWindow>, e: &NSEvent) {
     }
 }
 
-pub(crate) fn deactivated() {
-    press_beyond_all();
-}
-
 pub(crate) fn resign_key_unfocused() {
     let open: Vec<Rc<Popup>> = OPEN.with_borrow(|o| o.clone());
     if open.is_empty() {
@@ -761,6 +757,7 @@ define_class!(
             // SAFETY: NSWindow's own transition.
             let () = unsafe { msg_send![super(self), resignKeyWindow] };
             key_changed(self);
+            dispatch2::DispatchQueue::main().exec_async(resign_key_unfocused);
         }
     }
 );

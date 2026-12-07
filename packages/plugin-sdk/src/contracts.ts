@@ -96140,6 +96140,61 @@ export const contracts: {
           },
           resources: {},
         },
+        moveFolder: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: {
+                type: 'string',
+              },
+              targetPath: {
+                type: 'string',
+              },
+            },
+            required: ['path', 'targetPath'],
+            title: 'NotesMoveFolderInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: {
+                type: 'string',
+              },
+              movedNotes: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/NotesMovedNoteRef',
+                },
+              },
+            },
+            required: ['path', 'movedNotes'],
+            title: 'NotesMoveFolderOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NotesMovedNoteRef: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  fromId: {
+                    type: 'string',
+                  },
+                  toId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                },
+                required: ['fromId', 'toId', 'revision'],
+              },
+            },
+          },
+          resources: {},
+        },
         moveNote: {
           mode: 'mutation',
           input: {

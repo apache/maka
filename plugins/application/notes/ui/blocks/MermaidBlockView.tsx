@@ -41,10 +41,12 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
   return function MermaidBlockView(props: RichNodeViewProps) {
     const editing = signal(false);
     const draft = signal('');
+    let cancelled = false;
     const source = () =>
       typeof props.node.attrs.source === 'string' ? props.node.attrs.source : '';
 
     const openEditor = () => {
+      cancelled = false;
       draft.set(source());
       editing.set(true);
     };
@@ -100,7 +102,7 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
               </Button>
             </If>
             <Button
-              focusable={false}
+              focusable={editing() ? false : undefined}
               accessibilityLabel={editing() ? tr('Apply diagram') : tr('Edit Mermaid source')}
               onPress={() => (editing() ? commit() : openEditor())}
               style={{
@@ -132,13 +134,19 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
               multiline
               autoFocus
               value={draft()}
-              onChange={({ value }) => {
-                draft.set(value);
-                props.updateAttributes({ source: value });
+              onChange={({ value }) => draft.set(value)}
+              onBlur={() => {
+                if (cancelled) {
+                  cancelled = false;
+                  return;
+                }
+                commit();
               }}
-              onBlur={commit}
-              onKeyDown={({ key }) => {
-                if (key === 'Escape') editing.set(false);
+              onKeyPress={({ key }) => {
+                if (key === 'Escape') {
+                  cancelled = true;
+                  editing.set(false);
+                }
               }}
               placeholder="flowchart LR&#10;  A[Start] --> B[End]"
               style={{
