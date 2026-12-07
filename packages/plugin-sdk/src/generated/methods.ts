@@ -7381,6 +7381,17 @@ export interface ServiceMethods {
         unreferencedCount: number;
       };
     };
+    moveFolder: {
+      mode: 'mutation';
+      input: {
+        path: string;
+        targetPath: string;
+      };
+      output: {
+        path: string;
+        movedNotes: NotesMoveFolderOutput_NotesMovedNoteRef[];
+      };
+    };
     moveNote: {
       mode: 'mutation';
       input: {
@@ -7489,6 +7500,12 @@ export interface ServiceMethods {
             fromId: string;
             toId: string;
             revision: string;
+          }
+        | {
+            kind: 'folder_moved';
+            fromPath: string;
+            toPath: string;
+            movedNotes: NotesWatchOutput_NotesMovedNoteRef[];
           };
     };
     write: {
@@ -9813,6 +9830,7 @@ export interface ToolProviderListToolsOutput_AgentToolProviderTool {
   description: string;
   inputSchema: unknown;
   nestable?: boolean;
+  presentation?: string | null;
 }
 export interface SettingsAssistantPreferencesOutput_MessagePredictionSettings {
   enabled: boolean;
@@ -10408,6 +10426,11 @@ export interface NotesListAssetsOutput_NotesAssetRef {
   id: string;
   title: string;
 }
+export interface NotesMoveFolderOutput_NotesMovedNoteRef {
+  fromId: string;
+  toId: string;
+  revision: string;
+}
 export interface NotesMoveNoteOutput_NoteDocument {
   id: string;
   title: string;
@@ -10445,6 +10468,11 @@ export interface NotesResolveAssetOutput_NotesResolvedAsset {
   mimeType: string;
   byteLength: number;
   playbackUrl: string;
+}
+export interface NotesWatchOutput_NotesMovedNoteRef {
+  fromId: string;
+  toId: string;
+  revision: string;
 }
 export interface NotesWriteOutput_NoteDocument {
   id: string;

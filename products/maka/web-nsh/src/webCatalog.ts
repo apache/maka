@@ -22,6 +22,7 @@ import * as conversationsUi from '../../../../plugins/agent/conversations/ui/ind
 import * as composerUi from '../../../../plugins/agent/composer/ui/index';
 import * as workspaceFilesUi from '../../../../plugins/workspace/workspace-files/ui/index';
 import * as notesUi from '../../../../plugins/application/notes/ui/index';
+import { localizedTitle } from '../../../../plugins/shared/manifest-i18n';
 import * as settingsUi from '../../../../plugins/settings/settings/ui';
 import { webHostRuntime } from './webHost';
 
@@ -296,6 +297,7 @@ export function buildWebUiCatalog() {
         package: { id: 'maka.notes', revision: 'sha256-web-notes' },
         presentation: {
           displayName: 'Notes',
+          icon: 'note',
           description:
             'Agent-native live documents with rich media, interactive blocks, and workspace Markdown unification.',
         },
@@ -328,9 +330,24 @@ export function buildWebUiCatalog() {
             kind: 'view',
             contract: 'maka.storage.plugin',
           },
-          'note-list': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/list' },
-          'note-read': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/read' },
-          'note-write': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/write' },
+          'note-list': {
+            kind: 'tool_renderer',
+            presentation: 'maka.notes.Notes@1/list',
+            title: localizedTitle('List notes'),
+            icon: 'note',
+          },
+          'note-read': {
+            kind: 'tool_renderer',
+            presentation: 'maka.notes.Notes@1/read',
+            title: localizedTitle('Read note'),
+            icon: 'note',
+          },
+          'note-write': {
+            kind: 'tool_renderer',
+            presentation: 'maka.notes.Notes@1/write',
+            title: localizedTitle('Write note'),
+            icon: 'note',
+          },
         },
       },
       {
@@ -367,8 +384,7 @@ export function buildWebUiCatalog() {
           storage: { kind: 'settings', title: text('Storage') },
           'system-permissions': { kind: 'settings', title: text('System permissions') },
           'remote-access': { kind: 'settings', title: text('Remote Access') },
-          plugins: { kind: 'settings', title: text('Installed plugins') },
-          marketplace: { kind: 'settings', title: text('Plugin marketplace') },
+          plugins: { kind: 'settings', title: text('Plugins') },
           appearanceTextSize: { kind: 'command', title: text('Change text size') },
           uiScaleReset: {
             kind: 'command',

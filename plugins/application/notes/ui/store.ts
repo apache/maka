@@ -189,6 +189,17 @@ export function createPersonalNotesStore(host: Host) {
             } else {
               contentCache.delete(event.toId);
             }
+          } else if (event.kind === 'folder_moved') {
+            for (const moved of event.movedNotes) {
+              activeVault.migratePersonalId(moved.fromId, moved.toId);
+              const prev = contentCache.get(moved.fromId);
+              contentCache.delete(moved.fromId);
+              if (prev && prev.revision === moved.revision) {
+                contentCache.set(moved.toId, prev);
+              } else {
+                contentCache.delete(moved.toId);
+              }
+            }
           } else if (event.kind === 'changed') {
             const cached = contentCache.get(event.id);
             if (cached && cached.revision !== event.revision) {
@@ -284,6 +295,22 @@ export function createPersonalNotesStore(host: Host) {
       return true;
     }
     return false;
+  };
+
+  const moveFolder = async (
+    path: string,
+    targetPath: string,
+  ): Promise<ServiceMethods['notes']['moveFolder']['output']> => {
+    const attempt = await host.settingsMutation('notes', 'moveFolder', { path, targetPath });
+    const out = unwrapMutationReply<ServiceMethods['notes']['moveFolder']['output']>(attempt);
+    if (!out?.path) throw new Error('Unable to move note folder on Host.');
+    for (const item of out.movedNotes) {
+      const cached = contentCache.get(item.fromId);
+      contentCache.delete(item.fromId);
+      if (cached) contentCache.set(item.toId, cached);
+    }
+    await refresh();
+    return out;
   };
 
   const moveNote = async (id: string, targetId: string): Promise<PersonalNote> => {
@@ -637,6 +664,7 @@ export function createPersonalNotesStore(host: Host) {
     createNote,
     createFolder,
     deleteFolder,
+    moveFolder,
     moveNote,
     editNote,
     deleteNote,

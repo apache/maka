@@ -168,7 +168,12 @@ function CatalogModelPicker(props: {
   };
   void search('');
   return (
-    <ModalDialog size="form" height={windowSize().height * 0.75} onCancel={props.close}>
+    <ModalDialog
+      size="form"
+      height={windowSize().height * 0.75}
+      dismissOnBackdrop
+      onCancel={props.close}
+    >
       <DialogHeader title={tr('Associate catalog model')} />
       <Input
         accessibilityLabel={tr('Search catalog models')}

@@ -23,8 +23,10 @@ import { displayText } from '../locale';
 export type Contribution = UiContributionRef;
 
 export const contributionTitle = (item: Contribution) =>
-  item.declaration.kind === 'tool_renderer' ||
-  item.declaration.kind === 'root' ||
-  item.declaration.kind === 'view'
-    ? item.instance.path.join(' / ')
-    : displayText(item.declaration.title);
+  item.declaration.kind === 'tool_renderer'
+    ? item.declaration.title
+      ? displayText(item.declaration.title)
+      : item.instance.path.join(' / ')
+    : item.declaration.kind === 'root' || item.declaration.kind === 'view'
+      ? item.instance.path.join(' / ')
+      : displayText(item.declaration.title);

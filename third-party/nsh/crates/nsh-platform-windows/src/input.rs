@@ -2107,6 +2107,7 @@ fn down(
         })
         .flatten();
     if let Some(view) = thumb {
+        surface.control(|c| c.press_on_native(hit.view.id(), point(Points(x), Points(y))));
         let input = &surface.input;
         if input.pointers.borrow().is_empty() {
             input.js_block.set(false);

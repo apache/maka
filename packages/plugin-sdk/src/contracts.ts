@@ -72008,6 +72008,9 @@ export const contracts: {
                     type: 'boolean',
                     default: true,
                   },
+                  presentation: {
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['name', 'description', 'inputSchema'],
@@ -90421,6 +90424,9 @@ export const contracts: {
                   description: {
                     type: 'string',
                   },
+                  icon: {
+                    type: ['string', 'null'],
+                  },
                   localizations: {
                     type: 'object',
                     additionalProperties: {
@@ -92094,6 +92100,9 @@ export const contracts: {
                   },
                   description: {
                     type: 'string',
+                  },
+                  icon: {
+                    type: ['string', 'null'],
                   },
                   localizations: {
                     type: 'object',
@@ -93829,6 +93838,9 @@ export const contracts: {
                   description: {
                     type: 'string',
                   },
+                  icon: {
+                    type: ['string', 'null'],
+                  },
                   localizations: {
                     type: 'object',
                     additionalProperties: {
@@ -93983,6 +93995,19 @@ export const contracts: {
                       },
                       presentation: {
                         type: 'string',
+                      },
+                      title: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/UiText',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                      icon: {
+                        type: ['string', 'null'],
                       },
                     },
                     additionalProperties: false,
@@ -96140,6 +96165,61 @@ export const contracts: {
           },
           resources: {},
         },
+        moveFolder: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: {
+                type: 'string',
+              },
+              targetPath: {
+                type: 'string',
+              },
+            },
+            required: ['path', 'targetPath'],
+            title: 'NotesMoveFolderInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: {
+                type: 'string',
+              },
+              movedNotes: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/NotesMovedNoteRef',
+                },
+              },
+            },
+            required: ['path', 'movedNotes'],
+            title: 'NotesMoveFolderOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NotesMovedNoteRef: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  fromId: {
+                    type: 'string',
+                  },
+                  toId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                },
+                required: ['fromId', 'toId', 'revision'],
+              },
+            },
+          },
+          resources: {},
+        },
         moveNote: {
           mode: 'mutation',
           input: {
@@ -96655,9 +96735,50 @@ export const contracts: {
                 },
                 required: ['kind', 'fromId', 'toId', 'revision'],
               },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'folder_moved',
+                  },
+                  fromPath: {
+                    type: 'string',
+                  },
+                  toPath: {
+                    type: 'string',
+                  },
+                  movedNotes: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/NotesMovedNoteRef',
+                    },
+                  },
+                },
+                required: ['kind', 'fromPath', 'toPath', 'movedNotes'],
+              },
             ],
             title: 'NotesWatchEvent',
             $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NotesMovedNoteRef: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  fromId: {
+                    type: 'string',
+                  },
+                  toId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                },
+                required: ['fromId', 'toId', 'revision'],
+              },
+            },
           },
           resources: {},
         },
