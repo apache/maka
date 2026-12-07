@@ -39,6 +39,10 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 reqwest = { workspace = true, features = ["system-proxy"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security"] }
 
 [dev-dependencies]
 flate2 = "1"
