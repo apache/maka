@@ -320,11 +320,13 @@ impl Contract {
                         provided.get(name).is_some_and(|prov| {
                             req.mode == prov.mode
                                 && req.resources == prov.resources
-                                && schema_subsumes(&prov.input, &req.input)
-                                && schema_subsumes(&req.output, &prov.output)
+                                && (prov.input == req.input
+                                    || schema_subsumes(&prov.input, &req.input))
+                                && (req.output == prov.output
+                                    || schema_subsumes(&req.output, &prov.output))
                                 && match (&req.progress, &prov.progress) {
                                     (None, None) => true,
-                                    (Some(r), Some(p)) => schema_subsumes(r, p),
+                                    (Some(r), Some(p)) => r == p || schema_subsumes(r, p),
                                     _ => false,
                                 }
                         })
@@ -990,15 +992,33 @@ mod tests {
         assert!(make(1, closed.clone(), closed.clone()).accepts(&extra));
         assert!(!extra.accepts(&make(1, closed.clone(), closed.clone())));
 
-        let empty_service = Contract {
-            name: "example.Service".into(),
-            version: 1,
-            transport: Transport::Remote,
-            interface: Interface::Service {
-                methods: BTreeMap::new(),
-            },
-        };
-        assert!(!empty_service.accepts(&make(1, closed.clone(), closed)));
+        let mut empty_service = make(1, closed.clone(), closed.clone());
+        if let Interface::Service { methods } = &mut empty_service.interface {
+            methods.clear();
+        }
+        assert!(!empty_service.accepts(&make(1, closed.clone(), closed.clone())));
         assert!(empty_service.accepts(&empty_service));
+
+        // Identical root schemas containing $id must still match under strict method subsets.
+        let with_id = json!({
+            "$id": "https://example.invalid/schemas/input.json",
+            "type": "object",
+            "additionalProperties": false
+        });
+        let subset_with_id = make(1, with_id.clone(), closed.clone());
+        let mut superset_with_id = make(1, with_id, closed.clone());
+        if let Interface::Service { methods } = &mut superset_with_id.interface {
+            methods.insert(
+                "extra".into(),
+                Method {
+                    mode: MethodMode::Query,
+                    progress: None,
+                    input: closed.clone().into(),
+                    output: closed.into(),
+                    resources: BTreeMap::new(),
+                },
+            );
+        }
+        assert!(subset_with_id.accepts(&superset_with_id));
     }
 }

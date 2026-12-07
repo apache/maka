@@ -187,18 +187,28 @@ pub(super) fn refresh_from_plan(
     plan: &Plan,
 ) -> Result<Vec<String>, HostError> {
     refresh_methods(selection, |name, endpoint| {
-        let bindings = plan
-            .instances()
-            .get(&endpoint.consumer)
-            .and_then(|consumer| consumer.bindings.get(&endpoint.import))
-            .filter(|bindings| bindings.len() == 1)
+        let consumer = plan.instances().get(&endpoint.consumer).ok_or_else(|| {
+            format!(
+                "public Host endpoint {name:?} requires one service binding for consumer {:?}, import {:?}",
+                endpoint.consumer, endpoint.import
+            )
+        })?;
+        let has_single_binding = consumer
+            .bindings
+            .get(&endpoint.import)
+            .is_some_and(|bindings| bindings.len() == 1);
+        let import = consumer
+            .entry
+            .as_ref()
+            .and_then(|entry| entry.imports().get(&endpoint.import))
+            .filter(|_| has_single_binding)
             .ok_or_else(|| {
                 format!(
                     "public Host endpoint {name:?} requires one service binding for consumer {:?}, import {:?}",
                     endpoint.consumer, endpoint.import
                 )
             })?;
-        Ok(&bindings[0].declaration.contract)
+        Ok(&import.contract)
     })
 }
 

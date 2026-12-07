@@ -641,8 +641,8 @@ enum Resolving {
 
 #[derive(Clone, Default)]
 struct Resolved {
-    bindings: Vec<Binding>,
-    disabled: Vec<(Provider, Option<crate::contract::Contract>)>,
+    bindings: Vec<(Binding, Arc<crate::contract::Contract>)>,
+    disabled: Vec<(Provider, Option<Arc<crate::contract::Contract>>)>,
 }
 
 struct Resolver<'a> {
@@ -693,7 +693,7 @@ impl Resolver<'_> {
                     if pending.instance.disabled {
                         let contract = match export {
                             PendingExport::Actual(declaration) => {
-                                Some(declaration.contract.clone())
+                                Some(Arc::new(declaration.contract.clone()))
                             }
                             PendingExport::Forward(_) => None,
                         };
@@ -748,7 +748,7 @@ impl Resolver<'_> {
                     let total = bindings.len() + disabled.len();
                     let unique: BTreeSet<_> = bindings
                         .iter()
-                        .map(|binding| &binding.provider)
+                        .map(|(binding, _)| &binding.provider)
                         .chain(disabled.iter().map(|(provider, _)| provider))
                         .collect();
                     if unique.len() != total {
@@ -757,16 +757,16 @@ impl Resolver<'_> {
                         )));
                     }
                     let import = &pending.imports[name];
-                    for binding in &bindings {
-                        if !import.contract.accepts(&binding.declaration.contract) {
+                    for (_, effective) in &bindings {
+                        if !import.contract.accepts(effective) {
                             return Err(Error::Contract(format!(
                                 "import {name} does not accept its bound export"
                             )));
                         }
                     }
-                    for (_, contract) in &disabled {
-                        if let Some(contract) = contract
-                            && !import.contract.accepts(contract)
+                    for (_, effective) in &disabled {
+                        if let Some(effective) = effective
+                            && !import.contract.accepts(effective)
                         {
                             return Err(Error::Contract(format!(
                                 "import {name} does not accept its bound export"
@@ -775,7 +775,7 @@ impl Resolver<'_> {
                     }
                     let guaranteed = bindings
                         .iter()
-                        .filter(|binding| {
+                        .filter(|(binding, _)| {
                             binding.declaration.availability == Availability::Required
                         })
                         .count();
@@ -789,15 +789,27 @@ impl Resolver<'_> {
                             "import cardinality is not satisfied: {name}"
                         )));
                     }
+                    // Narrow the forwarded contract surface to this import's own declaration
+                    // so downstream Target::Import / Forward edges cannot re-widen beyond it.
+                    let narrowed = Arc::new(import.contract.clone());
+                    for (_, effective) in &mut bindings {
+                        *effective = narrowed.clone();
+                    }
+                    for (_, effective) in &mut disabled {
+                        *effective = Some(narrowed.clone());
+                    }
                 }
                 Resolving::Export(_, _) => match &pending.exports[name] {
-                    PendingExport::Actual(declaration) => bindings.push(Binding {
-                        provider: Provider::Local {
-                            instance: instance.clone(),
-                            export: name.clone(),
+                    PendingExport::Actual(declaration) => bindings.push((
+                        Binding {
+                            provider: Provider::Local {
+                                instance: instance.clone(),
+                                export: name.clone(),
+                            },
+                            declaration: declaration.clone(),
                         },
-                        declaration: declaration.clone(),
-                    }),
+                        Arc::new(declaration.contract.clone()),
+                    )),
                     PendingExport::Forward(_) => {
                         if !disabled.is_empty() {
                             return Err(Error::Composition(
@@ -815,7 +827,11 @@ impl Resolver<'_> {
             active.remove(&key);
             resolved.insert(key, Resolved { bindings, disabled });
         }
-        Ok(resolved[&root].bindings.clone())
+        Ok(resolved[&root]
+            .bindings
+            .iter()
+            .map(|(binding, _)| binding.clone())
+            .collect())
     }
 
     fn target_key(
@@ -876,10 +892,13 @@ impl Resolver<'_> {
             ));
         }
         Ok(Resolved {
-            bindings: vec![Binding {
-                provider: Provider::Remote { capability },
-                declaration: declaration.clone(),
-            }],
+            bindings: vec![(
+                Binding {
+                    provider: Provider::Remote { capability },
+                    declaration: declaration.clone(),
+                },
+                Arc::new(declaration.contract.clone()),
+            )],
             disabled: Vec::new(),
         })
     }

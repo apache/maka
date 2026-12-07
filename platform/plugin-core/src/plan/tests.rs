@@ -454,6 +454,154 @@ fn structural_imports_forward_exact_capabilities_and_detect_dependency_cycles() 
 }
 
 #[test]
+fn structural_forwarding_preserves_narrowed_import_surface_and_rejects_widening() {
+    use crate::contract::{Method, MethodMode};
+
+    let query = || Method {
+        mode: MethodMode::Query,
+        input: json!({ "type": "object" }).into(),
+        output: json!({ "type": "object" }).into(),
+        progress: None,
+        resources: BTreeMap::new(),
+    };
+    let make_contract = |methods: &[&str]| Contract {
+        name: "example.Narrowable".into(),
+        version: 1,
+        transport: Transport::Remote,
+        interface: Interface::Service {
+            methods: methods.iter().map(|m| ((*m).into(), query())).collect(),
+        },
+    };
+    let full = make_contract(&["read", "write"]);
+    let narrow = make_contract(&["read"]);
+
+    let (mut input, mut packages) = fixture();
+
+    let mut provider_entry = entry();
+    provider_entry.exports.insert(
+        "Svc".into(),
+        Export {
+            contract: full.clone(),
+            availability: Availability::Required,
+        },
+    );
+    packages
+        .insert(
+            package("provider.full", 1),
+            Declaration {
+                host: Some(provider_entry),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        )
+        .unwrap();
+
+    let make_child_pkg = |import_contract: Contract| {
+        let mut child = entry();
+        child.imports.insert(
+            "svc".into(),
+            Import {
+                contract: import_contract,
+                cardinality: Cardinality::One,
+            },
+        );
+        Declaration {
+            host: Some(child),
+            hosts: BTreeMap::new(),
+            ui: None,
+            composition: None,
+        }
+    };
+    packages
+        .insert(package("child.narrow", 1), make_child_pkg(narrow.clone()))
+        .unwrap();
+    packages
+        .insert(package("child.wide", 1), make_child_pkg(full))
+        .unwrap();
+
+    let make_wrapper = |child_pkg: PackageRef| {
+        let mut wrapper = template("wrapper");
+        wrapper.imports.insert(
+            "svc".into(),
+            Import {
+                contract: narrow.clone(),
+                cardinality: Cardinality::One,
+            },
+        );
+        wrapper
+            .exports
+            .insert("Forwarded".into(), Target::Import { name: "svc".into() });
+        let child = wrapper.children.get_mut("content").unwrap();
+        child.package = child_pkg.into();
+        child
+            .bindings
+            .insert("svc".into(), vec![Target::Import { name: "svc".into() }]);
+        Declaration {
+            host: None,
+            hosts: BTreeMap::new(),
+            ui: None,
+            composition: Some(wrapper),
+        }
+    };
+    packages
+        .insert(
+            package("wrapper.narrow", 1),
+            make_wrapper(package("child.narrow", 1)),
+        )
+        .unwrap();
+    packages
+        .insert(
+            package("wrapper.widening", 1),
+            make_wrapper(package("child.wide", 1)),
+        )
+        .unwrap();
+
+    let mut provider_node = node(90, package("provider.full", 1), PackageUse::Host);
+    provider_node
+        .configuration
+        .values
+        .insert("title".into(), json!("p"));
+    input.instances.insert("provider".into(), provider_node);
+    input.instances.get_mut("a").unwrap().package = package("wrapper.narrow", 1).into();
+    input
+        .instances
+        .get_mut("a")
+        .unwrap()
+        .bindings
+        .insert("svc".into(), vec![local(&["provider"], "Svc")]);
+
+    // Case 1: Wrapper declares {read}; child also declares {read} -> allowed.
+    assert!(Plan::prepare(&input, &packages, &RemoteExports::new()).is_ok());
+
+    // Case 2: Wrapper declares {read}, child tries to widen to {read, write} -> rejected.
+    input.instances.get_mut("a").unwrap().package = package("wrapper.widening", 1).into();
+    let err = Plan::prepare(&input, &packages, &RemoteExports::new()).unwrap_err();
+    assert!(
+        err.to_string().contains("does not accept its bound export"),
+        "expected widening through Target::Import to be rejected, got: {err}"
+    );
+
+    // Case 3: Wrapper forwards its {read} import as a structural export; external consumer asking
+    // for {read, write} through that forwarded export must also be rejected.
+    input.instances.get_mut("a").unwrap().package = package("wrapper.narrow", 1).into();
+    let mut external = node(91, package("child.wide", 1), PackageUse::Host);
+    external
+        .configuration
+        .values
+        .insert("title".into(), json!("ext"));
+    external
+        .bindings
+        .insert("svc".into(), vec![local(&["a"], "Forwarded")]);
+    input.instances.insert("external".into(), external);
+    let err = Plan::prepare(&input, &packages, &RemoteExports::new()).unwrap_err();
+    assert!(
+        err.to_string().contains("does not accept its bound export"),
+        "expected widening through structural export forward to be rejected, got: {err}"
+    );
+}
+
+#[test]
 fn compositions_select_nested_or_standalone_ui_roots_without_host_execution() {
     use crate::composition::UiTarget;
     use crate::package::{UiContribution, UiEntry, UiText};

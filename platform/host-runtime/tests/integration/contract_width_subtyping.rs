@@ -389,39 +389,6 @@ async fn width_subtyping_enforces_declared_method_subset_across_native_ui_and_en
             registry
         };
 
-        // 1. Granting an undeclared method ("secret") on an active subset import must fail.
-        let overbroad_config = Configuration::PublicHost {
-            endpoints: serde_json::from_value(json!({
-                "svc": {
-                    "consumer": [gateway_key],
-                    "import": "svc",
-                    "grant": { "methods": ["ping", "secret"], "recovery": false }
-                }
-            }))
-            .unwrap(),
-            product_methods: Default::default(),
-        };
-        let overbroad = Host::open_with_options(
-            store.clone(),
-            deployment,
-            make_native(),
-            None,
-            overbroad_config,
-            Options {
-                lifecycle_mode: LifecycleMode::Ephemeral,
-                ..Default::default()
-            },
-        )
-        .await;
-        let Err(overbroad_err) = overbroad else {
-            panic!("expected overbroad endpoint grant to be rejected");
-        };
-        assert!(
-            overbroad_err.contains("invalid Application endpoint grant"),
-            "unexpected overbroad error: {overbroad_err}"
-        );
-
-        // 2. Granting only the declared subset succeeds and enforces boundaries everywhere.
         let configuration = Configuration::PublicHost {
             endpoints: serde_json::from_value(json!({
                 "consumer": {
@@ -436,7 +403,7 @@ async fn width_subtyping_enforces_declared_method_subset_across_native_ui_and_en
                 }
             }))
             .unwrap(),
-            product_methods: Default::default(),
+            product_methods: ["svc".to_string()].into_iter().collect(),
         };
         store
             .select_committed_application_launch(
@@ -451,7 +418,7 @@ async fn width_subtyping_enforces_declared_method_subset_across_native_ui_and_en
             deployment,
             make_native(),
             None,
-            configuration,
+            configuration.clone(),
             Options {
                 lifecycle_mode: LifecycleMode::Ephemeral,
                 ..Default::default()
@@ -507,6 +474,45 @@ async fn width_subtyping_enforces_declared_method_subset_across_native_ui_and_en
         assert!(
             ui_err.contains("not granted") || ui_err.contains("undeclared"),
             "unexpected UI error: {ui_err}"
+        );
+
+        // Provider is confirmed active above; verify Catalogue describes only the declared subset
+        // and that live configure() rejects widening the active Ready binding to "secret".
+        let svc_desc = client.catalogue().describe("svc").unwrap();
+        let Interface::Service {
+            methods: described_methods,
+        } = &svc_desc.contract.interface
+        else {
+            panic!("expected service description for svc");
+        };
+        assert_eq!(
+            described_methods.keys().cloned().collect::<Vec<_>>(),
+            vec!["ping".to_string()]
+        );
+
+        let overbroad_config = Configuration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "consumer": {
+                    "consumer": [gateway_key],
+                    "import": "consumer",
+                    "grant": { "methods": ["probe"], "recovery": false }
+                },
+                "svc": {
+                    "consumer": [gateway_key],
+                    "import": "svc",
+                    "grant": { "methods": ["ping", "secret"], "recovery": false }
+                }
+            }))
+            .unwrap(),
+            product_methods: Default::default(),
+        };
+        let widen_err = client
+            .configure(client.source().clone(), configuration, overbroad_config)
+            .await
+            .unwrap_err();
+        assert!(
+            widen_err.contains("invalid Application endpoint grant"),
+            "unexpected active widen error: {widen_err}"
         );
 
         drop(ui_client);

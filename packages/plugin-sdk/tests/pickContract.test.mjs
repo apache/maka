@@ -39,6 +39,34 @@ test('pickContract narrows a large platform contract to only the selected method
   );
 });
 
+test('pickContract preserves __proto__ when declared as an own method key', () => {
+  const method = {
+    mode: 'query',
+    input: { type: 'object' },
+    output: { type: 'object' },
+    resources: {},
+  };
+  const custom = {
+    name: 'example.Proto',
+    version: 1,
+    transport: 'remote',
+    interface: {
+      kind: 'service',
+      methods: Object.fromEntries([
+        ['__proto__', method],
+        ['ping', method],
+      ]),
+    },
+  };
+  const subset = pickContract(custom, ['__proto__']);
+  assert.equal(Object.hasOwn(subset.interface.methods, '__proto__'), true);
+  assert.deepEqual(Object.keys(subset.interface.methods), ['__proto__']);
+  assert.equal(
+    JSON.stringify(subset.interface.methods),
+    JSON.stringify(Object.fromEntries([['__proto__', method]])),
+  );
+});
+
 test('pickContract rejects empty method lists, unknown names, and prototype keys', () => {
   assert.throws(() => pickContract(contracts.agent, []), /at least one method/);
   assert.throws(() => pickContract(contracts.agent, ['doesNotExist']), /does not declare method/);

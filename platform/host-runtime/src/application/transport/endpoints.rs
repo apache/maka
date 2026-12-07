@@ -22,7 +22,10 @@ use super::Grant;
 use super::{Description, Endpoint};
 use crate::application::Result;
 use crate::application::{CapturedImport, Client};
-use maka_plugin_core::composition::InstanceId;
+use maka_plugin_core::{
+    composition::InstanceId,
+    contract::{Contract, Interface},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -125,7 +128,7 @@ impl Endpoints {
                 Entry::Unavailable(Description {
                     provider,
                     export,
-                    contract,
+                    contract: narrow_contract(&contract, allowed_methods.as_deref()),
                     registration_epoch: None,
                 })
             }
@@ -171,7 +174,10 @@ impl Endpoints {
                         Entry::Ready(endpoint) => Description {
                             provider: endpoint.binding.provider().instance().clone(),
                             export: endpoint.binding.export().into(),
-                            contract: endpoint.binding.contract().clone(),
+                            contract: narrow_contract(
+                                endpoint.binding.contract(),
+                                endpoint.binding.allowed_methods(),
+                            ),
                             registration_epoch: Some(endpoint.binding.registration_epoch()),
                         },
                         Entry::Unavailable(description) => description.clone(),
@@ -179,5 +185,26 @@ impl Endpoints {
                 )
             })
             .collect()
+    }
+}
+
+fn narrow_contract(contract: &Contract, allowed: Option<&BTreeSet<String>>) -> Contract {
+    let Some(allowed) = allowed else {
+        return contract.clone();
+    };
+    let Interface::Service { methods } = &contract.interface else {
+        return contract.clone();
+    };
+    Contract {
+        name: contract.name.clone(),
+        version: contract.version,
+        transport: contract.transport,
+        interface: Interface::Service {
+            methods: methods
+                .iter()
+                .filter(|(name, _)| allowed.contains(*name))
+                .map(|(name, method)| (name.clone(), method.clone()))
+                .collect(),
+        },
     }
 }

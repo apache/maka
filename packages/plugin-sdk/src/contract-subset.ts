@@ -21,50 +21,78 @@ import type { contracts } from './contracts.js';
 import type { ServiceMethods } from './generated/methods.js';
 import type { Contract } from './generated/runtime.js';
 
+export type ServiceInterface = Extract<Contract['interface'], { kind: 'service' }>;
+export type ServiceMethod = Exclude<ServiceInterface['methods'][string], undefined>;
+
 export type ServiceContract = Contract & {
-  interface: Extract<Contract['interface'], { kind: 'service' }>;
+  interface: {
+    kind: 'service';
+    methods: Record<string, ServiceMethod | undefined>;
+  };
 };
 
+type Exact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
 type ContractKeyFor<C extends ServiceContract> = {
-  [K in keyof typeof contracts &
-    keyof ServiceMethods]: (typeof contracts)[K]['name'] extends C['name']
-    ? (typeof contracts)[K]['version'] extends C['version']
+  [K in keyof typeof contracts & keyof ServiceMethods]: Exact<
+    C['name'],
+    (typeof contracts)[K]['name']
+  > extends true
+    ? Exact<C['version'], (typeof contracts)[K]['version']> extends true
       ? K
       : never
     : never;
 }[keyof typeof contracts & keyof ServiceMethods];
 
-export type ContractMethodName<C extends ServiceContract> = [ContractKeyFor<C>] extends [never]
-  ? string
-  : Extract<keyof ServiceMethods[ContractKeyFor<C>], string>;
+export type ContractMethodName<C extends ServiceContract> =
+  string extends keyof C['interface']['methods']
+    ? [ContractKeyFor<C>] extends [never]
+      ? string
+      : Extract<keyof ServiceMethods[ContractKeyFor<C>], string>
+    : Extract<keyof C['interface']['methods'], string>;
+
+export type PickedContract<C extends ServiceContract, M extends string> = Omit<C, 'interface'> & {
+  interface: {
+    kind: 'service';
+    methods: {
+      [K in M]: K extends keyof C['interface']['methods']
+        ? C['interface']['methods'][K]
+        : ServiceMethod;
+    };
+  };
+};
 
 /**
  * Narrow a service contract to the exact methods an entry calls.
  * Host planning accepts any non-empty method subset (width subtyping) and
  * rejects runtime calls outside the declared subset.
  */
-export function pickContract<
-  C extends ServiceContract,
-  M extends ContractMethodName<C> = ContractMethodName<C>,
->(contract: C, methods: readonly [M, ...M[]]): C {
+export function pickContract<C extends ServiceContract, const M extends ContractMethodName<C>>(
+  contract: C,
+  methods: readonly [M, ...M[]],
+): PickedContract<C, M> {
   if (contract.interface.kind !== 'service') {
     throw new Error(`Contract "${contract.name}" is not a service contract.`);
   }
   if (methods.length === 0) {
     throw new Error(`pickContract("${contract.name}") requires at least one method.`);
   }
-  const picked: Record<string, (typeof contract.interface.methods)[string]> = {};
+  const entries: Array<[string, ServiceMethod]> = [];
   for (const name of methods) {
     if (!Object.hasOwn(contract.interface.methods, name)) {
       throw new Error(`Contract "${contract.name}" does not declare method "${name}".`);
     }
-    picked[name] = contract.interface.methods[name];
+    const method = contract.interface.methods[name];
+    if (!method) {
+      throw new Error(`Contract "${contract.name}" does not declare method "${name}".`);
+    }
+    entries.push([name, method]);
   }
   return {
     ...contract,
     interface: {
       kind: 'service',
-      methods: picked,
+      methods: Object.fromEntries(entries),
     },
-  };
+  } as unknown as PickedContract<C, M>;
 }

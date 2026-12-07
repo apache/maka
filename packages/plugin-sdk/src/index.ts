@@ -24,6 +24,7 @@ export { contracts } from './contracts.js';
 export {
   pickContract,
   type ContractMethodName,
+  type PickedContract,
   type ServiceContract,
 } from './contract-subset.js';
 export { configurations } from './configurations.js';

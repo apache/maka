@@ -17,9 +17,53 @@
  * under the License.
  */
 
-import { contracts, pickContract } from '@maka-agent/plugin-sdk';
+import { contracts, pickContract, type ServiceContract } from '@maka-agent/plugin-sdk';
 
 export const agentSubset = pickContract(contracts.agent, ['watch', 'sessionRead']);
+export const watchMethod = agentSubset.interface.methods.watch;
+export const narrowedFurther = pickContract(agentSubset, ['watch']);
+
+// @ts-expect-error omitted method must not exist on narrowed built-in contract type
+export const omittedOnAgent = agentSubset.interface.methods.create;
+
+// @ts-expect-error re-picking a method already dropped from agentSubset must be rejected
+export const repickDropped = pickContract(agentSubset, ['create']);
+
+const customLiteral = {
+  name: 'example.Custom',
+  version: 1,
+  transport: 'remote',
+  interface: {
+    kind: 'service',
+    methods: {
+      alpha: {
+        mode: 'query',
+        input: { type: 'object' },
+        output: { type: 'object' },
+        resources: {},
+      },
+      beta: {
+        mode: 'query',
+        input: { type: 'object' },
+        output: { type: 'object' },
+        resources: {},
+      },
+    },
+  },
+} as const;
+
+export const customPicked = pickContract(customLiteral, ['alpha']);
+export const alphaMethod = customPicked.interface.methods.alpha;
+
+// @ts-expect-error omitted method must not exist on narrowed custom literal contract
+export const omittedCustom = customPicked.interface.methods.beta;
+
+// @ts-expect-error unknown key on custom literal contract must be rejected
+export const unknownCustom = pickContract(customLiteral, ['gamma']);
+
+export function pickFromWideContract(contract: ServiceContract) {
+  return pickContract(contract, ['dynamicMethod']);
+}
 
 // @ts-expect-error empty method list must be rejected
 export const invalidEmpty = pickContract(contracts.agent, []);
