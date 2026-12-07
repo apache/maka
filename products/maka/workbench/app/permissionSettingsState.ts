@@ -183,7 +183,9 @@ export function createPermissionSettings(client: Client) {
         else stopGuide();
       } catch (e) {
         if (target === guide) {
-          actionError.set(String(e));
+          const message = String(e);
+          const sectionError = target.subject === 'desktop' ? desktopError() : hostError();
+          if (sectionError !== message) actionError.set(message);
           stopGuide();
         }
       }
