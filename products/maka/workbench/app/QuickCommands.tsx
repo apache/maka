@@ -278,7 +278,10 @@ function CommandRow(props: {
                 ref={(node) => {
                   aliasInput = node;
                 }}
-                onFocus={() => aliasFocused.set(true)}
+                onFocus={() => {
+                  aliasFocused.set(true);
+                  props.list.select(item.key);
+                }}
                 onBlur={() => aliasFocused.set(false)}
                 label={tr('Alias')}
                 // The first keyword is the built-in alias, until the user gives their own.
@@ -290,11 +293,15 @@ function CommandRow(props: {
                 shortcut={shortcut()}
                 recording={props.recording() === item.key}
                 start={() => {
+                  props.list.select(item.key);
                   problem.set(null);
                   props.recording.set(item.key);
                 }}
                 record={record}
-                clear={() => commands.choose(item.key, { shortcut: null })}
+                clear={() => {
+                  props.list.select(item.key);
+                  commands.choose(item.key, { shortcut: null });
+                }}
               />
             </View>
           }
@@ -310,10 +317,13 @@ export function CommandSettings(props: {
   all: readonly ToolEntry[];
   commands: Commands;
   recording: Signal<string | null>;
+  opened?: () => boolean;
+  requireFocusForEnter?: () => boolean;
 }): JSX.Element {
   const list = createSettingsList(
     () => props.entries.map((item) => item.key),
-    () => !props.recording(),
+    () => (props.opened?.() ?? true) && !props.recording(),
+    props.requireFocusForEnter ? { requireFocusForEnter: props.requireFocusForEnter } : undefined,
   );
   return (
     <View ref={list.root} {...list.focusProps} focusable>

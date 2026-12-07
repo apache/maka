@@ -20,8 +20,17 @@
 import { cleanup, effect, keymap, signal, type ViewRef } from 'nsh';
 import { hasOpenModalSurface } from './ModalDialog';
 
-export function createSettingsList(keys: () => readonly string[], enabled: () => boolean) {
+export interface SettingsListOptions {
+  requireFocusForEnter?: () => boolean;
+}
+
+export function createSettingsList(
+  keys: () => readonly string[],
+  enabled: () => boolean,
+  options?: SettingsListOptions,
+) {
   const active = signal<string | null>(null);
+  const mounted = signal(false);
   const focused = signal(false);
   const nodes = new Map<string, ViewRef>();
   const enter = new Map<string, () => void>();
@@ -38,23 +47,35 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
     nodes.get(key)?.focus();
     nodes.get(key)?.reveal({ vertical: 'nearest' });
   };
+  const activeNav = () => mounted() && enabled() && !hasOpenModalSurface() && keys().length > 0;
+  // Pointer clicks on Button/Switch controls in macOS NSH do not move focus to
+  // the list View, so arrow bindings cannot gate on container focus.
   effect(() => {
-    if (!focused() || !enabled() || hasOpenModalSurface()) return;
+    if (!activeNav()) return;
     const opts = { repeat: true, when: 'notEditing' } as const;
     cleanup(keymap.bind('up', () => move(-1), opts));
     cleanup(keymap.bind('down', () => move(1), opts));
+  });
+  effect(() => {
+    if (!activeNav()) return;
+    if (options?.requireFocusForEnter?.() && !focused()) return;
     cleanup(keymap.bind('enter', () => enter.get(current() ?? '')?.(), { when: 'notEditing' }));
   });
   return {
     active: current,
     select: active.set,
     focus(key: string) {
+      active.set(key);
       nodes.get(key)?.focus();
     },
     root(node: ViewRef) {
+      mounted.set(true);
       focused.set(true);
       node.focus();
-      cleanup(() => focused.set(false));
+      cleanup(() => {
+        mounted.set(false);
+        focused.set(false);
+      });
     },
     focusProps: {
       onFocusIn: () => focused.set(true),
