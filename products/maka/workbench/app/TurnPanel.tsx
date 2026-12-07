@@ -18,7 +18,12 @@
  */
 
 import { formatDuration } from './duration';
-import { ExecutorTokenCounts } from './TurnUsage';
+import {
+  ExecutorTokenBreakdown,
+  executorTokenBreakdown,
+  executorUsageSummary,
+  hasReportedTotalTokens,
+} from './TurnUsage';
 import { FadingText, LoadingIndicator, ThinkingMark, ThinkingPeek } from './Loading';
 import { createText, errorText } from './text';
 import { displayText, tr } from './locale';
@@ -230,6 +235,11 @@ export function TurnSummary(props: {
     const turn = props.turn();
     return !running() && turn.finalOutputIds.length === 0 ? turn.timing?.executorUsage : null;
   };
+  const promptCache = () => (usage() ? (props.turn().timing?.promptCache ?? null) : null);
+  const hasTokenBreakdown = computed(() => {
+    const current = usage();
+    return current != null && executorTokenBreakdown(current).length > 0;
+  });
   // On the desktop the row of a turn at work is where the Maka mark is: one
   // row that stays in its place from the moment the message is sent, whatever
   // the groups under it do.
@@ -274,9 +284,19 @@ export function TurnSummary(props: {
           ? activityCountLabel(turn.foldedWork)
           : activityCounts(props.groups(), props.row)
         : '';
+    const currentUsage = usage();
+    const tokens =
+      currentUsage &&
+      (!props.expanded() || !hasTokenBreakdown() || hasReportedTotalTokens(currentUsage))
+        ? executorUsageSummary(currentUsage)
+        : '';
     return (
-      [status, counts].filter(Boolean).join(' · ') ||
-      (outcome === 'failed' ? tr('Turn work details') : tr('Completed'))
+      [status, counts, tokens].filter(Boolean).join(' · ') ||
+      (hasTokenBreakdown()
+        ? tr('Turn usage')
+        : outcome === 'failed'
+          ? tr('Turn work details')
+          : tr('Completed'))
     );
   };
   const choose = (action: { turnKey: string; open: boolean }) => {
@@ -313,32 +333,15 @@ export function TurnSummary(props: {
           open: !props.expanded(),
         })}
         trailing={
-          <View
-            style={{
-              flexDirection: 'row',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              justifyContent: 'flex-end',
-              maxWidth: '70%',
-              gap: 8,
-            }}
-          >
-            <If when={usage()}>
-              <ExecutorTokenCounts
-                usage={usage()!}
-                style={{ ...captionTextStyle, color: C.muted }}
-              />
-            </If>
-            <If when={props.images && !props.expanded() && props.images.refs().length > 0}>
-              <ToolImageStrip
-                sessionId={props.images!.sessionId}
-                through={props.images!.through}
-                images={props.images!.refs}
-                total={props.images!.total}
-                all={props.images!.all}
-              />
-            </If>
-          </View>
+          <If when={props.images && !props.expanded() && props.images.refs().length > 0}>
+            <ToolImageStrip
+              sessionId={props.images!.sessionId}
+              through={props.images!.through}
+              images={props.images!.refs}
+              total={props.images!.total}
+              all={props.images!.all}
+            />
+          </If>
         }
       >
         <If
@@ -350,7 +353,7 @@ export function TurnSummary(props: {
                   ...disclosureTitleStyle,
                   color: running() ? C.secondary : C.muted,
                 },
-                { numberOfLines: 1 },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
               {label()}
@@ -379,6 +382,9 @@ export function TurnSummary(props: {
       </Disclosure>
       <If when={peeked()}>
         <ThinkingPeek text={() => peek() ?? ''} />
+      </If>
+      <If when={props.expanded() && hasTokenBreakdown()}>
+        <ExecutorTokenBreakdown usage={usage()!} promptCache={promptCache()} />
       </If>
     </View>
   );
