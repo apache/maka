@@ -51,17 +51,17 @@ pub(crate) struct KeyMappingRule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum StatusCode {
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     Inactive,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     Active,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     PermissionRequired,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     SecureInput,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     InvalidRules,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     Unavailable,
     #[cfg(not(target_os = "macos"))]
     Unsupported,

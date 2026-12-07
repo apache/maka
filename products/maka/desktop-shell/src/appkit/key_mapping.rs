@@ -126,6 +126,8 @@ unsafe extern "C" {
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+    fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+    fn CGEventTapIsEnabled(tap: *mut c_void) -> bool;
     fn CGEventPost(tap: u32, event: *mut c_void);
     fn CGPreflightListenEventAccess() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
@@ -261,16 +263,47 @@ fn is_secure_event_input_enabled() -> bool {
     unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
-fn readiness() -> StatusCode {
-    if is_secure_event_input_enabled() {
-        return StatusCode::SecureInput;
-    }
+fn has_event_tap_permissions() -> bool {
     // SAFETY: argument-free CoreGraphics TCC preflights.
-    let allowed = unsafe { CGPreflightListenEventAccess() && CGPreflightPostEventAccess() };
-    if !allowed {
-        return StatusCode::PermissionRequired;
+    unsafe { CGPreflightListenEventAccess() && CGPreflightPostEventAccess() }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimeoutRecovery {
+    Reenabled,
+    StopPermissionRequired,
+    StopUnavailable,
+}
+
+fn decide_timeout_recovery(
+    has_permissions: bool,
+    reenable: impl FnOnce() -> bool,
+) -> TimeoutRecovery {
+    if !has_permissions {
+        return TimeoutRecovery::StopPermissionRequired;
     }
-    StatusCode::Active
+    if reenable() {
+        TimeoutRecovery::Reenabled
+    } else {
+        TimeoutRecovery::StopUnavailable
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObservedAction {
+    StopPermissionRequired,
+    PauseSecureInput,
+    ReportCurrent,
+}
+
+fn decide_observed_action(has_permissions: bool, secure_input: bool) -> ObservedAction {
+    if !has_permissions {
+        ObservedAction::StopPermissionRequired
+    } else if secure_input {
+        ObservedAction::PauseSecureInput
+    } else {
+        ObservedAction::ReportCurrent
+    }
 }
 
 fn post_held_releases(held: Vec<OwnedCgEvent>) {
@@ -446,6 +479,31 @@ fn translate_event(event_type: u32, event: *mut c_void) -> *mut c_void {
     })
 }
 
+fn release_held_on_main() {
+    let held = STATE.with(|cell| cell.borrow_mut().engine.drain_held());
+    post_held_releases(held);
+}
+
+fn handle_tap_timeout_on_main() {
+    // Release any held mapped keys outside STATE borrow before re-enabling or tearing down.
+    release_held_on_main();
+    let tap_ptr = STATE.with(|cell| cell.borrow().tap.as_ref().map(|tap| tap.0.as_ptr()));
+    let Some(tap_ptr) = tap_ptr else {
+        return;
+    };
+    match decide_timeout_recovery(has_event_tap_permissions(), || {
+        // SAFETY: `tap_ptr` is owned by main-thread `STATE` for the duration of this call.
+        unsafe {
+            CGEventTapEnable(tap_ptr, true);
+            CGEventTapIsEnabled(tap_ptr)
+        }
+    }) {
+        TimeoutRecovery::Reenabled => {}
+        TimeoutRecovery::StopPermissionRequired => stop_on_main(StatusCode::PermissionRequired),
+        TimeoutRecovery::StopUnavailable => stop_on_main(StatusCode::Unavailable),
+    }
+}
+
 unsafe extern "C" fn tap_callback(
     _proxy: *mut c_void,
     event_type: u32,
@@ -453,17 +511,23 @@ unsafe extern "C" fn tap_callback(
     _user_info: *mut c_void,
 ) -> *mut c_void {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if event.is_null() {
+        // macOS can deliver tap-disabled notifications with a null event pointer,
+        // so handle them before checking `event.is_null()`.
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+            handle_tap_timeout_on_main();
             return event;
         }
-        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
-            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
-        {
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT {
             stop_on_main(StatusCode::Unavailable);
             return event;
         }
+        if event.is_null() {
+            return event;
+        }
+        // Secure Input temporarily pauses remapping: release held keys and pass
+        // through without destroying the tap so remapping resumes automatically.
         if is_secure_event_input_enabled() {
-            stop_on_main(StatusCode::SecureInput);
+            release_held_on_main();
             return event;
         }
         if event_type != K_CG_EVENT_KEY_DOWN && event_type != K_CG_EVENT_KEY_UP {
@@ -480,53 +544,85 @@ unsafe extern "C" fn watchdog_callback(_timer: *mut c_void, _info: *mut c_void) 
     }));
 }
 
+fn visible_lease_for(state: &TapState, caller_owner: Option<&str>) -> Option<String> {
+    match caller_owner {
+        Some(owner) if state.active_owner.as_deref() == Some(owner) => {
+            state.active_lease_id.clone()
+        }
+        None => state.active_lease_id.clone(),
+        _ => None,
+    }
+}
+
 fn observe_status_on_main(caller_owner: Option<&str>) -> StatusSnapshot {
-    let ready = readiness();
+    let action =
+        decide_observed_action(has_event_tap_permissions(), is_secure_event_input_enabled());
     let running = STATE.with(|cell| cell.borrow().is_running());
-    if running && ready != StatusCode::Active {
-        stop_on_main(ready);
-    }
-    if ready != StatusCode::Active {
-        return StatusSnapshot {
-            supported: true,
-            status: ready,
-            rule_count: 0,
-            active_lease_id: None,
-            error: None,
-        };
-    }
-    STATE.with(|cell| {
-        let state = cell.borrow();
-        if state.is_running() {
-            let visible_lease = match caller_owner {
-                Some(owner) if state.active_owner.as_deref() == Some(owner) => {
-                    state.active_lease_id.clone()
-                }
-                None => state.active_lease_id.clone(),
-                _ => None,
-            };
-            StatusSnapshot {
-                supported: true,
-                status: StatusCode::Active,
-                rule_count: state.engine.rule_count(),
-                active_lease_id: visible_lease,
-                error: None,
+    match action {
+        ObservedAction::StopPermissionRequired => {
+            if running {
+                stop_on_main(StatusCode::PermissionRequired);
             }
-        } else {
-            let status = if state.stopped == StatusCode::Unavailable {
-                StatusCode::Unavailable
-            } else {
-                StatusCode::Inactive
-            };
             StatusSnapshot {
                 supported: true,
-                status,
+                status: StatusCode::PermissionRequired,
                 rule_count: 0,
                 active_lease_id: None,
                 error: None,
             }
         }
-    })
+        ObservedAction::PauseSecureInput => {
+            if running {
+                // Release held keys while keeping tap, rules, and lease active for auto-resume.
+                release_held_on_main();
+            }
+            STATE.with(|cell| {
+                let state = cell.borrow();
+                if state.is_running() {
+                    StatusSnapshot {
+                        supported: true,
+                        status: StatusCode::SecureInput,
+                        rule_count: state.engine.rule_count(),
+                        active_lease_id: visible_lease_for(&state, caller_owner),
+                        error: None,
+                    }
+                } else {
+                    StatusSnapshot {
+                        supported: true,
+                        status: StatusCode::SecureInput,
+                        rule_count: 0,
+                        active_lease_id: None,
+                        error: None,
+                    }
+                }
+            })
+        }
+        ObservedAction::ReportCurrent => STATE.with(|cell| {
+            let state = cell.borrow();
+            if state.is_running() {
+                StatusSnapshot {
+                    supported: true,
+                    status: StatusCode::Active,
+                    rule_count: state.engine.rule_count(),
+                    active_lease_id: visible_lease_for(&state, caller_owner),
+                    error: None,
+                }
+            } else {
+                let status = if state.stopped == StatusCode::Unavailable {
+                    StatusCode::Unavailable
+                } else {
+                    StatusCode::Inactive
+                };
+                StatusSnapshot {
+                    supported: true,
+                    status,
+                    rule_count: 0,
+                    active_lease_id: None,
+                    error: None,
+                }
+            }
+        }),
+    }
 }
 
 fn deactivate_for_lease_on_main(lease_id: &str) {
@@ -562,14 +658,13 @@ pub(crate) fn apply_async(
             return;
         }
 
-        let ready = readiness();
-        if ready != StatusCode::Active {
-            stop_on_main(ready);
+        if !has_event_tap_permissions() {
+            stop_on_main(StatusCode::PermissionRequired);
             resolve_snapshot(
                 call,
                 StatusSnapshot {
                     supported: true,
-                    status: ready,
+                    status: StatusCode::PermissionRequired,
                     rule_count: 0,
                     active_lease_id: None,
                     error: None,
@@ -578,6 +673,7 @@ pub(crate) fn apply_async(
             return;
         }
 
+        let secure_input = is_secure_event_input_enabled();
         let (running, owner_changed) = STATE.with(|cell| {
             let state = cell.borrow();
             let changed = state
@@ -586,9 +682,8 @@ pub(crate) fn apply_async(
                 .is_some_and(|existing| existing != owner);
             (state.is_running(), changed)
         });
-        if owner_changed {
-            let held = STATE.with(|cell| cell.borrow_mut().engine.drain_held());
-            post_held_releases(held);
+        if owner_changed || secure_input {
+            release_held_on_main();
         }
         if !running && !start_on_main() {
             stop_on_main(StatusCode::Unavailable);
@@ -618,7 +713,11 @@ pub(crate) fn apply_async(
             call,
             StatusSnapshot {
                 supported: true,
-                status: StatusCode::Active,
+                status: if secure_input {
+                    StatusCode::SecureInput
+                } else {
+                    StatusCode::Active
+                },
                 rule_count,
                 active_lease_id: Some(lease_id),
                 error: None,
@@ -705,4 +804,47 @@ pub(crate) fn clear_all() {
         return;
     }
     stop_on_main(StatusCode::Inactive);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_recovery_reenables_when_permitted_and_stops_on_failure_or_lost_access() {
+        assert_eq!(
+            decide_timeout_recovery(true, || true),
+            TimeoutRecovery::Reenabled
+        );
+        assert_eq!(
+            decide_timeout_recovery(true, || false),
+            TimeoutRecovery::StopUnavailable
+        );
+        assert_eq!(
+            decide_timeout_recovery(false, || panic!("must not re-enable without permissions")),
+            TimeoutRecovery::StopPermissionRequired
+        );
+    }
+
+    #[test]
+    fn observed_action_distinguishes_permission_loss_from_temporary_secure_input_pause() {
+        assert_eq!(
+            decide_observed_action(false, false),
+            ObservedAction::StopPermissionRequired
+        );
+        // Permission loss takes precedence over Secure Input pause.
+        assert_eq!(
+            decide_observed_action(false, true),
+            ObservedAction::StopPermissionRequired
+        );
+        assert_eq!(
+            decide_observed_action(true, true),
+            ObservedAction::PauseSecureInput
+        );
+        // Leaving Secure Input resumes Active reporting automatically.
+        assert_eq!(
+            decide_observed_action(true, false),
+            ObservedAction::ReportCurrent
+        );
+    }
 }
