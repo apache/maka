@@ -27,6 +27,7 @@ import {
   type Signal,
   type ViewRef,
 } from 'nsh';
+import { moveArrayItem } from '../dragDropCore';
 import type {
   QuoteRef,
   ResourceUpdate,
@@ -774,6 +775,28 @@ export function createResources(
     }
   };
 
+  const reorderSection = (target: {
+    sessionId: string;
+    section: StageSectionTab;
+    targetIndex: number;
+  }) => {
+    if (!admits(target.sessionId)) return;
+    const current = openSections();
+    const from = current.indexOf(target.section);
+    if (from < 0) return;
+    openSections.set(moveArrayItem(current, from, target.targetIndex));
+  };
+
+  const reorderTab = (target: { sessionId: string; instance: number; targetIndex: number }) => {
+    if (!admits(target.sessionId)) return;
+    const all = tabs();
+    const terminalTabs = all.filter((t) => t.kind === 'terminal');
+    const nonTerm = all.filter((t) => t.kind !== 'terminal');
+    const from = nonTerm.findIndex((t) => t.instance === target.instance);
+    if (from < 0) return;
+    tabs.set([...terminalTabs, ...moveArrayItem(nonTerm, from, target.targetIndex)]);
+  };
+
   const close = (target: { sessionId: string; instance: number }) => {
     if (!admits(target.sessionId) || target.instance !== instance()) return;
     hide();
@@ -1281,6 +1304,8 @@ export function createResources(
     openImageViewer,
     imageViewer,
     select,
+    reorderTab,
+    reorderSection,
     closeTab,
     closeSection,
     hide,

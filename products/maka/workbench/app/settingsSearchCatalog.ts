@@ -112,10 +112,12 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ],
   ],
   plugins: [
+    ['installed', 'Installed', '已安装 已安装插件 installed'],
     ['maka-plugins', 'Maka plugins', '已安装插件'],
     ['quick-tools', 'Quick tools', '快捷工具插件'],
+    ['marketplace', 'Marketplace', '插件市场 市场 市集 安装 marketplace install'],
+    ['search-plugins', 'Search plugins', '搜索插件 插件市场 市场 安装 marketplace'],
   ],
-  marketplace: [['search-plugins', 'Search plugins', '搜索插件']],
   'clipboard-history': [
     ['entries-kept', 'Entries kept', '剪贴板 历史条数'],
     ['clear-history', 'Clear history', '清除历史'],

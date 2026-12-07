@@ -254,6 +254,31 @@ pub struct DeleteFolderOutput {
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesMoveFolderInput")]
+pub struct MoveFolderInput {
+    pub path: String,
+    pub target_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesMovedNoteRef")]
+pub struct MovedNoteRef {
+    pub from_id: String,
+    pub to_id: String,
+    pub revision: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesMoveFolderOutput")]
+pub struct MoveFolderOutput {
+    pub path: String,
+    pub moved_notes: Vec<MovedNoteRef>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "NotesDeleteInput")]
 pub struct DeleteInput {
     pub id: String,
@@ -489,6 +514,12 @@ pub enum WatchEvent {
         to_id: String,
         revision: String,
     },
+    #[serde(rename_all = "camelCase")]
+    FolderMoved {
+        from_path: String,
+        to_path: String,
+        moved_notes: Vec<MovedNoteRef>,
+    },
 }
 
 fn schema<T: JsonSchema>() -> Schema {
@@ -562,6 +593,10 @@ pub fn contract() -> Contract {
         (
             "deleteFolder".into(),
             method::<DeleteFolderInput, DeleteFolderOutput>(MethodMode::Mutation),
+        ),
+        (
+            "moveFolder".into(),
+            method::<MoveFolderInput, MoveFolderOutput>(MethodMode::Mutation),
         ),
         (
             "delete".into(),

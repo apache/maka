@@ -216,8 +216,35 @@ test('CLI builds use the requested target and artifact path', async (t) => {
         ),
         'CFBundleLocalizations',
       );
-      if (process.platform === 'darwin')
+      for (const token of [
+        '<key>NSAppTransportSecurity</key>',
+        '<key>NSAllowsLocalNetworking</key>',
+        '<key>NSAllowsArbitraryLoadsInWebContent</key>',
+        '<key>localhost</key>',
+        '<key>NSIncludesSubdomains</key>',
+        '<key>NSExceptionAllowsInsecureHTTPLoads</key>',
+      ])
+        assert.ok(plist.includes(token), token);
+      if (process.platform === 'darwin') {
         childProcess.execFileSync('plutil', ['-lint', join(contents, 'Info.plist')]);
+        const parsed = JSON.parse(
+          childProcess.execFileSync(
+            'plutil',
+            ['-convert', 'json', '-o', '-', join(contents, 'Info.plist')],
+            { encoding: 'utf8' },
+          ),
+        );
+        assert.deepEqual(parsed.NSAppTransportSecurity, {
+          NSAllowsLocalNetworking: true,
+          NSAllowsArbitraryLoadsInWebContent: true,
+          NSExceptionDomains: {
+            localhost: {
+              NSIncludesSubdomains: true,
+              NSExceptionAllowsInsecureHTTPLoads: true,
+            },
+          },
+        });
+      }
       const icon = await readFile(join(contents, 'Resources/Maka.icns'));
       assert.equal(icon.toString('latin1', 0, 4), 'icns');
       assert.equal(icon.readUInt32BE(4), icon.length);
@@ -237,6 +264,7 @@ test('CLI builds use the requested target and artifact path', async (t) => {
       ])
         assert.ok(hostPlist.includes(`<key>${key}</key>\n  <string>${value}</string>`), key);
       assert.ok(hostPlist.includes('<key>LSUIElement</key>\n  <true/>'));
+      assert.ok(!hostPlist.includes('NSAppTransportSecurity'));
       assert.ok(!hostPlist.includes('1.2.3'));
       if (process.platform === 'darwin')
         childProcess.execFileSync('plutil', ['-lint', join(host, 'Info.plist')]);

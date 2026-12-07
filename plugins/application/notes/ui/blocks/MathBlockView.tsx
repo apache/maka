@@ -41,6 +41,7 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
   return function MathBlockView(props: RichNodeViewProps) {
     const editing = signal(false);
     const draft = signal('');
+    let cancelled = false;
     const source = () =>
       typeof props.node.attrs.source === 'string' ? props.node.attrs.source : '';
 
@@ -51,6 +52,7 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
     };
 
     const openEditor = () => {
+      cancelled = false;
       draft.set(source());
       editing.set(true);
     };
@@ -105,6 +107,7 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
               </Button>
             </If>
             <Button
+              focusable={editing() ? false : undefined}
               accessibilityLabel={editing() ? tr('Apply formula') : tr('Edit LaTeX source')}
               onPress={() => (editing() ? commit() : openEditor())}
               style={{
@@ -141,6 +144,20 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
               value={draft()}
               onChange={({ value }) => draft.set(value)}
               onSubmit={commit}
+              onBlur={() => {
+                if (cancelled) {
+                  cancelled = false;
+                  return;
+                }
+                commit();
+              }}
+              onKeyPress={({ key }) => {
+                if (key === 'Escape') {
+                  cancelled = true;
+                  editing.set(false);
+                }
+              }}
+              autoFocus
               multiline
               placeholder="\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}"
               style={{

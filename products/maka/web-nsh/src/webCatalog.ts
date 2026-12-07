@@ -367,8 +367,7 @@ export function buildWebUiCatalog() {
           storage: { kind: 'settings', title: text('Storage') },
           'system-permissions': { kind: 'settings', title: text('System permissions') },
           'remote-access': { kind: 'settings', title: text('Remote Access') },
-          plugins: { kind: 'settings', title: text('Installed plugins') },
-          marketplace: { kind: 'settings', title: text('Plugin marketplace') },
+          plugins: { kind: 'settings', title: text('Plugins') },
           appearanceTextSize: { kind: 'command', title: text('Change text size') },
           uiScaleReset: {
             kind: 'command',

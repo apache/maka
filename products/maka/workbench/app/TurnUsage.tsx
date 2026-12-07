@@ -256,7 +256,7 @@ export function TurnUsage(props: {
       : tr('Unavailable');
   };
   return (
-    <ModalDialog size="form" onCancel={props.close}>
+    <ModalDialog size="form" dismissOnBackdrop onCancel={props.close}>
       <DialogHeader title={props.reported ? tr('Turn usage') : tr('Main model usage')} />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }}>
         <View style={{ gap: 8 }}>

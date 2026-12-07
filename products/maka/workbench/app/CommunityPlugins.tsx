@@ -18,8 +18,7 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { cleanup, effect, openUrl, signal, View, Text, platform, reduceMotion } from 'nsh';
-import { host } from 'maka/host';
+import { effect, openUrl, untracked, View, Text, platform, reduceMotion } from 'nsh';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import {
@@ -31,26 +30,14 @@ import {
   SettingsSection,
   settingsInset,
 } from './SettingsPage';
-import {
-  Button,
-  C,
-  captionTextStyle,
-  controlHoverStyle,
-  quietFocusStyle,
-  radius,
-  fontWeights,
-} from './ui';
+import { Button, C, captionTextStyle, quietFocusStyle, radius, fontWeights } from './ui';
 import { currentLocale, tr } from './locale';
 
-import type { PluginSettingsOwner } from './pluginSettingsState';
-type Repo = {
-  name: string;
-  id?: string | null;
-  description: string;
-  installable: boolean;
-  category: string;
-  title: string;
-};
+import type {
+  CommunityPluginCategory,
+  CommunityPluginRepo,
+  PluginSettingsOwner,
+} from './pluginSettingsState';
 function SearchPlaceholder() {
   const bar = { height: 9, borderRadius: 5, backgroundColor: C.pressed };
   return (
@@ -95,52 +82,19 @@ function SearchPlaceholder() {
 }
 export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
   const query = props.owner.communityQuery,
-    rows = signal<Repo[]>([]),
-    busy = signal(false),
-    more = signal(false),
-    error = signal('');
-  const category = signal('all');
+    category = props.owner.communityCategory,
+    rows = props.owner.communityRows,
+    busy = props.owner.communityBusy,
+    more = props.owner.communityMore,
+    error = props.owner.communityError;
   const filtered = () => rows().filter((r) => category() === 'all' || category() === r.category);
-  let generation = 0,
-    page = 0;
-  async function load(term: string, next: number, ticket: number, locale = currentLocale()) {
-    busy.set(true);
-    error.set('');
-    try {
-      const found = await host.communityPlugins(term, next, locale);
-      if (ticket !== generation) return;
-      const combined = new Map((next === 1 ? [] : rows()).map((r) => [r.name, r]));
-      for (const repo of found.repositories) combined.set(repo.name, repo);
-      rows.set([...combined.values()]);
-      page = next;
-      more.set(found.more);
-    } catch (e) {
-      if (ticket === generation)
-        error.set(
-          String(e).includes('GitHub rate limit')
-            ? tr('GitHub rate limit reached. Try again later.')
-            : String(e),
-        );
-    } finally {
-      if (ticket === generation) busy.set(false);
-    }
-  }
   effect(() => {
-    const locale = currentLocale(),
-      term = query().trim(),
-      ticket = ++generation;
-    rows.set([]);
-    more.set(false);
-    error.set('');
-    busy.set(true);
-    page = 0;
-    const timer = setTimeout(() => void load(term, 1, ticket, locale), term ? 450 : 0);
-    cleanup(() => {
-      clearTimeout(timer);
-      generation++;
-    });
+    const term = query();
+    const locale = currentLocale();
+    untracked(() => props.owner.syncCommunity(term, locale));
   });
-  const reload = () => void load(query().trim(), 1, ++generation);
+  const reload = () => props.owner.reloadCommunity(currentLocale());
+  const loadMore = () => props.owner.loadMoreCommunity(currentLocale());
   return (
     <SettingsBody>
       <View style={{ gap: platform.idiom === 'terminal' ? 0 : 12 }}>
@@ -175,7 +129,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
             flexWrap: 'wrap',
           }}
         >
-          <Each of={['all', 'quick', 'other']} key={(value) => value}>
+          <Each<CommunityPluginCategory> of={['all', 'quick', 'other']} key={(value) => value}>
             {(value) => {
               const selected = () => category() === value();
               const label = () =>
@@ -212,55 +166,79 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
           </Each>
         </View>
         <SettingsSection>
-          <Each of={filtered()} key={(r: Repo) => r.name}>
-            {(r) => (
-              <SettingsRow
-                label={r().title || r().name}
-                description={r().description}
-                trailing={
-                  r().installable ? (
-                    <If
-                      when={props.owner.installingCommunity() === r().name}
-                      else={
-                        <If
-                          when={!!props.owner.communityInstance(r().name, r().id)}
-                          else={
-                            <SettingsButton
-                              label={tr('Install')}
-                              disabled={props.owner.disabled()}
-                              onPress={() => void props.owner.installCommunity(r().name)}
-                            />
-                          }
-                        >
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                            <Icon name="check" color={C.secondary} size={14} />
-                            <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                              {tr('Installed')}
-                            </Text>
-                          </View>
-                        </If>
+          <Each of={filtered()} key={(r: CommunityPluginRepo) => r.name}>
+            {(r) => {
+              const installing = () => props.owner.installingCommunity() === r().name;
+              const installed = () =>
+                r().installable ? props.owner.communityInstance(r().name, r().id) : undefined;
+              return (
+                <If
+                  when={r().installable && !installing() && !!installed()}
+                  else={
+                    <SettingsRow
+                      label={r().title || r().name}
+                      description={r().description}
+                      trailing={
+                        r().installable ? (
+                          <If
+                            when={installing()}
+                            else={
+                              <SettingsButton
+                                label={tr('Install')}
+                                disabled={props.owner.disabled()}
+                                onPress={() => void props.owner.installCommunity(r().name)}
+                              />
+                            }
+                          >
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                              <LoadingIndicator size={14} label={tr('Installing…')} />
+                              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                                {tr('Installing…')}
+                              </Text>
+                            </View>
+                          </If>
+                        ) : undefined
                       }
-                    >
+                      opens={!r().installable}
+                      onPress={
+                        r().installable
+                          ? undefined
+                          : () =>
+                              void openUrl('https://github.com/' + r().name).catch((e) =>
+                                error.set(String(e)),
+                              )
+                      }
+                    />
+                  }
+                >
+                  <SettingsRow
+                    label={r().title || r().name}
+                    description={r().description}
+                    accessibilityLabel={tr('Open plugin {name}', {
+                      name: r().title || r().name,
+                    })}
+                    disabled={props.owner.disabled()}
+                    opens
+                    trailing={
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <LoadingIndicator size={14} label={tr('Installing…')} />
+                        <Icon name="check" color={C.secondary} size={14} />
                         <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                          {tr('Installing…')}
+                          {tr('Installed')}
                         </Text>
                       </View>
-                    </If>
-                  ) : undefined
-                }
-                opens={!r().installable}
-                onPress={
-                  r().installable
-                    ? undefined
-                    : () =>
-                        void openUrl('https://github.com/' + r().name).catch((e) =>
-                          error.set(String(e)),
-                        )
-                }
-              />
-            )}
+                    }
+                    onPress={() => {
+                      const target = installed();
+                      if (target)
+                        props.owner.open({
+                          request: props.owner.action(),
+                          instance: target.instance,
+                        });
+                    }}
+                  />
+                </If>
+              );
+            }}
           </Each>
           <If when={busy()}>
             <SearchPlaceholder />
@@ -272,10 +250,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
             <SettingsRow label={tr('No matching plugins.')} tone="muted" />
           </If>
           <If when={more() && !busy()}>
-            <SettingsButton
-              label={tr('Load more')}
-              onPress={() => void load(query().trim(), page + 1, ++generation)}
-            />
+            <SettingsButton label={tr('Load more')} onPress={loadMore} />
           </If>
         </SettingsSection>
       </View>

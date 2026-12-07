@@ -218,6 +218,8 @@ pub(crate) struct Input {
     /// a hosted view forwards up the responder chain or a synthetic test
     /// invokes `mouseDown:` directly.
     hosted_last: Cell<Option<MouseMark>>,
+    /// Latest hosted secondary/other press that already dismissed overlays.
+    hosted_dismissed: Cell<Option<MouseMark>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1317,8 +1319,13 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         NSEventType::MouseExited => {
             leave_pointer_root(surface, root.id(), Mouse::of(event), true);
         }
-        NSEventType::OtherMouseDown if event.buttonNumber() == BACK_BUTTON => {
-            crate::navigation::go_back(surface);
+        NSEventType::OtherMouseDown => {
+            if surface.input.hosted_dismissed.get() != Some(MouseMark::of(event)) {
+                dismiss_overlays_at(surface, x, y);
+            }
+            if event.buttonNumber() == BACK_BUTTON {
+                crate::navigation::go_back(surface);
+            }
         }
         NSEventType::ScrollWheel => scroll_event(surface, event, x, y, time),
         NSEventType::Magnify => magnify(surface, event, x, y),
@@ -2361,6 +2368,7 @@ fn down(
         })
         .flatten();
     if let Some(view) = thumb {
+        surface.control(|c| c.press_on_native(hit.view.id(), point(Points(x), Points(y))));
         let id = input.next_id.get();
         input.next_id.set(id.wrapping_add(1));
         let mut p = Pointer {
@@ -2603,6 +2611,7 @@ fn window_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
     let Some(hit) = pick(&event_root(surface), x, y) else {
         return false;
     };
+    dismiss_overlays_at(surface, x, y);
     cancel_pointer(surface);
     *surface.input.window_press.borrow_mut() = Some(WindowPress {
         view: hit.view,
@@ -2709,6 +2718,7 @@ fn window_part_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) -> 
             let Some(window) = event_root(surface).ns().window() else {
                 return false;
             };
+            dismiss_overlays_at(surface, x, y);
             cancel_pointer(surface);
             let _ = event;
             resize_window(&window, edge);
@@ -3677,8 +3687,11 @@ pub(crate) fn install(surface: &Rc<Surface>) {
         }
         event.as_ptr()
     });
-    let mask =
-        NSEventMask::LeftMouseDown | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
+    let mask = NSEventMask::LeftMouseDown
+        | NSEventMask::LeftMouseDragged
+        | NSEventMask::LeftMouseUp
+        | NSEventMask::RightMouseDown
+        | NSEventMask::OtherMouseDown;
     // SAFETY: the block returns the event unmodified; the monitor is removed
     // when the surface's input drops.
     *monitor.borrow_mut() =
@@ -3777,6 +3790,19 @@ fn hosted_mouse(surface: &Rc<Surface>, raw: &NSEvent) {
             surface.input.hosted_last.set(Some(MouseMark::of(raw)));
             enter(surface, window_root);
             surface.measure(false, || event(surface, e));
+        }
+        NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
+            if crate::window::is_blocked(surface, window_root.as_ref()) {
+                return;
+            }
+            let root = window_root.clone().unwrap_or_else(|| surface.root.clone());
+            let p = crate::popup::event_point(&root, e)
+                .unwrap_or_else(|| root.ns().convertPoint_fromView(e.locationInWindow(), None));
+            if native_at(&root, p.x as f32, p.y as f32).is_some() {
+                surface.input.hosted_dismissed.set(Some(MouseMark::of(raw)));
+                enter(surface, window_root);
+                dismiss_overlays_at(surface, p.x as f32, p.y as f32);
+            }
         }
         _ => {}
     }
@@ -4426,6 +4452,16 @@ fn in_hidden_title_bar(surface: &Surface, y: f32) -> bool {
     }
     let top = surface.environment.get().title_bar.top.0;
     top > 0.0 && y >= 0.0 && y < top
+}
+
+pub(crate) fn dismiss_overlays_at(surface: &Surface, x: f32, y: f32) {
+    let root = event_root(surface);
+    let page = point(Points(x), Points(y));
+    if let Some(hit) = pick(&root, x, y) {
+        surface.control(|c| c.press_on_native(hit.view.id(), page));
+    } else {
+        surface.control(|c| c.press_beyond_root_of(root.id(), page));
+    }
 }
 
 /// The hosted AppKit view (a text field, a web view) under `(x, y)` (root

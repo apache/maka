@@ -1848,7 +1848,12 @@ function App(
       </If>
 
       <If when={serverSearch()}>
-        <ModalDialog size="form" height={600} onCancel={() => serverSearch.set(false)}>
+        <ModalDialog
+          size="form"
+          height={600}
+          dismissOnBackdrop
+          onCancel={() => serverSearch.set(false)}
+        >
           <DialogHeader title={tr('Search across computers')} />
           <MirrorBrowser
             search
@@ -1866,7 +1871,12 @@ function App(
         </ModalDialog>
       </If>
       <If when={computersDialog()}>
-        <ModalDialog size="form" height={560} onCancel={() => computersDialog.set(false)}>
+        <ModalDialog
+          size="form"
+          height={560}
+          dismissOnBackdrop
+          onCancel={() => computersDialog.set(false)}
+        >
           <DialogHeader title={tr('All computers')} />
           {fleetSidebar(true)}
           <DialogFooter>

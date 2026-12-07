@@ -101,7 +101,6 @@ const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> 
   storage: 'folder',
   'remote-access': 'inspector',
   plugins: 'app',
-  marketplace: 'archive',
   'system-permissions': 'shield',
   [quickToolsSettings]: 'command',
 };
