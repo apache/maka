@@ -55,6 +55,8 @@
   "pkg.maka.file-search.displayName": "Поиск файлов",
   "pkg.maka.notes.description": "Интерактивные документы с поддержкой медиа, интерактивных блоков и единого редактирования Markdown в рабочей области.",
   "pkg.maka.notes.displayName": "Заметки",
+  "pkg.maka.quick-chat.description": "Общайтесь с Maka Bot, возвращайтесь к недавним сессиям или начинайте новый диалог с ролью из быстрого запуска.",
+  "pkg.maka.quick-chat.displayName": "Быстрый чат",
   "pkg.maka.quick-library.description": "Фрагменты, заметки и ссылки из «Настроек», доступные в один запрос через быстрый запуск.",
   "pkg.maka.quick-library.displayName": "Быстрая библиотека",
   "pkg.maka.quick-qa.description": "Задавайте быстрые вопросы из быстрого запуска, просматривайте недавнюю историю и продолжайте любую ветку как полноценный диалог.",

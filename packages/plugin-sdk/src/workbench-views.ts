@@ -194,10 +194,16 @@ export interface QuickEntry {
   run?(): void;
 }
 
-/** A free-text fallback offered in the launcher's input bar while a query is typed on the home screen. */
+/** A free-text fallback offered while a query is typed on the home screen. */
 export interface QuickFallback {
   readonly id: string;
   readonly title: string;
+  /** Where the fallback appears while a query is typed on the home screen. Defaults to `'bar'`. */
+  readonly placement?: 'bar' | 'row' | undefined;
+  /** Icon shown when `placement` is `'row'`. Defaults to `'maka'`. */
+  readonly icon?: QuickIcon | 'maka' | undefined;
+  /** Action label shown in the footer when `placement` is `'row'`. Defaults to `title`. */
+  readonly action?: string | undefined;
   /** Shortcut bound while a query is typed on the home screen; the first matching fallback wins. */
   readonly shortcut?: 'mod+enter' | undefined;
   run(query: string): void;
@@ -237,6 +243,13 @@ export interface QuickOpenSessionOptions {
   readonly target?: 'main' | 'launcher' | undefined;
   /** Optional message to send immediately once opened in the launcher. */
   readonly initialMessage?: string | undefined;
+  /**
+   * When `true` and `initialMessage` is provided, preserve any saved draft or slash command
+   * by appending to the draft instead of sending immediately.
+   */
+  readonly preserveDraft?: boolean | undefined;
+  /** Open the launcher popup first if it is currently closed. */
+  readonly openLauncher?: boolean | undefined;
 }
 
 export interface QuickPanelInput {
@@ -253,6 +266,8 @@ export interface QuickToolInput {
   openPanel(viewId: string, options?: QuickPanelOptions): void;
   /** Open a conversation session in the launcher or the main window. */
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
+  /** The conversation session currently active in the main window, if any. */
+  currentSession(): string | null;
   /** Whether the quick launcher window is currently open. */
   visible(): boolean;
   /** The entry id currently entered within this tool, or null when not entered. */

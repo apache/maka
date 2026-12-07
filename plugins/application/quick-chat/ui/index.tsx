@@ -17,30 +17,32 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, signal, untracked } from 'nsh';
-import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
-import type { RoleSummary } from '../../../../products/maka/workbench/app/roleSettingsState';
+import { cleanup, computed, effect, signal, untracked, type JSX } from 'nsh';
+import type { AgentCreated, AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import type {
-  QuickItem,
-  QuickToolInput,
+  UiEmbeddedViewProps,
+  UiModule,
+  UiService,
+} from '../../../../packages/plugin-sdk/src/workbench.js';
+import {
+  quickToolView,
+  type QuickFallback,
+  type QuickItem,
+  type QuickToolInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import { afterKeyword } from '../../../shared/quick-search';
 import { createBrowsing } from '../../../../products/maka/workbench/app/browsing';
 import { isReplyWithActions } from '../../../../products/maka/workbench/app/history';
-import type { Host, Output } from '../../../../products/maka/workbench/app/host';
+import { createHost, type Host, type Output } from '../../../../products/maka/workbench/app/host';
 import { localizedKeywords, messageTime, tr } from '../../../../products/maka/workbench/app/locale';
+import {
+  rememberUsedRole,
+  type RoleSummary,
+} from '../../../../products/maka/workbench/app/roleSettingsState';
+import { roomResult } from '../../../../products/maka/workbench/app/roomMessage';
 
-export interface ConversationLauncher {
-  visible(): boolean;
-  home(): boolean;
-  currentSession(): string | null;
-  sessionQuery(): string | null;
-  openBot(): void;
-  openSession(id: string | null, role?: RoleSummary): void;
-}
-export interface QuickConversationsInput extends QuickToolInput {
-  conversations: ConversationLauncher;
-}
-/** The Bot's newest unread message, for as long as the launcher shows. */
+const sessionKeywords = () => localizedKeywords(['session', 'chat'], 'launcher.keywords.session');
+
 function watchUnread(
   host: Host,
   fail: (reason: unknown) => void,
@@ -78,7 +80,9 @@ function watchUnread(
   });
   return unread;
 }
+
 type ReplyPreview = { at: number; text: string };
+
 async function readReply(
   host: Host,
   session: AgentSession,
@@ -96,7 +100,7 @@ async function readReply(
   let parts = page.chunks.filter(matches);
   const first = parts[0];
   if (first && first.offset > 0) {
-    // A long reply can fill the whole tail page. Resolve its beginning at the same fence.
+    // A long reply can fill the whole tail page; re-read from its start at the same fence.
     const start = await host.query('agent', 'history', {
       sessionId: session.id,
       through: page.through,
@@ -119,12 +123,12 @@ async function readReply(
   };
 }
 
-// Share the Host's unread cursor with the main app. Rendering a suggestion is a read-only
-// observation; the conversation itself acknowledges a reply only after it is visible.
+// Share the Host's unread cursor with the main app; rendering a suggestion is read-only.
 function unreadSessionItems(
   host: Host,
   botId: () => string | null | undefined,
-  navigation: ConversationLauncher,
+  visible: () => boolean,
+  openSession: (id: string) => void,
 ) {
   const catalog = createBrowsing(host);
   effect(() => {
@@ -152,7 +156,7 @@ function unreadSessionItems(
   );
   effect(() => {
     const current = sessions();
-    navigation.visible(); // Retry failed previews on the next open.
+    visible();
     let active = true;
     cleanup(() => {
       active = false;
@@ -192,29 +196,116 @@ function unreadSessionItems(
               action: tr('Open'),
               match: 0,
               recommendedAt: reply.at,
-              run: () => navigation.openSession(s.id),
+              run: () => openSession(s.id),
             },
           ]
         : [];
     });
 }
 
-export function QuickConversations(props: { input: QuickConversationsInput; host: Host }) {
-  const { input, host } = props;
-  const navigation = input.conversations;
+function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: Host }) {
+  const { input, agent, host } = props;
   const sessions = signal<AgentSession[]>([]);
   const roles = signal<RoleSummary[]>([]);
   const botId = signal<string | null | undefined>(undefined);
-  const unreadItems = unreadSessionItems(host, botId, navigation);
   const unread = signal<{ preview: string; at: number } | null>(null);
+
+  let busy = false;
+  const openBotSession = async (): Promise<string> => {
+    const receipt = await agent.mutation('openBot', {});
+    const result = roomResult<Output<'agent', 'openBot'>>(receipt.reply);
+    if (result.kind !== 'opened') throw Error(result.reason);
+    return result.sessionId;
+  };
+  const createSession = async (sessionId: string, role?: RoleSummary): Promise<string> => {
+    const source = (await agent.query('observe', { sessionId })) as Output<'agent', 'observe'>;
+    const workspace =
+      role?.workspace === 'worktree' && source.session.workspace.path
+        ? ({ kind: 'isolated_git', path: source.session.workspace.path } as const)
+        : ({ kind: 'session', sessionId } as const);
+    const receipt = await agent.mutation('create', {
+      title: role ? role.name : tr('New conversation'),
+      automaticTitle: true,
+      labels: [],
+      workspace,
+      ...(role
+        ? {
+            role: role.slug,
+            roleLocation: role.location,
+            ...(!role.backendDisplay
+              ? { backend: source.session.backend ?? source.rememberedBackend }
+              : {}),
+          }
+        : { backend: source.session.backend ?? source.rememberedBackend }),
+    });
+    const result = roomResult<AgentCreated>(receipt.reply);
+    if (result.kind !== 'created') throw Error(result.reason);
+    return result.session.id;
+  };
+  const askBot = async (text: string) => {
+    if (busy) return;
+    const trimmed = text.trim();
+    const openLauncher = !trimmed && !input.visible();
+    busy = true;
+    try {
+      const sessionId = await openBotSession();
+      if (!openLauncher && !input.visible()) return;
+      await input.openSession(sessionId, {
+        target: 'launcher',
+        ...(trimmed ? { initialMessage: trimmed, preserveDraft: true } : {}),
+        ...(openLauncher ? { openLauncher: true } : {}),
+      });
+    } catch (reason) {
+      input.report(reason);
+    } finally {
+      busy = false;
+    }
+  };
+  const openExistingSession = async (id: string) => {
+    if (busy) return;
+    busy = true;
+    try {
+      await input.openSession(id, { target: 'launcher' });
+    } catch (reason) {
+      input.report(reason);
+    } finally {
+      busy = false;
+    }
+  };
+  const createAndOpenSession = async (role?: RoleSummary) => {
+    if (busy) return;
+    busy = true;
+    try {
+      const source = input.currentSession() ?? (await openBotSession());
+      if (!input.visible()) return;
+      const id = await createSession(source, role);
+      if (!input.visible()) return;
+      const opened = await input.openSession(id, { target: 'launcher' });
+      if (opened && role) rememberUsedRole(role.slug);
+    } catch (reason) {
+      input.report(reason);
+    } finally {
+      busy = false;
+    }
+  };
+
+  const unreadItems = unreadSessionItems(host, botId, input.visible, (id) => {
+    void openExistingSession(id);
+  });
   effect(() => {
-    if (!navigation.visible()) return;
+    if (!input.visible()) return;
     const current = watchUnread(host, input.report, (id) => botId.set(id));
     effect(() => unread.set(current()));
   });
+
+  const inSessions = () => input.visible() && input.activeEntry() === 'sessions';
+  const sessionQuery = () =>
+    inSessions() ? (afterKeyword(input.query(), sessionKeywords()) ?? '') : null;
+  const home = () => input.activeEntry() === null && !input.query().trim();
+
   effect(() => {
-    const text = navigation.sessionQuery();
-    const currentId = navigation.currentSession();
+    const text = sessionQuery();
+    const currentId = input.currentSession();
     sessions.set([]);
     roles.set([]);
     if (text === null) return;
@@ -255,6 +346,7 @@ export function QuickConversations(props: { input: QuickConversationsInput; host
         if (alive) input.report(reason);
       });
   });
+
   input.attach({
     entries: () => [
       {
@@ -265,18 +357,28 @@ export function QuickConversations(props: { input: QuickConversationsInput; host
         detail: unread()?.preview,
         unread: unread() !== null,
         trailing: unread() ? messageTime(unread()!.at) : undefined,
-        run: navigation.openBot,
+        run: () => void askBot(''),
       },
       {
         id: 'sessions',
         title: tr('Session chat'),
         icon: 'maka',
-        keywords: localizedKeywords(['session', 'chat'], 'launcher.keywords.session'),
+        keywords: sessionKeywords(),
       },
     ],
-    items(): QuickItem[] {
-      const text = navigation.sessionQuery();
-      if (text === null) return navigation.home() ? unreadItems() : [];
+    fallbacks: (): readonly QuickFallback[] => [
+      {
+        id: 'ask-maka',
+        title: tr('Ask Maka'),
+        placement: 'row',
+        icon: 'maka',
+        action: tr('Ask Maka'),
+        run: (text) => void askBot(text),
+      },
+    ],
+    items(): readonly QuickItem[] {
+      const text = sessionQuery();
+      if (text === null) return home() ? unreadItems() : [];
       const roleItems: QuickItem[] = roles().map((role) => ({
         id: `role/${role.location}/${role.slug}`,
         title: role.name,
@@ -297,7 +399,7 @@ export function QuickConversations(props: { input: QuickConversationsInput; host
         source: tr('Roles'),
         action: tr('Open'),
         match: 0,
-        run: () => navigation.openSession(null, role),
+        run: () => void createAndOpenSession(role),
       }));
       const items: QuickItem[] = [
         ...roleItems,
@@ -308,10 +410,10 @@ export function QuickConversations(props: { input: QuickConversationsInput; host
           source: tr('Session chat'),
           action: tr('Open'),
           match: 0,
-          run: () => navigation.openSession(s.id),
+          run: () => void openExistingSession(s.id),
         })),
       ];
-      if (!text.trim())
+      if (!text.trim()) {
         items.unshift({
           id: 'new-session',
           title: tr('Start a new conversation'),
@@ -319,10 +421,28 @@ export function QuickConversations(props: { input: QuickConversationsInput; host
           source: tr('Session chat'),
           action: tr('Open'),
           match: 0,
-          run: () => navigation.openSession(null),
+          run: () => void createAndOpenSession(),
         });
+      }
       return items;
     },
   });
   return null;
 }
+
+export const activate: UiModule<JSX.Element>['activate'] = (context) => {
+  const agent = context.services.agent?.[0];
+  if (!agent) throw new Error('Quick Chat requires the agent service.');
+  const host = createHost(context.application);
+  return {
+    exports: {
+      tool: {
+        kind: 'view',
+        contract: quickToolView.id,
+        render: ({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) => (
+          <QuickChatTool input={input} agent={agent} host={host} />
+        ),
+      },
+    },
+  };
+};

@@ -55,6 +55,8 @@
   "pkg.maka.file-search.displayName": "Ricerca file",
   "pkg.maka.notes.description": "Documenti live nativi per agenti con contenuti multimediali, blocchi interattivi e Markdown del workspace unificato.",
   "pkg.maka.notes.displayName": "Note",
+  "pkg.maka.quick-chat.description": "Chatta con Maka Bot, riprendi sessioni recenti o avvia una nuova conversazione con un ruolo dall’avvio rapido.",
+  "pkg.maka.quick-chat.displayName": "Chat rapida",
   "pkg.maka.quick-library.description": "Frammenti, note e link gestiti nelle Impostazioni, a portata di ricerca nell’avvio rapido.",
   "pkg.maka.quick-library.displayName": "Libreria rapida",
   "pkg.maka.quick-qa.description": "Fai una domanda rapida dall’avvio rapido, sfoglia la cronologia recente e continua qualsiasi thread come conversazione completa.",

@@ -76,12 +76,11 @@ export type Attached = { tool: UiContributionRef; handle: QuickToolHandle };
 const ENABLED_KEY = 'maka.quick-launcher.tools-enabled';
 
 const DISABLED_KEY = 'maka.quick-launcher.disabled-plugins';
+const LEGACY_CONVERSATIONS_PLUGIN_KEY = JSON.stringify(['conversations-ui']);
+const CURRENT_QUICK_CHAT_PLUGIN_KEY = JSON.stringify(['quick-chat-ui']);
 export const dictationTool = (tool: UiContributionRef) =>
   tool.instance.package.id === 'maka.dictation' && tool.id === 'tool';
-export const conversationTool = (tool: UiContributionRef) =>
-  tool.instance.package.id === 'maka.conversations' && tool.id === 'quickConversations';
 export function quickPluginName(tool: UiContributionRef): string {
-  if (conversationTool(tool)) return 'Maka';
   const { presentation, package: owner } = tool.instance;
   return (presentation && localizedPresentation(presentation).displayName) || owner.id;
 }
@@ -134,10 +133,21 @@ export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
   const ready = signal(false);
   Storage.getItem(DISABLED_KEY)
     .then((raw) => {
-      if (raw) {
-        const keys: unknown = JSON.parse(raw);
-        if (Array.isArray(keys))
-          disabled.set(new Set(keys.filter((key) => typeof key === 'string')));
+      if (!raw) return;
+      const keys: unknown = JSON.parse(raw);
+      if (!Array.isArray(keys)) return;
+      const next = new Set(keys.filter((key): key is string => typeof key === 'string'));
+      let migrated = false;
+      if (next.delete(LEGACY_CONVERSATIONS_PLUGIN_KEY)) {
+        next.add(CURRENT_QUICK_CHAT_PLUGIN_KEY);
+        migrated = true;
+      }
+      disabled.set(next);
+      if (migrated) {
+        const value = JSON.stringify([...next]);
+        saving = saving
+          .then(() => Storage.setItem(DISABLED_KEY, value))
+          .catch((reason) => failure.set(reason));
       }
     })
     .catch((reason) => failure.set(reason))
@@ -223,13 +233,14 @@ export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
     page,
     configurable: (tool) => page(tool) !== undefined || ownEntries(tool).length > 0,
     title(tool) {
-      if (conversationTool(tool)) return quickPluginName(tool);
       const own = page(tool);
       if (own) return contributionTitle(own);
       const names = ownEntries(tool).map((item) => item.entry.title);
-      if (names.length > 0) return names.join(' · ');
+      if (names.length === 1) return names[0]!;
       const name = builtInNames[tool.instance.package.id];
-      return name ? tr(name) : tool.instance.path.join(' / ');
+      if (name) return tr(name);
+      if (tool.instance.presentation) return quickPluginName(tool);
+      return names.length > 0 ? names.join(' · ') : tool.instance.path.join(' / ');
     },
   };
 }
