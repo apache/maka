@@ -20,6 +20,7 @@
 import { cleanup, effect, keymap, platform, signal, View, type JSX } from 'nsh';
 import type { UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { RoomWorkspaceInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import type { RoomComposerPromptAction } from '../../../../products/maka/workbench/app/RoomComposer';
 import { createRoomWorkspace } from '../../../../products/maka/workbench/app/RoomWorkspace';
 import {
   Workbench,
@@ -70,6 +71,7 @@ export function RoomView(props: {
   runtime?: UiRuntime<JSX.Element> | null;
   input: RoomWorkspaceInput<JSX.Element>;
   renderAgentSide?: RoomSidePaneFactory;
+  deliverSidePrompt?: (sessionId: string, action: RoomComposerPromptAction) => boolean;
 }) {
   const input = props.input;
   const selected = input.sessionId;
@@ -100,6 +102,16 @@ export function RoomView(props: {
       ...(selected() === null ? [] : [selected()!]),
       ...(sideAgentId() === null ? [] : [sideAgentId()!]),
     ],
+    prompt: (sessionId, action) => {
+      const side = sideAgentId();
+      if (sessionId && side && sessionId === side) {
+        return props.deliverSidePrompt?.(sessionId, action) ?? false;
+      }
+      if (!sessionId || sessionId === selected()) {
+        return rooms.deliverPrompt(action);
+      }
+      return false;
+    },
     blocked: () => input.blocked() || !input.visible(),
     directory: () => rooms.directory(),
     report: (reason) => rooms.report(reason),

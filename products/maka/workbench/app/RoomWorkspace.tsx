@@ -43,6 +43,7 @@ import type {
   AgentSessionChanged,
   AgentWorkspaceSelection,
   HistoryPosition,
+  QuoteRef,
   StageActiveContext,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
@@ -88,7 +89,11 @@ import { LoadingIndicator } from './Loading';
 import { sessionIdFromLink } from './skillTokenText';
 import { ImageViewer } from './ImageViewer';
 import type { ImagePreview } from './ImageThumbnail';
-import { RoomComposer, type RoomComposerHandle } from './RoomComposer';
+import {
+  RoomComposer,
+  type RoomComposerHandle,
+  type RoomComposerPromptAction,
+} from './RoomComposer';
 import { RoomMessageRow } from './RoomMessageRow';
 import {
   RoomEmptySeating,
@@ -1052,6 +1057,7 @@ export function createRoomWorkspace(options: {
     navigation: navigationView,
     content,
     flush: () => composer?.flush() ?? Promise.resolve(),
+    deliverPrompt: (action: RoomComposerPromptAction) => composer?.deliverPrompt(action) ?? false,
     directory: () => (selected() ? known().get(selected()!)?.workspace.path : undefined),
     report: (reason: unknown) => error.set(reasonText(reason)),
   };

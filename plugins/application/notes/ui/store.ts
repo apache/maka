@@ -103,7 +103,14 @@ function unwrapMutationReply<T>(attempt: { reply: unknown }): T {
 export const VIDEO_ASSET_EXT_RE = /\.(mp4|m4v|mov|webm|mkv|ogv)(\?.*)?$/i;
 
 export function formatNoteUri(id: string): string {
-  return `note://${id.replace(/%/g, '%25').replace(/#/g, '%23').replace(/\?/g, '%3F')}`;
+  const encoded = id
+    .replace(/%/g, '%25')
+    .replace(/#/g, '%23')
+    .replace(/\?/g, '%3F')
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29')
+    .replace(/\s/g, (ch) => encodeURIComponent(ch));
+  return `note://${encoded}`;
 }
 
 export function parseNoteUri(uri: string): string {

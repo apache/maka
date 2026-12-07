@@ -40,6 +40,7 @@ import type {
   AgentSendDelivery,
   AgentSendResult,
   AgentSession,
+  QuoteRef,
   StageActiveContext,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { buildStageContextPayload } from './stage/resources';
@@ -114,7 +115,18 @@ import { ComposerShelf, ComposerShelfRow } from './Feedback';
 import { LoadingIndicator } from './Loading';
 import { motionEnabled } from './roomMotion';
 
-export type RoomComposerHandle = { flush(): Promise<void>; reply(message: AgentRoomMessage): void };
+export type RoomComposerPromptAction = {
+  text?: string;
+  quotes?: QuoteRef[];
+  files?: readonly { readonly name: string; readonly mime: string; readonly data: Uint8Array }[];
+  mode: 'insert' | 'send';
+};
+
+export type RoomComposerHandle = {
+  flush(): Promise<void>;
+  reply(message: AgentRoomMessage): void;
+  deliverPrompt(action: RoomComposerPromptAction): boolean;
+};
 
 type MentionSection = 'all' | 'members' | 'roles' | 'rooms' | 'others';
 
@@ -313,6 +325,21 @@ export function RoomComposer(props: {
     changed();
   };
 
+  const formatRoomPromptBlock = (action: RoomComposerPromptAction): string => {
+    const parts: string[] = [];
+    for (const quote of action.quotes ?? []) {
+      const header = quote.label ? `> **${quote.label}**\n` : '';
+      const quoted = quote.text
+        .split(/\r?\n/)
+        .map((line) => `> ${line}`)
+        .join('\n');
+      const block = quote.note ? `${header}${quoted}\n\n${quote.note}` : `${header}${quoted}`;
+      parts.push(block);
+    }
+    if (action.text?.trim()) parts.push(action.text.trim());
+    return parts.join('\n\n');
+  };
+
   const handle: RoomComposerHandle = {
     flush,
     reply(message) {
@@ -323,6 +350,49 @@ export function RoomComposer(props: {
       if (sender) addExtraMention(sender);
       changed();
       editor()?.focus();
+    },
+    deliverPrompt(action) {
+      if (!ready() || busy() || pending() !== null) return false;
+      const incoming = formatRoomPromptBlock(action);
+      const fileList = action.files ?? [];
+      if (!incoming && fileList.length === 0) return false;
+      const existing = text().trim();
+      const hasExistingDraft =
+        existing.length > 0 ||
+        attachments.files().length > 0 ||
+        replyTo() !== null ||
+        extraMentions().length > 0;
+      const hasRecipientMention =
+        extractInlineMentionIds(incoming).length > 0 ||
+        extractInlineRoleMentions(incoming).length > 0;
+      if (fileList.length > 0) {
+        attachments.observeIntake(
+          attachments.client.beginIntake({
+            kind: 'paste',
+            uris: [],
+            files: fileList.map((f) => ({ name: f.name, mime: f.mime, data: f.data })),
+          }),
+        );
+      }
+      if (incoming) {
+        text.set(existing ? `${existing}\n\n${incoming}` : incoming);
+        changed();
+      }
+      // Only auto-send in a Room when the incoming payload explicitly addresses a member/role,
+      // carries no unattached draft state, and the composer can send immediately; otherwise stage
+      // it in the focused composer so the user can @-mention the target Room participant safely.
+      if (
+        action.mode === 'send' &&
+        !hasExistingDraft &&
+        fileList.length === 0 &&
+        hasRecipientMention &&
+        canSend()
+      ) {
+        void send();
+      } else {
+        editor()?.focus();
+      }
+      return true;
     },
   };
   let roleWatch: { close(): Promise<void> } | null = null;
