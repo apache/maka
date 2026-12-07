@@ -248,6 +248,10 @@ async fn emit_output(
 }
 
 pub async fn serve_front() -> io::Result<()> {
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut host_in = frames(tokio::io::stdin());
     let first = host_in
         .next()
@@ -340,10 +344,6 @@ pub async fn serve_front() -> io::Result<()> {
     let mut max_client_id = 0u64;
     let mut host_detached = false;
     let mut close_deadline: Option<tokio::time::Instant> = None;
-    #[cfg(unix)]
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    #[cfg(unix)]
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let wait_termination = async {
         #[cfg(unix)]
         tokio::select! {
@@ -371,11 +371,17 @@ pub async fn serve_front() -> io::Result<()> {
                                 "method": "session/close",
                                 "params": { "sessionId": session_id }
                             });
-                            if write_json_line(&mut stdin, &close).await.is_err() {
-                                break;
+                            let deadline = tokio::time::Instant::now() + CLOSE_TIMEOUT;
+                            close_deadline = Some(deadline);
+                            match tokio::time::timeout_at(
+                                deadline,
+                                write_json_line(&mut stdin, &close),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => state = SessionState::Closing { close_id },
+                                Ok(Err(_)) | Err(_) => break,
                             }
-                            state = SessionState::Closing { close_id };
-                            close_deadline = Some(tokio::time::Instant::now() + CLOSE_TIMEOUT);
                         }
                         SessionState::Opening { .. } | SessionState::Closing { .. } => break,
                     }
@@ -398,7 +404,15 @@ pub async fn serve_front() -> io::Result<()> {
                                     .map(str::to_owned);
                             }
                         }
-                        if let Err(error) = write_line(&mut stdin, &row).await {
+                        let written = tokio::select! {
+                            biased;
+                            () = &mut wait_termination, if !signal_received => {
+                                signal_received = true;
+                                break;
+                            }
+                            result = write_line(&mut stdin, &row) => result,
+                        };
+                        if let Err(error) = written {
                             if error.kind() == io::ErrorKind::BrokenPipe {
                                 break;
                             }
@@ -416,11 +430,17 @@ pub async fn serve_front() -> io::Result<()> {
                                     "method": "session/close",
                                     "params": { "sessionId": session_id }
                                 });
-                                if write_json_line(&mut stdin, &close).await.is_err() {
-                                    break;
+                                let deadline = tokio::time::Instant::now() + CLOSE_TIMEOUT;
+                                close_deadline = Some(deadline);
+                                match tokio::time::timeout_at(
+                                    deadline,
+                                    write_json_line(&mut stdin, &close),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => state = SessionState::Closing { close_id },
+                                    Ok(Err(_)) | Err(_) => break,
                                 }
-                                state = SessionState::Closing { close_id };
-                                close_deadline = Some(tokio::time::Instant::now() + CLOSE_TIMEOUT);
                             }
                             SessionState::Opening { .. } | SessionState::Closing { .. } => break,
                         }

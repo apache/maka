@@ -259,9 +259,6 @@ impl Engine {
             if self.resolve_recovered_cells(claim, &view, at).await? {
                 continue;
             }
-            if view.has_unsettled_recovery() {
-                return Ok(None);
-            }
             let diagnostic = "The external executor changed while the run was interrupted";
             let mut facts = Vec::new();
             let (terminal, diagnostic) = match &view.external {
@@ -303,6 +300,9 @@ impl Engine {
                 None if view.stopped => (Terminal::Cancelled, Some(diagnostic.into())),
                 None => (Terminal::Failed, Some(diagnostic.into())),
             };
+            if view.has_unsettled_recovery_for(&terminal) {
+                return Ok(None);
+            }
             let pending_cells = match terminal {
                 Terminal::Completed => view.cells.values().any(|cell| cell.pending()),
                 Terminal::Cancelled | Terminal::Failed => view

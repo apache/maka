@@ -322,7 +322,8 @@ fn recovered_cell(view: &RunView, tool: &maka_agent_state::fold::Tool) -> Option
         return None;
     }
     let cell = view.original_cell(tool)?;
-    (!cell.has_unsettled_effects()).then_some(cell.id)
+    (!cell.has_unsettled_effects() || (view.stopped && cell.settled_for_cancellation()))
+        .then_some(cell.id)
 }
 
 pub(crate) fn recovery_action(view: &RunView, live: &Live) -> Option<Action> {
@@ -345,8 +346,10 @@ pub(crate) fn recovery_action(view: &RunView, live: &Live) -> Option<Action> {
                     AcceptedResult::CellRecovered { cell },
                 ))
             } else if let Some(cell) = view.original_cell(parent) {
-                (cell.has_unsettled_effects() && !live.cells_observed.contains(&cell.id))
-                    .then_some(Action::ObserveCell(cell.id))
+                (cell.has_unsettled_effects()
+                    && !cell.settled_for_cancellation()
+                    && !live.cells_observed.contains(&cell.id))
+                .then_some(Action::ObserveCell(cell.id))
             } else {
                 (!live.looked_up.contains(tool)).then(|| Action::Lookup(tool.clone()))
             }
@@ -367,8 +370,10 @@ pub(crate) fn recovery_action(view: &RunView, live: &Live) -> Option<Action> {
             .and_then(|tool| observe_tool(&tool.key)),
         BlockerKind::CodeCellRecoveryUnavailable { cell } => {
             let cell = view.recovery_cell(cell)?;
-            (cell.has_unsettled_effects() && !live.cells_observed.contains(&cell.id))
-                .then_some(Action::ObserveCell(cell.id))
+            (cell.has_unsettled_effects()
+                && !cell.settled_for_cancellation()
+                && !live.cells_observed.contains(&cell.id))
+            .then_some(Action::ObserveCell(cell.id))
         }
         BlockerKind::ExternalPublicationItem { key, .. } => {
             let publication = view.external.as_ref()?.publication.as_ref()?;

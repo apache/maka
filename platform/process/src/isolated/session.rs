@@ -54,22 +54,48 @@ impl SessionSpool {
                 #[cfg(windows)]
                 super::fs::create(&pinned.owner, name.as_ref())
             };
-            // Hold an OS-level exclusive lock before writing started.json so an
-            // observer can prove helper exit even after SIGKILL or sudden crash.
-            let lock = file("session.lock")?;
-            lock.try_lock().map_err(io::Error::other)?;
-            let mut started = file("started.json")?;
-            started.write_all(
-                &serde_json::to_vec(&Started {
-                    helper_pid: std::process::id(),
-                })
-                .map_err(io::Error::other)?,
-            )?;
-            started.sync_all()?;
-            let input = file("stdin.bin")?;
-            let output = file("stdout.bin")?;
-            file("stderr.bin")?;
-            Ok::<_, io::Error>((snapshot, lock, input, output))
+            // Lock a hidden pending file first, then publish it atomically as
+            // session.lock only after started.json and stream files exist so an
+            // observer never sees an unlocked or half-initialized session.lock.
+            let pending_lock = ".session.lock.pending";
+            let lock = file(pending_lock)?;
+            let published = (|| {
+                lock.try_lock().map_err(io::Error::other)?;
+                let mut started = file("started.json")?;
+                started.write_all(
+                    &serde_json::to_vec(&Started {
+                        helper_pid: std::process::id(),
+                    })
+                    .map_err(io::Error::other)?,
+                )?;
+                started.sync_all()?;
+                let input = file("stdin.bin")?;
+                let output = file("stdout.bin")?;
+                file("stderr.bin")?;
+                #[cfg(unix)]
+                super::fs::rename_noreplace(&pinned.owner, pending_lock, "session.lock")?;
+                #[cfg(windows)]
+                super::fs::rename_noreplace(
+                    &lock,
+                    &pinned.owner,
+                    std::ffi::OsStr::new("session.lock"),
+                )?;
+                Ok::<_, io::Error>((input, output))
+            })();
+            match published {
+                Ok((input, output)) => Ok::<_, io::Error>((snapshot, lock, input, output)),
+                Err(error) => {
+                    #[cfg(unix)]
+                    let _ = rustix::fs::unlinkat(
+                        &pinned.owner,
+                        pending_lock,
+                        rustix::fs::AtFlags::empty(),
+                    );
+                    #[cfg(windows)]
+                    let _ = super::fs::mark_deleted(&lock);
+                    Err(error)
+                }
+            }
         })
         .await
         .map_err(io::Error::other)??;

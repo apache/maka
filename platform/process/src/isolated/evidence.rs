@@ -35,9 +35,11 @@ mod watch {
     struct Handler {
         changed: wake::Sender<()>,
         failed: Arc<AtomicBool>,
+        has_session_lock: Arc<AtomicBool>,
         settled: mpsc::Sender<()>,
         owner: PathBuf,
         target: PathBuf,
+        session_lock: PathBuf,
     }
     impl EventHandler for Handler {
         fn handle_event(&mut self, event: notify::Result<notify::Event>) {
@@ -48,17 +50,29 @@ mod watch {
                 Ok(event)
                     if !event.need_rescan()
                         && !event.paths.is_empty()
-                        && !event
-                            .paths
-                            .iter()
-                            .any(|path| path == &self.target || path == &self.owner) =>
+                        && !event.paths.iter().any(|path| {
+                            path == &self.target
+                                || path == &self.session_lock
+                                || path == &self.owner
+                        }) =>
                 {
                     return;
+                }
+                Ok(event) => {
+                    if event.need_rescan()
+                        || event
+                            .paths
+                            .iter()
+                            .any(|path| path == &self.session_lock || path == &self.owner)
+                    {
+                        if self.session_lock.exists() {
+                            self.has_session_lock.store(true, Ordering::Release);
+                        }
+                    }
                 }
                 Err(_) => {
                     self.failed.store(true, Ordering::Release);
                 }
-                _ => {}
             }
             let _ = self.changed.try_send(());
         }
@@ -98,6 +112,7 @@ mod watch {
         registration: Registration,
         changed: wake::Receiver<()>,
         failed: Arc<AtomicBool>,
+        has_session_lock: Arc<AtomicBool>,
     }
     impl EvidenceWatch {
         pub async fn open(
@@ -113,15 +128,21 @@ mod watch {
                     EvidenceInterest::ChildExited => "exited.json",
                     EvidenceInterest::Cleanup => "closure.json",
                 });
+                let session_lock = owner.join("session.lock");
                 let (send, changed) = wake::channel(1);
                 let (done, settled) = mpsc::channel();
                 let failed = Arc::new(AtomicBool::new(false));
+                let has_session_lock = Arc::new(AtomicBool::new(
+                    open_optional(&pinned.owner, "session.lock")?.is_some(),
+                ));
                 let handler = Handler {
                     changed: send,
                     failed: failed.clone(),
+                    has_session_lock: has_session_lock.clone(),
                     settled: done,
                     owner: owner.clone(),
                     target,
+                    session_lock,
                 };
                 let mut watcher = match RecommendedWatcher::new(
                     handler,
@@ -163,6 +184,7 @@ mod watch {
                     registration,
                     changed,
                     failed,
+                    has_session_lock,
                 })
             })
             .await
@@ -191,9 +213,11 @@ mod watch {
             if self.failed.load(Ordering::Acquire) {
                 return Err(io::Error::other("original evidence notification unavailable").into());
             }
-            if matches!(self.interest, EvidenceInterest::Cleanup) {
-                // Re-check periodically so a helper killed via SIGKILL without
-                // writing closure.json still converges via its released lock/PID.
+            if matches!(self.interest, EvidenceInterest::Cleanup)
+                && self.has_session_lock.load(Ordering::Acquire)
+            {
+                // Re-check periodically only for SessionSpool tasks so a helper
+                // killed via SIGKILL converges via its released session.lock.
                 match tokio::time::timeout(
                     std::time::Duration::from_millis(500),
                     self.changed.recv(),
