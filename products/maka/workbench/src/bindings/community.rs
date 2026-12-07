@@ -19,7 +19,24 @@
 
 use nsh_core::prelude::*;
 use serde::Deserialize;
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
+
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+
+fn http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(SEARCH_TIMEOUT)
+                .user_agent("Maka-community-discovery")
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 #[derive(Clone, JsObject)]
 pub struct Repository {
@@ -67,11 +84,7 @@ pub async fn search(text: String, page: u32, locale: String) -> Result<Page, Str
         })
         .collect();
     let query = format!("topic:maka-plugin archived:false fork:true {keywords}");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent("Maka-community-discovery")
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client()?.clone();
     let mut url =
         url::Url::parse("https://api.github.com/search/repositories").expect("GitHub API URL");
     url.query_pairs_mut()
@@ -146,6 +159,7 @@ pub async fn search(text: String, page: u32, locale: String) -> Result<Page, Str
 async fn bundle_available(client: &reqwest::Client, url: &str) -> bool {
     client
         .head(url)
+        .timeout(PROBE_TIMEOUT)
         .send()
         .await
         .is_ok_and(|response| response.status().is_success())
@@ -182,7 +196,7 @@ fn category(manifest: &serde_json::Value) -> &'static str {
 
 async fn manifest(client: &reqwest::Client, repo: &str) -> serde_json::Value {
     let url = format!("https://raw.githubusercontent.com/{repo}/HEAD/maka.extension.json");
-    let Ok(mut response) = client.get(url).send().await else {
+    let Ok(mut response) = client.get(url).timeout(PROBE_TIMEOUT).send().await else {
         return serde_json::Value::Null;
     };
     let mut bytes = Vec::new();

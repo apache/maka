@@ -54,8 +54,15 @@ impl ManagementTarget {
             source,
             store,
             writes: Arc::new(tokio::sync::Mutex::new(())),
+            read_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }))
     }
+}
+
+pub(super) struct ReadSnapshot {
+    pub(super) source: DeploymentRef,
+    pub(super) plan: maka_plugin_core::plan::Plan,
+    presentations: BTreeMap<PackageRef, maka_plugin_core::package::PackagePresentation>,
 }
 
 #[derive(Clone)]
@@ -63,6 +70,7 @@ struct Manager {
     source: DeploymentRef,
     store: Arc<RootStore>,
     writes: Arc<tokio::sync::Mutex<()>>,
+    read_cache: Arc<tokio::sync::Mutex<Option<Arc<ReadSnapshot>>>>,
 }
 impl Manager {
     async fn metadata(
@@ -74,6 +82,51 @@ impl Manager {
             .map_err(|error| error.to_string())?
             .ok_or("managed deployment not found".into())
     }
+    pub(super) async fn read_snapshot(&self, source: &DeploymentRef) -> Result<Arc<ReadSnapshot>> {
+        if source.state_domain != self.source.state_domain
+            || source.deployment != self.source.deployment
+        {
+            return Err("foreign managed deployment source".into());
+        }
+        // Committed revisions are immutable while retained, but superseded
+        // revisions can be deleted from SQLite; verify retention before reuse.
+        if self
+            .store
+            .read_application_metadata_at(source)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            let mut cache = self.read_cache.lock().await;
+            if cache.as_ref().is_some_and(|entry| &entry.source == source) {
+                *cache = None;
+            }
+            return Err("managed source not found".into());
+        }
+        let mut cache = self.read_cache.lock().await;
+        if let Some(entry) = cache.as_ref().filter(|entry| &entry.source == source) {
+            return Ok(Arc::clone(entry));
+        }
+        let loaded = self
+            .store
+            .load_application_at(source)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("managed source not found")?;
+        let presentations = loaded
+            .packages()
+            .iter()
+            .map(|package| (package.application_ref(), package.manifest().presentation()))
+            .collect();
+        let (_, _, plan, _) = loaded.into_parts();
+        let entry = Arc::new(ReadSnapshot {
+            source: source.clone(),
+            plan,
+            presentations,
+        });
+        *cache = Some(Arc::clone(&entry));
+        Ok(entry)
+    }
     async fn instances(&self, input: Value) -> Result<Value> {
         let request: DeploymentInstances =
             serde_json::from_value(input).map_err(|e| e.to_string())?;
@@ -81,18 +134,8 @@ impl Manager {
             DeploymentInstances::Start {} => (self.metadata().await?.source.reference, None),
             DeploymentInstances::Continue { source, after } => (source, after),
         };
-        if source.state_domain != self.source.state_domain
-            || source.deployment != self.source.deployment
-        {
-            return Err("foreign managed deployment source".into());
-        }
-        let loaded = self
-            .store
-            .load_application_at(&source)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("managed source not found")?;
-        let plan = loaded.plan();
+        let snapshot = self.read_snapshot(&source).await?;
+        let plan = &snapshot.plan;
         if after
             .as_ref()
             .is_some_and(|after| !plan.instances().contains_key(after))
@@ -111,11 +154,10 @@ impl Manager {
                 instance: instance.identity.clone(),
                 path: instance.path.clone(),
                 package: instance.package.clone(),
-                presentation: loaded
-                    .packages()
-                    .iter()
-                    .find(|package| package.application_ref() == instance.package)
-                    .map(|package| package.manifest().presentation())
+                presentation: snapshot
+                    .presentations
+                    .get(&instance.package)
+                    .cloned()
                     .unwrap_or_default(),
                 use_package: instance.use_package.clone(),
                 structural: instance.entry.is_none(),
@@ -737,6 +779,7 @@ fn provide_manager(
                             source: persistence.source().clone(),
                             store: persistence.store().clone(),
                             writes,
+                            read_cache: Arc::new(tokio::sync::Mutex::new(None)),
                         },
                     };
                     Ok::<_, String>(Arc::new(manager))
@@ -781,4 +824,125 @@ pub fn native() -> maka_plugin_core::package::NativeDefinition {
             maka_plugin_core::deployment::management::deployment_manager_contract(),
         )],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_event_log::{
+        ROOT_MIGRATIONS,
+        root::{RootNamespaces, RootOwner, private_directory},
+    };
+    use maka_packages::Package;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn read_snapshot_reuses_cached_revision_and_evicts_released_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_path = temp.path().join("root");
+        let ownership = temp.path().join("ownership");
+        let control = temp.path().join("control");
+        private_directory(&ownership).unwrap();
+        private_directory(&control).unwrap();
+        let namespaces = RootNamespaces { ownership, control };
+        maka_event_log::root::initialize(&root_path, &namespaces).unwrap();
+        let owner = RootOwner::open(&root_path, &namespaces).unwrap();
+        let store = Arc::new(
+            RootStore::open(Arc::new(owner), ROOT_MIGRATIONS)
+                .await
+                .unwrap(),
+        );
+        let package = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.cache.pkg",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "native", "implementation": DEPLOYMENT_MANAGER },
+                        "configuration": { "type": "object" },
+                        "exports": {
+                            "Management": {
+                                "contract": deployment_manager_contract(),
+                                "availability": "required"
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+        let deployment = uuid::Uuid::new_v4();
+        let key = uuid::Uuid::new_v4();
+        let input = serde_json::from_value(json!({
+            "instances": {
+                "management": {
+                    "key": key,
+                    "package": { "source": "pinned", "package": package.application_ref() },
+                    "usePackage": "host"
+                }
+            }
+        }))
+        .unwrap();
+        let rev1 = store
+            .commit_application(deployment, 0, input, Vec::new(), vec![package.clone()])
+            .await
+            .unwrap();
+        let target = ManagementTarget::from_source(store.clone(), rev1.clone())
+            .await
+            .unwrap();
+        let manager = target.0;
+
+        let first = manager.read_snapshot(&rev1).await.unwrap();
+        let second = manager.read_snapshot(&rev1).await.unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated reads of the same committed revision should reuse the cached snapshot"
+        );
+
+        let input_v2 = serde_json::from_value(json!({
+            "instances": {
+                "management": {
+                    "key": key,
+                    "package": { "source": "pinned", "package": package.application_ref() },
+                    "usePackage": "host",
+                    "disabled": true
+                }
+            }
+        }))
+        .unwrap();
+        let rev2 = store
+            .commit_application(
+                deployment,
+                rev1.revision,
+                input_v2,
+                Vec::new(),
+                vec![package],
+            )
+            .await
+            .unwrap();
+        store
+            .release_superseded_application_sources(&rev2)
+            .await
+            .unwrap();
+
+        let err = manager
+            .read_snapshot(&rev1)
+            .await
+            .err()
+            .expect("released revision must not be served from cache");
+        assert!(
+            err.to_string().contains("managed source not found"),
+            "unexpected error for released revision: {err}"
+        );
+        assert!(manager.read_cache.lock().await.is_none());
+
+        let rev2_first = manager.read_snapshot(&rev2).await.unwrap();
+        let rev2_second = manager.read_snapshot(&rev2).await.unwrap();
+        assert!(Arc::ptr_eq(&rev2_first, &rev2_second));
+        assert_eq!(rev2_first.source, rev2);
+
+        store.drain().await;
+    }
 }
