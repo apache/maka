@@ -2191,6 +2191,7 @@
   "Pairing link expired": "配對連結已到期",
   "Parent": "上一層",
   "Parent disabled": "父外掛已停用",
+  "Partially enabled": "部分已啟用",
   "Parent folder": "上一層資料夾",
   "Parent workspace folder": "上一層工作區資料夾",
   "Paste a single invitation link to enroll this computer and immediately access all other computers on that server.": "貼上一條邀請連結即可讓本機入網，並立即存取該伺服器下的所有其他電腦。",

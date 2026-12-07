@@ -2191,6 +2191,7 @@
   "Pairing link expired": "페어링 링크 만료됨",
   "Parent": "상위",
   "Parent disabled": "상위 플러그인 비활성화됨",
+  "Partially enabled": "일부 활성화됨",
   "Parent folder": "상위 폴더",
   "Parent workspace folder": "상위 워크스페이스 폴더",
   "Paste a single invitation link to enroll this computer and immediately access all other computers on that server.": "초대 링크 하나만 붙여넣으면 이 컴퓨터가 등록되고 해당 서버의 다른 모든 컴퓨터에 바로 접근할 수 있습니다.",
