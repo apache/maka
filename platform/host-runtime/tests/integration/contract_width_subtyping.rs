@@ -506,8 +506,35 @@ async fn width_subtyping_enforces_declared_method_subset_across_native_ui_and_en
             .unwrap(),
             product_methods: Default::default(),
         };
+        // Re-configuring with product_methods: ["svc"] and the narrowed grant succeeds through
+        // both Endpoints::capture and validate_product_methods without deadlocking.
+        let narrowed_product_config = Configuration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "consumer": {
+                    "consumer": [gateway_key],
+                    "import": "consumer",
+                    "grant": { "methods": ["probe"], "recovery": false }
+                },
+                "svc": {
+                    "consumer": [gateway_key],
+                    "import": "svc",
+                    "grant": { "methods": ["ping"], "recovery": false }
+                }
+            }))
+            .unwrap(),
+            product_methods: ["svc".to_string()].into_iter().collect(),
+        };
+        client
+            .configure(
+                client.source().clone(),
+                configuration.clone(),
+                narrowed_product_config.clone(),
+            )
+            .await
+            .unwrap();
+
         let widen_err = client
-            .configure(client.source().clone(), configuration, overbroad_config)
+            .configure(client.source().clone(), narrowed_product_config, overbroad_config)
             .await
             .unwrap_err();
         assert!(
@@ -653,6 +680,326 @@ async fn unavailable_import_rejects_endpoint_grant_outside_consumer_subset() {
             error.contains("invalid Application endpoint grant"),
             "unexpected error: {error}"
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn binding_candidates_excludes_narrowed_forwarded_export_for_wide_consumer() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        private_directory(dir.path()).unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+
+        let full = provider_contract(&["ping", "secret"]);
+        let subset = provider_contract(&["ping"]);
+        let mgmt_contract = maka_host_runtime::application::management::native().exports["Management"].clone();
+
+        let provider_pkg = host_package(
+            "test.cand.provider",
+            json!({
+                "implementation": { "kind": "native", "implementation": PROVIDER_IMPL },
+                "configuration": { "type": "object" },
+                "exports": {
+                    "svc": { "contract": full, "availability": "required" }
+                }
+            }),
+        );
+        let child_pkg = host_package(
+            "test.cand.child",
+            json!({
+                "implementation": { "kind": "native", "implementation": CONSUMER_IMPL },
+                "configuration": { "type": "object" },
+                "imports": {
+                    "svc": { "contract": subset, "cardinality": { "kind": "one" } }
+                },
+                "exports": {
+                    "api": { "contract": consumer_contract(), "availability": "required" }
+                }
+            }),
+        );
+        let wrapper_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.cand.wrapper",
+                "application": {
+                    "composition": {
+                        "parameters": {},
+                        "imports": {
+                            "svc": { "contract": subset, "cardinality": { "kind": "one" } }
+                        },
+                        "exports": {
+                            "Forwarded": { "kind": "import", "name": "svc" }
+                        },
+                        "children": {
+                            "inner": {
+                                "key": Uuid::new_v4(),
+                                "package": { "source": "pinned", "package": child_pkg.application_ref() },
+                                "usePackage": "host",
+                                "bindings": {
+                                    "svc": [{ "kind": "import", "name": "svc" }]
+                                }
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+        let wide_pkg = host_package(
+            "test.cand.wide",
+            json!({
+                "implementation": { "kind": "native", "implementation": CONSUMER_IMPL },
+                "configuration": { "type": "object" },
+                "imports": {
+                    "svc": { "contract": full, "cardinality": { "kind": "one" } }
+                }
+            }),
+        );
+        let mgmt_pkg = host_package(
+            "test.cand.mgmt",
+            json!({
+                "implementation": {
+                    "kind": "native",
+                    "implementation": maka_host_runtime::application::management::DEPLOYMENT_MANAGER
+                },
+                "configuration": { "type": "object" },
+                "exports": {
+                    "Management": { "contract": mgmt_contract, "availability": "required" }
+                }
+            }),
+        );
+        let gateway_pkg = host_package(
+            "test.cand.gateway",
+            json!({
+                "implementation": { "kind": "native", "implementation": GATEWAY },
+                "configuration": { "type": "object" },
+                "imports": {
+                    "management": { "contract": mgmt_contract, "cardinality": { "kind": "one" } }
+                }
+            }),
+        );
+
+        let provider_key = Uuid::new_v4();
+        let wrapper_key = Uuid::new_v4();
+        let mgmt_key = Uuid::new_v4();
+        let gateway_key = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "provider": {
+                            "key": provider_key,
+                            "package": { "source": "pinned", "package": provider_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "wrapper": {
+                            "key": wrapper_key,
+                            "package": { "source": "pinned", "package": wrapper_pkg.application_ref() },
+                            "usePackage": "composition",
+                            "bindings": {
+                                "svc": [{ "kind": "instance", "path": ["provider"], "export": "svc" }]
+                            }
+                        },
+                        "management": {
+                            "key": mgmt_key,
+                            "package": { "source": "pinned", "package": mgmt_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "management": [{ "kind": "instance", "path": ["management"], "export": "Management" }]
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+                vec![],
+                vec![
+                    provider_pkg.clone(),
+                    child_pkg.clone(),
+                    wrapper_pkg.clone(),
+                    wide_pkg.clone(),
+                    mgmt_pkg.clone(),
+                    gateway_pkg.clone(),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let configuration = Configuration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "management": {
+                    "consumer": [gateway_key],
+                    "import": "management",
+                    "grant": { "methods": ["bindingCandidates"], "recovery": false }
+                }
+            }))
+            .unwrap(),
+            product_methods: Default::default(),
+        };
+        store
+            .select_committed_application_launch(
+                source.clone(),
+                serde_json::to_value(&configuration).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let mut registry = NativeRegistry::default();
+        registry
+            .insert(
+                PROVIDER_IMPL.into(),
+                Arc::new(|_context: NativeContext, _config| {
+                    let export = provider_contract(&["ping", "secret"]);
+                    Box::pin(async move {
+                        NativeActivation {
+                            exports: Ok(BTreeMap::from([(
+                                "svc".into(),
+                                Published {
+                                    contract: export,
+                                    value: Arc::new(ProviderHandler) as Arc<dyn Handler>,
+                                },
+                            )])),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+        registry
+            .insert(
+                CONSUMER_IMPL.into(),
+                Arc::new(|context: NativeContext, _config| {
+                    let export = consumer_contract();
+                    let services = context.services().clone();
+                    Box::pin(async move {
+                        NativeActivation {
+                            exports: Ok(BTreeMap::from([(
+                                "api".into(),
+                                Published {
+                                    contract: export,
+                                    value: Arc::new(ConsumerHandler { services })
+                                        as Arc<dyn Handler>,
+                                },
+                            )])),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+
+
+        let host = Host::open_with_options(
+            store.clone(),
+            deployment,
+            registry,
+            None,
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let socket = dir.path().join("host.sock");
+        let listener = LocalListener::bind(&socket).unwrap();
+        let serving = host.clone();
+        let serve_stop = CancellationToken::new();
+        let stop_for_task = serve_stop.clone();
+        let serve_task = tokio::spawn(async move {
+            let _ = serving.serve_local(listener, stop_for_task).await;
+        });
+
+        let client = Client::connect(&socket, None).await.unwrap();
+
+        // Wide consumer ({ping, secret}) must see provider/svc, NOT wrapper/Forwarded ({ping}).
+        let wide_res = call_query(
+            &client,
+            "management",
+            "bindingCandidates",
+            json!({
+                "source": source,
+                "consumer": {
+                    "kind": "package",
+                    "package": wide_pkg.application_ref(),
+                    "usePackage": "host"
+                },
+                "import": "svc",
+                "includePackages": false
+            }),
+        )
+        .await
+        .unwrap();
+        let wide_labels: Vec<&str> = wide_res["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["label"].as_str())
+            .collect();
+        assert!(wide_labels.contains(&"provider / svc"), "labels: {wide_labels:?}");
+        assert!(
+            !wide_labels.contains(&"wrapper / Forwarded"),
+            "narrowed Forwarded export must not be offered to wide consumer: {wide_labels:?}"
+        );
+
+        // Narrow consumer ({ping}) still sees BOTH provider/svc and wrapper/Forwarded.
+        let narrow_res = call_query(
+            &client,
+            "management",
+            "bindingCandidates",
+            json!({
+                "source": source,
+                "consumer": {
+                    "kind": "package",
+                    "package": child_pkg.application_ref(),
+                    "usePackage": "host"
+                },
+                "import": "svc",
+                "includePackages": false
+            }),
+        )
+        .await
+        .unwrap();
+        let narrow_labels: Vec<&str> = narrow_res["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["label"].as_str())
+            .collect();
+        assert!(narrow_labels.contains(&"provider / svc"), "labels: {narrow_labels:?}");
+        assert!(
+            narrow_labels.contains(&"wrapper / Forwarded"),
+            "narrowed Forwarded export must remain available to narrow consumer: {narrow_labels:?}"
+        );
+
+        drop(client);
+        serve_stop.cancel();
+        let _ = serve_task.await;
+        host.shutdown().await.unwrap();
     })
     .await
     .unwrap();

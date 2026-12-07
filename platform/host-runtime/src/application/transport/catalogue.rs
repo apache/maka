@@ -35,6 +35,9 @@ pub struct Description {
     pub provider: InstanceId,
     pub export: String,
     pub contract: Contract,
+    /// Content hash of the provider's full export contract, used by clients to
+    /// verify Host RecoveryContract receipts even when `contract` is narrowed.
+    pub contract_digest: String,
     /// None is a checked declaration without a current executable registration.
     pub registration_epoch: Option<Uuid>,
 }
@@ -115,6 +118,9 @@ impl Catalogue {
                     || description.export.is_empty()
                     || description.contract.transport != Transport::Remote
                     || !matches!(description.contract.interface, Interface::Service { .. })
+                    || !maka_plugin_core::operation::RecoveryContract::is_valid_digest(
+                        &description.contract_digest,
+                    )
                 {
                     return Err("invalid Host endpoint description".into());
                 }

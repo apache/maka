@@ -125,10 +125,14 @@ impl Endpoints {
                 allowed_methods,
             } => {
                 super::policy::check_grant(&contract, allowed_methods.as_deref(), &grant)?;
+                let contract_digest =
+                    maka_plugin_core::operation::RecoveryContract::contract_digest(&contract)
+                        .map_err(|e| e.to_string())?;
                 Entry::Unavailable(Description {
                     provider,
                     export,
                     contract: narrow_contract(&contract, allowed_methods.as_deref()),
+                    contract_digest,
                     registration_epoch: None,
                 })
             }
@@ -178,6 +182,7 @@ impl Endpoints {
                                 endpoint.binding.contract(),
                                 endpoint.binding.allowed_methods(),
                             ),
+                            contract_digest: endpoint.contract_digest.clone(),
                             registration_epoch: Some(endpoint.binding.registration_epoch()),
                         },
                         Entry::Unavailable(description) => description.clone(),

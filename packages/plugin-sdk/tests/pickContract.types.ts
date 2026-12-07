@@ -61,6 +61,13 @@ export const omittedCustom = customPicked.interface.methods.beta;
 // @ts-expect-error unknown key on custom literal contract must be rejected
 export const unknownCustom = pickContract(customLiteral, ['gamma']);
 
+export function pickDynamicUnion(key: 'alpha' | 'beta') {
+  const picked = pickContract(customLiteral, [key]);
+  // @ts-expect-error dynamic union key must be optional on the narrowed result
+  const unsafeMode: string = picked.interface.methods.alpha.mode;
+  return { picked, unsafeMode };
+}
+
 export function pickFromWideContract(contract: ServiceContract) {
   return pickContract(contract, ['dynamicMethod']);
 }

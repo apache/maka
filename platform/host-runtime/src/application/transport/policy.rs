@@ -222,11 +222,19 @@ impl Peers {
 pub struct Endpoint {
     pub(super) binding: Binding,
     pub(super) grant: Grant,
+    pub(super) contract_digest: String,
 }
 impl Endpoint {
     pub fn new(binding: Binding, grant: Grant) -> Result<Self> {
         check_grant(binding.contract(), binding.allowed_methods(), &grant)?;
-        Ok(Self { binding, grant })
+        let contract_digest =
+            maka_plugin_core::operation::RecoveryContract::contract_digest(binding.contract())
+                .map_err(|e| e.to_string())?;
+        Ok(Self {
+            binding,
+            grant,
+            contract_digest,
+        })
     }
 }
 pub(super) fn check_grant(

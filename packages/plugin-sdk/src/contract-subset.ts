@@ -33,6 +33,14 @@ export type ServiceContract = Contract & {
 
 type Exact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 
+type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : never;
+
+type DefiniteKey<K> = string extends K ? never : IsUnion<K> extends true ? never : K;
+
+type TupleDefiniteKeys<T extends readonly string[]> = {
+  [I in keyof T]: T[I] extends string ? DefiniteKey<T[I]> : never;
+}[number];
+
 type ContractKeyFor<C extends ServiceContract> = {
   [K in keyof typeof contracts & keyof ServiceMethods]: Exact<
     C['name'],
@@ -51,13 +59,23 @@ export type ContractMethodName<C extends ServiceContract> =
       : Extract<keyof ServiceMethods[ContractKeyFor<C>], string>
     : Extract<keyof C['interface']['methods'], string>;
 
-export type PickedContract<C extends ServiceContract, M extends string> = Omit<C, 'interface'> & {
+type MethodValue<
+  C extends ServiceContract,
+  K extends string,
+> = K extends keyof C['interface']['methods']
+  ? Exclude<C['interface']['methods'][K], undefined>
+  : ServiceMethod;
+
+export type PickedContract<
+  C extends ServiceContract,
+  T extends readonly [string, ...string[]],
+> = Omit<C, 'interface'> & {
   interface: {
     kind: 'service';
     methods: {
-      [K in M]: K extends keyof C['interface']['methods']
-        ? C['interface']['methods'][K]
-        : ServiceMethod;
+      [K in TupleDefiniteKeys<T>]: MethodValue<C, K>;
+    } & {
+      [K in Exclude<T[number], TupleDefiniteKeys<T>>]?: MethodValue<C, K>;
     };
   };
 };
@@ -67,10 +85,10 @@ export type PickedContract<C extends ServiceContract, M extends string> = Omit<C
  * Host planning accepts any non-empty method subset (width subtyping) and
  * rejects runtime calls outside the declared subset.
  */
-export function pickContract<C extends ServiceContract, const M extends ContractMethodName<C>>(
-  contract: C,
-  methods: readonly [M, ...M[]],
-): PickedContract<C, M> {
+export function pickContract<
+  C extends ServiceContract,
+  const T extends readonly [ContractMethodName<C>, ...ContractMethodName<C>[]],
+>(contract: C, methods: T): PickedContract<C, T> {
   if (contract.interface.kind !== 'service') {
     throw new Error(`Contract "${contract.name}" is not a service contract.`);
   }
@@ -94,5 +112,5 @@ export function pickContract<C extends ServiceContract, const M extends Contract
       kind: 'service',
       methods: Object.fromEntries(entries),
     },
-  } as unknown as PickedContract<C, M>;
+  } as unknown as PickedContract<C, T>;
 }

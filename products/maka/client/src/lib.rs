@@ -1723,7 +1723,7 @@ impl Mutation {
                     Reply::Aborted { reason, cleanup } | Reply::BindingRetired { reason, cleanup } => { cleanup?; return Err(reason); }
                     _ => return Err("Host method is not a mutation".into()),
                 };
-                let contract = RecoveryContract::for_method(&self.description.contract, &self.operation.method).map_err(error)?;
+                let contract = RecoveryContract::for_method_with_digest(&self.description.contract, &self.operation.method, &self.description.contract_digest).map_err(error)?;
                 // The connection's source witness predates live configuration edits.
                 // The Host freezes the selected consumer's revision in this original receipt.
                 if reference.source.state_domain != self.operation.host.state_domain
@@ -2028,6 +2028,7 @@ mod tests {
                     "provider": provider,
                     "export": "Receipts",
                     "contract": receipt_reader_contract(),
+                    "contract_digest": RecoveryContract::contract_digest(&receipt_reader_contract()).unwrap(),
                     "registration_epoch": Uuid::new_v4(),
                 }
             }
@@ -2128,6 +2129,7 @@ mod tests {
                     "provider": provider,
                     "export": "Receipts",
                     "contract": receipt_reader_contract(),
+                    "contract_digest": RecoveryContract::contract_digest(&receipt_reader_contract()).unwrap(),
                     "registration_epoch": Uuid::new_v4(),
                 }
             }
@@ -2200,6 +2202,213 @@ mod tests {
             refresh_error.contains("closing"),
             "unexpected refresh error: {refresh_error}"
         );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn narrowed_subset_mutation_prepares_and_confirms_against_full_provider_digest() {
+        use maka_host_runtime::application::host::protocol::{
+            Connected, Opening, Request, Response, VERSION,
+        };
+        use maka_host_runtime::application::transport::wire;
+        use maka_host_runtime::ipc::LocalListener;
+        use maka_plugin_core::contract::{Contract, Interface, Method, MethodMode, Transport};
+        use maka_plugin_core::operation::{
+            OperationCleanup, OperationOutcome, OperationReply, OperationResult, Receipt,
+            RecoveryProtocol, RecoveryRef,
+        };
+        use serde_json::json;
+        use std::time::Duration;
+
+        let mutation_method = || Method {
+            mode: MethodMode::Mutation,
+            input: json!({ "type": "object" }).into(),
+            output: json!({ "type": "object" }).into(),
+            progress: None,
+            resources: BTreeMap::new(),
+        };
+        let full_contract = Contract {
+            name: "test.SubsetMutation".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([
+                    ("save".into(), mutation_method()),
+                    ("adminOnly".into(), mutation_method()),
+                ]),
+            },
+        };
+        let narrowed_contract = Contract {
+            name: "test.SubsetMutation".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([("save".into(), mutation_method())]),
+            },
+        };
+        let full_digest = RecoveryContract::contract_digest(&full_contract).unwrap();
+        let expected_recovery = RecoveryContract::for_method(&full_contract, "save").unwrap();
+        assert_ne!(
+            full_digest,
+            RecoveryContract::contract_digest(&narrowed_contract).unwrap()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let epoch = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let source = DeploymentRef {
+            state_domain: "0".repeat(64),
+            deployment,
+            revision: 1,
+        };
+        let catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "receipts": {
+                    "provider": provider,
+                    "export": "Receipts",
+                    "contract": receipt_reader_contract(),
+                    "contract_digest": RecoveryContract::contract_digest(&receipt_reader_contract()).unwrap(),
+                    "registration_epoch": Uuid::new_v4(),
+                },
+                "svc": {
+                    "provider": provider,
+                    "export": "Svc",
+                    "contract": narrowed_contract,
+                    "contract_digest": full_digest,
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        let connected = Connected {
+            version: VERSION,
+            epoch,
+            session,
+            source: source.clone(),
+            consumers: BTreeMap::from([
+                ("receipts".into(), consumer.clone()),
+                ("svc".into(), consumer),
+            ]),
+            catalogue,
+            ui: None,
+        };
+
+        let operation_id = Uuid::new_v4();
+        let provider_for_srv = provider.clone();
+        let source_for_srv = source.clone();
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+
+            // Mutation channel opened by Client::mutation().
+            let mut call_ch = wire::Reader::new(listener.accept().await.unwrap());
+            let call_open: Opening = call_ch.read().await.unwrap();
+            assert!(matches!(call_open.request, Request::Call { session: s } if s == session));
+            wire::write(&mut call_ch.inner, &Response::Accepted)
+                .await
+                .unwrap();
+
+            let open_msg: serde_json::Value = call_ch.read().await.unwrap();
+            assert_eq!(open_msg["endpoint"], json!("svc"));
+            assert_eq!(open_msg["method"], json!("save"));
+            let request_id: Uuid =
+                serde_json::from_value(open_msg["source"]["request"].clone()).unwrap();
+
+            wire::write(
+                &mut call_ch.inner,
+                &maka_host_runtime::application::transport::Reply::Ready,
+            )
+            .await
+            .unwrap();
+
+            // Client sends Pull (start), server replies Prepared with full provider RecoveryContract.
+            let _start: serde_json::Value = call_ch.read().await.unwrap();
+            let reference = RecoveryRef {
+                source: source_for_srv,
+                namespace: provider_for_srv,
+                export: "Svc".into(),
+                method: "save".into(),
+                operation: request_id,
+                fingerprint: "sha256-".to_owned() + &"a".repeat(64),
+                contract: expected_recovery,
+                recovery: RecoveryProtocol::JournalV1,
+            };
+            wire::write(
+                &mut call_ch.inner,
+                &maka_host_runtime::application::transport::Reply::Prepared {
+                    reference: Box::new(reference.clone()),
+                },
+            )
+            .await
+            .unwrap();
+
+            // Client confirms; server commits and returns recorded receipt.
+            let _confirm: serde_json::Value = call_ch.read().await.unwrap();
+            let reply = OperationReply {
+                reference,
+                receipt: Receipt::Recorded {
+                    outcome: OperationOutcome::Returned {
+                        result: OperationResult::Success {
+                            value: json!({ "saved": true }),
+                        },
+                    },
+                    cleanup: OperationCleanup::Confirmed,
+                },
+            };
+            wire::write(
+                &mut call_ch.inner,
+                &maka_host_runtime::application::transport::Reply::Mutation {
+                    reply: Box::new(reply),
+                    cleanup: Ok(()),
+                },
+            )
+            .await
+            .unwrap();
+            drop(anchor);
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        let pending = client
+            .mutation(
+                operation_id,
+                "svc",
+                "save",
+                json!({}),
+                Default::default(),
+                None,
+                serde_json::Value::Null,
+            )
+            .await
+            .unwrap();
+        let _prepared = tokio::time::timeout(Duration::from_secs(5), pending.prepare())
+            .await
+            .expect("prepare must complete")
+            .expect("narrowed mutation prepare must match full provider contract_digest");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), pending.confirm())
+            .await
+            .expect("confirm must complete")
+            .expect("narrowed mutation confirm must succeed");
+        assert!(matches!(outcome.receipt, Receipt::Recorded { .. }));
+
         server.await.unwrap();
     }
 }

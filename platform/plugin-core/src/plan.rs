@@ -76,6 +76,8 @@ pub struct Instance {
     pub entry: Option<InstanceEntry>,
     pub bindings: BTreeMap<String, Vec<Binding>>,
     pub exports: BTreeMap<String, Binding>,
+    #[serde(skip)]
+    effective_exports: BTreeMap<String, Arc<crate::contract::Contract>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -142,6 +144,14 @@ impl Instance {
             InstanceEntry::Host(entry) => Some(entry),
             InstanceEntry::Ui(_) => None,
         }
+    }
+
+    /// Effective export contract after structural forwarding narrowing.
+    pub fn effective_export_contract(&self, name: &str) -> Option<&crate::contract::Contract> {
+        self.effective_exports
+            .get(name)
+            .map(Arc::as_ref)
+            .or_else(|| self.exports.get(name).map(|b| &b.declaration.contract))
     }
 
     pub fn ui_entry(&self) -> Option<&UiEntry> {
@@ -230,6 +240,7 @@ impl Plan {
         for (id, pending) in &builder.nodes {
             let mut bindings = BTreeMap::new();
             let mut exports = BTreeMap::new();
+            let mut effective_exports = BTreeMap::new();
             if !pending.instance.disabled {
                 for name in pending.bindings.keys() {
                     if !pending.imports.contains_key(name) {
@@ -242,21 +253,25 @@ impl Plan {
                 for name in pending.imports.keys() {
                     bindings.insert(
                         name.clone(),
-                        resolver.resolve(Resolving::Import(id.clone(), name.clone()))?,
+                        resolver
+                            .resolve(Resolving::Import(id.clone(), name.clone()))?
+                            .into_iter()
+                            .map(|(binding, _)| binding)
+                            .collect(),
                     );
                 }
                 for name in pending.exports.keys() {
-                    exports.insert(
-                        name.clone(),
-                        resolver
-                            .resolve(Resolving::Export(id.clone(), name.clone()))?
-                            .remove(0),
-                    );
+                    let (binding, effective) = resolver
+                        .resolve(Resolving::Export(id.clone(), name.clone()))?
+                        .remove(0);
+                    exports.insert(name.clone(), binding);
+                    effective_exports.insert(name.clone(), effective);
                 }
             }
             let mut instance = pending.instance.clone();
             instance.bindings = bindings;
             instance.exports = exports;
+            instance.effective_exports = effective_exports;
             instances.insert(id.clone(), instance);
         }
         validate_dependencies(&instances)?;
@@ -597,6 +612,7 @@ impl<'a> Builder<'a> {
                         entry,
                         bindings: BTreeMap::new(),
                         exports: BTreeMap::new(),
+                        effective_exports: BTreeMap::new(),
                     },
                     bindings: node.bindings,
                     imports,
@@ -653,7 +669,10 @@ struct Resolver<'a> {
 }
 
 impl Resolver<'_> {
-    fn resolve(&self, root: Resolving) -> Result<Vec<Binding>, Error> {
+    fn resolve(
+        &self,
+        root: Resolving,
+    ) -> Result<Vec<(Binding, Arc<crate::contract::Contract>)>, Error> {
         let mut resolved = self.resolved.borrow_mut();
         let mut active = BTreeSet::new();
         let mut tasks = vec![(root.clone(), false)];
@@ -827,11 +846,7 @@ impl Resolver<'_> {
             active.remove(&key);
             resolved.insert(key, Resolved { bindings, disabled });
         }
-        Ok(resolved[&root]
-            .bindings
-            .iter()
-            .map(|(binding, _)| binding.clone())
-            .collect())
+        Ok(resolved[&root].bindings.clone())
     }
 
     fn target_key(
