@@ -554,7 +554,6 @@ impl DriverModel {
             && producer == view.run
             && view.run == self.execution.run_id
             && view.terminal.is_none()
-            && view.cells.is_empty()
             && view.external.is_none()
             && view.replans.is_empty()
             && no_observed_on_current
@@ -787,9 +786,7 @@ impl DriverModel {
                     None,
                 )
                 .await?;
-            if !replayed_tail.cells.is_empty()
-                || replayed_tail.compaction_request.is_some()
-                || !recorded.cells.is_empty()
+            if replayed_tail.compaction_request.is_some()
                 || !recorded.unfinished_provider_calls.is_empty()
                 || capture_view.attempts.iter().any(|(id, a)| {
                     allowed_attempts.contains(id)
@@ -803,7 +800,6 @@ impl DriverModel {
                         || t.prohibited_before_host.is_some()
                         || matches!(t.decision, Some(ToolDecision::Rejected { .. }))
                 })
-                || seed_builder.has_media()
             {
                 return Ok(None);
             }
@@ -817,6 +813,15 @@ impl DriverModel {
                 operation,
                 false,
             ))?;
+            let pinned = self.pinned_digest()?;
+            let stable_when_sealed = capture_view
+                .tools
+                .values()
+                .all(|tool| tool.accepted.is_some())
+                && capture_view
+                    .attempts
+                    .values()
+                    .all(|attempt| attempt.closed.is_some());
             let estimated_bytes = replay_cache::StepPromptPrefix::estimated_heap_bytes(
                 prompt_bytes,
                 capture,
@@ -828,7 +833,7 @@ impl DriverModel {
                 &recorded,
                 &allowed_attempts,
                 &None,
-                None,
+                pinned.as_deref(),
             );
             let Some(reservation) = self
                 .resources
@@ -854,10 +859,9 @@ impl DriverModel {
                 recorded,
                 allowed_attempts,
                 last_emitted_attempt: replayed_tail.last_emitted_attempt,
-                // A prefix with a baseline is never handed to the next Run.
                 last_mcp_tools: None,
-                pinned: None,
-                stable_when_sealed: false,
+                pinned,
+                stable_when_sealed,
                 prompt: prompt_state,
             };
             Ok(reservation.commit(next_prefix))

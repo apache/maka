@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct RecordedInputs {
     pub unfinished_provider_calls: BTreeSet<ToolKey>,
     pub cells: BTreeMap<CellId, FrozenCellKnowledge>,
+    pub active_cells: BTreeMap<CellId, CellView>,
     pub steering: BTreeSet<(RunId, String)>,
     pub notifications: BTreeSet<(RunId, FactId)>,
     pub step_purposes: BTreeMap<StepId, ModelPurpose>,
@@ -36,6 +37,10 @@ pub(super) struct RecordedInputs {
 }
 
 impl DriverModel {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Incremental input recovery shares prefetched facts, step replay cache, and observed tool calls with TailReplay"
+    )]
     pub(super) async fn recorded_inputs_from(
         &self,
         reader: &HistorySource<'_>,
@@ -47,8 +52,9 @@ impl DriverModel {
             u64,
             &[std::sync::Arc<maka_agent_facts::durable::RecordedFact>],
         )>,
+        step_cache: &mut BTreeMap<StepId, super::replay_cache::ReplayStep>,
+        tool_calls: &mut BTreeMap<ToolKey, maka_agent_facts::model::ModelToolCall>,
     ) -> Result<RecordedInputs, RunError> {
-        let mut cells = BTreeMap::<CellId, CellView>::new();
         let mut recovered = BTreeMap::new();
         let mut after = start_after;
         loop {
@@ -65,11 +71,17 @@ impl DriverModel {
                         attempt,
                         part: ModelPart::ToolCall { call },
                         ..
-                    } if call.provider_executed => {
-                        original.unfinished_provider_calls.insert(ToolKey {
+                    } => {
+                        let key = ToolKey {
                             attempt: *attempt,
                             call: call.id.clone(),
-                        });
+                        };
+                        tool_calls
+                            .entry(key.clone())
+                            .or_insert_with(|| call.clone());
+                        if call.provider_executed {
+                            original.unfinished_provider_calls.insert(key);
+                        }
                     }
                     Fact::ModelObserved {
                         attempt,
@@ -90,9 +102,10 @@ impl DriverModel {
                             let source = CellView::started(event).map_err(|error| {
                                 RunError::ReconciliationRequired(error.to_string())
                             })?;
-                            cells.insert(cell, source);
+                            original.active_cells.insert(cell, source);
                         } else {
-                            cells
+                            original
+                                .active_cells
                                 .get_mut(&cell)
                                 .ok_or_else(|| {
                                     RunError::ReconciliationRequired(
@@ -113,7 +126,7 @@ impl DriverModel {
                             recovered.entry(*cell)
                             && !original.cells.contains_key(cell)
                         {
-                            let source = cells.remove(cell).ok_or_else(|| {
+                            let source = original.active_cells.remove(cell).ok_or_else(|| {
                                 RunError::ReconciliationRequired(
                                     "Cell knowledge is absent from the original tool acceptance"
                                         .into(),
@@ -133,7 +146,13 @@ impl DriverModel {
                     original.attempt_steps.insert(*attempt, *step);
                 }
                 if let Fact::StepPrepared { step, .. } = &fact.fact {
-                    let replay = self.replay_step(reader, view.run, *step).await?;
+                    let replay = if let Some(cached) = step_cache.get(step) {
+                        cached.clone()
+                    } else {
+                        let loaded = self.replay_step(reader, view.run, *step).await?;
+                        step_cache.insert(*step, loaded.clone());
+                        loaded
+                    };
                     original.step_purposes.insert(*step, replay.purpose);
                     if replay.purpose != ModelPurpose::Main {
                         continue;
@@ -156,6 +175,7 @@ impl DriverModel {
                     for knowledge in replay.recovered_cells {
                         // A consumed observation never acquires later child knowledge.
                         recovered.remove(&knowledge.cell);
+                        original.active_cells.remove(&knowledge.cell);
                         original
                             .cells
                             .entry(knowledge.cell)
@@ -165,7 +185,7 @@ impl DriverModel {
             }
         }
         if view.terminal.is_some() {
-            for (cell, source) in cells {
+            for (cell, source) in std::mem::take(&mut original.active_cells) {
                 if !original.cells.contains_key(&cell)
                     && !recovered.contains_key(&cell)
                     && !source.has_unsettled_effects()

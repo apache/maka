@@ -132,6 +132,8 @@ struct InheritedHistory {
     last_mcp_tools: LastMcpTools,
 }
 
+type PreloadedContents = Arc<BTreeMap<ContentRef, Arc<[u8]>>>;
+
 struct CompactedTailState {
     baseline: ContentRef,
     covered_through: u64,
@@ -248,7 +250,7 @@ struct FrozenSystem {
     sources: Vec<SourceRevision>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FrozenNotification {
     cell: maka_agent_facts::cells::CellId,
@@ -735,7 +737,6 @@ impl DriverModel {
             let candidate_prefix = if preflight.is_none()
                 && !matches!(mode, Preparation::Prefix { .. })
                 && view.terminal.is_none()
-                && view.cells.is_empty()
                 && view.external.is_none()
             {
                 self.replay_cache
@@ -1257,6 +1258,7 @@ impl DriverModel {
                 .await?;
                 }
             }
+            let shared_snapshot = shared_snapshot.filter(|_| !prompt.has_rewritten_media());
             let shared = shared_snapshot.is_some();
             let (prompt_content, chunks, media, layout, cleanup) = match shared_snapshot {
                 Some(snapshot) => snapshot.freeze(&self.resources, &self.cancellation).await?,
@@ -1267,8 +1269,9 @@ impl DriverModel {
                     &self.cancellation,
                 )
                 .await?,
-            }.into_parts();
-            retain_prompt &= media.is_empty();
+            }
+            .into_parts();
+            retain_prompt &= shared || media.is_empty();
             if !shared {
                 let cleanup_evidence = self.cleanup.clone();
                 self.workers.spawn(async move {
@@ -1746,7 +1749,6 @@ impl DriverModel {
                     && !matches!(input, RunInput::Continuation { .. })
                     && view.run == self.execution.run_id
                     && view.terminal.is_none()
-                    && view.cells.is_empty()
                     && view.external.is_none()
                     && view.replans.is_empty();
                 let target_digest = prompt_prefix_eligible
@@ -1805,7 +1807,12 @@ impl DriverModel {
                         )
                         .await?;
                     tail = replayed_tail;
-                    Some((prev.covered_through, recorded_after, allowed_attempts))
+                    Some((
+                        prev.covered_through,
+                        recorded_after,
+                        allowed_attempts,
+                        prev.last_mcp_tools,
+                    ))
                 } else {
                     system = self.cached_spec_system(view).await?;
                     if !matches!(input, RunInput::Continuation { .. }) {
@@ -1828,7 +1835,7 @@ impl DriverModel {
                         )
                         .await?;
                     }
-                    let (checkpoint, replayed_tail, _, compacted_tail) = self
+                    let (checkpoint, replayed_tail, last_mcp_tools, compacted_tail) = self
                         .project_history(
                             target,
                             reader,
@@ -1847,12 +1854,14 @@ impl DriverModel {
                                 compacted.covered_through,
                                 compacted.recorded,
                                 compacted.allowed_attempts,
+                                last_mcp_tools,
                             ))
                     })
                 };
                 if prompt_prefix_eligible
                     && let Some(target_digest) = target_digest
-                    && let Some((covered_through, recorded_after, allowed_attempts)) = seed_state
+                    && let Some((covered_through, recorded_after, allowed_attempts, last_mcp_tools)) =
+                        seed_state
                 {
                     self.seed_prompt_prefix(
                         view,
@@ -1866,7 +1875,7 @@ impl DriverModel {
                         &tail,
                         recorded_after,
                         allowed_attempts,
-                        None,
+                        last_mcp_tools,
                     )
                     .await?;
                 }
@@ -1912,7 +1921,6 @@ impl DriverModel {
                     && !matches!(input, RunInput::Continuation { .. })
                     && view.run == self.execution.run_id
                     && view.terminal.is_none()
-                    && view.cells.is_empty()
                     && view.external.is_none()
                     && view.replans.is_empty();
                 let target_digest = prompt_prefix_eligible
@@ -2314,7 +2322,6 @@ impl DriverModel {
             return Ok(None);
         };
         if prev.run == view.run
-            || prev.baseline.is_some()
             || !prev.stable_when_sealed
             || prev.target_digest != target_digest
             || prev.allows_image_input != model.allows_image_input()
@@ -2325,32 +2332,15 @@ impl DriverModel {
             return Ok(None);
         }
         let reader = HistorySource::live(&self.state, cut);
-        // A late fact of an earlier Run would be replayed inside that Run, ahead of
-        // the previous Run's messages. The prefix's own boundary must still exist.
-        let mut before = None;
-        let mut boundary = false;
-        loop {
-            let (items, next) = reader.previous_page(before, 256).await?;
-            let mut reached = false;
-            for item in &items {
-                if item.sequence <= prev.source.cut.through_sequence {
-                    reached = true;
-                } else if item.recorded.run != prev.run {
-                    return Ok(None);
-                }
-                boundary |= item.sequence == prev.source.current.through_sequence;
-            }
-            match next {
-                Some(next) if !reached => before = Some(next),
-                _ => break,
-            }
-        }
-        if !boundary
-            || self
-                .history
-                .capture_at(prev.source.current.through_sequence)
-                .await?
-                != prev.source.current
+        if !self
+            .history
+            .verify_single_run_tail(
+                cut,
+                prev.source.cut.through_sequence,
+                prev.run,
+                &prev.source.current,
+            )
+            .await?
         {
             return Ok(None);
         }
@@ -2381,6 +2371,7 @@ impl DriverModel {
         };
         let replay_cache::StepPromptPrefix {
             source,
+            covered_through,
             previous_checkpoint_id,
             recorded,
             last_emitted_attempt,
@@ -2399,7 +2390,7 @@ impl DriverModel {
             model.allows_image_input(),
             &mut None,
             &mut builder,
-            0,
+            covered_through,
             source.current_revision,
             source.current_revision,
             recorded,
@@ -2443,9 +2434,7 @@ impl DriverModel {
         allowed_attempts: std::collections::BTreeSet<ModelAttemptId>,
         last_mcp_tools: LastMcpTools,
     ) -> Result<(), RunError> {
-        if !tail.cells.is_empty()
-            || tail.compaction_request.is_some()
-            || !recorded_after.cells.is_empty()
+        if tail.compaction_request.is_some()
             || !recorded_after.unfinished_provider_calls.is_empty()
             || view.attempts.iter().any(|(id, a)| {
                 allowed_attempts.contains(id)
@@ -2458,7 +2447,6 @@ impl DriverModel {
                     || t.prohibited_before_host.is_some()
                     || matches!(t.decision, Some(ToolDecision::Rejected { .. }))
             })
-            || messages.has_media()
         {
             return Ok(());
         }
@@ -2860,6 +2848,55 @@ impl DriverModel {
             None => Ok(None),
         }
     }
+    fn decode_replay_frozen_bytes(
+        protocol: &str,
+        protocol_version: u32,
+        bytes: &[u8],
+    ) -> Result<(Vec<FrozenNotification>, Vec<FrozenCellKnowledge>), RunError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ReplayFrozenFields {
+            #[serde(default)]
+            notifications: Vec<FrozenNotification>,
+            #[serde(default)]
+            recovered_cells: Vec<FrozenCellKnowledge>,
+        }
+        if protocol != PROTOCOL || protocol_version != VERSION {
+            return Err(unsupported("frozen-input-protocol-version"));
+        }
+        let fields: ReplayFrozenFields = serde_json::from_slice(bytes)
+            .map_err(|_| unsupported("frozen-input-manifest-schema"))?;
+        Ok((fields.notifications, fields.recovered_cells))
+    }
+
+    async fn replay_frozen_fields(
+        &self,
+        reader: &HistorySource<'_>,
+        run: RunId,
+        request: &RequestSpec,
+    ) -> Result<(Vec<FrozenNotification>, Vec<FrozenCellKnowledge>), RunError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ReplayFrozenFields {
+            #[serde(default)]
+            notifications: Vec<FrozenNotification>,
+            #[serde(default)]
+            recovered_cells: Vec<FrozenCellKnowledge>,
+        }
+        if request.protocol != PROTOCOL || request.protocol_version != VERSION {
+            return Err(unsupported("frozen-input-protocol-version"));
+        }
+        let fields: ReplayFrozenFields =
+            reader
+                .decode(run, &request.request)
+                .await
+                .map_err(|error| match error {
+                    RunError::Json(_) => unsupported("frozen-input-manifest-schema"),
+                    other => other,
+                })?;
+        Ok((fields.notifications, fields.recovered_cells))
+    }
+
     async fn frozen_input(
         &self,
         reader: &HistorySource<'_>,
@@ -3238,67 +3275,105 @@ impl DriverModel {
                             ));
                         }
                     }
-                    let mut base = None;
-                    let mut order = std::collections::BTreeMap::<u64, (RunId, u64)>::new();
-                    let mut before = None;
-                    let mut min_seen = None;
-                    'scan: loop {
-                        let (items, next) = reader.previous_page(before, 256).await?;
-                        for item in items.into_iter().rev() {
-                            min_seen = Some(item.sequence);
-                            order
-                                .entry(item.admission_sequence)
-                                .or_insert((item.recorded.run, item.recorded.revision));
-                            match &item.recorded.fact {
-                                Fact::RunAdmitted { .. } => {
-                                    let source = reader.run_source(item.recorded.run).await?;
-                                    if !matches!(source.spec.origin, RunOrigin::Local) {
-                                        if !matches!(
-                                            source.spec.backend,
-                                            BackendSpec::Historical {}
-                                        ) {
-                                            return Err(unsupported(
-                                                "historical-installation-backend",
-                                            ));
-                                        }
-                                        base = Some(Base::Snapshot {
-                                            sequence: item.sequence,
-                                            run: item.recorded.run,
-                                        });
-                                        break 'scan;
-                                    }
-                                }
-                                Fact::StepPrepared {
-                                    step,
-                                    adjudications,
-                                    ..
-                                } if !adjudications.is_empty() => {
-                                    let request = reader.request(item.recorded.run, *step).await?;
-                                    if !request.adjudications.is_empty() {
-                                        base = Some(Base::Request {
-                                            sequence: item.sequence,
-                                            run: item.recorded.run,
-                                            request: Box::new(request),
-                                        });
-                                        break 'scan;
-                                    }
-                                }
-                                Fact::ContextCompacted { baseline } => {
-                                    base = Some(Base::Compacted {
-                                        id: item.recorded.id,
-                                        run: item.recorded.run,
-                                        baseline: baseline.clone(),
-                                    });
-                                    break 'scan;
-                                }
-                                _ => {}
+                    let (base, mut order, min_seen) = if let Some((history, cut)) = reader.as_live()
+                    {
+                        let plan = history.project_base_plan(cut).await?;
+                        let (base, min_seen) = match plan.base {
+                            maka_agent_state::session_history::ProjectBase::None => (None, None),
+                            maka_agent_state::session_history::ProjectBase::Compacted {
+                                sequence,
+                                id,
+                                run,
+                                baseline,
+                            } => (Some(Base::Compacted { id, run, baseline }), Some(sequence)),
+                            maka_agent_state::session_history::ProjectBase::Request {
+                                sequence,
+                                run,
+                                request,
+                            } => (
+                                Some(Base::Request {
+                                    sequence,
+                                    run,
+                                    request,
+                                }),
+                                Some(sequence),
+                            ),
+                            maka_agent_state::session_history::ProjectBase::Snapshot {
+                                sequence,
+                                run,
+                            } => (Some(Base::Snapshot { sequence, run }), Some(sequence)),
+                            maka_agent_state::session_history::ProjectBase::UnsupportedNonLocal {
+                                ..
+                            } => {
+                                return Err(unsupported("historical-installation-backend"));
                             }
-                        }
-                        let Some(next) = next else {
-                            break;
                         };
-                        before = Some(next);
-                    }
+                        (base, plan.order, min_seen)
+                    } else {
+                        let mut base = None;
+                        let mut order = std::collections::BTreeMap::<u64, (RunId, u64)>::new();
+                        let mut before = None;
+                        let mut min_seen = None;
+                        'scan: loop {
+                            let (items, next) = reader.previous_page(before, 256).await?;
+                            for item in items.into_iter().rev() {
+                                min_seen = Some(item.sequence);
+                                order
+                                    .entry(item.admission_sequence)
+                                    .or_insert((item.recorded.run, item.recorded.revision));
+                                match &item.recorded.fact {
+                                    Fact::RunAdmitted { .. } => {
+                                        let source = reader.run_source(item.recorded.run).await?;
+                                        if !matches!(source.spec.origin, RunOrigin::Local) {
+                                            if !matches!(
+                                                source.spec.backend,
+                                                BackendSpec::Historical {}
+                                            ) {
+                                                return Err(unsupported(
+                                                    "historical-installation-backend",
+                                                ));
+                                            }
+                                            base = Some(Base::Snapshot {
+                                                sequence: item.sequence,
+                                                run: item.recorded.run,
+                                            });
+                                            break 'scan;
+                                        }
+                                    }
+                                    Fact::StepPrepared {
+                                        step,
+                                        adjudications,
+                                        ..
+                                    } if !adjudications.is_empty() => {
+                                        let request =
+                                            reader.request(item.recorded.run, *step).await?;
+                                        if !request.adjudications.is_empty() {
+                                            base = Some(Base::Request {
+                                                sequence: item.sequence,
+                                                run: item.recorded.run,
+                                                request: Box::new(request),
+                                            });
+                                            break 'scan;
+                                        }
+                                    }
+                                    Fact::ContextCompacted { baseline } => {
+                                        base = Some(Base::Compacted {
+                                            id: item.recorded.id,
+                                            run: item.recorded.run,
+                                            baseline: baseline.clone(),
+                                        });
+                                        break 'scan;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let Some(next) = next else {
+                                break;
+                            };
+                            before = Some(next);
+                        }
+                        (base, order, min_seen)
+                    };
                     let (covered, previous_checkpoint_id, compacted_baseline) = match base {
                         None => (None, None, None),
                         Some(Base::Request {
@@ -3324,26 +3399,33 @@ impl DriverModel {
                             let through = capture.current.through_sequence;
                             // A proactive summary can cover an earlier sequence than the
                             // ContextCompacted adoption fact; collect any tail items between.
-                            let mut cursor = min_seen;
-                            while let Some(bound) = cursor {
-                                if bound <= through.saturating_add(1) {
-                                    break;
+                            if let Some((history, cut)) = reader.as_live() {
+                                if min_seen.is_some_and(|bound| bound > through.saturating_add(1)) {
+                                    order = history.run_order_after(cut, through).await?;
                                 }
-                                let (items, next) = reader.previous_page(Some(bound), 256).await?;
-                                let mut done = false;
-                                for item in items.into_iter().rev() {
-                                    if item.sequence <= through {
-                                        done = true;
+                            } else {
+                                let mut cursor = min_seen;
+                                while let Some(bound) = cursor {
+                                    if bound <= through.saturating_add(1) {
                                         break;
                                     }
-                                    order
-                                        .entry(item.admission_sequence)
-                                        .or_insert((item.recorded.run, item.recorded.revision));
+                                    let (items, next) =
+                                        reader.previous_page(Some(bound), 256).await?;
+                                    let mut done = false;
+                                    for item in items.into_iter().rev() {
+                                        if item.sequence <= through {
+                                            done = true;
+                                            break;
+                                        }
+                                        order
+                                            .entry(item.admission_sequence)
+                                            .or_insert((item.recorded.run, item.recorded.revision));
+                                    }
+                                    if done {
+                                        break;
+                                    }
+                                    cursor = next;
                                 }
-                                if done {
-                                    break;
-                                }
-                                cursor = next;
                             }
                             let anchor = (frames.is_empty() && run == self.execution.run_id)
                                 .then_some(baseline);
@@ -3378,84 +3460,164 @@ impl DriverModel {
                 let single_current_run = frames.is_empty()
                     && compacted_baseline.is_some()
                     && order.values().all(|(run, _)| *run == self.execution.run_id);
-                for (admission, (run, through)) in order {
-                    let after = match covered {
-                        Some(covered) if admission <= covered => {
-                            reader.run_revision_through(run, covered).await?
-                        }
-                        _ => 0,
-                    };
-                    if after >= through {
-                        continue;
-                    }
-                    let source = reader.run_source(run).await?;
-                    if matches!(source.spec.backend, BackendSpec::Historical {}) {
-                        continue;
-                    }
-                    let view = reader.view(run).await?;
-                    if !covered.is_some_and(|covered| admission <= covered) {
-                        let input: RunInput = reader.decode(run, &view.spec.input).await?;
-                        self.project_message_input(
-                            reader,
-                            &view,
-                            &input,
-                            vision,
-                            false,
-                            Some(&mut last_mcp_tools),
-                            messages,
-                        )
-                        .await?;
-                    }
-                    let attempt = (run == self.execution.run_id)
-                        .then_some(prefix_attempt)
-                        .flatten();
-                    if single_current_run && run == self.execution.run_id {
-                        let (knowledge, recorded, allowed_attempts) = self
-                            .semantic_tail_from(
-                                target,
-                                reader,
-                                &view,
-                                attempt,
-                                vision,
-                                &mut None,
-                                messages,
-                                after,
-                                0,
-                                after,
-                                recovered::RecordedInputs::default(),
-                                None,
-                                std::collections::BTreeSet::new(),
-                                replay::FailureNote::Include,
-                                None,
-                            )
+                if let Some((history, cut)) = reader.as_live() {
+                    const REPLAY_BATCH_RUNS: usize = 16;
+                    let ordered: Vec<(u64, RunId, u64)> = order
+                        .into_iter()
+                        .map(|(admission, (run, through))| (admission, run, through))
+                        .collect();
+                    for chunk in ordered.chunks(REPLAY_BATCH_RUNS) {
+                        let batch = history
+                            .runs_replay_batch(cut, covered, chunk.to_vec())
                             .await?;
-                        tail = knowledge;
-                        compacted_tail =
-                            compacted_baseline
-                                .as_ref()
-                                .map(|baseline| CompactedTailState {
-                                    baseline: baseline.clone(),
-                                    covered_through: after,
-                                    revision: view.revision,
-                                    recorded,
-                                    allowed_attempts,
+                        for entry in batch {
+                            let run = entry.run;
+                            let after = entry.after_revision;
+                            let view = entry.view;
+                            if let Some(input_bytes) = entry.input_bytes {
+                                let input: RunInput =
+                                    serde_json::from_slice(&input_bytes).map_err(RunError::Json)?;
+                                self.project_message_input(
+                                    reader,
+                                    &view,
+                                    &input,
+                                    vision,
+                                    false,
+                                    Some(&mut last_mcp_tools),
+                                    messages,
+                                )
+                                .await?;
+                            }
+                            let facts: Vec<Arc<RecordedFact>> =
+                                entry.facts.into_iter().map(Arc::new).collect();
+                            let mut step_cache = BTreeMap::new();
+                            for (step_id, step_data) in &entry.steps {
+                                step_cache.insert(*step_id, Self::decode_batched_step(step_data)?);
+                            }
+                            let mut tool_calls = entry.tool_calls;
+                            let preloaded = (!entry.inline_contents.is_empty())
+                                .then(|| Arc::new(entry.inline_contents));
+                            let attempt = (run == self.execution.run_id)
+                                .then_some(prefix_attempt)
+                                .flatten();
+                            let (knowledge, recorded, allowed_attempts) = self
+                                .semantic_tail_with_caches(
+                                    target,
+                                    reader,
+                                    &view,
+                                    attempt,
+                                    vision,
+                                    &mut None,
+                                    messages,
+                                    after,
+                                    0,
+                                    after,
+                                    recovered::RecordedInputs::default(),
+                                    None,
+                                    std::collections::BTreeSet::new(),
+                                    replay::FailureNote::Include,
+                                    Some((0, facts.as_slice())),
+                                    &mut step_cache,
+                                    &mut tool_calls,
+                                    preloaded.as_ref(),
+                                )
+                                .await?;
+                            if single_current_run && run == self.execution.run_id {
+                                tail = knowledge;
+                                compacted_tail = compacted_baseline.as_ref().map(|baseline| {
+                                    CompactedTailState {
+                                        baseline: baseline.clone(),
+                                        covered_through: after,
+                                        revision: view.revision,
+                                        recorded,
+                                        allowed_attempts,
+                                    }
                                 });
-                    } else {
-                        let knowledge = self
-                            .semantic_tail(
-                                target,
+                            } else if run == self.execution.run_id {
+                                tail = knowledge;
+                            }
+                        }
+                    }
+                } else {
+                    for (admission, (run, through)) in order {
+                        let after = match covered {
+                            Some(covered) if admission <= covered => {
+                                reader.run_revision_through(run, covered).await?
+                            }
+                            _ => 0,
+                        };
+                        if after >= through {
+                            continue;
+                        }
+                        let source = reader.run_source(run).await?;
+                        if matches!(source.spec.backend, BackendSpec::Historical {}) {
+                            continue;
+                        }
+                        let view = reader.view(run).await?;
+                        if !covered.is_some_and(|covered| admission <= covered) {
+                            let input: RunInput = reader.decode(run, &view.spec.input).await?;
+                            self.project_message_input(
                                 reader,
                                 &view,
-                                attempt,
+                                &input,
                                 vision,
-                                &mut None,
+                                false,
+                                Some(&mut last_mcp_tools),
                                 messages,
-                                after,
-                                replay::FailureNote::Include,
                             )
                             .await?;
-                        if run == self.execution.run_id {
+                        }
+                        let attempt = (run == self.execution.run_id)
+                            .then_some(prefix_attempt)
+                            .flatten();
+                        if single_current_run && run == self.execution.run_id {
+                            let (knowledge, recorded, allowed_attempts) = self
+                                .semantic_tail_from(
+                                    target,
+                                    reader,
+                                    &view,
+                                    attempt,
+                                    vision,
+                                    &mut None,
+                                    messages,
+                                    after,
+                                    0,
+                                    after,
+                                    recovered::RecordedInputs::default(),
+                                    None,
+                                    std::collections::BTreeSet::new(),
+                                    replay::FailureNote::Include,
+                                    None,
+                                )
+                                .await?;
                             tail = knowledge;
+                            compacted_tail =
+                                compacted_baseline
+                                    .as_ref()
+                                    .map(|baseline| CompactedTailState {
+                                        baseline: baseline.clone(),
+                                        covered_through: after,
+                                        revision: view.revision,
+                                        recorded,
+                                        allowed_attempts,
+                                    });
+                        } else {
+                            let knowledge = self
+                                .semantic_tail(
+                                    target,
+                                    reader,
+                                    &view,
+                                    attempt,
+                                    vision,
+                                    &mut None,
+                                    messages,
+                                    after,
+                                    replay::FailureNote::Include,
+                                )
+                                .await?;
+                            if run == self.execution.run_id {
+                                tail = knowledge;
+                            }
                         }
                     }
                 }
@@ -3761,6 +3923,89 @@ impl DriverModel {
         prefetched: Option<(u64, &'a [Arc<RecordedFact>])>,
     ) -> BoxFuture<'a, Result<TailReplayOutcome, RunError>> {
         Box::pin(async move {
+            let mut step_cache = BTreeMap::new();
+            let mut tool_calls = BTreeMap::new();
+            let mut preloaded: Option<Arc<BTreeMap<ContentRef, Arc<[u8]>>>> = None;
+            let mut batch_facts: Option<Vec<Arc<RecordedFact>>> = None;
+            if recorded_after == 0
+                && view.revision > 64
+                && let Some((history, cut)) = reader.as_live()
+            {
+                let mut batch = history
+                    .runs_replay_batch(cut, None, vec![(0, view.run, view.revision)])
+                    .await?;
+                if let Some(entry) = batch.pop() {
+                    for (step_id, step_data) in &entry.steps {
+                        step_cache.insert(*step_id, Self::decode_batched_step(step_data)?);
+                    }
+                    tool_calls = entry.tool_calls;
+                    if !entry.inline_contents.is_empty() {
+                        preloaded = Some(Arc::new(entry.inline_contents));
+                    }
+                    batch_facts = Some(
+                        entry
+                            .facts
+                            .into_iter()
+                            .take_while(|fact| fact.revision <= view.revision)
+                            .map(Arc::new)
+                            .collect(),
+                    );
+                }
+            }
+            let effective_prefetched = match batch_facts.as_deref() {
+                Some(facts) => Some((0, facts)),
+                None => prefetched,
+            };
+            self.semantic_tail_with_caches(
+                target,
+                reader,
+                view,
+                prefix_attempt,
+                vision,
+                system,
+                messages,
+                covered_through,
+                recorded_after,
+                start_after,
+                base_recorded,
+                last_emitted_attempt,
+                allowed_attempts,
+                failure_note,
+                effective_prefetched,
+                &mut step_cache,
+                &mut tool_calls,
+                preloaded.as_ref(),
+            )
+            .await
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Incremental semantic replay extends an exact prior frontier and reuses per-run step and tool-call caches"
+    )]
+    fn semantic_tail_with_caches<'a>(
+        &'a self,
+        target: ReplayTarget<'a>,
+        reader: &'a HistorySource<'_>,
+        view: &'a RunView,
+        prefix_attempt: Option<ModelAttemptId>,
+        vision: bool,
+        system: &'a mut Option<SystemPrompt>,
+        messages: &'a mut preparation::PromptBuilder,
+        covered_through: u64,
+        recorded_after: u64,
+        start_after: u64,
+        base_recorded: recovered::RecordedInputs,
+        last_emitted_attempt: Option<ModelAttemptId>,
+        allowed_attempts: std::collections::BTreeSet<ModelAttemptId>,
+        failure_note: replay::FailureNote,
+        prefetched: Option<(u64, &'a [Arc<RecordedFact>])>,
+        step_cache: &'a mut BTreeMap<StepId, replay_cache::ReplayStep>,
+        tool_calls: &'a mut BTreeMap<ToolKey, maka_agent_facts::model::ModelToolCall>,
+        preloaded: Option<&'a PreloadedContents>,
+    ) -> BoxFuture<'a, Result<TailReplayOutcome, RunError>> {
+        Box::pin(async move {
             let recorded = self
                 .recorded_inputs_from(
                     reader,
@@ -3769,6 +4014,8 @@ impl DriverModel {
                     recorded_after,
                     base_recorded,
                     prefetched,
+                    step_cache,
+                    tool_calls,
                 )
                 .await?;
             let mut replay = replay::TailReplay::new(
@@ -3781,6 +4028,9 @@ impl DriverModel {
                 system,
                 messages,
                 recorded,
+                step_cache,
+                tool_calls,
+                preloaded,
                 failure_note,
             )
             .with_prefix_state(last_emitted_attempt, allowed_attempts);
