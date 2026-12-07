@@ -1052,7 +1052,11 @@ impl Host {
                                     return Err("UI import requires a service".into());
                                 };
                                 let grant = super::transport::Grant {
-                                    methods: methods.keys().cloned().collect(),
+                                    methods: methods
+                                        .keys()
+                                        .filter(|method| binding.allows_method(method))
+                                        .cloned()
+                                        .collect(),
                                     recovery: false,
                                 };
                                 if endpoints

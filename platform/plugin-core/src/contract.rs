@@ -297,10 +297,9 @@ impl Contract {
     }
 
     /// Conservative structural compatibility: nominal identity (`name`, `version`)
-    /// and `transport` must match; service contracts allow a provider that supplies
-    /// every required method with contravariant inputs and covariant outputs/progress
-    /// (for example, an older `ToolProvider@1` omitting a newly added optional output
-    /// field), while rejecting breaking or unknown schema changes.
+    /// and `transport` must match; service contracts use width subtyping (non-empty
+    /// required subset of provider methods) with contravariant inputs and covariant
+    /// outputs/progress, while rejecting breaking or unknown schema changes.
     pub fn accepts(&self, provider: &Self) -> bool {
         if self == provider {
             return true;
@@ -316,7 +315,7 @@ impl Contract {
                 Interface::Service { methods: required },
                 Interface::Service { methods: provided },
             ) => {
-                required.len() == provided.len()
+                (!required.is_empty() || provided.is_empty())
                     && required.iter().all(|(name, req)| {
                         provided.get(name).is_some_and(|prov| {
                             req.mode == prov.mode
@@ -910,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn service_accepts_enforces_variance_and_exact_method_set() {
+    fn service_accepts_enforces_variance_and_width_subtyping() {
         let make = |version: u32, input: serde_json::Value, output: serde_json::Value| Contract {
             name: "maka.agent.ToolProvider".into(),
             version,
@@ -986,6 +985,20 @@ mod tests {
                 },
             );
         }
-        assert!(!make(1, closed.clone(), closed).accepts(&extra));
+        // Width subtyping: consumer declaring a non-empty subset accepts a provider
+        // with additional methods, while the reverse or an empty required set is rejected.
+        assert!(make(1, closed.clone(), closed.clone()).accepts(&extra));
+        assert!(!extra.accepts(&make(1, closed.clone(), closed.clone())));
+
+        let empty_service = Contract {
+            name: "example.Service".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::new(),
+            },
+        };
+        assert!(!empty_service.accepts(&make(1, closed.clone(), closed)));
+        assert!(empty_service.accepts(&empty_service));
     }
 }

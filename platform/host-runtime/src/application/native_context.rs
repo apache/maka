@@ -221,7 +221,7 @@ impl NativeServices {
         let Interface::Service { methods } = &binding.contract().interface else {
             return Err("selected native method requires a service".into());
         };
-        if !methods.contains_key(method) {
+        if !methods.contains_key(method) || !binding.allows_method(method) {
             return Err("selected native service method is unavailable".into());
         }
         let mut selected = self.clone();

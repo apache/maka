@@ -298,6 +298,7 @@ pub struct Binding(
     Arc<str>,
     Arc<maka_plugin_core::package::PackageRef>,
     Arc<AtomicBool>,
+    Option<Arc<BTreeSet<String>>>,
 );
 impl Clone for Binding {
     fn clone(&self) -> Self {
@@ -307,10 +308,21 @@ impl Clone for Binding {
             self.2.clone(),
             self.3.clone(),
             self.4.clone(),
+            self.5.clone(),
         )
     }
 }
 impl Binding {
+    /// Methods authorized by the consumer's declared import contract.
+    /// `None` applies only to own exports or non-service bindings.
+    pub fn allows_method(&self, method: &str) -> bool {
+        self.5
+            .as_deref()
+            .is_none_or(|allowed| allowed.contains(method))
+    }
+    pub(super) fn allowed_methods(&self) -> Option<&BTreeSet<String>> {
+        self.5.as_deref()
+    }
     /// Read-only facts from the exact captured registration, never a grant.
     pub fn consumer(&self) -> &Activation {
         self.0.consumer()
@@ -363,6 +375,7 @@ pub enum CapturedImport {
         provider: InstanceId,
         export: String,
         contract: Contract,
+        allowed_methods: Option<Arc<BTreeSet<String>>>,
     },
 }
 /// Independent business and executor-cleanup observations from the original Host owner.

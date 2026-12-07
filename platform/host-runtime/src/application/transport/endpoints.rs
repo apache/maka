@@ -119,8 +119,9 @@ impl Endpoints {
                 provider,
                 export,
                 contract,
+                allowed_methods,
             } => {
-                super::policy::check_grant(&contract, &grant)?;
+                super::policy::check_grant(&contract, allowed_methods.as_deref(), &grant)?;
                 Entry::Unavailable(Description {
                     provider,
                     export,

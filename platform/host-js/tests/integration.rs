@@ -2972,3 +2972,319 @@ async fn multi_host_package_install_wires_acyclic_dag_and_toggles_atomically() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn js_width_subtyping_allows_declared_subset_and_rejects_undeclared_method() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("root");
+        private_directory(&root_dir).unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &root_dir,
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+
+        let query_method = || Method {
+            mode: MethodMode::Query,
+            input: json!({ "type": "object" }).into(),
+            output: json!({
+                "type": "object",
+                "required": ["ok"],
+                "properties": { "ok": { "type": "string" } }
+            })
+            .into(),
+            progress: None,
+            resources: BTreeMap::new(),
+        };
+        let full_provider = Contract {
+            name: "test.JsWidthProvider".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([
+                    ("ping".into(), query_method()),
+                    ("secret".into(), query_method()),
+                ]),
+            },
+        };
+        let subset_provider = Contract {
+            name: "test.JsWidthProvider".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([("ping".into(), query_method())]),
+            },
+        };
+        let consumer_export = Contract {
+            name: "test.JsWidthConsumer".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([(
+                    "callTarget".into(),
+                    Method {
+                        mode: MethodMode::Query,
+                        input: json!({
+                            "type": "object",
+                            "required": ["method"],
+                            "properties": { "method": { "type": "string" } }
+                        })
+                        .into(),
+                        output: json!({
+                            "type": "object",
+                            "required": ["ok"],
+                            "properties": {
+                                "ok": { "type": "boolean" },
+                                "value": {},
+                                "error": { "type": ["string", "null"] }
+                            }
+                        })
+                        .into(),
+                        progress: None,
+                        resources: BTreeMap::new(),
+                    },
+                )]),
+            },
+        };
+
+        let provider_pkg = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "test.js.width.provider",
+                    "application": {
+                        "host": {
+                            "implementation": { "kind": "javascript", "module": "provider.mjs", "realm": "dedicated" },
+                            "configuration": { "type": "object" },
+                            "exports": {
+                                "svc": { "contract": full_provider, "availability": "required" }
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            (
+                "provider.mjs".into(),
+                format!(
+                    r#"
+                    const CONTRACT = {full};
+                    export async function activate() {{
+                        return {{ svc: {{ contract: CONTRACT, service: ['svc'] }} }};
+                    }}
+                    export const svc = {{
+                        async ping() {{ return {{ ok: 'pong' }}; }},
+                        async secret() {{ return {{ ok: 'leaked' }}; }},
+                    }};
+                    "#,
+                    full = serde_json::to_string(&full_provider).unwrap(),
+                )
+                .into_bytes(),
+            ),
+        ]))
+        .unwrap();
+
+        let consumer_pkg = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "test.js.width.consumer",
+                    "application": {
+                        "host": {
+                            "implementation": { "kind": "javascript", "module": "consumer.mjs", "realm": "dedicated" },
+                            "configuration": { "type": "object" },
+                            "imports": {
+                                "svc": { "contract": subset_provider, "cardinality": { "kind": "one" } }
+                            },
+                            "exports": {
+                                "api": { "contract": consumer_export, "availability": "required" }
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            (
+                "consumer.mjs".into(),
+                format!(
+                    r#"
+                    const CONTRACT = {exp};
+                    export async function activate() {{
+                        return {{ api: {{ contract: CONTRACT, service: ['api'] }} }};
+                    }}
+                    export const api = {{
+                        async callTarget(input, _obs, context) {{
+                            try {{
+                                const value = await context.invoke({{
+                                    operation: 'call',
+                                    import: 'svc',
+                                    method: input.method,
+                                    input: {{}},
+                                }});
+                                return {{ ok: true, value, error: null }};
+                            }} catch (err) {{
+                                return {{ ok: false, value: null, error: String(err?.message ?? err) }};
+                            }}
+                        }},
+                    }};
+                    "#,
+                    exp = serde_json::to_string(&consumer_export).unwrap(),
+                )
+                .into_bytes(),
+            ),
+        ]))
+        .unwrap();
+
+        let gateway_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.js.width.gateway",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "native", "implementation": maka_host_runtime::application::transport::GATEWAY },
+                        "configuration": { "type": "object" },
+                        "imports": {
+                            "consumer": { "contract": consumer_export, "cardinality": { "kind": "one" } }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+
+        let provider_key = Uuid::new_v4();
+        let consumer_key = Uuid::new_v4();
+        let gateway_key = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "provider": {
+                            "key": provider_key,
+                            "package": { "source": "pinned", "package": provider_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "consumer": {
+                            "key": consumer_key,
+                            "package": { "source": "pinned", "package": consumer_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "svc": [{ "kind": "instance", "path": ["provider"], "export": "svc" }]
+                            }
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "consumer": [{ "kind": "instance", "path": ["consumer"], "export": "api" }]
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+                vec![],
+                vec![provider_pkg, consumer_pkg, gateway_pkg],
+            )
+            .await
+            .unwrap();
+
+        let configuration = Configuration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "consumer": {
+                    "consumer": [gateway_key],
+                    "import": "consumer",
+                    "grant": { "methods": ["callTarget"], "recovery": false }
+                }
+            }))
+            .unwrap(),
+            product_methods: Default::default(),
+        };
+        store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let host = Host::open_with_options(
+            store.clone(),
+            deployment,
+            NativeRegistry::default(),
+            Some(maka_host_js::factory(Default::default())),
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let sock_dir = dir.path().join("sock");
+        private_directory(&sock_dir).unwrap();
+        let address = sock_dir.join("host.sock");
+        let local = LocalListener::bind(&address).unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn({
+            let stop = stop.clone();
+            async move { host.serve(local, None, stop).await }
+        });
+
+        let client = Client::connect(&address, None).await.unwrap();
+        let call_target = |method: &'static str| {
+            let client = &client;
+            async move {
+                let mut call = client
+                    .call("consumer", "callTarget".into(), json!({ "method": method }), Default::default())
+                    .await
+                    .unwrap();
+                call.start().await.unwrap();
+                match call.receive().await.unwrap() {
+                    Reply::Finished { result, cleanup } => {
+                        cleanup.unwrap();
+                        result.unwrap()
+                    }
+                    other => panic!("unexpected query reply: {other:?}"),
+                }
+            }
+        };
+
+        let ok = call_target("ping").await;
+        assert_eq!(ok["ok"], json!(true));
+        assert_eq!(ok["value"], json!({ "ok": "pong" }));
+
+        let denied = call_target("secret").await;
+        assert_eq!(denied["ok"], json!(false));
+        assert!(
+            denied["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("undeclared service method"),
+            "unexpected JS error: {denied}"
+        );
+
+        drop(client);
+        stop.cancel();
+        server.await.unwrap().unwrap();
+        store.drain().await;
+    })
+    .await
+    .unwrap();
+}
