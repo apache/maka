@@ -39,9 +39,7 @@ import {
   type UsageTone,
 } from './usageLimitsPresentation';
 import {
-  peekUsageLimits,
-  usageTargetKey,
-  watchUsageLimits,
+  createUsageLimitsSubscription,
   type UsageLimitsHost,
   type UsageObservation,
   type UsageTarget,
@@ -143,42 +141,12 @@ const formatQuantityText = (q: UsageQuantity) => {
 export function useUsageLimits(target: () => UsageTarget | null) {
   const host = useHost();
   const observation = signal<UsageObservation | null>(null);
-  let activeKey: string | null = null;
-  let activeRevision: number | undefined;
-  let stop: (() => void) | undefined;
-  const detach = () => {
-    stop?.();
-    stop = undefined;
-  };
-  cleanup(detach);
+  const subscription = createUsageLimitsSubscription(host as unknown as UsageLimitsHost, (next) =>
+    observation.set(next),
+  );
+  cleanup(subscription.dispose);
   effect(() => {
-    const current = target();
-    if (!current) {
-      detach();
-      activeKey = null;
-      activeRevision = undefined;
-      observation.set(null);
-      return;
-    }
-    const key = usageTargetKey(current);
-    const revision = current.kind === 'connection' ? current.basis?.revision : undefined;
-    if (lifecycle() !== 'active') {
-      detach();
-      if (key !== activeKey || revision !== activeRevision) {
-        activeKey = key;
-        activeRevision = revision;
-        observation.set(peekUsageLimits(host, current));
-      }
-      return;
-    }
-    if (key === activeKey && revision === activeRevision && stop !== undefined) return;
-    detach();
-    activeKey = key;
-    activeRevision = revision;
-    observation.set(null);
-    stop = watchUsageLimits(host as unknown as UsageLimitsHost, current, (next) => {
-      observation.set(next);
-    });
+    subscription.sync(target(), lifecycle() === 'active');
   });
   return observation;
 }

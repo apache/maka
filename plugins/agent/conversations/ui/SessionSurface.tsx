@@ -225,7 +225,14 @@ import {
 import { viewRuntimeContext } from '../../../../products/maka/workbench/app/plugins/viewContext';
 import { projectComposerAttachments } from '../../../../products/maka/workbench/app/composerSession';
 import { watchBotHead } from '../../../../products/maka/workbench/app/botNotificationHead';
-import { watchNotifications } from '../../../../products/maka/workbench/app/notifications';
+import {
+  resolveKnownSessionKind,
+  resolveSessionWindowTitle,
+} from '../../../../products/maka/workbench/app/notificationActivation';
+import {
+  watchNotifications,
+  type BotHead,
+} from '../../../../products/maka/workbench/app/notifications';
 
 type OverlayTarget = {
   sessionId: string | null;
@@ -2248,6 +2255,8 @@ export function createConversationUi(
   const transcriptNavActive = signal(false);
   const requestFocused = signal(false);
   const computerViewport = signal({ width: 0, height: 0 });
+  let notificationCatalogs: readonly (() => readonly AgentSession[] | null)[] = [];
+  let notificationBotHead: () => BotHead | null = () => null;
   if (!side) {
     bindKeys();
     if (ownTitleBar) {
@@ -2261,6 +2270,9 @@ export function createConversationUi(
         filter: 'needs_you',
         rootsOnly: false,
       });
+      const botHead = watchBotHead(host);
+      notificationCatalogs = [sessions, waiting];
+      notificationBotHead = () => botHead();
       const notificationSessions = computed(() => {
         if (!sessions.ready() || !waiting.ready()) return null;
         const rows = new Map(sessions().map((row) => [row.id, row]));
@@ -2290,7 +2302,7 @@ export function createConversationUi(
       });
       watchNotifications({
         sessions: notificationSessions,
-        bot: watchBotHead(host),
+        bot: botHead,
         viewing: (id) => viewing(id) || window.sideViewing(id),
         open: (id) => pressed.set(id),
         readSession: (sessionId) =>
@@ -2976,8 +2988,29 @@ export function createConversationUi(
     card.side?.detach(id);
     if (alive && selected() === id) card.close();
   };
+  const knownSessionSources = {
+    catalogs: [
+      () => browsing.sessions(),
+      () => waitingChildren(),
+      () => botWorkers.sessions(),
+      ...notificationCatalogs,
+    ],
+    botSessionId: () => botSession() ?? null,
+    botHead: notificationBotHead,
+  };
   const sessionHandle: ConversationSessionHandle = {
-    title: () => (automationsOpen() ? tr('Automations') : (handle()?.title() ?? null)),
+    title: () =>
+      automationsOpen()
+        ? tr('Automations')
+        : resolveSessionWindowTitle({
+            selectedSessionId: selected(),
+            activeHandle: handle(),
+            sources: knownSessionSources,
+            labels: {
+              botTitle: tr('Maka Bot'),
+              untitledTitle: tr('Untitled conversation'),
+            },
+          }),
     sidebar: {
       shown: sidebarShown,
       toggle: () =>
@@ -3059,8 +3092,13 @@ export function createConversationUi(
         />
       ),
     async kind(sessionId) {
-      const listed = browsing.sessions().find((session) => session.id === sessionId);
-      if (listed) return listed.kind;
+      const known = untracked(() =>
+        resolveKnownSessionKind(sessionId, {
+          ...knownSessionSources,
+          openSessionId: () => handle()?.sessionId ?? null,
+        }),
+      );
+      if (known !== null) return known;
       return (await host.query('agent', 'observe', { sessionId })).session.kind;
     },
     async openBot() {

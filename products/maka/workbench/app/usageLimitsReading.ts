@@ -228,9 +228,14 @@ async function fetchEntry(entry: SharedEntry) {
   }
 }
 
-function hostEntries(host: object, create: boolean): Map<string, SharedEntry> | undefined {
+type HostStore = {
+  entries: Map<string, SharedEntry>;
+  invalidationEpochs: Map<string, number>;
+};
+
+function hostStore(host: object, create: boolean): HostStore | undefined {
   const scope = globalThis as Record<PropertyKey, unknown>;
-  let store = scope[STORE_KEY] as WeakMap<object, Map<string, SharedEntry>> | undefined;
+  let store = scope[STORE_KEY] as WeakMap<object, HostStore> | undefined;
   if (!store) {
     if (!create) return undefined;
     store = new WeakMap();
@@ -238,17 +243,20 @@ function hostEntries(host: object, create: boolean): Map<string, SharedEntry> | 
   }
   const identity = (host as Record<PropertyKey, unknown>)[HOST_IDENTITY];
   const hostKey = identity !== null && typeof identity === 'object' ? identity : host;
-  let entries = store.get(hostKey);
-  if (!entries && create) {
-    entries = new Map();
-    store.set(hostKey, entries);
+  let state = store.get(hostKey);
+  if (!state && create) {
+    state = { entries: new Map(), invalidationEpochs: new Map() };
+    store.set(hostKey, state);
   }
-  return entries;
+  return state;
+}
+
+function invalidationEpoch(host: object, key: string): number {
+  return hostStore(host, false)?.invalidationEpochs.get(key) ?? 0;
 }
 
 export function peekUsageLimits(host: object, target: UsageTarget): UsageObservation | null {
-  const entries = hostEntries(host, false);
-  const entry = entries?.get(usageTargetKey(target));
+  const entry = hostStore(host, false)?.entries.get(usageTargetKey(target));
   if (!entry) return null;
   if (
     target.kind === 'connection' &&
@@ -261,9 +269,10 @@ export function peekUsageLimits(host: object, target: UsageTarget): UsageObserva
 }
 
 export function invalidateUsageLimits(host: object, target: UsageTarget) {
-  const entries = hostEntries(host, false);
   const key = usageTargetKey(target);
-  const entry = entries?.get(key);
+  const state = hostStore(host, true)!;
+  state.invalidationEpochs.set(key, (state.invalidationEpochs.get(key) ?? 0) + 1);
+  const entry = state.entries.get(key);
   if (!entry) return;
   entry.generation++;
   entry.inFlight = false;
@@ -273,7 +282,7 @@ export function invalidateUsageLimits(host: object, target: UsageTarget) {
   entry.observationRevision = null;
   entry.freshUntil = 0;
   if (entry.subscribers.size === 0) {
-    entries!.delete(key);
+    state.entries.delete(key);
     return;
   }
   for (const subscriber of [...entry.subscribers]) subscriber(null);
@@ -281,10 +290,8 @@ export function invalidateUsageLimits(host: object, target: UsageTarget) {
 }
 
 export function invalidateExternalUsageLimits(host: object) {
-  const entries = hostEntries(host, false);
-  if (!entries) return;
-  for (const entry of [...entries.values()]) {
-    if (entry.target.kind === 'external') invalidateUsageLimits(host, entry.target);
+  for (const runtime of Object.keys(EXTERNAL_USAGE_RUNTIME_NAMES) as AgentNativeRuntime[]) {
+    invalidateUsageLimits(host, { kind: 'external', runtime });
   }
 }
 
@@ -293,7 +300,7 @@ export function watchUsageLimits(
   target: UsageTarget,
   publish: (observation: UsageObservation | null) => void,
 ): () => void {
-  const entries = hostEntries(host, true)!;
+  const entries = hostStore(host, true)!.entries;
   const now = Date.now();
   const key = usageTargetKey(target);
   for (const [existingKey, existing] of entries) {
@@ -376,5 +383,66 @@ export function watchUsageLimits(
     active = false;
     currentEntry.subscribers.delete(listener);
     if (currentEntry.subscribers.size === 0) clearTimer(currentEntry);
+  };
+}
+
+interface UsageLimitsSubscription {
+  sync(target: UsageTarget | null, active: boolean): void;
+  dispose(): void;
+}
+
+export function createUsageLimitsSubscription(
+  host: UsageLimitsHost,
+  publish: (observation: UsageObservation | null) => void,
+): UsageLimitsSubscription {
+  let activeKey: string | null = null;
+  let activeRevision: number | undefined;
+  let activeEpoch = 0;
+  let stop: (() => void) | undefined;
+  const detach = () => {
+    stop?.();
+    stop = undefined;
+  };
+  return {
+    sync(current, active) {
+      if (!current) {
+        detach();
+        activeKey = null;
+        activeRevision = undefined;
+        activeEpoch = 0;
+        publish(null);
+        return;
+      }
+      const key = usageTargetKey(current);
+      const revision = current.kind === 'connection' ? current.basis?.revision : undefined;
+      const epoch = invalidationEpoch(host, key);
+      const sameTarget = key === activeKey && revision === activeRevision && epoch === activeEpoch;
+      if (!active) {
+        detach();
+        if (!sameTarget) {
+          activeKey = key;
+          activeRevision = revision;
+          activeEpoch = epoch;
+          publish(peekUsageLimits(host, current));
+        }
+        return;
+      }
+      if (sameTarget && stop !== undefined) return;
+      detach();
+      activeKey = key;
+      activeRevision = revision;
+      activeEpoch = epoch;
+      if (!sameTarget) publish(null);
+      stop = watchUsageLimits(host, current, (next) => {
+        activeEpoch = invalidationEpoch(host, key);
+        publish(next);
+      });
+    },
+    dispose() {
+      detach();
+      activeKey = null;
+      activeRevision = undefined;
+      activeEpoch = 0;
+    },
   };
 }
