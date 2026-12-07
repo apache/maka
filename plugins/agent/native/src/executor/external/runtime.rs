@@ -315,9 +315,20 @@ impl<'a> Resolution<'a> {
 }
 impl ResolvedCommand<'_> {
     pub fn command(&self, cwd: &str) -> maka_process::Command {
+        self.command_with_defaults(cwd, &[])
+    }
+
+    pub fn command_with_defaults(
+        &self,
+        cwd: &str,
+        defaults: &[(&str, &str)],
+    ) -> maka_process::Command {
         let mut command = maka_process::Command::new(&self.executable, cwd);
         for arg in &self.configuration.args {
             command.arg(arg);
+        }
+        for &(key, value) in defaults {
+            command.env(key, value);
         }
         for (key, value) in &self.configuration.env {
             command.env(key, value);
