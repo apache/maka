@@ -30,7 +30,11 @@ import {
   resolveQuickToolPage,
 } from '../app/quick-tools-state.ts';
 import { migrateChoices } from '../app/quick-commands.ts';
-import { migrateUsage } from '../app/quick-results.ts';
+import {
+  hasLegacyLibraryItemUsage,
+  migrateUsage,
+  parseLibraryToolKinds,
+} from '../app/quick-results.ts';
 
 function makeManaged(overrides) {
   return {
@@ -123,6 +127,41 @@ test('migrateChoices and migrateUsage rewrite legacy quick-library entry keys wi
     'quick-library-ui/notes/notes': { uses: 2, lastUsed: 90 },
   });
   assert.equal(migrateUsage(usage.value).migrated, false);
+});
+
+test('migrateUsage rewrites remembered quick-library UUID keys by item kind and purges orphan legacy keys', () => {
+  const libraryKinds = parseLibraryToolKinds(
+    JSON.stringify([
+      { id: 'uuid-link', kind: 'link', name: 'Docs', value: 'https://example.com' },
+      { id: 'uuid-snip', kind: 'snippet', name: 'Sig', value: 'Regards' },
+      { id: 'uuid-note', kind: 'note', name: 'Todo', value: 'Check PR' },
+    ]),
+  );
+  const raw = {
+    'quick-library-ui/tool/uuid-link': { uses: 4, lastUsed: 100 },
+    'quick-library-ui/tool/uuid-snip': { uses: 2, lastUsed: 80 },
+    'quick-library-ui/snippets/uuid-snip': { uses: 1, lastUsed: 120 },
+    'quick-library-ui/tool/uuid-note': { uses: 5, lastUsed: 200 },
+    'quick-library-ui/tool/uuid-deleted': { uses: 9, lastUsed: 50 },
+    'calculator-ui/tool/calc': { uses: 3, lastUsed: 300 },
+  };
+  assert.equal(hasLegacyLibraryItemUsage(raw), true);
+
+  // Without library lookup (e.g. failed read), UUID keys are preserved untouched for retry.
+  const deferred = migrateUsage(raw, null);
+  assert.equal(deferred.migrated, false);
+  assert.deepEqual(deferred.value, raw);
+
+  const migrated = migrateUsage(raw, libraryKinds);
+  assert.equal(migrated.migrated, true);
+  assert.deepEqual(migrated.value, {
+    'quick-library-ui/links/uuid-link': { uses: 4, lastUsed: 100 },
+    'quick-library-ui/snippets/uuid-snip': { uses: 3, lastUsed: 120 },
+    'quick-library-ui/notes/uuid-note': { uses: 5, lastUsed: 200 },
+    'calculator-ui/tool/calc': { uses: 3, lastUsed: 300 },
+  });
+  assert.equal(hasLegacyLibraryItemUsage(migrated.value), false);
+  assert.equal(migrateUsage(migrated.value, libraryKinds).migrated, false);
 });
 
 test('resolveQuickToolPage matches <toolId>Settings for multi-tool plugins and falls back only for single-tool plugins', () => {
