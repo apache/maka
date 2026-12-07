@@ -84,11 +84,12 @@ import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 import {
   desktopSidebarGroups,
   groupWorkspace,
+  mergeUnreadSessions,
   projectSessionLimit,
-  topLevelCount,
   withinLimit,
   type ConversationGroup,
 } from './conversationGroups';
+import type { UnreadSummary } from './notifications';
 import {
   sidebarPreferences,
   type SidebarFeature,
@@ -174,6 +175,14 @@ export type WorkspaceBrowserProps = {
    * The keys of the collapsed workspace groups, kept by the owner, whose
    * next and previous conversation skip them.
    */
+  /** Shared unread summary driving the app badge and sidebar mark-read controls. */
+  unread?(): UnreadSummary;
+  /** Marks specific conversations as read without switching to them. */
+  markSessionsRead?(sessions: readonly AgentSession[]): void;
+  /** Marks every unread conversation (including Bot outbox) as read. */
+  markAllRead?(): void;
+  /** Whether a bulk mark-read action is currently in flight. */
+  markingRead?(): boolean;
   collapsedGroups?: Signal<ReadonlySet<string>>;
   expandedProjects?: Signal<ReadonlySet<string>>;
 };
@@ -319,10 +328,29 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const rowHeight = () => (compact() ? 32 : platform.idiom === 'terminal' ? 48 : 36);
   const navigationRowHeight = () => (platform.idiom === 'terminal' && !compact() ? 40 : 32);
   const browser = props.browsing;
+  const unreadSummary = computed<UnreadSummary>(() => {
+    if (props.unread) return props.unread();
+    const bot = props.botSession?.() ?? null;
+    const sessions = browser
+      .sessions()
+      .filter((session) => !session.archived && session.id !== bot && session.hasUnread);
+    return { sessions, bot: null, count: sessions.length };
+  });
+  const unreadCount = () => unreadSummary().count;
   const visibleSessions = computed(() => {
     const bot = props.botSession?.() ?? null;
-    const sessions = browser.sessions();
-    return workspaceSessions(sessions, bot, browser.filter(), platform.idiom !== 'terminal');
+    const loaded = browser.sessions();
+    const merged =
+      browser.filter() === 'all' && browser.scope().kind === 'all'
+        ? mergeUnreadSessions(loaded, unreadSummary().sessions)
+        : loaded;
+    return workspaceSessions(merged, bot, browser.filter(), platform.idiom !== 'terminal');
+  });
+  const unreadIds = computed(() => {
+    const ids = new Set<string>();
+    for (const session of visibleSessions()) if (session.hasUnread) ids.add(session.id);
+    for (const session of unreadSummary().sessions) if (session.hasUnread) ids.add(session.id);
+    return ids;
   });
   // Running and waiting first-hand work of the Bot, waiting first; the open
   // one stays while it is open. The rest are on the Bot's page.
@@ -525,8 +553,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       }
       const all = group.sessions;
       const limit = projectSessionLimit(group);
-      const more = topLevelCount(group) > limit;
-      const sessions = !more || expanded().has(group.key) ? all : withinLimit(group, all, limit);
+      const keep = unreadIds();
+      const collapsedSessions = withinLimit(group, all, limit, keep);
+      const more = collapsedSessions.length < all.length;
+      const sessions = !more || expanded().has(group.key) ? all : collapsedSessions;
       items.push(heading, ...sessions, ...(more ? [`show-more:${group.key}`] : []));
     }
     if (includeProjectsSection && !projectsSectionInserted) {
@@ -1276,6 +1306,31 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             {tr('Conversations')}
           </Text>
+          <If when={unreadCount() > 0 && Boolean(props.markAllRead)}>
+            <Button
+              accessibilityLabel={tr('Mark all as read')}
+              tooltip={textTooltip(() => tr('Mark all as read'))}
+              disabled={props.connectionLost() || Boolean(props.markingRead?.())}
+              onPress={() => props.markAllRead?.()}
+              style={{
+                width: 28,
+                height: 28,
+                alignItems: 'center',
+                justifyContent: 'center',
+                borderRadius: radius(8),
+              }}
+              surface="subtle"
+              focusStyle={quietFocusStyle()}
+              disabledStyle={controlDisabledStyle}
+            >
+              <If
+                when={Boolean(props.markingRead?.())}
+                else={<Icon name="doneAll" size={15} color={C.muted} />}
+              >
+                <LoadingIndicator size={12} label={tr('Mark all as read')} />
+              </If>
+            </Button>
+          </If>
           <ConversationSortSwitch
             value={sidebarPreferences.sortMode()}
             onChange={(mode) => sidebarPreferences.setSortMode(mode)}
@@ -1639,7 +1694,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   const all = group.sessions;
                   return Math.max(
                     0,
-                    all.length - withinLimit(group, all, projectSessionLimit(group)).length,
+                    all.length -
+                      withinLimit(group, all, projectSessionLimit(group), unreadIds()).length,
                   );
                 };
                 return (
@@ -1745,7 +1801,20 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 };
                 const canRemove = () =>
                   projectRow() && Boolean(props.removeProject) && removeTarget() !== null;
-                const hasMenu = () => projectRow() && (canCreate() || canRename() || canRemove());
+                const groupUnread = () =>
+                  group()
+                    .sessions.map((id) => sessionsById().get(id))
+                    .filter((item): item is AgentSession =>
+                      Boolean(item && item.hasUnread && !item.archived && item.tailMessageId),
+                    );
+                const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
+                const canMarkRead = () =>
+                  projectRow() &&
+                  browser.filter() === 'all' &&
+                  Boolean(props.markSessionsRead) &&
+                  groupUnread().length > 0;
+                const hasMenu = () =>
+                  projectRow() && (canCreate() || canMarkRead() || canRename() || canRemove());
                 const dropId = `drop:group:${group().key}`;
                 const groupDropHovered = () => isDropTargetHovered(dropId);
                 const row = (
@@ -1809,6 +1878,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       >
                         {group().name}
                       </Text>
+                      <If when={!open() && groupHasUnread()}>
+                        <Icon name="unread" color={C.accentText} />
+                      </If>
                       <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
                     </Button>
                     <If when={canCreate()}>
@@ -1858,6 +1930,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     <ProjectMenuItems
                       name={group().name}
                       canCreate={canCreate()}
+                      canMarkRead={canMarkRead()}
                       canRename={canRename()}
                       canRemove={canRemove()}
                       removeConfirms={
@@ -1871,6 +1944,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           origin: props.selected(),
                           label: group().project?.path ?? group().name,
                         });
+                      }}
+                      onMarkRead={() => {
+                        const targets = groupUnread();
+                        if (targets.length > 0) props.markSessionsRead?.(targets);
                       }}
                       onRename={() => {
                         const project = group().project;
@@ -1899,8 +1976,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               const focusedWithin = signal(false);
               const menuOpen = signal(false);
               const menuItems = () => {
+                const current = session()!;
                 const target = {
-                  session: sessionActionTarget(session()!),
+                  session: sessionActionTarget(current),
                   origin: props.selected(),
                 };
                 return (
@@ -1912,6 +1990,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         target.session.id !== props.selected() &&
                         !props.beside?.().includes(target.session.id),
                     )}
+                    onMarkRead={
+                      props.markSessionsRead &&
+                      current.hasUnread &&
+                      !current.archived &&
+                      current.tailMessageId
+                        ? () => props.markSessionsRead?.([current])
+                        : undefined
+                    }
                     select={(action) => showActions({ ...target, action })}
                   />
                 );

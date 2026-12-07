@@ -48,10 +48,12 @@ import {
 export function ProjectMenuItems(props: {
   name: string;
   canCreate: boolean;
+  canMarkRead?: boolean;
   canRename: boolean;
   canRemove: boolean;
   removeConfirms: boolean;
   onCreate(): void;
+  onMarkRead?(): void;
   onRename(): void;
   onRemove(): void;
 }) {
@@ -89,6 +91,14 @@ export function ProjectMenuItems(props: {
           onSelect={props.onCreate}
         />
       </If>
+      <If when={Boolean(props.canMarkRead && props.onMarkRead)}>
+        <Item
+          label={tr('Mark all conversations in {name} as read', { name: props.name })}
+          text={tr('Mark all as read')}
+          icon="doneAll"
+          onSelect={() => props.onMarkRead?.()}
+        />
+      </If>
       <If when={props.canRename}>
         <Item
           label={tr('Rename project {name}', { name: props.name })}
@@ -97,7 +107,12 @@ export function ProjectMenuItems(props: {
           onSelect={props.onRename}
         />
       </If>
-      <If when={(props.canCreate || props.canRename) && props.canRemove}>
+      <If
+        when={
+          (props.canCreate || Boolean(props.canMarkRead && props.onMarkRead) || props.canRename) &&
+          props.canRemove
+        }
+      >
         <MenuSeparator style={menuSeparatorStyle()} />
       </If>
       <If when={props.canRemove}>

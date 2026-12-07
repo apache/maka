@@ -209,16 +209,34 @@ export function topLevelCount(group: ConversationGroup<unknown>): number {
   return group.sessions.length - group.nested.size;
 }
 
-/** The first `limit` top-level conversations, each with those nested under it. */
+/**
+ * Appends unread sessions that sit past the browser's loaded pages so they can
+ * surface in their project group without disturbing the Host's recency order.
+ */
+export function mergeUnreadSessions<T extends { id: string }>(
+  loaded: readonly T[],
+  unread: readonly T[],
+): readonly T[] {
+  if (!unread.length) return loaded;
+  const seen = new Set(loaded.map((session) => session.id));
+  const missing = unread.filter((session) => !seen.has(session.id));
+  return missing.length ? [...loaded, ...missing] : loaded;
+}
+
+/**
+ * The first `limit` top-level conversations plus any top-level conversations in `keep`
+ * (such as unread threads), each with those nested under it.
+ */
 export function withinLimit(
   group: ConversationGroup<unknown>,
   sessions: readonly string[],
   limit: number,
+  keep?: ReadonlySet<string>,
 ): string[] {
   let top = 0;
   let open = false;
   return sessions.filter((id) => {
-    if (!group.nested.has(id)) open = ++top <= limit;
+    if (!group.nested.has(id)) open = ++top <= limit || Boolean(keep?.has(id));
     return open;
   });
 }
@@ -229,6 +247,7 @@ export function browserOrder(
   collapsed: ReadonlySet<string>,
   current: string | null,
   expandedProjects?: ReadonlySet<string>,
+  keep?: ReadonlySet<string>,
 ): string[] {
   return groups.flatMap((group) => {
     const sessions = group.sessions;
@@ -237,7 +256,9 @@ export function browserOrder(
       : expandedProjects && !expandedProjects.has(group.key)
         ? projectSessionLimit(group)
         : sessions.length;
-    const shown = new Set(withinLimit(group, sessions, limit));
+    const shown = new Set(
+      withinLimit(group, sessions, limit, collapsed.has(group.key) ? undefined : keep),
+    );
     return sessions.filter((id) => shown.has(id) || id === current);
   });
 }
