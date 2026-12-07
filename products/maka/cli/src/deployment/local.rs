@@ -368,8 +368,24 @@ async fn observe_live(
     update_attempt: &mut UpdateAttempt,
     anchor: Option<Connection>,
 ) -> Result<Live, HostError> {
-    Box::pin(async move {
-        // A candidate has not published discovery until database initialization is
+    Box::pin(observe_live_inner(
+        path,
+        expected_root,
+        selection,
+        update_attempt,
+        anchor,
+    ))
+    .await
+}
+
+async fn observe_live_inner(
+    path: &std::path::Path,
+    expected_root: &str,
+    selection: Option<&maka_host_runtime::application::host::startup::Request>,
+    update_attempt: &mut UpdateAttempt,
+    anchor: Option<Connection>,
+) -> Result<Live, HostError> {
+    // A candidate has not published discovery until database initialization is
     // complete. Do not inspect its transient SQLite startup files as a live root.
     if !RootNamespaces::for_current_account()?
         .control
@@ -658,8 +674,6 @@ async fn observe_live(
             Err(error) => return Err(error.into()),
         }
     }
-    })
-    .await
 }
 
 /// Checks whether a Host that failed mid-handshake has already retired or been replaced.
