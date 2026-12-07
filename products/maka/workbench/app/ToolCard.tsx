@@ -580,6 +580,7 @@ export function ToolCard(props: {
   const tool = (): HistoryTool | null => props.row().tool ?? null;
   const family = () => cardFamily(tool()?.call?.presentation);
   const externalTarget = () => tool()?.call?.externalTarget;
+  const plugins = viewRuntimeContext();
   const icon = () => {
     switch (externalTarget()?.kind) {
       case 'command':
@@ -589,7 +590,7 @@ export function ToolCard(props: {
       case 'search':
         return 'search';
       default:
-        return activityIcon(tool()?.call?.presentation);
+        return activityIcon(tool()?.call?.presentation, plugins);
     }
   };
   const title = () => {
@@ -597,13 +598,12 @@ export function ToolCard(props: {
     if (call?.presentation === providerSearchKey && props.expanded()) return tr('Search the web');
     return progress() === 'preparing' && !call?.presentation && !call?.title
       ? tr('Preparing tool')
-      : activityTitle(call);
+      : activityTitle(call, plugins);
   };
   // Process results already include the recorded command; until read, a
   // successful settlement is taken to show it so arguments are not duplicated.
   const resultShowsCommand = signal<boolean | null>(null);
   const argumentsShown = signal(false);
-  const plugins = viewRuntimeContext();
   const presentation = () => activityPresentation(tool()?.call?.presentation);
   const progress = () => {
     const phase = props.progress?.();

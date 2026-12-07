@@ -426,6 +426,68 @@ export interface UiDesktop {
   readonly keyMapping?: UiKeyMapping;
 }
 
+export interface UiThemeColors {
+  readonly background: string;
+  readonly surface: string;
+  readonly raised: string;
+  readonly text: string;
+  readonly secondary: string;
+  readonly muted: string;
+  readonly accent: string;
+  readonly accentHover: string;
+  readonly accentText: string;
+  readonly onAccent: string;
+  readonly action: string;
+  readonly actionHover: string;
+  readonly onAction: string;
+  readonly brand: string;
+  readonly warning: string;
+  readonly danger: string;
+  readonly line: string;
+  readonly lineSoft: string;
+  readonly pressed: string;
+  readonly sidebar: string;
+  readonly success: string;
+  readonly added: string;
+  readonly removed: string;
+  readonly scrim: string;
+  readonly shadow: string;
+  readonly chrome: string;
+  readonly panel: string;
+  readonly sheet: string;
+  readonly card: string;
+  readonly cardRaised: string;
+  readonly floating: string;
+  readonly floatingRaised: string;
+}
+
+export interface UiTheme {
+  isDark(): boolean;
+  /** Semantic palette tokens whose property getters react to appearance and theme changes. */
+  readonly colors: UiThemeColors;
+  radius(n: number): number;
+  lineWidth(): number;
+}
+
+export interface UiToastOptions {
+  readonly tone?: 'danger' | 'warning' | 'info';
+  readonly title?: string;
+  readonly message: string;
+  readonly durationMs?: number;
+}
+
+export interface UiIconProps {
+  readonly size?: number;
+  readonly color?: string | (() => string);
+  readonly filled?: boolean;
+}
+
+export interface UiToolkit<Element = unknown> {
+  readonly theme: UiTheme;
+  icon(name: string, props?: UiIconProps): Element;
+  toast(input: UiToastOptions): void;
+}
+
 export interface UiContext<Host = UiHost, Element = unknown> {
   readonly source: DeploymentRef;
   readonly instance: InstanceId;
@@ -437,6 +499,8 @@ export interface UiContext<Host = UiHost, Element = unknown> {
   readonly services: Readonly<Record<string, readonly UiService[]>>;
   readonly operations: UiOperations;
   readonly runtime: UiRuntime<Element>;
+  /** Workbench theme, icons, and toast notifications for UI contributions. */
+  readonly ui?: UiToolkit<Element>;
   /** Desktop-shell capabilities, when provided by the host workbench. */
   readonly desktop?: UiDesktop;
   /** JSON returned by this instance's prepareReload, or null on first activation. */

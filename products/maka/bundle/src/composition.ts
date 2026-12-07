@@ -40,6 +40,7 @@ export const packageNames = [
   'calculator',
   'applications',
   'quick-library',
+  'quick-qa',
   'notes',
   'screenshot',
   'symbols',
@@ -77,6 +78,7 @@ export const instanceNames = [
   'calculator-ui',
   'applications-ui',
   'quick-library-ui',
+  'quick-qa-ui',
   'notes-ui',
   'screenshot-ui',
   'symbols-ui',
@@ -151,6 +153,7 @@ const defaultUi = {
   'calculator-ui': { package: 'calculator', views: {} },
   'applications-ui': { package: 'applications', views: {} },
   'quick-library-ui': { package: 'quick-library', views: {} },
+  'quick-qa-ui': { package: 'quick-qa', views: {} },
   'notes-ui': { package: 'notes', views: {} },
   'screenshot-ui': { package: 'screenshot', views: {} },
   'symbols-ui': { package: 'symbols', views: {} },
@@ -346,6 +349,7 @@ export function composition(configuration: CompositionConfiguration): Applicatio
     workspaceUiImports,
   );
   source.host.instances['notes-ui']!.bindings = selectUiBindings(bindings, ['agent', 'notes']);
+  source.host.instances['quick-qa-ui']!.bindings = selectUiBindings(bindings, ['agent']);
   return source;
 }
 

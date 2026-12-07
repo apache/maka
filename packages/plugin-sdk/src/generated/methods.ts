@@ -9830,6 +9830,7 @@ export interface ToolProviderListToolsOutput_AgentToolProviderTool {
   description: string;
   inputSchema: unknown;
   nestable?: boolean;
+  presentation?: string | null;
 }
 export interface SettingsAssistantPreferencesOutput_MessagePredictionSettings {
   enabled: boolean;

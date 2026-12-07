@@ -57,6 +57,8 @@
   "pkg.maka.notes.displayName": "筆記",
   "pkg.maka.quick-library.description": "在設定裡管理片段、筆記和連結，在快速啟動器裡隨時搜尋。",
   "pkg.maka.quick-library.displayName": "快速資料",
+  "pkg.maka.quick-qa.description": "在快速啟動器裡快速提問、瀏覽近期快問記錄，並可隨時將任意問答轉為正式對話。",
+  "pkg.maka.quick-qa.displayName": "快問快答",
   "pkg.maka.screenshot.description": "在 macOS 和 Windows 的快速啟動器裡擷取螢幕區域。",
   "pkg.maka.screenshot.displayName": "截圖",
   "pkg.maka.symbols.description": "在快速啟動器輸入「符號」或 sym 加名稱，複製表情和符號。",
@@ -87,6 +89,7 @@
   "title.Goal": "目標",
   "title.Interface scale": "介面縮放",
   "title.Jump to latest": "跳到最新訊息",
+  "title.List notes": "列出筆記",
   "title.MCP servers": "MCP 伺服器",
   "title.Manage a Goal, or start one with /goal followed by an objective": "管理目標，或輸入 /goal 加目標內容直接開始",
   "title.Models": "模型",
@@ -97,7 +100,9 @@
   "title.Open live notes in the right stage": "在右側舞台開啟即時筆記",
   "title.Plugins": "外掛",
   "title.Quick Links": "快速連結",
+  "title.Quick Q&A": "快問快答",
   "title.Quick tools": "快速工具",
+  "title.Read note": "讀取筆記",
   "title.Read this turn’s independent activity panel": "閱讀本輪獨立的活動面板",
   "title.Remote Access": "遠端存取",
   "title.Reset interface scale to 100%": "重設介面縮放為 100%",
@@ -119,5 +124,6 @@
   "title.System permissions": "系統權限",
   "title.Text Snippets": "文字片段",
   "title.Web search": "網頁搜尋",
+  "title.Write note": "寫入筆記",
   "title.Your persistent Bot conversation, created on first use": "常駐的 Bot 對話，首次使用時建立"
 }

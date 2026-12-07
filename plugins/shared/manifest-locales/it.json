@@ -57,6 +57,8 @@
   "pkg.maka.notes.displayName": "Note",
   "pkg.maka.quick-library.description": "Frammenti, note e link gestiti nelle Impostazioni, a portata di ricerca nell’avvio rapido.",
   "pkg.maka.quick-library.displayName": "Libreria rapida",
+  "pkg.maka.quick-qa.description": "Fai una domanda rapida dall’avvio rapido, sfoglia la cronologia recente e continua qualsiasi thread come conversazione completa.",
+  "pkg.maka.quick-qa.displayName": "Domande rapide",
   "pkg.maka.screenshot.description": "Cattura un’area dello schermo dall’avvio rapido su macOS e Windows.",
   "pkg.maka.screenshot.displayName": "Screenshot",
   "pkg.maka.symbols.description": "Digita \"sym\" seguito da un nome nell’avvio rapido per copiare un’emoji o un simbolo.",
@@ -87,6 +89,7 @@
   "title.Goal": "Obiettivo",
   "title.Interface scale": "Scala interfaccia",
   "title.Jump to latest": "Vai agli ultimi",
+  "title.List notes": "Elenca note",
   "title.MCP servers": "Server MCP",
   "title.Manage a Goal, or start one with /goal followed by an objective": "Gestisci un Obiettivo o avviane uno con /goal seguito dallo scopo",
   "title.Models": "Modelli",
@@ -97,7 +100,9 @@
   "title.Open live notes in the right stage": "Apri le note live nello stage destro",
   "title.Plugins": "Plugin",
   "title.Quick Links": "Link rapidi",
+  "title.Quick Q&A": "Domande rapide",
   "title.Quick tools": "Strumenti rapidi",
+  "title.Read note": "Leggi nota",
   "title.Read this turn’s independent activity panel": "Leggi il pannello attività indipendente di questo turno",
   "title.Remote Access": "Accesso remoto",
   "title.Reset interface scale to 100%": "Ripristina scala interfaccia al 100%",
@@ -119,5 +124,6 @@
   "title.System permissions": "Permessi di sistema",
   "title.Text Snippets": "Frammenti di testo",
   "title.Web search": "Ricerca web",
+  "title.Write note": "Scrivi nota",
   "title.Your persistent Bot conversation, created on first use": "La tua conversazione persistente con il Bot, creata al primo utilizzo"
 }

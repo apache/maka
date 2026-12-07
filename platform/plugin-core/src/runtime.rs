@@ -512,7 +512,7 @@ impl<T> Runtime<T> {
         let Some(registration) = live.exports.get(export) else {
             return Ok(None);
         };
-        if !binding.declaration.contract.accepts(&registration.contract) {
+        if binding.declaration.contract != registration.contract {
             return Err(Error::Contract(format!(
                 "actual bound export disagrees: {export}"
             )));
@@ -820,7 +820,7 @@ fn remote_expected(plan: &Plan, target: &RemoteCapability, actual: &Contract) ->
     }) {
         if matches!(&binding.provider, Provider::Remote {capability} if capability == target) {
             found = true;
-            if !binding.declaration.contract.accepts(actual) {
+            if binding.declaration.contract != *actual {
                 return false;
             }
         }

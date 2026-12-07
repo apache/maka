@@ -19,7 +19,7 @@
 
 import { Image, View } from 'nsh';
 import type { QuickEntry } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { Icon } from './Icon';
+import { Icon, isIconName } from './Icon';
 import { MakaMark } from './QuickBar';
 import { C } from './ui';
 
@@ -36,6 +36,7 @@ const packageMarks: Readonly<Partial<Record<string, Mark>>> = {
   'maka.dictation': 'mic',
   'maka.symbols': 'symbol',
   'maka.quick-library': 'folder',
+  'maka.quick-qa': 'maka',
   'maka.file-search': 'file',
   'maka.screenshot': 'camera',
   'maka.agent.agent': 'bot',
@@ -67,12 +68,14 @@ const libraryMarks: Readonly<Partial<Record<string, Mark>>> = {
 
 export function PluginIcon(props: {
   packageId: string;
+  icon?: string | null;
   toolId?: string;
   entry?: QuickEntry | undefined;
   muted: boolean;
 }) {
   const name = () =>
     props.entry?.icon ??
+    (props.icon && isIconName(props.icon) ? props.icon : undefined) ??
     (props.packageId === 'maka.quick-library' && props.toolId
       ? libraryMarks[props.toolId]
       : undefined) ??

@@ -28,12 +28,27 @@ export type Usage = Readonly<Record<string, Used>>;
 const weight = (used: Used | undefined) =>
   used === undefined ? 0 : Math.min(used.uses, 50) + Math.min(used.lastUsed / 1e13, 1);
 
+const LEGACY_QUICK_QA_HISTORY_KEY = 'conversations-ui/quickConversations/history';
+const CURRENT_QUICK_QA_HISTORY_KEY = 'quick-qa-ui/tool/history';
+
 export function parseUsage(stored: string | null): Usage {
   if (stored === null) return {};
   const parsed: unknown = JSON.parse(stored);
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
     throw new Error('Quick launcher usage is not an object');
   return parsed as Usage;
+}
+
+export function migrateUsage(usage: Usage): { value: Usage; migrated: boolean } {
+  if (!Object.hasOwn(usage, LEGACY_QUICK_QA_HISTORY_KEY)) {
+    return { value: usage, migrated: false };
+  }
+  const { [LEGACY_QUICK_QA_HISTORY_KEY]: legacy, ...rest } = usage;
+  const value =
+    legacy !== undefined && !Object.hasOwn(rest, CURRENT_QUICK_QA_HISTORY_KEY)
+      ? { ...rest, [CURRENT_QUICK_QA_HISTORY_KEY]: legacy }
+      : rest;
+  return { value, migrated: true };
 }
 
 export function recordUse(usage: Usage, key: string, at: number): Usage {

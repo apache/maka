@@ -57,6 +57,8 @@
   "pkg.maka.notes.displayName": "노트",
   "pkg.maka.quick-library.description": "설정에서 관리하는 스니펫, 메모, 링크를 빠른 실행기에서 바로 검색합니다.",
   "pkg.maka.quick-library.displayName": "빠른 라이브러리",
+  "pkg.maka.quick-qa.description": "빠른 실행기에서 바로 질문하고 최근 Q&A 기록을 찾아보며, 원하는 스레드를 정식 대화로 이어갈 수 있습니다.",
+  "pkg.maka.quick-qa.displayName": "빠른 Q&A",
   "pkg.maka.screenshot.description": "macOS와 Windows의 빠른 실행기에서 화면 영역을 캡처합니다.",
   "pkg.maka.screenshot.displayName": "스크린샷",
   "pkg.maka.symbols.description": "빠른 실행기에서 \"기호\" 또는 sym과 이름을 입력해 이모지나 기호를 복사합니다.",
@@ -87,6 +89,7 @@
   "title.Goal": "목표",
   "title.Interface scale": "인터페이스 배율",
   "title.Jump to latest": "최신 메시지로 이동",
+  "title.List notes": "노트 목록",
   "title.MCP servers": "MCP 서버",
   "title.Manage a Goal, or start one with /goal followed by an objective": "목표를 관리하거나 /goal 뒤에 목표 내용을 입력해 바로 시작하세요",
   "title.Models": "모델",
@@ -97,7 +100,9 @@
   "title.Open live notes in the right stage": "오른쪽 스테이지에서 라이브 노트 열기",
   "title.Plugins": "플러그인",
   "title.Quick Links": "빠른 링크",
+  "title.Quick Q&A": "빠른 Q&A",
   "title.Quick tools": "빠른 도구",
+  "title.Read note": "노트 읽기",
   "title.Read this turn’s independent activity panel": "이 턴의 독립 활동 패널 보기",
   "title.Remote Access": "원격 액세스",
   "title.Reset interface scale to 100%": "인터페이스 배율을 100%로 재설정",
@@ -119,5 +124,6 @@
   "title.System permissions": "시스템 권한",
   "title.Text Snippets": "텍스트 스니펫",
   "title.Web search": "웹 검색",
+  "title.Write note": "노트 작성",
   "title.Your persistent Bot conversation, created on first use": "처음 사용할 때 생성되는 상시 Bot 대화"
 }

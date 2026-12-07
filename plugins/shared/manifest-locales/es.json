@@ -57,6 +57,8 @@
   "pkg.maka.notes.displayName": "Notas",
   "pkg.maka.quick-library.description": "Fragmentos, notas y enlaces gestionados en Configuración, a una búsqueda de distancia en el lanzador rápido.",
   "pkg.maka.quick-library.displayName": "Biblioteca rápida",
+  "pkg.maka.quick-qa.description": "Haz una pregunta rápida desde el lanzador rápido, consulta el historial reciente y continúa cualquier hilo como una conversación completa.",
+  "pkg.maka.quick-qa.displayName": "Preguntas rápidas",
   "pkg.maka.screenshot.description": "Captura una región de la pantalla desde el lanzador rápido en macOS y Windows.",
   "pkg.maka.screenshot.displayName": "Captura de pantalla",
   "pkg.maka.symbols.description": "Escribe \"símbolo\" o \"sym\" y un nombre en el lanzador rápido para copiar un emoji o símbolo.",
@@ -87,6 +89,7 @@
   "title.Goal": "Objetivo",
   "title.Interface scale": "Escala de interfaz",
   "title.Jump to latest": "Ir a lo más reciente",
+  "title.List notes": "Listar notas",
   "title.MCP servers": "Servidores MCP",
   "title.Manage a Goal, or start one with /goal followed by an objective": "Gestiona un Objetivo o inicia uno con /goal seguido de un objetivo",
   "title.Models": "Modelos",
@@ -97,7 +100,9 @@
   "title.Open live notes in the right stage": "Abrir notas en vivo en el panel derecho",
   "title.Plugins": "Plugins",
   "title.Quick Links": "Enlaces rápidos",
+  "title.Quick Q&A": "Preguntas rápidas",
   "title.Quick tools": "Herramientas rápidas",
+  "title.Read note": "Leer nota",
   "title.Read this turn’s independent activity panel": "Leer el panel de actividad independiente de este turno",
   "title.Remote Access": "Acceso remoto",
   "title.Reset interface scale to 100%": "Restablecer la escala de interfaz al 100%",
@@ -119,5 +124,6 @@
   "title.System permissions": "Permisos del sistema",
   "title.Text Snippets": "Fragmentos de texto",
   "title.Web search": "Búsqueda web",
+  "title.Write note": "Escribir nota",
   "title.Your persistent Bot conversation, created on first use": "Tu conversación persistente con Bot, creada en el primer uso"
 }

@@ -57,6 +57,8 @@
   "pkg.maka.notes.displayName": "Notas",
   "pkg.maka.quick-library.description": "Trechos, notas e links que você gerencia nas Configurações, a uma busca de distância no iniciador rápido.",
   "pkg.maka.quick-library.displayName": "Biblioteca Rápida",
+  "pkg.maka.quick-qa.description": "Faça uma pergunta rápida pelo iniciador rápido, navegue pelo histórico recente e continue qualquer tópico como uma conversa completa.",
+  "pkg.maka.quick-qa.displayName": "Perguntas Rápidas",
   "pkg.maka.screenshot.description": "Capture uma área da tela pelo iniciador rápido no macOS e no Windows.",
   "pkg.maka.screenshot.displayName": "Captura de tela",
   "pkg.maka.symbols.description": "Digite \"sym\" e um nome no iniciador rápido para copiar um emoji ou símbolo.",
@@ -87,6 +89,7 @@
   "title.Goal": "Meta",
   "title.Interface scale": "Escala da interface",
   "title.Jump to latest": "Ir para a mais recente",
+  "title.List notes": "Listar notas",
   "title.MCP servers": "Servidores MCP",
   "title.Manage a Goal, or start one with /goal followed by an objective": "Gerencie uma Meta ou inicie uma com /goal seguido de um objetivo",
   "title.Models": "Modelos",
@@ -97,7 +100,9 @@
   "title.Open live notes in the right stage": "Abrir notas ao vivo no palco direito",
   "title.Plugins": "Plugins",
   "title.Quick Links": "Links Rápidos",
+  "title.Quick Q&A": "Perguntas Rápidas",
   "title.Quick tools": "Ferramentas rápidas",
+  "title.Read note": "Ler nota",
   "title.Read this turn’s independent activity panel": "Ler o painel de atividade independente deste turno",
   "title.Remote Access": "Acesso remoto",
   "title.Reset interface scale to 100%": "Redefinir escala da interface para 100%",
@@ -119,5 +124,6 @@
   "title.System permissions": "Permissões do sistema",
   "title.Text Snippets": "Trechos de texto",
   "title.Web search": "Pesquisa na web",
+  "title.Write note": "Escrever nota",
   "title.Your persistent Bot conversation, created on first use": "Sua conversa persistente com o Bot, criada no primeiro uso"
 }

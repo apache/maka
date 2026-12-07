@@ -17,14 +17,50 @@
  * under the License.
  */
 
-import { batch, cleanup, keymap, mount, signal, Text, View } from 'nsh';
+import { batch, cleanup, effect, keymap, mount, signal, Text, View, type ViewRef } from 'nsh';
 import type { SettingsPageNavigation } from '../../../../../packages/plugin-sdk/src/workbench-views';
 import type { UiContributionRef } from '../../../../../packages/plugin-sdk/src/workbench';
 import { createQuickTools, QuickToolsSettings, type QuickTools } from '../../app/QuickTools';
-import { QuickQuestionPanel } from '../../app/QuickQuestionPanel';
-import { createQuickQuestion } from '../../app/quickQuestion';
+import { QuickQuestionPanel } from '../../../../../plugins/application/quick-qa/ui/panel';
+import { createQuickQuestion } from '../../../../../plugins/application/quick-qa/ui/store';
 import { Launcher } from '../../app/QuickLauncher';
 import { createCommands } from '../../app/QuickCommands';
+import { Button } from '../../app/ui';
+
+function AlphaPluginPage() {
+  const focused = signal(false);
+  const index = signal(0);
+  const activated = signal('');
+  let root: ViewRef | undefined;
+  const items = ['First', 'Second'] as const;
+  effect(() => {
+    if (!focused()) return;
+    cleanup(keymap.bind('up', () => index.set(Math.max(0, index() - 1)), { when: 'notEditing' }));
+    cleanup(
+      keymap.bind('down', () => index.set(Math.min(items.length - 1, index() + 1)), {
+        when: 'notEditing',
+      }),
+    );
+    cleanup(keymap.bind('enter', () => activated.set(items[index()]!), { when: 'notEditing' }));
+  });
+  return (
+    <View
+      testID="alpha-plugin-page"
+      ref={(node) => {
+        root = node;
+      }}
+      focusable
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
+    >
+      <Text>Alpha plugin preferences</Text>
+      <Button accessibilityLabel="Focus Alpha plugin" onPress={() => root?.focus()}>
+        <Text>Focus Alpha plugin</Text>
+      </Button>
+      <Text>{`plugin:${items[index()]}:${activated()}:${focused() ? 'focused' : 'idle'}`}</Text>
+    </View>
+  );
+}
 
 function Fixture() {
   const tools = ['Alpha', 'Beta', 'Gamma'].map(
@@ -39,12 +75,15 @@ function Fixture() {
     })),
   );
   const commands = createCommands(() => false);
+  const disabled = signal<ReadonlySet<string>>(new Set());
+  const loaded = signal(true);
+  cleanup(keymap.bind('f7', () => loaded.set(!loaded()), { when: 'always' }));
   const quick: QuickTools = {
     ...createQuickTools({
       settings: () => [],
-      contributions: () => tools,
+      contributions: () => (loaded() ? tools : []),
     } as unknown as QuickTools['runtime']),
-    tools: () => tools,
+    tools: () => (loaded() ? tools : []),
     entries: () => entries,
     title: (t) => t.key,
     configurable: () => true,
@@ -52,10 +91,16 @@ function Fixture() {
     failure: () => null,
     page: (tool) => (tool.key === 'Alpha' ? tool : undefined),
     runtime: {
-      render: () => <Text>Alpha plugin preferences</Text>,
+      render: () => <AlphaPluginPage />,
     } as unknown as QuickTools['runtime'],
     handles: signal(new Map()),
-    toolEnabled: () => true,
+    toolEnabled: (tool) => !disabled().has(tool.key),
+    toggleTool: (tool) => {
+      const next = new Set(disabled());
+      if (next.has(tool.key)) next.delete(tool.key);
+      else next.add(tool.key);
+      disabled.set(next);
+    },
     ready: () => true,
     attached: () => [],
     commands,
@@ -157,6 +202,8 @@ function Fixture() {
       <Text>{outcome()}</Text>
       <Text>{query()}</Text>
       <Text>{commands.choice('BetaTwo')?.alias}</Text>
+      <Text>{commands.choice('AlphaTwo')?.alias}</Text>
+      <Text>{`disabled:${[...disabled()].sort().join(',')}`}</Text>
       <Text>{selection()?.key ?? ''}</Text>
     </View>
   );

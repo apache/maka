@@ -30,6 +30,8 @@ pub struct Manifest {
     pub display_name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub localizations:
         std::collections::BTreeMap<String, maka_plugin_core::package::PackageDescription>,
@@ -40,6 +42,7 @@ impl Manifest {
         maka_plugin_core::package::PackagePresentation {
             display_name: self.display_name.clone(),
             description: self.description.clone(),
+            icon: self.icon.clone(),
             localizations: self.localizations.clone(),
         }
     }
@@ -61,6 +64,14 @@ impl Manifest {
         }
         if let Some(ui) = &application.ui {
             validate_path(&ui.module)?;
+        }
+        if let Some(icon) = &self.icon
+            && (icon.is_empty()
+                || !icon
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
+        {
+            return Err(Error::Invalid("invalid package icon".into()));
         }
         if self.localizations.keys().any(|locale| {
             locale.is_empty()

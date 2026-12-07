@@ -34,6 +34,7 @@ import type { QuickEntry } from '../../../../packages/plugin-sdk/src/workbench-v
 import { tr } from './locale';
 import {
   choose,
+  migrateChoices,
   normalAlias,
   parseChoices,
   recordable,
@@ -96,9 +97,16 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
   // A choice made before the stored ones arrive wins over them.
   let chosen = false;
   let launcherChosen = false;
+  let saving: Promise<void> = Promise.resolve();
   Storage.getItem(KEY)
     .then((stored) => {
-      if (!chosen) choices.set(parseChoices(stored));
+      if (chosen) return;
+      const { value, migrated } = migrateChoices(parseChoices(stored));
+      choices.set(value);
+      if (migrated) {
+        const serialized = JSON.stringify(value);
+        saving = saving.then(() => Storage.setItem(KEY, serialized)).catch(report);
+      }
     })
     .catch(report);
   Storage.getItem(LAUNCHER_KEY)
@@ -109,7 +117,6 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
       launcher.set(stored);
     })
     .catch(report);
-  let saving: Promise<void> = Promise.resolve();
   return {
     failure,
     reserved: (field, value) =>
@@ -278,7 +285,10 @@ function CommandRow(props: {
                 ref={(node) => {
                   aliasInput = node;
                 }}
-                onFocus={() => aliasFocused.set(true)}
+                onFocus={() => {
+                  aliasFocused.set(true);
+                  props.list.select(item.key);
+                }}
                 onBlur={() => aliasFocused.set(false)}
                 label={tr('Alias')}
                 // The first keyword is the built-in alias, until the user gives their own.
@@ -290,11 +300,15 @@ function CommandRow(props: {
                 shortcut={shortcut()}
                 recording={props.recording() === item.key}
                 start={() => {
+                  props.list.focus(item.key);
                   problem.set(null);
                   props.recording.set(item.key);
                 }}
                 record={record}
-                clear={() => commands.choose(item.key, { shortcut: null })}
+                clear={() => {
+                  props.list.focus(item.key);
+                  commands.choose(item.key, { shortcut: null });
+                }}
               />
             </View>
           }

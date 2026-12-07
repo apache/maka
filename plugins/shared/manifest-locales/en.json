@@ -57,6 +57,8 @@
   "pkg.maka.notes.displayName": "Notes",
   "pkg.maka.quick-library.description": "Snippets, notes and links you manage in Settings, one search away in the quick launcher.",
   "pkg.maka.quick-library.displayName": "Quick Library",
+  "pkg.maka.quick-qa.description": "Ask a quick question from the quick launcher, browse recent Q&A history, and continue any thread as a full conversation.",
+  "pkg.maka.quick-qa.displayName": "Quick Q&A",
   "pkg.maka.screenshot.description": "Capture a screen region from the quick launcher on macOS and Windows.",
   "pkg.maka.screenshot.displayName": "Screenshot",
   "pkg.maka.symbols.description": "Type \"sym\" and a name in the quick launcher to copy an emoji or symbol.",
@@ -87,6 +89,7 @@
   "title.Goal": "Goal",
   "title.Interface scale": "Interface scale",
   "title.Jump to latest": "Jump to latest",
+  "title.List notes": "List notes",
   "title.MCP servers": "MCP servers",
   "title.Manage a Goal, or start one with /goal followed by an objective": "Manage a Goal, or start one with /goal followed by an objective",
   "title.Models": "Models",
@@ -97,7 +100,9 @@
   "title.Open live notes in the right stage": "Open live notes in the right stage",
   "title.Plugins": "Plugins",
   "title.Quick Links": "Quick Links",
+  "title.Quick Q&A": "Quick Q&A",
   "title.Quick tools": "Quick tools",
+  "title.Read note": "Read note",
   "title.Read this turn’s independent activity panel": "Read this turn’s independent activity panel",
   "title.Remote Access": "Remote Access",
   "title.Reset interface scale to 100%": "Reset interface scale to 100%",
@@ -119,5 +124,6 @@
   "title.System permissions": "System permissions",
   "title.Text Snippets": "Text Snippets",
   "title.Web search": "Web search",
+  "title.Write note": "Write note",
   "title.Your persistent Bot conversation, created on first use": "Your persistent Bot conversation, created on first use"
 }

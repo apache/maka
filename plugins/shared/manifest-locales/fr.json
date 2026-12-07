@@ -57,6 +57,8 @@
   "pkg.maka.notes.displayName": "Notes",
   "pkg.maka.quick-library.description": "Des extraits, notes et liens gérés dans les Paramètres, accessibles en une recherche depuis le lanceur rapide.",
   "pkg.maka.quick-library.displayName": "Bibliothèque rapide",
+  "pkg.maka.quick-qa.description": "Posez une question rapide depuis le lanceur rapide, parcourez l’historique récent et poursuivez n’importe quel fil dans une conversation complète.",
+  "pkg.maka.quick-qa.displayName": "Questions rapides",
   "pkg.maka.screenshot.description": "Capturer une zone de l’écran depuis le lanceur rapide sur macOS et Windows.",
   "pkg.maka.screenshot.displayName": "Capture d’écran",
   "pkg.maka.symbols.description": "Saisissez « sym » ou « symbole » suivi d’un nom dans le lanceur rapide pour copier un emoji ou un symbole.",
@@ -87,6 +89,7 @@
   "title.Goal": "Objectif",
   "title.Interface scale": "Échelle de l’interface",
   "title.Jump to latest": "Aller au plus récent",
+  "title.List notes": "Lister les notes",
   "title.MCP servers": "Serveurs MCP",
   "title.Manage a Goal, or start one with /goal followed by an objective": "Gérer un objectif, ou en démarrer un avec /goal suivi d’un objectif",
   "title.Models": "Modèles",
@@ -97,7 +100,9 @@
   "title.Open live notes in the right stage": "Ouvrir les notes en direct dans le panneau droit",
   "title.Plugins": "Plugins",
   "title.Quick Links": "Liens rapides",
+  "title.Quick Q&A": "Questions rapides",
   "title.Quick tools": "Outils rapides",
+  "title.Read note": "Lire la note",
   "title.Read this turn’s independent activity panel": "Lire le panneau d’activité indépendant de ce tour",
   "title.Remote Access": "Accès à distance",
   "title.Reset interface scale to 100%": "Réinitialiser l’échelle de l’interface à 100 %",
@@ -119,5 +124,6 @@
   "title.System permissions": "Autorisations système",
   "title.Text Snippets": "Extraits de texte",
   "title.Web search": "Recherche Web",
+  "title.Write note": "Écrire la note",
   "title.Your persistent Bot conversation, created on first use": "Votre conversation Bot persistante, créée lors de la première utilisation"
 }
