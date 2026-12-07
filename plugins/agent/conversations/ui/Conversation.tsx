@@ -3927,8 +3927,15 @@ export function Conversation(props: ConversationProps) {
       (ready() && transcriptStatus() !== 'live')
     )
       return { kind: 'transcript', message: tr('Reconnecting updates… Your draft is kept.') };
-    if (!ready() || (runId() !== null && runBackend() === null))
-      return { kind: 'draft', message: tr('Loading session history… Your draft is kept.') };
+    if (!ready())
+      return {
+        kind: 'draft',
+        message: tr('Loading session history… Your draft is kept.'),
+        transient: true,
+      };
+    // A live 'opened' event names the Run before observe() reports its backend.
+    if (runId() !== null && runBackend() === null)
+      return { kind: 'draft', message: tr('Connecting…'), transient: true };
     if (archived() && formerBot())
       return {
         kind: 'draft',
@@ -3946,7 +3953,7 @@ export function Conversation(props: ConversationProps) {
     if (workspaceUnavailable())
       return { kind: 'workspace', message: tr('The workspace for this task is unavailable.') };
     if (!draftReady() || restoringSends().size > 0)
-      return { kind: 'draft', message: tr('Loading the saved draft…') };
+      return { kind: 'draft', message: tr('Loading the saved draft…'), transient: true };
     if (savingFailed())
       return {
         kind: 'draft',
@@ -3954,15 +3961,17 @@ export function Conversation(props: ConversationProps) {
       };
     const attachmentBlock = attachments.blocked();
     if (attachmentBlock) return attachmentBlock;
-    if (confirmingContinuation()) return { kind: 'draft', message: tr('Confirming continuation…') };
+    if (confirmingContinuation())
+      return { kind: 'draft', message: tr('Confirming continuation…'), transient: true };
     if (sending() || (includeAutoSend && autoSending()))
-      return { kind: 'draft', message: tr('Saving message… New typing is kept.') };
+      return { kind: 'draft', message: tr('Saving message… New typing is kept.'), transient: true };
     if (freezeState().kind === 'failed')
       return {
         kind: 'draft',
         message: tr('Retry or remove the unsaved message before sending another.'),
       };
-    if (!receiptsKnown()) return { kind: 'draft', message: tr('Checking send status…') };
+    if (!receiptsKnown())
+      return { kind: 'draft', message: tr('Checking send status…'), transient: true };
     return null;
   };
   const sendBlock = () => sendBlockFor(true);

@@ -34,6 +34,7 @@ import {
 } from '../../../../products/maka/workbench/app/ui';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
+import { sendBlockNotice } from './sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { cleanup, effect, inputAction, signal, Text, View, Image } from 'nsh';
 import { ContextMenu, Input, MenuItem } from 'nsh/base';
@@ -268,11 +269,8 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     !!pending()?.sending();
   // Only draft blocks belong to the composer's own status row; workspace, transcript,
   // and attachment-tray blocks are rendered by their owning surfaces.
-  const warning = () => {
-    if (confirming()) return '';
-    const block = sendBlock();
-    return block?.kind === 'draft' ? block.message : '';
-  };
+  const draftNotice = sendBlockNotice(sendBlock, ['draft']);
+  const warning = () => (confirming() ? '' : draftNotice());
   const cannotSend = () =>
     props.blocked?.() ||
     (props.session() === null &&
