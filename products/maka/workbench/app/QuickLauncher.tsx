@@ -99,11 +99,14 @@ import {
   type QuickTools,
 } from './QuickTools';
 import {
+  hasLegacyLibraryItemUsage,
   homeRecommendations,
+  LEGACY_LIBRARY_ITEMS_KEY,
   selectedRowIndex,
   type RowSelection,
   isFrequent,
   migrateUsage,
+  parseLibraryToolKinds,
   parseUsage,
   ranked,
   recommended,
@@ -180,8 +183,17 @@ function createUsageStore(): UsageStore {
   let saving: Promise<void> = Promise.resolve();
   let recorded = false;
   Storage.getItem(USAGE_KEY)
-    .then((stored) => {
-      const { value, migrated } = migrateUsage(parseUsage(stored));
+    .then(async (stored) => {
+      const parsed = parseUsage(stored);
+      let libraryKinds: ReturnType<typeof parseLibraryToolKinds> | null = null;
+      if (hasLegacyLibraryItemUsage(parsed)) {
+        try {
+          libraryKinds = parseLibraryToolKinds(await Storage.getItem(LEGACY_LIBRARY_ITEMS_KEY));
+        } catch {
+          libraryKinds = null;
+        }
+      }
+      const { value, migrated } = migrateUsage(parsed, libraryKinds);
       batch(() => {
         if (!recorded) usage.set(value);
         loaded.set(true);
