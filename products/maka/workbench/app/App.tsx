@@ -118,6 +118,7 @@ import {
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { InteractionAction } from './InteractionComposer';
+import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
 import { PluginInstances } from './plugins/RuntimeView';
@@ -1162,6 +1163,11 @@ function App(
     sessionRemoved,
     sessionChanged,
   };
+  cleanup(
+    registerDesktopLeaseSystemPermissionsOpener(() => {
+      shell.openSettings(undefined, 'system-permissions');
+    }),
+  );
   const conversationSidebarDocked = () =>
     sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
   const topChromeSidebar = createTopChromeSidebar({

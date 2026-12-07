@@ -527,6 +527,7 @@ export type UiContribution =
       kind: 'settings';
       title: UiText;
     };
+export type DesktopCapability = 'keyMapping' | 'menuBarItems';
 /**
  * A fixed committed source for continuation; no runtime or permission claim.
  */
@@ -5795,6 +5796,7 @@ export interface UiInstance {
   contributions: {
     [k: string]: UiContribution | undefined;
   };
+  desktopCapabilities?: DesktopCapability[];
 }
 export interface PackagePresentation {
   displayName: string;
@@ -5900,6 +5902,7 @@ export interface ManagedInstance {
   structural: boolean;
   disabled: boolean;
   parentDisabled: boolean;
+  desktopCapabilities?: DesktopCapability[];
 }
 export interface InstanceSetEnabled {
   expectedRevision: number;
@@ -6091,6 +6094,7 @@ export interface UiEntry {
   contributions: {
     [k: string]: UiContribution | undefined;
   };
+  desktopCapabilities?: DesktopCapability[];
 }
 export interface Template {
   /**

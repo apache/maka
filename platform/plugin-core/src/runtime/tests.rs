@@ -451,6 +451,7 @@ fn ui_root_switch_and_ui_only_upgrade_preserve_host_work_but_host_upgrade_retire
                                 },
                             ),
                         ]),
+                        desktop_capabilities: Vec::new(),
                     }),
                     composition: None,
                 },

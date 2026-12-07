@@ -18,13 +18,17 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { inputAction, List, platform, View } from 'nsh';
+import { inputAction, List, platform, Text, View } from 'nsh';
 import { tr } from './locale';
 import type {
+  DesktopCapability,
   ManagedInstance,
   SettingField,
   SettingValue,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { capabilityDescriptionKey, capabilityTitleKey } from './DesktopLeaseDialog';
+import { desktopLeaseHost } from './desktopLeaseHost';
+import { C, captionTextStyle, fontWeights, ink, PILL, radius } from './ui';
 import { sameValue } from '../../../../plugins/shared/value';
 import { pluginDescription, pluginTitle, settingCaption } from './pluginSettingsState.ts';
 import type {
@@ -55,7 +59,6 @@ import {
   settingsColumnStyle,
   settingsInset,
 } from './SettingsPage';
-import { ink, PILL, radius } from './ui';
 
 const terminal = platform.idiom === 'terminal';
 
@@ -290,6 +293,50 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
           description={`${plugin().package.id} · ${plugin().package.revision}`}
         />
       </SettingsSection>
+      <If when={(plugin().desktopCapabilities?.length ?? 0) > 0}>
+        <SettingsSection title={tr('Desktop capabilities')}>
+          <Each<DesktopCapability> of={plugin().desktopCapabilities ?? []} key={(cap) => cap}>
+            {(cap) => {
+              const activeLease = () =>
+                desktopLeaseHost.activeForInstance(plugin().instance, cap());
+              return (
+                <SettingsRow
+                  strongLabel
+                  label={tr(capabilityTitleKey(cap()))}
+                  description={tr(capabilityDescriptionKey(cap()))}
+                  detail={
+                    <If when={activeLease()}>
+                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                        {activeLease()!.summary}
+                      </Text>
+                    </If>
+                  }
+                  trailing={
+                    <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          fontWeight: fontWeights.medium,
+                          color: activeLease() ? C.success : C.muted,
+                        }}
+                      >
+                        {activeLease() ? tr('Active') : tr('desktopLeases.inactive')}
+                      </Text>
+                      <If when={activeLease()}>
+                        <SettingsButton
+                          label={tr('Revoke')}
+                          tone="danger"
+                          onPress={() => void desktopLeaseHost.revoke(activeLease()!.leaseId)}
+                        />
+                      </If>
+                    </View>
+                  }
+                />
+              );
+            }}
+          </Each>
+        </SettingsSection>
+      </If>
       <If when={plugin().structural}>
         <SettingsLede>{tr('Open a plugin in this group to edit its settings.')}</SettingsLede>
       </If>

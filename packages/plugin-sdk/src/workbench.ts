@@ -287,6 +287,120 @@ export interface UiSystemMetrics {
   snapshot(): Promise<UiSystemMetricsSnapshot>;
 }
 
+export type UiDesktopCapability = 'keyMapping' | 'menuBarItems';
+
+export type UiDesktopLeaseRevokeReason =
+  | 'userRevoked'
+  | 'pluginReleased'
+  | 'ownerDisposed'
+  | 'superseded'
+  | 'connectionClosed'
+  | 'shellShutdown'
+  | 'permissionRevoked'
+  | 'unavailable';
+
+export interface UiDesktopLeaseRequest {
+  readonly capability: UiDesktopCapability;
+  readonly summary: string;
+  readonly details?: readonly string[];
+  readonly scopeDigest?: string;
+}
+
+export interface UiDesktopLease {
+  readonly leaseId: string;
+  readonly capability: UiDesktopCapability;
+  readonly summary: string;
+  readonly details: readonly string[];
+  readonly scopeDigest: string | null;
+  readonly grantedAtMs: number;
+}
+
+export type UiDesktopLeaseRequestResult =
+  | { readonly status: 'granted'; readonly lease: UiDesktopLease }
+  | {
+      readonly status: 'denied';
+      readonly reason:
+        | 'undeclared'
+        | 'invalidRequest'
+        | 'userDenied'
+        | 'permissionRequired'
+        | 'busy'
+        | 'unsupported'
+        | 'disposed';
+    };
+
+export interface UiDesktopLeaseStatus {
+  readonly supported: boolean;
+  readonly declared: boolean;
+  readonly active: boolean;
+  readonly leaseId: string | null;
+  readonly summary: string | null;
+  readonly scopeDigest: string | null;
+  readonly grantedAtMs: number | null;
+}
+
+export interface UiDesktopLeaseRevokedEvent {
+  readonly leaseId: string;
+  readonly capability: UiDesktopCapability;
+  readonly reason: UiDesktopLeaseRevokeReason;
+}
+
+/**
+ * Host-brokered leases for privileged cross-application desktop capabilities.
+ * Requires matching declarations in `application.ui.desktopCapabilities`.
+ * Cooperative API-level scoping in the shared workbench JS isolate; authoritative
+ * lease state and teardown live in Rust `desktop-shell`.
+ */
+export interface UiDesktopLeases {
+  request(input: UiDesktopLeaseRequest): Promise<UiDesktopLeaseRequestResult>;
+  revoke(leaseId?: string): Promise<{ readonly revoked: boolean }>;
+  status(capability: UiDesktopCapability): Promise<UiDesktopLeaseStatus>;
+  onRevoked(listener: (event: UiDesktopLeaseRevokedEvent) => void): () => void;
+}
+
+export type UiKeyMappingStatusCode =
+  | 'inactive'
+  | 'active'
+  | 'permissionRequired'
+  | 'secureInput'
+  | 'invalidRules'
+  | 'unavailable'
+  | 'unsupported';
+
+export interface UiKeyMappingRule {
+  /** macOS Carbon virtual key code (ANSI letters/digits, Return, Delete, Escape, Tab, Space, arrows). */
+  readonly fromKey: number;
+  /** Source modifier bitmask: 1=Shift, 2=Control, 4=Option, 8=Command (0..15). */
+  readonly fromModifiers: number;
+  /** Target macOS Carbon virtual key code. */
+  readonly toKey: number;
+  /** Target modifier bitmask (0..15). */
+  readonly toModifiers: number;
+}
+
+export interface UiKeyMappingApplyRequest {
+  readonly leaseId: string;
+  readonly rules: readonly UiKeyMappingRule[];
+}
+
+export interface UiKeyMappingStatus {
+  readonly supported: boolean;
+  readonly status: UiKeyMappingStatusCode;
+  readonly ruleCount: number;
+  readonly activeLeaseId: string | null;
+  readonly error?: string;
+}
+
+/**
+ * Lease-gated global keyboard remapping primitive.
+ * Exposed only to local plugins declaring `keyMapping` in `application.ui.desktopCapabilities`.
+ */
+export interface UiKeyMapping {
+  apply(request: UiKeyMappingApplyRequest): Promise<UiKeyMappingStatus>;
+  status(): Promise<UiKeyMappingStatus>;
+  deactivate(): Promise<UiKeyMappingStatus>;
+}
+
 /**
  * Optional desktop-shell capabilities exposed to UI plugins when running
  * inside a desktop host environment.
@@ -300,6 +414,16 @@ export interface UiDesktop {
   readonly statusItems?: UiStatusItems;
   /** Stateless pull-only read-only desktop system metrics snapshot. */
   readonly systemMetrics?: UiSystemMetrics;
+  /**
+   * Host-brokered leases for privileged desktop capabilities declared in
+   * `application.ui.desktopCapabilities`.
+   */
+  readonly leases?: UiDesktopLeases;
+  /**
+   * Lease-gated global keyboard remapping primitive. Only present on local
+   * hosts when the plugin declares `keyMapping` in `application.ui.desktopCapabilities`.
+   */
+  readonly keyMapping?: UiKeyMapping;
 }
 
 export interface UiThemeColors {

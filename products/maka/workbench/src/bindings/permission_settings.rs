@@ -135,7 +135,8 @@ pub(super) fn desktop() -> Result<Value, String> {
             json!({"supported":true,"application":application,"canReveal":path.is_some(),"bundlePath":path,
             "microphone": dictation_microphone_status(),
             "screen_recording": grants.screen_recording,
-            "accessibility": grants.accessibility}),
+            "accessibility": grants.accessibility,
+            "input_monitoring": grants.input_monitoring}),
         )
     }
     #[cfg(not(target_os = "macos"))]
@@ -150,6 +151,7 @@ pub(super) fn panel_url(grant: &str) -> Result<String, String> {
         "microphone" => "Privacy_Microphone",
         "accessibility" => "Privacy_Accessibility",
         "screen_recording" => "Privacy_ScreenCapture",
+        "input_monitoring" => "Privacy_ListenEvent",
         "files" => "Privacy_FilesAndFolders",
         "disk" => "Privacy_AllFiles",
         _ => return Err("Unknown privacy panel".into()),

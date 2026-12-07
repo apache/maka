@@ -124,6 +124,10 @@ impl Manager {
                     .parent
                     .as_ref()
                     .is_some_and(|parent| plan.instances()[parent].disabled),
+                desktop_capabilities: instance
+                    .ui_entry()
+                    .map(|entry| entry.desktop_capabilities.clone())
+                    .unwrap_or_default(),
             })
             .collect();
         let next = remaining.next().map(|_| {

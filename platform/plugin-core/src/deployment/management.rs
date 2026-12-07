@@ -183,6 +183,12 @@ pub struct ManagedInstance {
     pub structural: bool,
     pub disabled: bool,
     pub parent_disabled: bool,
+    #[serde(
+        default,
+        rename = "desktopCapabilities",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub desktop_capabilities: Vec<crate::package::DesktopCapability>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -241,6 +247,12 @@ pub struct UiInstance {
     pub binding_basis: String,
     pub imports: BTreeMap<String, usize>,
     pub contributions: BTreeMap<String, crate::package::UiContribution>,
+    #[serde(
+        default,
+        rename = "desktopCapabilities",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub desktop_capabilities: Vec<crate::package::DesktopCapability>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]

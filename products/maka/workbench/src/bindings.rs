@@ -1675,7 +1675,10 @@ impl ApplicationHost {
             services.require_settings_page()?;
             if action == "restart" {
                 if subject != "desktop"
-                    || !matches!(grant.as_str(), "accessibility" | "screen_recording")
+                    || !matches!(
+                        grant.as_str(),
+                        "accessibility" | "screen_recording" | "input_monitoring"
+                    )
                 {
                     return Err("Invalid restart target".into());
                 }
@@ -1699,8 +1702,10 @@ impl ApplicationHost {
                 }
                 return Ok(());
             }
-            let guiding = matches!(grant.as_str(), "accessibility" | "screen_recording")
-                && matches!(action.as_str(), "open" | "request");
+            let guiding = matches!(
+                grant.as_str(),
+                "accessibility" | "screen_recording" | "input_monitoring"
+            ) && matches!(action.as_str(), "open" | "request");
             let guide = if guiding {
                 Some(PermissionGuide::begin(
                     &owner.guide,
