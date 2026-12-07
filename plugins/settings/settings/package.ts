@@ -24,6 +24,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.settings',
   displayName: 'Settings',
+  icon: 'settings',
   description: 'Configure connections, models, preferences and installed UI.',
   application: {
     host: native(sdk.nativeImplementations.settings),

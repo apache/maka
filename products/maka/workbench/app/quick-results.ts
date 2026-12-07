@@ -32,6 +32,9 @@ const LEGACY_USAGE_KEYS: readonly (readonly [legacy: string, current: string])[]
   ['conversations-ui/quickConversations/history', 'quick-qa-ui/tool/history'],
   ['conversations-ui/quickConversations/bot', 'quick-chat-ui/tool/bot'],
   ['conversations-ui/quickConversations/sessions', 'quick-chat-ui/tool/sessions'],
+  ['quick-library-ui/tool/links', 'quick-library-ui/links/links'],
+  ['quick-library-ui/tool/snippets', 'quick-library-ui/snippets/snippets'],
+  ['quick-library-ui/tool/notes', 'quick-library-ui/notes/notes'],
 ];
 
 export function parseUsage(stored: string | null): Usage {

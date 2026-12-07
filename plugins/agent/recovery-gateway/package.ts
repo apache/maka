@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.recovery-gateway',
   displayName: 'Recovery access',
+  icon: 'refresh',
   description: 'Connect the recovery view to the host.',
   application: {
     host: {

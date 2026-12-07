@@ -240,7 +240,6 @@ function PluginGroup(props: {
                 label={pluginTitle(primary())}
                 leading={
                   <PluginIcon
-                    packageId={primary().package.id}
                     icon={primary().presentation?.icon}
                     muted={state().allDisabled || state().allParentDisabled}
                   />

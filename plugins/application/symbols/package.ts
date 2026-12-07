@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.symbols',
   displayName: 'Symbols',
+  icon: 'symbol',
   description: 'Type "sym" and a name in the quick launcher to copy an emoji or symbol.',
   application: {
     ui: {

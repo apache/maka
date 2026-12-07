@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.quick-library',
   displayName: 'Quick Library',
+  icon: 'folder',
   description:
     'Snippets, notes and links you manage in Settings, one search away in the quick launcher.',
   application: {

@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.gateway',
   displayName: 'Host connection',
+  icon: 'link',
   description: 'Connect the app to the assistant running on the host.',
   application: {
     host: {

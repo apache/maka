@@ -93,7 +93,6 @@ import { SettingsButton } from './SettingsPage';
 import { toolStoragePath, type ToolEntry } from './QuickCommands';
 import { entryMatch } from './quick-commands';
 import {
-  dictationTool,
   quickPluginName,
   QuickToolSettings,
   createToolNavigation,
@@ -769,7 +768,7 @@ export function Launcher(props: {
   const preferencesReady = signal(false);
   const voiceAvailable = () =>
     supportsDictation() &&
-    quick.attached().some(({ tool }) => dictationTool(tool)) &&
+    quick.attached().some(({ handle }) => handle.dictation === true) &&
     dictationPreferences.enabled() &&
     props.page() === null &&
     !props.scope();
@@ -1847,21 +1846,18 @@ export function QuickLauncher(
         if (!entered) return query();
         return entered.tool.key === tool.key ? `${entered.entry.keywords[0]} ${query()}` : '';
       },
-      ...(dictationTool(tool)
-        ? {
-            startDictation: async () => {
-              await dictationPreferences.initialize();
-              if (!hasActiveTool(tool)) return;
-              if (dictationPreferences.enabled()) show(null, 'manual');
-              else
-                await openQuickToolSurface(
-                  surfaceHost,
-                  () => hasActiveTool(tool) && quick.page(tool) !== undefined,
-                  () => page.set(tool),
-                );
-            },
-          }
-        : {}),
+      startDictation: async () => {
+        if (!supportsDictation()) return;
+        await dictationPreferences.initialize();
+        if (!quick.enabled() || !hasActiveTool(tool)) return;
+        if (dictationPreferences.enabled()) show(null, 'manual');
+        else
+          await openQuickToolSurface(
+            surfaceHost,
+            () => hasActiveTool(tool) && quick.page(tool) !== undefined,
+            () => page.set(tool),
+          );
+      },
       openSettings: () => openToolSettings(tool),
       openPanel: (viewId, options) => openToolPanel(tool, viewId, options),
       openSession: (sessionId, options) => openToolSession(tool, sessionId, options),

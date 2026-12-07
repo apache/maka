@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.forms',
   displayName: 'Structured forms',
+  icon: 'clipboard',
   description: 'Collect structured answers during an assistant task.',
   application: {
     host: native(sdk.nativeImplementations.forms),
