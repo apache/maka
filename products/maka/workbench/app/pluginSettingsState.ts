@@ -18,6 +18,7 @@
  */
 
 import { batch, cleanup, computed, signal } from 'nsh';
+import { host as nativeHost } from 'maka/host';
 import type { Host } from './host';
 import { localizedPresentation, tr } from './locale';
 import { message, UiError } from './text';
@@ -79,6 +80,21 @@ const initialValue = (field: SettingField): SettingValue =>
 
 export type PluginSettingsTab = 'installed' | 'marketplace';
 export type CommunityPluginCategory = 'all' | 'quick' | 'other';
+export type CommunityPluginRepo = {
+  name: string;
+  id?: string | null;
+  description: string;
+  installable: boolean;
+  category: string;
+  title: string;
+};
+type CommunityPluginCacheEntry = {
+  rows: CommunityPluginRepo[];
+  page: number;
+  more: boolean;
+};
+const communityCacheLimit = 30;
+const communityCacheKey = (term: string, locale: string) => JSON.stringify([term, locale]);
 
 // This is a read projection and an unsaved field, never another deployment
 // manager. The original Host source and Settings journal own every change.
@@ -111,6 +127,108 @@ export function createPluginSettings(
   const installedCommunityIds = signal<Record<string, string>>({});
   const communityQuery = signal(restored?.communityQuery ?? '');
   const communityCategory = signal<CommunityPluginCategory>(restored?.communityCategory ?? 'all');
+  const communityRows = signal<CommunityPluginRepo[]>([]);
+  const communityBusy = signal(false);
+  const communityMore = signal(false);
+  const communityError = signal('');
+  const communityCache = new Map<string, CommunityPluginCacheEntry>();
+  let communityGeneration = 0,
+    communityPage = 0,
+    communityKey: string | null = null,
+    communityInFlightKey: string | null = null,
+    communityTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearCommunityTimer = () => {
+    if (communityTimer !== null) {
+      clearTimeout(communityTimer);
+      communityTimer = null;
+    }
+  };
+  const setCommunityCache = (key: string, entry: CommunityPluginCacheEntry) => {
+    communityCache.delete(key);
+    communityCache.set(key, entry);
+    if (communityCache.size > communityCacheLimit) {
+      const oldest = communityCache.keys().next().value;
+      if (oldest !== undefined) communityCache.delete(oldest);
+    }
+  };
+  async function loadCommunity(term: string, next: number, locale: string) {
+    const key = communityCacheKey(term, locale);
+    clearCommunityTimer();
+    const ticket = ++communityGeneration;
+    communityKey = key;
+    communityInFlightKey = key;
+    batch(() => {
+      communityBusy.set(true);
+      communityError.set('');
+    });
+    try {
+      const found = await nativeHost.communityPlugins(term, next, locale);
+      if (!alive || ticket !== communityGeneration) return;
+      const combined = new Map((next === 1 ? [] : communityRows()).map((r) => [r.name, r]));
+      for (const repo of found.repositories) combined.set(repo.name, repo);
+      const nextRows = [...combined.values()];
+      communityPage = next;
+      setCommunityCache(key, { rows: nextRows, page: next, more: found.more });
+      batch(() => {
+        communityRows.set(nextRows);
+        communityMore.set(found.more);
+      });
+    } catch (e) {
+      if (alive && ticket === communityGeneration) {
+        communityError.set(
+          String(e).includes('GitHub rate limit')
+            ? tr('GitHub rate limit reached. Try again later.')
+            : String(e),
+        );
+      }
+    } finally {
+      if (ticket === communityGeneration) {
+        communityInFlightKey = null;
+        if (alive) communityBusy.set(false);
+      }
+    }
+  }
+  const syncCommunity = (rawTerm: string, locale: string) => {
+    const term = rawTerm.trim();
+    const key = communityCacheKey(term, locale);
+    if (communityKey === key) {
+      if (communityInFlightKey === key || communityTimer !== null) return;
+      if (communityCache.has(key) || communityError() !== '') return;
+    }
+    clearCommunityTimer();
+    const cached = communityCache.get(key);
+    if (cached) {
+      communityGeneration++;
+      communityInFlightKey = null;
+      communityKey = key;
+      communityPage = cached.page;
+      setCommunityCache(key, cached);
+      batch(() => {
+        communityRows.set(cached.rows);
+        communityMore.set(cached.more);
+        communityError.set('');
+        communityBusy.set(false);
+      });
+      return;
+    }
+    const ticket = ++communityGeneration;
+    communityInFlightKey = null;
+    communityKey = key;
+    communityPage = 0;
+    batch(() => {
+      communityRows.set([]);
+      communityMore.set(false);
+      communityError.set('');
+      communityBusy.set(true);
+    });
+    const run = () => {
+      communityTimer = null;
+      if (!alive || ticket !== communityGeneration) return;
+      void loadCommunity(term, 1, locale);
+    };
+    if (term) communityTimer = setTimeout(run, 450);
+    else run();
+  };
   const loading = signal(false);
   const view = signal(0);
   const enabled = signal(false);
@@ -272,6 +390,9 @@ export function createPluginSettings(
     alive = false;
     enabled.set(false);
     cancelRead();
+    clearCommunityTimer();
+    communityGeneration++;
+    communityInFlightKey = null;
   });
   return {
     rootUi,
@@ -281,6 +402,20 @@ export function createPluginSettings(
     },
     communityQuery,
     communityCategory,
+    communityRows,
+    communityBusy,
+    communityMore,
+    communityError,
+    syncCommunity,
+    reloadCommunity(locale: string) {
+      void loadCommunity(communityQuery().trim(), 1, locale);
+    },
+    loadMoreCommunity(locale: string) {
+      const term = communityQuery().trim();
+      const key = communityCacheKey(term, locale);
+      if (communityBusy() || !communityMore() || communityKey !== key || communityPage < 1) return;
+      void loadCommunity(term, communityPage + 1, locale);
+    },
     snapshot(): PluginSettingsSnapshot {
       return {
         inventory: inventory(),
@@ -618,6 +753,10 @@ export function createPluginSettings(
     deactivate() {
       enabled.set(false);
       cancelRead();
+      if (communityTimer !== null) {
+        clearCommunityTimer();
+        if (communityInFlightKey === null) communityBusy.set(false);
+      }
       discarding.clear();
     },
     reset() {

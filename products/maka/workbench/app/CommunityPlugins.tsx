@@ -18,8 +18,7 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { cleanup, effect, openUrl, signal, View, Text, platform, reduceMotion } from 'nsh';
-import { host } from 'maka/host';
+import { effect, openUrl, untracked, View, Text, platform, reduceMotion } from 'nsh';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import {
@@ -34,15 +33,11 @@ import {
 import { Button, C, captionTextStyle, quietFocusStyle, radius, fontWeights } from './ui';
 import { currentLocale, tr } from './locale';
 
-import type { CommunityPluginCategory, PluginSettingsOwner } from './pluginSettingsState';
-type Repo = {
-  name: string;
-  id?: string | null;
-  description: string;
-  installable: boolean;
-  category: string;
-  title: string;
-};
+import type {
+  CommunityPluginCategory,
+  CommunityPluginRepo,
+  PluginSettingsOwner,
+} from './pluginSettingsState';
 function SearchPlaceholder() {
   const bar = { height: 9, borderRadius: 5, backgroundColor: C.pressed };
   return (
@@ -87,52 +82,19 @@ function SearchPlaceholder() {
 }
 export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
   const query = props.owner.communityQuery,
-    rows = signal<Repo[]>([]),
-    busy = signal(false),
-    more = signal(false),
-    error = signal('');
-  const category = props.owner.communityCategory;
+    category = props.owner.communityCategory,
+    rows = props.owner.communityRows,
+    busy = props.owner.communityBusy,
+    more = props.owner.communityMore,
+    error = props.owner.communityError;
   const filtered = () => rows().filter((r) => category() === 'all' || category() === r.category);
-  let generation = 0,
-    page = 0;
-  async function load(term: string, next: number, ticket: number, locale = currentLocale()) {
-    busy.set(true);
-    error.set('');
-    try {
-      const found = await host.communityPlugins(term, next, locale);
-      if (ticket !== generation) return;
-      const combined = new Map((next === 1 ? [] : rows()).map((r) => [r.name, r]));
-      for (const repo of found.repositories) combined.set(repo.name, repo);
-      rows.set([...combined.values()]);
-      page = next;
-      more.set(found.more);
-    } catch (e) {
-      if (ticket === generation)
-        error.set(
-          String(e).includes('GitHub rate limit')
-            ? tr('GitHub rate limit reached. Try again later.')
-            : String(e),
-        );
-    } finally {
-      if (ticket === generation) busy.set(false);
-    }
-  }
   effect(() => {
-    const locale = currentLocale(),
-      term = query().trim(),
-      ticket = ++generation;
-    rows.set([]);
-    more.set(false);
-    error.set('');
-    busy.set(true);
-    page = 0;
-    const timer = setTimeout(() => void load(term, 1, ticket, locale), term ? 450 : 0);
-    cleanup(() => {
-      clearTimeout(timer);
-      generation++;
-    });
+    const term = query();
+    const locale = currentLocale();
+    untracked(() => props.owner.syncCommunity(term, locale));
   });
-  const reload = () => void load(query().trim(), 1, ++generation);
+  const reload = () => props.owner.reloadCommunity(currentLocale());
+  const loadMore = () => props.owner.loadMoreCommunity(currentLocale());
   return (
     <SettingsBody>
       <View style={{ gap: platform.idiom === 'terminal' ? 0 : 12 }}>
@@ -204,7 +166,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
           </Each>
         </View>
         <SettingsSection>
-          <Each of={filtered()} key={(r: Repo) => r.name}>
+          <Each of={filtered()} key={(r: CommunityPluginRepo) => r.name}>
             {(r) => {
               const installing = () => props.owner.installingCommunity() === r().name;
               const installed = () =>
@@ -288,10 +250,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
             <SettingsRow label={tr('No matching plugins.')} tone="muted" />
           </If>
           <If when={more() && !busy()}>
-            <SettingsButton
-              label={tr('Load more')}
-              onPress={() => void load(query().trim(), page + 1, ++generation)}
-            />
+            <SettingsButton label={tr('Load more')} onPress={loadMore} />
           </If>
         </SettingsSection>
       </View>

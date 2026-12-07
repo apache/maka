@@ -364,13 +364,6 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                     connections.connectionQuery.set('');
                     connections.reset();
                   });
-                } else if (input.page === 'marketplace' || input.page === 'plugins') {
-                  const nextTab = input.page === 'marketplace' ? 'marketplace' : 'installed';
-                  route.set(pluginsRoute);
-                  plugins.leave(() => {
-                    plugins.returnToRoot();
-                    plugins.setTab(nextTab);
-                  });
                 } else {
                   route.set({ instance: context.instance, id: input.page });
                 }

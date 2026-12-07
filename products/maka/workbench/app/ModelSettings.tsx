@@ -170,7 +170,7 @@ export function ModelSettings(props: {
     if (current?.leave) current.leave(next);
     else next();
   };
-  const choose = (request: { from: string | null; to: string; revealId?: string | null }) => {
+  const choose = (request: { from: string | null; to: string }) => {
     const valid = () =>
       alive &&
       !busy() &&
@@ -185,11 +185,7 @@ export function ModelSettings(props: {
         operations.notice.set('');
       }
       anchor.set(null);
-      pending.set(
-        request.revealId
-          ? { page: target.key, id: request.revealId, title: '', group: '', keywords: [] }
-          : null,
-      );
+      pending.set(null);
       props.route.set({ instance: target.instance.instance, id: target.id });
     });
   };
@@ -364,32 +360,23 @@ export function ModelSettings(props: {
       const targetRoute =
         requestedPage === 'external-agents'
           ? props.defaultRoute
-          : requestedPage === 'marketplace'
-            ? { instance: props.context.instance, id: 'plugins' }
-            : { instance: props.context.instance, id: requestedPage };
+          : { instance: props.context.instance, id: requestedPage };
       const target =
         pages().find((item) => matches(item, targetRoute)) ??
         pages().find((item) => item.id === requestedPage);
       if (!target) return;
-      const revealId =
-        requestedPage === 'marketplace'
-          ? 'marketplace'
-          : requestedPage === 'plugins'
-            ? 'installed'
-            : null;
       const from = contributed()?.key ?? null;
       if (from === target.key) {
         const current = page();
-        if (current?.nested() || revealId !== null) {
+        if (current?.nested() && current.returnToRoot) {
           leave(() => {
             if (!alive || busy() || (contributed()?.key ?? null) !== target.key) return;
-            if (current?.nested()) current.returnToRoot?.();
-            if (revealId !== null) page()?.revealTarget?.(revealId);
+            current.returnToRoot?.();
           });
         }
         return;
       }
-      choose({ from, to: target.key, revealId });
+      choose({ from, to: target.key });
     });
   });
   const closeNow = () => {

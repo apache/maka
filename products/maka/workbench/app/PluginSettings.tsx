@@ -87,7 +87,7 @@ export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: Q
             <View
               style={{
                 ...settingsColumnStyle(),
-                paddingBottom: terminal ? 0 : 4,
+                paddingBottom: terminal ? 16 : 4,
               }}
             >
               <View style={{ paddingHorizontal: settingsInset, alignItems: 'flex-start' }}>
