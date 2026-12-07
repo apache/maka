@@ -770,11 +770,12 @@ impl Owner {
             }
         };
         if let (Some(model), Some(decisions_policy)) = (&basis.model, decisions_policy) {
-            let initial_interrupt_target = match &followup {
-                Some(Followup::Interrupt { run, .. }) => Some(*run),
-                Some(Followup::Resume(handoff)) => Some(handoff.interrupted()),
-                _ => None,
-            };
+            let initial_interrupt_target = matches!(
+                followup,
+                Some(Followup::Interrupt { .. } | Followup::Resume(_))
+            )
+            .then(|| active.as_ref().map(|view| view.run))
+            .flatten();
             let selected = self.selected_tools(&id, &basis, model.editing_tools).ok();
             let catalog = selected
                 .as_ref()
