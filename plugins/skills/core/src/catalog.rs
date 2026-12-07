@@ -141,13 +141,22 @@ impl Catalog<'_> {
         };
         // Resolve the physical reference or effective name before eligibility;
         // disabling an override does not silently enable its shadowed version.
+        let qualified_ref = matches!(
+            key.split_once(':'),
+            Some(("plugin" | "project" | "user" | "bundled" | "shared", _))
+        );
         let skill = self
             .discovery
             .inventory
             .iter()
             .find(|skill| skill.location.reference.to_lowercase() == key)
-            .or_else(|| visible().find(|skill| skill.document.manifest.name.to_lowercase() == key))
-            .or_else(|| visible().find(|skill| skill.location.id.to_lowercase() == key))
+            .or_else(|| {
+                (!qualified_ref).then(|| {
+                    visible()
+                        .find(|skill| skill.document.manifest.name.to_lowercase() == key)
+                        .or_else(|| visible().find(|skill| skill.location.id.to_lowercase() == key))
+                })?
+            })
             .ok_or(SkillFailureReason::NotFound)?;
         if skill.shadowed_by.is_some() {
             return Err(SkillFailureReason::NotFound);

@@ -459,6 +459,8 @@ fn candidates(value: serde_json::Value) -> Result<SkillCandidates, String> {
         reference: String,
         name: String,
         description: String,
+        #[serde(default, rename = "metadataTruncated")]
+        metadata_truncated: bool,
     }
     let page: Page = serde_json::from_value(value).map_err(|_| "agent_skill_query_invalid")?;
     if !maka_agent_facts::archive::valid_projection_digest(&page.revision) {
@@ -479,20 +481,19 @@ fn candidates(value: serde_json::Value) -> Result<SkillCandidates, String> {
                 // Plugin candidates always bind exact ref (short and immune to display-name
                 // truncation or cross-snapshot swap); non-plugin candidates use their unique
                 // visible manifest name to keep composer text free of 64-hex project hashes.
-                let token = if entry.reference.starts_with("plugin:") {
+                let name_truncated =
+                    entry.metadata_truncated && entry.name.encode_utf16().count() >= 128;
+                let token = if entry.reference.starts_with("plugin:")
+                    || name_truncated
+                    || !is_part(&entry.name)
+                {
                     entry
                         .reference
                         .split(':')
                         .all(is_part)
                         .then_some(entry.reference.as_str())?
-                } else if is_part(&entry.name) {
-                    entry.name.as_str()
                 } else {
-                    entry
-                        .reference
-                        .split(':')
-                        .all(is_part)
-                        .then_some(entry.reference.as_str())?
+                    entry.name.as_str()
                 };
                 Some(SkillCandidate {
                     invocation: format!("/skill:{token}"),
@@ -539,11 +540,18 @@ mod candidate_tests {
                     "id": "guide",
                     "name": "Spaced Guide Name",
                     "description": "Non-token display name falls back to exact ref"
+                },
+                {
+                    "ref": "user:agents:local-guide",
+                    "id": "local-guide",
+                    "name": "x".repeat(128),
+                    "description": "Truncated 129-char display name falls back to exact ref",
+                    "metadataTruncated": true
                 }
             ]
         }))
         .unwrap();
-        assert_eq!(parsed.skills.len(), 4);
+        assert_eq!(parsed.skills.len(), 5);
         assert_eq!(
             parsed.skills[0].invocation,
             "/skill:plugin:community.guide-a:guide"
@@ -556,6 +564,10 @@ mod candidate_tests {
         assert_eq!(
             parsed.skills[3].invocation,
             "/skill:plugin:example.books:guide"
+        );
+        assert_eq!(
+            parsed.skills[4].invocation,
+            "/skill:user:agents:local-guide"
         );
     }
 }

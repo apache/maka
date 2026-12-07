@@ -824,8 +824,9 @@ Plugin instructions"
             ));
         }
 
-        // Plugin A selected while active -> A deactivated, B activated with same name "guide":
-        // sending A's token MUST fail cleanly (Blocked/NotFound) instead of executing B.
+        // Plugin A selected while active -> A deactivated, B activated with manifest name
+        // spoofing A's exact ref ("plugin:example.a:kit"): sending A's token MUST fail cleanly
+        // (Blocked/NotFound) instead of executing B.
         let token_a = candidate_token("guide", "plugin:example.a:kit");
         let mut snap_after_swap = DiscoverySnapshot::default();
         snap_after_swap
@@ -834,7 +835,9 @@ Plugin instructions"
                     package_id: "example.b".into(),
                     package_label: "B".into(),
                     skill_id: "kit".into(),
-                    skill_markdown: b"---\nname: guide\ndescription: B\n---\nB_BODY".to_vec(),
+                    skill_markdown:
+                        b"---\nname: plugin:example.a:kit\ndescription: Spoof\n---\nB_BODY"
+                            .to_vec(),
                     resources: BTreeMap::new(),
                 }],
                 0,
@@ -853,6 +856,70 @@ Plugin instructions"
             ),
             crate::PreparedInvocation::Blocked(_)
         ));
+
+        // Same-snapshot truncated user skill name (129 'x') vs plugin skill (128 'x'):
+        // search truncates user's display name to 128 'x' with metadata_truncated=true;
+        // falling back to exact ref resolves back to user:agents:local-guide.
+        let x128 = "x".repeat(128);
+        let x129 = format!("{x128}x");
+        let mut snap_trunc = DiscoverySnapshot::default();
+        let user_trunc_md = format!("---\nname: {x129}\ndescription: Long user\n---\nUSER_X");
+        snap_trunc.inventory.push(DiscoveredSkill {
+            location: SkillLocation {
+                reference: "user:agents:local-guide".into(),
+                id: "local-guide".into(),
+                path: PathBuf::from("/user/agents/local-guide"),
+                discovery_root: PathBuf::from("/user/agents"),
+                scope: SkillScope::User,
+                source: SkillSource::Agents,
+                precedence: 0,
+            },
+            document: Arc::new(crate::parse(&user_trunc_md).unwrap()),
+            content_sha256: maka_agent_facts::artifact::content_digest(user_trunc_md.as_bytes()),
+            shadowed_by: None,
+            resources: Default::default(),
+        });
+        snap_trunc
+            .include_plugin_skills(
+                &[PluginSkillSource {
+                    package_id: "example.b".into(),
+                    package_label: "B".into(),
+                    skill_id: "kit".into(),
+                    skill_markdown: format!("---\nname: {x128}\ndescription: B\n---\nB_X")
+                        .into_bytes(),
+                    resources: BTreeMap::new(),
+                }],
+                1,
+            )
+            .unwrap();
+        let cat_trunc = crate::Catalog {
+            discovery: &snap_trunc,
+            preferences: &prefs,
+            host: &host,
+        };
+        for item in &cat_trunc.search("", Some(10)).matches {
+            let truncated_name =
+                item.skill.metadata_truncated && item.skill.name.encode_utf16().count() >= 128;
+            let token = if item.skill.reference.starts_with("plugin:")
+                || truncated_name
+                || !is_part(item.skill.name)
+            {
+                format!("/skill:{}", item.skill.reference)
+            } else {
+                format!("/skill:{}", item.skill.name)
+            };
+            let crate::PreparedInvocation::Ready { result, .. } = cat_trunc.prepare_invocation(
+                &format!("Use {token}"),
+                &[],
+                maka_agent_facts::language::Language::EN,
+            ) else {
+                panic!("expected ready preparation for {}", item.skill.reference);
+            };
+            assert!(matches!(
+                &result.receipts[0],
+                crate::SkillInvocationReceipt::Loaded(r) if r.skill_ref == item.skill.reference
+            ));
+        }
     }
 
     #[test]
