@@ -210,8 +210,6 @@ export interface QuickPreview {
 }
 
 export interface QuickToolHandle {
-  /** A direct question from the launcher's query, when offered by its conversation tool. */
-  askQuestion?(text: string): void;
   /** Free-text fallback actions offered while a query is typed on the home screen. */
   fallbacks?(query: string): readonly QuickFallback[];
   emptyMessage?(): string;

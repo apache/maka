@@ -100,9 +100,6 @@ export type QuickTools = {
   /** Whether the launcher offers the tools at all; off until the user turns them on. */
   enabled(): boolean;
   setEnabled(enabled: boolean): void;
-  syncQuestions(): boolean;
-  setSyncQuestions(enabled: boolean): void;
-  questionPreferenceReady: Promise<void>;
   /** Why the switch could not be read or saved. */
   failure(): unknown;
   ready(): boolean;
@@ -133,14 +130,6 @@ export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
     (reason) => failure.set(reason),
   );
   let saving: Promise<void> = Promise.resolve();
-  const syncKey = 'maka.quick-launcher.sync-questions';
-  const syncQuestions = signal(false);
-  let syncChosen = false;
-  const questionPreferenceReady = Storage.getItem(syncKey)
-    .then((value) => {
-      if (!syncChosen) syncQuestions.set(value === 'true');
-    })
-    .catch((reason) => failure.set(reason));
   const disabled = signal<ReadonlySet<string>>(new Set());
   const ready = signal(false);
   Storage.getItem(DISABLED_KEY)
@@ -195,15 +184,6 @@ export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
       const value = String(next);
       saving = saving
         .then(() => Storage.setItem(ENABLED_KEY, value))
-        .catch((reason) => failure.set(reason));
-    },
-    syncQuestions,
-    questionPreferenceReady,
-    setSyncQuestions(next) {
-      syncChosen = true;
-      syncQuestions.set(next);
-      saving = saving
-        .then(() => Storage.setItem(syncKey, String(next)))
         .catch((reason) => failure.set(reason));
     },
     failure,
@@ -325,28 +305,13 @@ export function QuickToolSettings(props: {
   const terminal = platform.idiom === 'terminal';
   const entries = () => quick.entries().filter((item) => item.tool.key === props.tool.key);
   const page = () => quick.page(props.tool);
-  const hasConversationSync = () => conversationTool(props.tool);
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
-      <If when={hasConversationSync()}>
-        <View style={{ ...settingsColumnStyle(), paddingTop: terminal ? 0 : 12 }}>
-          <SettingsSection>
-            <SettingsSwitch
-              label={tr('Save new quick questions to conversations')}
-              description={tr(
-                'Applies to new quick questions. You can add an earlier one from its actions menu.',
-              )}
-              checked={quick.syncQuestions()}
-              onPress={() => quick.setSyncQuestions(!quick.syncQuestions())}
-            />
-          </SettingsSection>
-        </View>
-      </If>
       <If when={entries().length > 0}>
         <Scroll
           style={{ maxHeight: page() ? '50%' : '100%', flexShrink: 1 }}
           contentStyle={{
-            paddingTop: terminal ? 0 : hasConversationSync() ? 24 : 12,
+            paddingTop: terminal ? 0 : 12,
             paddingBottom: terminal ? 0 : page() ? 12 : 40,
           }}
         >

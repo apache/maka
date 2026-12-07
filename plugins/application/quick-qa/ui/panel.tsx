@@ -19,14 +19,16 @@
 
 import { cleanup, keymap, List, openUrl, signal, Text, View, type ListRef } from 'nsh';
 import { Menu, MenuItem } from 'nsh/base';
-import { compactTranscriptSize, CompactInputBar } from './QuickBar';
-import type { Row } from './history';
-import type { createQuickQuestion } from './quickQuestion';
-import { MessageRow } from './MessageRow';
-import { BotWorking } from './BotWorking';
-import { InlineCallout } from './Feedback';
-import { Icon } from './Icon';
-import { tr } from './locale';
+import { BotWorking } from '../../../../products/maka/workbench/app/BotWorking';
+import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
+import type { Row } from '../../../../products/maka/workbench/app/history';
+import { Icon } from '../../../../products/maka/workbench/app/Icon';
+import { tr } from '../../../../products/maka/workbench/app/locale';
+import { MessageRow } from '../../../../products/maka/workbench/app/MessageRow';
+import {
+  CompactInputBar,
+  compactTranscriptSize,
+} from '../../../../products/maka/workbench/app/QuickBar';
 import {
   Button,
   C,
@@ -34,13 +36,14 @@ import {
   controlDisabledStyle,
   controlStyle,
   floatingStyle,
-  lineWidth,
-  menuRowStyle,
-  menuRowHoverStyle,
   IconButton,
+  lineWidth,
+  menuRowHoverStyle,
+  menuRowStyle,
   quietFocusStyle,
   selectedRowStyle,
-} from './ui';
+} from '../../../../products/maka/workbench/app/ui';
+import type { createQuickQuestion } from './store';
 
 export function QuickQuestionPanel(props: {
   question: ReturnType<typeof createQuickQuestion>;

@@ -36,6 +36,7 @@ const packageMarks: Readonly<Partial<Record<string, Mark>>> = {
   'maka.dictation': 'mic',
   'maka.symbols': 'symbol',
   'maka.quick-library': 'folder',
+  'maka.quick-qa': 'maka',
   'maka.file-search': 'file',
   'maka.screenshot': 'camera',
   'maka.agent.agent': 'bot',

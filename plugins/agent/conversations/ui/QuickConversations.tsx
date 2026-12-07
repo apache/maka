@@ -35,9 +35,6 @@ export interface ConversationLauncher {
   currentSession(): string | null;
   sessionQuery(): string | null;
   openBot(): void;
-  askQuestion(text: string): void;
-  historyItems(): QuickItem[];
-  historyStatus(): string;
   openSession(id: string | null, role?: RoleSummary): void;
 }
 export interface QuickConversationsInput extends QuickToolInput {
@@ -259,7 +256,6 @@ export function QuickConversations(props: { input: QuickConversationsInput; host
       });
   });
   input.attach({
-    askQuestion: navigation.askQuestion,
     entries: () => [
       {
         id: 'bot',
@@ -277,20 +273,10 @@ export function QuickConversations(props: { input: QuickConversationsInput; host
         icon: 'maka',
         keywords: localizedKeywords(['session', 'chat'], 'launcher.keywords.session'),
       },
-      {
-        id: 'history',
-        title: tr('Quick Q&A'),
-        icon: 'maka',
-        keywords: localizedKeywords(
-          ['qa', 'history', 'library', 'quick question history'],
-          'launcher.keywords.quick_ask',
-        ),
-      },
     ],
-    emptyMessage: navigation.historyStatus,
     items(): QuickItem[] {
       const text = navigation.sessionQuery();
-      if (text === null) return navigation.home() ? unreadItems() : navigation.historyItems();
+      if (text === null) return navigation.home() ? unreadItems() : [];
       const roleItems: QuickItem[] = roles().map((role) => ({
         id: `role/${role.location}/${role.slug}`,
         title: role.name,
