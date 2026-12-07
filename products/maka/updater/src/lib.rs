@@ -716,8 +716,60 @@ pub fn spawn_restarted_desktop(new_executable: &Path, root: Option<&Path>) -> Re
     {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
+        command.spawn().map(drop).map_err(Error::from)
     }
-    command.spawn().map(drop).map_err(Error::from)
+    #[cfg(windows)]
+    {
+        spawn_windows_restart(&mut command).map_err(Error::from)
+    }
+}
+
+#[cfg(windows)]
+fn spawn_windows_restart(command: &mut Command) -> io::Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    use windows_sys::Win32::{
+        Foundation::ERROR_ACCESS_DENIED,
+        System::{
+            JobObjects::{
+                JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectExtendedLimitInformation, QueryInformationJobObject,
+            },
+            Threading::CREATE_BREAKAWAY_FROM_JOB,
+        },
+    };
+
+    // The service launcher's last Job handle closes as the old desktop exits.
+    match command.creation_flags(CREATE_BREAKAWAY_FROM_JOB).spawn() {
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            // NULL reports only the innermost Job. Win32 exposes no public API to
+            // enumerate anonymous ancestor Jobs of the calling process.
+            // SAFETY: the output
+            // points to a writable, correctly sized structure for this info class.
+            let queried = unsafe {
+                QueryInformationJobObject(
+                    std::ptr::null_mut(),
+                    JobObjectExtendedLimitInformation,
+                    (&raw mut limits).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            // Never inherit a kill-on-close Job. If breakaway is already allowed,
+            // dropping the flag is not a remedy for an access denial.
+            let no_retry = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+                | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            if queried == 0 || limits.BasicLimitInformation.LimitFlags & no_retry != 0 {
+                return Err(error);
+            }
+            // External grouping Jobs can forbid breakaway without killing their
+            // members on close. Keep the replacement subject to that policy.
+            command.creation_flags(0).spawn().map(drop)
+        }
+        result => result.map(drop),
+    }
 }
 
 #[cfg(unix)]
