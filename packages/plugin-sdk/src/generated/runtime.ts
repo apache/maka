@@ -9260,6 +9260,10 @@ export interface AgentHistoryChunk {
    */
   quotes?: HistoryQuote[];
   /**
+   * Turn-level Decision Model tool/skill recommendations, present only on the first user fragment.
+   */
+  recommendations?: HistoryTurnRecommendations | null;
+  /**
    * Part of the successfully completed native Turn's final output at `through`.
    * Includes body text and source citations; never a Thinking field.
    */
@@ -9314,6 +9318,14 @@ export interface HistoryQuote {
 export interface HistoryNote {
   text: string;
   truncated?: boolean;
+}
+export interface HistoryTurnRecommendations {
+  tools?: string[];
+  skills?: HistoryRecommendedSkill[];
+}
+export interface HistoryRecommendedSkill {
+  reference: string;
+  name: string;
 }
 /**
  * Duration of a successfully adopted context checkpoint, in recorded milliseconds.

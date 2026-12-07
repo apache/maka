@@ -1601,6 +1601,9 @@ pub struct HistoryChunk {
     /// Bounded quote display, present only on the first message fragment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotes: Vec<maka_agent_ports::session::history::HistoryQuote>,
+    /// Turn-level Decision Model tool/skill recommendations, present only on the first user fragment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendations: Option<maka_agent_ports::session::history::HistoryTurnRecommendations>,
     /// Part of the successfully completed native Turn's final output at `through`.
     /// Includes body text and source citations; never a Thinking field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2151,6 +2154,7 @@ impl From<maka_agent_ports::session::history::Page> for HistoryPage {
                     citation_anchor: chunk.citation_anchor,
                     has_references: chunk.has_references,
                     quotes: chunk.quotes,
+                    recommendations: chunk.recommendations,
                     final_output: chunk.final_output,
                     reply_info: chunk.reply_info,
                     final_answer: chunk.final_answer,

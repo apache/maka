@@ -55,7 +55,11 @@ import {
   animateDisclosure,
   Disclosure,
   DisclosureChevron,
+  disclosureContentInset,
   disclosureTitleStyle,
+  fontSizes,
+  lineWidth,
+  sheetStyle,
 } from './ui';
 import { ToolImageStrip, type ImagePreview, type ToolImageRef } from './ToolImage';
 import type { HistoryTool } from '../../../../packages/plugin-sdk/src/index.js';
@@ -764,6 +768,143 @@ type TurnPanelProps = {
   settled?(atEnd: boolean): void;
 };
 
+type TurnRecommendations = NonNullable<Row['recommendations']>;
+
+function recommendationSummary(recommendations: TurnRecommendations): string {
+  const toolCount = recommendations.tools?.length ?? 0;
+  const skillCount = recommendations.skills?.length ?? 0;
+  if (toolCount > 0 && skillCount > 0) {
+    return tr('Recommended {tools} tools, {skills} skills', {
+      tools: String(toolCount),
+      skills: String(skillCount),
+    });
+  }
+  if (toolCount > 0) {
+    return tr('Recommended {count} tools', { count: String(toolCount) });
+  }
+  return tr('Recommended {count} skills', { count: String(skillCount) });
+}
+
+const recommendationCardOutset = 8;
+const recommendationCardPadding = {
+  top: 12,
+  right: 12 + recommendationCardOutset,
+  bottom: 12,
+  left: disclosureContentInset(0) + recommendationCardOutset,
+};
+
+function RecommendationDetails(props: { recommendations(): TurnRecommendations }) {
+  const tools = () => props.recommendations().tools ?? [];
+  const skills = () => props.recommendations().skills ?? [];
+  return (
+    <View
+      selectable
+      style={
+        platform.idiom !== 'terminal'
+          ? {
+              ...sheetStyle(12),
+              marginHorizontal: -recommendationCardOutset,
+              paddingTop: recommendationCardPadding.top - lineWidth(),
+              paddingRight: recommendationCardPadding.right - lineWidth(),
+              paddingBottom: recommendationCardPadding.bottom - lineWidth(),
+              paddingLeft: recommendationCardPadding.left - lineWidth(),
+              gap: 8,
+            }
+          : {
+              paddingLeft: controlStyle().paddingHorizontal + 2,
+              paddingVertical: 6,
+              gap: 8,
+            }
+      }
+    >
+      <If when={tools().length > 0}>
+        <View style={{ gap: 4 }}>
+          <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Tools')}</Text>
+          <Text
+            style={{
+              fontFamily: 'monospace',
+              fontSize: fontSizes.small,
+              lineHeight: 18,
+              color: C.text,
+            }}
+          >
+            {tools().join(', ')}
+          </Text>
+        </View>
+      </If>
+      <If when={skills().length > 0}>
+        <View style={{ gap: 4 }}>
+          <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Skills')}</Text>
+          <Each of={skills()} key={(item) => item.reference}>
+            {(item) => (
+              <View
+                style={{ flexDirection: 'row', alignItems: 'baseline', gap: 6, flexWrap: 'wrap' }}
+              >
+                <Text
+                  style={{
+                    fontFamily: 'monospace',
+                    fontSize: fontSizes.small,
+                    lineHeight: 18,
+                    color: C.text,
+                  }}
+                >
+                  {item().name}
+                </Text>
+                <Text style={{ ...captionTextStyle, color: C.muted }}>{item().reference}</Text>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function RecommendationCard(props: { recommendations(): TurnRecommendations }) {
+  const open = signal(false);
+  const title = () => recommendationSummary(props.recommendations());
+  const toggle = () => {
+    animateDisclosure();
+    open.set(!open());
+  };
+  return (
+    <View style={{ width: '100%', minWidth: 0, gap: 8, marginBottom: open() ? 6 : 0 }}>
+      <Disclosure
+        label={title()}
+        icon="cpu"
+        open={open()}
+        foldable
+        terminalInset={controlStyle().paddingHorizontal}
+        onPress={toggle}
+      >
+        <View
+          style={{ flexDirection: 'row', alignItems: 'center', gap: 6, minWidth: 0, flexShrink: 1 }}
+        >
+          <Text
+            style={[
+              {
+                ...captionTextStyle,
+                minWidth: 0,
+                flexShrink: 1,
+                color: open() ? C.text : C.secondary,
+              },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
+            ]}
+          >
+            {title()}
+          </Text>
+          <If when={platform.idiom !== 'terminal'}>
+            <DisclosureChevron open={open()} size={12} color={C.muted} />
+          </If>
+        </View>
+      </Disclosure>
+      <If when={open()}>
+        <RecommendationDetails recommendations={props.recommendations} />
+      </If>
+    </View>
+  );
+}
+
 export function TurnPanel(props: TurnPanelProps) {
   const desktop = platform.idiom !== 'terminal';
   // The group's latest thought, for as long as the group is at work and its
@@ -803,6 +944,20 @@ export function TurnPanel(props: TurnPanelProps) {
               : {}
           }
         >
+          <If when={props.group().recommendations}>
+            <If
+              when={
+                props.group().rowIds.length > 0 ||
+                props.group().workRowId !== undefined ||
+                (desktop && props.liveTools().length > 0)
+              }
+              else={
+                <RecommendationDetails recommendations={() => props.group().recommendations!} />
+              }
+            >
+              <RecommendationCard recommendations={() => props.group().recommendations!} />
+            </If>
+          </If>
           <If when={props.group().rowIds.length > 0}>
             <ActivityLog {...props} />
           </If>
@@ -882,7 +1037,9 @@ function GroupHeader(props: TurnPanelProps) {
   const counts = () =>
     (desktop ? activityVerbs(props.group(), props.row, plugins) : '') ||
     activityCounts([props.group()], props.row) ||
-    tr('Process');
+    (props.group().recommendations
+      ? recommendationSummary(props.group().recommendations!)
+      : tr('Process'));
   const desiredTitle = computed(() => {
     if (!active()) return counts();
     const activity = props.activity();
@@ -916,6 +1073,7 @@ function GroupHeader(props: TurnPanelProps) {
   const foldable = () =>
     props.group().rowIds.length > 0 ||
     props.group().workRowId !== undefined ||
+    props.group().recommendations !== undefined ||
     (desktop && props.liveTools().length > 0);
   const choose = (action: { sessionId: string; key: string; open: boolean }) => {
     if (action.sessionId !== props.sessionId || action.key !== props.group().key || !foldable())
@@ -937,7 +1095,15 @@ function GroupHeader(props: TurnPanelProps) {
   // down every row would be read as a pattern, not as what each group did.
   const icon = () => {
     const presentation = groupLatestToolPresentation(props.group(), props.row);
-    return presentation === undefined ? undefined : activityIcon(presentation, plugins);
+    if (presentation !== undefined) return activityIcon(presentation, plugins);
+    if (
+      props.group().recommendations !== undefined &&
+      props.group().rowIds.length === 0 &&
+      props.group().workRowId === undefined
+    ) {
+      return 'cpu';
+    }
+    return undefined;
   };
   if (desktop)
     return (

@@ -20782,6 +20782,18 @@ export const contracts: {
                       $ref: '#/$defs/HistoryQuote',
                     },
                   },
+                  recommendations: {
+                    description:
+                      'Turn-level Decision Model tool/skill recommendations, present only on the first user fragment.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HistoryTurnRecommendations',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   finalOutput: {
                     description:
                       "Part of the successfully completed native Turn's final output at `through`.\nIncludes body text and source citations; never a Thinking field.",
@@ -21089,6 +21101,37 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['text'],
+              },
+              HistoryTurnRecommendations: {
+                type: 'object',
+                properties: {
+                  tools: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/HistoryRecommendedSkill',
+                    },
+                  },
+                },
+                additionalProperties: false,
+              },
+              HistoryRecommendedSkill: {
+                type: 'object',
+                properties: {
+                  reference: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['reference', 'name'],
               },
               QuickReplyInfo: {
                 description:
@@ -31594,6 +31637,18 @@ export const contracts: {
                       $ref: '#/$defs/HistoryQuote',
                     },
                   },
+                  recommendations: {
+                    description:
+                      'Turn-level Decision Model tool/skill recommendations, present only on the first user fragment.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HistoryTurnRecommendations',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   finalOutput: {
                     description:
                       "Part of the successfully completed native Turn's final output at `through`.\nIncludes body text and source citations; never a Thinking field.",
@@ -31901,6 +31956,37 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['text'],
+              },
+              HistoryTurnRecommendations: {
+                type: 'object',
+                properties: {
+                  tools: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/HistoryRecommendedSkill',
+                    },
+                  },
+                },
+                additionalProperties: false,
+              },
+              HistoryRecommendedSkill: {
+                type: 'object',
+                properties: {
+                  reference: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['reference', 'name'],
               },
               QuickReplyInfo: {
                 description:
