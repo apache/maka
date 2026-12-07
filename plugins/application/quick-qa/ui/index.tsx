@@ -63,6 +63,17 @@ function QuickQaTool(props: {
   });
 
   let creating = false;
+  const openHistorySession = async (id: string) => {
+    if (creating) return;
+    creating = true;
+    try {
+      await input.openSession(id, { target: 'launcher' });
+    } catch (reason) {
+      input.report(reason);
+    } finally {
+      creating = false;
+    }
+  };
   const askQuestion = async (text: string) => {
     if (creating || !text) return;
     creating = true;
@@ -123,7 +134,7 @@ function QuickQaTool(props: {
             match,
             run: () => {
               if (!item.local) {
-                void input.openSession(item.id, { target: 'launcher' }).catch(input.report);
+                void openHistorySession(item.id);
                 return;
               }
               if (store.question.running() && store.question.thread()?.id !== item.id) return;

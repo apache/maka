@@ -79,6 +79,7 @@ export interface QuickHistoryItem {
 export function createQuickQuestion(
   openBot: () => Promise<string>,
   beginSample?: (input: unknown) => Promise<UiMutation>,
+  isPromoted?: (threadId: string) => boolean,
 ) {
   const thread = signal<QuickThread | null>(null);
   const running = signal(false);
@@ -102,6 +103,10 @@ export function createQuickQuestion(
   const ask = async (text: string, existing: QuickThread | null) => {
     const question = text.trim();
     if (!question || running()) return;
+    if (existing && isPromoted?.(existing.id)) {
+      error.set(tr('Continue in the main window to keep chatting.'));
+      return;
+    }
     const previous = existing?.turns ?? [];
     if (previous.length >= 32) {
       error.set(tr('Continue in the main window to keep chatting.'));
@@ -210,7 +215,12 @@ export function createQuickQaStore(agent: UiService) {
     if (result.kind !== 'opened') throw Error(result.reason);
     return result.sessionId;
   };
-  const question = createQuickQuestion(openBot, (input) => agent.beginMutation('sample', input));
+  let promoted: { threadId: string; sessionId: string } | null = null;
+  const question = createQuickQuestion(
+    openBot,
+    (input) => agent.beginMutation('sample', input),
+    (threadId) => promoted?.threadId === threadId,
+  );
   const promoting = signal(false);
   const library = signal<QuickHistoryItem[]>([]);
   const libraryStatus = signal('');
@@ -269,8 +279,13 @@ export function createQuickQaStore(agent: UiService) {
     promoting.set(true);
     question.error.set('');
     try {
-      const existing = (await formalQuestions()).find((s) => s.labels.includes('quick:' + item.id));
-      let id = existing?.id;
+      let id = promoted?.threadId === item.id ? promoted.sessionId : undefined;
+      if (!id) {
+        const existing = (await formalQuestions()).find((s) =>
+          s.labels.includes('quick:' + item.id),
+        );
+        id = existing?.id;
+      }
       if (!id) {
         const sessionId = await openBot();
         const bot = (await agent.query('observe', { sessionId })) as Output<'agent', 'observe'>;
@@ -290,8 +305,14 @@ export function createQuickQaStore(agent: UiService) {
         if (result.kind !== 'imported') throw Error(result.kind);
         id = result.session.id;
       }
+      promoted = { threadId: item.id, sessionId: id };
       await question.remove(item.id);
-      await openMainSession(id);
+      const opened = await openMainSession(id);
+      if (!opened) {
+        question.error.set(tr('Could not open the conversation.'));
+        return;
+      }
+      promoted = null;
     } catch (reason) {
       question.error.set(String(reason));
     } finally {

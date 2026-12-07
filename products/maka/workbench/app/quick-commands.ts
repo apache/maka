@@ -37,6 +37,9 @@ const isChoice = (value: unknown): value is CommandChoice => {
   );
 };
 
+const LEGACY_QUICK_QA_HISTORY_KEY = 'conversations-ui/quickConversations/history';
+const CURRENT_QUICK_QA_HISTORY_KEY = 'quick-qa-ui/tool/history';
+
 /** Stored choices; damaged data is an error, not an empty set that would drop them on save. */
 export function parseChoices(stored: string | null): CommandChoices {
   if (stored === null) return {};
@@ -46,6 +49,21 @@ export function parseChoices(stored: string | null): CommandChoices {
   for (const choice of Object.values(value))
     if (!isChoice(choice)) throw new Error('The quick tool shortcuts are damaged.');
   return value as CommandChoices;
+}
+
+export function migrateChoices(choices: CommandChoices): {
+  value: CommandChoices;
+  migrated: boolean;
+} {
+  if (!Object.hasOwn(choices, LEGACY_QUICK_QA_HISTORY_KEY)) {
+    return { value: choices, migrated: false };
+  }
+  const { [LEGACY_QUICK_QA_HISTORY_KEY]: legacy, ...rest } = choices;
+  const value =
+    legacy !== undefined && !Object.hasOwn(rest, CURRENT_QUICK_QA_HISTORY_KEY)
+      ? { ...rest, [CURRENT_QUICK_QA_HISTORY_KEY]: legacy }
+      : rest;
+  return { value, migrated: true };
 }
 
 /** `choices` with `key`'s choice changed; an emptied choice is dropped. */

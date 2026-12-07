@@ -109,6 +109,7 @@ import {
   selectedRowIndex,
   type RowSelection,
   isFrequent,
+  migrateUsage,
   parseUsage,
   ranked,
   recommended,
@@ -183,21 +184,29 @@ function createUsageStore(): UsageStore {
   const failure = signal<ReturnType<typeof errorText> | null>(null);
   const report = (reason: unknown) =>
     failure.set(errorText(reason, 'Could not load or save launcher history.'));
+  let saving: Promise<void> = Promise.resolve();
+  let recorded = false;
   Storage.getItem(USAGE_KEY)
     .then((stored) => {
-      const parsed = parseUsage(stored);
+      const { value, migrated } = migrateUsage(parseUsage(stored));
       batch(() => {
-        usage.set(parsed);
+        if (!recorded) usage.set(value);
         loaded.set(true);
       });
+      if (migrated && !recorded) {
+        const serialized = JSON.stringify(value);
+        saving = saving
+          .then(() => Storage.setItem(USAGE_KEY, serialized))
+          .then(() => failure.set(null), report);
+      }
     })
     .catch(report);
-  let saving: Promise<void> = Promise.resolve();
   return {
     current: usage,
     loaded,
     failure,
     record(key) {
+      recorded = true;
       const next = recordUse(usage(), key, Date.now());
       usage.set(next);
       const value = JSON.stringify(next);
