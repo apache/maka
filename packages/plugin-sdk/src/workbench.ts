@@ -295,7 +295,9 @@ export type UiDesktopLeaseRevokeReason =
   | 'ownerDisposed'
   | 'superseded'
   | 'connectionClosed'
-  | 'shellShutdown';
+  | 'shellShutdown'
+  | 'permissionRevoked'
+  | 'unavailable';
 
 export interface UiDesktopLeaseRequest {
   readonly capability: UiDesktopCapability;

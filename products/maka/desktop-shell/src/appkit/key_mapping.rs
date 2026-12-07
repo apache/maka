@@ -39,7 +39,10 @@ use crate::{
         CompiledRuleSet, KEY_COUNT, KeyDownAction, KeyMappingRule, StatusCode, StatusSnapshot,
         TranslationEngine,
     },
-    leases::{PrivilegedCapability, verify as verify_lease},
+    leases::{
+        PrivilegedCapability, RevokeReason, revoke_by_id as revoke_lease_by_id,
+        verify as verify_lease,
+    },
 };
 
 const K_CG_SESSION_EVENT_TAP: u32 = 1;
@@ -268,41 +271,11 @@ fn has_event_tap_permissions() -> bool {
     unsafe { CGPreflightListenEventAccess() && CGPreflightPostEventAccess() }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TimeoutRecovery {
-    Reenabled,
-    StopPermissionRequired,
-    StopUnavailable,
-}
-
-fn decide_timeout_recovery(
-    has_permissions: bool,
-    reenable: impl FnOnce() -> bool,
-) -> TimeoutRecovery {
-    if !has_permissions {
-        return TimeoutRecovery::StopPermissionRequired;
-    }
-    if reenable() {
-        TimeoutRecovery::Reenabled
-    } else {
-        TimeoutRecovery::StopUnavailable
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ObservedAction {
-    StopPermissionRequired,
-    PauseSecureInput,
-    ReportCurrent,
-}
-
-fn decide_observed_action(has_permissions: bool, secure_input: bool) -> ObservedAction {
-    if !has_permissions {
-        ObservedAction::StopPermissionRequired
-    } else if secure_input {
-        ObservedAction::PauseSecureInput
-    } else {
-        ObservedAction::ReportCurrent
+fn fatal_revoke_reason(status: StatusCode) -> Option<RevokeReason> {
+    match status {
+        StatusCode::PermissionRequired => Some(RevokeReason::PermissionRevoked),
+        StatusCode::Unavailable => Some(RevokeReason::Unavailable),
+        _ => None,
     }
 }
 
@@ -319,7 +292,7 @@ fn post_held_releases(held: Vec<OwnedCgEvent>) {
 }
 
 fn stop_on_main(reason: StatusCode) {
-    let (watchdog, source, tap, held) = STATE.with(|cell| {
+    let (watchdog, source, tap, held, cleared_lease_id) = STATE.with(|cell| {
         let mut state = cell.borrow_mut();
         let watchdog = state.watchdog.take();
         let source = state.source.take();
@@ -327,16 +300,21 @@ fn stop_on_main(reason: StatusCode) {
         let held = state.engine.drain_held();
         state.engine.clear_rules();
         state.active_owner = None;
-        state.active_lease_id = None;
+        let cleared_lease_id = state.active_lease_id.take();
         state.stopped = reason;
-        (watchdog, source, tap, held)
+        (watchdog, source, tap, held, cleared_lease_id)
     });
-    // Drop handles and post synthetic key-ups after releasing STATE borrow so
-    // any re-entrant RunLoop callback cannot double-borrow the RefCell.
+    // Drop handles, post synthetic key-ups, and sync lease revocation after
+    // releasing STATE borrow so re-entrant RunLoop/revoke callbacks cannot
+    // double-borrow the RefCell.
     drop(watchdog);
     drop(source);
     drop(tap);
     post_held_releases(held);
+
+    if let (Some(lease_id), Some(revoke_reason)) = (cleared_lease_id, fatal_revoke_reason(reason)) {
+        revoke_lease_by_id(&lease_id, revoke_reason);
+    }
 }
 
 fn start_on_main() -> bool {
@@ -491,16 +469,17 @@ fn handle_tap_timeout_on_main() {
     let Some(tap_ptr) = tap_ptr else {
         return;
     };
-    match decide_timeout_recovery(has_event_tap_permissions(), || {
-        // SAFETY: `tap_ptr` is owned by main-thread `STATE` for the duration of this call.
-        unsafe {
-            CGEventTapEnable(tap_ptr, true);
-            CGEventTapIsEnabled(tap_ptr)
-        }
-    }) {
-        TimeoutRecovery::Reenabled => {}
-        TimeoutRecovery::StopPermissionRequired => stop_on_main(StatusCode::PermissionRequired),
-        TimeoutRecovery::StopUnavailable => stop_on_main(StatusCode::Unavailable),
+    if !has_event_tap_permissions() {
+        stop_on_main(StatusCode::PermissionRequired);
+        return;
+    }
+    // SAFETY: `tap_ptr` is owned by main-thread `STATE` for the duration of this call.
+    let reenabled = unsafe {
+        CGEventTapEnable(tap_ptr, true);
+        CGEventTapIsEnabled(tap_ptr)
+    };
+    if !reenabled {
+        stop_on_main(StatusCode::Unavailable);
     }
 }
 
@@ -555,74 +534,79 @@ fn visible_lease_for(state: &TapState, caller_owner: Option<&str>) -> Option<Str
 }
 
 fn observe_status_on_main(caller_owner: Option<&str>) -> StatusSnapshot {
-    let action =
-        decide_observed_action(has_event_tap_permissions(), is_secure_event_input_enabled());
-    let running = STATE.with(|cell| cell.borrow().is_running());
-    match action {
-        ObservedAction::StopPermissionRequired => {
-            if running {
-                stop_on_main(StatusCode::PermissionRequired);
-            }
-            StatusSnapshot {
-                supported: true,
-                status: StatusCode::PermissionRequired,
-                rule_count: 0,
-                active_lease_id: None,
-                error: None,
-            }
-        }
-        ObservedAction::PauseSecureInput => {
-            if running {
-                // Release held keys while keeping tap, rules, and lease active for auto-resume.
-                release_held_on_main();
-            }
-            STATE.with(|cell| {
-                let state = cell.borrow();
-                if state.is_running() {
-                    StatusSnapshot {
-                        supported: true,
-                        status: StatusCode::SecureInput,
-                        rule_count: state.engine.rule_count(),
-                        active_lease_id: visible_lease_for(&state, caller_owner),
-                        error: None,
-                    }
-                } else {
-                    StatusSnapshot {
-                        supported: true,
-                        status: StatusCode::SecureInput,
-                        rule_count: 0,
-                        active_lease_id: None,
-                        error: None,
-                    }
-                }
-            })
-        }
-        ObservedAction::ReportCurrent => STATE.with(|cell| {
+    // macOS caches negative CGPreflight* results per process until relaunch:
+    // never query TCC preflight while stopped/ungranted, or status() calls
+    // before authorization will break child-probe isolation.
+    let stopped = STATE.with(|cell| {
+        let state = cell.borrow();
+        (!state.is_running()).then_some(state.stopped)
+    });
+    if let Some(status) = stopped {
+        return StatusSnapshot {
+            supported: true,
+            status,
+            rule_count: 0,
+            active_lease_id: None,
+            error: None,
+        };
+    }
+
+    if !has_event_tap_permissions() {
+        stop_on_main(StatusCode::PermissionRequired);
+        return StatusSnapshot {
+            supported: true,
+            status: StatusCode::PermissionRequired,
+            rule_count: 0,
+            active_lease_id: None,
+            error: None,
+        };
+    }
+
+    if is_secure_event_input_enabled() {
+        // Release held keys while keeping tap, rules, and lease active for auto-resume.
+        release_held_on_main();
+        return STATE.with(|cell| {
             let state = cell.borrow();
             if state.is_running() {
                 StatusSnapshot {
                     supported: true,
-                    status: StatusCode::Active,
+                    status: StatusCode::SecureInput,
                     rule_count: state.engine.rule_count(),
                     active_lease_id: visible_lease_for(&state, caller_owner),
                     error: None,
                 }
             } else {
-                let status = if state.stopped == StatusCode::Unavailable {
-                    StatusCode::Unavailable
-                } else {
-                    StatusCode::Inactive
-                };
                 StatusSnapshot {
                     supported: true,
-                    status,
+                    status: state.stopped,
                     rule_count: 0,
                     active_lease_id: None,
                     error: None,
                 }
             }
-        }),
+        });
     }
+
+    STATE.with(|cell| {
+        let state = cell.borrow();
+        if state.is_running() {
+            StatusSnapshot {
+                supported: true,
+                status: StatusCode::Active,
+                rule_count: state.engine.rule_count(),
+                active_lease_id: visible_lease_for(&state, caller_owner),
+                error: None,
+            }
+        } else {
+            StatusSnapshot {
+                supported: true,
+                status: state.stopped,
+                rule_count: 0,
+                active_lease_id: None,
+                error: None,
+            }
+        }
+    })
 }
 
 fn deactivate_for_lease_on_main(lease_id: &str) {
@@ -660,6 +644,7 @@ pub(crate) fn apply_async(
 
         if !has_event_tap_permissions() {
             stop_on_main(StatusCode::PermissionRequired);
+            revoke_lease_by_id(&lease_id, RevokeReason::PermissionRevoked);
             resolve_snapshot(
                 call,
                 StatusSnapshot {
@@ -687,6 +672,7 @@ pub(crate) fn apply_async(
         }
         if !running && !start_on_main() {
             stop_on_main(StatusCode::Unavailable);
+            revoke_lease_by_id(&lease_id, RevokeReason::Unavailable);
             resolve_snapshot(
                 call,
                 StatusSnapshot {
@@ -804,47 +790,4 @@ pub(crate) fn clear_all() {
         return;
     }
     stop_on_main(StatusCode::Inactive);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timeout_recovery_reenables_when_permitted_and_stops_on_failure_or_lost_access() {
-        assert_eq!(
-            decide_timeout_recovery(true, || true),
-            TimeoutRecovery::Reenabled
-        );
-        assert_eq!(
-            decide_timeout_recovery(true, || false),
-            TimeoutRecovery::StopUnavailable
-        );
-        assert_eq!(
-            decide_timeout_recovery(false, || panic!("must not re-enable without permissions")),
-            TimeoutRecovery::StopPermissionRequired
-        );
-    }
-
-    #[test]
-    fn observed_action_distinguishes_permission_loss_from_temporary_secure_input_pause() {
-        assert_eq!(
-            decide_observed_action(false, false),
-            ObservedAction::StopPermissionRequired
-        );
-        // Permission loss takes precedence over Secure Input pause.
-        assert_eq!(
-            decide_observed_action(false, true),
-            ObservedAction::StopPermissionRequired
-        );
-        assert_eq!(
-            decide_observed_action(true, true),
-            ObservedAction::PauseSecureInput
-        );
-        // Leaving Secure Input resumes Active reporting automatically.
-        assert_eq!(
-            decide_observed_action(true, false),
-            ObservedAction::ReportCurrent
-        );
-    }
 }

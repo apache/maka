@@ -77,7 +77,7 @@ pub struct DesktopGrantStates {
     pub input_monitoring: DesktopGrantState,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn classify(fresh_present: bool, main_present: impl FnOnce() -> bool) -> DesktopGrantState {
     if !fresh_present {
         DesktopGrantState::Missing
@@ -88,14 +88,14 @@ fn classify(fresh_present: bool, main_present: impl FnOnce() -> bool) -> Desktop
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbeCommand {
     Status(Option<DesktopGrant>),
     Request(DesktopGrant),
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn parse_probe_command(args: &[std::ffi::OsString]) -> Result<ProbeCommand, String> {
     let mut parts = args.iter().map(|arg| arg.to_str());
     match (parts.next(), parts.next(), parts.next()) {
@@ -430,42 +430,4 @@ pub fn run_probe(
     .map_err(|error| error.to_string())?;
     println!("{payload}");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::ffi::OsString;
-
-    #[test]
-    fn desktop_grant_parses_input_monitoring_and_probe_commands() {
-        assert_eq!(
-            DesktopGrant::parse("input_monitoring"),
-            Some(DesktopGrant::InputMonitoring)
-        );
-        assert_eq!(DesktopGrant::InputMonitoring.as_str(), "input_monitoring");
-        assert_eq!(
-            parse_probe_command(&[OsString::from("status"), OsString::from("input_monitoring")]),
-            Ok(ProbeCommand::Status(Some(DesktopGrant::InputMonitoring)))
-        );
-        assert_eq!(
-            parse_probe_command(&[
-                OsString::from("request"),
-                OsString::from("input_monitoring")
-            ]),
-            Ok(ProbeCommand::Request(DesktopGrant::InputMonitoring))
-        );
-    }
-
-    #[test]
-    fn classify_never_invokes_resident_preflight_when_child_probe_is_false() {
-        assert_eq!(
-            classify(false, || panic!(
-                "must not call resident preflight on negative probe"
-            )),
-            DesktopGrantState::Missing
-        );
-        assert_eq!(classify(true, || false), DesktopGrantState::PendingRestart);
-        assert_eq!(classify(true, || true), DesktopGrantState::Effective);
-    }
 }

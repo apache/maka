@@ -71,6 +71,8 @@ pub(crate) enum RevokeReason {
     Superseded,
     ConnectionClosed,
     ShellShutdown,
+    PermissionRevoked,
+    Unavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -313,6 +315,28 @@ impl LeaseRegistry {
         Ok((removed, reason, hooks))
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    fn revoke_by_id(&mut self, lease_id: &str) -> (Vec<LeaseSnapshot>, Vec<RevokeHook>) {
+        let capabilities: Vec<PrivilegedCapability> = self
+            .active
+            .iter()
+            .filter(|(_, record)| record.snapshot.lease_id == lease_id)
+            .map(|(&cap, _)| cap)
+            .collect();
+        let mut removed = Vec::with_capacity(capabilities.len());
+        for cap in capabilities {
+            if let Some(record) = self.active.remove(&cap) {
+                removed.push(record.snapshot);
+            }
+        }
+        let hooks = if removed.is_empty() {
+            Vec::new()
+        } else {
+            self.hooks()
+        };
+        (removed, hooks)
+    }
+
     fn revoke_owner(&mut self, owner: &str) -> (Vec<LeaseSnapshot>, Vec<RevokeHook>) {
         let capabilities: Vec<PrivilegedCapability> = self
             .active
@@ -457,6 +481,16 @@ fn now_ms() -> u64 {
 pub(crate) fn verify(lease_id: &str, owner: &str, capability: PrivilegedCapability) -> bool {
     let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
     guard.verify(lease_id, owner, capability)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn revoke_by_id(lease_id: &str, reason: RevokeReason) -> bool {
+    let (removed, hooks) = {
+        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        guard.revoke_by_id(lease_id)
+    };
+    dispatch_revoked(&removed, reason, &hooks);
+    !removed.is_empty()
 }
 
 pub(crate) fn on_revoke(
@@ -914,6 +948,27 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|(id, r)| id == &lease.lease_id && *r == RevokeReason::ShellShutdown)
+        );
+
+        let fatal = grant_for_test("ui-fatal", PrivilegedCapability::KeyMapping);
+        assert!(revoke_by_id(
+            &fatal.lease_id,
+            RevokeReason::PermissionRevoked
+        ));
+        assert!(!verify(
+            &fatal.lease_id,
+            "ui-fatal",
+            PrivilegedCapability::KeyMapping
+        ));
+        // Second revocation is an idempotent no-op and must not re-fire hooks.
+        let count_after_first = seen.lock().unwrap().len();
+        assert!(!revoke_by_id(&fatal.lease_id, RevokeReason::Unavailable));
+        assert_eq!(seen.lock().unwrap().len(), count_after_first);
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(id, r)| id == &fatal.lease_id && *r == RevokeReason::PermissionRevoked)
         );
     }
 }

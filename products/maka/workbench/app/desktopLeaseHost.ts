@@ -51,7 +51,16 @@ export const CAPABILITY_REQUIRED_GRANTS: Record<
   menuBarItems: ['accessibility'],
 };
 
+const MAX_SUMMARY_BYTES = 256;
 const MAX_DETAILS_COUNT = 8;
+const MAX_DETAIL_BYTES = 160;
+const MAX_SCOPE_DIGEST_BYTES = 128;
+
+const utf8Encoder = new TextEncoder();
+
+function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).length;
+}
 
 export interface ActiveDesktopLease {
   readonly leaseId: string;
@@ -420,10 +429,13 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
         return Promise.resolve({ status: 'denied', reason: 'undeclared' });
       }
 
-      if (typeof input.summary !== 'string' || !input.summary.trim()) {
+      if (typeof input.summary !== 'string') {
         return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
       }
       const summary = input.summary.trim();
+      if (!summary || utf8ByteLength(summary) > MAX_SUMMARY_BYTES) {
+        return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
+      }
 
       const details: string[] = [];
       if (input.details !== undefined) {
@@ -431,10 +443,14 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
           return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
         }
         for (const item of input.details) {
-          if (typeof item !== 'string' || !item.trim()) {
+          if (typeof item !== 'string') {
             return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
           }
-          details.push(item.trim());
+          const detail = item.trim();
+          if (!detail || utf8ByteLength(detail) > MAX_DETAIL_BYTES) {
+            return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
+          }
+          details.push(detail);
         }
       }
 
@@ -449,6 +465,9 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
         typeof input.scopeDigest === 'string' && input.scopeDigest.length > 0
           ? input.scopeDigest
           : null;
+      if (scopeDigest !== null && utf8ByteLength(scopeDigest) > MAX_SCOPE_DIGEST_BYTES) {
+        return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
+      }
 
       if (
         state.pendingEntry !== null ||
