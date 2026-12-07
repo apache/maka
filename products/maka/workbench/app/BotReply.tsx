@@ -17,16 +17,14 @@
  * under the License.
  */
 
-import { cleanup, computed, platform, signal, Text, View } from 'nsh';
+import { cleanup, computed, Text, View } from 'nsh';
 import { ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
 import { ThemeCard } from './ThemeCard';
-import { ShimmerText } from './Loading';
-import { workerLabel, workerStatus, shownWorkers } from './botWorkerStatus';
-import { botPartPrefix, type ActiveWorker } from './botTranscriptCore';
+import { botPartPrefix } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
 import { tr } from './locale';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
@@ -45,7 +43,6 @@ import {
   floatingStyle,
   menuRowHoverStyle,
   menuRowStyle,
-  quietFocusStyle,
   stateLayer,
 } from './ui';
 
@@ -314,105 +311,6 @@ export function BotReply(props: {
           >
             {recordLabel()}
           </Text>
-        </Button>
-      </If>
-    </View>
-  );
-}
-
-/** Shown at the end of the Bot's Chat for a conversation it created that is running or waits. */
-export function BotWaiting(props: {
-  workers: () => readonly ActiveWorker[];
-  open?(id: string): void;
-}) {
-  const expanded = signal(false);
-  const toggleLabel = () =>
-    expanded()
-      ? tr('Collapse tasks')
-      : tr('Show {count} more tasks', { count: props.workers().length - 2 });
-  return (
-    <View style={{ width: '100%', paddingVertical: 8, gap: 8 }}>
-      <Each of={shownWorkers(props.workers(), expanded())} key={(worker) => worker.id}>
-        {(worker) => {
-          const status = () => workerStatus(worker(), tr);
-          const hasTitle = () => !!worker().title.trim() && worker().title.trim() !== status();
-          const marker = () => {
-            switch (worker().activity) {
-              case 'completed':
-                return { name: 'check', color: C.success } as const;
-              case 'cancelled':
-                return { name: 'stop', color: C.muted } as const;
-              case 'blocked':
-                return { name: 'lock', color: C.danger } as const;
-              case 'failed':
-                return { name: 'close', color: C.danger } as const;
-              case 'retrying':
-              case 'awaitingAccess':
-              case 'waiting':
-                return { name: 'pause', color: C.warning } as const;
-              default:
-                return { name: 'activity', color: C.accentText } as const;
-            }
-          };
-          return (
-            <Button
-              disabled={!props.open}
-              accessibilityLabel={workerLabel(worker(), tr)}
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 5,
-                width: '100%',
-                minWidth: 0,
-                maxWidth: '100%',
-              }}
-              onPress={() => props.open?.(worker().id)}
-            >
-              <View
-                style={{ top: platform.os === 'macos' && platform.idiom === 'desktop' ? 1 : 0 }}
-              >
-                <Icon name={marker().name} size={14} color={marker().color} />
-              </View>
-              <If when={hasTitle()}>
-                <Text
-                  style={[
-                    { ...captionTextStyle, color: C.muted, minWidth: 0, flexShrink: 1 },
-                    { numberOfLines: 1, textOverflow: 'ellipsis' },
-                  ]}
-                >
-                  {worker().title.trim()}
-                </Text>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
-              </If>
-              <View style={{ maxWidth: hasTitle() ? '63%' : '90%', minWidth: 0, flexShrink: 0 }}>
-                <If
-                  when={worker().activity === 'working'}
-                  else={
-                    <Text
-                      style={[
-                        { ...captionTextStyle, color: C.text, flexShrink: 1, minWidth: 0 },
-                        { numberOfLines: 1, textOverflow: 'ellipsis' },
-                      ]}
-                    >
-                      {status()}
-                    </Text>
-                  }
-                >
-                  <ShimmerText text={status()} style={captionTextStyle} />
-                </If>
-              </View>
-            </Button>
-          );
-        }}
-      </Each>
-      <If when={props.workers().length > 2}>
-        <Button
-          accessibilityLabel={toggleLabel()}
-          style={{ alignSelf: 'flex-start' }}
-          focusStyle={quietFocusStyle()}
-          onPress={() => expanded.set(!expanded())}
-        >
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>{toggleLabel()}</Text>
         </Button>
       </If>
     </View>

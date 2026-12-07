@@ -101,6 +101,7 @@ import {
   type ComposerSession,
   type ComposerCompletionSource,
   type ComposerFocusHandle,
+  type ComposerDropBounds,
   type ComposerShelfStatus,
   type ComposerViewInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
@@ -205,6 +206,15 @@ import {
   type WorkspaceBrowserProps,
 } from '../../../../products/maka/workbench/app/WorkspaceBrowser';
 import { createBotWorkers } from '../../../../products/maka/workbench/app/botWorkers';
+import {
+  activeWorkers,
+  type ActiveWorker,
+} from '../../../../products/maka/workbench/app/botTranscriptCore';
+import { BotWorkerPills } from '../../../../products/maka/workbench/app/BotWorkerPills';
+import {
+  insertWorkerReferenceDraft,
+  type WorkerPillDragState,
+} from '../../../../products/maka/workbench/app/botWorkerStatus';
 import { createScopedCatalog } from '../../../../products/maka/workbench/app/scopedCatalog';
 import { appUpdater } from '../../../../products/maka/workbench/app/appUpdater';
 import {
@@ -1738,8 +1748,39 @@ export function createConversationUi(
   const botWorkers = createBotWorkers(
     host,
     () => botSession() ?? null,
-    () => platform.idiom !== 'terminal',
+    () => platform.idiom !== 'terminal' || selected() === botSession(),
   );
+  const activeBotWorkers = computed(() => {
+    const botId = botSession();
+    if (!botId || selected() !== botId) return [];
+    return activeWorkers(
+      botWorkers.sessions(),
+      botId,
+      botWorkers.progress(),
+      botWorkers.receipts(),
+    );
+  });
+  let measureComposerCard: (() => Promise<ComposerDropBounds | null>) | null = null;
+  const workerDrag = signal<WorkerPillDragState | null>(null);
+  effect(() => {
+    selected();
+    workerDrag.set(null);
+  });
+  const openBotWorker = (workerId: string) => {
+    const beside = shell()?.openBeside;
+    if (beside) {
+      beside(workerId);
+      return;
+    }
+    void shell()?.openSession(workerId).catch(report);
+  };
+  const referenceBotWorker = (worker: ActiveWorker) => {
+    const owner = handle();
+    if (!owner?.editable()) return;
+    const { next, inserted } = insertWorkerReferenceDraft(owner.draft(), worker);
+    if (inserted) owner.changeDraft(next);
+    owner.focus();
+  };
   // Memoized boolean keeps the waiting subscription steady when needsYouCount changes (e.g. 1 -> 2).
   const hasWaitingSessions = computed(
     () =>
@@ -3873,6 +3914,29 @@ export function createConversationUi(
                     dropFiles = drop;
                   }}
                   fileDragging={fileDragging}
+                  measureComposerCard={(measure) => {
+                    measureComposerCard = measure;
+                  }}
+                  dropHighlight={() => {
+                    const drag = workerDrag();
+                    if (!drag?.overComposer) return null;
+                    return {
+                      active: true,
+                      label: tr('Drop to reference {label}', { label: drag.shortLabel }),
+                    };
+                  }}
+                  aboveTray={
+                    <BotWorkerPills
+                      workers={activeBotWorkers}
+                      open={openBotWorker}
+                      reference={referenceBotWorker}
+                      canReference={() => Boolean(handle()?.editable())}
+                      measureDropTarget={() =>
+                        measureComposerCard ? measureComposerCard() : Promise.resolve(null)
+                      }
+                      onDragChange={(state) => workerDrag.set(state)}
+                    />
+                  }
                   blocked={reloading}
                   active={() =>
                     !automationsOpen() &&
