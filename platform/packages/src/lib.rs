@@ -247,6 +247,20 @@ mod tests {
             .is_err()
         );
 
+        let mut bad_renderer_presentation = manifest.clone();
+        bad_renderer_presentation["application"]["ui"]["contributions"]["note-read"]["presentation"] =
+            json!("invalid presentation key");
+        assert!(
+            Package::new(BTreeMap::from([
+                (
+                    MANIFEST_FILE.into(),
+                    serde_json::to_vec(&bad_renderer_presentation).unwrap()
+                ),
+                ("ui.js".into(), b"export function activate(){}".to_vec()),
+            ]))
+            .is_err()
+        );
+
         let mut empty_renderer_title = manifest;
         empty_renderer_title["application"]["ui"]["contributions"]["note-read"]["title"] =
             json!({"fallback": ""});

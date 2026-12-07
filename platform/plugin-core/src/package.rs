@@ -238,6 +238,7 @@ impl UiEntry {
                     title,
                     icon,
                 } => {
+                    crate::presentation_key(presentation)?;
                     if let Some(title) = title
                         && title.fallback.is_empty()
                     {

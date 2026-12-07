@@ -101,6 +101,14 @@ function rendererDeclaration(
     : undefined;
 }
 
+export function rendererTitle(
+  key: string | null | undefined,
+  plugins: ToolRendererLookup | null | undefined,
+): string | undefined {
+  const declared = rendererDeclaration(key, plugins)?.title;
+  return declared ? displayText(declared) : undefined;
+}
+
 export function activityTitle(
   tool:
     | {

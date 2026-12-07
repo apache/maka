@@ -537,7 +537,7 @@ export function LiveToolRow(props: { activity(): ToolActivity }) {
   return (
     <Disclosure
       label={toolActivitySummary(props.activity(), phase(), title())}
-      icon={activityIcon(undefined)}
+      icon="activity"
       open={false}
       foldable={false}
       terminalInset={controlStyle().paddingHorizontal}

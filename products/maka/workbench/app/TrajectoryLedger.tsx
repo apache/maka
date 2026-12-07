@@ -73,7 +73,7 @@ export function trajectoryRole(row: Row): string {
   }
 }
 
-export function trajectoryLabel(row: Row, plugins?: ToolRendererLookup | null): string {
+export function trajectoryLabel(row: Row, plugins: ToolRendererLookup | null): string {
   return row.tool?.call ? activityTitle(row.tool.call, plugins) : trajectoryRole(row);
 }
 

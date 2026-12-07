@@ -176,6 +176,7 @@ import {
   TrajectoryTurn,
   trajectoryLabel,
 } from '../../../../products/maka/workbench/app/TrajectoryLedger';
+import { viewRuntimeContext } from '../../../../products/maka/workbench/app/plugins/viewContext';
 import {
   projectTrajectory,
   trajectoryOverlaps,
@@ -279,6 +280,7 @@ import {
 import {
   groupWork,
   TurnPanel,
+  canonicalCallForTool,
   liveActivityTitle,
   TurnSummary,
 } from '../../../../products/maka/workbench/app/TurnPanel';
@@ -523,6 +525,7 @@ const historyFollowThreshold = 24;
 
 export function Conversation(props: ConversationProps) {
   const host = useHost();
+  const plugins = viewRuntimeContext();
   const focused = signal(false);
   const client = props.client;
   const sessionId = client.sessionId;
@@ -1604,7 +1607,7 @@ export function Conversation(props: ConversationProps) {
               const row = currentRow(entry.rowId);
               return (
                 row !== undefined &&
-                (!query || trajectoryRecordMatches(row, query, trajectoryLabel(row))) &&
+                (!query || trajectoryRecordMatches(row, query, trajectoryLabel(row, plugins))) &&
                 (!range ||
                   (row.timestamp !== undefined && trajectoryOverlaps(range, row.timestamp)))
               );
@@ -5675,7 +5678,12 @@ export function Conversation(props: ConversationProps) {
                     if (open && groupLatestIsThought(open, currentRow))
                       return tr('Analyzing the request');
                   }
-                  return liveActivityTitle(live, tool);
+                  return liveActivityTitle(
+                    live,
+                    tool,
+                    tool ? canonicalCallForTool(tool, groups(), currentRow) : undefined,
+                    plugins,
+                  );
                 }}
                 waiting={() =>
                   initial.turnKey === runTurn() && activity().kind === 'waiting_for_user'

@@ -296,6 +296,7 @@ export function buildWebUiCatalog() {
         package: { id: 'maka.notes', revision: 'sha256-web-notes' },
         presentation: {
           displayName: 'Notes',
+          icon: 'note',
           description:
             'Agent-native live documents with rich media, interactive blocks, and workspace Markdown unification.',
         },
@@ -328,9 +329,24 @@ export function buildWebUiCatalog() {
             kind: 'view',
             contract: 'maka.storage.plugin',
           },
-          'note-list': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/list' },
-          'note-read': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/read' },
-          'note-write': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/write' },
+          'note-list': {
+            kind: 'tool_renderer',
+            presentation: 'maka.notes.Notes@1/list',
+            title: text('List notes'),
+            icon: 'note',
+          },
+          'note-read': {
+            kind: 'tool_renderer',
+            presentation: 'maka.notes.Notes@1/read',
+            title: text('Read note'),
+            icon: 'note',
+          },
+          'note-write': {
+            kind: 'tool_renderer',
+            presentation: 'maka.notes.Notes@1/write',
+            title: text('Write note'),
+            icon: 'note',
+          },
         },
       },
       {

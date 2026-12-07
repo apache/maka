@@ -638,12 +638,16 @@ export function createPlugins(application = nativeHost) {
         },
         icon(name, props) {
           const resolved = isIconName(name) ? name : 'app';
-          const color = props?.color;
           return Icon({
             name: resolved,
-            size: props?.size,
-            filled: props?.filled,
+            get size() {
+              return props?.size;
+            },
+            get filled() {
+              return props?.filled;
+            },
             get color() {
+              const color = props?.color;
               return typeof color === 'function' ? color() : (color ?? C.secondary);
             },
           });
