@@ -26,6 +26,7 @@ export type Grant =
   | 'microphone'
   | 'screen_recording'
   | 'accessibility'
+  | 'input_monitoring'
   | 'disk'
   | 'files';
 type Microphone = 'granted' | 'denied' | 'notDetermined' | 'restricted' | 'unknown';
@@ -41,6 +42,7 @@ export type DesktopStatus =
       microphone: Microphone;
       accessibility: DesktopGrantState;
       screen_recording: DesktopGrantState;
+      input_monitoring: DesktopGrantState;
     };
 export type HostStatus = { local: boolean; status: Output<'agent', 'hostPermissions'> };
 export type Subject = 'desktop' | 'host';
@@ -60,6 +62,7 @@ export const names: Record<Grant, MessageKey> = {
   microphone: 'Microphone',
   accessibility: 'Accessibility',
   screen_recording: 'Screen & System Audio Recording',
+  input_monitoring: 'Input Monitoring',
   files: 'Files and folders',
   disk: 'Full disk access',
 };
@@ -246,7 +249,9 @@ export function createPermissionSettings(client: Client) {
       (subject !== 'desktop' ||
         !d?.supported ||
         !d.canRestart ||
-        (grant !== 'accessibility' && grant !== 'screen_recording') ||
+        (grant !== 'accessibility' &&
+          grant !== 'screen_recording' &&
+          grant !== 'input_monitoring') ||
         d[grant] !== 'pendingRestart')
     )
       return;

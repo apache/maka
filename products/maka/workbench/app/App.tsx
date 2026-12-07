@@ -118,6 +118,7 @@ import {
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { InteractionAction } from './InteractionComposer';
+import { DesktopLeaseDialog } from './DesktopLeaseDialog';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
 import { PluginInstances } from './plugins/RuntimeView';
@@ -1899,6 +1900,11 @@ function App(
           }}
         </Each>
       </HostProvider>
+      <DesktopLeaseDialog
+        openSystemPermissions={() => {
+          shell.openSettings(undefined, 'system-permissions');
+        }}
+      />
       <Toaster />
     </View>
   );

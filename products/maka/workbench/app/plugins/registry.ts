@@ -58,6 +58,7 @@ import type {
   UiStatusItemScrollEvent,
   UiStatusItemSpec,
   UiStatusItemUpsertResult,
+  UiDesktopLeases,
   UiSystemMetrics,
   UiSystemMetricsSnapshot,
   UiViewContract,
@@ -69,7 +70,8 @@ import type {
   StageViewProps,
 } from '../../../../../packages/plugin-sdk/src/stage.js';
 import { UiError } from '../text';
-import { currentLocale } from '../locale';
+import { currentLocale, localizedPresentation } from '../locale';
+import { createDesktopLeasesHandle, leaseInstanceIdKey } from '../desktopLeaseHost';
 import { sameValue } from '../../../../../plugins/shared/value';
 import { renderContribution, renderEmbeddedView } from './RuntimeView';
 
@@ -141,6 +143,7 @@ export function createPlugins(application = nativeHost) {
     | ((contribution: UiContributionRef, options?: StageOpenOptions) => void)
     | undefined;
   const statusHandles = new Map<string, { api: UiStatusItems; dispose(): void }>();
+  const leaseHandles = new Map<string, { api: UiDesktopLeases; dispose(): void }>();
   const hasShell = () =>
     Boolean(shell && typeof shell.available === 'function' && shell.available());
   // Owner scoping here is cooperative API-level isolation: UI plugins execute in
@@ -253,6 +256,12 @@ export function createPlugins(application = nativeHost) {
     statusHandles.delete(owner);
     handle.dispose();
   };
+  const disposeDesktopLeases = (owner: string) => {
+    const handle = leaseHandles.get(owner);
+    if (!handle) return;
+    leaseHandles.delete(owner);
+    handle.dispose();
+  };
   const systemMetrics: UiSystemMetrics = {
     snapshot() {
       if (!hasShell()) {
@@ -352,6 +361,7 @@ export function createPlugins(application = nativeHost) {
   const fail = (entry: PluginEntry, reason: unknown) => {
     if (!entry.live) return;
     disposeStatusItems(entry.key);
+    disposeDesktopLeases(entry.key);
     const previous = entry.state();
     entry.state.set({ kind: 'failed', reason });
     if (previous.kind === 'loading' || previous.kind === 'loaded') previous.reject(reason);
@@ -365,6 +375,7 @@ export function createPlugins(application = nativeHost) {
   const retire = (entry: PluginEntry) => {
     entry.live = false;
     disposeStatusItems(entry.key);
+    disposeDesktopLeases(entry.key);
     const state = entry.state();
     if (state.kind === 'loading' || state.kind === 'loaded')
       state.reject(new UiError('Plugin was disabled or replaced.'));
@@ -636,6 +647,24 @@ export function createPlugins(application = nativeHost) {
           return handle.api;
         })(),
         systemMetrics,
+        leases: (() => {
+          let handle = leaseHandles.get(entry.key);
+          if (!handle) {
+            const pluginName =
+              (instance.presentation && localizedPresentation(instance.presentation).displayName) ||
+              instance.path.join(' / ') ||
+              instance.package.id;
+            handle = createDesktopLeasesHandle({
+              owner: entry.key,
+              instanceId: leaseInstanceIdKey(instance.instance),
+              packageId: instance.package.id,
+              pluginName,
+              declaredCapabilities: instance.desktopCapabilities ?? [],
+            });
+            leaseHandles.set(entry.key, handle);
+          }
+          return handle.api;
+        })(),
       },
       restored: restoredInstances.get(instanceKey(identityFor(entry))) ?? null,
       asset: (path) => {
@@ -663,6 +692,7 @@ export function createPlugins(application = nativeHost) {
       return;
     cleanup(() => {
       disposeStatusItems(entry.key);
+      disposeDesktopLeases(entry.key);
       closeBindings(pending.bindings);
       const state = entry.state();
       if (entry.live && state.kind === 'active' && state.module === module)

@@ -38,6 +38,7 @@ mount(() => {
       microphone,
       screen_recording: screenRecording,
       accessibility: 'effective',
+      input_monitoring: 'effective',
     }),
     hostPermissionSettings: async () => ({
       local: false,
