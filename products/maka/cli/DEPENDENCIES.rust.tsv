@@ -1251,6 +1251,9 @@ web-time@1.1.0		X										X
 webpki-root-certs@1.0.11									X										
 webpki-roots@0.26.11									X										
 webpki-roots@1.0.11									X										
+webview2-com-macros@0.8.1												X							
+webview2-com-sys@0.39.1												X							
+webview2-com@0.39.1												X							
 weezl@0.1.12		X										X							
 which@6.0.3												X							
 which@8.0.6												X							
