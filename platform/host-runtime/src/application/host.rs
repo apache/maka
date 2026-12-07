@@ -1149,7 +1149,10 @@ impl Host {
                             biased;
                             () = self.stop.cancelled() => break Ok(AnchorExit::Interrupted),
                             () = session.transport.wait_for_close() => break Ok(AnchorExit::Interrupted),
-                            result = input.read::<SessionControl>() => result?,
+                            result = input.read_opt::<SessionControl>() => match result? {
+                                Some(command) => command,
+                                None => break Ok(AnchorExit::PeerEof),
+                            },
                         };
                         if matches!(command, SessionControl::Close) {
                             break Ok(AnchorExit::PeerClose);
@@ -1172,10 +1175,10 @@ impl Host {
                                 biased;
                                 () = self.stop.cancelled() => break Ok(AnchorExit::Interrupted),
                                 () = session.transport.wait_for_close() => break Ok(AnchorExit::Interrupted),
-                                next = input.read::<SessionControl>() => match next {
-                                    Ok(SessionControl::Close) => break Ok(AnchorExit::PeerClose),
-                                    Ok(_) => break Err("unexpected Host control frame during refresh".into()),
-                                    Err(_) => break Ok(AnchorExit::PeerEof),
+                                next = input.read_opt::<SessionControl>() => match next? {
+                                    Some(SessionControl::Close) => break Ok(AnchorExit::PeerClose),
+                                    Some(_) => break Err("unexpected Host control frame during refresh".into()),
+                                    None => break Ok(AnchorExit::PeerEof),
                                 },
                                 endpoints = Endpoints::start(&application, selections) => endpoints,
                             };

@@ -1106,25 +1106,30 @@ async fn authenticated_peer_half_close_during_refresh_receives_closed_ack() {
         async move { host.serve_peer_streams(ingress_rx, stop).await }
     });
 
-    let open: OpenChannel = Arc::new(move || {
+    let open: OpenChannel = Arc::new({
         let ingress_tx = ingress_tx.clone();
         let peer = peer.clone();
-        Box::pin(async move {
-            let (client_end, host_end) = tokio::io::duplex(64 * 1024);
-            ingress_tx
-                .send(AuthenticatedPeerStream {
-                    peer_id: peer,
-                    stream: Box::new(host_end),
-                })
-                .await
-                .map_err(|_| std::io::Error::other("peer ingress closed"))?;
-            Ok(Box::new(client_end) as Channel)
-        })
+        move || {
+            let ingress_tx = ingress_tx.clone();
+            let peer = peer.clone();
+            Box::pin(async move {
+                let (client_end, host_end) = tokio::io::duplex(64 * 1024);
+                ingress_tx
+                    .send(AuthenticatedPeerStream {
+                        peer_id: peer,
+                        stream: Box::new(host_end),
+                    })
+                    .await
+                    .map_err(|_| std::io::Error::other("peer ingress closed"))?;
+                Ok(Box::new(client_end) as Channel)
+            })
+        }
     });
 
-    let mut peer_client = Client::connect_authenticated_peer(open, Some(harness.host.epoch()))
-        .await
-        .unwrap();
+    let mut peer_client =
+        Client::connect_authenticated_peer(open.clone(), Some(harness.host.epoch()))
+            .await
+            .unwrap();
     assert_eq!(ping(&peer_client).await, "v1");
 
     let closed_wait = closed.notified();
@@ -1149,7 +1154,59 @@ async fn authenticated_peer_half_close_during_refresh_receives_closed_ack() {
     let status = harness.host.status();
     assert!(!status.closing && !status.closed, "Host must stay alive");
 
+    // Also verify the second ordering: Host has already written Refreshed and returned
+    // to its outer control loop when a peer half-closes its anchor write half.
     release_tx.send(Ok(())).unwrap();
+    let mut peer_client_2 = Client::connect_authenticated_peer(open, Some(harness.host.epoch()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), peer_client_2.refresh())
+        .await
+        .expect("refresh after recovery must finish")
+        .expect("refresh after recovery must succeed");
+    assert_eq!(ping(&peer_client_2).await, "v2");
+
+    // Simulate a Phase::Lost half-close while Host sits in its outer control loop.
+    let (mut raw_anchor, host_end) = tokio::io::duplex(64 * 1024);
+    ingress_tx
+        .send(AuthenticatedPeerStream {
+            peer_id: peer,
+            stream: Box::new(host_end),
+        })
+        .await
+        .unwrap();
+    use maka_host_runtime::application::{
+        host::{
+            VERSION,
+            protocol::{Opening, Request, Response},
+        },
+        transport::wire,
+    };
+    use tokio::io::AsyncWriteExt;
+    wire::write(
+        &mut raw_anchor,
+        &Opening {
+            version: VERSION,
+            epoch: Some(harness.host.epoch()),
+            client_instance: None,
+            request: Request::Connect,
+        },
+    )
+    .await
+    .unwrap();
+    let mut raw_reader = wire::Reader::new(raw_anchor);
+    assert!(matches!(
+        raw_reader.read::<Response>().await.unwrap(),
+        Response::Connected(_)
+    ));
+    raw_reader.inner.get_mut().shutdown().await.unwrap();
+    let ack = tokio::time::timeout(Duration::from_secs(5), raw_reader.read::<Response>())
+        .await
+        .expect("outer-loop peer half-close must receive Closed ACK")
+        .expect("outer-loop peer half-close must decode Closed");
+    assert!(matches!(ack, Response::Closed));
+
+    peer_client_2.close().await.unwrap();
     peer_stop.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), peer_server).await;
     harness.host.shutdown().await.unwrap();

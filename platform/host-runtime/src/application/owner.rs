@@ -2646,6 +2646,10 @@ impl Owner {
             if status.phase != Phase::Retiring {
                 continue;
             }
+            if let Ok(Some(reason)) = self.runtime.call_failure(activation) {
+                stalled.insert(id.clone(), reason);
+                continue;
+            }
             if self
                 .runtime
                 .pending_calls(activation)

@@ -156,6 +156,20 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     pub async fn read<T: DeserializeOwned>(&mut self) -> Result<T> {
         self.read_bounded(usize::MAX).await
     }
+    pub async fn read_opt<T: DeserializeOwned>(&mut self) -> Result<Option<T>> {
+        if self.prefix_read == 0 {
+            let n = self
+                .inner
+                .read(&mut self.prefix[..1])
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(None);
+            }
+            self.prefix_read = 1;
+        }
+        self.read().await.map(Some)
+    }
     pub async fn read_bounded<T: DeserializeOwned>(&mut self, limit: usize) -> Result<T> {
         while self.prefix_read < 4 {
             let n = self

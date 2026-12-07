@@ -742,6 +742,16 @@ impl<T> Runtime<T> {
             .count())
     }
 
+    /// First retained call cleanup failure for this activation, if any.
+    /// Unlike recoverable owner resources, settled call failures never clear.
+    pub fn call_failure(&self, activation: &Activation) -> Result<Option<String>, Error> {
+        Ok(self
+            .owner(activation)?
+            .calls
+            .values()
+            .find_map(|work| work.failure.clone()))
+    }
+
     pub fn status(&self, activation: &Activation) -> Result<Status, Error> {
         let live = self.owner(activation)?;
         Ok(Status {
