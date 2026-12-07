@@ -1938,10 +1938,11 @@ fn dependency_cycle_diagnostic_reports_all_cycle_participants_with_packages() {
             .to_string()
             .contains("cyclic capability dependency")
     );
+    // x has an optional incoming edge from a, so it is ranked first ahead of required nodes.
     let paths: Vec<String> = diag.cycle.iter().map(|n| n.path.join("/")).collect();
-    assert_eq!(paths, vec!["a", "b", "x"]);
+    assert_eq!(paths, vec!["x", "a", "b"]);
     assert_eq!(
-        diag.cycle[2].package.as_ref().map(|p| p.id.as_str()),
+        diag.cycle[0].package.as_ref().map(|p| p.id.as_str()),
         Some("thirdparty.x")
     );
 }

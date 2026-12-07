@@ -236,9 +236,12 @@ impl PlanDiagnostic {
         })
     }
 
-    fn cycle(error: Error, mut cycle: Vec<DiagnosticNode>) -> Box<Self> {
-        cycle.sort_by(|a, b| a.path.cmp(&b.path));
-        cycle.dedup_by(|a, b| a.path == b.path);
+    fn cycle(error: Error, cycle: Vec<DiagnosticNode>) -> Box<Self> {
+        let mut seen = BTreeSet::new();
+        let cycle = cycle
+            .into_iter()
+            .filter(|node| seen.insert(node.path.clone()))
+            .collect();
         Box::new(Self {
             error,
             instance: None,
@@ -376,7 +379,7 @@ impl Plan {
                 instance.effective_exports = effective_exports;
                 instances.insert(id.clone(), instance);
             }
-            validate_dependencies(&instances)?;
+            validate_dependencies(&instances, &builder.nodes)?;
             let ui = input
                 .ui
                 .as_ref()
@@ -827,9 +830,16 @@ enum Resolving {
     Export(InstanceId, String),
 }
 
+#[derive(Clone)]
+struct ResolvedBinding {
+    binding: Binding,
+    effective: Arc<crate::contract::Contract>,
+    source: Option<InstanceId>,
+}
+
 #[derive(Clone, Default)]
 struct Resolved {
-    bindings: Vec<(Binding, Arc<crate::contract::Contract>)>,
+    bindings: Vec<ResolvedBinding>,
     disabled: Vec<Provider>,
 }
 
@@ -943,7 +953,7 @@ impl Resolver<'_> {
                         Resolving::Export(_, _) => "cyclic export forwarding",
                     };
                     let pos = active_stack.iter().position(|k| k == &key).unwrap_or(0);
-                    let cycle = active_stack[pos..]
+                    let mut cycle: Vec<_> = active_stack[pos..]
                         .iter()
                         .map(|k| match k {
                             Resolving::Import(inst, _) | Resolving::Export(inst, _) => {
@@ -951,6 +961,7 @@ impl Resolver<'_> {
                             }
                         })
                         .collect();
+                    cycle.sort_by(|a, b| a.path.cmp(&b.path));
                     return Err(PlanDiagnostic::cycle(
                         Error::Composition(message.into()),
                         cycle,
@@ -982,7 +993,7 @@ impl Resolver<'_> {
                     let total = bindings.len() + disabled.len();
                     let unique: BTreeSet<_> = bindings
                         .iter()
-                        .map(|(binding, _)| &binding.provider)
+                        .map(|entry| &entry.binding.provider)
                         .chain(disabled.iter())
                         .collect();
                     if unique.len() != total {
@@ -992,33 +1003,48 @@ impl Resolver<'_> {
                         ));
                     }
                     let import = &pending.imports[name];
-                    for (binding, effective) in &bindings {
-                        if let Err(reason) = import.contract.check_accepts(effective) {
+                    for entry in &bindings {
+                        if let Err(reason) = import.contract.check_accepts(&entry.effective) {
                             let consumer_path = pending.instance.path.join("/");
                             let consumer_pkg = format!(
                                 "{}@{}",
                                 pending.instance.package.id, pending.instance.package.revision
                             );
-                            let (provider_label, provider_node) = match &binding.provider {
+                            let base_label = match &entry.binding.provider {
                                 Provider::Local { instance, export } => {
                                     let node = &self.nodes[instance];
-                                    (
-                                        format!(
-                                            "{} ({}@{}) export '{export}'",
-                                            node.instance.path.join("/"),
-                                            node.instance.package.id,
-                                            node.instance.package.revision
-                                        ),
-                                        Some(self.diag_node(instance)),
+                                    format!(
+                                        "{} ({}@{}) export '{export}'",
+                                        node.instance.path.join("/"),
+                                        node.instance.package.id,
+                                        node.instance.package.revision
                                     )
                                 }
-                                Provider::Remote { capability } => (
-                                    format!(
-                                        "remote export '{}' (deployment {})",
-                                        capability.export, capability.deployment
-                                    ),
-                                    None,
+                                Provider::Remote { capability } => format!(
+                                    "remote export '{}' (deployment {})",
+                                    capability.export, capability.deployment
                                 ),
+                            };
+                            let (provider_label, provider_node) = match &entry.source {
+                                Some(source_id) => {
+                                    let is_narrowed = !matches!(
+                                        &entry.binding.provider,
+                                        Provider::Local { instance, .. } if instance == source_id
+                                    );
+                                    let label = if is_narrowed {
+                                        let src = &self.nodes[source_id].instance;
+                                        format!(
+                                            "{base_label} (narrowed by {} ({}@{}))",
+                                            src.path.join("/"),
+                                            src.package.id,
+                                            src.package.revision
+                                        )
+                                    } else {
+                                        base_label
+                                    };
+                                    (label, Some(self.diag_node(source_id)))
+                                }
+                                None => (base_label, None),
                             };
                             return Err(PlanDiagnostic::edge(
                                 Error::Contract(format!(
@@ -1031,8 +1057,8 @@ impl Resolver<'_> {
                     }
                     let guaranteed = bindings
                         .iter()
-                        .filter(|(binding, _)| {
-                            binding.declaration.availability == Availability::Required
+                        .filter(|entry| {
+                            entry.binding.declaration.availability == Availability::Required
                         })
                         .count();
                     if !import.cardinality.accepts(bindings.len(), guaranteed) {
@@ -1057,21 +1083,23 @@ impl Resolver<'_> {
                     // Narrow the forwarded contract surface to this import's own declaration
                     // so downstream Target::Import / Forward edges cannot re-widen beyond it.
                     let narrowed = Arc::new(import.contract.clone());
-                    for (_, effective) in &mut bindings {
-                        *effective = narrowed.clone();
+                    for entry in &mut bindings {
+                        entry.effective = narrowed.clone();
+                        entry.source = Some(instance.clone());
                     }
                 }
                 Resolving::Export(_, _) => match &pending.exports[name] {
-                    PendingExport::Actual(declaration) => bindings.push((
-                        Binding {
+                    PendingExport::Actual(declaration) => bindings.push(ResolvedBinding {
+                        binding: Binding {
                             provider: Provider::Local {
                                 instance: instance.clone(),
                                 export: name.clone(),
                             },
                             declaration: declaration.clone(),
                         },
-                        Arc::new(declaration.contract.clone()),
-                    )),
+                        effective: Arc::new(declaration.contract.clone()),
+                        source: Some(instance.clone()),
+                    }),
                     PendingExport::Forward(_) => {
                         if let Some(first_disabled) = disabled.first() {
                             return Err(PlanDiagnostic::edge(
@@ -1098,7 +1126,11 @@ impl Resolver<'_> {
             active_stack.pop();
             resolved.insert(key, Resolved { bindings, disabled });
         }
-        Ok(resolved[&root].bindings.clone())
+        Ok(resolved[&root]
+            .bindings
+            .iter()
+            .map(|entry| (entry.binding.clone(), entry.effective.clone()))
+            .collect())
     }
 
     fn target_key(
@@ -1159,20 +1191,51 @@ impl Resolver<'_> {
             ));
         }
         Ok(Resolved {
-            bindings: vec![(
-                Binding {
+            bindings: vec![ResolvedBinding {
+                binding: Binding {
                     provider: Provider::Remote { capability },
                     declaration: declaration.clone(),
                 },
-                Arc::new(declaration.contract.clone()),
-            )],
+                effective: Arc::new(declaration.contract.clone()),
+                source: None,
+            }],
             disabled: Vec::new(),
         })
     }
 }
 
+fn consumer_can_omit(
+    instances: &BTreeMap<InstanceId, Instance>,
+    nodes: &BTreeMap<InstanceId, Pending<'_>>,
+    consumer_id: &InstanceId,
+    target: &InstanceId,
+) -> bool {
+    let consumer = &instances[consumer_id];
+    let imports = nodes[consumer_id].imports;
+    consumer.bindings.iter().all(|(import_name, bindings)| {
+        let mut touches_target = false;
+        let mut remaining_count = 0usize;
+        let mut remaining_guaranteed = 0usize;
+        for binding in bindings {
+            if matches!(&binding.provider, Provider::Local { instance, .. } if instance == target) {
+                touches_target = true;
+            } else {
+                remaining_count += 1;
+                if binding.declaration.availability == Availability::Required {
+                    remaining_guaranteed += 1;
+                }
+            }
+        }
+        !touches_target
+            || imports[import_name]
+                .cardinality
+                .accepts(remaining_count, remaining_guaranteed)
+    })
+}
+
 fn validate_dependencies(
     instances: &BTreeMap<InstanceId, Instance>,
+    nodes: &BTreeMap<InstanceId, Pending<'_>>,
 ) -> Result<(), Box<PlanDiagnostic>> {
     let mut done = BTreeSet::new();
     for root in instances.keys() {
@@ -1191,16 +1254,30 @@ fn validate_dependencies(
             }
             if !active.insert(id) {
                 let pos = stack.iter().position(|&node| node == id).unwrap_or(0);
-                let cycle = stack[pos..]
+                let ring = &stack[pos..];
+                let mut ranked: Vec<_> = ring
                     .iter()
-                    .map(|&node_id| {
+                    .enumerate()
+                    .map(|(idx, &node_id)| {
+                        let pred = ring[(idx + ring.len() - 1) % ring.len()];
+                        let pred_omittable = consumer_can_omit(instances, nodes, pred, node_id);
+                        let all_omittable = instances
+                            .keys()
+                            .filter(|cid| !instances[*cid].disabled)
+                            .all(|cid| consumer_can_omit(instances, nodes, cid, node_id));
                         let inst = &instances[node_id];
-                        DiagnosticNode {
-                            path: inst.path.clone(),
-                            package: Some(inst.package.clone()),
-                        }
+                        (
+                            !all_omittable,
+                            !pred_omittable,
+                            DiagnosticNode {
+                                path: inst.path.clone(),
+                                package: Some(inst.package.clone()),
+                            },
+                        )
                     })
                     .collect();
+                ranked.sort_by(|a, b| (a.0, a.1, &a.2.path).cmp(&(b.0, b.1, &b.2.path)));
+                let cycle = ranked.into_iter().map(|(_, _, node)| node).collect();
                 return Err(PlanDiagnostic::cycle(
                     Error::Composition("cyclic capability dependency".into()),
                     cycle,

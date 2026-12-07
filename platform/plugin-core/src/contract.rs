@@ -853,6 +853,9 @@ fn allowed_literals(
     schema: &serde_json::Value,
 ) -> Option<Vec<serde_json::Value>> {
     let obj = resolve_node(root, schema)?.as_object()?;
+    if obj.contains_key("$ref") {
+        return None;
+    }
     match (obj.get("const"), obj.get("enum")) {
         (Some(c), Some(serde_json::Value::Array(items))) => {
             if items.iter().any(|item| json_values_equal(c, item)) {
@@ -920,6 +923,11 @@ fn schemas_disjoint(
         let (serde_json::Value::Object(so), serde_json::Value::Object(oo)) = (sub, other) else {
             return false;
         };
+        // Draft-07 ignores sibling keywords alongside $ref; if resolve_node left
+        // an unexpanded $ref (due to sibling keywords), do not trust siblings.
+        if so.contains_key("$ref") || oo.contains_key("$ref") {
+            return false;
+        }
         if let Some(serde_json::Value::Array(branches)) =
             oo.get("anyOf").or_else(|| oo.get("oneOf"))
             && !branches.is_empty()
@@ -1515,6 +1523,23 @@ mod tests {
                     "properties": { "$ref": { "$ref": "#/$defs/T" } }
                 }),
                 json!({ "$ref": 42 }),
+            ),
+            // Draft-07 ignores sibling keywords alongside $ref, so type: "string" next to
+            // $ref -> ["string", "null"] does not make the branch disjoint from type: "null".
+            (
+                json!({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "definitions": { "MaybeText": { "type": ["string", "null"] } },
+                    "oneOf": [
+                        { "type": "null" },
+                        { "$ref": "#/definitions/MaybeText", "type": "string" }
+                    ]
+                }),
+                json!({
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "null"
+                }),
+                json!(null),
             ),
         ];
 
