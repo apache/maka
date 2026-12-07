@@ -30,17 +30,20 @@ use maka_host_runtime::application::{
     Context, Handler, HandlerError, HandlerResult, HandlerValue, NativeActivation, NativeContext,
     NativeOwner, NativeRegistry,
 };
+mod ax;
+
 use maka_notes_api::{
     AbortAssetUploadInput, AbortAssetUploadOutput, AppendAssetChunkInput, AppendAssetChunkOutput,
-    BeginAssetUploadInput, BeginAssetUploadOutput, Configuration, CreateFolderInput,
-    CreateFolderOutput, CreateInput, CreateOutput, DeleteAssetsInput, DeleteAssetsOutput,
-    DeleteFolderInput, DeleteFolderOutput, DeleteInput, DeleteOutput, EXPORT, EditInput,
-    EditOutput, FinishAssetUploadInput, IMPLEMENTATION, ImportAssetInput, ListAssetsInput,
-    ListAssetsOutput, ListInput, ListOutput, MoveFolderInput, MoveFolderOutput, MoveInput,
-    MoveOutput, MovedNoteRef, NoteAsset, NoteAssetInfo, NoteAssetRef, NoteDocument, NoteSummary,
-    PatchInput, ReadAssetChunkInput, ReadAssetChunkOutput, ReadAssetInput, ReadAssetOutput,
-    ReadInput, ReadOutput, ResolveAssetInput, ResolveAssetOutput, ResolvedAsset, StoreAssetInput,
-    StoreAssetOutput, WatchEvent, WatchInput, WriteAction, WriteInput, WriteOutput, contract,
+    ApplyPatchInput, ApplyPatchOutput, BeginAssetUploadInput, BeginAssetUploadOutput,
+    Configuration, CreateFolderInput, CreateFolderOutput, CreateInput, CreateOutput,
+    DeleteAssetsInput, DeleteAssetsOutput, DeleteFolderInput, DeleteFolderOutput, DeleteInput,
+    DeleteOutput, EXPORT, EditInput, EditOutput, FinishAssetUploadInput, IMPLEMENTATION,
+    ImportAssetInput, ListAssetsInput, ListAssetsOutput, ListInput, ListOutput, MoveFolderInput,
+    MoveFolderOutput, MoveInput, MoveOutput, MovedNoteRef, NoteAsset, NoteAssetInfo, NoteAssetRef,
+    NoteDocument, NoteSummary, PatchInput, ReadAssetChunkInput, ReadAssetChunkOutput,
+    ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput, ResolveAssetInput, ResolveAssetOutput,
+    ResolvedAsset, SearchInput, SearchOutput, StoreAssetInput, StoreAssetOutput, WatchEvent,
+    WatchInput, WriteAction, WriteInput, WriteOutput, contract,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -260,10 +263,23 @@ impl Handler for Service {
                     let output = store.list(input).await.map_err(HandlerError::from)?;
                     encode(output)
                 }
+                "search" => {
+                    let input: SearchInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_search_invalid: {e}")))?;
+                    let output = store.search(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
                 "read" => {
                     let input: ReadInput = serde_json::from_value(input)
                         .map_err(|e| HandlerError::from(format!("notes_read_invalid: {e}")))?;
-                    let output = store.read(&input.id).await.map_err(HandlerError::from)?;
+                    let output = store.read(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "applyPatch" => {
+                    let input: ApplyPatchInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_apply_patch_invalid: {e}"))
+                    })?;
+                    let output = store.apply_patch(input).await.map_err(HandlerError::from)?;
                     encode(output)
                 }
                 "readAsset" => {
@@ -492,13 +508,43 @@ impl NotesStore {
         Ok(out)
     }
 
-    async fn read(&self, id: &str) -> Result<ReadOutput, String> {
-        validate_id(id)?;
+    async fn search(&self, input: SearchInput) -> Result<SearchOutput, String> {
         let dir = self.notes_dir.clone();
-        let id = id.to_owned();
-        tokio::task::spawn_blocking(move || read_sync(&dir, &id))
+        let cache = self.summary_cache.clone();
+        tokio::task::spawn_blocking(move || ax::search_notes_sync(&dir, &cache, &input))
+            .await
+            .map_err(|_| "notes_search_join_failed".to_owned())?
+    }
+
+    async fn read(&self, input: ReadInput) -> Result<ReadOutput, String> {
+        let dir = self.notes_dir.clone();
+        tokio::task::spawn_blocking(move || ax::read_note_sync(&dir, &input))
             .await
             .map_err(|_| "notes_read_join_failed".to_owned())?
+    }
+
+    async fn apply_patch(&self, input: ApplyPatchInput) -> Result<ApplyPatchOutput, String> {
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let result = tokio::task::spawn_blocking(move || ax::apply_patch_sync(&dir, &input))
+            .await
+            .map_err(|_| "notes_apply_patch_join_failed".to_owned())?;
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if let Ok(mut guard) = self.summary_cache.lock() {
+                    guard.clear();
+                }
+                return Err(err);
+            }
+        };
+        for id in outcome.invalidated_ids {
+            self.invalidate_summary(&id);
+        }
+        for event in outcome.events {
+            let _ = self.events.send(event);
+        }
+        Ok(outcome.output)
     }
 
     async fn create(&self, input: CreateInput) -> Result<CreateOutput, String> {
@@ -527,7 +573,7 @@ impl NotesStore {
             ensure_dirs(&dir)?;
             if note_path(&dir, &id_clone).exists() {
                 return Err(format!(
-                    "notes_already_exists: note `{id_clone}` already exists; use NoteWrite with expectedRevision"
+                    "notes_already_exists: note `{id_clone}` already exists; use NotePatch with expectedRevisions"
                 ));
             }
             write_note_sync(&dir, &id_clone, &content)
@@ -1576,10 +1622,16 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
     let mut file = fs::File::create(&tmp).map_err(|e| format!("notes_tmp_create_failed: {e}"))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("notes_tmp_write_failed: {e}"))?;
-    file.sync_all()
-        .map_err(|e| format!("notes_tmp_sync_failed: {e}"))?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("notes_tmp_write_failed: {e}"));
+    }
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("notes_tmp_sync_failed: {e}"));
+    }
     drop(file);
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -1607,7 +1659,13 @@ fn read_sync(notes_dir: &Path, id: &str) -> Result<ReadOutput, String> {
     let content = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ReadOutput { note: None });
+            return Ok(ReadOutput {
+                note: None,
+                outline: None,
+                total_lines: None,
+                start_line: None,
+                end_line: None,
+            });
         }
         Err(err) => return Err(format!("notes_read_failed: {err}")),
     };
@@ -1622,6 +1680,10 @@ fn read_sync(notes_dir: &Path, id: &str) -> Result<ReadOutput, String> {
             content,
             updated_at: mtime_ms(&meta),
         }),
+        outline: None,
+        total_lines: None,
+        start_line: None,
+        end_line: None,
     })
 }
 
@@ -2727,8 +2789,26 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("notes_folder_already_exists"), "got {err}");
-        assert!(store.read("a/specs/one").await.unwrap().note.is_some());
-        assert!(store.read("a/specs/two").await.unwrap().note.is_some());
+        let read_id = |id: &str| ReadInput {
+            id: id.into(),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .read(read_id("a/specs/one"))
+                .await
+                .unwrap()
+                .note
+                .is_some()
+        );
+        assert!(
+            store
+                .read(read_id("a/specs/two"))
+                .await
+                .unwrap()
+                .note
+                .is_some()
+        );
 
         // Self/descendant move rejected.
         let desc_err = store
@@ -2754,10 +2834,17 @@ mod tests {
             .unwrap();
         assert_eq!(moved.path, "archive/specs");
         assert_eq!(moved.moved_notes.len(), 2);
-        assert!(store.read("a/specs/one").await.unwrap().note.is_none());
         assert!(
             store
-                .read("archive/specs/one")
+                .read(read_id("a/specs/one"))
+                .await
+                .unwrap()
+                .note
+                .is_none()
+        );
+        assert!(
+            store
+                .read(read_id("archive/specs/one"))
                 .await
                 .unwrap()
                 .note
@@ -2765,7 +2852,7 @@ mod tests {
         );
         assert!(
             store
-                .read("archive/specs/two")
+                .read(read_id("archive/specs/two"))
                 .await
                 .unwrap()
                 .note

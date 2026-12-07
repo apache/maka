@@ -68,6 +68,12 @@ export default localizePackage({
           title: localizedTitle('List notes'),
           icon: 'note',
         },
+        'note-search': {
+          kind: 'tool_renderer',
+          presentation: 'maka.notes.Notes@1/search',
+          title: localizedTitle('List notes'),
+          icon: 'search',
+        },
         'note-read': {
           kind: 'tool_renderer',
           presentation: 'maka.notes.Notes@1/read',
@@ -77,6 +83,12 @@ export default localizePackage({
         'note-write': {
           kind: 'tool_renderer',
           presentation: 'maka.notes.Notes@1/write',
+          title: localizedTitle('Write note'),
+          icon: 'note',
+        },
+        'note-patch': {
+          kind: 'tool_renderer',
+          presentation: 'maka.notes.Notes@1/applyPatch',
           title: localizedTitle('Write note'),
           icon: 'note',
         },

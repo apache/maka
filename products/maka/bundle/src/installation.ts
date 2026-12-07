@@ -198,21 +198,21 @@ export function installation(
   add('skills', 'load', 'Skill', 'Read a selected skill and its resources.');
   add(
     'notes',
-    'list',
-    'NoteList',
-    'List or search Host-managed personal Notes (returns id, title, uri, status, tags, priority, links, revision).',
+    'search',
+    'NoteSearch',
+    'List or full-text search Host-managed personal Notes. Omit query to list notes and folders; pass query to search titles, tags, and bodies with matching line snippets. Supports optional folder, tag, status, limit, and offset pagination.',
   );
   add(
     'notes',
     'read',
     'NoteRead',
-    'Read the full Markdown content and revision of a personal Note by id.',
+    'Read a Host-managed personal Note by id or note:// URI. Use mode="outline" to inspect heading outline and totalLines cheaply, or pass heading or startLine/endLine to read a specific section or line range with outline and line bounds.',
   );
   add(
     'notes',
-    'write',
-    'NoteWrite',
-    'Create, overwrite, patch, or move a Host-managed personal Note in Markdown (supports YAML frontmatter and fenced live blocks). Use action="write" (default) with content to create a new note or overwrite an existing note (including empty notes), action="patch" with oldString/newString for targeted edits without rewriting the whole note, or action="move" with id and targetId to rename/move into a folder path (e.g. "specs/overview"). Pass expectedRevision from NoteRead/NoteList for optimistic concurrency on action="write" overwrites and action="patch" (action="move" only accepts id and targetId).',
+    'applyPatch',
+    'NotePatch',
+    'Validate expectedRevisions upfront and apply create, multi-hunk update, delete, and/or move operations across Host-managed personal Notes in one call (rolls back executed steps on I/O error). Pass patch using the standard *** Begin Patch / *** Add File: <id> / *** Update File: <id> (with @@ context hunks) / *** Delete File: <id> / *** End Patch envelope, optional moves ([{ from, to }]), and optional expectedRevisions ({ "<id>": "<revision>" }) from NoteRead/NoteSearch.',
   );
   for (const [method, name, description] of [
     [
