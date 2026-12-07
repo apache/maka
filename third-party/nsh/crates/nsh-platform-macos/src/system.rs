@@ -324,7 +324,12 @@ fn install(mtm: MainThreadMarker) {
     // longer held, and their releases may never come. No release is made
     // up for them.
     let resigned = RcBlock::new(|_: NonNull<NSNotification>| {
+        let far = nsh_core::geometry::point(
+            nsh_core::geometry::Points(-1.0e6),
+            nsh_core::geometry::Points(-1.0e6),
+        );
         for surface in surfaces() {
+            surface.control(|c| c.press_beyond_root(far));
             crate::keyboard::deactivated(&surface);
         }
     });

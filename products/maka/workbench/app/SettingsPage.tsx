@@ -168,6 +168,7 @@ export function SettingsBody(props: {
   /** Disable centering when an outer layout owns the page's column width (e.g. two-column editor). */
   constrained?: boolean;
   ref?: (node: ScrollRef) => void;
+  onScroll?: () => void;
   accessibilityLabel?: string;
 }) {
   const hasFooter = 'footer' in props;
@@ -176,6 +177,7 @@ export function SettingsBody(props: {
     <View style={{ flex: 1, minHeight: 0 }}>
       <Scroll
         ref={props.ref}
+        onScroll={props.onScroll}
         accessibilityLabel={props.accessibilityLabel}
         style={{ flex: 1, minHeight: 0 }}
       >

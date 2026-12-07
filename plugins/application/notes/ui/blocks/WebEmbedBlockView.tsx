@@ -259,7 +259,13 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
             </View>
           }
         >
-          <View style={{ padding: 10, gap: 8 }}>
+          <View
+            focusable={false}
+            onFocusOut={() => {
+              if (url() && editing()) editing.set(false);
+            }}
+            style={{ padding: 10, gap: 8 }}
+          >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
               <Icon name="globe" size={14} color={C.muted} />
               <Input
@@ -269,6 +275,9 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                   if (urlError()) urlError.set('');
                 }}
                 onSubmit={commitUrl}
+                onKeyPress={({ key }) => {
+                  if (key === 'Escape' && url()) editing.set(false);
+                }}
                 placeholder="https://example.com"
                 autoFocus
                 style={{
@@ -290,6 +299,9 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                 value={titleDraft()}
                 onChange={({ value }) => titleDraft.set(value)}
                 onSubmit={commitUrl}
+                onKeyPress={({ key }) => {
+                  if (key === 'Escape' && url()) editing.set(false);
+                }}
                 placeholder={tr('Optional title…')}
                 style={{
                   ...captionTextStyle,
