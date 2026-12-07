@@ -594,7 +594,6 @@ fn schema_subsumes_object(
         "allOf",
     ];
 
-    // Pure value-domain constraints that never alter sibling property/item evaluation.
     const EXACT_VALUE_KEYWORDS: &[&str] = &[
         "enum",
         "const",
@@ -614,8 +613,6 @@ fn schema_subsumes_object(
         "maxProperties",
     ];
 
-    // Reject unknown or cross-keyword constructs (e.g. `oneOf`, `not`, `patternProperties`,
-    // `unevaluatedProperties`, `if`/`then`/`else`) unless handled by exact-equality fast path.
     for key in sup_obj.keys().chain(sub_obj.keys()) {
         let k = key.as_str();
         if HANDLED.contains(&k) {
@@ -635,7 +632,6 @@ fn schema_subsumes_object(
         return false;
     }
 
-    // Compare `type` (superset must include every type allowed by subset).
     match (sup_obj.get("type"), sub_obj.get("type")) {
         (None, _) => {}
         (Some(_), None) => return false,
@@ -649,7 +645,6 @@ fn schema_subsumes_object(
         }
     }
 
-    // Compare `anyOf` unions conservatively.
     match (sup_obj.get("anyOf"), sub_obj.get("anyOf")) {
         (None, None) => {}
         (Some(serde_json::Value::Array(sup_any)), Some(serde_json::Value::Array(sub_any))) => {
@@ -678,7 +673,6 @@ fn schema_subsumes_object(
         _ => return false,
     }
 
-    // Compare `allOf` conservatively.
     match (sup_obj.get("allOf"), sub_obj.get("allOf")) {
         (None, None) => {}
         (Some(serde_json::Value::Array(sup_all)), Some(serde_json::Value::Array(sub_all)))
@@ -693,7 +687,6 @@ fn schema_subsumes_object(
         _ => return false,
     }
 
-    // Compare `required`: every field required by superset must be required by subset.
     let (Some(sup_req), Some(sub_req)) = (required_set(sup_obj), required_set(sub_obj)) else {
         return false;
     };
@@ -701,7 +694,6 @@ fn schema_subsumes_object(
         return false;
     }
 
-    // Compare `additionalProperties` and `properties`.
     let default_open = serde_json::Value::Bool(true);
     let sup_add = sup_obj.get("additionalProperties").unwrap_or(&default_open);
     let sub_add = sub_obj.get("additionalProperties").unwrap_or(&default_open);
@@ -760,7 +752,6 @@ fn schema_subsumes_object(
         }
     }
 
-    // Compare `items` for array schemas.
     match (sup_obj.get("items"), sub_obj.get("items")) {
         (None, None) => {}
         (Some(s), Some(b))
@@ -782,6 +773,7 @@ fn schema_subsumes_object(
 
     true
 }
+
 impl Cardinality {
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if let Self::Many { min, max } = self
@@ -806,18 +798,126 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn service_contract(
-        version: u32,
-        input: serde_json::Value,
-        output: serde_json::Value,
-    ) -> Contract {
-        Contract {
+    /// Soundness oracle backed by the real `jsonschema` validator: whenever
+    /// `schema_subsumes(sup, sub)` returns `true`, every witness accepted by
+    /// `validator_for(sub)` must also be accepted by `validator_for(sup)`.
+    #[test]
+    fn schema_subsumes_is_sound_against_jsonschema_validator() {
+        let pairs: Vec<(serde_json::Value, serde_json::Value, serde_json::Value)> = vec![
+            (
+                json!({
+                    "$defs": { "L": { "type": "string", "enum": ["low"] } },
+                    "oneOf": [{ "type": "object", "properties": { "l": { "$ref": "#/$defs/L" } } }]
+                }),
+                json!({
+                    "$defs": { "L": { "type": "integer" } },
+                    "oneOf": [{ "type": "object", "properties": { "l": { "$ref": "#/$defs/L" } } }]
+                }),
+                json!({ "l": 1 }),
+            ),
+            (
+                json!({
+                    "$defs": { "A": { "type": "string" } },
+                    "anyOf": [
+                        { "type": "object", "properties": { "x": { "$ref": "#/$defs/A" }, "y": { "type": "number" } } },
+                        { "type": "object", "properties": { "x": { "$ref": "#/$defs/A" }, "y": { "type": "string" } } }
+                    ]
+                }),
+                json!({
+                    "$defs": { "B": { "type": "boolean" } },
+                    "type": "object",
+                    "properties": { "x": { "$ref": "#/$defs/B" }, "y": { "type": "string" } }
+                }),
+                json!({ "x": true, "y": "ok" }),
+            ),
+            (
+                json!({
+                    "properties": { "x_1": { "type": "number" } },
+                    "patternProperties": { "^x_": { "type": "string" } },
+                    "additionalProperties": false
+                }),
+                json!({
+                    "patternProperties": { "^x_": { "type": "string" } },
+                    "additionalProperties": false
+                }),
+                json!({ "x_1": "hi" }),
+            ),
+            (
+                json!({
+                    "allOf": [{ "properties": { "a": { "type": "string" } } }],
+                    "unevaluatedProperties": false
+                }),
+                json!({
+                    "allOf": [{ "properties": { "a": { "type": "string" }, "b": { "type": "string" } } }],
+                    "unevaluatedProperties": false
+                }),
+                json!({ "b": "hi" }),
+            ),
+            (
+                json!({ "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string", "const": "ready" }),
+                json!({ "$schema": "http://json-schema.org/draft-04/schema#", "type": "string", "const": "ready" }),
+                json!("pending"),
+            ),
+            (
+                json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$defs": { "n": { "$dynamicAnchor": "T", "type": "string" } },
+                    "type": "object",
+                    "properties": { "v": { "$dynamicRef": "#T" } }
+                }),
+                json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$defs": { "n": { "$dynamicAnchor": "T", "type": "integer" } },
+                    "type": "object",
+                    "properties": { "v": { "$dynamicRef": "#T" } }
+                }),
+                json!({ "v": 42 }),
+            ),
+            (
+                json!({
+                    "$defs": { "Request class": { "type": "string" }, "Request%20class": { "type": "string" } },
+                    "type": "object",
+                    "properties": { "r": { "$ref": "#/$defs/Request%20class" } }
+                }),
+                json!({
+                    "$defs": { "Request class": { "type": "integer" }, "Request%20class": { "type": "string" } },
+                    "type": "object",
+                    "properties": { "r": { "$ref": "#/$defs/Request%20class" } }
+                }),
+                json!({ "r": 7 }),
+            ),
+        ];
+
+        for (sup, sub, witness) in &pairs {
+            let sup_v = jsonschema::validator_for(sup).expect("valid sup schema");
+            let sub_v = jsonschema::validator_for(sub).expect("valid sub schema");
+            assert!(sub_v.is_valid(witness), "witness must satisfy sub: {sub}");
+            if schema_subsumes(sup, sub) {
+                assert!(
+                    sup_v.is_valid(witness),
+                    "unsound subsumption: accepted {witness} for sub={sub} rejected by sup={sup}"
+                );
+            }
+        }
+
+        // Cyclic local `$ref` must terminate cleanly without stack overflow.
+        let cyclic =
+            json!({ "$defs": { "Loop": { "$ref": "#/$defs/Loop" } }, "$ref": "#/$defs/Loop" });
+        let plain = json!({ "type": "object" });
+        assert!(!schema_subsumes(&plain, &cyclic));
+        assert!(!schema_subsumes(&cyclic, &plain));
+        assert!(!schema_subsumes(&cyclic, &cyclic));
+    }
+
+    #[test]
+    fn service_accepts_enforces_variance_and_exact_method_set() {
+        let make = |version: u32, input: serde_json::Value, output: serde_json::Value| Contract {
             name: "maka.agent.ToolProvider".into(),
             version,
             transport: Transport::Remote,
             interface: Interface::Service {
                 methods: BTreeMap::from([(
-                    "listTools".into(),
+                    "call".into(),
                     Method {
                         mode: MethodMode::Query,
                         progress: None,
@@ -827,230 +927,65 @@ mod tests {
                     },
                 )]),
             },
+        };
+        let closed = json!({ "type": "object", "additionalProperties": false });
+        let with_opt = json!({
+            "type": "object",
+            "properties": { "opt": { "type": ["string", "null"] } },
+            "additionalProperties": false
+        });
+        let with_req = json!({
+            "type": "object",
+            "properties": { "opt": { "type": "string" } },
+            "required": ["opt"],
+            "additionalProperties": false
+        });
+
+        // Covariant output, contravariant input, exact version and method set.
+        assert!(make(1, closed.clone(), with_opt.clone()).accepts(&make(
+            1,
+            closed.clone(),
+            closed.clone()
+        )));
+        assert!(!make(1, closed.clone(), closed.clone()).accepts(&make(
+            1,
+            closed.clone(),
+            with_opt.clone()
+        )));
+        assert!(!make(1, closed.clone(), with_req).accepts(&make(
+            1,
+            closed.clone(),
+            closed.clone()
+        )));
+        assert!(!make(1, with_opt.clone(), closed.clone()).accepts(&make(
+            1,
+            closed.clone(),
+            closed.clone()
+        )));
+        assert!(make(1, closed.clone(), closed.clone()).accepts(&make(
+            1,
+            with_opt,
+            closed.clone()
+        )));
+        assert!(!make(2, closed.clone(), closed.clone()).accepts(&make(
+            1,
+            closed.clone(),
+            closed.clone()
+        )));
+
+        let mut extra = make(1, closed.clone(), closed.clone());
+        if let Interface::Service { methods } = &mut extra.interface {
+            methods.insert(
+                "extra".into(),
+                Method {
+                    mode: MethodMode::Query,
+                    progress: None,
+                    input: closed.clone().into(),
+                    output: closed.clone().into(),
+                    resources: BTreeMap::new(),
+                },
+            );
         }
-    }
-
-    #[test]
-    fn accepts_additive_optional_output_field_and_rejects_reverse_or_breaking() {
-        let empty_in = json!({"type": "object", "additionalProperties": false});
-        let old_output = json!({
-            "$defs": {
-                "AgentToolProviderTool": {
-                    "type": "object",
-                    "properties": {
-                        "name": { "type": "string", "minLength": 1 },
-                        "description": { "type": "string", "minLength": 1 },
-                        "inputSchema": true,
-                        "nestable": { "type": "boolean", "default": true }
-                    },
-                    "additionalProperties": false,
-                    "required": ["name", "description", "inputSchema"]
-                }
-            },
-            "type": "object",
-            "properties": {
-                "tools": {
-                    "type": "array",
-                    "items": { "$ref": "#/$defs/AgentToolProviderTool" }
-                }
-            },
-            "additionalProperties": false,
-            "required": ["tools"]
-        });
-        let new_output = json!({
-            "$defs": {
-                "AgentToolProviderTool": {
-                    "type": "object",
-                    "properties": {
-                        "name": { "type": "string", "minLength": 1 },
-                        "description": { "type": "string", "minLength": 1 },
-                        "inputSchema": true,
-                        "nestable": { "type": "boolean", "default": true },
-                        "presentation": { "type": ["string", "null"] }
-                    },
-                    "additionalProperties": false,
-                    "required": ["name", "description", "inputSchema"]
-                }
-            },
-            "type": "object",
-            "properties": {
-                "tools": {
-                    "type": "array",
-                    "items": { "$ref": "#/$defs/AgentToolProviderTool" }
-                }
-            },
-            "additionalProperties": false,
-            "required": ["tools"]
-        });
-        let required_new_output = json!({
-            "$defs": {
-                "AgentToolProviderTool": {
-                    "type": "object",
-                    "properties": {
-                        "name": { "type": "string", "minLength": 1 },
-                        "description": { "type": "string", "minLength": 1 },
-                        "inputSchema": true,
-                        "nestable": { "type": "boolean", "default": true },
-                        "presentation": { "type": "string" }
-                    },
-                    "additionalProperties": false,
-                    "required": ["name", "description", "inputSchema", "presentation"]
-                }
-            },
-            "type": "object",
-            "properties": {
-                "tools": {
-                    "type": "array",
-                    "items": { "$ref": "#/$defs/AgentToolProviderTool" }
-                }
-            },
-            "additionalProperties": false,
-            "required": ["tools"]
-        });
-
-        let old_contract = service_contract(1, empty_in.clone(), old_output);
-        let new_contract = service_contract(1, empty_in.clone(), new_output);
-        let req_contract = service_contract(1, empty_in.clone(), required_new_output);
-
-        // New consumer accepts old provider omitting optional `presentation`.
-        assert!(new_contract.accepts(&old_contract));
-        // Old consumer with `additionalProperties: false` rejects new provider that may emit `presentation`.
-        assert!(!old_contract.accepts(&new_contract));
-        // New consumer requiring `presentation` rejects old provider.
-        assert!(!req_contract.accepts(&old_contract));
-        // Version mismatch is always rejected.
-        assert!(
-            !service_contract(2, empty_in.clone(), new_contract.interface_output())
-                .accepts(&old_contract)
-        );
-
-        // Contravariant input check: consumer sending an extra optional input field must be rejected by old provider.
-        let new_input = json!({
-            "type": "object",
-            "properties": { "filter": { "type": "string" } },
-            "additionalProperties": false
-        });
-        let consumer_new_in = service_contract(1, new_input, json!({"type": "object"}));
-        let provider_old_in = service_contract(1, empty_in, json!({"type": "object"}));
-        assert!(!consumer_new_in.accepts(&provider_old_in));
-        assert!(provider_old_in.accepts(&consumer_new_in));
-    }
-
-    #[test]
-    fn schema_subsumes_rejects_ref_def_breaks_anyof_pollution_cycles_and_cross_keywords() {
-        // 1. Unmodeled `oneOf` referencing mutated `$defs` must be rejected.
-        let oneof_str = json!({
-            "$defs": { "Level": { "type": "string", "enum": ["low", "high"] } },
-            "oneOf": [{ "type": "object", "properties": { "level": { "$ref": "#/$defs/Level" } } }]
-        });
-        let oneof_int = json!({
-            "$defs": { "Level": { "type": "integer" } },
-            "oneOf": [{ "type": "object", "properties": { "level": { "$ref": "#/$defs/Level" } } }]
-        });
-        assert!(!schema_subsumes(&oneof_str, &oneof_int));
-
-        // 2. Failed `anyOf` branch must backtrack active pairs so sibling branch cannot misclassify.
-        let anyof_sup = json!({
-            "$defs": { "A": { "type": "string" } },
-            "anyOf": [
-                { "type": "object", "properties": { "x": { "$ref": "#/$defs/A" }, "y": { "type": "number" } } },
-                { "type": "object", "properties": { "x": { "$ref": "#/$defs/A" }, "y": { "type": "string" } } }
-            ]
-        });
-        let anyof_sub = json!({
-            "$defs": { "B": { "type": "boolean" } },
-            "type": "object",
-            "properties": { "x": { "$ref": "#/$defs/B" }, "y": { "type": "string" } }
-        });
-        assert!(!schema_subsumes(&anyof_sup, &anyof_sub));
-
-        // 3. One-sided cyclic `$ref` terminates safely and is rejected (no stack overflow).
-        let cyclic_ref = json!({
-            "$defs": { "Loop": { "$ref": "#/$defs/Loop" } },
-            "$ref": "#/$defs/Loop"
-        });
-        let plain = json!({ "type": "object" });
-        assert!(!schema_subsumes(&plain, &cyclic_ref));
-        assert!(!schema_subsumes(&cyclic_ref, &plain));
-        assert!(!schema_subsumes(&cyclic_ref, &cyclic_ref));
-
-        // 4. Cross-keyword `patternProperties` and `unevaluatedProperties` are rejected conservatively.
-        let pat_sup = json!({
-            "properties": { "x_1": { "type": "number" } },
-            "patternProperties": { "^x_": { "type": "string" } },
-            "additionalProperties": false
-        });
-        let pat_sub = json!({
-            "patternProperties": { "^x_": { "type": "string" } },
-            "additionalProperties": false
-        });
-        assert!(!schema_subsumes(&pat_sup, &pat_sub));
-
-        let uneval_sup = json!({
-            "allOf": [{ "properties": { "a": { "type": "string" } } }],
-            "unevaluatedProperties": false
-        });
-        let uneval_sub = json!({
-            "allOf": [{ "properties": { "a": { "type": "string" }, "b": { "type": "string" } } }],
-            "unevaluatedProperties": false
-        });
-        assert!(!schema_subsumes(&uneval_sup, &uneval_sub));
-
-        // 5. Differing or unsupported `$schema` dialects (e.g. Draft 4 vs 2020-12) must be rejected.
-        let draft4_const = json!({
-            "$schema": "http://json-schema.org/draft-04/schema#",
-            "type": "string",
-            "const": "ready"
-        });
-        let draft2020_const = json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "string",
-            "const": "ready"
-        });
-        assert!(!schema_subsumes(&draft2020_const, &draft4_const));
-        assert!(!schema_subsumes(&draft4_const, &draft2020_const));
-
-        // 6. `$dynamicRef` / `$dynamicAnchor` across roots must never short-circuit as equal.
-        let dyn_sup = json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$defs": { "node": { "$dynamicAnchor": "T", "type": "string" } },
-            "type": "object",
-            "properties": { "v": { "$dynamicRef": "#T" } }
-        });
-        let dyn_sub = json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$defs": { "node": { "$dynamicAnchor": "T", "type": "integer" } },
-            "type": "object",
-            "properties": { "v": { "$dynamicRef": "#T" } }
-        });
-        assert!(!schema_subsumes(&dyn_sup, &dyn_sub));
-
-        // 7. Percent-encoded JSON Pointer fragments must be rejected conservatively.
-        let pct_sup = json!({
-            "$defs": {
-                "Request class": { "type": "string" },
-                "Request%20class": { "type": "string" }
-            },
-            "type": "object",
-            "properties": { "r": { "$ref": "#/$defs/Request%20class" } }
-        });
-        let pct_sub = json!({
-            "$defs": {
-                "Request class": { "type": "integer" },
-                "Request%20class": { "type": "string" }
-            },
-            "type": "object",
-            "properties": { "r": { "$ref": "#/$defs/Request%20class" } }
-        });
-        assert!(!schema_subsumes(&pct_sup, &pct_sub));
-    }
-
-    impl Contract {
-        fn interface_output(&self) -> serde_json::Value {
-            match &self.interface {
-                Interface::Service { methods } => (*methods["listTools"].output).clone(),
-                _ => unreachable!(),
-            }
-        }
+        assert!(!make(1, closed.clone(), closed).accepts(&extra));
     }
 }
