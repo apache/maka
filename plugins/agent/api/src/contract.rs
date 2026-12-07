@@ -3001,3 +3001,56 @@ pub fn contract() -> Contract {
 pub mod cross_root;
 pub mod memory;
 pub use memory::*;
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::contract;
+    use maka_plugin_core::contract::Interface;
+
+    fn strip_property(value: &mut serde_json::Value, key: &str) -> usize {
+        let mut removed = 0;
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::Object(props)) = map.get_mut("properties")
+                    && props.remove(key).is_some()
+                {
+                    removed += 1;
+                }
+                if let Some(serde_json::Value::Array(req)) = map.get_mut("required") {
+                    req.retain(|v| v.as_str() != Some(key));
+                }
+                for child in map.values_mut() {
+                    removed += strip_property(child, key);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    removed += strip_property(item, key);
+                }
+            }
+            _ => {}
+        }
+        removed
+    }
+
+    #[test]
+    fn older_agent_v1_snapshot_without_has_system_prompt_accepts_current_agent_export() {
+        let current = contract();
+        let mut legacy = current.clone();
+        let mut stripped = 0;
+        if let Interface::Service { methods } = &mut legacy.interface {
+            for method in methods.values_mut() {
+                let mut schema = serde_json::to_value(&method.output).unwrap();
+                stripped += strip_property(&mut schema, "hasSystemPrompt");
+                method.output = schema.into();
+            }
+        }
+        assert!(
+            stripped > 0,
+            "expected hasSystemPrompt in current Agent@1 output schemas"
+        );
+        legacy
+            .check_accepts(&current)
+            .expect("older full Agent@1 import snapshot must accept additive output field");
+    }
+}

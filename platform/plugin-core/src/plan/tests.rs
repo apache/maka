@@ -1701,7 +1701,8 @@ fn upgraded_consumer_accepts_legacy_provider_with_omitted_optional_output_field(
         1
     );
 
-    // Reverse: legacy Agent (denies unknown fields) rejects newer ToolProvider@1 that may emit `presentation`.
+    // Open-world output evolution: legacy consumer snapshot (with additionalProperties: false)
+    // accepts a newer provider adding an optional output field like `presentation`.
     let mut reverse = Packages::default();
     reverse
         .insert(
@@ -1715,8 +1716,56 @@ fn upgraded_consumer_accepts_legacy_provider_with_omitted_optional_output_field(
             make_provider(tool_provider_contract(true)),
         )
         .unwrap();
-    assert!(matches!(
-        Plan::prepare(&input, &reverse, &RemoteExports::new()),
-        Err(Error::Contract(_))
-    ));
+    assert!(Plan::prepare(&input, &reverse, &RemoteExports::new()).is_ok());
+
+    // Breaking output change (wrong type for an existing required field) is still rejected
+    // with consumer/provider/method context.
+    let mut broken_contract = tool_provider_contract(false);
+    if let Interface::Service { methods } = &mut broken_contract.interface {
+        methods.get_mut("listTools").unwrap().output = json!({
+            "type": "object",
+            "properties": { "tools": { "type": "string" } },
+            "required": ["tools"],
+            "additionalProperties": false
+        })
+        .into();
+    }
+    let mut broken = Packages::default();
+    broken
+        .insert(
+            package("agent", 2),
+            make_agent(tool_provider_contract(false)),
+        )
+        .unwrap();
+    broken
+        .insert(package("legacy-plugin", 1), make_provider(broken_contract))
+        .unwrap();
+    let diag = Plan::prepare_diagnosed(&input, &broken, &RemoteExports::new()).unwrap_err();
+    assert!(matches!(diag.error, Error::Contract(_)));
+    assert_eq!(
+        diag.instance_path.as_deref(),
+        Some(&["agent".to_string()][..])
+    );
+    assert_eq!(
+        diag.provider_path.as_deref(),
+        Some(&["legacy-plugin".to_string()][..])
+    );
+    let msg = diag.error.to_string();
+    assert!(
+        msg.contains("listTools")
+            && msg.contains("output")
+            && msg.contains("agent")
+            && msg.contains("legacy-plugin"),
+        "expected full edge diagnostic, got: {msg}"
+    );
+
+    // Disabling the incompatible provider omits it from Many { min: 0 } without deleting wiring.
+    let mut disabled_broken = input.clone();
+    disabled_broken
+        .instances
+        .get_mut("legacy-plugin")
+        .unwrap()
+        .disabled = true;
+    let plan = Plan::prepare(&disabled_broken, &broken, &RemoteExports::new()).unwrap();
+    assert!(instance(&plan, &["agent"]).bindings["toolProviders"].is_empty());
 }

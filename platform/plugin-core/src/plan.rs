@@ -183,6 +183,40 @@ pub struct PackageChange {
     pub package: PackageRef,
 }
 
+/// Structured compilation failure identifying the offending instance/provider edge
+/// so callers (such as bundled-package upgrades) can isolate incompatible third-party
+/// instances without parsing prose error strings.
+#[derive(Debug)]
+pub struct PlanDiagnostic {
+    pub error: Error,
+    pub instance_path: Option<Vec<String>>,
+    pub provider_path: Option<Vec<String>>,
+}
+
+impl PlanDiagnostic {
+    fn plain(error: Error) -> Self {
+        Self {
+            error,
+            instance_path: None,
+            provider_path: None,
+        }
+    }
+
+    fn at(error: Error, path: Vec<String>) -> Self {
+        Self {
+            error,
+            instance_path: Some(path),
+            provider_path: None,
+        }
+    }
+}
+
+impl From<Error> for PlanDiagnostic {
+    fn from(error: Error) -> Self {
+        Self::plain(error)
+    }
+}
+
 impl Plan {
     pub fn prepare(
         input: &Input,
@@ -190,6 +224,14 @@ impl Plan {
         remote: &RemoteExports,
     ) -> Result<Self, Error> {
         Self::prepare_replacing(input, packages, remote, |_| None).map(|(plan, _)| plan)
+    }
+
+    pub fn prepare_diagnosed(
+        input: &Input,
+        packages: &Packages,
+        remote: &RemoteExports,
+    ) -> Result<Self, PlanDiagnostic> {
+        Self::prepare_replacing_diagnosed(input, packages, remote, |_| None).map(|(plan, _)| plan)
     }
 
     /// Check an atomic package update through the same template expansion and
@@ -202,6 +244,15 @@ impl Plan {
         remote: &RemoteExports,
         replace: impl Fn(&PackageRef) -> Option<PackageRef>,
     ) -> Result<(Self, Vec<PackageChange>), Error> {
+        Self::prepare_replacing_diagnosed(input, packages, remote, replace).map_err(|d| d.error)
+    }
+
+    pub fn prepare_replacing_diagnosed(
+        input: &Input,
+        packages: &Packages,
+        remote: &RemoteExports,
+        replace: impl Fn(&PackageRef) -> Option<PackageRef>,
+    ) -> Result<(Self, Vec<PackageChange>), PlanDiagnostic> {
         let mut selected = input.clone();
         let mut base_change = None;
         if let Some(base) = &mut selected.base
@@ -244,10 +295,13 @@ impl Plan {
             if !pending.instance.disabled {
                 for name in pending.bindings.keys() {
                     if !pending.imports.contains_key(name) {
-                        return Err(Error::Composition(format!(
-                            "undeclared import at {:?}: {name}",
-                            pending.instance.path
-                        )));
+                        return Err(PlanDiagnostic::at(
+                            Error::Composition(format!(
+                                "undeclared import at {:?}: {name}",
+                                pending.instance.path
+                            )),
+                            pending.instance.path.clone(),
+                        ));
                     }
                 }
                 for name in pending.imports.keys() {
@@ -280,28 +334,38 @@ impl Plan {
             .as_ref()
             .map(|target| {
                 let id = builder.aliases.get(&target.path).ok_or_else(|| {
-                    Error::Composition(format!(
-                        "selected UI instance does not exist: {:?}",
-                        target.path
-                    ))
+                    PlanDiagnostic::at(
+                        Error::Composition(format!(
+                            "selected UI instance does not exist: {:?}",
+                            target.path
+                        )),
+                        target.path.clone(),
+                    )
                 })?;
                 let instance = &instances[id];
                 if instance.disabled {
-                    return Err(Error::Composition(
-                        "selected UI instance is disabled".into(),
+                    return Err(PlanDiagnostic::at(
+                        Error::Composition("selected UI instance is disabled".into()),
+                        target.path.clone(),
                     ));
                 }
                 let entry = instance.ui_entry().ok_or_else(|| {
-                    Error::Composition("selected UI instance has no UI entry".into())
+                    PlanDiagnostic::at(
+                        Error::Composition("selected UI instance has no UI entry".into()),
+                        target.path.clone(),
+                    )
                 })?;
                 if !matches!(
                     entry.contributions.get(&target.id),
                     Some(UiContribution::Root)
                 ) {
-                    return Err(Error::Composition(format!(
-                        "selected UI contribution is not a root: {}",
-                        target.id
-                    )));
+                    return Err(PlanDiagnostic::at(
+                        Error::Composition(format!(
+                            "selected UI contribution is not a root: {}",
+                            target.id
+                        )),
+                        target.path.clone(),
+                    ));
                 }
                 Ok(UiRoot {
                     instance: id.clone(),
@@ -392,7 +456,7 @@ impl<'a> Builder<'a> {
         parameters: &BTreeMap<String, Value>,
         overrides: &[Override],
         ancestor_disabled: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<(), PlanDiagnostic> {
         #[derive(PartialEq)]
         struct ExpansionState {
             package: PackageRef,
@@ -525,16 +589,18 @@ impl<'a> Builder<'a> {
             let (entry, imports, exports) = match &node.use_package {
                 PackageUse::Host | PackageUse::HostEntry(_) => {
                     if !child_overrides.is_empty() || node.parameters != Configuration::default() {
-                        return Err(Error::Composition(
-                            "executable instance cannot own template parameters or child overrides"
-                                .into(),
+                        return Err(PlanDiagnostic::at(
+                            Error::Composition(
+                                "executable instance cannot own template parameters or child overrides"
+                                    .into(),
+                            ),
+                            path,
                         ));
                     }
                     let entry_name = node.use_package.host_entry().flatten();
-                    let entry =
-                        declaration
-                            .host_entry(entry_name)
-                            .ok_or_else(|| match entry_name {
+                    let entry = declaration.host_entry(entry_name).ok_or_else(|| {
+                        PlanDiagnostic::at(
+                            match entry_name {
                                 Some(name) => Error::Composition(format!(
                                     "package {} has no Host entry '{name}'",
                                     package.id
@@ -543,8 +609,14 @@ impl<'a> Builder<'a> {
                                     "package {} has no Host entry",
                                     package.id
                                 )),
-                            })?;
-                    crate::validate_value(&entry.configuration, &configuration)?;
+                            },
+                            path.clone(),
+                        )
+                    })?;
+                    if !disabled {
+                        crate::validate_value(&entry.configuration, &configuration)
+                            .map_err(|error| PlanDiagnostic::at(error, path.clone()))?;
+                    }
                     let exports = entry
                         .exports
                         .iter()
@@ -563,14 +635,24 @@ impl<'a> Builder<'a> {
                 }
                 PackageUse::Ui => {
                     if !child_overrides.is_empty() || node.parameters != Configuration::default() {
-                        return Err(Error::Composition(
-                            "UI instance cannot own template parameters or child overrides".into(),
+                        return Err(PlanDiagnostic::at(
+                            Error::Composition(
+                                "UI instance cannot own template parameters or child overrides"
+                                    .into(),
+                            ),
+                            path,
                         ));
                     }
                     let entry = declaration.ui.as_ref().ok_or_else(|| {
-                        Error::Composition(format!("package {} has no UI entry", package.id))
+                        PlanDiagnostic::at(
+                            Error::Composition(format!("package {} has no UI entry", package.id)),
+                            path.clone(),
+                        )
                     })?;
-                    crate::validate_value(&entry.configuration, &configuration)?;
+                    if !disabled {
+                        crate::validate_value(&entry.configuration, &configuration)
+                            .map_err(|error| PlanDiagnostic::at(error, path.clone()))?;
+                    }
                     (
                         Some(InstanceEntry::Ui(Arc::new(entry.clone()))),
                         &entry.imports,
@@ -579,10 +661,22 @@ impl<'a> Builder<'a> {
                 }
                 PackageUse::Composition => {
                     if configuration != serde_json::json!({}) {
-                        return Err(Error::Composition("structural instances use template parameters, not executable configuration".into()));
+                        return Err(PlanDiagnostic::at(
+                            Error::Composition(
+                                "structural instances use template parameters, not executable configuration"
+                                    .into(),
+                            ),
+                            path,
+                        ));
                     }
                     let template = declaration.composition.as_ref().ok_or_else(|| {
-                        Error::Composition(format!("package {} has no composition", package.id))
+                        PlanDiagnostic::at(
+                            Error::Composition(format!(
+                                "package {} has no composition",
+                                package.id
+                            )),
+                            path.clone(),
+                        )
                     })?;
                     (
                         None,
@@ -630,7 +724,10 @@ impl<'a> Builder<'a> {
                     overrides: child_overrides.clone(),
                 };
                 if active.contains(&state) {
-                    return Err(Error::Composition("cyclic composition expansion".into()));
+                    return Err(PlanDiagnostic::at(
+                        Error::Composition("cyclic composition expansion".into()),
+                        path,
+                    ));
                 }
                 active.push(state);
                 tasks.push(Task::Exit);
@@ -658,7 +755,7 @@ enum Resolving {
 #[derive(Clone, Default)]
 struct Resolved {
     bindings: Vec<(Binding, Arc<crate::contract::Contract>)>,
-    disabled: Vec<(Provider, Option<Arc<crate::contract::Contract>>)>,
+    disabled: Vec<Provider>,
 }
 
 struct Resolver<'a> {
@@ -669,10 +766,19 @@ struct Resolver<'a> {
 }
 
 impl Resolver<'_> {
+    fn provider_path(&self, provider: &Provider) -> Option<Vec<String>> {
+        match provider {
+            Provider::Local { instance, .. } => {
+                self.nodes.get(instance).map(|n| n.instance.path.clone())
+            }
+            Provider::Remote { .. } => None,
+        }
+    }
+
     fn resolve(
         &self,
         root: Resolving,
-    ) -> Result<Vec<(Binding, Arc<crate::contract::Contract>)>, Error> {
+    ) -> Result<Vec<(Binding, Arc<crate::contract::Contract>)>, PlanDiagnostic> {
         let mut resolved = self.resolved.borrow_mut();
         let mut active = BTreeSet::new();
         let mut tasks = vec![(root.clone(), false)];
@@ -689,14 +795,16 @@ impl Resolver<'_> {
             let (namespace, owner, targets) = match &key {
                 Resolving::Import(_, _) => {
                     if pending.instance.disabled {
-                        return Err(Error::Composition(
-                            "binding to a disabled structural instance".into(),
+                        return Err(PlanDiagnostic::at(
+                            Error::Composition("binding to a disabled structural instance".into()),
+                            pending.instance.path.clone(),
                         ));
                     }
                     if !pending.imports.contains_key(name) {
-                        return Err(Error::Composition(format!(
-                            "undeclared imported binding: {name}"
-                        )));
+                        return Err(PlanDiagnostic::at(
+                            Error::Composition(format!("undeclared imported binding: {name}")),
+                            pending.instance.path.clone(),
+                        ));
                     }
                     (
                         &pending.instance.path[..pending.instance.path.len() - 1],
@@ -705,29 +813,32 @@ impl Resolver<'_> {
                     )
                 }
                 Resolving::Export(_, _) => {
-                    let export = pending
-                        .exports
-                        .get(name)
-                        .ok_or_else(|| Error::Composition(format!("missing export: {name}")))?;
-                    if pending.instance.disabled {
-                        let contract = match export {
-                            PendingExport::Actual(declaration) => {
-                                Some(Arc::new(declaration.contract.clone()))
+                    let export = pending.exports.get(name).ok_or_else(|| {
+                        let root_path = match &root {
+                            Resolving::Import(inst, _) | Resolving::Export(inst, _) => {
+                                self.nodes[inst].instance.path.clone()
                             }
-                            PendingExport::Forward(_) => None,
                         };
-                        let entry = (
-                            Provider::Local {
-                                instance: instance.clone(),
-                                export: name.clone(),
-                            },
-                            contract,
-                        );
+                        PlanDiagnostic {
+                            error: Error::Composition(format!(
+                                "missing export '{name}' on {} (referenced by {})",
+                                pending.instance.path.join("/"),
+                                root_path.join("/")
+                            )),
+                            instance_path: Some(root_path),
+                            provider_path: Some(pending.instance.path.clone()),
+                        }
+                    })?;
+                    if pending.instance.disabled {
+                        let provider = Provider::Local {
+                            instance: instance.clone(),
+                            export: name.clone(),
+                        };
                         resolved.insert(
                             key,
                             Resolved {
                                 bindings: Vec::new(),
-                                disabled: vec![entry],
+                                disabled: vec![provider],
                             },
                         );
                         continue;
@@ -745,11 +856,17 @@ impl Resolver<'_> {
                         Resolving::Import(_, _) => "cyclic import forwarding",
                         Resolving::Export(_, _) => "cyclic export forwarding",
                     };
-                    return Err(Error::Composition(message.into()));
+                    return Err(PlanDiagnostic::at(
+                        Error::Composition(message.into()),
+                        pending.instance.path.clone(),
+                    ));
                 }
                 tasks.push((key.clone(), true));
                 for target in targets.iter().rev() {
-                    if let Some(dependency) = self.target_key(target, namespace, owner)? {
+                    if let Some(dependency) = self
+                        .target_key(target, namespace, owner)
+                        .map_err(|error| PlanDiagnostic::at(error, pending.instance.path.clone()))?
+                    {
                         tasks.push((dependency, false));
                     }
                 }
@@ -758,7 +875,9 @@ impl Resolver<'_> {
             let mut bindings = Vec::new();
             let mut disabled = Vec::new();
             for target in targets {
-                let result = self.target_result(target, namespace, owner, &resolved)?;
+                let result = self
+                    .target_result(target, namespace, owner, &resolved)
+                    .map_err(|error| PlanDiagnostic::at(error, pending.instance.path.clone()))?;
                 bindings.extend(result.bindings);
                 disabled.extend(result.disabled);
             }
@@ -768,28 +887,50 @@ impl Resolver<'_> {
                     let unique: BTreeSet<_> = bindings
                         .iter()
                         .map(|(binding, _)| &binding.provider)
-                        .chain(disabled.iter().map(|(provider, _)| provider))
+                        .chain(disabled.iter())
                         .collect();
                     if unique.len() != total {
-                        return Err(Error::Composition(format!(
-                            "duplicate provider in binding: {name}"
-                        )));
+                        return Err(PlanDiagnostic::at(
+                            Error::Composition(format!("duplicate provider in binding: {name}")),
+                            pending.instance.path.clone(),
+                        ));
                     }
                     let import = &pending.imports[name];
-                    for (_, effective) in &bindings {
-                        if !import.contract.accepts(effective) {
-                            return Err(Error::Contract(format!(
-                                "import {name} does not accept its bound export"
-                            )));
-                        }
-                    }
-                    for (_, effective) in &disabled {
-                        if let Some(effective) = effective
-                            && !import.contract.accepts(effective)
-                        {
-                            return Err(Error::Contract(format!(
-                                "import {name} does not accept its bound export"
-                            )));
+                    for (binding, effective) in &bindings {
+                        if let Err(reason) = import.contract.check_accepts(effective) {
+                            let consumer_path = pending.instance.path.join("/");
+                            let consumer_pkg = format!(
+                                "{}@{}",
+                                pending.instance.package.id, pending.instance.package.revision
+                            );
+                            let (provider_label, provider_path) = match &binding.provider {
+                                Provider::Local { instance, export } => {
+                                    let node = &self.nodes[instance];
+                                    (
+                                        format!(
+                                            "{} ({}@{}) export '{export}'",
+                                            node.instance.path.join("/"),
+                                            node.instance.package.id,
+                                            node.instance.package.revision
+                                        ),
+                                        Some(node.instance.path.clone()),
+                                    )
+                                }
+                                Provider::Remote { capability } => (
+                                    format!(
+                                        "remote export '{}' (deployment {})",
+                                        capability.export, capability.deployment
+                                    ),
+                                    None,
+                                ),
+                            };
+                            return Err(PlanDiagnostic {
+                                error: Error::Contract(format!(
+                                    "import {name} at {consumer_path} ({consumer_pkg}) does not accept its bound export {provider_label}: {reason}"
+                                )),
+                                instance_path: Some(pending.instance.path.clone()),
+                                provider_path,
+                            });
                         }
                     }
                     let guaranteed = bindings
@@ -799,23 +940,29 @@ impl Resolver<'_> {
                         })
                         .count();
                     if !import.cardinality.accepts(bindings.len(), guaranteed) {
-                        if !disabled.is_empty() {
-                            return Err(Error::Composition(
-                                "binding selects a disabled provider".into(),
-                            ));
+                        if let Some(first_disabled) = disabled.first() {
+                            return Err(PlanDiagnostic {
+                                error: Error::Composition(format!(
+                                    "binding selects a disabled provider for import '{name}' at {}",
+                                    pending.instance.path.join("/")
+                                )),
+                                instance_path: Some(pending.instance.path.clone()),
+                                provider_path: self.provider_path(first_disabled),
+                            });
                         }
-                        return Err(Error::Contract(format!(
-                            "import cardinality is not satisfied: {name}"
-                        )));
+                        return Err(PlanDiagnostic::at(
+                            Error::Contract(format!(
+                                "import cardinality is not satisfied: {name} at {}",
+                                pending.instance.path.join("/")
+                            )),
+                            pending.instance.path.clone(),
+                        ));
                     }
                     // Narrow the forwarded contract surface to this import's own declaration
                     // so downstream Target::Import / Forward edges cannot re-widen beyond it.
                     let narrowed = Arc::new(import.contract.clone());
                     for (_, effective) in &mut bindings {
                         *effective = narrowed.clone();
-                    }
-                    for (_, effective) in &mut disabled {
-                        *effective = Some(narrowed.clone());
                     }
                 }
                 Resolving::Export(_, _) => match &pending.exports[name] {
@@ -830,14 +977,22 @@ impl Resolver<'_> {
                         Arc::new(declaration.contract.clone()),
                     )),
                     PendingExport::Forward(_) => {
-                        if !disabled.is_empty() {
-                            return Err(Error::Composition(
-                                "binding selects a disabled provider".into(),
-                            ));
+                        if let Some(first_disabled) = disabled.first() {
+                            return Err(PlanDiagnostic {
+                                error: Error::Composition(format!(
+                                    "binding selects a disabled provider for export '{name}' at {}",
+                                    pending.instance.path.join("/")
+                                )),
+                                instance_path: Some(pending.instance.path.clone()),
+                                provider_path: self.provider_path(first_disabled),
+                            });
                         }
                         if bindings.len() != 1 {
-                            return Err(Error::Composition(
-                                "structural export must forward exactly one capability".into(),
+                            return Err(PlanDiagnostic::at(
+                                Error::Composition(
+                                    "structural export must forward exactly one capability".into(),
+                                ),
+                                pending.instance.path.clone(),
                             ));
                         }
                     }
