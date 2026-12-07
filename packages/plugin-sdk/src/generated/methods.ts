@@ -9838,7 +9838,6 @@ export interface ToolProviderListToolsOutput_AgentToolProviderTool {
   inputSchema: unknown;
   nestable?: boolean;
   parallel?: boolean;
-  readOnly?: boolean;
   presentation?: string | null;
 }
 export interface SettingsAssistantPreferencesOutput_MessagePredictionSettings {

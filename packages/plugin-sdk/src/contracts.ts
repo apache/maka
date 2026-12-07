@@ -72049,10 +72049,6 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
-                  readOnly: {
-                    type: 'boolean',
-                    default: false,
-                  },
                   presentation: {
                     type: ['string', 'null'],
                   },

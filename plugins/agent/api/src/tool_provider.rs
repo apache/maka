@@ -47,8 +47,6 @@ pub struct ProvidedTool {
     pub nestable: bool,
     #[serde(default)]
     pub parallel: bool,
-    #[serde(default)]
-    pub read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation: Option<String>,
 }

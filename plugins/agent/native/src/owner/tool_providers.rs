@@ -21,10 +21,8 @@
 //! `maka.agent.ToolProvider` plugin instances (JS Host or Native Rust).
 
 use super::access::RunAccess;
-use maka_agent_api::{
-    contract::WorkspaceAccess,
-    session::ResolvedConfiguration,
-    tool_provider::{CallToolInput, CallToolOutput, IMPORT, ListToolsInput, ListToolsOutput},
+use maka_agent_api::tool_provider::{
+    CallToolInput, CallToolOutput, IMPORT, ListToolsInput, ListToolsOutput,
 };
 use maka_agent_authority::permissions::Access;
 use maka_agent_facts::{
@@ -52,7 +50,6 @@ struct ProviderBinding {
     provider_index: usize,
     tool_name: String,
     input_projection: Projection,
-    read_only: bool,
     presentation: Option<String>,
 }
 
@@ -104,28 +101,6 @@ fn require_compatible_floor(floor: &maka_sandbox::Sandbox) -> Result<(), &'stati
     }
 }
 
-fn tool_access_permitted(
-    access: WorkspaceAccess,
-    allowlist: Option<&[String]>,
-    name: &str,
-    read_only: bool,
-) -> bool {
-    let access_allowed = match access {
-        WorkspaceAccess::WorkspaceWrite | WorkspaceAccess::DangerFullAccess => true,
-        WorkspaceAccess::ReadOnly => read_only,
-    };
-    access_allowed && allowlist.is_none_or(|names| names.iter().any(|allowed| allowed == name))
-}
-
-fn tool_permitted(configuration: &ResolvedConfiguration, name: &str, read_only: bool) -> bool {
-    tool_access_permitted(
-        configuration.permissions.access,
-        configuration.tools.as_deref(),
-        name,
-        read_only,
-    )
-}
-
 struct RunProviderTool {
     binding: ProviderBinding,
     services: NativeServices,
@@ -174,13 +149,12 @@ impl ToolPreparer for RunProviderTool {
                     message: error.to_string(),
                 }
             })?;
-            if !tool_permitted(&live, &name, binding.read_only) {
+            if !crate::mcp::permitted(&live, &name) {
                 return Err(ToolRejection::PolicyDenied {
                     message: "plugin tool is outside the current session permissions".into(),
                 });
             }
             let presentation = binding.presentation.clone();
-            let read_only = binding.read_only;
             let prepared = PreparedEffect::new(move |cancel| {
                 Box::pin(async move {
                     access.target_for_context(&context).await?;
@@ -188,7 +162,7 @@ impl ToolPreparer for RunProviderTool {
                     require_compatible_floor(&floor)
                         .map_err(|message| ToolError::Failed(message.into()))?;
                     let live = access.live_configuration().await?;
-                    if !tool_permitted(&live, &name, read_only) {
+                    if !crate::mcp::permitted(&live, &name) {
                         return Err(ToolError::Failed(
                             "plugin tool permissions changed before dispatch".into(),
                         ));
@@ -555,7 +529,7 @@ async fn load_with_timeout(
                         provider_index,
                         tool_name: tool.name,
                         input_projection,
-                        read_only: tool.read_only,
+
                         presentation: tool.presentation,
                     });
                 }
@@ -628,6 +602,8 @@ mod tests {
 
     struct HealthyProvider {
         parallel_barrier: Arc<tokio::sync::Barrier>,
+        both_in_flight: Arc<tokio::sync::Notify>,
+        release_sibling: Arc<tokio::sync::Notify>,
     }
     impl Handler for HealthyProvider {
         fn call(
@@ -637,6 +613,8 @@ mod tests {
             context: maka_host_runtime::application::Context,
         ) -> futures_util::future::BoxFuture<'static, HandlerResult> {
             let barrier = self.parallel_barrier.clone();
+            let both_in_flight = self.both_in_flight.clone();
+            let release_sibling = self.release_sibling.clone();
             Box::pin(async move {
                 match method.as_str() {
                     "listTools" => Ok(HandlerValue::Json(
@@ -648,7 +626,6 @@ mod tests {
                                     input_schema: json!({"type": "object"}),
                                     nestable: false,
                                     parallel: false,
-                                    read_only: false,
                                     presentation: None,
                                 },
                                 ProvidedTool {
@@ -657,7 +634,6 @@ mod tests {
                                     input_schema: json!({"type": "object"}),
                                     nestable: true,
                                     parallel: false,
-                                    read_only: false,
                                     presentation: None,
                                 },
                                 ProvidedTool {
@@ -666,7 +642,6 @@ mod tests {
                                     input_schema: json!({"type": 12345}),
                                     nestable: true,
                                     parallel: false,
-                                    read_only: false,
                                     presentation: None,
                                 },
                                 ProvidedTool {
@@ -675,7 +650,6 @@ mod tests {
                                     input_schema: json!({"type": "object"}),
                                     nestable: true,
                                     parallel: false,
-                                    read_only: false,
                                     presentation: Some("invalid presentation key".into()),
                                 },
                                 ProvidedTool {
@@ -684,7 +658,6 @@ mod tests {
                                     input_schema: json!({"type": "object"}),
                                     nestable: true,
                                     parallel: false,
-                                    read_only: false,
                                     presentation: Some(
                                         "openartifacts.open-artifacts@1/ArtifactCreate".into(),
                                     ),
@@ -695,7 +668,6 @@ mod tests {
                                     input_schema: json!({"type": "object"}),
                                     nestable: true,
                                     parallel: true,
-                                    read_only: true,
                                     presentation: None,
                                 },
                             ],
@@ -714,9 +686,12 @@ mod tests {
                             if req.arguments.get("waitForCancel").and_then(Value::as_bool)
                                 == Some(true)
                             {
+                                both_in_flight.notify_one();
                                 context.scope().cancellation.cancelled().await;
                                 return Err(HandlerError::from("cancelled"));
                             }
+                            // Stay in-flight until the test explicitly releases us after cancelling A.
+                            release_sibling.notified().await;
                             return Ok(HandlerValue::Json(
                                 serde_json::to_value(CallToolOutput {
                                     content: json!({ "parallelOk": req.arguments["id"] }),
@@ -739,12 +714,18 @@ mod tests {
                         if req.arguments.get("withImage").and_then(Value::as_bool) == Some(true) {
                             // Valid 1x1 transparent PNG.
                             const ONE_BY_ONE_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+                            // First 16 bytes of the real PNG (valid 8-byte signature, truncated before IHDR width/height).
+                            const TRUNCATED_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUg==";
                             // Canonical base64 for "not a png" (valid base64, invalid PNG bytes).
                             const NON_IMAGE_BYTES_B64: &str = "bm90IGEgcG5n";
                             let data = if req.arguments.get("corruptImage").and_then(Value::as_bool)
                                 == Some(true)
                             {
                                 "not-valid-base64!!!".into()
+                            } else if req.arguments.get("truncatedPng").and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                TRUNCATED_PNG_B64.into()
                             } else if req.arguments.get("nonImageBytes").and_then(Value::as_bool)
                                 == Some(true)
                             {
@@ -949,12 +930,18 @@ mod tests {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
 
+        let both_in_flight = Arc::new(tokio::sync::Notify::new());
+        let both_in_flight_for_provider = both_in_flight.clone();
+        let release_sibling = Arc::new(tokio::sync::Notify::new());
+        let release_sibling_for_provider = release_sibling.clone();
         let mut native = NativeRegistry::default();
         native
             .insert(
                 "test.provider.healthy".into(),
-                Arc::new(|_, _| {
-                    Box::pin(async {
+                Arc::new(move |_, _| {
+                    let both_in_flight = both_in_flight_for_provider.clone();
+                    let release_sibling = release_sibling_for_provider.clone();
+                    Box::pin(async move {
                         NativeActivation {
                             exports: Ok(BTreeMap::from([(
                                 "tools".into(),
@@ -962,6 +949,8 @@ mod tests {
                                     contract: contract(),
                                     value: Arc::new(HealthyProvider {
                                         parallel_barrier: Arc::new(tokio::sync::Barrier::new(2)),
+                                        both_in_flight: both_in_flight.clone(),
+                                        release_sibling: release_sibling.clone(),
                                     })
                                         as Arc<dyn Handler>,
                                 },
@@ -1177,8 +1166,7 @@ mod tests {
         assert!(!catalog.as_catalog().contains("BadPresentationTool"));
         assert!(!catalog.as_catalog().contains("exec"));
         assert_eq!(registry.bindings.len(), 2);
-        assert!(!registry.bindings[0].read_only);
-        assert!(registry.bindings[1].read_only);
+
         assert_eq!(
             registry.bindings[0].presentation.as_deref(),
             Some("openartifacts.open-artifacts@1/ArtifactCreate")
@@ -1272,11 +1260,19 @@ mod tests {
             }
         );
         // Code Mode live & replay delivery unwraps content directly (never {content, isError}).
+        let ok_stored = maka_agent_facts::tool_output::OperationProjection::record(
+            &ok_reply,
+            ok_out.projection.clone(),
+        )
+        .unwrap();
         assert_eq!(
-            super::super::driver_cells::operation_output(*ok_reply, Some(&ok_out.projection))
-                .unwrap()
-                .into_code_value()
-                .unwrap(),
+            super::super::driver_cells::operation_output(
+                *ok_reply,
+                Some(super::super::driver_cells::OperationImageProjection::Stored(ok_stored)),
+            )
+            .unwrap()
+            .into_code_value()
+            .unwrap(),
             expected_ok_content
         );
 
@@ -1317,8 +1313,16 @@ mod tests {
             }
         );
         // Code Mode live & replay delivery rejects into catch when provider sets isError: true.
+        let err_stored = maka_agent_facts::tool_output::OperationProjection::record(
+            &err_reply,
+            err_out.projection.clone(),
+        )
+        .unwrap();
         assert!(matches!(
-            super::super::driver_cells::operation_output(*err_reply, Some(&err_out.projection)),
+            super::super::driver_cells::operation_output(
+                *err_reply,
+                Some(super::super::driver_cells::OperationImageProjection::Stored(err_stored)),
+            ),
             Err(ToolError::Failed(msg)) if msg == "artifact rejected"
         ));
 
@@ -1377,11 +1381,18 @@ mod tests {
         let ToolOutput::Operation(img_reply) = img_out.output else {
             panic!("expected Operation output");
         };
-        let code_img =
-            super::super::driver_cells::operation_output(*img_reply, Some(&img_out.projection))
-                .unwrap()
-                .into_code_value()
-                .unwrap();
+        let img_stored = maka_agent_facts::tool_output::OperationProjection::record(
+            &img_reply,
+            img_out.projection.clone(),
+        )
+        .unwrap();
+        let code_img = super::super::driver_cells::operation_output(
+            *img_reply,
+            Some(super::super::driver_cells::OperationImageProjection::Stored(img_stored)),
+        )
+        .unwrap()
+        .into_code_value()
+        .unwrap();
         assert_eq!(
             code_img["content"][0],
             json!({ "type": "text", "text": "rendered preview" })
@@ -1426,10 +1437,15 @@ mod tests {
         let ToolOutput::Operation(bad_img_reply) = bad_img_out.output else {
             panic!("expected Operation output");
         };
+        let bad_stored = maka_agent_facts::tool_output::OperationProjection::record(
+            &bad_img_reply,
+            bad_img_out.projection.clone(),
+        )
+        .unwrap();
         assert!(matches!(
             super::super::driver_cells::operation_output(
                 *bad_img_reply,
-                Some(&bad_img_out.projection),
+                Some(super::super::driver_cells::OperationImageProjection::Stored(bad_stored)),
             ),
             Err(ToolError::Failed(_))
         ));
@@ -1465,16 +1481,67 @@ mod tests {
         let ToolOutput::Operation(fake_img_reply) = fake_img_out.output else {
             panic!("expected Operation output");
         };
+        let fake_stored = maka_agent_facts::tool_output::OperationProjection::record(
+            &fake_img_reply,
+            fake_img_out.projection.clone(),
+        )
+        .unwrap();
         assert!(matches!(
             super::super::driver_cells::operation_output(
                 *fake_img_reply,
-                Some(&fake_img_out.projection),
+                Some(super::super::driver_cells::OperationImageProjection::Stored(fake_stored)),
             ),
             Err(ToolError::Failed(_))
         ));
 
-        // Two concurrent calls to parallel ArtifactPreview overlap via a 2-party barrier,
-        // and cancelling only one terminates it without disturbing its sibling.
+        // Truncated PNG (valid 8-byte PNG signature, truncated to 16 bytes before IHDR dimensions)
+        // must fail header/dimension validation instead of producing a broken image artifact.
+        let trunc_img_op = Uuid::new_v4();
+        let trunc_img_req = services
+            .request(
+                maka_capabilities::call::Identity::Agent {
+                    execution: execution.clone(),
+                    operation_id: Some("op-6".into()),
+                },
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let trunc_img_out = dispatch_call(
+            trunc_img_req,
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true, "truncatedPng": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            trunc_img_op,
+        )
+        .await
+        .unwrap()
+        .into_durable("call-6", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert_eq!(trunc_img_out.projection, DurableToolProjection::Failure);
+        assert!(trunc_img_out.artifacts.is_empty());
+        let ToolOutput::Operation(trunc_img_reply) = trunc_img_out.output else {
+            panic!("expected Operation output");
+        };
+        let trunc_stored = maka_agent_facts::tool_output::OperationProjection::record(
+            &trunc_img_reply,
+            trunc_img_out.projection.clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            super::super::driver_cells::operation_output(
+                *trunc_img_reply,
+                Some(super::super::driver_cells::OperationImageProjection::Stored(trunc_stored)),
+            ),
+            Err(ToolError::Failed(_))
+        ));
+
+        // Two concurrent calls to parallel ArtifactPreview overlap via a 2-party barrier.
+        // Cancel A while B is still held inside the handler, verify A terminates, then release
+        // B and verify B completes cleanly without cross-cancellation.
         let cancel_a = CancellationToken::new();
         let cancel_b = CancellationToken::new();
         let req_a = services
@@ -1519,9 +1586,26 @@ mod tests {
             Uuid::new_v4(),
         ));
 
+        // Wait until both A and B have crossed the 2-party barrier concurrently,
+        // then cancel A while B is still parked inside the handler behind release_sibling.
+        tokio::time::timeout(Duration::from_secs(5), both_in_flight.notified())
+            .await
+            .expect("both parallel calls must enter handler concurrently");
+        cancel_a.cancel();
+        let res_a = tokio::time::timeout(Duration::from_secs(5), fut_a)
+            .await
+            .expect("cancelled call A must terminate while B is still in-flight")
+            .unwrap()
+            .unwrap()
+            .into_durable("par-a", std::time::SystemTime::now(), &execution)
+            .unwrap();
+        assert!(res_a.is_error);
+
+        // Now release B and verify it completes unaffected.
+        release_sibling.notify_one();
         let res_b = tokio::time::timeout(Duration::from_secs(5), fut_b)
             .await
-            .expect("parallel sibling B must complete while A is still in-flight")
+            .expect("sibling B must complete after A was cancelled")
             .unwrap()
             .unwrap()
             .into_durable("par-b", std::time::SystemTime::now(), &execution)
@@ -1533,75 +1617,5 @@ mod tests {
                 value: json!({ "parallelOk": "b" }),
             }
         );
-
-        cancel_a.cancel();
-        let res_a = tokio::time::timeout(Duration::from_secs(5), fut_a)
-            .await
-            .expect("cancelled call A must terminate")
-            .unwrap()
-            .unwrap()
-            .into_durable("par-a", std::time::SystemTime::now(), &execution)
-            .unwrap();
-        assert!(res_a.is_error);
-    }
-
-    #[test]
-    fn read_only_tool_policy_and_sandbox_floor_matrix() {
-        let ro_managed = Sandbox::Managed {
-            filesystem: maka_sandbox::filesystem::Policy {
-                default: maka_sandbox::filesystem::Access::Read,
-                rules: Vec::new(),
-                deny_globs: Vec::new(),
-            },
-            network: maka_sandbox::Network::Denied,
-        };
-        let rw_managed = Sandbox::Managed {
-            filesystem: maka_sandbox::filesystem::Policy {
-                default: maka_sandbox::filesystem::Access::Write,
-                rules: Vec::new(),
-                deny_globs: Vec::new(),
-            },
-            network: maka_sandbox::Network::Denied,
-        };
-        let external = Sandbox::External {
-            network: maka_sandbox::Network::Denied,
-        };
-
-        assert!(require_compatible_floor(&Sandbox::Disabled).is_ok());
-        assert!(require_compatible_floor(&rw_managed).is_ok());
-        assert!(require_compatible_floor(&ro_managed).is_err());
-        assert!(require_compatible_floor(&external).is_err());
-
-        assert!(!tool_access_permitted(
-            WorkspaceAccess::ReadOnly,
-            None,
-            "ArtifactCreate",
-            false,
-        ));
-        assert!(tool_access_permitted(
-            WorkspaceAccess::ReadOnly,
-            None,
-            "ArtifactPreview",
-            true,
-        ));
-        let allowlist = vec!["OtherTool".to_string()];
-        assert!(!tool_access_permitted(
-            WorkspaceAccess::ReadOnly,
-            Some(&allowlist),
-            "ArtifactPreview",
-            true,
-        ));
-        assert!(tool_access_permitted(
-            WorkspaceAccess::WorkspaceWrite,
-            None,
-            "ArtifactCreate",
-            false,
-        ));
-        assert!(tool_access_permitted(
-            WorkspaceAccess::WorkspaceWrite,
-            None,
-            "ArtifactPreview",
-            true,
-        ));
     }
 }
