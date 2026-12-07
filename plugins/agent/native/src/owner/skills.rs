@@ -457,7 +457,6 @@ fn candidates(value: serde_json::Value) -> Result<SkillCandidates, String> {
     struct Entry {
         #[serde(rename = "ref")]
         reference: String,
-        id: String,
         name: String,
         description: String,
     }
@@ -477,9 +476,16 @@ fn candidates(value: serde_json::Value) -> Result<SkillCandidates, String> {
                             .bytes()
                             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
                 };
-                // Visible manifest names are globally unique after precedence shadowing;
-                // fall back to exact ref only when the display name is not a single token.
-                let token = if is_part(&entry.name) {
+                // Plugin candidates always bind exact ref (short and immune to display-name
+                // truncation or cross-snapshot swap); non-plugin candidates use their unique
+                // visible manifest name to keep composer text free of 64-hex project hashes.
+                let token = if entry.reference.starts_with("plugin:") {
+                    entry
+                        .reference
+                        .split(':')
+                        .all(is_part)
+                        .then_some(entry.reference.as_str())?
+                } else if is_part(&entry.name) {
                     entry.name.as_str()
                 } else {
                     entry
@@ -538,8 +544,14 @@ mod candidate_tests {
         }))
         .unwrap();
         assert_eq!(parsed.skills.len(), 4);
-        assert_eq!(parsed.skills[0].invocation, "/skill:alpha-guide");
-        assert_eq!(parsed.skills[1].invocation, "/skill:beta-guide");
+        assert_eq!(
+            parsed.skills[0].invocation,
+            "/skill:plugin:community.guide-a:guide"
+        );
+        assert_eq!(
+            parsed.skills[1].invocation,
+            "/skill:plugin:community.guide-b:guide"
+        );
         assert_eq!(parsed.skills[2].invocation, "/skill:team-guide");
         assert_eq!(
             parsed.skills[3].invocation,

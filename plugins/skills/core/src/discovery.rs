@@ -607,10 +607,10 @@ Plugin instructions"
                     .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
         };
         let candidate_token = |name: &str, reference: &str| {
-            if is_part(name) {
-                format!("/skill:{name}")
-            } else {
+            if reference.starts_with("plugin:") || !is_part(name) {
                 format!("/skill:{reference}")
+            } else {
+                format!("/skill:{name}")
             }
         };
 
@@ -773,6 +773,86 @@ Plugin instructions"
                 crate::SkillInvocationReceipt::Loaded(r) if r.skill_ref == item.skill.reference
             ));
         }
+
+        // Case 3: plugin A has 129-char name truncated to 128-char plugin B name in search output,
+        //         and plugin A disabled before send while plugin B becomes active with same name.
+        let long_prefix = "a".repeat(128);
+        let long_a = format!("{long_prefix}x");
+        let mut snap3 = DiscoverySnapshot::default();
+        snap3
+            .include_plugin_skills(
+                &[
+                    PluginSkillSource {
+                        package_id: "example.a".into(),
+                        package_label: "A".into(),
+                        skill_id: "kit".into(),
+                        skill_markdown: format!("---\nname: {long_a}\ndescription: A\n---\nA_BODY")
+                            .into_bytes(),
+                        resources: BTreeMap::new(),
+                    },
+                    PluginSkillSource {
+                        package_id: "example.b".into(),
+                        package_label: "B".into(),
+                        skill_id: "kit".into(),
+                        skill_markdown: format!(
+                            "---\nname: {long_prefix}\ndescription: B\n---\nB_BODY"
+                        )
+                        .into_bytes(),
+                        resources: BTreeMap::new(),
+                    },
+                ],
+                0,
+            )
+            .unwrap();
+        let cat3 = crate::Catalog {
+            discovery: &snap3,
+            preferences: &prefs,
+            host: &host,
+        };
+        for item in &cat3.search("", Some(10)).matches {
+            let token = candidate_token(item.skill.name, item.skill.reference);
+            let crate::PreparedInvocation::Ready { result, .. } = cat3.prepare_invocation(
+                &format!("Use {token}"),
+                &[],
+                maka_agent_facts::language::Language::EN,
+            ) else {
+                panic!("expected ready preparation for {}", item.skill.reference);
+            };
+            assert!(matches!(
+                &result.receipts[0],
+                crate::SkillInvocationReceipt::Loaded(r) if r.skill_ref == item.skill.reference
+            ));
+        }
+
+        // Plugin A selected while active -> A deactivated, B activated with same name "guide":
+        // sending A's token MUST fail cleanly (Blocked/NotFound) instead of executing B.
+        let token_a = candidate_token("guide", "plugin:example.a:kit");
+        let mut snap_after_swap = DiscoverySnapshot::default();
+        snap_after_swap
+            .include_plugin_skills(
+                &[PluginSkillSource {
+                    package_id: "example.b".into(),
+                    package_label: "B".into(),
+                    skill_id: "kit".into(),
+                    skill_markdown: b"---\nname: guide\ndescription: B\n---\nB_BODY".to_vec(),
+                    resources: BTreeMap::new(),
+                }],
+                0,
+            )
+            .unwrap();
+        let cat_after_swap = crate::Catalog {
+            discovery: &snap_after_swap,
+            preferences: &prefs,
+            host: &host,
+        };
+        assert!(matches!(
+            cat_after_swap.prepare_invocation(
+                &format!("Use {token_a}"),
+                &[],
+                maka_agent_facts::language::Language::EN,
+            ),
+            crate::PreparedInvocation::Blocked(_)
+        ));
     }
 
     #[test]
