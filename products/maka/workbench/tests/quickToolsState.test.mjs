@@ -20,12 +20,51 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  disabledQuickToolPrefixes,
   groupQuickTools,
+  LEGACY_DISABLED_PLUGINS_KEY,
   migrateDisabledPlugins,
+  migrateLegacyDisabledPlugins,
+  quickToolGroups,
+  quickToolToggleTargets,
   resolveQuickToolPage,
 } from '../app/quick-tools-state.ts';
 import { migrateChoices } from '../app/quick-commands.ts';
 import { migrateUsage } from '../app/quick-results.ts';
+
+function makeManaged(overrides) {
+  return {
+    instance: overrides.instance ?? overrides.path,
+    path: overrides.path,
+    package: {
+      id: overrides.packageId,
+      revision: overrides.revision ?? 'sha256-test',
+    },
+    presentation: overrides.presentation ?? {
+      displayName: overrides.title ?? overrides.packageId,
+      description: '',
+    },
+    usePackage: overrides.usePackage ?? 'ui',
+    structural: overrides.structural ?? false,
+    disabled: overrides.disabled ?? false,
+    parentDisabled: overrides.parentDisabled ?? false,
+    desktopCapabilities: overrides.desktopCapabilities ?? [],
+    contributions: overrides.contributions ?? {},
+  };
+}
+
+function makeMemoryStorage(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  return {
+    map,
+    async getItem(key) {
+      return map.has(key) ? map.get(key) : null;
+    },
+    async removeItem(key) {
+      map.delete(key);
+    },
+  };
+}
 
 test('migrateDisabledPlugins rewrites legacy conversations and full quick-library sub-keys in place', () => {
   const first = migrateDisabledPlugins([
@@ -121,4 +160,286 @@ test('groupQuickTools preserves single-tool keys and collapses multi-tool instan
     ['lib/links', 'lib/snippets', 'lib/notes'],
   );
   assert.equal(groups[2].key, 'sym/tool');
+});
+
+test('quickToolToggleTargets toggles dedicated built-in and community host+UI groups while protecting hybrid/root instances', () => {
+  const calcUi = makeManaged({
+    instance: ['id-calc'],
+    path: ['calculator-ui'],
+    packageId: 'maka.calculator',
+    contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
+  });
+  const communityHost = makeManaged({
+    instance: ['id-comm-host'],
+    path: ['community-acme--quick'],
+    packageId: 'community.quick',
+    usePackage: 'host',
+  });
+  const communityUi = makeManaged({
+    instance: ['id-comm-ui'],
+    path: ['community-acme--quick-ui'],
+    packageId: 'community.quick',
+    usePackage: 'ui',
+    contributions: {
+      tool: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+      panel: { kind: 'view', contract: 'maka.quick-launcher.panel' },
+      prefs: { kind: 'settings', title: { fallback: 'Prefs' } },
+    },
+  });
+  const hybridHost = makeManaged({
+    instance: ['id-hybrid-host'],
+    path: ['hybrid'],
+    packageId: 'community.hybrid',
+    usePackage: 'host',
+  });
+  const hybridUi = makeManaged({
+    instance: ['id-hybrid-ui'],
+    path: ['hybrid-ui'],
+    packageId: 'community.hybrid',
+    usePackage: 'ui',
+    contributions: {
+      tool: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+      stage: { kind: 'stage', title: { fallback: 'Main Stage' } },
+    },
+  });
+  const parentBlocked = makeManaged({
+    instance: ['id-child'],
+    path: ['parent', 'quick-ui'],
+    packageId: 'community.child',
+    disabled: true,
+    parentDisabled: true,
+    contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
+  });
+  const coreOnly = makeManaged({
+    instance: ['id-conv'],
+    path: ['conversations-ui'],
+    packageId: 'maka.conversations',
+    contributions: { session: { kind: 'view', contract: 'maka.conversations.session' } },
+  });
+
+  const groups = quickToolGroups([
+    calcUi,
+    communityHost,
+    communityUi,
+    hybridHost,
+    hybridUi,
+    parentBlocked,
+    coreOnly,
+  ]);
+  assert.equal(groups.length, 4);
+
+  const calcGroup = groups.find((g) => g.primary.package.id === 'maka.calculator');
+  assert.deepEqual(
+    quickToolToggleTargets(calcGroup, false).map((m) => m.instance),
+    [['id-calc']],
+  );
+
+  const communityGroup = groups.find((g) => g.primary.package.id === 'community.quick');
+  assert.deepEqual(
+    quickToolToggleTargets(communityGroup, false).map((m) => m.instance),
+    [['id-comm-host'], ['id-comm-ui']],
+  );
+
+  const hybridGroup = groups.find((g) => g.primary.package.id === 'community.hybrid');
+  assert.deepEqual(quickToolToggleTargets(hybridGroup, false), []);
+
+  const blockedGroup = groups.find((g) => g.primary.package.id === 'community.child');
+  assert.deepEqual(quickToolToggleTargets(blockedGroup, true), []);
+});
+
+test('disabledQuickToolPrefixes collects all disabled quick tool contribution paths from Deployment', () => {
+  const instances = [
+    makeManaged({
+      instance: ['id-lib'],
+      path: ['quick-library-ui'],
+      packageId: 'maka.quick-library',
+      disabled: true,
+      contributions: {
+        links: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+        snippets: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+        notes: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+        linksSettings: { kind: 'settings', title: { fallback: 'Links' } },
+      },
+    }),
+    makeManaged({
+      instance: ['id-calc'],
+      path: ['calculator-ui'],
+      packageId: 'maka.calculator',
+      disabled: false,
+      contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
+    }),
+    makeManaged({
+      instance: ['id-child'],
+      path: ['sub', 'tool-ui'],
+      packageId: 'community.sub',
+      disabled: false,
+      parentDisabled: true,
+      contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
+    }),
+  ];
+
+  assert.deepEqual(disabledQuickToolPrefixes(instances), [
+    'quick-library-ui/links/',
+    'quick-library-ui/snippets/',
+    'quick-library-ui/notes/',
+    'sub/tool-ui/tool/',
+  ]);
+});
+
+test('migrateLegacyDisabledPlugins migrates in place once, handles CAS conflict retry, and removes legacy key', async () => {
+  let revision = 4;
+  let conflictOnce = true;
+  const disabledSet = new Set(['id-already']);
+  const calls = [];
+  const baseInstances = () => [
+    makeManaged({
+      instance: ['id-chat'],
+      path: ['quick-chat-ui'],
+      packageId: 'maka.quick-chat',
+      disabled: disabledSet.has('id-chat'),
+      contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
+    }),
+    makeManaged({
+      instance: ['id-lib'],
+      path: ['quick-library-ui'],
+      packageId: 'maka.quick-library',
+      disabled: disabledSet.has('id-lib'),
+      contributions: {
+        links: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+        snippets: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+        notes: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+      },
+    }),
+    makeManaged({
+      instance: ['id-already'],
+      path: ['symbols-ui'],
+      packageId: 'maka.symbols',
+      disabled: disabledSet.has('id-already'),
+      contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
+    }),
+  ];
+  const deployment = {
+    async instances() {
+      return {
+        source: { stateDomain: 'local', deployment: 'app', revision },
+        instances: baseInstances(),
+      };
+    },
+    async setEnabled(input) {
+      calls.push(input);
+      if (conflictOnce) {
+        conflictOnce = false;
+        revision += 1;
+        return { status: 'conflict', currentRevision: revision };
+      }
+      assert.equal(input.expectedRevision, revision);
+      for (const id of [input.instance, ...(input.related ?? [])]) {
+        if (!input.enabled) disabledSet.add(id[0]);
+      }
+      revision += 1;
+      return {
+        status: 'committed',
+        value: { stateDomain: 'local', deployment: 'app', revision },
+      };
+    },
+  };
+
+  const storage = makeMemoryStorage({
+    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([
+      JSON.stringify(['conversations-ui']),
+      JSON.stringify(['quick-library-ui', 'links']),
+      JSON.stringify(['quick-library-ui', 'snippets']),
+      JSON.stringify(['quick-library-ui', 'notes']),
+      JSON.stringify(['symbols-ui']),
+      JSON.stringify(['nonexistent-ui']),
+    ]),
+  });
+
+  const first = await migrateLegacyDisabledPlugins(storage, deployment);
+  assert.equal(first.migrated, true);
+  assert.equal(storage.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(
+    new Set([calls[1].instance[0], ...(calls[1].related ?? []).map((id) => id[0])]),
+    new Set(['id-chat', 'id-lib']),
+  );
+  assert.equal(disabledSet.has('id-chat'), true);
+  assert.equal(disabledSet.has('id-lib'), true);
+
+  // Second run is a no-op (idempotent).
+  const second = await migrateLegacyDisabledPlugins(storage, deployment);
+  assert.equal(second.migrated, false);
+  assert.equal(calls.length, 2);
+});
+
+test('migrateLegacyDisabledPlugins cleans up obsolete empty or already-disabled keys without mutating deployment', async () => {
+  let mutated = false;
+  const deployment = {
+    async instances() {
+      return {
+        source: { stateDomain: 'local', deployment: 'app', revision: 1 },
+        instances: [
+          makeManaged({
+            instance: ['id-calc'],
+            path: ['calculator-ui'],
+            packageId: 'maka.calculator',
+            disabled: true,
+            contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
+          }),
+        ],
+      };
+    },
+    async setEnabled() {
+      mutated = true;
+      return {
+        status: 'committed',
+        value: { stateDomain: 'local', deployment: 'app', revision: 2 },
+      };
+    },
+  };
+
+  const storage = makeMemoryStorage({
+    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([
+      JSON.stringify(['calculator-ui']),
+      JSON.stringify(['removed-plugin-ui']),
+    ]),
+  });
+  const result = await migrateLegacyDisabledPlugins(storage, deployment);
+  assert.equal(result.migrated, true);
+  assert.equal(mutated, false);
+  assert.equal(storage.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
+});
+
+test('migrateLegacyDisabledPlugins preserves legacy key on rejection or damaged JSON so retry never loses data', async () => {
+  const deployment = {
+    async instances() {
+      return {
+        source: { stateDomain: 'local', deployment: 'app', revision: 1 },
+        instances: [
+          makeManaged({
+            instance: ['id-calc'],
+            path: ['calculator-ui'],
+            packageId: 'maka.calculator',
+            disabled: false,
+            contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
+          }),
+        ],
+      };
+    },
+    async setEnabled() {
+      return { status: 'rejected', reason: 'instance_unavailable', diagnostic: 'locked' };
+    },
+  };
+
+  const rejectedStorage = makeMemoryStorage({
+    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([JSON.stringify(['calculator-ui'])]),
+  });
+  await assert.rejects(() => migrateLegacyDisabledPlugins(rejectedStorage, deployment), /locked/);
+  assert.equal(rejectedStorage.map.has(LEGACY_DISABLED_PLUGINS_KEY), true);
+
+  const damagedStorage = makeMemoryStorage({
+    [LEGACY_DISABLED_PLUGINS_KEY]: '{"not":"an array"}',
+  });
+  await assert.rejects(() => migrateLegacyDisabledPlugins(damagedStorage, deployment), /damaged/);
+  assert.equal(damagedStorage.map.has(LEGACY_DISABLED_PLUGINS_KEY), true);
 });

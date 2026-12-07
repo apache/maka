@@ -846,14 +846,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               <PluginSettings
                 owner={plugins}
                 quickTool={(instance) =>
-                  runtime
-                    .contributions()
-                    .some(
-                      (item) =>
-                        item.declaration.kind === 'view' &&
-                        item.declaration.contract === quickToolView.id &&
-                        sameValue(item.instance.instance, instance.instance),
-                    )
+                  Object.values(instance.contributions ?? {}).some(
+                    (item) => item?.kind === 'view' && item.contract === quickToolView.id,
+                  )
                 }
               />
             ),

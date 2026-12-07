@@ -128,6 +128,10 @@ impl Manager {
                     .ui_entry()
                     .map(|entry| entry.desktop_capabilities.clone())
                     .unwrap_or_default(),
+                contributions: instance
+                    .ui_entry()
+                    .map(|entry| entry.contributions.clone())
+                    .unwrap_or_default(),
             })
             .collect();
         let next = remaining.next().map(|_| {

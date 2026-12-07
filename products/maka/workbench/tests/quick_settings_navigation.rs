@@ -105,7 +105,27 @@ fn clicking_tool_switch_keeps_arrow_and_enter_navigation_working() {
     app.wait_for("text:Alpha").unwrap();
     app.press_key("up").unwrap();
     app.press_key("enter").unwrap();
+    app.wait_for("text:disabled:").unwrap();
+    app.press_key("enter").unwrap();
     app.wait_for("text:Beta One").unwrap();
+}
+
+#[test]
+fn external_deployment_toggle_closes_open_tool_settings_and_syncs_switch() {
+    let mut app = quick_settings_app();
+    app.wait_for("text:Alpha").unwrap();
+    app.wait_for("text:disabled:").unwrap();
+
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:Beta One").unwrap();
+
+    app.press_key("f6").unwrap();
+    app.wait_for("text:disabled:Beta").unwrap();
+    app.wait_for("text:Alpha").unwrap();
+
+    app.press_key("f6").unwrap();
+    app.wait_for("text:disabled:").unwrap();
 }
 
 #[test]

@@ -189,6 +189,8 @@ pub struct ManagedInstance {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub desktop_capabilities: Vec<crate::package::DesktopCapability>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub contributions: BTreeMap<String, crate::package::UiContribution>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

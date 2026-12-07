@@ -885,11 +885,7 @@ export function createPluginSettings(
       enabled.set(true);
       rootUi.activate();
       cancelRead();
-      if (!inventory()) void load();
-      else {
-        const group = selectedGroup();
-        if (group && !detailFields() && !editor()) void readGroupFields(group, inventory()!.source);
-      }
+      if (!editor()) void load();
     },
     deactivate() {
       enabled.set(false);

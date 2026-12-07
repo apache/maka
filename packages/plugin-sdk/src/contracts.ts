@@ -93047,6 +93047,12 @@ export const contracts: {
                       $ref: '#/$defs/DesktopCapability',
                     },
                   },
+                  contributions: {
+                    type: 'object',
+                    additionalProperties: {
+                      $ref: '#/$defs/UiContribution',
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -93139,6 +93145,185 @@ export const contracts: {
               DesktopCapability: {
                 type: 'string',
                 enum: ['keyMapping', 'menuBarItems'],
+              },
+              UiContribution: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'root',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'view',
+                      },
+                      contract: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'contract'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'stage',
+                      },
+                      title: {
+                        $ref: '#/$defs/UiText',
+                      },
+                      icon: {
+                        type: ['string', 'null'],
+                      },
+                      shortcut: {
+                        type: ['string', 'null'],
+                      },
+                      order: {
+                        type: ['integer', 'null'],
+                        format: 'int32',
+                      },
+                      singleton: {
+                        type: 'boolean',
+                        default: false,
+                      },
+                      launchpad: {
+                        type: 'boolean',
+                        default: false,
+                      },
+                      schemes: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                      extensions: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'title'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'command',
+                      },
+                      title: {
+                        $ref: '#/$defs/UiText',
+                      },
+                      description: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/UiText',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                      shortcut: {
+                        type: ['string', 'null'],
+                      },
+                      order: {
+                        type: ['integer', 'null'],
+                        format: 'int32',
+                      },
+                      trigger: {
+                        type: ['string', 'null'],
+                      },
+                      takesArgument: {
+                        type: 'boolean',
+                        default: false,
+                      },
+                      hint: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/UiText',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'title'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'tool_renderer',
+                      },
+                      presentation: {
+                        type: 'string',
+                      },
+                      title: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/UiText',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                      icon: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'presentation'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'settings',
+                      },
+                      title: {
+                        $ref: '#/$defs/UiText',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'title'],
+                  },
+                ],
+              },
+              UiText: {
+                type: 'object',
+                properties: {
+                  fallback: {
+                    type: 'string',
+                  },
+                  translations: {
+                    type: 'object',
+                    additionalProperties: {
+                      type: 'string',
+                    },
+                    default: {},
+                  },
+                },
+                additionalProperties: false,
+                required: ['fallback'],
               },
             },
           },
