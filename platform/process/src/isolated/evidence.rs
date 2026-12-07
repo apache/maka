@@ -191,10 +191,26 @@ mod watch {
             if self.failed.load(Ordering::Acquire) {
                 return Err(io::Error::other("original evidence notification unavailable").into());
             }
-            self.changed
-                .recv()
+            if matches!(self.interest, EvidenceInterest::Cleanup) {
+                // Re-check periodically so a helper killed via SIGKILL without
+                // writing closure.json still converges via its released lock/PID.
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    self.changed.recv(),
+                )
                 .await
-                .ok_or_else(|| io::Error::other("original evidence observer closed"))?;
+                {
+                    Ok(Some(())) | Err(_) => {}
+                    Ok(None) => {
+                        return Err(io::Error::other("original evidence observer closed").into());
+                    }
+                }
+            } else {
+                self.changed
+                    .recv()
+                    .await
+                    .ok_or_else(|| io::Error::other("original evidence observer closed"))?;
+            }
             if self.failed.load(Ordering::Acquire) {
                 return Err(io::Error::other("original evidence notification unavailable").into());
             }
@@ -282,9 +298,26 @@ fn task_receipt(pinned: &Pinned) -> io::Result<TaskReceipt> {
 pub(super) fn snapshot_identity(owner: &File) -> io::Result<super::FileIdentity> {
     file_identity(&open_regular(owner, "snapshot.json")?)
 }
+fn session_owner_exited(pinned: &Pinned) -> io::Result<Option<Closure>> {
+    let Some(lock) = open_optional(&pinned.owner, "session.lock")? else {
+        return Ok(None);
+    };
+    match lock.try_lock_shared() {
+        Ok(()) => {
+            let _ = lock.unlock();
+            Ok(Some(Closure::SessionClosed {
+                resource: pinned.path.clone(),
+                snapshot: snapshot_identity(&pinned.owner)?,
+            }))
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 fn read_closure(pinned: &Pinned) -> io::Result<Option<Closure>> {
     let Some(file) = open_optional(&pinned.owner, "closure.json")? else {
-        return Ok(None);
+        return session_owner_exited(pinned);
     };
     let closure: Closure = read_json(file)?;
     let (resource, snapshot) = match &closure {
@@ -404,45 +437,24 @@ pub async fn closed_evidence(descriptor: &Descriptor) -> Result<Option<ClosedEvi
 }
 
 fn read_closed(resource: PathBuf) -> io::Result<Option<ClosedEvidence>> {
-    let Pinned {
-        resource: resource_fd,
-        owner,
-        ..
-    } = pin(&resource)?;
-
-    let Some(closure_file) = open_optional(&owner, "closure.json")? else {
+    let pinned = pin(&resource)?;
+    let Some(closure) = read_closure(&pinned)? else {
         return Ok(None);
     };
-    let closure: Closure = read_json(closure_file)?;
-    if !closure.is_closed() {
-        return Err(invalid("original task group or streams are not closed"));
-    }
     let (exit_code, signal) = match closure {
         Closure::GroupClosed {
-            exit_code,
-            signal,
-            resource: original,
-            snapshot,
-            ..
-        } => {
-            if original != resource || snapshot != snapshot_identity(&owner)? {
-                return Err(invalid("closure differs from original resource"));
-            }
-            (exit_code, signal)
-        }
-        Closure::SessionClosed {
-            resource: original,
-            snapshot,
-        } => {
-            if original != resource || snapshot != snapshot_identity(&owner)? {
-                return Err(invalid("session closure differs from original resource"));
-            }
-            (None, None)
-        }
+            exit_code, signal, ..
+        } => (exit_code, signal),
+        Closure::SessionClosed { .. } => (None, None),
         Closure::NeverLaunched { .. } => {
             return Err(invalid("unlaunched task has no native protocol stream"));
         }
     };
+    let Pinned {
+        resource: resource_fd,
+        owner,
+        ..
+    } = pinned;
     let started: Started = read_json(open_regular(&owner, "started.json")?)?;
     if started.helper_pid == 0 {
         return Err(invalid("invalid original owner receipt"));

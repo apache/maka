@@ -584,25 +584,31 @@ impl RunView {
                 )
             },
             crate::external_effects::ExternalEffect::ended_unknown,
+            true,
         )
     }
 
     pub fn blocks_continuation(&self) -> bool {
-        self.blocks_successor(|_| false, |_| false)
+        self.blocks_successor(|_| false, |_| false, false)
     }
 
     fn blocks_successor(
         &self,
         ignore_unknown_tool: impl Fn(&Tool) -> bool,
         ignore_unknown_external: impl Fn(&crate::external_effects::ExternalEffect) -> bool,
+        ignore_failed_cell_cleanup: bool,
     ) -> bool {
         (self.terminal == Some(Terminal::Failed) || self.cancelled_by_risk)
-            && self.has_unsettled_recovery_except(ignore_unknown_tool, ignore_unknown_external)
+            && self.has_unsettled_recovery_except(
+                ignore_unknown_tool,
+                ignore_unknown_external,
+                ignore_failed_cell_cleanup,
+            )
             && !self.interrupted_host_calls()
     }
 
     pub fn has_unsettled_recovery(&self) -> bool {
-        self.has_unsettled_recovery_except(|_| false, |_| false)
+        self.has_unsettled_recovery_except(|_| false, |_| false, false)
     }
 
     pub(crate) fn closed_native_process(&self) -> bool {
@@ -618,6 +624,7 @@ impl RunView {
         &self,
         ignore_unknown_tool: impl Fn(&Tool) -> bool,
         ignore_unknown_external: impl Fn(&crate::external_effects::ExternalEffect) -> bool,
+        ignore_failed_cell_cleanup: bool,
     ) -> bool {
         let closed_native_process = self.closed_native_process();
         let sealed_provider_call =
@@ -655,9 +662,10 @@ impl RunView {
                     .is_none_or(|tool| self.tool_unsettled(tool));
             }
             if let BlockerKind::CodeCellRecoveryUnavailable { cell } = reason {
-                return self
-                    .recovery_cell(cell)
-                    .is_none_or(|cell| cell.has_unsettled_effects());
+                return self.recovery_cell(cell).is_none_or(|cell| {
+                    cell.has_unsettled_effects()
+                        && !(ignore_failed_cell_cleanup && cell.settled_for_cancellation())
+                });
             }
             if closed_native_process
                 && matches!(reason, BlockerKind::ExternalTaskUnobservable { .. })
@@ -674,7 +682,10 @@ impl RunView {
         }) || self.tools.values().any(|tool| {
             !ignore_unknown_tool(tool) && !sealed_provider_call(tool) && self.tool_unsettled(tool)
         }) || self.attempts.values().any(attempt_unsettled)
-            || self.cells.values().any(|cell| cell.has_unsettled_effects())
+            || self.cells.values().any(|cell| {
+                cell.has_unsettled_effects()
+                    && !(ignore_failed_cell_cleanup && cell.settled_for_cancellation())
+            })
             || self.external.as_ref().is_some_and(|task| {
                 task.admitted
                     && (task.closed.is_none() && !closed_native_process
@@ -2494,9 +2505,12 @@ impl RunView {
             .ok_or_else(|| StoreError::InvalidTransition("unknown resolved blocker".into()))?;
         let resolvable = match &current.reason {
             BlockerKind::CurrentAuthorityUnavailable { .. } => true,
-            BlockerKind::CodeCellRecoveryUnavailable { cell } => self
-                .recovery_cell(cell)
-                .is_some_and(|cell| !cell.has_unsettled_effects()),
+            BlockerKind::CodeCellRecoveryUnavailable { cell } => {
+                self.recovery_cell(cell).is_some_and(|cell| {
+                    !cell.has_unsettled_effects()
+                        || (self.stopped && cell.settled_for_cancellation())
+                })
+            }
             _ => false,
         };
         require(

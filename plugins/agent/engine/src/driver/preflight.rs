@@ -305,9 +305,10 @@ impl Engine {
             };
             let pending_cells = match terminal {
                 Terminal::Completed => view.cells.values().any(|cell| cell.pending()),
-                Terminal::Cancelled | Terminal::Failed => {
-                    view.cells.values().any(|cell| cell.has_unsettled_effects())
-                }
+                Terminal::Cancelled | Terminal::Failed => view
+                    .cells
+                    .values()
+                    .any(|cell| cell.has_unsettled_effects() && !cell.settled_for_cancellation()),
             };
             if pending_cells {
                 return Ok(None);

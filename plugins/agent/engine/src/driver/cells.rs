@@ -37,7 +37,10 @@ impl Engine {
                 return None;
             }
             view.recovery_cell(cell)
-                .filter(|cell| !cell.has_unsettled_effects())
+                .filter(|cell| {
+                    !cell.has_unsettled_effects()
+                        || (view.stopped && cell.settled_for_cancellation())
+                })
                 .map(|cell| (*id, cell.id))
         }) else {
             return Ok(false);

@@ -590,9 +590,10 @@ fn cell_action(view: &RunView, live: &Live, fenced: bool) -> Option<Action> {
                 )
             })
             || (interrupted && cell.children.values().any(|child| !child.known()));
-        let blocked = cell.blocks_effect_admission()
+        let blocked = (cell.blocks_effect_admission()
             || unknown
-            || (fenced && cell.children.values().any(|child| !child.known()));
+            || (fenced && cell.children.values().any(|child| !child.known())))
+            && !(view.stopped && cell.settled_for_cancellation());
         if blocked && !acknowledged {
             return Some(
                 if view
@@ -1198,6 +1199,13 @@ fn next_action(
                         && !matches!(
                             blocker.reason,
                             BlockerKind::CurrentAuthorityUnavailable { .. }
+                        )
+                        && !matches!(
+                            &blocker.reason,
+                            BlockerKind::CodeCellRecoveryUnavailable { cell }
+                                if view
+                                    .recovery_cell(cell)
+                                    .is_some_and(|cell| cell.settled_for_cancellation())
                         )
                 }) {
                     return Action::Idle;

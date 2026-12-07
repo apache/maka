@@ -3608,3 +3608,108 @@ async fn antigravity_falls_back_to_user_block_and_supersedes_after_upgrade() {
         Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
     }
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_recovers_after_front_supervisor_sigkill_without_closure_receipt() {
+    let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
+        phase(
+            "enable Antigravity ACP",
+            rig.configure(&mut anchor, &bootstrap, "antigravity"),
+        )
+        .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let (session, run) = phase(
+            "send first prompt",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "ACP-sigkill-front",
+                "Antigravity front crash",
+                true,
+                "antigravity",
+            ),
+        )
+        .await?;
+        let original = phase(
+            "first ACP prompt delivered",
+            rig.controller.event("ACP-sigkill-front", "ready"),
+        )
+        .await?;
+        let _before = phase(
+            "first ACP output saved",
+            checkpoint(&sdk, &session, &run, &original["checkpoint"]),
+        )
+        .await?;
+        let agy_pid = original["pid"].as_u64().unwrap();
+        let resource = rig.resource(agy_pid).await?;
+        let started: Value = serde_json::from_slice(
+            &tokio::fs::read(resource.resource_ref.join("owner/started.json"))
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let helper_pid = started["helperPid"].as_u64().unwrap() as i32;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        // Kill the front supervisor process group with SIGKILL so owner/closure.json is never written.
+        // SAFETY: sending SIGKILL to isolated test-owned child process group and worker PID.
+        unsafe {
+            libc::kill(-helper_pid, libc::SIGKILL);
+            libc::kill(agy_pid as i32, libc::SIGKILL);
+        }
+        phase("kill and reap original Host", rig.hosts[0].sigkill()).await?;
+        assert!(
+            !resource.resource_ref.join("owner/closure.json").exists(),
+            "SIGKILLed supervisor must not have written closure.json"
+        );
+
+        let (mut reopened, recovery) = phase("reopen the same Root", rig.start()).await?;
+        phase(
+            "interrupted Run converges via released session.lock",
+            terminal_state(&recovery, &session, &run, "cancelled"),
+        )
+        .await?;
+        let next = phase(
+            "send a follow-up message after unsealed crash recovery",
+            send_native(
+                &recovery,
+                &session,
+                "ACP-wake",
+                "Antigravity front crash",
+                false,
+            ),
+        )
+        .await?;
+        assert_ne!(next, run);
+        let resumed = phase(
+            "follow-up prompt reaches Antigravity",
+            rig.controller.event("ACP-wake", "ready"),
+        )
+        .await?;
+        assert_eq!(resumed["thread"], original["thread"]);
+        phase(
+            "follow-up completes",
+            terminal_state(&recovery, &session, &next, "completed"),
+        )
+        .await?;
+
+        recovery.close().await?;
+        rig.clients.pop();
+        phase("quit reopened Host", rig.hosts[1].quit(&mut reopened)).await?;
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}

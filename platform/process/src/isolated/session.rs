@@ -24,13 +24,14 @@ use std::{io, path::PathBuf};
 pub struct SessionSpool {
     resource: PathBuf,
     snapshot: FileIdentity,
+    _lock: std::fs::File,
     pub input: tokio::fs::File,
     pub output: tokio::fs::File,
 }
 impl SessionSpool {
     pub async fn open(resource: Descriptor) -> io::Result<Self> {
         let path = resource.resource_ref.clone();
-        let (snapshot, input, output) = tokio::task::spawn_blocking(move || {
+        let (snapshot, lock, input, output) = tokio::task::spawn_blocking(move || {
             use std::io::Write;
             let pinned = evidence::pin(&path)?;
             let snapshot = evidence::snapshot_identity(&pinned.owner)?;
@@ -53,6 +54,10 @@ impl SessionSpool {
                 #[cfg(windows)]
                 super::fs::create(&pinned.owner, name.as_ref())
             };
+            // Hold an OS-level exclusive lock before writing started.json so an
+            // observer can prove helper exit even after SIGKILL or sudden crash.
+            let lock = file("session.lock")?;
+            lock.try_lock().map_err(io::Error::other)?;
             let mut started = file("started.json")?;
             started.write_all(
                 &serde_json::to_vec(&Started {
@@ -64,13 +69,14 @@ impl SessionSpool {
             let input = file("stdin.bin")?;
             let output = file("stdout.bin")?;
             file("stderr.bin")?;
-            Ok::<_, io::Error>((snapshot, input, output))
+            Ok::<_, io::Error>((snapshot, lock, input, output))
         })
         .await
         .map_err(io::Error::other)??;
         Ok(Self {
             resource: resource.resource_ref,
             snapshot,
+            _lock: lock,
             input: tokio::fs::File::from_std(input),
             output: tokio::fs::File::from_std(output),
         })

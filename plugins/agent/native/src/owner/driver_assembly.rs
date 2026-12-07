@@ -473,7 +473,9 @@ impl Owner {
                                         if cell.owner.run() != Some(current.run) {
                                             continue;
                                         }
-                                        if cell.has_unsettled_effects() {
+                                        if cell.has_unsettled_effects()
+                                            && !(current.stopped && cell.settled_for_cancellation())
+                                        {
                                             match cells.observe_original_cell(&current, cell).await {
                                                 Ok(_) | Err(RunError::Blocked(_)) => {}
                                                 Err(RunError::Tool(

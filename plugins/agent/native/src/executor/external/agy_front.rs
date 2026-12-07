@@ -85,6 +85,8 @@ pub(super) async fn open(
     };
 
     let mut command = tokio::process::Command::new(owner.helper_executable());
+    #[cfg(unix)]
+    command.process_group(0);
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
@@ -338,10 +340,46 @@ pub async fn serve_front() -> io::Result<()> {
     let mut max_client_id = 0u64;
     let mut host_detached = false;
     let mut close_deadline: Option<tokio::time::Instant> = None;
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let wait_termination = async {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = sigterm.recv() => {}
+            _ = sigint.recv() => {}
+        }
+        #[cfg(not(unix))]
+        std::future::pending::<()>().await;
+    };
+    tokio::pin!(wait_termination);
+    let mut signal_received = false;
 
     let pump: io::Result<()> = async {
         loop {
             tokio::select! {
+                () = &mut wait_termination, if !signal_received => {
+                    signal_received = true;
+                    host_detached = true;
+                    match &state {
+                        SessionState::Open { session_id } => {
+                            let close_id = max_client_id.saturating_add(1);
+                            let close = json!({
+                                "jsonrpc": "2.0",
+                                "id": close_id,
+                                "method": "session/close",
+                                "params": { "sessionId": session_id }
+                            });
+                            if write_json_line(&mut stdin, &close).await.is_err() {
+                                break;
+                            }
+                            state = SessionState::Closing { close_id };
+                            close_deadline = Some(tokio::time::Instant::now() + CLOSE_TIMEOUT);
+                        }
+                        SessionState::Opening { .. } | SessionState::Closing { .. } => break,
+                    }
+                }
                 row = host_in.next(), if !host_detached => match row {
                     Some(Ok(row)) => {
                         write_line(&mut spool.input, &row).await?;
