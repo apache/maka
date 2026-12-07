@@ -1786,14 +1786,17 @@ export function createConversationUi(
     }
     const token = workerReferenceToken(worker);
     if (editor?.insertReference) {
-      void editor.insertReference(token).then((result) => {
-        if (result === 'applied' || result === 'composing') return;
-        const latest = handle();
-        if (!latest || latest.sessionId !== botSession() || !latest.editable()) return;
-        const { next, inserted } = insertWorkerReferenceDraft(latest.draft(), worker);
-        if (inserted) latest.changeDraft(next);
-        latest.focus();
-      });
+      void editor
+        .insertReference(token)
+        .then((result) => {
+          if (result === 'applied' || result === 'composing') return;
+          const latest = handle();
+          if (!latest || latest.sessionId !== botSession() || !latest.editable()) return;
+          const { next, inserted } = insertWorkerReferenceDraft(latest.draft(), worker);
+          if (inserted) latest.changeDraft(next);
+          latest.focus();
+        })
+        .catch(() => undefined);
       return;
     }
     const { next, inserted } = insertWorkerReferenceDraft(owner.draft(), worker);

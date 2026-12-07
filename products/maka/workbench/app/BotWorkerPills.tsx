@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, Overlay, platform, signal, Text, View, windowSize } from 'nsh';
+import {
+  cleanup,
+  computed,
+  effect,
+  Overlay,
+  platform,
+  signal,
+  Text,
+  untracked,
+  View,
+  windowSize,
+} from 'nsh';
 import { ContextMenu, MenuItem, Tooltip } from 'nsh/base';
 import type { ComposerDropBounds } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { ActiveWorker } from './botTranscriptCore';
@@ -136,23 +147,25 @@ export function BotWorkerPills(props: {
   });
 
   effect(() => {
-    if (props.workers().length <= DEFAULT_VISIBLE_WORKER_PILLS && expanded()) {
+    if (props.workers().length <= DEFAULT_VISIBLE_WORKER_PILLS && untracked(expanded)) {
       expanded.set(false);
     }
   });
 
   // NSH responder-owning views do not emit onResponderTerminate when unmounted mid-drag.
   effect(() => {
-    const current = dragging();
+    const allowed = canDrag();
+    const visible = visibleWorkers();
+    const current = untracked(dragging);
     if (!current) return;
-    if (!canDrag() || !visibleWorkers().some((worker) => worker.id === current.worker.id)) {
+    if (!allowed || !visible.some((worker) => worker.id === current.worker.id)) {
       dragController.cancel();
     }
   });
 
   effect(() => {
     windowSize();
-    if (dragging() !== null) dragController.refresh();
+    if (untracked(dragging) !== null) dragController.refresh();
   });
 
   const hiddenCount = () => Math.max(0, props.workers().length - DEFAULT_VISIBLE_WORKER_PILLS);

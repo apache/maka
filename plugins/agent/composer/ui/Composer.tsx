@@ -1015,11 +1015,17 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                               if (!validSelection(text, currentSelection)) return 'rejected';
                               const edit = referenceEdit(text, currentSelection, null, token);
                               completion.close();
-                              const applied = await node.replaceRange({
-                                ...edit,
-                                expectedText: text,
-                                expectedSelection: currentSelection,
-                              });
+                              let applied: boolean;
+                              try {
+                                applied = await node.replaceRange({
+                                  ...edit,
+                                  expectedText: text,
+                                  expectedSelection: currentSelection,
+                                });
+                              } catch {
+                                return 'rejected';
+                              }
+                              if ((props.session() ?? pending()) !== target) return 'rejected';
                               if (!applied) {
                                 return node.composing() || completion.composing()
                                   ? 'composing'
