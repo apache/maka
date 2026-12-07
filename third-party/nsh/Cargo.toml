@@ -705,6 +705,15 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.fdeflate]
 opt-level = 3
+# Web packaging precompression (Brotli 11 + gzip 9): unoptimized, a 6 MB bundle takes minutes.
+[profile.dev.package.brotli]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.zlib-rs]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
 
 # Code that runs on loads and one-off events, not every frame (highlighting
 # a code block, drawing an SVG, decoding an image, checking a signature, a TLS

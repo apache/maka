@@ -816,6 +816,9 @@ struct PackageArgs {
     /// Not for an app with Rust components or wasm-bindgen glue.
     #[arg(long)]
     shared_runtime: bool,
+    /// Web only: which precompressed sidecars to write (`all`, `gzip`, or `none`).
+    #[arg(long, value_enum, default_value_t)]
+    precompress: web::Precompress,
 }
 
 /// `nsh component`'s actions.
@@ -1344,6 +1347,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 device,
                 asset_url,
                 shared_runtime,
+                precompress,
             } = *args;
             let mut config = package::read_config(&entry)?;
             config.name = name.or(config.name);
@@ -1373,6 +1377,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 device: device.as_deref(),
                 asset_url: asset_url.as_deref(),
                 shared_runtime,
+                precompress,
                 development: false,
             })
         }
@@ -1934,5 +1939,28 @@ mod command_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn package_precompress_flag_defaults_to_all_and_accepts_gzip_and_none() {
+        use crate::web::Precompress;
+        let default = Cli::try_parse_from(["nsh", "package", "--target", "web"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Command::Package(ref args) if args.precompress == Precompress::All
+        ));
+        for (flag, expected) in [
+            ("all", Precompress::All),
+            ("gzip", Precompress::Gzip),
+            ("none", Precompress::None),
+        ] {
+            let parsed =
+                Cli::try_parse_from(["nsh", "package", "--target", "web", "--precompress", flag])
+                    .unwrap();
+            assert!(matches!(
+                parsed.command,
+                Command::Package(ref args) if args.precompress == expected
+            ));
+        }
     }
 }

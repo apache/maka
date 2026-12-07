@@ -33,9 +33,24 @@ const COMPRESSIBLE: &[&str] = &[
 /// Files smaller than this are sent as they are.
 const MIN_BYTES: u64 = 1024;
 
-/// Writes `<file>.br` and `<file>.gz` next to each compressible file in
-/// `dir`, each only when it is smaller than the file.
-pub(crate) fn precompress(dir: &Path) -> anyhow::Result<()> {
+/// Which precompressed sidecars `nsh package --target web` writes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Precompress {
+    /// Both `.br` (Brotli 11) and `.gz` (gzip 9).
+    #[default]
+    All,
+    /// Only `.gz` (gzip 9), skipping Brotli 11 when the host serves gzip only.
+    Gzip,
+    /// No precompressed sidecars.
+    None,
+}
+
+/// Writes precompressed sidecars next to each compressible file in `dir`,
+/// each only when it is smaller than the file.
+pub(crate) fn precompress(dir: &Path, mode: Precompress) -> anyhow::Result<()> {
+    if mode == Precompress::None {
+        return Ok(());
+    }
     let mut files = Vec::new();
     collect(dir, &mut files)?;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -51,7 +66,7 @@ pub(crate) fn precompress(dir: &Path) -> anyhow::Result<()> {
                         let Some((path, _)) = files.get(i) else {
                             return Ok(());
                         };
-                        compress(path)?;
+                        compress(path, mode)?;
                     }
                 })
             })
@@ -83,10 +98,19 @@ fn collect(dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn compress(path: &Path) -> anyhow::Result<()> {
+fn compress(path: &Path, mode: Precompress) -> anyhow::Result<()> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let mut br = Vec::with_capacity(bytes.len() / 3);
-    {
+    let write_if_smaller = |ext: &str, out: Vec<u8>| -> anyhow::Result<()> {
+        if out.len() < bytes.len() {
+            let mut name = path.as_os_str().to_owned();
+            name.push(".");
+            name.push(ext);
+            fs::write(&name, out).with_context(|| format!("write {}", path.display()))?;
+        }
+        Ok(())
+    };
+    if mode == Precompress::All {
+        let mut br = Vec::with_capacity(bytes.len() / 3);
         let params = brotli::enc::BrotliEncoderParams {
             quality: 11,
             lgwin: 24,
@@ -94,21 +118,14 @@ fn compress(path: &Path) -> anyhow::Result<()> {
             ..Default::default()
         };
         brotli::BrotliCompress(&mut &bytes[..], &mut br, &params)?;
+        write_if_smaller("br", br)?;
     }
     let mut gz = flate2::write::GzEncoder::new(
         Vec::with_capacity(bytes.len() / 2),
         flate2::Compression::best(),
     );
     gz.write_all(&bytes)?;
-    let gz = gz.finish()?;
-    for (ext, out) in [("br", br), ("gz", gz)] {
-        if out.len() < bytes.len() {
-            let mut name = path.as_os_str().to_owned();
-            name.push(".");
-            name.push(ext);
-            fs::write(&name, out).with_context(|| format!("write {}", path.display()))?;
-        }
-    }
+    write_if_smaller("gz", gz.finish()?)?;
     Ok(())
 }
 
@@ -131,7 +148,7 @@ mod tests {
         fs::write(dir.join("sub/nsh.wasm"), text.as_bytes()).unwrap();
         fs::write(dir.join("small.js"), "x").unwrap();
         fs::write(dir.join("photo.png"), text.as_bytes()).unwrap();
-        precompress(&dir).unwrap();
+        precompress(&dir, Precompress::All).unwrap();
         for file in ["app.js", "sub/nsh.wasm"] {
             let br = fs::read(dir.join(format!("{file}.br"))).unwrap();
             let mut back = Vec::new();
@@ -142,6 +159,26 @@ mod tests {
         assert!(!dir.join("small.js.br").exists());
         assert!(!dir.join("photo.png.br").exists());
         assert!(is_copy(&dir.join("app.js.br")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gzip_and_none_modes_skip_unrequested_sidecars() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-precompress-modes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let text = "const answer = 42;\n".repeat(200);
+        fs::write(dir.join("app.js"), &text).unwrap();
+
+        precompress(&dir, Precompress::None).unwrap();
+        assert!(!dir.join("app.js.br").exists());
+        assert!(!dir.join("app.js.gz").exists());
+
+        precompress(&dir, Precompress::Gzip).unwrap();
+        assert!(!dir.join("app.js.br").exists());
+        assert!(dir.join("app.js.gz").exists());
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }

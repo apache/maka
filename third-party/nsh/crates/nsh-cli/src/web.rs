@@ -51,6 +51,7 @@ use crate::{
 };
 
 mod compress;
+pub(crate) use compress::Precompress;
 mod prune;
 mod split;
 
@@ -352,7 +353,7 @@ pub(crate) fn package(
     });
     fs::write(dir.join("index.html"), html)?;
     // What static hosts send browsers that accept it (`.br`, `.gz`).
-    compress::precompress(&dir)?;
+    compress::precompress(&dir, options.precompress)?;
     step.done(format!(
         "packaged {}{}",
         ui::path(&dir),

@@ -957,6 +957,8 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) asset_url: Option<&'a str>,
     /// The web: package the shared runtime (`--shared-runtime`).
     pub(crate) shared_runtime: bool,
+    /// The web: which precompressed sidecars to emit (`--precompress`).
+    pub(crate) precompress: crate::web::Precompress,
     /// A development build for `nsh run`. Android: the APK is debuggable,
     /// so `AppActivity` takes the environment `nsh run` passes it.
     pub(crate) development: bool,
@@ -4053,6 +4055,7 @@ mod tests {
                 device: None,
                 asset_url: None,
                 shared_runtime: false,
+                precompress: crate::web::Precompress::All,
                 development: false,
             })
             .unwrap_err();
@@ -4095,6 +4098,7 @@ mod tests {
             device: None,
             asset_url: None,
             shared_runtime: false,
+            precompress: crate::web::Precompress::All,
             development: false,
         };
         let error = |options| package(options).unwrap_err().to_string();
@@ -4185,6 +4189,7 @@ mod tests {
             device: Some("emulator-5554"),
             asset_url: None,
             shared_runtime: false,
+            precompress: crate::web::Precompress::All,
             development: false,
         };
         for target in [
