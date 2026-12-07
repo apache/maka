@@ -89,7 +89,7 @@ pub enum ImageDetail {
 }
 
 impl ImageOutput {
-    fn to_json(&self) -> Value {
+    pub fn to_json(&self) -> Value {
         let mut value = serde_json::to_value(self).expect("image evidence is JSON");
         value["kind"] = Value::String("image".into());
         value

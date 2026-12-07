@@ -923,6 +923,7 @@ impl RunCells {
         if let Some(rejected) = &child.rejected {
             return Err(ToolError::Failed(rejected.diagnostic.clone()));
         }
+        let mut recorded_projection = None;
         if let Some(result) = child
             .provider_result
             .as_ref()
@@ -954,6 +955,9 @@ impl RunCells {
             if child.reply.is_none() {
                 return Err(persistence("Cell Host result lost original receipt"));
             }
+            if let StoredCellReturn::Operation(body) = returned.body {
+                recorded_projection = Some(body.projection);
+            }
         }
         if let Some(reply) = &child.reply {
             let reply = self
@@ -961,7 +965,10 @@ impl RunCells {
                 .operation_reply(&self.access.execution().session_id, cell, reply.clone())
                 .await
                 .map_err(persistence)?;
-            return operation_output(reply);
+            return operation_output(
+                reply,
+                recorded_projection.map(OperationImageProjection::Stored),
+            );
         }
         Err(ToolError::OutcomeUnknown(
             "Original Cell child has no recorded outcome; it will not be resent".into(),
@@ -2098,6 +2105,7 @@ impl NativeCellPort {
         let PreparedChildReturn {
             blob,
             value,
+            tool_provider_images,
             is_error,
             observed,
             material,
@@ -2169,14 +2177,55 @@ impl NativeCellPort {
             return Err(error);
         }
         match value {
-            ToolOutput::Operation(reply) => operation_output(*reply),
+            ToolOutput::Operation(reply) => operation_output(
+                *reply,
+                tool_provider_images.map(OperationImageProjection::Prepared),
+            ),
             value => output(value, is_error),
         }
     }
 }
+
+pub(super) enum ToolProviderImageProjection {
+    Ready(Vec<maka_agent_facts::tool_output::ImageOutput>),
+    Failed,
+}
+
+pub(super) enum OperationImageProjection {
+    Prepared(ToolProviderImageProjection),
+    Stored(maka_agent_facts::tool_output::OperationProjection),
+}
+
+fn is_tool_provider_call(reply: &OperationReply) -> bool {
+    reply.reference.contract.name == maka_agent_api::tool_provider::CONTRACT_NAME
+        && reply.reference.contract.version == 1
+        && reply.reference.method == "callTool"
+}
+
+fn extract_tool_provider_images(
+    projection: &maka_agent_facts::tool_output::DurableToolProjection,
+) -> Option<ToolProviderImageProjection> {
+    use maka_agent_facts::tool_output::{DurableToolProjection, ProjectionPart};
+    match projection {
+        DurableToolProjection::Content { parts } => {
+            let images: Vec<_> = parts
+                .iter()
+                .filter_map(|part| match part {
+                    ProjectionPart::Artifact { image } => Some(image.clone()),
+                    _ => None,
+                })
+                .collect();
+            Some(ToolProviderImageProjection::Ready(images))
+        }
+        DurableToolProjection::Failure => Some(ToolProviderImageProjection::Failed),
+        _ => None,
+    }
+}
+
 pub(super) struct PreparedChildReturn {
     pub(super) blob: ContentBlob,
     value: ToolOutput,
+    tool_provider_images: Option<ToolProviderImageProjection>,
     pub(super) is_error: bool,
     pub(super) observed: Option<maka_agent_facts::operation::RecordedOperationReply>,
     pub(super) material: Option<ContentBlob>,
@@ -2212,8 +2261,13 @@ pub(super) fn prepare_child_return(
         })
         .collect();
     let is_error = normalized.is_error;
-    let (blob, value, observed, material) = match normalized.output {
+    let (blob, value, tool_provider_images, observed, material) = match normalized.output {
         ToolOutput::Operation(reply) => {
+            let tool_provider_images = if is_tool_provider_call(&reply) {
+                extract_tool_provider_images(&normalized.projection)
+            } else {
+                None
+            };
             let (recorded, material) =
                 maka_agent_state::operation::record_reply((*reply).clone()).map_err(persistence)?;
             let blob = ContentBlob::json(&ToolReturn {
@@ -2228,7 +2282,13 @@ pub(super) fn prepare_child_return(
                 },
             })
             .map_err(persistence)?;
-            (blob, ToolOutput::Operation(reply), Some(recorded), material)
+            (
+                blob,
+                ToolOutput::Operation(reply),
+                tool_provider_images,
+                Some(recorded),
+                material,
+            )
         }
         output => {
             let returned = ToolReturn {
@@ -2241,12 +2301,13 @@ pub(super) fn prepare_child_return(
                 },
             };
             let blob = ContentBlob::json(&returned).map_err(persistence)?;
-            (blob, returned.body.output, None, None)
+            (blob, returned.body.output, None, None, None)
         }
     };
     Ok(PreparedChildReturn {
         blob,
         value,
+        tool_provider_images,
         is_error,
         observed,
         material,
@@ -2356,7 +2417,10 @@ fn output(output: ToolOutput, is_error: bool) -> Result<ToolOutput, ToolError> {
     }
     Ok(output)
 }
-pub(super) fn operation_output(reply: OperationReply) -> Result<ToolOutput, ToolError> {
+pub(super) fn operation_output(
+    reply: OperationReply,
+    projection: Option<OperationImageProjection>,
+) -> Result<ToolOutput, ToolError> {
     use maka_plugin_core::operation::{OperationOutcome, OperationResult};
     if !matches!(
         &reply.receipt,
@@ -2382,10 +2446,32 @@ pub(super) fn operation_output(reply: OperationReply) -> Result<ToolOutput, Tool
             observation: Box::new(reply),
         });
     }
-    if reply.reference.contract.name == maka_agent_api::tool_provider::CONTRACT_NAME
-        && reply.reference.contract.version == 1
-        && reply.reference.method == "callTool"
-    {
+    if is_tool_provider_call(&reply) {
+        let resolved_images = match projection {
+            Some(OperationImageProjection::Prepared(images)) => Some(images),
+            Some(OperationImageProjection::Stored(stored)) => {
+                // Resolve only for ToolProvider replies that actually carry images.
+                let has_images = matches!(
+                    &reply.receipt,
+                    Receipt::Recorded {
+                        outcome: OperationOutcome::Returned {
+                            result: OperationResult::Success { value },
+                        },
+                        ..
+                    } if value
+                        .get("images")
+                        .and_then(Value::as_array)
+                        .is_some_and(|images| !images.is_empty())
+                );
+                if has_images {
+                    let resolved = stored.resolve(&reply).map_err(persistence)?;
+                    extract_tool_provider_images(&resolved)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         return match reply.receipt {
             Receipt::Recorded {
                 outcome:
@@ -2405,6 +2491,45 @@ pub(super) fn operation_output(reply: OperationReply) -> Result<ToolOutput, Tool
                         .map(str::to_owned)
                         .unwrap_or_else(|| out.content.to_string());
                     Err(ToolError::Failed(message))
+                } else if !out.images.is_empty() {
+                    match resolved_images {
+                        Some(ToolProviderImageProjection::Ready(images)) => {
+                            if images.len() != out.images.len() {
+                                return Err(ToolError::Failed(
+                                    "plugin tool returned invalid image output".into(),
+                                ));
+                            }
+                            let mut blocks = Vec::with_capacity(images.len() + 1);
+                            let structured_content = match out.content {
+                                Value::Null => None,
+                                Value::String(text) => {
+                                    if !text.is_empty() {
+                                        blocks.push(serde_json::json!({
+                                            "type": "text",
+                                            "text": text,
+                                        }));
+                                    }
+                                    None
+                                }
+                                other => Some(other),
+                            };
+                            for image in images {
+                                blocks.push(image.to_json());
+                            }
+                            let mut response = serde_json::Map::new();
+                            response.insert("content".into(), Value::Array(blocks));
+                            if let Some(structured) = structured_content {
+                                response.insert("structuredContent".into(), structured);
+                            }
+                            Ok(ToolOutput::Json(Value::Object(response)))
+                        }
+                        Some(ToolProviderImageProjection::Failed) => Err(ToolError::Failed(
+                            "plugin tool returned invalid image output".into(),
+                        )),
+                        None => Err(ToolError::OutcomeUnknown(
+                            "plugin tool image projection is unavailable".into(),
+                        )),
+                    }
                 } else {
                     Ok(ToolOutput::Json(out.content))
                 }

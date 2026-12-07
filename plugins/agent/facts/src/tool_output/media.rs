@@ -316,6 +316,33 @@ pub(super) fn normalize_mime(mime: &str) -> Option<String> {
 
 /// The T2 identity and part position make exact retries stable without a new
 /// media authority. Bytes and descriptor are submitted in the same EventWrite.
+fn bytes_match_avif_brand(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if box_size < 16 || box_size > bytes.len() {
+        return false;
+    }
+    if matches!(&bytes[8..12], b"avif" | b"avis") {
+        return true;
+    }
+    bytes[16..box_size]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|brand| matches!(brand, b"avif" | b"avis"))
+}
+
+fn bytes_match_image_mime(bytes: &[u8], mime: &str) -> bool {
+    let header_matches = if mime == "image/avif" {
+        bytes_match_avif_brand(bytes)
+    } else {
+        crate::attachment::sniff_mime(bytes) == Some(mime)
+    };
+    header_matches && imagesize::blob_size(bytes).is_ok_and(|dim| dim.width > 0 && dim.height > 0)
+}
+
 pub(super) fn image_artifact(
     bytes: Vec<u8>,
     mime: &str,
@@ -325,6 +352,9 @@ pub(super) fn image_artifact(
     execution: &ExecutionIdentity,
 ) -> Result<(ImageOutput, ProjectionArtifactWrite), &'static str> {
     let mime_type = normalize_mime(mime).ok_or("unsafe tool image MIME")?;
+    if !bytes_match_image_mime(&bytes, &mime_type) {
+        return Err("tool image bytes do not match declared MIME");
+    }
     let (reference, artifact) = media_artifact(bytes, &mime_type, event_id, part, time, execution)?;
     Ok((
         ImageOutput {

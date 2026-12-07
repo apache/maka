@@ -26,8 +26,9 @@ use maka_agent_api::tool_provider::{
 };
 use maka_agent_authority::permissions::Access;
 use maka_agent_facts::{
+    capability::ContentBlock,
     tool_call::ToolRejection,
-    tool_output::{DurableToolProjection, ToolOutput, ToolSuccess},
+    tool_output::{DurableToolProjection, ToolContent, ToolOutput, ToolSuccess},
     tools::{
         PreparationFuture, PreparedEffect, ToolCallContext, ToolDefinition, ToolError, ToolHandler,
         ToolNesting, ToolPreparer, ToolRegistration, ToolSemantics,
@@ -281,6 +282,25 @@ fn decode_reply(reply: OperationReply) -> Result<ToolSuccess, ToolError> {
                                 .reporting_error(true),
                         )
                     }
+                    Ok(out) if !out.images.is_empty() => {
+                        let mut parts = Vec::with_capacity(out.images.len() + 1);
+                        match &out.content {
+                            Value::Null => {}
+                            Value::String(text) if text.is_empty() => {}
+                            Value::String(text) => parts.push(ToolContent::Text(text.clone())),
+                            other => parts.push(ToolContent::Text(other.to_string())),
+                        }
+                        for image in out.images {
+                            parts.push(ToolContent::Media {
+                                content: ContentBlock::Image {
+                                    data: image.data,
+                                    mime_type: image.mime_type,
+                                },
+                                detail: image.detail,
+                            });
+                        }
+                        Ok(ToolSuccess::content(raw, parts))
+                    }
                     Ok(out) => Ok(ToolSuccess::projected(
                         raw,
                         DurableToolProjection::Json { value: out.content },
@@ -490,7 +510,11 @@ async fn load_with_timeout(
                 } else {
                     ToolNesting::DirectOnly
                 },
-                semantics: ToolSemantics::ExclusiveStep,
+                semantics: if tool.parallel {
+                    ToolSemantics::Parallel
+                } else {
+                    ToolSemantics::ExclusiveStep
+                },
                 handler: ToolHandler::Declaration(tool.name.clone()),
             };
             match catalog
@@ -505,6 +529,7 @@ async fn load_with_timeout(
                         provider_index,
                         tool_name: tool.name,
                         input_projection,
+
                         presentation: tool.presentation,
                     });
                 }
@@ -534,10 +559,12 @@ async fn load_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use maka_agent_api::tool_provider::{
-        CallToolInput, CallToolOutput, ListToolsOutput, ProvidedTool, contract,
+        CallToolInput, CallToolOutput, ListToolsOutput, ProvidedTool, ToolImageOutput, contract,
     };
     use maka_agent_facts::durable::{ExecutionIdentity, RunId};
+    use maka_agent_facts::tool_output::{ImageDetail, ProjectionPart};
     use maka_event_log::{
         ROOT_MIGRATIONS,
         root::{RootNamespaces, RootOwner},
@@ -574,7 +601,11 @@ mod tests {
         Package::new(files).unwrap()
     }
 
-    struct HealthyProvider;
+    struct HealthyProvider {
+        parallel_barrier: Arc<tokio::sync::Barrier>,
+        both_in_flight: Arc<tokio::sync::Notify>,
+        release_sibling: Arc<tokio::sync::Notify>,
+    }
     impl Handler for HealthyProvider {
         fn call(
             &self,
@@ -582,6 +613,9 @@ mod tests {
             input: Value,
             context: maka_host_runtime::application::Context,
         ) -> futures_util::future::BoxFuture<'static, HandlerResult> {
+            let barrier = self.parallel_barrier.clone();
+            let both_in_flight = self.both_in_flight.clone();
+            let release_sibling = self.release_sibling.clone();
             Box::pin(async move {
                 match method.as_str() {
                     "listTools" => Ok(HandlerValue::Json(
@@ -592,6 +626,7 @@ mod tests {
                                     description: "colliding builtin".into(),
                                     input_schema: json!({"type": "object"}),
                                     nestable: false,
+                                    parallel: false,
                                     presentation: None,
                                 },
                                 ProvidedTool {
@@ -599,6 +634,7 @@ mod tests {
                                     description: "reserved code mode name".into(),
                                     input_schema: json!({"type": "object"}),
                                     nestable: true,
+                                    parallel: false,
                                     presentation: None,
                                 },
                                 ProvidedTool {
@@ -606,6 +642,7 @@ mod tests {
                                     description: "broken schema".into(),
                                     input_schema: json!({"type": 12345}),
                                     nestable: true,
+                                    parallel: false,
                                     presentation: None,
                                 },
                                 ProvidedTool {
@@ -613,6 +650,7 @@ mod tests {
                                     description: "invalid presentation key".into(),
                                     input_schema: json!({"type": "object"}),
                                     nestable: true,
+                                    parallel: false,
                                     presentation: Some("invalid presentation key".into()),
                                 },
                                 ProvidedTool {
@@ -620,9 +658,18 @@ mod tests {
                                     description: "create artifact".into(),
                                     input_schema: json!({"type": "object"}),
                                     nestable: true,
+                                    parallel: false,
                                     presentation: Some(
                                         "openartifacts.open-artifacts@1/ArtifactCreate".into(),
                                     ),
+                                },
+                                ProvidedTool {
+                                    name: "ArtifactPreview".into(),
+                                    description: "inspect artifact snapshot".into(),
+                                    input_schema: json!({"type": "object"}),
+                                    nestable: true,
+                                    parallel: true,
+                                    presentation: None,
                                 },
                             ],
                         })
@@ -630,11 +677,118 @@ mod tests {
                     )),
                     "callTool" => {
                         let req: CallToolInput = serde_json::from_value(input).unwrap();
+                        if req
+                            .arguments
+                            .get("parallelBarrier")
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                        {
+                            barrier.wait().await;
+                            if req.arguments.get("waitForCancel").and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                both_in_flight.notify_one();
+                                context.scope().cancellation.cancelled().await;
+                                return Err(HandlerError::from("cancelled"));
+                            }
+                            // Stay in-flight until the test explicitly releases us after cancelling A.
+                            release_sibling.notified().await;
+                            return Ok(HandlerValue::Json(
+                                serde_json::to_value(CallToolOutput {
+                                    content: json!({ "parallelOk": req.arguments["id"] }),
+                                    is_error: false,
+                                    images: Vec::new(),
+                                })
+                                .unwrap(),
+                            ));
+                        }
                         if req.arguments.get("fail").and_then(Value::as_bool) == Some(true) {
                             return Ok(HandlerValue::Json(
                                 serde_json::to_value(CallToolOutput {
                                     content: json!("artifact rejected"),
                                     is_error: true,
+                                    images: Vec::new(),
+                                })
+                                .unwrap(),
+                            ));
+                        }
+                        if req.arguments.get("withImage").and_then(Value::as_bool) == Some(true) {
+                            // Valid 1x1 transparent PNG.
+                            const ONE_BY_ONE_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+                            // First 16 bytes of the real PNG (valid 8-byte signature, truncated before IHDR width/height).
+                            const TRUNCATED_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUg==";
+                            // Canonical base64 for "not a png" (valid base64, invalid PNG bytes).
+                            const NON_IMAGE_BYTES_B64: &str = "bm90IGEgcG5n";
+                            let (data, mime_type) = if req
+                                .arguments
+                                .get("corruptImage")
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                ("not-valid-base64!!!".into(), "image/png".into())
+                            } else if req.arguments.get("truncatedPng").and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                (TRUNCATED_PNG_B64.into(), "image/png".into())
+                            } else if req.arguments.get("truncatedAvif").and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                // 32-byte ftyp-only AVIF container with valid avif brand but no image dimensions.
+                                let truncated_avif =
+                                    b"\x00\x00\x00\x20ftypavif\x00\x00\x00\x00avifmif1miafMA1B";
+                                (
+                                    base64::engine::general_purpose::STANDARD
+                                        .encode(truncated_avif),
+                                    "image/avif".into(),
+                                )
+                            } else if req.arguments.get("validAvif").and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                // Minimal AVIF container: ftyp(avif) + meta/iprp/ipco/ispe(1x1).
+                                let mut avif = Vec::new();
+                                avif.extend_from_slice(
+                                    b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1",
+                                );
+                                avif.extend_from_slice(b"\x00\x00\x00\x30meta\x00\x00\x00\x00");
+                                avif.extend_from_slice(b"\x00\x00\x00\x24iprp");
+                                avif.extend_from_slice(b"\x00\x00\x00\x1cipco");
+                                avif.extend_from_slice(b"\x00\x00\x00\x14ispe\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01");
+                                (
+                                    base64::engine::general_purpose::STANDARD.encode(&avif),
+                                    "image/avif".into(),
+                                )
+                            } else if req.arguments.get("nonAvifHeif").and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                // Valid 1x1 HEIF container without avif/avis brand must be rejected for image/avif.
+                                let mut heif = Vec::new();
+                                heif.extend_from_slice(
+                                    b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic",
+                                );
+                                heif.extend_from_slice(b"\x00\x00\x00\x30meta\x00\x00\x00\x00");
+                                heif.extend_from_slice(b"\x00\x00\x00\x24iprp");
+                                heif.extend_from_slice(b"\x00\x00\x00\x1cipco");
+                                heif.extend_from_slice(b"\x00\x00\x00\x14ispe\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01");
+                                (
+                                    base64::engine::general_purpose::STANDARD.encode(&heif),
+                                    "image/avif".into(),
+                                )
+                            } else if req.arguments.get("nonImageBytes").and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                (NON_IMAGE_BYTES_B64.into(), "image/png".into())
+                            } else {
+                                (ONE_BY_ONE_PNG_B64.into(), "image/png".into())
+                            };
+                            return Ok(HandlerValue::Json(
+                                serde_json::to_value(CallToolOutput {
+                                    content: json!("rendered preview"),
+                                    is_error: false,
+                                    images: vec![ToolImageOutput {
+                                        data,
+                                        mime_type,
+                                        detail: Some(ImageDetail::High),
+                                    }],
                                 })
                                 .unwrap(),
                             ));
@@ -649,6 +803,7 @@ mod tests {
                                     "sandbox": format!("{:?}", context.scope().sandbox_floor()),
                                 }),
                                 is_error: false,
+                                images: Vec::new(),
                             })
                             .unwrap(),
                         ))
@@ -822,18 +977,29 @@ mod tests {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
 
+        let both_in_flight = Arc::new(tokio::sync::Notify::new());
+        let both_in_flight_for_provider = both_in_flight.clone();
+        let release_sibling = Arc::new(tokio::sync::Notify::new());
+        let release_sibling_for_provider = release_sibling.clone();
         let mut native = NativeRegistry::default();
         native
             .insert(
                 "test.provider.healthy".into(),
-                Arc::new(|_, _| {
-                    Box::pin(async {
+                Arc::new(move |_, _| {
+                    let both_in_flight = both_in_flight_for_provider.clone();
+                    let release_sibling = release_sibling_for_provider.clone();
+                    Box::pin(async move {
                         NativeActivation {
                             exports: Ok(BTreeMap::from([(
                                 "tools".into(),
                                 Published {
                                     contract: contract(),
-                                    value: Arc::new(HealthyProvider) as Arc<dyn Handler>,
+                                    value: Arc::new(HealthyProvider {
+                                        parallel_barrier: Arc::new(tokio::sync::Barrier::new(2)),
+                                        both_in_flight: both_in_flight.clone(),
+                                        release_sibling: release_sibling.clone(),
+                                    })
+                                        as Arc<dyn Handler>,
                                 },
                             )])),
                             owner: Arc::new(()),
@@ -1030,13 +1196,24 @@ mod tests {
         let (registry, defs, frozen_bindings) =
             load_with_timeout(&services, &mut catalog, Duration::from_millis(120)).await;
 
-        assert_eq!(defs.len(), 1);
+        assert_eq!(defs.len(), 2);
         assert_eq!(defs[0].name, "ArtifactCreate");
+        assert_eq!(defs[1].name, "ArtifactPreview");
         assert!(catalog.as_catalog().contains("ArtifactCreate"));
+        assert!(catalog.as_catalog().contains("ArtifactPreview"));
+        assert_eq!(
+            catalog.as_catalog().semantics("ArtifactCreate"),
+            Ok(ToolSemantics::ExclusiveStep)
+        );
+        assert_eq!(
+            catalog.as_catalog().semantics("ArtifactPreview"),
+            Ok(ToolSemantics::Parallel)
+        );
         assert!(!catalog.as_catalog().contains("BadSchemaTool"));
         assert!(!catalog.as_catalog().contains("BadPresentationTool"));
         assert!(!catalog.as_catalog().contains("exec"));
-        assert_eq!(registry.bindings.len(), 1);
+        assert_eq!(registry.bindings.len(), 2);
+
         assert_eq!(
             registry.bindings[0].presentation.as_deref(),
             Some("openartifacts.open-artifacts@1/ArtifactCreate")
@@ -1130,11 +1307,19 @@ mod tests {
             }
         );
         // Code Mode live & replay delivery unwraps content directly (never {content, isError}).
+        let ok_stored = maka_agent_facts::tool_output::OperationProjection::record(
+            &ok_reply,
+            ok_out.projection.clone(),
+        )
+        .unwrap();
         assert_eq!(
-            super::super::driver_cells::operation_output(*ok_reply)
-                .unwrap()
-                .into_code_value()
-                .unwrap(),
+            super::super::driver_cells::operation_output(
+                *ok_reply,
+                Some(super::super::driver_cells::OperationImageProjection::Stored(ok_stored)),
+            )
+            .unwrap()
+            .into_code_value()
+            .unwrap(),
             expected_ok_content
         );
 
@@ -1175,9 +1360,395 @@ mod tests {
             }
         );
         // Code Mode live & replay delivery rejects into catch when provider sets isError: true.
+        let err_stored = maka_agent_facts::tool_output::OperationProjection::record(
+            &err_reply,
+            err_out.projection.clone(),
+        )
+        .unwrap();
         assert!(matches!(
-            super::super::driver_cells::operation_output(*err_reply),
+            super::super::driver_cells::operation_output(
+                *err_reply,
+                Some(super::super::driver_cells::OperationImageProjection::Stored(err_stored)),
+            ),
             Err(ToolError::Failed(msg)) if msg == "artifact rejected"
         ));
+
+        // Image output projects to durable Content + Artifact with ImageDetail and
+        // materializes as MCP image blocks in Code Mode.
+        let img_op = Uuid::new_v4();
+        let img_req = services
+            .request(
+                maka_capabilities::call::Identity::Agent {
+                    execution: execution.clone(),
+                    operation_id: Some("op-3".into()),
+                },
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let img_out = dispatch_call(
+            img_req,
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            img_op,
+        )
+        .await
+        .unwrap()
+        .into_durable("call-3", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert!(!img_out.is_error);
+        assert_eq!(img_out.artifacts.len(), 1);
+        assert_eq!(
+            img_out.artifacts[0].artifact().mime_type.as_deref(),
+            Some("image/png")
+        );
+        let DurableToolProjection::Content { parts } = &img_out.projection else {
+            panic!(
+                "expected Content projection for image output, got {:?}",
+                img_out.projection
+            );
+        };
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0],
+            ProjectionPart::Text {
+                text: "rendered preview".into()
+            }
+        );
+        let ProjectionPart::Artifact { image } = &parts[1] else {
+            panic!("expected Artifact part, got {:?}", parts[1]);
+        };
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(image.detail, Some(ImageDetail::High));
+
+        let ToolOutput::Operation(img_reply) = img_out.output else {
+            panic!("expected Operation output");
+        };
+        let img_stored = maka_agent_facts::tool_output::OperationProjection::record(
+            &img_reply,
+            img_out.projection.clone(),
+        )
+        .unwrap();
+        let code_img = super::super::driver_cells::operation_output(
+            *img_reply,
+            Some(super::super::driver_cells::OperationImageProjection::Stored(img_stored)),
+        )
+        .unwrap()
+        .into_code_value()
+        .unwrap();
+        assert_eq!(
+            code_img["content"][0],
+            json!({ "type": "text", "text": "rendered preview" })
+        );
+        assert_eq!(code_img["content"][1]["kind"], json!("image"));
+        assert_eq!(code_img["content"][1]["mimeType"], json!("image/png"));
+        assert_eq!(code_img["content"][1]["detail"], json!("high"));
+        assert_eq!(code_img["content"][1]["ref"]["kind"], json!("session_file"));
+        assert!(
+            code_img["content"][1].get("data").is_none(),
+            "Code Mode must deliver lightweight artifact ref instead of raw base64"
+        );
+
+        // Corrupt base64 degrades to Failure and rejects in Code Mode instead of poisoning the Cell.
+        let bad_img_op = Uuid::new_v4();
+        let bad_img_req = services
+            .request(
+                maka_capabilities::call::Identity::Agent {
+                    execution: execution.clone(),
+                    operation_id: Some("op-4".into()),
+                },
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let bad_img_out = dispatch_call(
+            bad_img_req,
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true, "corruptImage": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            bad_img_op,
+        )
+        .await
+        .unwrap()
+        .into_durable("call-4", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert_eq!(bad_img_out.projection, DurableToolProjection::Failure);
+        assert!(bad_img_out.artifacts.is_empty());
+        let ToolOutput::Operation(bad_img_reply) = bad_img_out.output else {
+            panic!("expected Operation output");
+        };
+        let bad_stored = maka_agent_facts::tool_output::OperationProjection::record(
+            &bad_img_reply,
+            bad_img_out.projection.clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            super::super::driver_cells::operation_output(
+                *bad_img_reply,
+                Some(super::super::driver_cells::OperationImageProjection::Stored(bad_stored)),
+            ),
+            Err(ToolError::Failed(_))
+        ));
+
+        // Canonical base64 wrapping non-image bytes must fail magic-byte validation too.
+        let fake_img_op = Uuid::new_v4();
+        let fake_img_req = services
+            .request(
+                maka_capabilities::call::Identity::Agent {
+                    execution: execution.clone(),
+                    operation_id: Some("op-5".into()),
+                },
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let fake_img_out = dispatch_call(
+            fake_img_req,
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true, "nonImageBytes": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            fake_img_op,
+        )
+        .await
+        .unwrap()
+        .into_durable("call-5", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert_eq!(fake_img_out.projection, DurableToolProjection::Failure);
+        assert!(fake_img_out.artifacts.is_empty());
+        let ToolOutput::Operation(fake_img_reply) = fake_img_out.output else {
+            panic!("expected Operation output");
+        };
+        let fake_stored = maka_agent_facts::tool_output::OperationProjection::record(
+            &fake_img_reply,
+            fake_img_out.projection.clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            super::super::driver_cells::operation_output(
+                *fake_img_reply,
+                Some(super::super::driver_cells::OperationImageProjection::Stored(fake_stored)),
+            ),
+            Err(ToolError::Failed(_))
+        ));
+
+        // Truncated PNG (valid 8-byte PNG signature, truncated to 16 bytes before IHDR dimensions)
+        // must fail header/dimension validation instead of producing a broken image artifact.
+        let trunc_img_op = Uuid::new_v4();
+        let trunc_img_req = services
+            .request(
+                maka_capabilities::call::Identity::Agent {
+                    execution: execution.clone(),
+                    operation_id: Some("op-6".into()),
+                },
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let trunc_img_out = dispatch_call(
+            trunc_img_req,
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true, "truncatedPng": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            trunc_img_op,
+        )
+        .await
+        .unwrap()
+        .into_durable("call-6", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert_eq!(trunc_img_out.projection, DurableToolProjection::Failure);
+        assert!(trunc_img_out.artifacts.is_empty());
+        let ToolOutput::Operation(trunc_img_reply) = trunc_img_out.output else {
+            panic!("expected Operation output");
+        };
+        let trunc_stored = maka_agent_facts::tool_output::OperationProjection::record(
+            &trunc_img_reply,
+            trunc_img_out.projection.clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            super::super::driver_cells::operation_output(
+                *trunc_img_reply,
+                Some(super::super::driver_cells::OperationImageProjection::Stored(trunc_stored)),
+            ),
+            Err(ToolError::Failed(_))
+        ));
+
+        // Truncated ftyp-only AVIF (valid avif brand, zero image dimensions) must fail instead of
+        // persisting an unrenderable image artifact.
+        let trunc_avif_out = dispatch_call(
+            services
+                .request(
+                    maka_capabilities::call::Identity::Agent {
+                        execution: execution.clone(),
+                        operation_id: Some("op-7".into()),
+                    },
+                    CancellationToken::new(),
+                )
+                .unwrap(),
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true, "truncatedAvif": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap()
+        .into_durable("call-7", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert_eq!(trunc_avif_out.projection, DurableToolProjection::Failure);
+        assert!(trunc_avif_out.artifacts.is_empty());
+
+        // Non-AVIF HEIF (valid ispe 1x1 dimensions but only mif1/heic brands) must be rejected
+        // when declared as image/avif.
+        let non_avif_out = dispatch_call(
+            services
+                .request(
+                    maka_capabilities::call::Identity::Agent {
+                        execution: execution.clone(),
+                        operation_id: Some("op-8".into()),
+                    },
+                    CancellationToken::new(),
+                )
+                .unwrap(),
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true, "nonAvifHeif": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap()
+        .into_durable("call-8", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert_eq!(non_avif_out.projection, DurableToolProjection::Failure);
+        assert!(non_avif_out.artifacts.is_empty());
+
+        // Valid AVIF with avif brand and non-zero ispe dimensions must succeed.
+        let valid_avif_out = dispatch_call(
+            services
+                .request(
+                    maka_capabilities::call::Identity::Agent {
+                        execution: execution.clone(),
+                        operation_id: Some("op-9".into()),
+                    },
+                    CancellationToken::new(),
+                )
+                .unwrap(),
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true, "validAvif": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap()
+        .into_durable("call-9", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert_eq!(valid_avif_out.artifacts.len(), 1);
+        assert_eq!(
+            valid_avif_out.artifacts[0].artifact().mime_type.as_deref(),
+            Some("image/avif")
+        );
+
+        // Two concurrent calls to parallel ArtifactPreview overlap via a 2-party barrier.
+        // Cancel A while B is still held inside the handler, verify A terminates, then release
+        // B and verify B completes cleanly without cross-cancellation.
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        let req_a = services
+            .request(
+                maka_capabilities::call::Identity::Agent {
+                    execution: execution.clone(),
+                    operation_id: Some("par-a".into()),
+                },
+                cancel_a.clone(),
+            )
+            .unwrap();
+        let req_b = services
+            .request(
+                maka_capabilities::call::Identity::Agent {
+                    execution: execution.clone(),
+                    operation_id: Some("par-b".into()),
+                },
+                cancel_b.clone(),
+            )
+            .unwrap();
+        let idx = registry.bindings[1].provider_index;
+        let fut_a = tokio::spawn(dispatch_call(
+            req_a,
+            idx,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "parallelBarrier": true, "waitForCancel": true, "id": "a" }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            Uuid::new_v4(),
+        ));
+        let fut_b = tokio::spawn(dispatch_call(
+            req_b,
+            idx,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "parallelBarrier": true, "waitForCancel": false, "id": "b" }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            Uuid::new_v4(),
+        ));
+
+        // Wait until both A and B have crossed the 2-party barrier concurrently,
+        // then cancel A while B is still parked inside the handler behind release_sibling.
+        tokio::time::timeout(Duration::from_secs(5), both_in_flight.notified())
+            .await
+            .expect("both parallel calls must enter handler concurrently");
+        cancel_a.cancel();
+        let res_a = tokio::time::timeout(Duration::from_secs(5), fut_a)
+            .await
+            .expect("cancelled call A must terminate while B is still in-flight")
+            .unwrap()
+            .unwrap()
+            .into_durable("par-a", std::time::SystemTime::now(), &execution)
+            .unwrap();
+        assert!(res_a.is_error);
+
+        // Now release B and verify it completes unaffected.
+        release_sibling.notify_one();
+        let res_b = tokio::time::timeout(Duration::from_secs(5), fut_b)
+            .await
+            .expect("sibling B must complete after A was cancelled")
+            .unwrap()
+            .unwrap()
+            .into_durable("par-b", std::time::SystemTime::now(), &execution)
+            .unwrap();
+        assert!(!res_b.is_error);
+        assert_eq!(
+            res_b.projection,
+            DurableToolProjection::Json {
+                value: json!({ "parallelOk": "b" }),
+            }
+        );
     }
 }

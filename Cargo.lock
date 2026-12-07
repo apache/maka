@@ -6924,6 +6924,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "hex",
+ "imagesize",
  "maka-i18n",
  "maka-i18n-build",
  "maka-plugin-core",
