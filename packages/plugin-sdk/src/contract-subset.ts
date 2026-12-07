@@ -37,9 +37,14 @@ type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : 
 
 type DefiniteKey<K> = string extends K ? never : IsUnion<K> extends true ? never : K;
 
-type TupleDefiniteKeys<T extends readonly string[]> = {
-  [I in keyof T]: T[I] extends string ? DefiniteKey<T[I]> : never;
-}[number];
+type DefiniteTupleKeys<T extends readonly string[]> = T extends readonly [
+  infer Head extends string,
+  ...infer Tail extends readonly string[],
+]
+  ? DefiniteKey<Head> | DefiniteTupleKeys<Tail>
+  : T extends readonly [...infer Init extends readonly string[], infer Last extends string]
+    ? DefiniteTupleKeys<Init> | DefiniteKey<Last>
+    : never;
 
 type ContractKeyFor<C extends ServiceContract> = {
   [K in keyof typeof contracts & keyof ServiceMethods]: Exact<
@@ -66,19 +71,24 @@ type MethodValue<
   ? Exclude<C['interface']['methods'][K], undefined>
   : ServiceMethod;
 
-export type PickedContract<
-  C extends ServiceContract,
-  T extends readonly [string, ...string[]],
-> = Omit<C, 'interface'> & {
+type PickedSingleContract<C extends ServiceContract, T extends readonly string[]> = Omit<
+  C,
+  'interface'
+> & {
   interface: {
     kind: 'service';
     methods: {
-      [K in TupleDefiniteKeys<T>]: MethodValue<C, K>;
+      [K in DefiniteTupleKeys<T>]: MethodValue<C, K>;
     } & {
-      [K in Exclude<T[number], TupleDefiniteKeys<T>>]?: MethodValue<C, K>;
+      [K in Exclude<T[number], DefiniteTupleKeys<T>>]?: MethodValue<C, K>;
     };
   };
 };
+
+export type PickedContract<
+  C extends ServiceContract,
+  T extends readonly [string, ...string[]],
+> = T extends readonly string[] ? PickedSingleContract<C, T> : never;
 
 /**
  * Narrow a service contract to the exact methods an entry calls.

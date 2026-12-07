@@ -1723,7 +1723,18 @@ impl Mutation {
                     Reply::Aborted { reason, cleanup } | Reply::BindingRetired { reason, cleanup } => { cleanup?; return Err(reason); }
                     _ => return Err("Host method is not a mutation".into()),
                 };
-                let contract = RecoveryContract::for_method_with_digest(&self.description.contract, &self.operation.method, &self.description.contract_digest).map_err(error)?;
+                let contract = match &self.description.contract_digest {
+                    Some(digest) => RecoveryContract::for_method_with_digest(
+                        &self.description.contract,
+                        &self.operation.method,
+                        digest,
+                    ),
+                    None => RecoveryContract::for_method(
+                        &self.description.contract,
+                        &self.operation.method,
+                    ),
+                }
+                .map_err(error)?;
                 // The connection's source witness predates live configuration edits.
                 // The Host freezes the selected consumer's revision in this original receipt.
                 if reference.source.state_domain != self.operation.host.state_domain
@@ -2273,11 +2284,11 @@ mod tests {
         };
         let catalogue: Catalogue = serde_json::from_value(json!({
             "endpoints": {
+                // Legacy v1 un-narrowed Description omits contract_digest.
                 "receipts": {
                     "provider": provider,
                     "export": "Receipts",
                     "contract": receipt_reader_contract(),
-                    "contract_digest": RecoveryContract::contract_digest(&receipt_reader_contract()).unwrap(),
                     "registration_epoch": Uuid::new_v4(),
                 },
                 "svc": {
@@ -2290,6 +2301,19 @@ mod tests {
             }
         }))
         .unwrap();
+        // Verify v1 wire round-trip: un-narrowed Description omits contract_digest (so old v1
+        // deny_unknown_fields clients can still decode Connected), while narrowed Description carries it.
+        let wire_json = serde_json::to_value(&catalogue).unwrap();
+        assert!(
+            wire_json["endpoints"]["receipts"]
+                .get("contract_digest")
+                .is_none(),
+            "un-narrowed endpoint must omit contract_digest for v1 rolling-upgrade compatibility"
+        );
+        assert_eq!(
+            wire_json["endpoints"]["svc"]["contract_digest"],
+            json!(full_digest)
+        );
         let connected = Connected {
             version: VERSION,
             epoch,

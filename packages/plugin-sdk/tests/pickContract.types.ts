@@ -68,6 +68,22 @@ export function pickDynamicUnion(key: 'alpha' | 'beta') {
   return { picked, unsafeMode };
 }
 
+export function pickTupleUnion(flag: boolean) {
+  const names = flag ? (['alpha'] as const) : (['beta'] as const);
+  const picked = pickContract(customLiteral, names);
+  // @ts-expect-error branch-only key must not be directly accessible without narrowing
+  const unsafeMode: string = picked.interface.methods.alpha.mode;
+  return { picked, unsafeMode };
+}
+
+export function pickWithVariadicRest(extra: 'beta'[]) {
+  const picked = pickContract(customLiteral, ['alpha', ...extra]);
+  const definiteMode: string = picked.interface.methods.alpha.mode;
+  // @ts-expect-error variadic rest element may be empty and must be optional
+  const unsafeRestMode: string = picked.interface.methods.beta.mode;
+  return { picked, definiteMode, unsafeRestMode };
+}
+
 export function pickFromWideContract(contract: ServiceContract) {
   return pickContract(contract, ['dynamicMethod']);
 }

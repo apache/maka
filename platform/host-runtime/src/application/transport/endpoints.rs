@@ -125,9 +125,15 @@ impl Endpoints {
                 allowed_methods,
             } => {
                 super::policy::check_grant(&contract, allowed_methods.as_deref(), &grant)?;
-                let contract_digest =
-                    maka_plugin_core::operation::RecoveryContract::contract_digest(&contract)
-                        .map_err(|e| e.to_string())?;
+                let narrowed = is_strictly_narrowed(&contract, allowed_methods.as_deref());
+                let contract_digest = if narrowed {
+                    Some(
+                        maka_plugin_core::operation::RecoveryContract::contract_digest(&contract)
+                            .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
                 Entry::Unavailable(Description {
                     provider,
                     export,
@@ -191,6 +197,16 @@ impl Endpoints {
             })
             .collect()
     }
+}
+
+fn is_strictly_narrowed(contract: &Contract, allowed: Option<&BTreeSet<String>>) -> bool {
+    let Some(allowed) = allowed else {
+        return false;
+    };
+    let Interface::Service { methods } = &contract.interface else {
+        return false;
+    };
+    methods.keys().any(|name| !allowed.contains(name))
 }
 
 fn narrow_contract(contract: &Contract, allowed: Option<&BTreeSet<String>>) -> Contract {
