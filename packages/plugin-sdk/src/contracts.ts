@@ -75146,6 +75146,10 @@ export const contracts: {
                     type: ['string', 'null'],
                     minLength: 1,
                   },
+                  includeAvailableSkills: {
+                    type: 'boolean',
+                    default: false,
+                  },
                 },
                 required: ['language', 'message'],
               },

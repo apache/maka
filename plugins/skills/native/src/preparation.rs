@@ -45,7 +45,7 @@ pub(super) fn prepare(
                 required_tools,
             } => (Some(text), result, required_tools),
         };
-    let available_skills = if input.load_tool.is_some() {
+    let available_skills = if input.include_available_skills && input.load_tool.is_some() {
         catalog
             .available()
             .into_iter()

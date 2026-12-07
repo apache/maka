@@ -101,6 +101,10 @@ export function createDecisionModelSettings(
   });
 
   const applySnapshot = (value: DecisionsSnapshot) => {
+    const previousUrl = snapshot()?.settings.url;
+    if (previousUrl !== undefined && previousUrl !== value.settings.url) {
+      apiKey.set('');
+    }
     snapshot.set(value);
     draft.set({ ...value.settings });
     timeoutText.set(String(value.settings.timeoutMs));
@@ -229,16 +233,22 @@ export function createDecisionModelSettings(
         timeoutMs,
       };
       const targetUrl = settingsDirty() ? nextSettings.url : current.settings.url;
+      const pendingKey = apiKey().trim();
       if (settingsDirty()) {
         const res = (await operations.mutate('decisions_api', 'save', {
           revision: current.revision ?? null,
           settings: nextSettings,
         })) as DecisionsApiUpdate;
+        if (res.kind === 'updated' && pendingKey && res.snapshot.settings.url !== targetUrl) {
+          applySnapshot(res.snapshot);
+          apiKey.set('');
+          throw new UiError('Decision model settings changed. Reload and try again.');
+        }
         current = handleUpdate(res);
       }
-      const pendingKey = apiKey().trim();
       if (pendingKey) {
         if (current.settings.url !== targetUrl) {
+          apiKey.set('');
           throw new UiError('Decision model settings changed. Reload and try again.');
         }
         const res = (await operations.mutate(

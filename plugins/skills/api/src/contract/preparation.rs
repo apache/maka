@@ -30,6 +30,8 @@ pub struct Prepare {
     pub load_tool: Option<String>,
     #[schemars(length(min = 1))]
     pub search_tool: Option<String>,
+    #[serde(default)]
+    pub include_available_skills: bool,
 }
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -392,6 +392,13 @@ impl Owner {
                 };
                 // Release the global lifecycle read guard before optional Decisions API I/O.
                 drop(admission.take());
+                let decisions_policy = if frozen_model.is_some() {
+                    self.decisions_enabled_and_ready(parent).await
+                } else {
+                    None
+                };
+                let include_available_skills =
+                    decisions_policy.is_some_and(|policy| policy.recommend_skills);
                 let (mut message, required_tools, available_skills) = match self
                     .prepare_skills(
                         source.unprepared_content.clone(),
@@ -399,6 +406,7 @@ impl Owner {
                         Some(configuration.workspace),
                         parent,
                         tools,
+                        include_available_skills,
                     )
                     .await?
                 {
@@ -409,8 +417,8 @@ impl Owner {
                     } => (*message, required_tools, available_skills),
                     skills::Input::Rejected { .. } => return rejected(QueueRejection::InvalidEdit),
                 };
-                if let Some(model) = frozen_model.as_ref()
-                    && let Some(decisions_policy) = self.decisions_enabled_and_ready(parent).await
+                if let (Some(model), Some(decisions_policy)) =
+                    (frozen_model.as_ref(), decisions_policy)
                 {
                     let deferred_tools = if entry.request.spec.tool_discovery {
                         self.deferred_tools_from_snapshot(

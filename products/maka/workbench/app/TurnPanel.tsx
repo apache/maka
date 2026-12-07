@@ -865,19 +865,21 @@ function RecommendationDetails(props: { recommendations(): TurnRecommendations }
   );
 }
 
-function RecommendationCard(props: { recommendations(): TurnRecommendations }) {
-  const open = signal(false);
+function RecommendationCard(props: {
+  recommendations(): TurnRecommendations;
+  open: Signal<boolean>;
+}) {
   const title = () => recommendationSummary(props.recommendations());
   const toggle = () => {
     animateDisclosure();
-    open.set(!open());
+    props.open.set(!props.open());
   };
   return (
-    <View style={{ width: '100%', minWidth: 0, gap: 8, marginBottom: open() ? 6 : 0 }}>
+    <View style={{ width: '100%', minWidth: 0, gap: 8, marginBottom: props.open() ? 6 : 0 }}>
       <Disclosure
         label={title()}
         icon="cpu"
-        open={open()}
+        open={props.open()}
         foldable
         terminalInset={controlStyle().paddingHorizontal}
         onPress={toggle}
@@ -891,7 +893,7 @@ function RecommendationCard(props: { recommendations(): TurnRecommendations }) {
                 ...captionTextStyle,
                 minWidth: 0,
                 flexShrink: 1,
-                color: open() ? C.text : C.secondary,
+                color: props.open() ? C.text : C.secondary,
               },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
@@ -899,11 +901,11 @@ function RecommendationCard(props: { recommendations(): TurnRecommendations }) {
             {title()}
           </Text>
           <If when={platform.idiom !== 'terminal'}>
-            <DisclosureChevron open={open()} size={12} color={C.muted} />
+            <DisclosureChevron open={props.open()} size={12} color={C.muted} />
           </If>
         </View>
       </Disclosure>
-      <If when={open()}>
+      <If when={props.open()}>
         <RecommendationDetails recommendations={props.recommendations} />
       </If>
     </View>
@@ -929,6 +931,21 @@ export function TurnPanel(props: TurnPanelProps) {
     props.state.open() || !atWork() ? null : groupThought(props.group(), props.row),
   );
   // The rows under the window glide to their places when it comes and goes.
+  const hasSteps = computed(
+    () =>
+      props.group().rowIds.length > 0 ||
+      props.group().workRowId !== undefined ||
+      (desktop && props.liveTools().length > 0),
+  );
+  const recommendationOpen = signal(false);
+  let hadSteps = untracked(hasSteps);
+  effect(() => {
+    const nowHasSteps = hasSteps();
+    if (!hadSteps && nowHasSteps && props.state.open() && props.group().recommendations) {
+      recommendationOpen.set(true);
+    }
+    hadSteps = nowHasSteps;
+  });
   const windowed = computed(() => desktop && thought() !== null);
   let wasWindowed = untracked(windowed);
   effect(() => {
@@ -951,16 +968,15 @@ export function TurnPanel(props: TurnPanelProps) {
         >
           <If when={props.group().recommendations}>
             <If
-              when={
-                props.group().rowIds.length > 0 ||
-                props.group().workRowId !== undefined ||
-                (desktop && props.liveTools().length > 0)
-              }
+              when={hasSteps()}
               else={
                 <RecommendationDetails recommendations={() => props.group().recommendations!} />
               }
             >
-              <RecommendationCard recommendations={() => props.group().recommendations!} />
+              <RecommendationCard
+                recommendations={() => props.group().recommendations!}
+                open={recommendationOpen}
+              />
             </If>
           </If>
           <If when={props.group().rowIds.length > 0}>

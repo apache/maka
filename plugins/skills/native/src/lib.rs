@@ -1517,6 +1517,7 @@ mod plugin_skills_tests {
                     message: "Follow /skill:plugin:community.guide-b:guide: strictly".into(),
                     load_tool: None,
                     search_tool: None,
+                    include_available_skills: false,
                 },
             })
             .unwrap(),

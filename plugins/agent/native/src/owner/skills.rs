@@ -282,6 +282,7 @@ impl Owner {
         workspace: Option<crate::contract::Workspace>,
         parent: &Scope,
         tools: Vec<String>,
+        include_available_skills: bool,
     ) -> Result<Input, String> {
         if parent.cancellation.is_cancelled() {
             return Err("agent_skill_call_cancelled".into());
@@ -327,6 +328,7 @@ impl Owner {
                     .as_ref()
                     .filter(|name| tools.contains(name))
                     .cloned(),
+                include_available_skills,
             },
         })
         .map_err(|_| "agent_skill_preparation_invalid")?;

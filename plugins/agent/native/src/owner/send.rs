@@ -620,78 +620,168 @@ impl Owner {
             return Err("agent_message_invalid".into());
         }
         let mut preflight = None;
-        if let Some(decisions_policy) = self.decisions_enabled_and_ready(parent).await
-            && let Ok(preflight_basis) = self
+        if let Some(decisions_policy) = self.decisions_enabled_and_ready(parent).await {
+            let probe_admission = self.runs.session(&id).await;
+            if probe_admission.state().await.closing || self.stop.is_cancelled() {
+                return Err("agent_closed".into());
+            }
+            let probe_latest = self.latest_session_run(&id).await?;
+            let probe_handoff = match (&probe_latest, delivery) {
+                (Some(view), SendDelivery::Steer) => self
+                    .durable
+                    .queue()
+                    .interrupt_handoff(view)
+                    .await
+                    .map_err(|error| error.to_string())?,
+                _ => None,
+            };
+            if let Some(expected) = expected_run_id
+                && probe_handoff.is_none_or(|h| h.interrupted() != expected)
+            {
+                let view = self
+                    .session_run(&id, expected)
+                    .await?
+                    .ok_or("agent_execution_unavailable")?;
+                if view.stopped || view.terminal.is_some() {
+                    return Ok(PreparedSend::Returned(SendResult::Rejected {
+                        session_id: id,
+                        reason: SendRejection::TurnStopped,
+                        skills: None,
+                    }));
+                }
+            }
+            if probe_latest
+                .as_ref()
+                .is_some_and(|view| view.blocks_followup())
+            {
+                return Ok(PreparedSend::Returned(SendResult::Rejected {
+                    session_id: id,
+                    reason: SendRejection::OriginalOperationUnsettled,
+                    skills: None,
+                }));
+            }
+            let probe_active = if probe_handoff.is_some() {
+                probe_latest
+            } else if probe_latest.as_ref().is_some_and(|view| view.stopped) {
+                None
+            } else {
+                probe_latest.filter(|view| view.terminal.is_none())
+            };
+            let probe_active_delivery = match (&probe_active, delivery, &probe_handoff) {
+                (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
+                _ => ActiveDelivery::Queue,
+            };
+            let mut probe_backend = backend.clone();
+            if let Some(view) = &probe_active
+                && (probe_handoff.is_some()
+                    || matches!(probe_active_delivery, ActiveDelivery::InterruptResume))
+                && let BackendSpec::Executor { selection, .. } = &view.spec.backend
+            {
+                probe_backend.get_or_insert_with(|| BackendPreference::Executor {
+                    selection: selection.clone(),
+                });
+            }
+            let probe_pins = if origin.is_some() {
+                PinCapture::Excluded
+            } else if probe_active.is_some() {
+                PinCapture::Queued
+            } else {
+                PinCapture::NewRun
+            };
+            let probe_basis = match self
                 .capture_current_run(
                     &id,
-                    backend.clone(),
+                    probe_backend,
                     operation.fingerprint.clone(),
-                    PinCapture::Excluded,
+                    probe_pins,
                     parent,
                 )
                 .await
-            && let Some(model) = &preflight_basis.model
-        {
-            let selected = self
-                .selected_tools(&id, &preflight_basis, model.editing_tools)
-                .ok();
-            let skill_tools = selected
-                .as_ref()
-                .map(crate::tools::Declarations::names)
-                .unwrap_or_default();
-            match self
-                .prepare_skills(
-                    unprepared.clone(),
-                    preflight_basis.language,
-                    Some(preflight_basis.workspace.clone()),
-                    parent,
-                    skill_tools.clone(),
-                )
-                .await?
             {
-                skills::Input::Ready {
-                    mut message,
-                    required_tools,
-                    available_skills,
-                } => {
-                    let catalog = selected
-                        .as_ref()
-                        .map(crate::tools::Declarations::as_catalog);
-                    let nested = catalog.map(maka_tools::ToolCatalog::nested);
-                    let deferred_tools = match (catalog, nested.as_ref()) {
-                        (Some(catalog), Some(nested)) if preflight_basis.tool_discovery => nested
-                            .definitions()
-                            .filter(|def| !catalog.visible_before_search(&def.name))
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                    self.prepare_turn_recommendations(
-                        decisions_policy,
-                        decisions::RecommendationContext {
-                            tool_mode: model.tool_mode,
-                            code_language: model.code_language,
-                            tool_discovery: preflight_basis.tool_discovery,
-                            deferred_tools,
-                            available_skills: available_skills.as_ref(),
-                        },
-                        &mut message,
-                        parent,
-                    )
-                    .await;
-                    preflight = Some((
-                        preflight_basis.language,
-                        preflight_basis.workspace.path,
-                        skill_tools,
-                        *message,
-                        required_tools,
-                    ));
-                }
-                skills::Input::Rejected { reason, skills } => {
+                Ok(basis) => basis,
+                Err(
+                    error @ (CaptureError::ModelUnavailable | CaptureError::WorkspaceUnavailable),
+                ) => {
                     return Ok(PreparedSend::Returned(SendResult::Rejected {
                         session_id: id,
-                        reason,
-                        skills,
+                        reason: match error {
+                            CaptureError::WorkspaceUnavailable => {
+                                SendRejection::WorkspaceUnavailable
+                            }
+                            _ => SendRejection::ModelUnavailable,
+                        },
+                        skills: None,
                     }));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            // Release global lifecycle read guard before optional Decisions API HTTP I/O.
+            drop(probe_admission);
+            if let Some(model) = &probe_basis.model {
+                let selected = self
+                    .selected_tools(&id, &probe_basis, model.editing_tools)
+                    .ok();
+                let skill_tools = selected
+                    .as_ref()
+                    .map(crate::tools::Declarations::names)
+                    .unwrap_or_default();
+                match self
+                    .prepare_skills(
+                        unprepared.clone(),
+                        probe_basis.language,
+                        Some(probe_basis.workspace.clone()),
+                        parent,
+                        skill_tools.clone(),
+                        decisions_policy.recommend_skills,
+                    )
+                    .await?
+                {
+                    skills::Input::Ready {
+                        mut message,
+                        required_tools,
+                        available_skills,
+                    } => {
+                        let catalog = selected
+                            .as_ref()
+                            .map(crate::tools::Declarations::as_catalog);
+                        let nested = catalog.map(maka_tools::ToolCatalog::nested);
+                        let deferred_tools = match (catalog, nested.as_ref()) {
+                            (Some(catalog), Some(nested)) if probe_basis.tool_discovery => nested
+                                .definitions()
+                                .filter(|def| !catalog.visible_before_search(&def.name))
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        self.prepare_turn_recommendations(
+                            decisions_policy,
+                            decisions::RecommendationContext {
+                                tool_mode: model.tool_mode,
+                                code_language: model.code_language,
+                                tool_discovery: probe_basis.tool_discovery,
+                                deferred_tools,
+                                available_skills: available_skills.as_ref(),
+                            },
+                            &mut message,
+                            parent,
+                        )
+                        .await;
+                        preflight = Some((
+                            probe_basis.language,
+                            probe_basis.workspace.path,
+                            skill_tools,
+                            Some((model.tool_mode, model.code_language)),
+                            probe_basis.tool_discovery,
+                            *message,
+                            required_tools,
+                        ));
+                    }
+                    skills::Input::Rejected { reason, skills } => {
+                        return Ok(PreparedSend::Returned(SendResult::Rejected {
+                            session_id: id,
+                            reason,
+                            skills,
+                        }));
+                    }
                 }
             }
         }
@@ -813,15 +903,20 @@ impl Owner {
             &basis,
             basis.model.as_ref().and_then(|m| m.editing_tools),
         )?;
-        let preprepared =
-            preflight
-                .take()
-                .and_then(|(lang, ws_path, tools, message, required_tools)| {
-                    (lang == basis.language
-                        && ws_path == basis.workspace.path
-                        && tools == current_skill_tools)
-                        .then_some((message, required_tools))
-                });
+        let current_model_mode = basis
+            .model
+            .as_ref()
+            .map(|model| (model.tool_mode, model.code_language));
+        let preprepared = preflight.take().and_then(
+            |(lang, ws_path, tools, model_mode, tool_discovery, message, required_tools)| {
+                (lang == basis.language
+                    && ws_path == basis.workspace.path
+                    && tools == current_skill_tools
+                    && model_mode == current_model_mode
+                    && tool_discovery == basis.tool_discovery)
+                    .then_some((message, required_tools))
+            },
+        );
         if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
             basis.memory_admission = queued_eligibility;
             return self
@@ -852,6 +947,7 @@ impl Owner {
                     Some(basis.workspace.clone()),
                     parent,
                     current_skill_tools,
+                    false,
                 )
                 .await?
             {

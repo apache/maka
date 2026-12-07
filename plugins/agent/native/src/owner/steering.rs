@@ -101,6 +101,7 @@ impl Owner {
                         basis,
                         basis.model.as_ref().and_then(|model| model.editing_tools),
                     )?,
+                    false,
                 )
                 .await?
             {

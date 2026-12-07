@@ -7809,6 +7809,7 @@ export interface SkillPrepare {
    */
   loadTool?: string | null;
   searchTool?: string | null;
+  includeAvailableSkills?: boolean;
 }
 export interface SkillPreparationRecord {
   revision: string;

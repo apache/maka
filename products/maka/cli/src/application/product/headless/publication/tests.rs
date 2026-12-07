@@ -243,6 +243,37 @@ fn rebase_promotes_unmodified_product_endpoint_for_method_refresh_without_wideni
         product_methods, ..
     } = &generic;
     assert!(!product_methods.contains("decisions_api"));
+
+    // 4. Another product endpoint explicitly removed from product_methods (even with identical
+    //    methods) is never silently re-enrolled during upgrade.
+    let mut pinned_agent = Selection::PublicHost {
+        endpoints: BTreeMap::from([
+            ("agent".into(), endpoint(1, "agent", &["list"], true)),
+            ("settings".into(), endpoint(3, "settings", &["read"], true)),
+        ]),
+        product_methods: ["settings".into()].into_iter().collect(),
+    };
+    let prev_with_settings = BTreeMap::from([
+        ("agent".into(), endpoint(1, "agent", &["list"], true)),
+        ("settings".into(), endpoint(3, "settings", &["read"], true)),
+    ]);
+    let target_with_settings = BTreeMap::from([
+        (
+            "agent".into(),
+            endpoint(1, "agent", &["list", "new_method"], true),
+        ),
+        ("settings".into(), endpoint(3, "settings", &["read"], true)),
+    ]);
+    rebase_endpoints(
+        &mut pinned_agent,
+        &prev_with_settings,
+        &target_with_settings,
+    );
+    let Selection::PublicHost {
+        product_methods, ..
+    } = &pinned_agent;
+    assert!(!product_methods.contains("agent"));
+    assert!(product_methods.contains("settings"));
 }
 
 #[tokio::test]
