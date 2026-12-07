@@ -79,6 +79,7 @@ import type {
   AgentInteractionResult,
   AgentProject,
   AgentProjectLocation,
+  AgentMarkReadResult,
   AgentSession,
   AgentWorkspaceAccess,
   SettingsAssistantPreferences,
@@ -195,6 +196,7 @@ import {
 import {
   browserOrder,
   desktopSidebarGroups,
+  mergeUnreadSessions,
   selectBubbledChildren,
 } from '../../../../products/maka/workbench/app/conversationGroups';
 import { workspaceSessions } from '../../../../products/maka/workbench/app/sessionNesting';
@@ -241,8 +243,10 @@ import {
   resolveSessionWindowTitle,
 } from '../../../../products/maka/workbench/app/notificationActivation';
 import {
+  collectUnread,
   watchNotifications,
   type BotHead,
+  type UnreadSummary,
 } from '../../../../products/maka/workbench/app/notifications';
 
 type OverlayTarget = {
@@ -1832,14 +1836,54 @@ export function createConversationUi(
     const fresh = waitingChildren().find((session) => session.id === sticky.id);
     if (fresh && fresh.revision !== sticky.revision) stickyBubble.set(fresh);
   });
-  const visibleWorkspaceSessions = computed(() =>
-    workspaceSessions(
-      browsing.sessions(),
+  let notificationCatalogs: readonly (() => readonly AgentSession[] | null)[] = [];
+  const notificationSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
+  const notificationRootSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
+  const notificationBotHeadRef = signal<(() => BotHead | null) | null>(null);
+  const notificationSessionsSource = () => notificationSessionsRef()?.() ?? null;
+  const notificationRootSessionsSource = () => notificationRootSessionsRef()?.() ?? null;
+  const notificationBotHead = () => notificationBotHeadRef()?.() ?? null;
+  const resolvedBotHead = () =>
+    notificationBotHead() ??
+    (botSession() ? { isBot: false, sessionId: botSession()!, through: 0, readThrough: 0 } : null);
+  const unreadSummary = computed<UnreadSummary>(() => {
+    const appSessions = notificationSessionsSource();
+    const head = resolvedBotHead();
+    return collectUnread(appSessions ?? browsing.sessions(), head);
+  });
+  const rootUnreadSessions = computed<readonly AgentSession[]>(() => {
+    const rootSessions = notificationRootSessionsSource();
+    return collectUnread(rootSessions ?? browsing.sessions(), resolvedBotHead()).sessions;
+  });
+  const unreadReady = computed(
+    () =>
+      !ownTitleBar ||
+      Boolean(side) ||
+      (notificationSessionsSource() !== null && notificationBotHead() !== null),
+  );
+  const unreadIds = computed(() => {
+    const ids = new Set<string>();
+    for (const session of unreadSummary().sessions) {
+      if (!session.archived && session.hasUnread) ids.add(session.id);
+    }
+    for (const session of browsing.sessions()) {
+      if (!session.archived && session.hasUnread) ids.add(session.id);
+    }
+    return ids;
+  });
+  const visibleWorkspaceSessions = computed(() => {
+    const loaded = browsing.sessions();
+    const merged =
+      browsing.filter() === 'all' && browsing.scope().kind === 'all'
+        ? mergeUnreadSessions(loaded, rootUnreadSessions())
+        : loaded;
+    return workspaceSessions(
+      merged,
       botSession() ?? null,
       browsing.filter(),
       platform.idiom !== 'terminal',
-    ),
-  );
+    );
+  });
   const bubbledChildren = computed(() => {
     if (platform.idiom === 'terminal' || browsing.filter() !== 'all') return [];
     return selectBubbledChildren(
@@ -2321,8 +2365,6 @@ export function createConversationUi(
   const transcriptNavActive = signal(false);
   const requestFocused = signal(false);
   const computerViewport = signal({ width: 0, height: 0 });
-  let notificationCatalogs: readonly (() => readonly AgentSession[] | null)[] = [];
-  let notificationBotHead: () => BotHead | null = () => null;
   if (!side) {
     bindKeys();
     if (ownTitleBar) {
@@ -2338,13 +2380,15 @@ export function createConversationUi(
       });
       const botHead = watchBotHead(host);
       notificationCatalogs = [sessions, waiting];
-      notificationBotHead = () => botHead();
+      notificationBotHeadRef.set(() => botHead());
       const notificationSessions = computed(() => {
         if (!sessions.ready() || !waiting.ready()) return null;
         const rows = new Map(sessions().map((row) => [row.id, row]));
         for (const child of waiting()) if (!rows.has(child.id)) rows.set(child.id, child);
         return [...rows.values()];
       });
+      notificationSessionsRef.set(notificationSessions);
+      notificationRootSessionsRef.set(() => (sessions.ready() ? sessions() : null));
       const pressed = signal<string | null>(null);
       effect(() => {
         const id = pressed();
@@ -2602,6 +2646,7 @@ export function createConversationUi(
       collapsedGroups(),
       anchor,
       platform.idiom === 'terminal' ? undefined : expandedProjects(),
+      unreadIds(),
     );
     // A side question opens beside its conversation, so stepping onto one would step back.
     const sides = new Set(visible.filter((session) => session.branch?.side).map(({ id }) => id));
@@ -2806,6 +2851,78 @@ export function createConversationUi(
       }
     })();
   };
+  const markingRead = signal(false);
+  const markOneSessionRead = async (session: Pick<AgentSession, 'id' | 'tailMessageId'>) => {
+    const messageId = session.tailMessageId;
+    if (!messageId) return;
+    const reply = await host.control('markRead', {
+      sessionId: session.id,
+      messageId,
+    });
+    const result = returned('markRead', reply.reply) as AgentMarkReadResult;
+    if (result.kind === 'rejected') {
+      throw new UiError('Read confirmation rejected: {reason}', {
+        reason: result.reason,
+      });
+    }
+  };
+  const runMarkRead = (
+    targetsInput: readonly AgentSession[],
+    bot: { sessionId: string; through: number } | null,
+  ) => {
+    if (!alive || markingRead() || connectionLost()) return;
+    const targets = targetsInput.filter((session) => !session.archived && session.tailMessageId);
+    if (targets.length === 0 && !bot) return;
+    markingRead.set(true);
+    void (async () => {
+      let firstError: unknown = null;
+      const tasks: Array<() => Promise<void>> = targets.map(
+        (session) => () => markOneSessionRead(session),
+      );
+      if (bot) {
+        tasks.push(async () => {
+          const reply = await host.control('markBotRead', bot);
+          returned('markBotRead', reply.reply);
+        });
+      }
+      const workers = Array.from({ length: Math.min(4, tasks.length) }, async () => {
+        for (;;) {
+          const task = tasks.shift();
+          if (!task || !alive) return;
+          try {
+            await task();
+          } catch (reason) {
+            if (firstError === null) firstError = reason;
+          }
+        }
+      });
+      await Promise.all(workers);
+      if (!alive) return;
+      markingRead.set(false);
+      if (firstError !== null) {
+        toast.show({
+          id: 'workbench.mark-read-error',
+          tone: 'danger',
+          message: renderText(errorText(firstError, 'Could not mark conversations as read.')),
+        });
+      }
+      void refreshControls().catch(() => {});
+    })();
+  };
+  const markSessionsRead = (targets: readonly AgentSession[]) => {
+    runMarkRead(targets, null);
+  };
+  const markAllRead = () => {
+    if (!unreadReady()) return;
+    const summary = unreadSummary();
+    const botRow = summary.bot
+      ? (notificationSessionsSource() ?? browsing.sessions()).find(
+          (session) =>
+            session.id === summary.bot!.sessionId && session.hasUnread && session.tailMessageId,
+        )
+      : undefined;
+    runMarkRead(botRow ? [...summary.sessions, botRow] : summary.sessions, summary.bot);
+  };
   const browserProps: WorkspaceBrowserProps = {
     connectionLost,
     docked: navigationDocked,
@@ -2867,6 +2984,12 @@ export function createConversationUi(
     canOpenBeside: () => !!shell()?.openBeside,
     beside: () => shell()?.besideSessionIds?.() ?? [],
     openBeside: (sessionId) => shell()?.openBeside?.(sessionId),
+    unread: unreadSummary,
+    rootUnread: rootUnreadSessions,
+    unreadReady,
+    markSessionsRead,
+    markAllRead,
+    markingRead,
     collapsedGroups,
     expandedProjects,
   };

@@ -581,6 +581,7 @@ export function Launcher(props: {
       (handle.fallbacks?.(text) ?? []).map((fallback) => ({
         key: `${tool.key}/fallback/${fallback.id}`,
         tool,
+        handle,
         fallback,
       })),
     );
@@ -649,7 +650,7 @@ export function Launcher(props: {
     if (!found) return null;
     return {
       key: found.key,
-      icon: 'maka',
+      icon: found.handle.entries()[0]?.icon ?? 'app',
       title: found.fallback.title,
       pluginName: quickPluginName(found.tool),
       action: found.fallback.title,
@@ -1737,6 +1738,13 @@ export function QuickLauncher(
     const entry = quick.entries().find((row) => row.tool.key === target.key && row.entry.id === id);
     if (entry) enter(entry, text);
   };
+  const openTool = (target: UiContributionRef) => {
+    void openQuickToolSurface(
+      surfaceHost,
+      () => quick.enabled() && hasActiveTool(target),
+      () => {},
+    );
+  };
   const openToolSettings = (target: UiContributionRef) => {
     void openQuickToolSettings(target, {
       ...surfaceHost,
@@ -1762,14 +1770,6 @@ export function QuickLauncher(
       options,
     );
   };
-  let visibilityEpoch = 0;
-  let coldLaunch: { toolKey: string; epoch: number } | null = null;
-  effect(() => {
-    props.opened();
-    visibilityEpoch += 1;
-    coldLaunch = null;
-  });
-
   const openToolSession = async (
     target: UiContributionRef,
     sessionId: string,
@@ -1777,17 +1777,12 @@ export function QuickLauncher(
   ): Promise<boolean> => {
     const id = sessionId.trim();
     if (creating || !id || !quick.enabled() || !hasActiveTool(target)) return false;
-    if (coldLaunch?.toolKey === target.key) coldLaunch = null;
     creating = true;
     try {
       if (options?.target === 'main') {
         return await props.openMainSession(id);
       }
-      if (props.conversing()) return false;
-      if (!props.opened()) {
-        if (!options?.openLauncher) return false;
-        show(null);
-      }
+      if (!props.opened() || props.conversing()) return false;
       if (!(await props.vacate(id))) return false;
       if (!props.opened() || props.conversing() || !quick.enabled() || !hasActiveTool(target))
         return false;
@@ -1847,7 +1842,6 @@ export function QuickLauncher(
   }
   const toolView = (tool: UiContributionRef) => {
     cleanup(() => {
-      if (coldLaunch?.toolKey === tool.key) coldLaunch = null;
       const remaining = new Map(handles());
       remaining.delete(tool.key);
       handles.set(remaining);
@@ -1870,6 +1864,7 @@ export function QuickLauncher(
             () => page.set(tool),
           );
       },
+      open: () => openTool(tool),
       openSettings: () => openToolSettings(tool),
       openPanel: (viewId, options) => openToolPanel(tool, viewId, options),
       openSession: (sessionId, options) => openToolSession(tool, sessionId, options),
@@ -1883,25 +1878,10 @@ export function QuickLauncher(
       editText: (editor) => panel.set({ editor }),
       enter: (id, text) => enterToolEntry(tool, id, text),
       close: () => {
-        if (coldLaunch?.toolKey === tool.key) coldLaunch = null;
         void props.close();
       },
-      report: (reason) => {
-        const message = errorText(reason, 'Could not run {tool}.', { tool: quick.title(tool) });
-        if (
-          coldLaunch?.toolKey === tool.key &&
-          coldLaunch.epoch === visibilityEpoch &&
-          !untracked(props.opened)
-        ) {
-          coldLaunch = null;
-          batch(() => {
-            show(null);
-            failure.set(message);
-          });
-          return;
-        }
-        failure.set(message);
-      },
+      report: (reason) =>
+        failure.set(errorText(reason, 'Could not run {tool}.', { tool: quick.title(tool) })),
       attach: (handle) => handles.set(new Map(handles()).set(tool.key, handle)),
     });
   };
@@ -1926,26 +1906,8 @@ export function QuickLauncher(
   const launch = (key: string) => {
     const found = untracked(quick.entries).find((item) => item.key === key);
     if (!found) return;
-    if (found.entry.run) {
-      const cold = !untracked(props.opened)
-        ? { toolKey: found.tool.key, epoch: visibilityEpoch }
-        : null;
-      coldLaunch = cold;
-      const pending: unknown = found.entry.run();
-      if (
-        cold &&
-        typeof pending === 'object' &&
-        pending !== null &&
-        'finally' in pending &&
-        typeof pending.finally === 'function'
-      ) {
-        void (pending as Promise<unknown>).finally(() => {
-          if (coldLaunch === cold) coldLaunch = null;
-        });
-      }
-    } else {
-      show(found);
-    }
+    if (found.entry.run) found.entry.run();
+    else show(found);
   };
   const register = (shortcut: string, onPress: () => void) => {
     let active = true;

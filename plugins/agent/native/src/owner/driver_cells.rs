@@ -2560,14 +2560,7 @@ fn needs_observation(child: &CellChild) -> bool {
             .as_ref()
             .is_none_or(|result| result.settlement == ToolSettlement::Unknown)
         && child.rejected.is_none()
-        && (!child.known()
-            || !matches!(
-                child.reply.as_ref().map(|reply| &reply.receipt),
-                Some(Receipt::Recorded {
-                    cleanup: OperationCleanup::Confirmed,
-                    ..
-                })
-            ))
+        && (!child.known() || !child.cleanup_terminal())
 }
 
 fn uncertain(error: &ToolError) -> bool {

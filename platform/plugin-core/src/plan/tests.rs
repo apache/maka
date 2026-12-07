@@ -1701,7 +1701,8 @@ fn upgraded_consumer_accepts_legacy_provider_with_omitted_optional_output_field(
         1
     );
 
-    // Reverse: legacy Agent (denies unknown fields) rejects newer ToolProvider@1 that may emit `presentation`.
+    // Open-world output evolution: legacy consumer snapshot (with additionalProperties: false)
+    // accepts a newer provider adding an optional output field like `presentation`.
     let mut reverse = Packages::default();
     reverse
         .insert(
@@ -1715,8 +1716,233 @@ fn upgraded_consumer_accepts_legacy_provider_with_omitted_optional_output_field(
             make_provider(tool_provider_contract(true)),
         )
         .unwrap();
-    assert!(matches!(
-        Plan::prepare(&input, &reverse, &RemoteExports::new()),
-        Err(Error::Contract(_))
-    ));
+    assert!(Plan::prepare(&input, &reverse, &RemoteExports::new()).is_ok());
+
+    // Breaking output change (wrong type for an existing required field) is still rejected
+    // with consumer/provider/method context.
+    let mut broken_contract = tool_provider_contract(false);
+    if let Interface::Service { methods } = &mut broken_contract.interface {
+        methods.get_mut("listTools").unwrap().output = json!({
+            "type": "object",
+            "properties": { "tools": { "type": "string" } },
+            "required": ["tools"],
+            "additionalProperties": false
+        })
+        .into();
+    }
+    let mut broken = Packages::default();
+    broken
+        .insert(
+            package("agent", 2),
+            make_agent(tool_provider_contract(false)),
+        )
+        .unwrap();
+    broken
+        .insert(package("legacy-plugin", 1), make_provider(broken_contract))
+        .unwrap();
+    let diag = Plan::prepare_diagnosed(&input, &broken, &RemoteExports::new()).unwrap_err();
+    assert!(matches!(diag.error, Error::Contract(_)));
+    assert_eq!(
+        diag.instance.as_ref().map(|n| n.path.as_slice()),
+        Some(&["agent".to_string()][..])
+    );
+    assert_eq!(
+        diag.provider.as_ref().map(|n| n.path.as_slice()),
+        Some(&["legacy-plugin".to_string()][..])
+    );
+    let msg = diag.error.to_string();
+    assert!(
+        msg.contains("listTools")
+            && msg.contains("output")
+            && msg.contains("agent")
+            && msg.contains("legacy-plugin"),
+        "expected full edge diagnostic, got: {msg}"
+    );
+
+    // Disabling the incompatible provider omits it from Many { min: 0 } without deleting wiring.
+    let mut disabled_broken = input.clone();
+    disabled_broken
+        .instances
+        .get_mut("legacy-plugin")
+        .unwrap()
+        .disabled = true;
+    let plan = Plan::prepare(&disabled_broken, &broken, &RemoteExports::new()).unwrap();
+    assert!(instance(&plan, &["agent"]).bindings["toolProviders"].is_empty());
+}
+
+#[test]
+fn missing_export_on_forwarded_chain_attributes_immediate_referrer_independent_of_key_order() {
+    let mut packages = Packages::default();
+    let empty_entry = || {
+        let mut host = entry();
+        host.configuration = json!({ "type": "object" }).into();
+        host
+    };
+    let mut gateway_host = empty_entry();
+    gateway_host.imports.insert(
+        "upstream".into(),
+        Import {
+            contract: contract(),
+            cardinality: Cardinality::Optional,
+        },
+    );
+    packages
+        .insert(
+            package("builtin.gateway", 1),
+            Declaration {
+                host: Some(gateway_host),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        )
+        .unwrap();
+    packages
+        .insert(
+            package("thirdparty.forward", 1),
+            Declaration {
+                host: None,
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: Some(Template {
+                    ui: None,
+                    parameters: BTreeMap::new(),
+                    imports: BTreeMap::from([(
+                        "upstream".into(),
+                        Import {
+                            contract: contract(),
+                            cardinality: Cardinality::One,
+                        },
+                    )]),
+                    exports: BTreeMap::from([(
+                        "api".into(),
+                        Target::Import {
+                            name: "upstream".into(),
+                        },
+                    )]),
+                    children: BTreeMap::new(),
+                }),
+            },
+        )
+        .unwrap();
+    // Agent no longer exports 'api'.
+    packages
+        .insert(
+            package("builtin.agent", 2),
+            Declaration {
+                host: Some(empty_entry()),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        )
+        .unwrap();
+
+    for (gateway_key, forward_key) in [(1u128, 2u128), (2u128, 1u128)] {
+        let mut gateway = node(gateway_key, package("builtin.gateway", 1), PackageUse::Host);
+        gateway
+            .bindings
+            .insert("upstream".into(), vec![local(&["forward"], "api")]);
+        let mut forward = node(
+            forward_key,
+            package("thirdparty.forward", 1),
+            PackageUse::Composition,
+        );
+        forward
+            .bindings
+            .insert("upstream".into(), vec![local(&["agent"], "api")]);
+        let agent = node(3, package("builtin.agent", 2), PackageUse::Host);
+        let input = Input {
+            base: None,
+            ui: None,
+            instances: BTreeMap::from([
+                ("gateway".into(), gateway),
+                ("forward".into(), forward),
+                ("agent".into(), agent),
+            ]),
+        };
+        let diag = Plan::prepare_diagnosed(&input, &packages, &RemoteExports::new()).unwrap_err();
+        assert_eq!(
+            diag.instance.as_ref().map(|n| n.path.as_slice()),
+            Some(&["forward".to_string()][..]),
+            "immediate referrer must be forward regardless of UUID order ({gateway_key}, {forward_key}): {}",
+            diag.error
+        );
+        assert_eq!(
+            diag.provider.as_ref().map(|n| n.path.as_slice()),
+            Some(&["agent".to_string()][..])
+        );
+    }
+}
+
+#[test]
+fn dependency_cycle_diagnostic_reports_all_cycle_participants_with_packages() {
+    let make_service = |import_name: &str, export_name: &str, card: Cardinality| {
+        let mut host = entry();
+        host.configuration = json!({ "type": "object" }).into();
+        host.imports.insert(
+            import_name.into(),
+            Import {
+                contract: contract(),
+                cardinality: card,
+            },
+        );
+        host.exports.insert(
+            export_name.into(),
+            Export {
+                contract: contract(),
+                availability: Availability::Required,
+            },
+        );
+        Declaration {
+            host: Some(host),
+            hosts: BTreeMap::new(),
+            ui: None,
+            composition: None,
+        }
+    };
+    let mut packages = Packages::default();
+    packages
+        .insert(
+            package("builtin.a", 1),
+            make_service("ext", "a", Cardinality::Optional),
+        )
+        .unwrap();
+    packages
+        .insert(
+            package("thirdparty.x", 1),
+            make_service("b", "x", Cardinality::One),
+        )
+        .unwrap();
+    packages
+        .insert(
+            package("builtin.b", 1),
+            make_service("a", "b", Cardinality::One),
+        )
+        .unwrap();
+
+    let mut a = node(1, package("builtin.a", 1), PackageUse::Host);
+    a.bindings.insert("ext".into(), vec![local(&["x"], "x")]);
+    let mut x = node(2, package("thirdparty.x", 1), PackageUse::Host);
+    x.bindings.insert("b".into(), vec![local(&["b"], "b")]);
+    let mut b = node(3, package("builtin.b", 1), PackageUse::Host);
+    b.bindings.insert("a".into(), vec![local(&["a"], "a")]);
+    let input = Input {
+        base: None,
+        ui: None,
+        instances: BTreeMap::from([("a".into(), a), ("x".into(), x), ("b".into(), b)]),
+    };
+    let diag = Plan::prepare_diagnosed(&input, &packages, &RemoteExports::new()).unwrap_err();
+    assert!(
+        diag.error
+            .to_string()
+            .contains("cyclic capability dependency")
+    );
+    // x has an optional incoming edge from a, so it is ranked first ahead of required nodes.
+    let paths: Vec<String> = diag.cycle.iter().map(|n| n.path.join("/")).collect();
+    assert_eq!(paths, vec!["x", "a", "b"]);
+    assert_eq!(
+        diag.cycle[0].package.as_ref().map(|p| p.id.as_str()),
+        Some("thirdparty.x")
+    );
 }
