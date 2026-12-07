@@ -209,18 +209,84 @@ export function topLevelCount(group: ConversationGroup<unknown>): number {
   return group.sessions.length - group.nested.size;
 }
 
-/** The first `limit` top-level conversations, each with those nested under it. */
+/**
+ * Appends unread sessions that sit past the browser's loaded pages so they can
+ * surface in their project group without disturbing the Host's recency order.
+ */
+export function mergeUnreadSessions<T extends { id: string }>(
+  loaded: readonly T[],
+  unread: readonly T[],
+): readonly T[] {
+  if (!unread.length) return loaded;
+  const seen = new Set(loaded.map((session) => session.id));
+  const missing = unread.filter((session) => !seen.has(session.id));
+  return missing.length ? [...loaded, ...missing] : loaded;
+}
+
+/**
+ * The first `limit` top-level conversations plus any top-level conversation (or parent
+ * of a nested child) in `keep`, each with those nested under it.
+ */
 export function withinLimit(
   group: ConversationGroup<unknown>,
   sessions: readonly string[],
   limit: number,
+  keep?: ReadonlySet<string>,
 ): string[] {
   let top = 0;
   let open = false;
-  return sessions.filter((id) => {
-    if (!group.nested.has(id)) open = ++top <= limit;
+  return sessions.filter((id, index) => {
+    if (!group.nested.has(id)) {
+      let keepFamily = Boolean(keep?.has(id));
+      if (!keepFamily && keep && keep.size > 0) {
+        for (
+          let next = index + 1;
+          next < sessions.length && group.nested.has(sessions[next]!);
+          next += 1
+        ) {
+          if (keep.has(sessions[next]!)) {
+            keepFamily = true;
+            break;
+          }
+        }
+      }
+      open = ++top <= limit || keepFamily;
+    }
     return open;
   });
+}
+
+/**
+ * Unread conversations owned by a project or path group, including pinned sessions
+ * that render in the Pinned group rather than inside `group.sessions`.
+ */
+export function projectUnreadSessions<
+  T extends {
+    id: string;
+    archived: boolean;
+    hasUnread: boolean;
+    tailMessageId?: string | null;
+    workspace: { projectId?: string | null; path: string };
+  },
+>(group: ConversationGroup<{ reference: { id: string } }>, candidates: readonly T[]): T[] {
+  const projectId = group.project?.reference.id ?? null;
+  const path = group.key.startsWith('path:') ? group.path : null;
+  if (projectId === null && path === null) return [];
+  const seen = new Set<string>();
+  const matched: T[] = [];
+  for (const session of candidates) {
+    if (seen.has(session.id) || session.archived || !session.hasUnread || !session.tailMessageId) {
+      continue;
+    }
+    const belongs =
+      (projectId !== null && session.workspace.projectId === projectId) ||
+      (path !== null && !session.workspace.projectId && session.workspace.path === path);
+    if (belongs) {
+      seen.add(session.id);
+      matched.push(session);
+    }
+  }
+  return matched;
 }
 
 /** Step through the visible conversations, keeping a hidden current row as a starting point. */
@@ -229,6 +295,7 @@ export function browserOrder(
   collapsed: ReadonlySet<string>,
   current: string | null,
   expandedProjects?: ReadonlySet<string>,
+  keep?: ReadonlySet<string>,
 ): string[] {
   return groups.flatMap((group) => {
     const sessions = group.sessions;
@@ -237,7 +304,9 @@ export function browserOrder(
       : expandedProjects && !expandedProjects.has(group.key)
         ? projectSessionLimit(group)
         : sessions.length;
-    const shown = new Set(withinLimit(group, sessions, limit));
+    const shown = new Set(
+      withinLimit(group, sessions, limit, collapsed.has(group.key) ? undefined : keep),
+    );
     return sessions.filter((id) => shown.has(id) || id === current);
   });
 }

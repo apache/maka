@@ -5163,8 +5163,17 @@ export function Conversation(props: ConversationProps) {
     if (!entry || !visibleRows().has(entry.key)) return null;
     if (entry.kind === 'process') {
       const state = groupState(entry.key);
+      if (!state.open()) {
+        if (innerReader() !== null) return null;
+        return {
+          kind: 'row' as const,
+          observed,
+          exposure,
+          messageId: observed.tailMessageId,
+          identity: historyIdentity,
+        };
+      }
       if (
-        !state.open() ||
         !state.visibleRows().has(id) ||
         (innerReader() !== null && innerReader() !== entry.key) ||
         !state.list ||

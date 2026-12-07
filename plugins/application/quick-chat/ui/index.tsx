@@ -214,11 +214,6 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
   cleanup(() => {
     alive = false;
   });
-  let visibilityEpoch = 0;
-  effect(() => {
-    input.visible();
-    visibilityEpoch += 1;
-  });
 
   const report = (reason: unknown) => {
     if (alive) input.report(reason);
@@ -259,18 +254,14 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
   const askBot = async (text: string) => {
     if (!alive || busy) return;
     const trimmed = text.trim();
-    const startEpoch = visibilityEpoch;
-    const openLauncher = !trimmed && !input.visible();
+    if (!trimmed && !input.visible()) input.open();
     busy = true;
     try {
       const sessionId = await openBotSession();
-      if (!alive) return;
-      const canColdOpen = openLauncher && visibilityEpoch === startEpoch;
-      if (!canColdOpen && !input.visible()) return;
+      if (!alive || !input.visible()) return;
       await input.openSession(sessionId, {
         target: 'launcher',
         ...(trimmed ? { initialMessage: trimmed, preserveDraft: true } : {}),
-        ...(canColdOpen ? { openLauncher: true } : {}),
       });
     } catch (reason) {
       report(reason);
@@ -374,7 +365,7 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
         detail: unread()?.preview,
         unread: unread() !== null,
         trailing: unread() ? messageTime(unread()!.at) : undefined,
-        run: () => askBot(''),
+        run: () => void askBot(''),
       },
       {
         id: 'sessions',

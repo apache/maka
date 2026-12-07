@@ -249,8 +249,6 @@ export interface QuickOpenSessionOptions {
    * by appending to the draft instead of sending immediately.
    */
   readonly preserveDraft?: boolean | undefined;
-  /** Open the launcher popup first if it is currently closed. */
-  readonly openLauncher?: boolean | undefined;
 }
 
 export interface QuickPanelInput {
@@ -263,6 +261,11 @@ export interface QuickPanelInput {
 export interface QuickToolInput {
   /** Opens launcher dictation, or this tool's settings if dictation is turned off. */
   startDictation(): Promise<void>;
+  /**
+   * Open the quick launcher window if it is currently closed, or clear any open
+   * tool sub-surface back to the launcher home screen.
+   */
+  open(): void;
   /** Open this tool's contributed settings inside the launcher. */
   openSettings(): void;
   /** Open a panel contributed by the same instance. */
