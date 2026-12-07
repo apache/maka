@@ -1142,6 +1142,10 @@ impl Client {
                             .cleanup_error
                             .unwrap_or_else(|| "UI consumer is unavailable".into()));
                     }
+                    updates.changed().await.map_err(|_| {
+                        "Host owner disappeared during UI binding capture".to_string()
+                    })?;
+                    continue;
                 }
             }
             if snapshot.loading.is_none()

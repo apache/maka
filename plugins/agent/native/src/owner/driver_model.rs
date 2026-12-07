@@ -91,6 +91,7 @@ pub(super) struct DriverModel {
     pub resources: ModelPreparationResources,
     pub execution: ExecutionIdentity,
     pub cancellation: CancellationToken,
+    pub activation_stop: CancellationToken,
     pub cleanup: Evidence,
     pub workers: TaskTracker,
     pub original_cleanup: original::OriginalModelCleanup,

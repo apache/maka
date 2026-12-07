@@ -1079,3 +1079,79 @@ async fn stalled_instance_fails_fast_even_while_unrelated_instance_is_recovering
         .expect("shutdown must not hang");
     assert!(shutdown.is_err());
 }
+
+#[tokio::test]
+async fn authenticated_peer_half_close_during_refresh_receives_closed_ack() {
+    use maka_host_runtime::application::host::{
+        AuthenticatedPeerStream, Channel, OpenChannel, PeerId,
+    };
+    use tokio::sync::mpsc;
+
+    let closed = Arc::new(Notify::new());
+    let (release_tx, release_rx) = oneshot::channel();
+    let harness = Harness::start(CloseBehavior::Recoverable {
+        error: "agent_cleanup_unconfirmed".into(),
+        closed: closed.clone(),
+        recovery: Mutex::new(Some(release_rx)),
+    })
+    .await;
+
+    let peer = PeerId::new("half-close-peer".into()).unwrap();
+    harness.host.grant_peer_access(peer.clone()).await.unwrap();
+    let (ingress_tx, ingress_rx) = mpsc::channel(4);
+    let peer_stop = CancellationToken::new();
+    let peer_server = tokio::spawn({
+        let host = harness.host.clone();
+        let stop = peer_stop.clone();
+        async move { host.serve_peer_streams(ingress_rx, stop).await }
+    });
+
+    let open: OpenChannel = Arc::new(move || {
+        let ingress_tx = ingress_tx.clone();
+        let peer = peer.clone();
+        Box::pin(async move {
+            let (client_end, host_end) = tokio::io::duplex(64 * 1024);
+            ingress_tx
+                .send(AuthenticatedPeerStream {
+                    peer_id: peer,
+                    stream: Box::new(host_end),
+                })
+                .await
+                .map_err(|_| std::io::Error::other("peer ingress closed"))?;
+            Ok(Box::new(client_end) as Channel)
+        })
+    });
+
+    let mut peer_client = Client::connect_authenticated_peer(open, Some(harness.host.epoch()))
+        .await
+        .unwrap();
+    assert_eq!(ping(&peer_client).await, "v1");
+
+    let closed_wait = closed.notified();
+    harness.commit_generation(1, "v2").await;
+    tokio::time::timeout(Duration::from_secs(5), closed_wait)
+        .await
+        .expect("old activation close must run");
+
+    // Cancel in-flight refresh on the authenticated peer so it enters Phase::Lost,
+    // then close(): it half-closes the duplex write side and must receive Closed ACK.
+    let cancelled = tokio::time::timeout(Duration::from_millis(50), peer_client.refresh()).await;
+    assert!(
+        cancelled.is_err(),
+        "refresh must remain blocked while recovery is pending"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), peer_client.close())
+        .await
+        .expect("authenticated peer close() must not hang on in-flight refresh")
+        .expect("authenticated peer close() must receive real Closed ACK");
+
+    let status = harness.host.status();
+    assert!(!status.closing && !status.closed, "Host must stay alive");
+
+    release_tx.send(Ok(())).unwrap();
+    peer_stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), peer_server).await;
+    harness.host.shutdown().await.unwrap();
+    harness.serve_task.abort();
+}

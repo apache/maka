@@ -445,6 +445,7 @@ impl Owner {
                         resources: self.services.model_preparation_resources(),
                         execution: access.execution().clone(),
                         cancellation: work_cancellation.clone(),
+                        activation_stop: self.stop.clone(),
                         cleanup: cleanup.clone(),
                         workers: workers.clone(),
                         original_cleanup: Default::default(),

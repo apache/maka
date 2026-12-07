@@ -1120,6 +1120,12 @@ impl Host {
                     sessions.insert(id, session.clone());
                 }
                 drop(gate);
+                #[derive(PartialEq, Eq)]
+                enum AnchorExit {
+                    PeerClose,
+                    PeerEof,
+                    Interrupted,
+                }
                 let result = async {
                     let connected = Connected {
                         version: VERSION,
@@ -1134,19 +1140,19 @@ impl Host {
                     tokio::select! {
                         biased;
                         () = self.stop.cancelled() => return Err("Host is closing".into()),
-                        () = session.transport.wait_for_close() => return Ok(false),
+                        () = session.transport.wait_for_close() => return Ok(AnchorExit::Interrupted),
                         result = wire::write(&mut output, &response) => result?,
                     }
                     let mut captured = None;
                     loop {
                         let command = tokio::select! {
                             biased;
-                            () = self.stop.cancelled() => break Ok(false),
-                            () = session.transport.wait_for_close() => break Ok(false),
+                            () = self.stop.cancelled() => break Ok(AnchorExit::Interrupted),
+                            () = session.transport.wait_for_close() => break Ok(AnchorExit::Interrupted),
                             result = input.read::<SessionControl>() => result?,
                         };
                         if matches!(command, SessionControl::Close) {
-                            break Ok(true);
+                            break Ok(AnchorExit::PeerClose);
                         }
                         let response = if matches!(command, SessionControl::Refresh) {
                             let SessionMode::Owned { selections } = &session.mode else {
@@ -1155,8 +1161,8 @@ impl Host {
                                 ));
                                 tokio::select! {
                                     biased;
-                                    () = self.stop.cancelled() => break Ok(false),
-                                    () = session.transport.wait_for_close() => break Ok(false),
+                                    () = self.stop.cancelled() => break Ok(AnchorExit::Interrupted),
+                                    () = session.transport.wait_for_close() => break Ok(AnchorExit::Interrupted),
                                     result = wire::write(&mut output, &response) => result?,
                                 }
                                 continue;
@@ -1164,12 +1170,12 @@ impl Host {
                             let application = self.application.client();
                             let endpoints = tokio::select! {
                                 biased;
-                                () = self.stop.cancelled() => break Ok(false),
-                                () = session.transport.wait_for_close() => break Ok(false),
+                                () = self.stop.cancelled() => break Ok(AnchorExit::Interrupted),
+                                () = session.transport.wait_for_close() => break Ok(AnchorExit::Interrupted),
                                 next = input.read::<SessionControl>() => match next {
-                                    Ok(SessionControl::Close) => break Ok(true),
+                                    Ok(SessionControl::Close) => break Ok(AnchorExit::PeerClose),
                                     Ok(_) => break Err("unexpected Host control frame during refresh".into()),
-                                    Err(_) => break Ok(false),
+                                    Err(_) => break Ok(AnchorExit::PeerEof),
                                 },
                                 endpoints = Endpoints::start(&application, selections) => endpoints,
                             };
@@ -1260,8 +1266,8 @@ impl Host {
                         };
                         tokio::select! {
                             biased;
-                            () = self.stop.cancelled() => break Ok(false),
-                            () = session.transport.wait_for_close() => break Ok(false),
+                            () = self.stop.cancelled() => break Ok(AnchorExit::Interrupted),
+                            () = session.transport.wait_for_close() => break Ok(AnchorExit::Interrupted),
                             result = wire::write(&mut output, &response) => result?,
                         }
                     }
@@ -1274,7 +1280,12 @@ impl Host {
                 // Give a reading peer the reason before closing the anchor,
                 // but an unreading peer must not hold up session cleanup.
                 let mut output = Some(output);
-                if matches!(authority, Authority::AuthenticatedPeer { .. }) && result != Ok(true) {
+                let is_peer = matches!(authority, Authority::AuthenticatedPeer { .. });
+                let peer_half_close = matches!(result, Ok(AnchorExit::PeerEof));
+                let drop_peer_output = is_peer
+                    && (session.revoked.load(Ordering::Acquire)
+                        || !matches!(result, Ok(AnchorExit::PeerClose | AnchorExit::PeerEof)));
+                if drop_peer_output {
                     if session.revoked.load(Ordering::Acquire) {
                         match tokio::time::timeout(
                             Duration::from_millis(100),
@@ -1305,7 +1316,15 @@ impl Host {
                 // session's drain. Only the completed cleanup above authorizes
                 // its acknowledgement; writing that acknowledgement may fail.
                 if let Some(mut output) = output {
-                    wire::write(&mut output, &Response::Closed).await?;
+                    if is_peer && peer_half_close {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(100),
+                            wire::write(&mut output, &Response::Closed),
+                        )
+                        .await;
+                    } else {
+                        wire::write(&mut output, &Response::Closed).await?;
+                    }
                 }
                 result.map(|_| ())
             }

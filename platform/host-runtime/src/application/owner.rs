@@ -2684,11 +2684,7 @@ impl Owner {
                 let Some(kids) = children.get(id) else {
                     return false;
                 };
-                if kids.iter().all(|kid| stalled.contains_key(kid)) {
-                    let reason = kids
-                        .iter()
-                        .find_map(|kid| stalled.get(kid).cloned())
-                        .unwrap_or_else(|| "child activation cleanup is unconfirmed".into());
+                if let Some(reason) = kids.iter().find_map(|kid| stalled.get(kid).cloned()) {
                     stalled.insert(id.clone(), reason);
                     false
                 } else {
