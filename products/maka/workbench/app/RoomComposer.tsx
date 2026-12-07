@@ -53,6 +53,7 @@ import {
   recoverSend,
   retrySend,
   dismissSend,
+  restoreSend,
   pendingSends,
   type SendOperation,
 } from './host';
@@ -382,11 +383,7 @@ export function RoomComposer(props: {
     if (alive) pending.set(operations[0] ?? null);
   };
 
-  const reloadDraft = async () => {
-    // Typing kept during a failed confirm must be saved before the reload reads the draft back.
-    await flush();
-    const draft = await loadDraft(client);
-    if (!alive) return;
+  const applyDraft = (draft: Awaited<ReturnType<typeof loadDraft>>) => {
     const inlineIds = new Set(extractInlineMentionIds(draft.text));
     batch(() => {
       revision = draft.revision;
@@ -397,6 +394,13 @@ export function RoomComposer(props: {
       delivery.set('steer');
       attachments.restore(draft.attachments);
     });
+  };
+
+  const reloadDraft = async () => {
+    // Typing kept during a failed confirm must be saved before the reload reads the draft back.
+    await flush();
+    const draft = await loadDraft(client);
+    if (alive) applyDraft(draft);
   };
 
   const accept = async (reply: unknown, reload = true) => {
@@ -580,6 +584,28 @@ export function RoomComposer(props: {
       if (alive) error.set(describe(reason));
     } finally {
       await refreshPending();
+      if (alive) busy.set(false);
+    }
+  };
+
+  // The composer cleared when the Host reserved the send, so a failed message goes back
+  // into the editor, merged with anything typed since.
+  const editPending = async () => {
+    const original = pending();
+    if (!original || busy()) return;
+    busy.set(true);
+    try {
+      await flush();
+      const draft = await restoreSend(client, original.id, revision);
+      if (!alive) return;
+      applyDraft(draft);
+      await refreshPending();
+      if (!alive) return;
+      error.set('');
+      editor()?.focus();
+    } catch (reason) {
+      if (alive) error.set(describe(reason));
+    } finally {
       if (alive) busy.set(false);
     }
   };
@@ -824,6 +850,18 @@ export function RoomComposer(props: {
   const hasWaiting = () => waiting().length > 0;
   const failureMessage = () =>
     error() || (pending() ? tr('Could not send to the room.') : streamError());
+  // The Host restores only sends it knows did not post.
+  const restorable = (operation: SendOperation) => {
+    if (operation.abandoned) return true;
+    const receipt = operation.receipt;
+    if (receipt?.kind !== 'recorded') return false;
+    if (receipt.outcome.kind === 'not_executed') return true;
+    const value =
+      receipt.outcome.kind === 'returned' && receipt.outcome.result.kind === 'success'
+        ? (receipt.outcome.result.value as { kind?: string } | null)
+        : null;
+    return value?.kind === 'rejected' || value?.kind === 'not_your_worker';
+  };
   const pendingPreview = () => {
     const draft = pending()?.correlation.draft;
     if (!draft) return '';
@@ -1155,6 +1193,11 @@ export function RoomComposer(props: {
                   disabled: busy(),
                   onPress: retryFailure,
                 }}
+                secondaryAction={
+                  pending() && restorable(pending()!)
+                    ? { label: tr('Edit'), disabled: busy(), onPress: () => void editPending() }
+                    : undefined
+                }
                 onDismiss={
                   pending()
                     ? () => {

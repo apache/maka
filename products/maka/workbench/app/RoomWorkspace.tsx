@@ -1761,7 +1761,7 @@ export function RoomTimeline(props: {
               </View>
             </If>
 
-            <If when={ready() && messages().length === 0}>
+            <If when={ready() && messages().length === 0 && visibleSending() === null}>
               <RoomEmptySeating
                 members={members}
                 onOpenAgent={openAgent}
@@ -1952,10 +1952,12 @@ export function RoomTimeline(props: {
           await refresh();
         }}
         sending={(message) => {
-          sending.set(
-            message ? { message, after: sending()?.after ?? loadedSequence() } : null,
-          );
-          if (message && after() === null) scroll?.scrollToEnd({ animated: true });
+          sending.set(message ? { message, after: sending()?.after ?? loadedSequence() } : null);
+          if (message && after() === null) {
+            // Following the row's layout keeps it in view even when the user was a little above the end.
+            atEnd.set(true);
+            scroll?.scrollToEnd({ animated: !reduceMotion() });
+          }
         }}
         preview={(image) => viewer.set(image)}
         attach={(handle) => {
