@@ -3887,7 +3887,6 @@
   "desktopLeases.keyMapping.title": "Global key mapping",
   "desktopLeases.menuBarItems.description": "Inspects and arranges menu bar items belonging to other applications.",
   "desktopLeases.menuBarItems.title": "Menu bar item control",
-  "desktopLeases.moreDetails": "+{count} more",
   "desktopLeases.openSystemPermissions": "Open System Permissions",
   "desktopLeases.permissionPendingRestart": "Restart required",
   "desktopLeases.permissionsHeading": "Required macOS permissions",

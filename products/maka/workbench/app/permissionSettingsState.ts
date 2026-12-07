@@ -47,7 +47,7 @@ export type DesktopStatus =
 export type HostStatus = { local: boolean; status: Output<'agent', 'hostPermissions'> };
 export type Subject = 'desktop' | 'host';
 type Action = 'open' | 'request' | 'restart' | 'end';
-type GuidedGrant = 'accessibility' | 'screen_recording';
+type GuidedGrant = 'accessibility' | 'screen_recording' | 'input_monitoring';
 export type Observation = HostStatus['status']['grants'][number]['state'] | DesktopGrantState;
 interface Client {
   cancelMicrophoneRequest(): void;
@@ -258,7 +258,11 @@ export function createPermissionSettings(client: Client) {
     if (action === 'open' || action === 'request') {
       nextStep.set(null);
       stopGuide();
-      if (grant === 'screen_recording' || grant === 'accessibility') {
+      if (
+        grant === 'screen_recording' ||
+        grant === 'accessibility' ||
+        grant === 'input_monitoring'
+      ) {
         const effective =
           subject === 'desktop'
             ? d?.supported && d[grant] === 'effective'

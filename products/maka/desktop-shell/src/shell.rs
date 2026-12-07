@@ -230,6 +230,44 @@ impl Shell {
                 .map(|updater| updater.runtime().clone())
         });
         crate::leases::register(&config.host);
+        crate::key_mapping::register(&config.host);
+        #[cfg(target_os = "macos")]
+        if let Some(controller) = self.updater.clone()
+            && crate::appkit::relaunch::supported()
+        {
+            config.host.handle("desktopLeases.restart", move |call| {
+                let task_controller = Arc::clone(&controller);
+                controller.runtime().spawn(async move {
+                    let pending = tokio::task::spawn_blocking(
+                        maka_workbench::desktop_permissions::observe_all,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|res| res);
+                    match pending {
+                        Ok(grants)
+                            if matches!(
+                                maka_workbench::desktop_permissions::DesktopGrantState::PendingRestart,
+                                state
+                                    if state == grants.accessibility
+                                        || state == grants.screen_recording
+                                        || state == grants.input_monitoring
+                            ) =>
+                        {
+                            let (send, recv) = tokio::sync::oneshot::channel();
+                            crate::appkit::relaunch::restart(send, task_controller);
+                            match recv.await {
+                                Ok(Ok(())) => call.resolve(JsonValue::Null),
+                                Ok(Err(err)) => call.reject(err),
+                                Err(_) => call.reject("Restart cancelled"),
+                            }
+                        }
+                        Ok(_) => call.reject("No desktop permission is pending restart"),
+                        Err(err) => call.reject(err),
+                    }
+                });
+            });
+        }
         crate::status_items::register(&config.host, host_runtime.clone());
         crate::system_metrics::register(&config.host, host_runtime);
         *self.events.lock().unwrap_or_else(|e| e.into_inner()) = Some(config.host.clone());

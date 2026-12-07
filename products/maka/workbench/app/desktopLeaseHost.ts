@@ -32,6 +32,9 @@ import type {
   UiDesktopLeaseRevokeReason,
   UiDesktopLeases,
   UiDesktopLeaseStatus,
+  UiKeyMapping,
+  UiKeyMappingApplyRequest,
+  UiKeyMappingStatus,
 } from '../../../../packages/plugin-sdk/src/workbench.js';
 
 export type LeasePermissionGrant = 'accessibility' | 'input_monitoring' | 'screen_recording';
@@ -40,15 +43,15 @@ export const CAPABILITY_REQUIRED_GRANTS: Record<
   UiDesktopCapability,
   readonly LeasePermissionGrant[]
 > = {
+  // Active CGEventTap (kCGEventTapOptionDefault) intercepts and posts global
+  // keystrokes, so macOS requires both Accessibility and Input Monitoring.
   keyMapping: ['accessibility', 'input_monitoring'],
-  menuBarItems: ['accessibility', 'screen_recording'],
+  // Menu bar item control only requires Accessibility; Screen Recording is
+  // deferred to on-demand icon preview flows.
+  menuBarItems: ['accessibility'],
 };
 
-const MAX_PLUGIN_NAME_BYTES = 128;
-const MAX_SUMMARY_BYTES = 256;
-const MAX_DETAILS_COUNT = 16;
-const MAX_DETAIL_BYTES = 160;
-const MAX_SCOPE_DIGEST_BYTES = 128;
+const MAX_DETAILS_COUNT = 8;
 
 export interface ActiveDesktopLease {
   readonly leaseId: string;
@@ -80,12 +83,9 @@ type LeaseChangedPayload =
   | { kind: 'granted'; lease: ActiveDesktopLease }
   | { kind: 'revoked'; lease: ActiveDesktopLease; reason: UiDesktopLeaseRevokeReason };
 
-type GrantWireResponse = ActiveDesktopLease & { token: string };
-
 type StatusWireResponse = {
   active: boolean;
   lease: ActiveDesktopLease | null;
-  tokenValid: boolean;
 };
 
 type OwnerMeta = {
@@ -99,7 +99,7 @@ type OwnerMeta = {
 type PendingEntry = {
   prompt: PendingDesktopLeasePrompt;
   resolve(result: UiDesktopLeaseRequestResult): void;
-  onGranted(lease: UiDesktopLease): void;
+  reject(error: Error): void;
   isDisposed(): boolean;
 };
 
@@ -109,13 +109,14 @@ const LEASE_HOST_STATE_KEY = Symbol.for('maka.workbench.desktopLeaseHost');
 
 interface LeaseHostState {
   activeLeases: Signal<ActiveDesktopLease[]>;
+  declaredCapabilities: Signal<readonly DesktopCapability[]>;
   pendingPrompt: Signal<PendingDesktopLeasePrompt | null>;
   canOpenSystemPermissions: Signal<boolean>;
   ownerRevokedListeners: Map<string, Set<(event: UiDesktopLeaseRevokedEvent) => void>>;
-  ownerTokenCleanup: Map<string, (leaseId: string, capability: UiDesktopCapability) => void>;
   pendingEntry: PendingEntry | null;
   approvingEntry: PendingEntry | null;
   shellBound: boolean;
+  leaseStateVersion: number;
   nextOwnerSeq: number;
   nextPromptSeq: number;
   openSystemPermissionsHandler: (() => void) | null;
@@ -131,13 +132,14 @@ function hostState(): LeaseHostState {
   if (!state) {
     state = {
       activeLeases: signal<ActiveDesktopLease[]>([]),
+      declaredCapabilities: signal<readonly DesktopCapability[]>([]),
       pendingPrompt: signal<PendingDesktopLeasePrompt | null>(null),
       canOpenSystemPermissions: signal(false),
       ownerRevokedListeners: new Map(),
-      ownerTokenCleanup: new Map(),
       pendingEntry: null,
       approvingEntry: null,
       shellBound: false,
+      leaseStateVersion: 0,
       nextOwnerSeq: 0,
       nextPromptSeq: 0,
       openSystemPermissionsHandler: null,
@@ -159,6 +161,11 @@ export function allocateDesktopLeaseOwner(): string {
   return `lease-owner-${state.nextOwnerSeq}`;
 }
 
+export function setDeployedDesktopCapabilities(capabilities: readonly DesktopCapability[]): void {
+  const unique = [...new Set(capabilities)];
+  hostState().declaredCapabilities.set(unique);
+}
+
 export function registerDesktopLeaseSystemPermissionsOpener(handler: () => void): () => void {
   const state = hostState();
   state.openSystemPermissionsHandler = handler;
@@ -175,87 +182,17 @@ export function openDesktopLeaseSystemPermissions(): void {
   hostState().openSystemPermissionsHandler?.();
 }
 
-function utf8CodePointBytes(cp: number): number {
-  if (cp <= 0x7f) return 1;
-  if (cp <= 0x7ff) return 2;
-  if (cp <= 0xffff) return 3;
-  return 4;
-}
-
-function utf8ByteLength(value: string): number {
-  let total = 0;
-  for (const ch of value) {
-    total += utf8CodePointBytes(ch.codePointAt(0)!);
+export async function restartForDesktopPermission(): Promise<void> {
+  if (!hasShell()) {
+    throw new Error('Desktop shell is unavailable');
   }
-  return total;
-}
-
-function isDisallowedControlOrBidi(cp: number): boolean {
-  return (
-    cp <= 0x1f ||
-    (cp >= 0x7f && cp <= 0x9f) ||
-    cp === 0x200e ||
-    cp === 0x200f ||
-    (cp >= 0x202a && cp <= 0x202e) ||
-    (cp >= 0x2066 && cp <= 0x2069)
-  );
-}
-
-function sanitizeDisplay(value: unknown, maxBytes: number): string | null {
-  if (typeof value !== 'string') return null;
-  if (utf8ByteLength(value) > maxBytes * 4) return null;
-  let cleaned = '';
-  for (const ch of value) {
-    const cp = ch.codePointAt(0)!;
-    if (cp === 0x09 || cp === 0x0a || cp === 0x0d) {
-      cleaned += ' ';
-    } else if (!isDisallowedControlOrBidi(cp)) {
-      cleaned += ch;
-    }
-  }
-  const trimmed = cleaned.trim();
-  if (!trimmed || utf8ByteLength(trimmed) > maxBytes) return null;
-  return trimmed;
-}
-
-function sanitizePluginName(value: string): string {
-  let cleaned = '';
-  let bytes = 0;
-  for (const ch of value) {
-    const cp = ch.codePointAt(0)!;
-    if (cp === 0x09 || cp === 0x0a || cp === 0x0d) {
-      if (bytes + 1 > MAX_PLUGIN_NAME_BYTES) break;
-      cleaned += ' ';
-      bytes += 1;
-    } else if (!isDisallowedControlOrBidi(cp)) {
-      const len = utf8CodePointBytes(cp);
-      if (bytes + len > MAX_PLUGIN_NAME_BYTES) break;
-      cleaned += ch;
-      bytes += len;
-    }
-  }
-  return cleaned.trim() || 'Plugin';
-}
-
-function sanitizeOptionalIdentifier(
-  value: unknown,
-  maxBytes: number,
-): { ok: true; value: string | null } | { ok: false } {
-  if (value === undefined || value === null || value === '') {
-    return { ok: true, value: null };
-  }
-  if (typeof value !== 'string') return { ok: false };
-  if (utf8ByteLength(value) > maxBytes) return { ok: false };
-  for (const ch of value) {
-    if (isDisallowedControlOrBidi(ch.codePointAt(0)!)) {
-      return { ok: false };
-    }
-  }
-  return { ok: true, value };
+  await shell.call('desktopLeases.restart', {});
 }
 
 function upsertActiveLease(lease: ActiveDesktopLease) {
-  hostState().activeLeases.update((current) => [
+  const state = hostState();
+  state.leaseStateVersion += 1;
+  state.activeLeases.update((current) => [
     ...current.filter(
       (item) => item.capability !== lease.capability && item.leaseId !== lease.leaseId,
     ),
@@ -264,11 +201,15 @@ function upsertActiveLease(lease: ActiveDesktopLease) {
 }
 
 function removeActiveLease(leaseId: string) {
-  hostState().activeLeases.update((current) => current.filter((item) => item.leaseId !== leaseId));
+  const state = hostState();
+  state.leaseStateVersion += 1;
+  state.activeLeases.update((current) => current.filter((item) => item.leaseId !== leaseId));
 }
 
 function removeOwnerLeases(owner: string) {
-  hostState().activeLeases.update((current) => current.filter((item) => item.owner !== owner));
+  const state = hostState();
+  state.leaseStateVersion += 1;
+  state.activeLeases.update((current) => current.filter((item) => item.owner !== owner));
 }
 
 function ensureShellBound() {
@@ -283,10 +224,6 @@ function ensureShellBound() {
     }
     if (payload.kind === 'revoked') {
       removeActiveLease(payload.lease.leaseId);
-      state.ownerTokenCleanup.get(payload.lease.owner)?.(
-        payload.lease.leaseId,
-        payload.lease.capability,
-      );
       const listeners = state.ownerRevokedListeners.get(payload.lease.owner);
       if (listeners && listeners.size > 0) {
         const event: UiDesktopLeaseRevokedEvent = {
@@ -309,10 +246,13 @@ function ensureShellBound() {
 
 export async function refreshDesktopLeases(): Promise<void> {
   if (!hasShell()) return;
+  const state = hostState();
+  const version = state.leaseStateVersion;
   try {
     const listed = await shell.call<ActiveDesktopLease[]>('desktopLeases.list', {});
-    if (Array.isArray(listed)) {
-      hostState().activeLeases.set(listed);
+    if (Array.isArray(listed) && state.leaseStateVersion === version) {
+      state.leaseStateVersion += 1;
+      state.activeLeases.set(listed);
     }
   } catch {
     // Keep last known snapshot when shell channel is temporarily unavailable.
@@ -323,6 +263,9 @@ export const desktopLeaseHost = {
   activeLeases: () => {
     ensureShellBound();
     return hostState().activeLeases();
+  },
+  hasDeclaredCapability(capability: UiDesktopCapability): boolean {
+    return hostState().declaredCapabilities().includes(capability);
   },
   pendingPrompt: () => hostState().pendingPrompt(),
   canOpenSystemPermissions: () => hostState().canOpenSystemPermissions(),
@@ -383,7 +326,7 @@ export async function approvePendingDesktopLease(): Promise<void> {
   }
   state.approvingEntry = entry;
   try {
-    const response = await shell.call<GrantWireResponse>('desktopLeases.grant', {
+    const response = await shell.call<ActiveDesktopLease>('desktopLeases.grant', {
       owner: entry.prompt.owner,
       instanceId: entry.prompt.instanceId,
       packageId: entry.prompt.packageId,
@@ -411,7 +354,6 @@ export async function approvePendingDesktopLease(): Promise<void> {
         .call('desktopLeases.revoke', {
           owner: entry.prompt.owner,
           leaseId: response.leaseId,
-          token: response.token,
         })
         .catch(() => undefined);
       removeActiveLease(response.leaseId);
@@ -419,35 +361,22 @@ export async function approvePendingDesktopLease(): Promise<void> {
     }
     state.pendingEntry = null;
     state.pendingPrompt.set(null);
-    const snapshot: ActiveDesktopLease = {
-      leaseId: response.leaseId,
-      owner: response.owner,
-      instanceId: response.instanceId,
-      packageId: response.packageId,
-      pluginName: response.pluginName,
-      capability: response.capability,
-      summary: response.summary,
-      details: response.details,
-      scopeDigest: response.scopeDigest,
-      grantedAtMs: response.grantedAtMs,
-    };
-    upsertActiveLease(snapshot);
+    upsertActiveLease(response);
     const lease: UiDesktopLease = {
       leaseId: response.leaseId,
-      token: response.token,
       capability: response.capability,
       summary: response.summary,
       details: response.details,
       scopeDigest: response.scopeDigest,
       grantedAtMs: response.grantedAtMs,
     };
-    entry.onGranted(lease);
     entry.resolve({ status: 'granted', lease });
-  } catch {
+  } catch (error) {
+    const err = error instanceof Error ? error : new Error(String(error));
     if (state.pendingEntry === entry) {
       state.pendingEntry = null;
       state.pendingPrompt.set(null);
-      entry.resolve({ status: 'denied', reason: 'userDenied' });
+      entry.reject(err);
     }
   } finally {
     if (state.approvingEntry === entry) {
@@ -464,45 +393,37 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
   const state = hostState();
   let disposed = false;
   const listeners = new Set<(event: UiDesktopLeaseRevokedEvent) => void>();
-  const tokensByLeaseId = new Map<string, { token: string; capability: UiDesktopCapability }>();
-  const activeByCapability = new Map<UiDesktopCapability, { leaseId: string; token: string }>();
-
-  const forgetLease = (leaseId: string, capability?: UiDesktopCapability) => {
-    const entry = tokensByLeaseId.get(leaseId);
-    tokensByLeaseId.delete(leaseId);
-    const cap = capability ?? entry?.capability;
-    if (cap && activeByCapability.get(cap)?.leaseId === leaseId) {
-      activeByCapability.delete(cap);
-    }
-  };
 
   state.ownerRevokedListeners.set(meta.owner, listeners);
-  state.ownerTokenCleanup.set(meta.owner, forgetLease);
 
-  const isDeclared = (capability: UiDesktopCapability) =>
-    meta.declaredCapabilities.includes(capability);
+  const declaredSet = new Set<DesktopCapability>(meta.declaredCapabilities);
+  const pluginName = meta.pluginName.trim() || 'Plugin';
 
-  const sanitizedPluginName = sanitizePluginName(meta.pluginName);
+  const isDeclared = (capability: unknown): capability is UiDesktopCapability =>
+    (capability === 'keyMapping' || capability === 'menuBarItems') && declaredSet.has(capability);
 
   const api: UiDesktopLeases = {
     request(input: UiDesktopLeaseRequest): Promise<UiDesktopLeaseRequestResult> {
-      if (disposed) return Promise.resolve({ status: 'denied', reason: 'disposed' });
+      if (disposed) {
+        return Promise.resolve({ status: 'denied', reason: 'disposed' });
+      }
       if (!desktopLeasesSupported()) {
         return Promise.resolve({ status: 'denied', reason: 'unsupported' });
       }
-      if (
-        !input ||
-        typeof input !== 'object' ||
-        (input.capability !== 'keyMapping' && input.capability !== 'menuBarItems') ||
-        !isDeclared(input.capability)
-      ) {
+      if (!input || typeof input !== 'object') {
+        return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
+      }
+      if (input.capability !== 'keyMapping' && input.capability !== 'menuBarItems') {
+        return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
+      }
+      if (!isDeclared(input.capability)) {
         return Promise.resolve({ status: 'denied', reason: 'undeclared' });
       }
 
-      const summary = sanitizeDisplay(input.summary, MAX_SUMMARY_BYTES);
-      if (!summary) {
+      if (typeof input.summary !== 'string' || !input.summary.trim()) {
         return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
       }
+      const summary = input.summary.trim();
 
       const details: string[] = [];
       if (input.details !== undefined) {
@@ -510,18 +431,24 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
           return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
         }
         for (const item of input.details) {
-          const sanitized = sanitizeDisplay(item, MAX_DETAIL_BYTES);
-          if (!sanitized) {
+          if (typeof item !== 'string' || !item.trim()) {
             return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
           }
-          details.push(sanitized);
+          details.push(item.trim());
         }
       }
 
-      const digest = sanitizeOptionalIdentifier(input.scopeDigest, MAX_SCOPE_DIGEST_BYTES);
-      if (!digest.ok) {
+      if (
+        input.scopeDigest !== undefined &&
+        input.scopeDigest !== null &&
+        typeof input.scopeDigest !== 'string'
+      ) {
         return Promise.resolve({ status: 'denied', reason: 'invalidRequest' });
       }
+      const scopeDigest =
+        typeof input.scopeDigest === 'string' && input.scopeDigest.length > 0
+          ? input.scopeDigest
+          : null;
 
       if (
         state.pendingEntry !== null ||
@@ -537,11 +464,11 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
         owner: meta.owner,
         instanceId: meta.instanceId,
         packageId: meta.packageId,
-        pluginName: sanitizedPluginName,
+        pluginName,
         capability: input.capability,
         summary,
         details,
-        scopeDigest: digest.value,
+        scopeDigest,
         requiredGrants: CAPABILITY_REQUIRED_GRANTS[input.capability],
       };
 
@@ -553,21 +480,12 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
         }
       }
 
-      return new Promise<UiDesktopLeaseRequestResult>((resolve) => {
+      return new Promise<UiDesktopLeaseRequestResult>((resolve, reject) => {
         state.pendingEntry = {
           prompt,
           resolve,
+          reject,
           isDisposed: () => disposed,
-          onGranted: (lease) => {
-            tokensByLeaseId.set(lease.leaseId, {
-              token: lease.token,
-              capability: lease.capability,
-            });
-            activeByCapability.set(lease.capability, {
-              leaseId: lease.leaseId,
-              token: lease.token,
-            });
-          },
         };
         state.pendingPrompt.set(prompt);
       });
@@ -575,18 +493,13 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
 
     async revoke(leaseId?: string): Promise<{ readonly revoked: boolean }> {
       if (disposed || !hasShell()) return { revoked: false };
-      const cached = leaseId ? tokensByLeaseId.get(leaseId) : undefined;
       const payload: Record<string, string> = { owner: meta.owner };
       if (leaseId) payload.leaseId = leaseId;
-      if (cached) payload.token = cached.token;
       const result = await shell.call<{ revoked: boolean }>('desktopLeases.revoke', payload);
       if (result?.revoked) {
         if (leaseId) {
-          forgetLease(leaseId, cached?.capability);
           removeActiveLease(leaseId);
         } else {
-          tokensByLeaseId.clear();
-          activeByCapability.clear();
           removeOwnerLeases(meta.owner);
         }
       }
@@ -606,11 +519,9 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
           grantedAtMs: null,
         };
       }
-      const token = activeByCapability.get(capability)?.token;
       const wire = await shell.call<StatusWireResponse>('desktopLeases.status', {
         owner: meta.owner,
         capability,
-        ...(token ? { token } : {}),
       });
       return {
         supported: true,
@@ -637,9 +548,6 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
     disposed = true;
     listeners.clear();
     state.ownerRevokedListeners.delete(meta.owner);
-    state.ownerTokenCleanup.delete(meta.owner);
-    tokensByLeaseId.clear();
-    activeByCapability.clear();
     if (state.pendingEntry?.prompt.owner === meta.owner) {
       denyPendingDesktopLease('disposed');
     }
@@ -650,4 +558,59 @@ export function createDesktopLeasesHandle(meta: OwnerMeta): {
   };
 
   return { api, dispose };
+}
+
+const UNSUPPORTED_KEY_MAPPING_STATUS: UiKeyMappingStatus = {
+  supported: false,
+  status: 'unsupported',
+  ruleCount: 0,
+  activeLeaseId: null,
+};
+
+export function createDesktopKeyMappingHandle(owner: string): {
+  api: UiKeyMapping;
+  dispose(): void;
+} {
+  let disposed = false;
+
+  const api: UiKeyMapping = {
+    async apply(request: UiKeyMappingApplyRequest): Promise<UiKeyMappingStatus> {
+      if (disposed) {
+        throw new Error('Plugin key mapping handle was disposed.');
+      }
+      if (!desktopLeasesSupported()) {
+        return UNSUPPORTED_KEY_MAPPING_STATUS;
+      }
+      return shell.call<UiKeyMappingStatus>('desktopKeyMapping.apply', {
+        owner,
+        leaseId: request?.leaseId,
+        rules: request?.rules,
+      });
+    },
+
+    async status(): Promise<UiKeyMappingStatus> {
+      if (disposed || !desktopLeasesSupported()) {
+        return desktopLeasesSupported()
+          ? { supported: true, status: 'inactive', ruleCount: 0, activeLeaseId: null }
+          : UNSUPPORTED_KEY_MAPPING_STATUS;
+      }
+      return shell.call<UiKeyMappingStatus>('desktopKeyMapping.status', { owner });
+    },
+
+    async deactivate(): Promise<UiKeyMappingStatus> {
+      if (disposed || !desktopLeasesSupported()) {
+        return desktopLeasesSupported()
+          ? { supported: true, status: 'inactive', ruleCount: 0, activeLeaseId: null }
+          : UNSUPPORTED_KEY_MAPPING_STATUS;
+      }
+      return shell.call<UiKeyMappingStatus>('desktopKeyMapping.deactivate', { owner });
+    },
+  };
+
+  return {
+    api,
+    dispose() {
+      disposed = true;
+    },
+  };
 }

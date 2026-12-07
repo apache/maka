@@ -3887,7 +3887,6 @@
   "desktopLeases.keyMapping.title": "Mapeamento global de teclas",
   "desktopLeases.menuBarItems.description": "Inspeciona e organiza itens da barra de menus de outros aplicativos.",
   "desktopLeases.menuBarItems.title": "Controle de itens da barra de menus",
-  "desktopLeases.moreDetails": "+{count} mais",
   "desktopLeases.openSystemPermissions": "Abrir permissões do sistema",
   "desktopLeases.permissionPendingRestart": "Reinicialização necessária",
   "desktopLeases.permissionsHeading": "Permissões necessárias do macOS",

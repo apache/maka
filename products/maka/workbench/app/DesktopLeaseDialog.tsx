@@ -27,14 +27,13 @@ import {
   approvePendingDesktopLease,
   denyPendingDesktopLease,
   desktopLeaseHost,
+  restartForDesktopPermission,
   type LeasePermissionGrant,
   type PendingDesktopLeasePrompt,
 } from './desktopLeaseHost';
 import { tr, type MessageKey } from './locale';
 import { names, type DesktopGrantState, type DesktopStatus } from './permissionSettingsState';
 import { C, bodyTextStyle, captionTextStyle, fontWeights, lineWidth, radius } from './ui';
-
-const MAX_DISPLAY_DETAILS = 8;
 
 export function capabilityTitleKey(capability: UiDesktopCapability): MessageKey {
   return capability === 'keyMapping'
@@ -67,6 +66,8 @@ function DesktopLeasePromptContent(props: {
   const status = signal<DesktopStatus | null>(null);
   const probing = signal(true);
   const submitting = signal(false);
+  const restarting = signal(false);
+  const restartError = signal<string | null>(null);
   let alive = true;
   let probeSeq = 0;
 
@@ -104,17 +105,34 @@ function DesktopLeasePromptContent(props: {
     alive = false;
   });
 
-  const grantState = (grant: LeasePermissionGrant): DesktopGrantState | undefined => {
+  const desktopStatus = computed(() => {
     const current = status();
-    if (!current || !current.supported) return undefined;
-    return current[grant];
+    return current?.supported ? current : null;
+  });
+
+  const grantState = (grant: LeasePermissionGrant): DesktopGrantState | undefined => {
+    return desktopStatus()?.[grant];
   };
 
   const permissionsReady = computed(() => {
-    const current = status();
-    if (!current || !current.supported) return false;
+    const current = desktopStatus();
+    if (!current) return false;
     return props.prompt.requiredGrants.every((grant) => current[grant] === 'effective');
   });
+
+  const hasPendingRestart = computed(() => {
+    const current = desktopStatus();
+    if (!current) return false;
+    return props.prompt.requiredGrants.some((grant) => current[grant] === 'pendingRestart');
+  });
+
+  const hasMissing = computed(() => {
+    const current = desktopStatus();
+    if (!current) return true;
+    return props.prompt.requiredGrants.some((grant) => current[grant] === 'missing');
+  });
+
+  const canRestart = computed(() => Boolean(desktopStatus()?.canRestart));
 
   const supersededOwner = computed(() => {
     const existing = desktopLeaseHost.activeForCapability(props.prompt.capability);
@@ -122,10 +140,7 @@ function DesktopLeasePromptContent(props: {
     return existing.pluginName;
   });
 
-  const visibleDetails = props.prompt.details
-    .slice(0, MAX_DISPLAY_DETAILS)
-    .map((text, index) => ({ text, index }));
-  const overflowCount = Math.max(0, props.prompt.details.length - visibleDetails.length);
+  const visibleDetails = props.prompt.details.map((text, index) => ({ text, index }));
 
   const allow = async () => {
     if (submitting() || probing() || !permissionsReady()) return;
@@ -137,6 +152,19 @@ function DesktopLeasePromptContent(props: {
     }
   };
 
+  const restartApp = async () => {
+    if (restarting() || !canRestart()) return;
+    restarting.set(true);
+    restartError.set(null);
+    try {
+      await restartForDesktopPermission();
+    } catch {
+      if (alive) restartError.set(tr('permissionGuide.restartFailed'));
+    } finally {
+      if (alive) restarting.set(false);
+    }
+  };
+
   return (
     <ModalDialog
       size="form"
@@ -145,7 +173,7 @@ function DesktopLeasePromptContent(props: {
         capability: tr(capabilityTitleKey(props.prompt.capability)),
       })}
       onCancel={() => {
-        if (!submitting()) denyPendingDesktopLease('userDenied');
+        if (!submitting() && !restarting()) denyPendingDesktopLease('userDenied');
       }}
     >
       <DialogHeader
@@ -183,11 +211,6 @@ function DesktopLeasePromptContent(props: {
                   <Text style={{ ...captionTextStyle, color: C.secondary }}>{detail().text}</Text>
                 )}
               </Each>
-              <If when={overflowCount > 0}>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
-                  {tr('desktopLeases.moreDetails', { count: String(overflowCount) })}
-                </Text>
-              </If>
             </View>
           </If>
         </View>
@@ -239,23 +262,51 @@ function DesktopLeasePromptContent(props: {
               </View>
             )}
           </Each>
+          <If when={!probing() && hasPendingRestart() && desktopStatus()}>
+            <Text style={{ ...captionTextStyle, color: C.warning, paddingTop: 4 }}>
+              {tr(canRestart() ? 'permissionGuide.restartHint' : 'permissionGuide.pending', {
+                application: desktopStatus()!.application,
+              })}
+            </Text>
+          </If>
+          <If when={restartError()}>
+            <Text style={{ ...captionTextStyle, color: C.danger }}>{restartError()!}</Text>
+          </If>
           <If when={!probing() && !permissionsReady()}>
             <View class="flex-row items-center gap-2" style={{ paddingTop: 6 }}>
-              <If when={desktopLeaseHost.canOpenSystemPermissions()}>
+              <If when={hasPendingRestart() && canRestart() && desktopStatus()}>
+                <SettingsButton
+                  label={tr('permissionGuide.restart', {
+                    application: desktopStatus()!.application,
+                  })}
+                  tone="primary"
+                  disabled={restarting()}
+                  onPress={() => void restartApp()}
+                />
+              </If>
+              <If
+                when={
+                  desktopLeaseHost.canOpenSystemPermissions() &&
+                  (!hasPendingRestart() || hasMissing())
+                }
+              >
                 <SettingsButton
                   label={tr('desktopLeases.openSystemPermissions')}
-                  tone="primary"
+                  tone={hasPendingRestart() && canRestart() ? 'quiet' : 'primary'}
+                  disabled={restarting()}
                   onPress={() => {
                     denyPendingDesktopLease('permissionRequired');
                     props.openSystemPermissions();
                   }}
                 />
               </If>
-              <SettingsButton
-                label={tr('permissionGuide.recheck')}
-                tone="quiet"
-                onPress={() => void probePermissions()}
-              />
+              <If when={!hasPendingRestart()}>
+                <SettingsButton
+                  label={tr('permissionGuide.recheck')}
+                  tone="quiet"
+                  onPress={() => void probePermissions()}
+                />
+              </If>
             </View>
           </If>
         </View>
@@ -269,13 +320,13 @@ function DesktopLeasePromptContent(props: {
         <SettingsButton
           label={tr('Deny')}
           tone="quiet"
-          disabled={submitting()}
+          disabled={submitting() || restarting()}
           onPress={() => denyPendingDesktopLease('userDenied')}
         />
         <SettingsButton
           label={tr('desktopLeases.allowAction')}
           tone="primary"
-          disabled={probing() || submitting() || !permissionsReady()}
+          disabled={probing() || submitting() || restarting() || !permissionsReady()}
           onPress={() => void allow()}
         />
       </DialogFooter>

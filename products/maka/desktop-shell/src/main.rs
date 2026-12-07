@@ -51,6 +51,8 @@ use direct2d as backend;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod host;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod key_mapping;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod leases;
 #[cfg(target_os = "linux")]
 mod linux;

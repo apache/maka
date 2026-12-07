@@ -21,8 +21,7 @@
 //! desktop capabilities (`keyMapping`, `menuBarItems`).
 //!
 //! Leases are ephemeral (cleared on reconnect and shell shutdown), globally
-//! single-active per capability, and authenticated by a 128-bit bearer token
-//! returned only from `desktopLeases.grant`.
+//! single-active per capability, and fenced by a monotonic connection generation.
 //!
 //! UI plugins currently share the workbench QuickJS isolate with
 //! `capabilities.host = ["*"]`, so hiding `grant` from `UiContext.desktop.leases`
@@ -40,13 +39,12 @@ use std::{
 use nsh_engine::{HostCall, HostChannel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
-use uuid::Uuid;
 
 const MAX_OWNER_BYTES: usize = 128;
 const MAX_ID_BYTES: usize = 128;
 const MAX_PLUGIN_NAME_BYTES: usize = 128;
 const MAX_SUMMARY_BYTES: usize = 256;
-const MAX_DETAILS_COUNT: usize = 16;
+const MAX_DETAILS_COUNT: usize = 8;
 const MAX_DETAIL_BYTES: usize = 160;
 const MAX_SCOPE_DIGEST_BYTES: usize = 128;
 
@@ -92,7 +90,6 @@ pub(crate) struct LeaseSnapshot {
 
 #[derive(Clone, Debug)]
 struct LeaseRecord {
-    token: String,
     generation: u64,
     snapshot: LeaseSnapshot,
 }
@@ -112,14 +109,6 @@ struct GrantRequest {
     scope_digest: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct GrantResponse {
-    token: String,
-    #[serde(flatten)]
-    snapshot: LeaseSnapshot,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RevokeRequest {
@@ -127,8 +116,6 @@ struct RevokeRequest {
     lease_id: Option<String>,
     #[serde(default)]
     owner: Option<String>,
-    #[serde(default)]
-    token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,8 +138,6 @@ struct ListRequest {
 struct StatusRequest {
     owner: String,
     capability: PrivilegedCapability,
-    #[serde(default)]
-    token: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -160,7 +145,6 @@ struct StatusRequest {
 struct StatusResponse {
     active: bool,
     lease: Option<LeaseSnapshot>,
-    token_valid: bool,
 }
 
 #[derive(Default)]
@@ -184,7 +168,7 @@ impl LeaseRegistry {
         &mut self,
         generation: u64,
         request: GrantRequest,
-    ) -> Result<(GrantResponse, Option<LeaseSnapshot>, Vec<RevokeHook>), String> {
+    ) -> Result<(LeaseSnapshot, Option<LeaseSnapshot>, Vec<RevokeHook>), String> {
         if generation < self.current_generation {
             return Err("stale desktop lease connection generation".to_owned());
         }
@@ -211,7 +195,6 @@ impl LeaseRegistry {
 
         self.next_seq = self.next_seq.saturating_add(1);
         let lease_id = format!("lease-{}", self.next_seq);
-        let token = Uuid::new_v4().to_string();
         let granted_at_ms = now_ms();
         let snapshot = LeaseSnapshot {
             lease_id,
@@ -226,7 +209,6 @@ impl LeaseRegistry {
             granted_at_ms,
         };
         let record = LeaseRecord {
-            token: token.clone(),
             generation,
             snapshot: snapshot.clone(),
         };
@@ -239,12 +221,13 @@ impl LeaseRegistry {
         } else {
             Vec::new()
         };
-        Ok((GrantResponse { token, snapshot }, superseded, hooks))
+        Ok((snapshot, superseded, hooks))
     }
 
-    fn verify(&self, token: &str, owner: &str, capability: PrivilegedCapability) -> bool {
+    #[cfg(any(target_os = "macos", test))]
+    fn verify(&self, lease_id: &str, owner: &str, capability: PrivilegedCapability) -> bool {
         self.active.get(&capability).is_some_and(|record| {
-            record.snapshot.owner == owner && constant_time_eq(&record.token, token)
+            record.snapshot.lease_id == lease_id && record.snapshot.owner == owner
         })
     }
 
@@ -289,11 +272,6 @@ impl LeaseRegistry {
                     .iter()
                     .filter(|(_, record)| {
                         if record.snapshot.owner != owner {
-                            return false;
-                        }
-                        if let Some(token) = request.token.as_deref()
-                            && !constant_time_eq(&record.token, token)
-                        {
                             return false;
                         }
                         if let Some(lease_id) = request.lease_id.as_deref()
@@ -400,6 +378,8 @@ fn registry() -> &'static Mutex<LeaseRegistry> {
     GLOBAL_REGISTRY.get_or_init(|| Mutex::new(LeaseRegistry::default()))
 }
 
+// Always invoke hooks AFTER releasing the registry mutex so native teardown
+// callbacks cannot deadlock or re-enter a locked registry.
 fn dispatch_revoked(snapshots: &[LeaseSnapshot], reason: RevokeReason, hooks: &[RevokeHook]) {
     for snapshot in snapshots {
         for hook in hooks {
@@ -466,24 +446,17 @@ fn sanitize_display(field: &str, value: &str, max_bytes: usize) -> Result<String
     Ok(trimmed.to_owned())
 }
 
-fn constant_time_eq(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn verify(lease_id: &str, owner: &str, capability: PrivilegedCapability) -> bool {
+    let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    guard.verify(lease_id, owner, capability)
 }
 
 pub(crate) fn on_revoke(
@@ -492,6 +465,34 @@ pub(crate) fn on_revoke(
 ) {
     let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
     guard.set_revoke_hook(key, Arc::new(hook));
+}
+
+#[cfg(test)]
+pub(crate) fn global_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn grant_for_test(owner: &str, capability: PrivilegedCapability) -> LeaseSnapshot {
+    let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let generation = guard.current_generation.max(1);
+    let (snapshot, _, _) = guard
+        .grant(
+            generation,
+            GrantRequest {
+                owner: owner.to_owned(),
+                instance_id: format!("inst-{owner}"),
+                package_id: format!("pkg.{owner}"),
+                plugin_name: format!("Plugin {owner}"),
+                capability,
+                summary: "Test lease".to_owned(),
+                details: Vec::new(),
+                scope_digest: None,
+            },
+        )
+        .expect("test lease grant");
+    snapshot
 }
 
 pub(crate) fn clear_all(reason: RevokeReason) {
@@ -549,7 +550,7 @@ fn handle_grant(call: HostCall, generation: u64, host: &HostChannel) {
         guard.grant(generation, request)
     };
     match result {
-        Ok((response, superseded, hooks)) => {
+        Ok((snapshot, superseded, hooks)) => {
             if let Some(old) = superseded {
                 dispatch_revoked(&[old], RevokeReason::Superseded, &hooks);
             }
@@ -557,10 +558,10 @@ fn handle_grant(call: HostCall, generation: u64, host: &HostChannel) {
                 "desktopLeases.changed",
                 json!({
                     "kind": "granted",
-                    "lease": &response.snapshot,
+                    "lease": &snapshot,
                 }),
             );
-            call.resolve(serde_json::to_value(response).unwrap_or(JsonValue::Null));
+            call.resolve(serde_json::to_value(snapshot).unwrap_or(JsonValue::Null));
         }
         Err(error) => call.reject(error),
     }
@@ -646,20 +647,14 @@ fn handle_status(call: HostCall) {
             return;
         }
     };
-    let (lease, token_valid) = {
+    let lease = {
         let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
-        let lease = guard.status(&owner, request.capability);
-        let token_valid = request
-            .token
-            .as_deref()
-            .is_some_and(|token| guard.verify(token, &owner, request.capability));
-        (lease, token_valid)
+        guard.status(&owner, request.capability)
     };
     call.resolve(
         serde_json::to_value(StatusResponse {
             active: lease.is_some(),
             lease,
-            token_valid,
         })
         .unwrap_or(JsonValue::Null),
     );
@@ -683,14 +678,13 @@ mod tests {
     }
 
     #[test]
-    fn grant_issues_unique_tokens_and_list_never_leaks_token() {
+    fn grant_issues_unique_ids_and_verify_checks_id_owner_and_capability() {
         let mut reg = LeaseRegistry::default();
         let (first, superseded, _) = reg
             .grant(1, sample_request("ui-1", PrivilegedCapability::KeyMapping))
             .unwrap();
         assert!(superseded.is_none());
-        assert_eq!(first.snapshot.lease_id, "lease-1");
-        assert!(Uuid::parse_str(&first.token).is_ok());
+        assert_eq!(first.lease_id, "lease-1");
 
         let (second, _, _) = reg
             .grant(
@@ -698,106 +692,68 @@ mod tests {
                 sample_request("ui-1", PrivilegedCapability::MenuBarItems),
             )
             .unwrap();
-        assert_eq!(second.snapshot.lease_id, "lease-2");
-        assert_ne!(first.token, second.token);
+        assert_eq!(second.lease_id, "lease-2");
+
+        assert!(reg.verify(&first.lease_id, "ui-1", PrivilegedCapability::KeyMapping));
+        assert!(!reg.verify("lease-999", "ui-1", PrivilegedCapability::KeyMapping));
+        assert!(!reg.verify(&first.lease_id, "ui-2", PrivilegedCapability::KeyMapping));
+        assert!(!reg.verify(&first.lease_id, "ui-1", PrivilegedCapability::MenuBarItems));
 
         let listed = reg.list(None, None);
         assert_eq!(listed.len(), 2);
-        let listed_json = serde_json::to_string(&listed).unwrap();
-        assert!(!listed_json.contains(&first.token));
-        assert!(!listed_json.contains(&second.token));
-        assert!(!listed_json.contains("\"token\""));
     }
 
     #[test]
-    fn verify_rejects_wrong_token_owner_capability_and_revoked_lease() {
-        let mut reg = LeaseRegistry::default();
-        let (granted, _, _) = reg
-            .grant(1, sample_request("ui-1", PrivilegedCapability::KeyMapping))
-            .unwrap();
-
-        assert!(reg.verify(&granted.token, "ui-1", PrivilegedCapability::KeyMapping));
-        assert!(!reg.verify("wrong-token", "ui-1", PrivilegedCapability::KeyMapping));
-        assert!(!reg.verify(&granted.token, "ui-2", PrivilegedCapability::KeyMapping));
-        assert!(!reg.verify(&granted.token, "ui-1", PrivilegedCapability::MenuBarItems));
-
-        let (removed, reason, _) = reg
-            .revoke_by_request(&RevokeRequest {
-                lease_id: Some(granted.snapshot.lease_id.clone()),
-                owner: None,
-                token: None,
-            })
-            .unwrap();
-        assert_eq!(removed.len(), 1);
-        assert_eq!(reason, RevokeReason::UserRevoked);
-        assert!(!reg.verify(&granted.token, "ui-1", PrivilegedCapability::KeyMapping));
-    }
-
-    #[test]
-    fn grant_supersedes_same_capability_only_and_fires_superseded_reason() {
-        let mut reg = LeaseRegistry::default();
-        let events = Arc::new(Mutex::new(Vec::<(String, RevokeReason)>::new()));
-        let recorded = Arc::clone(&events);
-        reg.set_revoke_hook(
-            "test-hook",
-            Arc::new(move |snapshot, reason| {
-                recorded
-                    .lock()
-                    .unwrap()
-                    .push((snapshot.lease_id.clone(), reason));
-            }),
-        );
-
-        let (km1, _, _) = reg
-            .grant(1, sample_request("ui-1", PrivilegedCapability::KeyMapping))
-            .unwrap();
-        let (mb1, _, _) = reg
-            .grant(
-                1,
-                sample_request("ui-1", PrivilegedCapability::MenuBarItems),
-            )
-            .unwrap();
-        let (km2, superseded, hooks) = reg
-            .grant(1, sample_request("ui-2", PrivilegedCapability::KeyMapping))
-            .unwrap();
-        let old = superseded.expect("previous keyMapping lease must be superseded");
-        assert_eq!(old.lease_id, km1.snapshot.lease_id);
-        dispatch_revoked(&[old], RevokeReason::Superseded, &hooks);
-
-        assert!(!reg.verify(&km1.token, "ui-1", PrivilegedCapability::KeyMapping));
-        assert!(reg.verify(&km2.token, "ui-2", PrivilegedCapability::KeyMapping));
-        assert!(reg.verify(&mb1.token, "ui-1", PrivilegedCapability::MenuBarItems));
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![(km1.snapshot.lease_id, RevokeReason::Superseded)]
-        );
-    }
-
-    #[test]
-    fn revoke_hooks_run_outside_lock_and_allow_reentrant_queries() {
+    fn single_active_capability_supersedes_prior_owner_and_triggers_hook_outside_lock() {
         let shared = Arc::new(Mutex::new(LeaseRegistry::default()));
-        let reentrant_seen = Arc::new(Mutex::new(None::<usize>));
+        let seen = Arc::new(Mutex::new(Vec::<(String, RevokeReason, usize)>::new()));
         {
             let shared_ref = Arc::clone(&shared);
-            let seen_ref = Arc::clone(&reentrant_seen);
-            let mut guard = shared.lock().unwrap();
-            guard.set_revoke_hook(
-                "reentrant-check",
-                Arc::new(move |_snapshot, _reason| {
-                    let count = shared_ref.lock().unwrap().list(None, None).len();
-                    *seen_ref.lock().unwrap() = Some(count);
+            let seen_ref = Arc::clone(&seen);
+            shared.lock().unwrap().set_revoke_hook(
+                "test-teardown",
+                Arc::new(move |lease, reason| {
+                    // Re-acquiring the registry mutex proves hooks run outside the lock.
+                    let active_count = shared_ref.lock().unwrap().list(None, None).len();
+                    seen_ref
+                        .lock()
+                        .unwrap()
+                        .push((lease.lease_id.clone(), reason, active_count));
                 }),
             );
-            guard
-                .grant(1, sample_request("ui-1", PrivilegedCapability::KeyMapping))
-                .unwrap();
         }
-        let (removed, hooks) = {
-            let mut guard = shared.lock().unwrap();
-            guard.clear_all()
-        };
-        dispatch_revoked(&removed, RevokeReason::ShellShutdown, &hooks);
-        assert_eq!(*reentrant_seen.lock().unwrap(), Some(0));
+
+        let (first, _, _) = shared
+            .lock()
+            .unwrap()
+            .grant(1, sample_request("ui-1", PrivilegedCapability::KeyMapping))
+            .unwrap();
+
+        let (second, superseded, hooks) = shared
+            .lock()
+            .unwrap()
+            .grant(1, sample_request("ui-2", PrivilegedCapability::KeyMapping))
+            .unwrap();
+        let old = superseded.expect("prior lease must be superseded");
+        assert_eq!(old.lease_id, first.lease_id);
+        dispatch_revoked(&[old], RevokeReason::Superseded, &hooks);
+
+        {
+            let guard = shared.lock().unwrap();
+            assert!(!guard.verify(&first.lease_id, "ui-1", PrivilegedCapability::KeyMapping));
+            assert!(guard.verify(&second.lease_id, "ui-2", PrivilegedCapability::KeyMapping));
+        }
+
+        let (removed, clear_hooks) = shared.lock().unwrap().clear_all();
+        dispatch_revoked(&removed, RevokeReason::ShellShutdown, &clear_hooks);
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (first.lease_id, RevokeReason::Superseded, 1),
+                (second.lease_id, RevokeReason::ShellShutdown, 0),
+            ]
+        );
     }
 
     #[test]
@@ -815,12 +771,12 @@ mod tests {
 
         let (stale, _) = reg.clear_generation_before(2);
         assert_eq!(stale.len(), 1);
-        assert_eq!(stale[0].lease_id, g1_km.snapshot.lease_id);
-        assert!(reg.verify(&g2_mb.token, "ui-2", PrivilegedCapability::MenuBarItems));
+        assert_eq!(stale[0].lease_id, g1_km.lease_id);
+        assert!(reg.verify(&g2_mb.lease_id, "ui-2", PrivilegedCapability::MenuBarItems));
 
         let (owner_removed, _) = reg.revoke_owner("ui-2");
         assert_eq!(owner_removed.len(), 1);
-        assert_eq!(owner_removed[0].lease_id, g2_mb.snapshot.lease_id);
+        assert_eq!(owner_removed[0].lease_id, g2_mb.lease_id);
         assert!(reg.list(None, None).is_empty());
 
         reg.grant(2, sample_request("ui-3", PrivilegedCapability::KeyMapping))
@@ -831,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_revoke_enforces_owner_and_token_match() {
+    fn plugin_revoke_enforces_owner_and_lease_id_match() {
         let mut reg = LeaseRegistry::default();
         let (granted, _, _) = reg
             .grant(1, sample_request("ui-1", PrivilegedCapability::KeyMapping))
@@ -839,27 +795,24 @@ mod tests {
 
         let (wrong_owner, _, _) = reg
             .revoke_by_request(&RevokeRequest {
-                lease_id: Some(granted.snapshot.lease_id.clone()),
+                lease_id: Some(granted.lease_id.clone()),
                 owner: Some("ui-2".to_owned()),
-                token: None,
             })
             .unwrap();
         assert!(wrong_owner.is_empty());
 
-        let (wrong_token, _, _) = reg
+        let (wrong_id, _, _) = reg
             .revoke_by_request(&RevokeRequest {
-                lease_id: None,
+                lease_id: Some("lease-999".to_owned()),
                 owner: Some("ui-1".to_owned()),
-                token: Some("not-the-token".to_owned()),
             })
             .unwrap();
-        assert!(wrong_token.is_empty());
+        assert!(wrong_id.is_empty());
 
         let (matched, reason, _) = reg
             .revoke_by_request(&RevokeRequest {
-                lease_id: None,
+                lease_id: Some(granted.lease_id.clone()),
                 owner: Some("ui-1".to_owned()),
-                token: Some(granted.token.clone()),
             })
             .unwrap();
         assert_eq!(matched.len(), 1);
@@ -875,9 +828,9 @@ mod tests {
         dirty.summary = "Line1\nLine2\r\u{2066}\x00".to_owned();
         dirty.details = vec!["Rule\x1b[31mOne".to_owned()];
         let (granted, _, _) = reg.grant(1, dirty).unwrap();
-        assert_eq!(granted.snapshot.plugin_name, "Key Mapper");
-        assert_eq!(granted.snapshot.summary, "Line1 Line2");
-        assert_eq!(granted.snapshot.details, vec!["Rule[31mOne"]);
+        assert_eq!(granted.plugin_name, "Key Mapper");
+        assert_eq!(granted.summary, "Line1 Line2");
+        assert_eq!(granted.details, vec!["Rule[31mOne"]);
 
         let mut long_summary = sample_request("ui-1", PrivilegedCapability::KeyMapping);
         long_summary.summary = "x".repeat(MAX_SUMMARY_BYTES + 1);
@@ -918,6 +871,49 @@ mod tests {
                 sample_request("ui-new", PrivilegedCapability::KeyMapping),
             )
             .unwrap();
-        assert!(reg.verify(&fresh.token, "ui-new", PrivilegedCapability::KeyMapping));
+        assert!(reg.verify(&fresh.lease_id, "ui-new", PrivilegedCapability::KeyMapping));
+    }
+
+    #[test]
+    fn global_verify_and_on_revoke_work_end_to_end() {
+        let _guard = global_test_lock();
+        clear_all(RevokeReason::ShellShutdown);
+        let seen = Arc::new(Mutex::new(Vec::<(String, RevokeReason)>::new()));
+        let seen_ref = Arc::clone(&seen);
+        on_revoke("test-global-verify", move |lease, reason| {
+            seen_ref
+                .lock()
+                .unwrap()
+                .push((lease.lease_id.clone(), reason));
+        });
+
+        let lease = {
+            let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+            let generation = guard.current_generation.max(1);
+            let (snap, _, _) = guard
+                .grant(
+                    generation,
+                    sample_request("ui-global", PrivilegedCapability::KeyMapping),
+                )
+                .unwrap();
+            snap
+        };
+        assert!(verify(
+            &lease.lease_id,
+            "ui-global",
+            PrivilegedCapability::KeyMapping
+        ));
+        clear_all(RevokeReason::ShellShutdown);
+        assert!(!verify(
+            &lease.lease_id,
+            "ui-global",
+            PrivilegedCapability::KeyMapping
+        ));
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(id, r)| id == &lease.lease_id && *r == RevokeReason::ShellShutdown)
+        );
     }
 }

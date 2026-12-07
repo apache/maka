@@ -3887,7 +3887,6 @@
   "desktopLeases.keyMapping.title": "グローバルキー割り当て",
   "desktopLeases.menuBarItems.description": "他のアプリのメニューバー項目を読み取り・配置変更します。",
   "desktopLeases.menuBarItems.title": "メニューバー項目制御",
-  "desktopLeases.moreDetails": "ほか {count} 件",
   "desktopLeases.openSystemPermissions": "システム権限を開く",
   "desktopLeases.permissionPendingRestart": "再起動が必要",
   "desktopLeases.permissionsHeading": "必要な macOS 権限",

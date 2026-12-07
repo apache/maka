@@ -3887,7 +3887,6 @@
   "desktopLeases.keyMapping.title": "Глобальное переназначение клавиш",
   "desktopLeases.menuBarItems.description": "Считывает и упорядочивает элементы строки меню других приложений.",
   "desktopLeases.menuBarItems.title": "Управление строкой меню",
-  "desktopLeases.moreDetails": "и ещё {count}",
   "desktopLeases.openSystemPermissions": "Открыть системные разрешения",
   "desktopLeases.permissionPendingRestart": "Требуется перезапуск",
   "desktopLeases.permissionsHeading": "Требуемые разрешения macOS",

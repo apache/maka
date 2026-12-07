@@ -257,6 +257,11 @@ export function SystemPermissionSettings({
   );
   const showDesktopFinder = computed(() => Boolean(desktop()?.canReveal));
   const showHostFinder = computed(() => Boolean(owner.host()?.local && host()?.bundlePath));
+  const showInputMonitoring = computed(() => {
+    const state = desktop()?.input_monitoring;
+    if (!state) return false;
+    return state !== 'missing' || desktopLeaseHost.hasDeclaredCapability('keyMapping');
+  });
   return (
     <SettingsBody>
       <If when={owner.actionError()}>
@@ -290,7 +295,9 @@ export function SystemPermissionSettings({
               'Allow Accessibility to snap to the controls inside windows.',
             )}
             {row('desktop', 'screen_recording', 'Take a screenshot')}
-            {row('desktop', 'input_monitoring', 'permissionSettings.inputMonitoringPurpose')}
+            <If when={showInputMonitoring()}>
+              {row('desktop', 'input_monitoring', 'permissionSettings.inputMonitoringPurpose')}
+            </If>
           </If>
         </SettingsSection>
       </If>

@@ -3887,7 +3887,6 @@
   "desktopLeases.keyMapping.title": "Globale Tastenbelegung",
   "desktopLeases.menuBarItems.description": "Liest und ordnet Menüleisten-Einträge anderer Anwendungen.",
   "desktopLeases.menuBarItems.title": "Menüleisten-Steuerung",
-  "desktopLeases.moreDetails": "+{count} weitere",
   "desktopLeases.openSystemPermissions": "Systemberechtigungen öffnen",
   "desktopLeases.permissionPendingRestart": "Neustart erforderlich",
   "desktopLeases.permissionsHeading": "Erforderliche macOS-Berechtigungen",

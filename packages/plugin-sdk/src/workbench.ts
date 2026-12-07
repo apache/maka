@@ -306,7 +306,6 @@ export interface UiDesktopLeaseRequest {
 
 export interface UiDesktopLease {
   readonly leaseId: string;
-  readonly token: string;
   readonly capability: UiDesktopCapability;
   readonly summary: string;
   readonly details: readonly string[];
@@ -357,6 +356,49 @@ export interface UiDesktopLeases {
   onRevoked(listener: (event: UiDesktopLeaseRevokedEvent) => void): () => void;
 }
 
+export type UiKeyMappingStatusCode =
+  | 'inactive'
+  | 'active'
+  | 'permissionRequired'
+  | 'secureInput'
+  | 'invalidRules'
+  | 'unavailable'
+  | 'unsupported';
+
+export interface UiKeyMappingRule {
+  /** macOS Carbon virtual key code (ANSI letters/digits, Return, Delete, Escape, Tab, Space, arrows). */
+  readonly fromKey: number;
+  /** Source modifier bitmask: 1=Shift, 2=Control, 4=Option, 8=Command (0..15). */
+  readonly fromModifiers: number;
+  /** Target macOS Carbon virtual key code. */
+  readonly toKey: number;
+  /** Target modifier bitmask (0..15). */
+  readonly toModifiers: number;
+}
+
+export interface UiKeyMappingApplyRequest {
+  readonly leaseId: string;
+  readonly rules: readonly UiKeyMappingRule[];
+}
+
+export interface UiKeyMappingStatus {
+  readonly supported: boolean;
+  readonly status: UiKeyMappingStatusCode;
+  readonly ruleCount: number;
+  readonly activeLeaseId: string | null;
+  readonly error?: string;
+}
+
+/**
+ * Lease-gated global keyboard remapping primitive.
+ * Exposed only to local plugins declaring `keyMapping` in `application.ui.desktopCapabilities`.
+ */
+export interface UiKeyMapping {
+  apply(request: UiKeyMappingApplyRequest): Promise<UiKeyMappingStatus>;
+  status(): Promise<UiKeyMappingStatus>;
+  deactivate(): Promise<UiKeyMappingStatus>;
+}
+
 /**
  * Optional desktop-shell capabilities exposed to UI plugins when running
  * inside a desktop host environment.
@@ -375,6 +417,11 @@ export interface UiDesktop {
    * `application.ui.desktopCapabilities`.
    */
   readonly leases?: UiDesktopLeases;
+  /**
+   * Lease-gated global keyboard remapping primitive. Only present on local
+   * hosts when the plugin declares `keyMapping` in `application.ui.desktopCapabilities`.
+   */
+  readonly keyMapping?: UiKeyMapping;
 }
 
 export interface UiContext<Host = UiHost, Element = unknown> {

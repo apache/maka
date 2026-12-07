@@ -3887,7 +3887,6 @@
   "desktopLeases.keyMapping.title": "全域按鍵重新對應",
   "desktopLeases.menuBarItems.description": "讀取並調整其他應用程式的系統選單列項目。",
   "desktopLeases.menuBarItems.title": "選單列項目控制",
-  "desktopLeases.moreDetails": "另有 {count} 項",
   "desktopLeases.openSystemPermissions": "開啟系統權限設定",
   "desktopLeases.permissionPendingRestart": "需要重新啟動",
   "desktopLeases.permissionsHeading": "所需的 macOS 系統權限",

@@ -3887,7 +3887,6 @@
   "desktopLeases.keyMapping.title": "全局按键重映射",
   "desktopLeases.menuBarItems.description": "读取并调整其他应用的系统菜单栏图标。",
   "desktopLeases.menuBarItems.title": "菜单栏图标控制",
-  "desktopLeases.moreDetails": "其余 {count} 项",
   "desktopLeases.openSystemPermissions": "打开系统权限设置",
   "desktopLeases.permissionPendingRestart": "需要重启生效",
   "desktopLeases.permissionsHeading": "所需 macOS 系统权限",

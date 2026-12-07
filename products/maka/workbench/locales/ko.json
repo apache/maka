@@ -3887,7 +3887,6 @@
   "desktopLeases.keyMapping.title": "전역 키 매핑",
   "desktopLeases.menuBarItems.description": "다른 앱의 메뉴 막대 항목을 확인하고 정렬합니다.",
   "desktopLeases.menuBarItems.title": "메뉴 막대 항목 제어",
-  "desktopLeases.moreDetails": "외 {count}개",
   "desktopLeases.openSystemPermissions": "시스템 권한 열기",
   "desktopLeases.permissionPendingRestart": "재시작 필요",
   "desktopLeases.permissionsHeading": "필수 macOS 권한",
