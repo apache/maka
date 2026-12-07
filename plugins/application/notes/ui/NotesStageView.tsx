@@ -244,6 +244,15 @@ export function NotesStageView(props: {
   let lastSlashKeyCount = -1;
   let lastWikiKeyCount = -1;
 
+  const currentDocUri = (): string | undefined =>
+    docMode() === 'workspace'
+      ? workspaceTarget()
+        ? `file://${workspaceTarget()!.title}`
+        : undefined
+      : activePersonalId()
+        ? formatNoteUri(activePersonalId()!)
+        : undefined;
+
   const quoteToSession = (
     quote: QuoteRef,
     mode: 'insert' | 'send' = 'insert',
@@ -429,7 +438,11 @@ export function NotesStageView(props: {
     mermaid: {
       quoteDiagram(source) {
         quoteToSession({
-          label: tr('Mermaid Diagram'),
+          label: buildStructuredQuoteLabel({
+            title: tr('Mermaid Diagram'),
+            uri: currentDocUri(),
+            revision: activeVersion() ?? undefined,
+          }),
           text: `\`\`\`mermaid\n${source}\n\`\`\``,
         });
       },
@@ -437,7 +450,11 @@ export function NotesStageView(props: {
     math: {
       quoteFormula(source) {
         quoteToSession({
-          label: tr('Math Formula'),
+          label: buildStructuredQuoteLabel({
+            title: tr('Math Formula'),
+            uri: currentDocUri(),
+            revision: activeVersion() ?? undefined,
+          }),
           text: `$$\n${source}\n$$`,
         });
       },
@@ -445,7 +462,11 @@ export function NotesStageView(props: {
     canvas: {
       quoteSketch({ title, strokeCount, svg }) {
         quoteToSession({
-          label: `${title} (${strokeCount})`,
+          label: buildStructuredQuoteLabel({
+            title: `${title} (${strokeCount})`,
+            uri: currentDocUri(),
+            revision: activeVersion() ?? undefined,
+          }),
           text: `Sketch: ${title}\n\`\`\`svg\n${svg}\n\`\`\``,
         });
       },
@@ -453,8 +474,36 @@ export function NotesStageView(props: {
     webEmbed: {
       quoteWeb({ url, title }) {
         quoteToSession({
-          label: title,
+          label: buildStructuredQuoteLabel({
+            title,
+            uri: currentDocUri(),
+            revision: activeVersion() ?? undefined,
+          }),
           text: `[${title}](${url})`,
+        });
+      },
+    },
+    spec: {
+      quoteSpec(source) {
+        quoteToSession({
+          label: buildStructuredQuoteLabel({
+            title: tr('Live Chart / Spec'),
+            uri: currentDocUri(),
+            revision: activeVersion() ?? undefined,
+          }),
+          text: `\`\`\`maka-spec\n${source}\n\`\`\``,
+        });
+      },
+    },
+    callout: {
+      quoteCallout({ tone, text }) {
+        quoteToSession({
+          label: buildStructuredQuoteLabel({
+            title: tr('Callout'),
+            uri: currentDocUri(),
+            revision: activeVersion() ?? undefined,
+          }),
+          text: `> [!${tone.toUpperCase()}] ${text}`,
         });
       },
     },
