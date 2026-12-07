@@ -198,6 +198,7 @@ pub(crate) fn apply_behavior_sections(
         }
         append_section(&section);
     }
+    append_section(available_roles_section);
     if let Some(instructions) = session_system_prompt
         .map(str::trim)
         .filter(|text| !text.is_empty())
@@ -210,7 +211,6 @@ pub(crate) fn apply_behavior_sections(
         section.push_str("\n</session_instructions>");
         append_section(&section);
     }
-    append_section(available_roles_section);
     if let Some(p) = &prompt {
         p.validate().map_err(|_| "agent_prompt_invalid")?;
     }
@@ -332,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn session_system_prompt_injects_after_workspace_and_role_before_available_roles() {
+    fn session_system_prompt_injects_after_workspace_role_and_available_roles() {
         let base = base_prompt(
             "Base instructions\n\n<global_instruction>\nGlobal\n</global_instruction>\n\nWorkspace AGENTS.md",
         );
@@ -359,6 +359,10 @@ mod tests {
             .text
             .find("Check error handling carefully.")
             .expect("role");
+        let avail_idx = composed
+            .text
+            .find("# Available Agent Roles")
+            .expect("available roles");
         let heading_idx = composed
             .text
             .find("# Session instructions")
@@ -369,15 +373,11 @@ mod tests {
                 "<session_instructions>\nReply in concise bullet points.\n</session_instructions>",
             )
             .expect("session block");
-        let avail_idx = composed
-            .text
-            .find("# Available Agent Roles")
-            .expect("available roles");
 
         assert!(workspace_idx < role_idx);
-        assert!(role_idx < heading_idx);
+        assert!(role_idx < avail_idx);
+        assert!(avail_idx < heading_idx);
         assert!(heading_idx < block_idx);
-        assert!(block_idx < avail_idx);
     }
 
     #[test]

@@ -203,7 +203,7 @@ export function SessionSystemPrompt(props: {
               >
                 <Icon
                   name={value().delivery === 'external_unsupported' ? 'warning' : 'info'}
-                  color={C.warning}
+                  color={value().delivery === 'external_unsupported' ? C.warning : C.secondary}
                 />
                 <Text style={{ ...menuDetailTextStyle, color: C.secondary, flex: 1 }}>
                   {value().delivery === 'external_unsupported'

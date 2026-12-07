@@ -170,7 +170,7 @@ impl Handler for Agent {
             "setSystemPrompt" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
-                    .set_system_prompt(decode(input)?, operation)
+                    .set_system_prompt(decode(input)?, context.scope(), operation)
                     .await?
                     .complete(&context)
             }),
@@ -697,8 +697,8 @@ impl Handler for Agent {
             "compactionPrompt" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.compaction_prompt(decode(input)?).await?)
             }),
-            "systemPrompt" => json_rpc(&mut args, |owner, input, _context| async move {
-                encode(owner.system_prompt(decode(input)?).await?)
+            "systemPrompt" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.system_prompt(decode(input)?, context.scope()).await?)
             }),
             "computerApps" => json_rpc(&mut args, |owner, input, _context| async move {
                 let input: SessionRead = decode(input)?;
