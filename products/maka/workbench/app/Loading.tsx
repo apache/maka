@@ -443,10 +443,7 @@ export function FadingText(props: {
       if (mine === change) leaving.set(null);
     });
   });
-  cleanup(() => {
-    change++;
-    mix.stop();
-  });
+  cleanup(() => mix.stop());
   return (
     <View
       ref={(view) => {

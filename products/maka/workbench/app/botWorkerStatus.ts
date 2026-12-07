@@ -17,53 +17,17 @@
  * under the License.
  */
 
-import type { ComposerDropBounds } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { sessionInvocation } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
 import type { tr as translate } from './locale';
 import type { ActiveWorker } from './botTranscriptCore';
 
 export const DEFAULT_VISIBLE_WORKER_PILLS = 6;
-const DEFAULT_PILL_LABEL_MAX_CHARS = 24;
-export const DEFAULT_PILL_STATUS_MAX_CHARS = 22;
-const DROP_HIT_SLOP = 8;
-
-const graphemeSegmenter =
-  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
-    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-    : null;
 
 export type WorkerPillTitle = {
   readonly shortLabel: string;
   readonly detail: string;
   readonly hasPrefix: boolean;
 };
-
-export type WorkerDragPoint = {
-  readonly pageX: number;
-  readonly pageY: number;
-};
-
-export type WorkerPillDragState = {
-  readonly worker: ActiveWorker;
-  readonly shortLabel: string;
-  readonly pageX: number;
-  readonly pageY: number;
-  readonly overComposer: boolean;
-};
-
-function splitGraphemes(text: string): string[] {
-  if (!graphemeSegmenter) return Array.from(text);
-  return Array.from(graphemeSegmenter.segment(text), (part) => part.segment);
-}
-
-function truncatePillLabel(text: string, maxChars: number): string {
-  const graphemes = splitGraphemes(text);
-  if (graphemes.length <= maxChars) return text;
-  return `${graphemes
-    .slice(0, Math.max(1, maxChars - 1))
-    .join('')
-    .trimEnd()}…`;
-}
 
 function findTitleSeparator(text: string): number {
   for (let i = 1; i < text.length - 1; i++) {
@@ -84,10 +48,7 @@ function findTitleSeparator(text: string): number {
   return -1;
 }
 
-export function parseWorkerPillTitle(
-  title: string,
-  maxChars = DEFAULT_PILL_LABEL_MAX_CHARS,
-): WorkerPillTitle {
+export function parseWorkerPillTitle(title: string): WorkerPillTitle {
   const normalized = title.replace(/\s+/g, ' ').trim();
   if (!normalized) return { shortLabel: '', detail: '', hasPrefix: false };
   const separator = findTitleSeparator(normalized);
@@ -95,26 +56,17 @@ export function parseWorkerPillTitle(
     const prefix = normalized.slice(0, separator).trim();
     if (prefix.length > 0) {
       return {
-        shortLabel: truncatePillLabel(prefix, maxChars),
+        shortLabel: prefix,
         detail: normalized,
         hasPrefix: true,
       };
     }
   }
   return {
-    shortLabel: truncatePillLabel(normalized, maxChars),
+    shortLabel: normalized,
     detail: normalized,
     hasPrefix: false,
   };
-}
-
-export function formatWorkerPillStatus(
-  status: string,
-  maxChars = DEFAULT_PILL_STATUS_MAX_CHARS,
-): string {
-  const normalized = status.replace(/\s+/g, ' ').trim();
-  if (!normalized) return '';
-  return truncatePillLabel(normalized, maxChars);
 }
 
 export function workerStatus(worker: ActiveWorker, tr: typeof translate) {
@@ -218,120 +170,4 @@ export function insertWorkerReferenceDraft(
   const next =
     draft === '' ? `${token} ` : /\s$/.test(draft) ? `${draft}${token} ` : `${draft} ${token} `;
   return { next, inserted: true };
-}
-
-export function isPointInComposerDropBounds(
-  point: WorkerDragPoint,
-  bounds: ComposerDropBounds,
-  slop = DROP_HIT_SLOP,
-): boolean {
-  return (
-    point.pageX >= bounds.x - slop &&
-    point.pageX <= bounds.x + bounds.width + slop &&
-    point.pageY >= bounds.y - slop &&
-    point.pageY <= bounds.y + bounds.height + slop
-  );
-}
-
-export function createWorkerPillDragController(callbacks: {
-  onState(state: WorkerPillDragState | null): void;
-  onDrop(worker: ActiveWorker): void;
-}) {
-  let generation = 0;
-  let measureSerial = 0;
-  let active: {
-    id: number;
-    worker: ActiveWorker;
-    shortLabel: string;
-    latestPoint: WorkerDragPoint;
-    released: boolean;
-    target: ComposerDropBounds | null;
-    measure: () => Promise<ComposerDropBounds | null>;
-  } | null = null;
-
-  const project = (
-    worker: ActiveWorker,
-    shortLabel: string,
-    point: WorkerDragPoint,
-    target: ComposerDropBounds | null,
-  ): WorkerPillDragState => ({
-    worker,
-    shortLabel,
-    pageX: point.pageX,
-    pageY: point.pageY,
-    overComposer: target !== null && isPointInComposerDropBounds(point, target),
-  });
-
-  const refreshTarget = () => {
-    if (!active || active.released) return;
-    const { id, measure } = active;
-    const seq = ++measureSerial;
-    void measure()
-      .then((bounds) => {
-        if (!active || active.id !== id || active.released || seq !== measureSerial) return;
-        active.target = bounds;
-        callbacks.onState(project(active.worker, active.shortLabel, active.latestPoint, bounds));
-      })
-      .catch(() => {
-        if (active && active.id === id && !active.released && seq === measureSerial) {
-          active.target = null;
-          callbacks.onState(project(active.worker, active.shortLabel, active.latestPoint, null));
-        }
-      });
-  };
-
-  return {
-    start(
-      worker: ActiveWorker,
-      shortLabel: string,
-      point: WorkerDragPoint,
-      measure: () => Promise<ComposerDropBounds | null>,
-    ) {
-      const id = ++generation;
-      active = {
-        id,
-        worker,
-        shortLabel,
-        latestPoint: point,
-        released: false,
-        target: null,
-        measure,
-      };
-      callbacks.onState(project(worker, shortLabel, point, null));
-      refreshTarget();
-    },
-    refresh() {
-      refreshTarget();
-    },
-    move(point: WorkerDragPoint) {
-      if (!active || active.released) return;
-      active.latestPoint = point;
-      callbacks.onState(project(active.worker, active.shortLabel, point, active.target));
-    },
-    release(point?: WorkerDragPoint) {
-      if (!active || active.released) return;
-      if (point) active.latestPoint = point;
-      active.released = true;
-      const { id, worker, latestPoint, target: cachedTarget, measure } = active;
-      active = null;
-      callbacks.onState(null);
-      void measure()
-        .then(
-          (freshBounds) => freshBounds ?? cachedTarget,
-          () => cachedTarget,
-        )
-        .then((bounds) => {
-          if (generation !== id || !bounds) return;
-          if (isPointInComposerDropBounds(latestPoint, bounds)) {
-            callbacks.onDrop(worker);
-          }
-        });
-    },
-    cancel() {
-      generation++;
-      measureSerial++;
-      active = null;
-      callbacks.onState(null);
-    },
-  };
 }

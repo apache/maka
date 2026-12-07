@@ -20,32 +20,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  createWorkerPillDragController,
   DEFAULT_VISIBLE_WORKER_PILLS,
-  formatWorkerPillStatus,
   hasWorkerReferenceInDraft,
   insertWorkerReferenceDraft,
-  isPointInComposerDropBounds,
   parseWorkerPillTitle,
   shownWorkers,
   workerLabel,
   workerReferenceToken,
   workerStatus,
 } from '../app/botWorkerStatus.ts';
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-function flushMicrotasks() {
-  return new Promise((resolve) => setTimeout(resolve, 0));
-}
 
 function makeWorker(overrides = {}) {
   return {
@@ -62,7 +45,7 @@ const mockTr = (template, vars) => {
   return template.replace(/\{(\w+)\}/g, (_, key) => String(vars[key] ?? ''));
 };
 
-test('parseWorkerPillTitle extracts ASCII and full-width prefixes while guarding edge cases', () => {
+test('parseWorkerPillTitle extracts ASCII and full-width prefixes without character-count truncation', () => {
   assert.deepEqual(parseWorkerPillTitle('  Fix   auth:   handle\n  token refresh  '), {
     shortLabel: 'Fix auth',
     detail: 'Fix auth: handle token refresh',
@@ -97,12 +80,12 @@ test('parseWorkerPillTitle extracts ASCII and full-width prefixes while guarding
     hasPrefix: false,
   });
 
-  assert.deepEqual(parseWorkerPillTitle('https://example.com: 8080', 40), {
+  assert.deepEqual(parseWorkerPillTitle('https://example.com: 8080'), {
     shortLabel: 'https://example.com: 8080',
     detail: 'https://example.com: 8080',
     hasPrefix: false,
   });
-  assert.deepEqual(parseWorkerPillTitle('https://example.com：检查文档', 40), {
+  assert.deepEqual(parseWorkerPillTitle('https://example.com：检查文档'), {
     shortLabel: 'https://example.com：检查文档',
     detail: 'https://example.com：检查文档',
     hasPrefix: false,
@@ -118,13 +101,13 @@ test('parseWorkerPillTitle extracts ASCII and full-width prefixes while guarding
     detail: 'C：文档整理',
     hasPrefix: false,
   });
-  assert.deepEqual(parseWorkerPillTitle('C:\\Users\\demo\\file.ts', 40), {
+  assert.deepEqual(parseWorkerPillTitle('C:\\Users\\demo\\file.ts'), {
     shortLabel: 'C:\\Users\\demo\\file.ts',
     detail: 'C:\\Users\\demo\\file.ts',
     hasPrefix: false,
   });
 
-  assert.deepEqual(parseWorkerPillTitle('std::vector::push_back', 40), {
+  assert.deepEqual(parseWorkerPillTitle('std::vector::push_back'), {
     shortLabel: 'std::vector::push_back',
     detail: 'std::vector::push_back',
     hasPrefix: false,
@@ -146,23 +129,23 @@ test('parseWorkerPillTitle extracts ASCII and full-width prefixes while guarding
     hasPrefix: false,
   });
 
-  assert.deepEqual(parseWorkerPillTitle('👨‍👩‍👧‍👦🚀🔥✨🎉🎯', 4), {
-    shortLabel: '👨‍👩‍👧‍👦🚀🔥…',
-    detail: '👨‍👩‍👧‍👦🚀🔥✨🎉🎯',
-    hasPrefix: false,
-  });
-  assert.deepEqual(parseWorkerPillTitle('👨‍👩‍👧‍👦🚀🔥✨🎉: deploy checks', 4), {
-    shortLabel: '👨‍👩‍👧‍👦🚀🔥…',
-    detail: '👨‍👩‍👧‍👦🚀🔥✨🎉: deploy checks',
-    hasPrefix: true,
-  });
-});
-
-test('formatWorkerPillStatus normalizes whitespace and truncates by grapheme clusters', () => {
-  assert.equal(formatWorkerPillStatus('   \n\t  '), '');
-  assert.equal(formatWorkerPillStatus('  Running   tests  '), 'Running tests');
-  assert.equal(formatWorkerPillStatus('👨‍👩‍👧‍👦🚀🔥✨🎉🎯', 4), '👨‍👩‍👧‍👦🚀🔥…');
-  assert.equal(formatWorkerPillStatus('Editing very-long-file-name.tsx', 12), 'Editing ver…');
+  // Long labels and prefixes stay intact; visual ellipsis is left to layout.
+  assert.deepEqual(
+    parseWorkerPillTitle('Investigate authentication token refresh regression in staging'),
+    {
+      shortLabel: 'Investigate authentication token refresh regression in staging',
+      detail: 'Investigate authentication token refresh regression in staging',
+      hasPrefix: false,
+    },
+  );
+  assert.deepEqual(
+    parseWorkerPillTitle('Authentication token refresh cleanup: audit all edge cases'),
+    {
+      shortLabel: 'Authentication token refresh cleanup',
+      detail: 'Authentication token refresh cleanup: audit all edge cases',
+      hasPrefix: true,
+    },
+  );
 });
 
 test('workerStatus, workerLabel, and shownWorkers format activities and visible cap', () => {
@@ -218,10 +201,28 @@ test('workerStatus, workerLabel, and shownWorkers format activities and visible 
   assert.equal(shownWorkers(many, true).length, many.length);
 });
 
-test('insertWorkerReferenceDraft inserts parsed token cleanly and deduplicates by worker id', () => {
+test('insertWorkerReferenceDraft preserves untruncated short labels and deduplicates by worker id', () => {
   const worker = makeWorker({ id: 'sess_42', title: '🚀 发布检查：核对 changelog' });
   const expectedToken = workerReferenceToken(worker);
   assert.equal(expectedToken, '[@🚀 发布检查](maka://session/sess_42)');
+
+  const longTitleWorker = makeWorker({
+    id: 'sess_43',
+    title: 'Authentication token refresh cleanup: audit all edge cases',
+  });
+  assert.equal(
+    workerReferenceToken(longTitleWorker),
+    '[@Authentication token refresh cleanup](maka://session/sess_43)',
+  );
+
+  const longUnprefixedWorker = makeWorker({
+    id: 'sess_44',
+    title: 'Investigate authentication token refresh regression in staging',
+  });
+  assert.equal(
+    workerReferenceToken(longUnprefixedWorker),
+    '[@Investigate authentication token refresh regression in staging](maka://session/sess_44)',
+  );
 
   assert.deepEqual(insertWorkerReferenceDraft('', worker), {
     next: `${expectedToken} `,
@@ -242,144 +243,4 @@ test('insertWorkerReferenceDraft inserts parsed token cleanly and deduplicates b
     next: existing,
     inserted: false,
   });
-});
-
-test('isPointInComposerDropBounds honors bounds and hit slop', () => {
-  const bounds = { x: 100, y: 200, width: 300, height: 80 };
-  assert.equal(isPointInComposerDropBounds({ pageX: 250, pageY: 240 }, bounds), true);
-  assert.equal(isPointInComposerDropBounds({ pageX: 92, pageY: 288 }, bounds), true);
-  assert.equal(isPointInComposerDropBounds({ pageX: 91, pageY: 240 }, bounds), false);
-  assert.equal(isPointInComposerDropBounds({ pageX: 250, pageY: 289 }, bounds), false);
-});
-
-test('createWorkerPillDragController tracks hover state and commits drop with cached fallback', async () => {
-  const states = [];
-  const drops = [];
-  const controller = createWorkerPillDragController({
-    onState: (state) => states.push(state),
-    onDrop: (worker) => drops.push(worker.id),
-  });
-
-  const bounds = { x: 100, y: 200, width: 200, height: 60 };
-  const initialMeasure = deferred();
-  const releaseMeasure = deferred();
-  let calls = 0;
-  const measure = () => (++calls === 1 ? initialMeasure.promise : releaseMeasure.promise);
-
-  controller.start(makeWorker({ id: 'w-1' }), 'Short', { pageX: 150, pageY: 220 }, measure);
-  assert.equal(states.at(-1)?.overComposer, false);
-
-  initialMeasure.resolve(bounds);
-  await flushMicrotasks();
-  assert.equal(states.at(-1)?.overComposer, true);
-
-  controller.move({ pageX: 20, pageY: 20 });
-  assert.equal(states.at(-1)?.overComposer, false);
-
-  controller.move({ pageX: 160, pageY: 230 });
-  assert.equal(states.at(-1)?.overComposer, true);
-
-  controller.release({ pageX: 160, pageY: 230 });
-  assert.equal(states.at(-1), null);
-  assert.deepEqual(drops, []);
-
-  releaseMeasure.reject(new Error('transient measure error'));
-  await flushMicrotasks();
-  assert.deepEqual(drops, ['w-1']);
-});
-
-test('createWorkerPillDragController measureSerial drops out-of-order stale measurements', async () => {
-  const states = [];
-  const controller = createWorkerPillDragController({
-    onState: (state) => states.push(state),
-    onDrop: () => {},
-  });
-
-  const staleResolve = deferred();
-  const freshMeasure = deferred();
-  const staleReject = deferred();
-  const finalMeasure = deferred();
-  const queue = [
-    staleResolve.promise,
-    freshMeasure.promise,
-    staleReject.promise,
-    finalMeasure.promise,
-  ];
-
-  controller.start(
-    makeWorker({ id: 'w-serial' }),
-    'Serial',
-    { pageX: 150, pageY: 220 },
-    () => queue.shift() ?? Promise.resolve(null),
-  );
-
-  controller.refresh();
-  freshMeasure.resolve({ x: 100, y: 200, width: 200, height: 60 });
-  await flushMicrotasks();
-  assert.equal(states.at(-1)?.overComposer, true);
-
-  staleResolve.resolve({ x: 500, y: 500, width: 20, height: 20 });
-  await flushMicrotasks();
-  assert.equal(states.at(-1)?.overComposer, true);
-
-  controller.refresh();
-  controller.refresh();
-  finalMeasure.resolve({ x: 100, y: 200, width: 200, height: 60 });
-  await flushMicrotasks();
-  const countBeforeStaleReject = states.length;
-  staleReject.reject(new Error('stale failure'));
-  await flushMicrotasks();
-  assert.equal(states.length, countBeforeStaleReject);
-  assert.equal(states.at(-1)?.overComposer, true);
-});
-
-test('createWorkerPillDragController generation guards cancel and restart races', async () => {
-  const states = [];
-  const drops = [];
-  const controller = createWorkerPillDragController({
-    onState: (state) => states.push(state),
-    onDrop: (worker) => drops.push(worker.id),
-  });
-
-  const bounds = { x: 100, y: 200, width: 200, height: 60 };
-  const releaseMeasure1 = deferred();
-  let calls1 = 0;
-  controller.start(makeWorker({ id: 'w-cancelled' }), 'One', { pageX: 150, pageY: 220 }, () =>
-    ++calls1 === 1 ? Promise.resolve(bounds) : releaseMeasure1.promise,
-  );
-  await flushMicrotasks();
-
-  controller.release({ pageX: 150, pageY: 220 });
-  controller.cancel();
-  releaseMeasure1.resolve(bounds);
-  await flushMicrotasks();
-  assert.deepEqual(drops, []);
-
-  const releaseMeasure2 = deferred();
-  let calls2 = 0;
-  controller.start(makeWorker({ id: 'w-stale-gen' }), 'Two', { pageX: 150, pageY: 220 }, () =>
-    ++calls2 === 1 ? Promise.resolve(bounds) : releaseMeasure2.promise,
-  );
-  await flushMicrotasks();
-  controller.release({ pageX: 150, pageY: 220 });
-
-  const nextStartMeasure = deferred();
-  controller.start(
-    makeWorker({ id: 'w-new-gen' }),
-    'Three',
-    { pageX: 10, pageY: 10 },
-    () => nextStartMeasure.promise,
-  );
-  releaseMeasure2.resolve(bounds);
-  await flushMicrotasks();
-  assert.deepEqual(drops, []);
-
-  controller.cancel();
-  const statesAfterCancel = states.length;
-  nextStartMeasure.resolve(bounds);
-  controller.move({ pageX: 150, pageY: 220 });
-  controller.release({ pageX: 150, pageY: 220 });
-  await flushMicrotasks();
-  assert.equal(states.length, statesAfterCancel);
-  assert.deepEqual(drops, []);
 });

@@ -1420,6 +1420,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 6,
+                    maxWidth: '100%',
                     paddingHorizontal: 10,
                     paddingVertical: 5,
                     borderRadius: radius(PILL),
@@ -1431,7 +1432,13 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                   <Icon name="reply" size={13} color={C.accentText} />
                   <Text
                     style={[
-                      { ...captionTextStyle, fontWeight: fontWeights.medium, color: C.accentText },
+                      {
+                        ...captionTextStyle,
+                        fontWeight: fontWeights.medium,
+                        color: C.accentText,
+                        flexShrink: 1,
+                        minWidth: 0,
+                      },
                       { numberOfLines: 1, textOverflow: 'ellipsis' },
                     ]}
                   >

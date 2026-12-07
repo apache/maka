@@ -21,8 +21,6 @@ import {
   cleanup,
   computed,
   effect,
-  keymap,
-  Overlay,
   platform,
   reduceMotion,
   signal,
@@ -35,17 +33,15 @@ import { ContextMenu, MenuItem, Tooltip } from 'nsh/base';
 import type { ComposerDropBounds } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { ActiveWorker } from './botTranscriptCore';
 import {
-  createWorkerPillDragController,
   DEFAULT_VISIBLE_WORKER_PILLS,
-  formatWorkerPillStatus,
   parseWorkerPillTitle,
   shownWorkers,
   workerLabel,
   workerStatus,
-  type WorkerPillDragState,
 } from './botWorkerStatus';
+import { createDropSession, DragGhostOverlay, dragSupported } from './dragDrop';
 import { Icon } from './Icon';
-import { FadingText, LoadingIndicator } from './Loading';
+import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import {
   Button,
@@ -55,9 +51,7 @@ import {
   filledHoverStyle,
   floatingStyle,
   fontWeights,
-  isTouchIdiom,
   lineWidth,
-  menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
   PILL,
@@ -70,9 +64,8 @@ import {
   tooltipTextStyle,
 } from './ui';
 
-const DRAG_THRESHOLD_PX = 6;
-const GHOST_OFFSET_X = 24;
-const GHOST_OFFSET_Y = 14;
+const COMPOSER_DROP_TARGET_ID = 'composer';
+const DROP_HIT_SLOP = 8;
 
 function workerMarker(activity: ActiveWorker['activity']) {
   switch (activity) {
@@ -119,33 +112,50 @@ export function BotWorkerPills(props: {
   reference?(worker: ActiveWorker): void;
   canReference?(): boolean;
   measureDropTarget?(): Promise<ComposerDropBounds | null>;
-  onDragChange?(state: WorkerPillDragState | null): void;
+  onDragOverTarget?(label: string | null): void;
 }) {
   const expanded = signal(false);
-  const dragging = signal<WorkerPillDragState | null>(null);
-  const dragActive = computed(() => dragging() !== null);
   let suppressedPressId: string | null = null;
   let suppressedPressTimer: ReturnType<typeof setTimeout> | null = null;
 
   const canReference = () => Boolean(props.reference) && (props.canReference?.() ?? true);
-  const canDrag = () =>
-    platform.idiom !== 'terminal' &&
-    !isTouchIdiom() &&
-    canReference() &&
-    Boolean(props.measureDropTarget);
+  const canDrag = () => dragSupported() && canReference() && Boolean(props.measureDropTarget);
 
   const visibleWorkers = computed(() =>
     shownWorkers(props.workers(), expanded(), DEFAULT_VISIBLE_WORKER_PILLS),
   );
 
-  const publishDrag = (next: WorkerPillDragState | null) => {
-    dragging.set(next);
-    props.onDragChange?.(next);
-  };
-
-  const dragController = createWorkerPillDragController({
-    onState: publishDrag,
+  const dropSession = createDropSession<ActiveWorker, 'composer'>({
+    slop: DROP_HIT_SLOP,
+    measureTargets: () =>
+      (props.measureDropTarget?.() ?? Promise.resolve(null)).then((bounds) =>
+        bounds
+          ? [
+              {
+                id: COMPOSER_DROP_TARGET_ID,
+                data: 'composer' as const,
+                rect: {
+                  left: bounds.x,
+                  top: bounds.y,
+                  width: bounds.width,
+                  height: bounds.height,
+                },
+              },
+            ]
+          : [],
+      ),
     onDrop: (worker) => props.reference?.(worker),
+  });
+
+  const dragActive = computed(() => dropSession.isDragging());
+  const draggedWorkerId = computed(() => dropSession.state()?.item.id ?? null);
+  const dragTargetLabel = computed(() => {
+    const current = dropSession.state();
+    return current?.target ? current.label : null;
+  });
+
+  effect(() => {
+    props.onDragOverTarget?.(dragTargetLabel());
   });
 
   const clearSuppressedPressTimer = () => {
@@ -171,8 +181,8 @@ export function BotWorkerPills(props: {
   cleanup(() => {
     clearSuppressedPressTimer();
     suppressedPressId = null;
-    dragController.cancel();
-    props.onDragChange?.(null);
+    dropSession.cancel();
+    props.onDragOverTarget?.(null);
   });
 
   effect(() => {
@@ -185,22 +195,16 @@ export function BotWorkerPills(props: {
   effect(() => {
     const allowed = canDrag();
     const visible = visibleWorkers();
-    const current = untracked(dragging);
-    if (!current) return;
-    if (!allowed || !visible.some((worker) => worker.id === current.worker.id)) {
-      dragController.cancel();
-    }
-  });
-
-  effect(() => {
-    if (dragActive()) {
-      return keymap.bind('escape', () => dragController.cancel(), { when: 'always' });
+    const currentId = untracked(draggedWorkerId);
+    if (currentId === null) return;
+    if (!allowed || !visible.some((worker) => worker.id === currentId)) {
+      dropSession.cancel();
     }
   });
 
   effect(() => {
     windowSize();
-    if (untracked(dragging) !== null) dragController.refresh();
+    if (untracked(dragActive)) dropSession.invalidate();
   });
 
   const hiddenCount = () => Math.max(0, props.workers().length - DEFAULT_VISIBLE_WORKER_PILLS);
@@ -225,7 +229,7 @@ export function BotWorkerPills(props: {
           {(worker) => {
             const initialId = worker().id;
             cleanup(() => {
-              if (dragging()?.worker.id === initialId) dragController.cancel();
+              if (untracked(draggedWorkerId) === initialId) dropSession.cancel();
               if (suppressedPressId === initialId) {
                 clearSuppressedPressTimer();
                 suppressedPressId = null;
@@ -236,15 +240,23 @@ export function BotWorkerPills(props: {
             const status = () => workerStatus(worker(), tr);
             const shortLabel = () => parsed().shortLabel;
             const hasTitle = () => shortLabel().length > 0 && shortLabel() !== status();
-            const compactStatus = () => formatWorkerPillStatus(status());
-            const label = () => shortLabel() || compactStatus();
+            const label = () => shortLabel() || status();
             const fullTitle = () => {
               const detail = parsed().detail;
               return detail && detail !== status() ? detail : '';
             };
             const marker = () => workerMarker(worker().activity);
             const statusColor = () => workerStatusColor(worker().activity);
-            const isDragging = () => dragging()?.worker.id === worker().id;
+            const isDragging = () => draggedWorkerId() === worker().id;
+
+            const dragHandlers = dropSession.draggableProps(
+              () => worker(),
+              () => ({
+                label: label(),
+                icon: marker().name,
+                disabled: !canDrag(),
+              }),
+            );
 
             const pill = (
               <View
@@ -267,16 +279,6 @@ export function BotWorkerPills(props: {
                       <Text style={[tooltipTextStyle(), { color: C.muted, numberOfLines: 1 }]}>
                         {status()}
                       </Text>
-                      <If when={canDrag()}>
-                        <Text
-                          style={[
-                            menuDetailTextStyle,
-                            { color: C.muted, paddingTop: 2, numberOfLines: 1 },
-                          ]}
-                        >
-                          {tr('Drag to composer to reference')}
-                        </Text>
-                      </If>
                     </View>
                   </Tooltip>
                 }
@@ -300,32 +302,22 @@ export function BotWorkerPills(props: {
                     props.reference?.(worker());
                   }
                 }}
-                onMoveShouldSetResponder={(_event, gesture) =>
-                  canDrag() && Math.hypot(gesture.dx, gesture.dy) > DRAG_THRESHOLD_PX
-                }
-                onResponderTerminationRequest={() => false}
+                onMoveShouldSetResponder={dragHandlers.onMoveShouldSetResponder}
+                onResponderTerminationRequest={dragHandlers.onResponderTerminationRequest}
                 onResponderGrant={(event) => {
-                  const current = worker();
-                  suppressPress(current.id);
-                  dragController.start(
-                    current,
-                    label(),
-                    { pageX: event.pageX, pageY: event.pageY },
-                    () => props.measureDropTarget?.() ?? Promise.resolve(null),
-                  );
-                  return true;
+                  const granted = dragHandlers.onResponderGrant(event);
+                  if (granted) suppressPress(worker().id);
+                  return granted;
                 }}
-                onResponderMove={(event) => {
-                  dragController.move({ pageX: event.pageX, pageY: event.pageY });
-                }}
+                onResponderMove={dragHandlers.onResponderMove}
                 onResponderRelease={(event) => {
                   const id = worker().id;
-                  dragController.release({ pageX: event.pageX, pageY: event.pageY });
+                  dragHandlers.onResponderRelease(event);
                   clearSuppressedPress(id);
                 }}
                 onResponderTerminate={() => {
                   const id = worker().id;
-                  dragController.cancel();
+                  dragHandlers.onResponderTerminate();
                   clearSuppressedPress(id);
                 }}
                 style={{
@@ -392,22 +384,21 @@ export function BotWorkerPills(props: {
                   </Text>
                   <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>·</Text>
                 </If>
-                <View
-                  style={{
-                    flexShrink: hasTitle() ? 0 : 1,
-                    minWidth: 0,
-                    maxWidth: hasTitle() ? 140 : undefined,
-                  }}
-                >
-                  <FadingText
-                    text={compactStatus()}
-                    style={{
+                <Text
+                  style={[
+                    {
                       ...captionTextStyle,
                       fontWeight: hasTitle() ? fontWeights.regular : fontWeights.medium,
-                    }}
-                    color={hasTitle() ? statusColor() : C.text}
-                  />
-                </View>
+                      color: hasTitle() ? statusColor() : C.text,
+                      flexShrink: hasTitle() ? 0 : 1,
+                      minWidth: 0,
+                      maxWidth: hasTitle() ? 140 : undefined,
+                    },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {status()}
+                </Text>
               </View>
             );
 
@@ -478,58 +469,17 @@ export function BotWorkerPills(props: {
           </Button>
         </If>
       </View>
-      <If when={dragActive()}>
-        {(() => {
-          const current = () => dragging()!;
-          const marker = () => workerMarker(current().worker.activity);
-          return (
-            <Overlay
-              style={[
-                {
-                  position: 'absolute',
-                  left: Math.max(8, current().pageX - GHOST_OFFSET_X),
-                  top: Math.max(8, current().pageY - GHOST_OFFSET_Y),
-                },
-                { pointerEvents: 'none' },
-              ]}
-            >
-              <View
-                style={{
-                  ...floatingStyle(),
-                  borderRadius: radius(PILL),
-                  borderColor: current().overComposer ? C.accent : C.line,
-                  paddingHorizontal: 10,
-                  paddingVertical: 5,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 5,
-                  maxWidth: 220,
-                }}
-              >
-                <Icon
-                  name={current().overComposer ? 'reply' : marker().name}
-                  size={13}
-                  color={current().overComposer ? C.accentText : marker().color}
-                />
-                <Text
-                  style={[
-                    {
-                      ...captionTextStyle,
-                      fontWeight: fontWeights.medium,
-                      color: current().overComposer ? C.accentText : C.text,
-                      flexShrink: 1,
-                      minWidth: 0,
-                    },
-                    { numberOfLines: 1, textOverflow: 'ellipsis' },
-                  ]}
-                >
-                  {current().shortLabel}
-                </Text>
-              </View>
-            </Overlay>
-          );
-        })()}
-      </If>
+      <DragGhostOverlay
+        active={() => {
+          const current = dropSession.state();
+          if (!current) return null;
+          return {
+            label: current.label,
+            point: current.point,
+            icon: current.target ? 'reply' : dropSession.icon(),
+          };
+        }}
+      />
     </If>
   );
 }

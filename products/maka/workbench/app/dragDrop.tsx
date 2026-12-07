@@ -57,7 +57,7 @@ import {
 
 export * from './dragDropCore';
 
-const dragSupported = () =>
+export const dragSupported = () =>
   platform.idiom !== 'terminal' && platform.idiom !== 'phone' && platform.idiom !== 'pad';
 
 export interface DropTargetRegistration<TargetData> {
@@ -72,6 +72,8 @@ export interface DropTargetRegistration<TargetData> {
 export interface DropSessionOptions<Item, TargetData> {
   canDrop?: (item: Item, target: DropTargetBox<TargetData>) => boolean;
   onDrop(item: Item, target: DropTargetBox<TargetData>): void;
+  /** Optional custom target measurement for drop targets outside local ViewRef ownership. */
+  measureTargets?: () => Promise<readonly DropTargetBox<TargetData>[]>;
   /** Optional spring-load callback fired after hovering a target continuously for `dwellMs`. */
   onHoverDwell?: (target: DropTargetBox<TargetData>) => boolean | void;
   dwellMs?: number;
@@ -101,6 +103,12 @@ export function createDropSession<Item, TargetData>(options: DropSessionOptions<
 
   const measureAllTargets = (): Promise<readonly DropTargetBox<TargetData>[]> => {
     const entries = [...targets.values()];
+    const extraPromise = options.measureTargets
+      ? options.measureTargets().catch(() => [] as readonly DropTargetBox<TargetData>[])
+      : null;
+    if (entries.length === 0) {
+      return extraPromise ?? Promise.resolve([]);
+    }
     const activeClips = [...clipNodes.entries()];
     const clipPromise = Promise.all(
       activeClips.map(([key, node]) =>
@@ -140,34 +148,37 @@ export function createDropSession<Item, TargetData>(options: DropSessionOptions<
         ),
       ),
     );
-    return Promise.all([clipPromise, targetPromise]).then(([measuredClips, measuredTargets]) => {
-      const clips = new Map<string, RectBox>();
-      for (const pair of measuredClips) {
-        if (pair) clips.set(pair[0], pair[1]);
-      }
-      const boxes: DropTargetBox<TargetData>[] = [];
-      for (const item of measuredTargets) {
-        if (!item) continue;
-        let rect: RectBox | null = item.rect;
-        if (item.entry.clip) {
-          const clipRect = clips.get(item.entry.clip);
-          if (clipRect) {
-            rect = intersectRect(rect, clipRect);
-          } else if (clipNodes.has(item.entry.clip)) {
-            rect = null;
-          }
+    return Promise.all([clipPromise, targetPromise, extraPromise]).then(
+      ([measuredClips, measuredTargets, extraTargets]) => {
+        const clips = new Map<string, RectBox>();
+        for (const pair of measuredClips) {
+          if (pair) clips.set(pair[0], pair[1]);
         }
-        if (!rect) continue;
-        boxes.push({
-          id: item.entry.id,
-          label: item.entry.label,
-          data: item.entry.data,
-          priority: item.entry.priority,
-          rect,
-        });
-      }
-      return boxes;
-    });
+        const boxes: DropTargetBox<TargetData>[] = [];
+        for (const item of measuredTargets) {
+          if (!item) continue;
+          let rect: RectBox | null = item.rect;
+          if (item.entry.clip) {
+            const clipRect = clips.get(item.entry.clip);
+            if (clipRect) {
+              rect = intersectRect(rect, clipRect);
+            } else if (clipNodes.has(item.entry.clip)) {
+              rect = null;
+            }
+          }
+          if (!rect) continue;
+          boxes.push({
+            id: item.entry.id,
+            label: item.entry.label,
+            data: item.entry.data,
+            priority: item.entry.priority,
+            rect,
+          });
+        }
+        if (extraTargets) boxes.push(...extraTargets);
+        return boxes;
+      },
+    );
   };
 
   const core = createDropCore<Item, TargetData>({
