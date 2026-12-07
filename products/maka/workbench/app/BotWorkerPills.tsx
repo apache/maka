@@ -23,6 +23,7 @@ import {
   effect,
   Overlay,
   platform,
+  reduceMotion,
   signal,
   Text,
   untracked,
@@ -43,6 +44,7 @@ import {
   type WorkerPillDragState,
 } from './botWorkerStatus';
 import { Icon } from './Icon';
+import { FadingText, LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import {
   Button,
@@ -101,8 +103,12 @@ function workerStatusColor(activity: ActiveWorker['activity']): string {
     case 'waiting':
       return C.warning;
     default:
-      return C.muted;
+      return C.secondary;
   }
+}
+
+function isWaitingActivity(activity: ActiveWorker['activity']): boolean {
+  return activity === 'waiting' || activity === 'retrying' || activity === 'awaitingAccess';
 }
 
 export function BotWorkerPills(props: {
@@ -336,7 +342,30 @@ export function BotWorkerPills(props: {
                 focusStyle={quietFocusStyle()}
               >
                 <View style={{ flexShrink: 0 }}>
-                  <Icon name={marker().name} size={13} color={marker().color} />
+                  <If
+                    when={worker().activity === 'working'}
+                    else={
+                      <View
+                        style={
+                          isWaitingActivity(worker().activity) &&
+                          platform.idiom !== 'terminal' &&
+                          !reduceMotion()
+                            ? {
+                                animationName: 'pulse',
+                                animationDuration: 2000,
+                                animationTimingFunction: 'ease-in-out',
+                                animationIterationCount: 'infinite',
+                                animationFrameRate: 24,
+                              }
+                            : undefined
+                        }
+                      >
+                        <Icon name={marker().name} size={13} color={marker().color} />
+                      </View>
+                    }
+                  >
+                    <LoadingIndicator size={13} color={C.accentText} label={status()} />
+                  </If>
                 </View>
                 <If when={hasTitle()}>
                   <Text
@@ -355,21 +384,24 @@ export function BotWorkerPills(props: {
                   </Text>
                   <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>·</Text>
                 </If>
-                <Text
-                  style={[
-                    {
-                      ...captionTextStyle,
-                      color: hasTitle() ? statusColor() : C.text,
-                      fontWeight: hasTitle() ? fontWeights.regular : fontWeights.medium,
-                      flexShrink: hasTitle() ? 0 : 1,
-                      minWidth: 0,
-                      maxWidth: hasTitle() ? 140 : undefined,
-                    },
-                    { numberOfLines: 1, textOverflow: 'ellipsis' },
-                  ]}
+                <View
+                  style={{
+                    flexShrink: hasTitle() ? 0 : 1,
+                    minWidth: 0,
+                    maxWidth: hasTitle() ? 140 : undefined,
+                  }}
                 >
-                  {compactStatus()}
-                </Text>
+                  <FadingText
+                    text={compactStatus()}
+                    style={{
+                      ...captionTextStyle,
+                      fontWeight: hasTitle() ? fontWeights.regular : fontWeights.medium,
+                    }}
+                    color={hasTitle() ? statusColor() : C.text}
+                    shimmer={worker().activity === 'working'}
+                    surface={C.card}
+                  />
+                </View>
               </View>
             );
 
