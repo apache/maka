@@ -113,6 +113,9 @@ pub(super) fn render_message_text(
     {
         sections.push(rendered);
     }
+    if let Some(rendered) = maka_agent_facts::input::render_note_references(&content.text) {
+        sections.push(rendered);
+    }
     if let Some(stage_ctx) = &content.stage_context {
         sections.push(
             maka_agent_facts::input::render_stage_context(stage_ctx).map_err(Error::Invalid)?,

@@ -67,9 +67,21 @@ import {
 } from '../../../../products/maka/workbench/app/ui';
 import { buildNotesEditorConfig, SLASH_ITEMS, type SlashItem } from './editorExtensions';
 import { buildNotesEditorStyles, NOTES_EDITOR_CLASSES } from './editorTheme';
+import {
+  buildStructuredQuoteLabel,
+  computeLineHunks,
+  locateSelectionLines,
+  readSelectionBounds,
+  revertHunkInMarkdown,
+  revertHunksInMarkdown,
+  shiftHunksAfterRevert,
+  type NoteDiffHunk,
+} from './noteDiff';
 import { renderNotesBubbleMenu } from './NotesBubbleMenu';
 import { NotesOutlinePanel } from './NotesOutlinePanel';
+import { NotesReviewBar } from './NotesReviewBar';
 import {
+  computeIncomingDiffHighlights,
   countDocumentStats,
   extractDocumentTitle,
   extractOutline,
@@ -97,6 +109,7 @@ import { buildNoteExportHtml, extractExportImageAssetUris } from './noteExport';
 import { NotesDocList, NotesFullscreenSidebar } from './NotesSidebar';
 import {
   createNotesDocSession,
+  type LoadedDoc,
   type NotesSessionSnapshot,
   type WorkspaceMarkdownFileTarget,
 } from './noteSession.ts';
@@ -188,6 +201,14 @@ export function NotesStageView(props: {
   const sourceDraft = signal('');
   const linkEditing = signal(false);
   const linkDraft = signal('');
+  const askEditing = signal(false);
+  const askDraft = signal('');
+  let pendingAskQuote: QuoteRef | null = null;
+  let agentReviewDoc: LoadedDoc | null = null;
+  const agentReviewHunks = signal<readonly NoteDiffHunk[]>([]);
+  const agentReviewBefore = signal<string | null>(null);
+  const agentReviewIndex = signal(0);
+  const reviewApplying = signal(false);
   const sidebarOpen = signal(true);
   const outlineOpen = signal(false);
   const activeHeadingPos = signal<number | null>(null);
@@ -227,8 +248,16 @@ export function NotesStageView(props: {
     quote: QuoteRef,
     mode: 'insert' | 'send' = 'insert',
     files?: readonly { readonly name: string; readonly mime: string; readonly data: Uint8Array }[],
-  ) => {
-    stageProps.stage.prompt({ quotes: [quote], ...(files?.length ? { files } : {}), mode });
+  ): boolean => {
+    const delivered = stageProps.stage.prompt({
+      quotes: [quote],
+      ...(files?.length ? { files } : {}),
+      mode,
+    });
+    if (!delivered) {
+      docSession.setError(tr('No conversations'));
+    }
+    return delivered;
   };
 
   const currentTitle = computed(() => {
@@ -591,11 +620,8 @@ export function NotesStageView(props: {
       icon: docMode() === 'workspace' ? 'markdown' : 'note',
       dirty: dirty(),
     });
-    const sel = editor.selection;
-    const from = typeof sel?.from === 'number' ? sel.from : 0;
-    const to = typeof sel?.to === 'number' ? sel.to : 0;
-    const selectionText =
-      from !== to ? editor.textBetween(from, to, '\n').trim().slice(0, 320) : '';
+    const { from, to, empty } = readSelectionBounds(editor.selection);
+    const selectionText = !empty ? editor.textBetween(from, to, '\n').trim().slice(0, 1800) : '';
     const uri =
       docMode() === 'workspace'
         ? workspaceTarget()
@@ -803,8 +829,41 @@ export function NotesStageView(props: {
       serializeBody: () =>
         dehydrateNoteAssets(serializeDocToMarkdown(editor.getJSON() as RichDocNode)),
       paintHighlights: paintReviewDecorations,
+      onExternalApplied: (doc, beforeText, afterText) => {
+        const base =
+          agentReviewDoc === doc && agentReviewBefore() !== null
+            ? agentReviewBefore()!
+            : beforeText;
+        const hunks = computeLineHunks(base, afterText);
+        if (hunks.length === 0) {
+          clearAgentReview();
+          return;
+        }
+        agentReviewDoc = doc;
+        agentReviewBefore.set(base);
+        agentReviewHunks.set(hunks);
+        agentReviewIndex.set(0);
+        const diff = computeIncomingDiffHighlights(
+          editor.getJSON() as RichDocNode,
+          base,
+          afterText,
+        );
+        paintReviewDecorations(diff);
+      },
+      onUserEdited: () => {
+        if (agentReviewDoc !== null) clearAgentReview();
+      },
     },
     onChange: (snapshot) => {
+      const prevDoc = untracked(sessionState).doc;
+      if (snapshot.doc !== prevDoc) {
+        if (agentReviewDoc !== null && snapshot.doc !== agentReviewDoc) {
+          clearAgentReview();
+        }
+        askEditing.set(false);
+        askDraft.set('');
+        pendingAskQuote = null;
+      }
       sessionState.set({ ...snapshot });
       publishMetaAndContext();
     },
@@ -1237,39 +1296,174 @@ export function NotesStageView(props: {
     }
   };
 
-  const quoteSelectionToAgent = () => {
-    const sel = editor.selection;
-    const from = typeof sel?.from === 'number' ? sel.from : 0;
-    const to = typeof sel?.to === 'number' ? sel.to : 0;
-    const selectedText = from !== to ? editor.textBetween(from, to, '\n').trim() : '';
+  const buildSelectionQuote = (noteInstruction?: string): QuoteRef | null => {
+    const { from, to, empty } = readSelectionBounds(editor.selection);
+    const selectedText = !empty ? editor.textBetween(from, to, '\n').trim() : '';
     const title = currentTitle();
     const fallbackText = editor.getText().trim().slice(0, 600);
     const body = selectedText || fallbackText;
-    if (!body) return;
-    quoteToSession({
-      label:
+    if (!body) return null;
+    const uri =
+      docMode() === 'workspace'
+        ? workspaceTarget()
+          ? `file://${workspaceTarget()!.title}`
+          : undefined
+        : activePersonalId()
+          ? formatNoteUri(activePersonalId()!)
+          : undefined;
+    const headings = untracked(outline);
+    let section: string | undefined;
+    for (const h of headings) {
+      if (h.pos <= from) section = h.text;
+      else break;
+    }
+    const lineRange = selectedText
+      ? locateSelectionLines(docSession.serializeCurrentMarkdown(), selectedText, section)
+      : null;
+    const label = buildStructuredQuoteLabel({
+      title:
         docMode() === 'workspace'
           ? (workspaceTarget()?.title ?? title)
           : tr('Note: {title}', { title }),
-      text: body,
+      uri,
+      section,
+      lineRange,
+      revision: activeVersion() ?? undefined,
     });
+    const cleanNote = noteInstruction?.trim();
+    return cleanNote ? { label, text: body, note: cleanNote } : { label, text: body };
   };
 
-  const stopTx = editor.on('transaction', () => {
-    const sel = editor.selection;
-    selectionNonEmpty.set(Boolean(sel && sel.from !== sel.to));
+  const quoteSelectionToAgent = () => {
+    const quote = buildSelectionQuote();
+    if (!quote) return;
+    quoteToSession(quote, 'insert');
+  };
+
+  const openInlineAsk = () => {
+    const base = buildSelectionQuote();
+    if (!base) return;
+    pendingAskQuote = base;
+    linkEditing.set(false);
+    askDraft.set('');
+    askEditing.set(true);
+  };
+
+  const submitInlineAsk = () => {
+    const instruction = askDraft().trim();
+    if (!instruction) return;
+    const base = pendingAskQuote ?? buildSelectionQuote();
+    pendingAskQuote = null;
+    askEditing.set(false);
+    askDraft.set('');
+    if (!base) return;
+    quoteToSession({ ...base, note: instruction }, 'send');
+  };
+
+  const clearAgentReview = () => {
+    agentReviewDoc = null;
+    agentReviewHunks.set([]);
+    agentReviewBefore.set(null);
+    agentReviewIndex.set(0);
+    paintReviewDecorations(null);
+  };
+
+  const acceptAgentHunk = (hunk: NoteDiffHunk) => {
+    if (reviewApplying() || !agentReviewDoc || sessionState().doc !== agentReviewDoc) return;
+    const remaining = agentReviewHunks().filter((item) => item.id !== hunk.id);
+    if (remaining.length === 0) {
+      clearAgentReview();
+      return;
+    }
+    const foldedBase = revertHunksInMarkdown(
+      docSession.serializeCurrentMarkdown(),
+      remaining,
+    ).markdown;
+    agentReviewBefore.set(foldedBase);
+    agentReviewHunks.set(remaining);
+    agentReviewIndex.set(Math.min(agentReviewIndex(), remaining.length - 1));
+  };
+
+  const rejectAgentHunk = async (hunk: NoteDiffHunk) => {
+    const owner = agentReviewDoc;
+    if (reviewApplying() || !owner || sessionState().doc !== owner) return;
+    const currentMd = docSession.serializeCurrentMarkdown();
+    const reverted = revertHunkInMarkdown(currentMd, hunk);
+    if (reverted === null) {
+      docSession.setError(tr('File changed on disk.'));
+      return;
+    }
+    reviewApplying.set(true);
+    try {
+      const ok = await docSession.replaceMarkdown(reverted, owner);
+      if (!alive || !ok || agentReviewDoc !== owner) return;
+      const baseText = agentReviewBefore();
+      const remaining =
+        baseText !== null
+          ? computeLineHunks(baseText, reverted)
+          : shiftHunksAfterRevert(agentReviewHunks(), hunk);
+      if (remaining.length === 0) clearAgentReview();
+      else {
+        agentReviewHunks.set(remaining);
+        agentReviewIndex.set(Math.min(agentReviewIndex(), remaining.length - 1));
+      }
+    } finally {
+      if (alive) reviewApplying.set(false);
+    }
+  };
+
+  const rejectAllAgentReview = async () => {
+    const owner = agentReviewDoc;
+    if (reviewApplying() || !owner || sessionState().doc !== owner) return;
+    const pending = agentReviewHunks();
+    if (pending.length === 0) {
+      clearAgentReview();
+      return;
+    }
+    const { markdown, failedHunks } = revertHunksInMarkdown(
+      docSession.serializeCurrentMarkdown(),
+      pending,
+    );
+    if (markdown === null) {
+      docSession.setError(tr('File changed on disk.'));
+      return;
+    }
+    reviewApplying.set(true);
+    try {
+      const ok = await docSession.replaceMarkdown(markdown, owner);
+      if (!alive || !ok || agentReviewDoc !== owner) return;
+      agentReviewBefore.set(null);
+      if (failedHunks.length === 0) {
+        clearAgentReview();
+      } else {
+        agentReviewHunks.set(failedHunks);
+        agentReviewIndex.set(0);
+        docSession.setError(tr('File changed on disk.'));
+      }
+    } finally {
+      if (alive) reviewApplying.set(false);
+    }
+  };
+
+  const syncSelectionState = () => {
+    const { from, empty } = readSelectionBounds(editor.selection);
+    selectionNonEmpty.set(!empty);
     selectionTick.set(untracked(selectionTick) + 1);
     const headings = untracked(outline);
-    if (sel && typeof sel.from === 'number' && headings.length > 0) {
+    if (headings.length > 0) {
       let currentPos: number | null = headings[0]!.pos;
       for (const h of headings) {
-        if (h.pos <= sel.from) currentPos = h.pos;
+        if (h.pos <= from) currentPos = h.pos;
         else break;
       }
       if (untracked(activeHeadingPos) !== currentPos) activeHeadingPos.set(currentPos);
     } else if (untracked(activeHeadingPos) !== null) {
       activeHeadingPos.set(null);
     }
+  };
+
+  const stopTx = editor.on('transaction', () => {
+    syncSelectionState();
 
     // Slash "/" command menu
     const s = editor.suggestion('slash');
@@ -1327,6 +1521,9 @@ export function NotesStageView(props: {
     if (!selectionNonEmpty() && untracked(linkEditing)) {
       linkEditing.set(false);
       linkDraft.set('');
+    }
+    if (!selectionNonEmpty() && !untracked(askEditing)) {
+      pendingAskQuote = null;
     }
     publishMetaAndContext();
   });
@@ -1419,10 +1616,12 @@ export function NotesStageView(props: {
     const unbindOutline = sidebarShowsOutline
       ? null
       : keymap.bind('mod+shift+o', () => outlineOpen.set(!outlineOpen()));
+    const unbindAsk = selectionNonEmpty() ? keymap.bind('mod+k', () => openInlineAsk()) : null;
     return () => {
       unbindQuote();
       unbindFind();
       unbindOutline?.();
+      unbindAsk?.();
     };
   });
 
@@ -1479,6 +1678,16 @@ export function NotesStageView(props: {
           editor.run(command('setLink', { href }));
         }
       },
+      askEditing,
+      askDraft,
+      onStartAsk: openInlineAsk,
+      onAskDraftChange: (value) => askDraft.set(value),
+      onCancelAsk: () => {
+        pendingAskQuote = null;
+        askEditing.set(false);
+        askDraft.set('');
+      },
+      onSubmitAsk: submitInlineAsk,
       onQuoteSelection: quoteSelectionToAgent,
     });
 
@@ -2015,6 +2224,20 @@ export function NotesStageView(props: {
           </Button>
         </If>
       </View>
+
+      {/* Agent Hunk-by-Hunk Diff Review Bar */}
+      <If when={incomingReview() === null && agentReviewHunks().length > 0}>
+        <NotesReviewBar
+          hunks={agentReviewHunks}
+          activeIndex={agentReviewIndex}
+          busy={reviewApplying}
+          onSelectIndex={(idx) => agentReviewIndex.set(idx)}
+          onAcceptHunk={acceptAgentHunk}
+          onRejectHunk={(h) => void rejectAgentHunk(h)}
+          onAcceptAll={clearAgentReview}
+          onRejectAll={() => void rejectAllAgentReview()}
+        />
+      </If>
 
       {/* Incoming External / Agent Edit Review Bar (paired with inline editor decorations) */}
       <If when={incomingReview() !== null}>

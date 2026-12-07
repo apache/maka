@@ -344,8 +344,7 @@ export function composition(configuration: CompositionConfiguration): Applicatio
     ],
     receipts: [{ kind: 'instance' as const, path: ['receipts'], export: 'Receipts' }],
   };
-  const { notes: _notes, ...conversationsBindings } = bindings;
-  source.host.instances['conversations-ui']!.bindings = conversationsBindings;
+  source.host.instances['conversations-ui']!.bindings = bindings;
   source.host.instances['settings-ui']!.bindings = selectUiBindings(bindings, settingsUiImports);
   source.host.instances['workspace-files-ui']!.bindings = selectUiBindings(
     bindings,

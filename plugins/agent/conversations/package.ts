@@ -73,6 +73,10 @@ export default localizePackage({
           contract: contracts.skillLibrary,
           cardinality: { kind: 'optional' },
         },
+        notes: {
+          contract: contracts.notes,
+          cardinality: { kind: 'optional' },
+        },
       },
       contributions: {
         rooms: { kind: 'view', contract: 'maka.conversations.rooms' },

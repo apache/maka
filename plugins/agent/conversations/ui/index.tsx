@@ -58,7 +58,13 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   initializeComposerToolbar();
   initializeSidebarPreferences();
   const sides = signal<ReturnType<typeof createConversationUi>[]>([]);
-  const rooms = signal<{ id: string; flush(): Promise<void> }[]>([]);
+  const rooms = signal<
+    {
+      id: string;
+      flush(): Promise<void>;
+      deliverPrompt(action: Parameters<typeof views.deliverPrompt>[0]): boolean;
+    }[]
+  >([]);
   const window: ConversationWindow = {
     workspace: signal<WorkspaceViewHandle | null>(null),
     sessions: () => [
@@ -70,9 +76,18 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     ],
     sideViewing: (id) => sides().some((pane) => pane.viewing(id)),
     command: (id) => invokeFocusedConversation([views, ...sides()], id),
-    prompt: (sessionId, action) =>
-      [views, ...sides()].find((pane) => pane.sessionId() === sessionId)?.deliverPrompt(action) ??
-      false,
+    prompt: (sessionId, action) => {
+      if (sessionId) {
+        const exactPane = [views, ...sides()].find((pane) => pane.sessionId() === sessionId);
+        if (exactPane) return exactPane.deliverPrompt(action);
+        const exactRoom = rooms().find((room) => room.id === sessionId);
+        if (exactRoom) return exactRoom.deliverPrompt(action);
+        return false;
+      }
+      const fallbackPane = [views, ...sides()].find((pane) => pane.sessionId() !== null);
+      if (fallbackPane) return fallbackPane.deliverPrompt(action);
+      return rooms()[0]?.deliverPrompt(action) ?? false;
+    },
   };
   const views = createConversationUi(context, host, window);
   const owner = (sessionId: string | null) =>
@@ -104,7 +119,12 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     const people = createRoomPeople(host, shell.roomDirectory);
     const id = props.room.id;
     let composer: RoomComposerHandle | null = null;
-    const pane = { id, flush: () => composer?.flush() ?? Promise.resolve() };
+    const pane = {
+      id,
+      flush: () => composer?.flush() ?? Promise.resolve(),
+      deliverPrompt: (action: Parameters<typeof views.deliverPrompt>[0]) =>
+        composer?.deliverPrompt(action) ?? false,
+    };
     rooms.set([...rooms(), pane]);
     cleanup(() => rooms.set(rooms().filter((room) => room !== pane)));
     const title = () => props.room.title;
@@ -242,6 +262,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               host={host}
               runtime={runtime}
               input={input}
+              deliverSidePrompt={(sessionId, action) => window.prompt?.(sessionId, action) ?? false}
               renderAgentSide={(side) => (
                 <AgentSide
                   input={{

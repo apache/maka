@@ -23,10 +23,11 @@ mod references;
 mod selections;
 mod sources;
 pub use references::{
-    CaptureTime, DirectoryReference, InlineReference, InlineReferenceKind, QuoteNote, QuoteRef,
-    SessionQuoteSource, SessionReference, SessionReferenceKind, StageContextRef,
-    extract_room_session_references, extract_session_references, render_directory_references,
-    render_quotes, render_session_references, render_stage_context,
+    CaptureTime, DirectoryReference, InlineReference, InlineReferenceKind, NoteReference,
+    QuoteNote, QuoteRef, SessionQuoteSource, SessionReference, SessionReferenceKind,
+    StageContextRef, extract_note_references, extract_room_session_references,
+    extract_session_references, render_directory_references, render_note_references, render_quotes,
+    render_session_references, render_stage_context,
 };
 pub use selections::{Selections, validate_selections};
 pub use sources::{

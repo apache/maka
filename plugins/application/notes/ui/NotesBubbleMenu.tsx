@@ -56,6 +56,12 @@ export interface NotesBubbleMenuProps {
   readonly onStartLinkEdit: () => void;
   readonly onLinkDraftChange: (value: string) => void;
   readonly onSubmitLink: () => void;
+  readonly askEditing: () => boolean;
+  readonly askDraft: () => string;
+  readonly onStartAsk: () => void;
+  readonly onAskDraftChange: (value: string) => void;
+  readonly onCancelAsk: () => void;
+  readonly onSubmitAsk: () => void;
   readonly onQuoteSelection: () => void;
 }
 
@@ -173,7 +179,7 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
     );
   }
 
-  if (!props.selectionNonEmpty()) return undefined;
+  if (!props.selectionNonEmpty() && !props.askEditing()) return undefined;
 
   const active = (name: string, attrs?: Record<string, unknown>) => {
     props.selectionTick();
@@ -188,6 +194,67 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
     alignItems: 'center' as const,
     justifyContent: 'center' as const,
   });
+
+  if (props.askEditing()) {
+    return (
+      <View
+        style={{
+          ...sheetStyle(10),
+          flexDirection: 'row',
+          alignItems: 'center',
+          padding: 6,
+          gap: 6,
+        }}
+      >
+        <Icon name="ask" size={14} color={C.accentText} />
+        <Input
+          value={props.askDraft()}
+          onChange={({ value }) => props.onAskDraftChange(value)}
+          onSubmit={props.onSubmitAsk}
+          placeholder={tr('Comment on selection…')}
+          autoFocus
+          style={{
+            ...captionTextStyle,
+            width: 240,
+            height: 26,
+            paddingHorizontal: 8,
+            borderRadius: radius(6),
+            backgroundColor: C.panel,
+            color: C.text,
+          }}
+        />
+        <Button
+          accessibilityLabel={tr('Send')}
+          onPress={props.onSubmitAsk}
+          style={{
+            height: 26,
+            paddingHorizontal: 10,
+            borderRadius: radius(6),
+            backgroundColor: C.accent,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Text style={{ ...captionTextStyle, color: C.onAccent, fontWeight: fontWeights.medium }}>
+            {tr('Send')}
+          </Text>
+        </Button>
+        <Button
+          accessibilityLabel={tr('Close')}
+          onPress={props.onCancelAsk}
+          style={{
+            width: 24,
+            height: 24,
+            borderRadius: radius(6),
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name="close" size={12} color={C.muted} />
+        </Button>
+      </View>
+    );
+  }
 
   return (
     <View
@@ -340,9 +407,28 @@ export function renderNotesBubbleMenu(props: NotesBubbleMenuProps): JSX.Element 
           gap: 4,
         }}
       >
+        <Icon name="snippet" size={13} color={C.secondary} />
+        <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+          {tr('Quote')}
+        </Text>
+      </Button>
+      <Button
+        accessibilityLabel={tr('Ask Agent')}
+        tooltip={textTooltip(() => `${tr('Ask Agent')} · ⌘K`)}
+        onPress={props.onStartAsk}
+        style={{
+          height: 28,
+          paddingHorizontal: 8,
+          borderRadius: radius(6),
+          backgroundColor: stateLayer('selected'),
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 4,
+        }}
+      >
         <Icon name="ask" size={14} color={C.accentText} />
         <Text style={{ ...captionTextStyle, color: C.accentText, fontWeight: fontWeights.medium }}>
-          {tr('Quote')}
+          {tr('Ask Agent')}
         </Text>
       </Button>
     </View>
