@@ -398,6 +398,5 @@ export interface SettingsPageNavigation<Element = unknown> {
 export interface SettingsPageInput<Element = unknown> {
   readonly settings?: {
     attach(navigation: SettingsPageNavigation<Element>): () => void;
-    opened?(): boolean;
   };
 }

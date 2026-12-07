@@ -293,13 +293,13 @@ function CommandRow(props: {
                 shortcut={shortcut()}
                 recording={props.recording() === item.key}
                 start={() => {
-                  props.list.select(item.key);
+                  props.list.focus(item.key);
                   problem.set(null);
                   props.recording.set(item.key);
                 }}
                 record={record}
                 clear={() => {
-                  props.list.select(item.key);
+                  props.list.focus(item.key);
                   commands.choose(item.key, { shortcut: null });
                 }}
               />
@@ -317,13 +317,10 @@ export function CommandSettings(props: {
   all: readonly ToolEntry[];
   commands: Commands;
   recording: Signal<string | null>;
-  opened?: () => boolean;
-  requireFocusForEnter?: () => boolean;
 }): JSX.Element {
   const list = createSettingsList(
     () => props.entries.map((item) => item.key),
-    () => (props.opened?.() ?? true) && !props.recording(),
-    props.requireFocusForEnter ? { requireFocusForEnter: props.requireFocusForEnter } : undefined,
+    () => !props.recording(),
   );
   return (
     <View ref={list.root} {...list.focusProps} focusable>

@@ -320,7 +320,6 @@ export function QuickToolSettings(props: {
   recording: Signal<string | null>;
   /** Where the plugin's page registers its own navigation. */
   attach(navigation: SettingsPageNavigation): () => void;
-  opened?: () => boolean;
 }): JSX.Element {
   const { quick } = props;
   const terminal = platform.idiom === 'terminal';
@@ -357,8 +356,6 @@ export function QuickToolSettings(props: {
               all={quick.entries()}
               commands={quick.commands}
               recording={props.recording}
-              opened={props.opened}
-              requireFocusForEnter={() => page() !== undefined}
             />
           </View>
         </Scroll>
@@ -382,12 +379,7 @@ export function QuickToolSettings(props: {
         <View style={{ flex: 1, minHeight: 0 }}>
           {quick.runtime.render(page()!, {
             sessionId: null,
-            input: {
-              settings: {
-                attach: props.attach,
-                ...(props.opened ? { opened: props.opened } : {}),
-              },
-            } satisfies SettingsPageInput,
+            input: { settings: { attach: props.attach } } satisfies SettingsPageInput,
           })}
         </View>
       </If>
@@ -434,17 +426,16 @@ export function QuickToolsSettings(props: {
   const { quick } = props;
   const selected = signal<UiContributionRef | null>(props.initialTool ?? null);
   const tool = createToolNavigation();
-  const pageOpened = () => props.input?.settings?.opened?.() ?? true;
   const list = createSettingsList(
     () => quick.tools().map((item) => item.key),
-    () => pageOpened() && !selected() && quick.enabled() && !tool.recording(),
+    () => !selected() && quick.enabled() && !tool.recording(),
   );
   const open = (item: UiContributionRef) => {
     list.select(item.key);
     selected.set(item);
   };
   const toggle = (item: UiContributionRef) => {
-    list.select(item.key);
+    list.focus(item.key);
     quick.toggleTool(item);
   };
   const close = () => tool.leave(props.exitTool ?? (() => selected.set(null)));
@@ -517,7 +508,6 @@ export function QuickToolsSettings(props: {
               tool={item()}
               recording={tool.recording}
               attach={tool.attach}
-              opened={pageOpened}
             />
           )}
         </Each>

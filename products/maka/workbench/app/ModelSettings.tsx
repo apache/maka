@@ -421,7 +421,6 @@ export function ModelSettings(props: {
           if (navigation() === registration) navigation.set(null);
         };
       },
-      opened: props.input.opened,
     },
   });
   const title = () =>

@@ -1,0 +1,178 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use std::path::Path;
+
+use nsh_core::{
+    Size,
+    element::Instance,
+    platform::{Environment, Idiom, Os},
+    prelude::px,
+};
+
+#[nsh_core::element::class]
+struct QuickSettingsHost;
+
+#[nsh_core::element::class]
+impl QuickSettingsHost {
+    #[getter]
+    pub fn system_locale(&self) -> String {
+        "en".into()
+    }
+
+    #[getter]
+    pub fn root_id(&self) -> String {
+        "local".into()
+    }
+
+    pub fn refresh_directory(&self) {}
+
+    pub fn notify_network_change(&self) {}
+
+    pub fn list_roots(&self) -> Vec<maka_workbench::bindings::RootInfo> {
+        vec![]
+    }
+
+    pub fn dictation_storage_prefix(&self) -> String {
+        "test:".into()
+    }
+}
+
+fn quick_settings_app() -> nsh_testing::Headless {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut registry = maka_workbench::bindings::ui_registry();
+    registry.value("host", || Instance::new(QuickSettingsHost));
+    let sets = vec![nsh_base::registry(), registry];
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry: manifest_dir
+            .join("tests/fixtures/quick-settings.tsx")
+            .canonicalize()
+            .unwrap(),
+        minify: false,
+        split: false,
+        ui_sets: sets
+            .iter()
+            .flat_map(nsh_core::element::Registry::sets)
+            .map(Into::into)
+            .collect(),
+        asset_root_from: Some(manifest_dir.join("../../..")),
+        ..Default::default()
+    })
+    .unwrap();
+    nsh_testing::Headless::start(nsh_engine::EngineConfig {
+        viewport: Size::new(px(720.0), px(720.0)),
+        environment: Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        ui_sets: sets,
+        ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
+    })
+    .unwrap()
+}
+
+#[test]
+fn clicking_tool_switch_keeps_arrow_and_enter_navigation_working() {
+    let mut app = quick_settings_app();
+    app.wait_for("text:Alpha").unwrap();
+    app.wait_for("text:disabled:").unwrap();
+
+    app.press("role:switch[Beta]").unwrap();
+    app.wait_for("text:disabled:Beta").unwrap();
+
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:Gamma One").unwrap();
+
+    app.press_key("escape").unwrap();
+    app.wait_for("text:Alpha").unwrap();
+    app.press_key("up").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:Beta One").unwrap();
+}
+
+#[test]
+fn clicking_record_and_clear_shortcut_keeps_command_arrow_and_enter_navigation() {
+    let mut app = quick_settings_app();
+    app.wait_for("text:Alpha").unwrap();
+
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:Beta One").unwrap();
+
+    app.press("role:button[Record shortcut] >> nth=0").unwrap();
+    app.press_key("mod+shift+k").unwrap();
+    app.wait_for("role:button[Remove shortcut]").unwrap();
+    app.press("role:button[Remove shortcut]").unwrap();
+
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.press_key("b").unwrap();
+    app.press_key("2").unwrap();
+    app.wait_for("text:b2").unwrap();
+}
+
+#[test]
+fn sub_plugin_page_keeps_arrows_and_enter_without_command_settings_hijack() {
+    let mut app = quick_settings_app();
+    app.wait_for("text:Alpha").unwrap();
+
+    app.press_key("enter").unwrap();
+    app.wait_for("text:Alpha One").unwrap();
+    app.wait_for("text:Alpha plugin preferences").unwrap();
+
+    app.press("role:button[Focus Alpha plugin]").unwrap();
+    app.wait_for("text:plugin:First::focused").unwrap();
+
+    app.press_key("down").unwrap();
+    app.wait_for("text:plugin:Second::focused").unwrap();
+
+    app.press_key("enter").unwrap();
+    app.wait_for("text:plugin:Second:Second:focused").unwrap();
+
+    app.press_key("up").unwrap();
+    app.wait_for("text:plugin:First:Second:focused").unwrap();
+
+    app.press("role:button[Record shortcut] >> nth=0").unwrap();
+    app.wait_for("text:plugin:First:Second:idle").unwrap();
+    app.press_key("escape").unwrap();
+
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.press_key("a").unwrap();
+    app.press_key("2").unwrap();
+    app.wait_for("text:a2").unwrap();
+}
+
+#[test]
+fn empty_to_populated_tool_list_claims_focus_for_arrow_navigation() {
+    let mut app = quick_settings_app();
+    app.wait_for("text:Alpha").unwrap();
+
+    app.press_key("f7").unwrap();
+    app.wait_for("text:No quick tools to set up.").unwrap();
+
+    app.press_key("f7").unwrap();
+    app.wait_for("text:Alpha").unwrap();
+
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:Beta One").unwrap();
+}
