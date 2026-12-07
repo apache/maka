@@ -631,6 +631,20 @@ impl Client {
         }
     }
 
+    pub async fn authorized_methods(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        if self.phase != Phase::Ready || self.peer.is_some() {
+            return Err("Host authorized methods require a ready local owner session".into());
+        }
+        match self
+            .target
+            .owner_control(self.connected.epoch, Request::AuthorizedMethods)
+            .await?
+        {
+            Response::AuthorizedMethods(result) => result,
+            _ => Err("Host authorized methods response mismatch".into()),
+        }
+    }
+
     /// Persist trusted configuration and apply it to this same Host incarnation.
     /// A lost response must be retried with the same source and desired value.
     /// Explicitly narrowed or rebound endpoints must clear their product method ownership.

@@ -369,6 +369,21 @@ impl Host {
         }
     }
 
+    async fn authorized_methods(
+        &self,
+    ) -> Result<BTreeMap<String, std::collections::BTreeSet<String>>> {
+        let _gate = self.access_gate.lock().await;
+        if self.stop.is_cancelled() {
+            return Err("Host is closing".into());
+        }
+        let Configuration::PublicHost { endpoints, .. } =
+            self.configuration.lock().unwrap().clone();
+        let resolved = Endpoints::capture(&self.application.client(), &endpoints).await?;
+        endpoints
+            .keys()
+            .map(|name| Ok((name.clone(), resolved.authorized_methods(name)?)))
+            .collect()
+    }
     async fn publication(&self) -> Result<Publication> {
         let _gate = self.access_gate.lock().await;
         if self.stop.is_cancelled() {
@@ -738,6 +753,14 @@ impl Host {
                 wire::write(
                     &mut output,
                     &Response::Publication(self.publication().await),
+                )
+                .await
+            }
+            Request::AuthorizedMethods => {
+                authority.local()?;
+                wire::write(
+                    &mut output,
+                    &Response::AuthorizedMethods(self.authorized_methods().await),
                 )
                 .await
             }

@@ -22,10 +22,10 @@ use super::super::{Input, Package, baseline};
 use super::{HostError, LoadedDeployment, PreparedApplication, RootStore, Selection};
 use maka_host_runtime::application::{host::Client, transport::HostEndpoint};
 use maka_plugin_core::{
-    contract::{Contract, Interface, Transport},
+    contract::{Interface, Transport},
     plan::Plan,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// First-party product endpoints whose full service contract is managed by the
 /// product launcher. Explicit generic Host selections leave `product_methods`
@@ -137,9 +137,9 @@ fn rebase_endpoints(
     changes
 }
 
-fn refresh_methods<'a>(
+fn refresh_methods(
     selection: &mut Selection,
-    mut contract: impl FnMut(&str, &HostEndpoint) -> Result<&'a Contract, HostError>,
+    mut authorized: impl FnMut(&str, &HostEndpoint) -> Result<BTreeSet<String>, HostError>,
 ) -> Result<Vec<String>, HostError> {
     selection.validate()?;
     let Selection::PublicHost {
@@ -149,11 +149,8 @@ fn refresh_methods<'a>(
     } = selection;
     let mut changes = Vec::new();
     for (name, endpoint) in endpoints {
-        let contract = contract(name, endpoint)?;
-        let Interface::Service { methods } = &contract.interface else {
-            return Err(format!("public Host endpoint {name:?} requires a service").into());
-        };
-        if contract.transport != Transport::Remote || methods.is_empty() {
+        let methods = authorized(name, endpoint)?;
+        if methods.is_empty() {
             return Err(format!("public Host endpoint {name:?} requires a public service").into());
         }
         if !product_methods.contains(name) {
@@ -161,7 +158,7 @@ fn refresh_methods<'a>(
                 .grant
                 .methods
                 .iter()
-                .any(|method| !methods.contains_key(method))
+                .any(|method| !methods.contains(method))
             {
                 return Err(format!(
                     "explicit Host endpoint grants an unavailable method: {name:?}"
@@ -170,7 +167,6 @@ fn refresh_methods<'a>(
             }
             continue;
         }
-        let methods = methods.keys().cloned().collect();
         if endpoint.grant.methods != methods {
             endpoint.grant.methods = methods;
             changes.push(format!(
@@ -208,7 +204,13 @@ pub(super) fn refresh_from_plan(
                     endpoint.consumer, endpoint.import
                 )
             })?;
-        Ok(&import.contract)
+        let Interface::Service { methods } = &import.contract.interface else {
+            return Err(format!("public Host endpoint {name:?} requires a service").into());
+        };
+        if import.contract.transport != Transport::Remote || methods.is_empty() {
+            return Err(format!("public Host endpoint {name:?} requires a public service").into());
+        }
+        Ok(methods.keys().cloned().collect())
     })
 }
 
@@ -265,9 +267,13 @@ pub(crate) async fn prepare_live_publication(
     if product_methods.is_empty() {
         return Ok(LivePublication::Current);
     }
+    let authorized = client.authorized_methods().await?;
     let mut desired = publication.configuration.clone();
     if refresh_methods(&mut desired, |name, _| {
-        Ok(&client.catalogue().describe(name)?.contract)
+        authorized
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("unknown public Host endpoint: {name:?}").into())
     })?
     .is_empty()
     {

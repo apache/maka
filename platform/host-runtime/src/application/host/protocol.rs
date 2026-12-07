@@ -141,6 +141,8 @@ pub enum Request {
     Status,
     /// Trusted current-account owner only; remote and external UI peers cannot read it.
     Publication,
+    /// Trusted current-account owner only; returns consumer-authorized methods per endpoint.
+    AuthorizedMethods,
     Quit {
         session: Uuid,
         #[serde(default)]
@@ -216,6 +218,7 @@ pub enum Response {
     },
     Status(Status),
     Publication(Result<Publication>),
+    AuthorizedMethods(Result<BTreeMap<String, BTreeSet<String>>>),
     Configured(Result<()>),
     Retired(Result<bool>),
     Closed,
