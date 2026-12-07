@@ -1502,6 +1502,7 @@ mod tests {
         .unwrap();
         surface.windows.borrow_mut().push(Rc::new(AppWindow {
             id,
+            name: String::new(),
             hwnd,
             view,
             owner: None,
@@ -1592,6 +1593,7 @@ mod tests {
             .unwrap();
             surface.windows.borrow_mut().push(Rc::new(AppWindow {
                 id,
+                name: String::new(),
                 hwnd,
                 view: view.clone(),
                 owner: None,
@@ -1809,6 +1811,7 @@ mod tests {
         .unwrap();
         surface.windows.borrow_mut().push(Rc::new(AppWindow {
             id,
+            name: String::new(),
             hwnd,
             view: view.clone(),
             owner: None,
@@ -1864,6 +1867,7 @@ mod tests {
         .unwrap();
         surface.windows.borrow_mut().push(Rc::new(AppWindow {
             id,
+            name: String::new(),
             hwnd,
             view,
             owner: None,
@@ -2729,6 +2733,7 @@ mod tests {
         .unwrap();
         let window = Rc::new(AppWindow {
             id,
+            name: String::new(),
             hwnd,
             view,
             owner: None,
