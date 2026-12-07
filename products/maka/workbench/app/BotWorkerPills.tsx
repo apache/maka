@@ -35,6 +35,7 @@ import type { ActiveWorker } from './botTranscriptCore';
 import {
   createWorkerPillDragController,
   DEFAULT_VISIBLE_WORKER_PILLS,
+  formatWorkerPillStatus,
   parseWorkerPillTitle,
   shownWorkers,
   workerLabel,
@@ -85,6 +86,22 @@ function workerMarker(activity: ActiveWorker['activity']) {
       return { name: 'pause', color: C.warning } as const;
     default:
       return { name: 'activity', color: C.accentText } as const;
+  }
+}
+
+function workerStatusColor(activity: ActiveWorker['activity']): string {
+  switch (activity) {
+    case 'completed':
+      return C.success;
+    case 'blocked':
+    case 'failed':
+      return C.danger;
+    case 'retrying':
+    case 'awaitingAccess':
+    case 'waiting':
+      return C.warning;
+    default:
+      return C.muted;
   }
 }
 
@@ -199,12 +216,16 @@ export function BotWorkerPills(props: {
 
             const parsed = () => parseWorkerPillTitle(worker().title);
             const status = () => workerStatus(worker(), tr);
-            const label = () => parsed().shortLabel || status();
+            const shortLabel = () => parsed().shortLabel;
+            const hasTitle = () => shortLabel().length > 0 && shortLabel() !== status();
+            const compactStatus = () => formatWorkerPillStatus(status());
+            const label = () => shortLabel() || compactStatus();
             const fullTitle = () => {
               const detail = parsed().detail;
               return detail && detail !== status() ? detail : '';
             };
             const marker = () => workerMarker(worker().activity);
+            const statusColor = () => workerStatusColor(worker().activity);
             const isDragging = () => dragging()?.worker.id === worker().id;
 
             const pill = (
@@ -304,7 +325,7 @@ export function BotWorkerPills(props: {
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 5,
-                  maxWidth: 210,
+                  maxWidth: 290,
                   flexShrink: 1,
                   minWidth: 0,
                   opacity: isDragging() ? 0.38 : 1,
@@ -317,19 +338,37 @@ export function BotWorkerPills(props: {
                 <View style={{ flexShrink: 0 }}>
                   <Icon name={marker().name} size={13} color={marker().color} />
                 </View>
+                <If when={hasTitle()}>
+                  <Text
+                    style={[
+                      {
+                        ...captionTextStyle,
+                        fontWeight: fontWeights.medium,
+                        color: C.text,
+                        flexShrink: 1,
+                        minWidth: 0,
+                      },
+                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                    ]}
+                  >
+                    {shortLabel()}
+                  </Text>
+                  <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>·</Text>
+                </If>
                 <Text
                   style={[
                     {
                       ...captionTextStyle,
-                      fontWeight: fontWeights.medium,
-                      color: C.text,
-                      flexShrink: 1,
+                      color: hasTitle() ? statusColor() : C.text,
+                      fontWeight: hasTitle() ? fontWeights.regular : fontWeights.medium,
+                      flexShrink: hasTitle() ? 0 : 1,
                       minWidth: 0,
+                      maxWidth: hasTitle() ? 140 : undefined,
                     },
                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                   ]}
                 >
-                  {label()}
+                  {compactStatus()}
                 </Text>
               </View>
             );

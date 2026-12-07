@@ -24,6 +24,7 @@ import type { ActiveWorker } from './botTranscriptCore';
 
 export const DEFAULT_VISIBLE_WORKER_PILLS = 6;
 const DEFAULT_PILL_LABEL_MAX_CHARS = 24;
+export const DEFAULT_PILL_STATUS_MAX_CHARS = 22;
 const DROP_HIT_SLOP = 8;
 
 const graphemeSegmenter =
@@ -106,6 +107,15 @@ export function parseWorkerPillTitle(
     detail: normalized,
     hasPrefix: false,
   };
+}
+
+export function formatWorkerPillStatus(
+  status: string,
+  maxChars = DEFAULT_PILL_STATUS_MAX_CHARS,
+): string {
+  const normalized = status.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  return truncatePillLabel(normalized, maxChars);
 }
 
 export function workerStatus(worker: ActiveWorker, tr: typeof translate) {
