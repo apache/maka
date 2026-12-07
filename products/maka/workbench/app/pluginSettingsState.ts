@@ -40,14 +40,28 @@ import type {
 import type { SettingsOperations } from './settingsOperations';
 import { createRootUiSettings } from './rootUiSettingsState';
 import { createSettingsDiscard } from './settingsDiscard';
+import { allocateGroupBase, groupManagedInstances, type PluginEntryGroup } from './pluginGrouping';
 import type { UiContext, UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js';
 
 type Path = InstanceSettingsRead['path'];
 type Inventory = { source: DeploymentRef; instances: ManagedInstance[] };
-type Editor = { field: SettingField; value: SettingValue | null };
+type Editor = {
+  instance: ManagedInstance;
+  path: Path;
+  field: SettingField;
+  value: SettingValue | null;
+};
 type Fields = Pick<InstanceSettingsPage, 'source' | 'instance' | 'path' | 'next'> & {
   fields: SettingField[];
 };
+export type MemberFields = {
+  instance: ManagedInstance;
+  page: Fields;
+};
+export type DetailFields =
+  | { kind: 'group'; pages: MemberFields[] }
+  | { kind: 'nested'; instance: ManagedInstance; page: Fields };
+export type { PluginEntryGroup };
 export type PluginAction = {
   view: number;
   revision: number | null;
@@ -101,7 +115,7 @@ const communityCacheKey = (term: string, locale: string) => JSON.stringify([term
 export type PluginSettingsSnapshot = {
   inventory: Inventory | null;
   selected: ManagedInstance | null;
-  fields: Fields | null;
+  detailFields: DetailFields | null;
   editor: Editor | null;
   query: string;
   interfaceQuery: string;
@@ -109,6 +123,45 @@ export type PluginSettingsSnapshot = {
   tab?: PluginSettingsTab;
   communityCategory?: CommunityPluginCategory;
 };
+// Hot-reloading Settings hands off the previous bundle's snapshot by
+// (instance, packageId); normalize pre-grouping { fields, editor } once at this boundary.
+export function normalizeRestoredSnapshot(restored?: PluginSettingsSnapshot) {
+  const raw = restored as
+    | (PluginSettingsSnapshot & {
+        fields?: Fields | null;
+        editor?: Editor | { field: SettingField; value: SettingValue | null } | null;
+      })
+    | undefined;
+  const inventory = raw?.inventory ?? null;
+  const selected = raw?.selected ?? null;
+  const legacyFields = raw?.fields ?? null;
+  let detailFields: DetailFields | null = raw?.detailFields ?? null;
+  if (
+    !detailFields &&
+    selected &&
+    legacyFields &&
+    same(selected.instance, legacyFields.instance) &&
+    legacyFields.path.length > 0
+  ) {
+    detailFields = { kind: 'nested', instance: selected, page: legacyFields };
+  }
+  let editor: Editor | null = null;
+  if (raw?.editor) {
+    if ('instance' in raw.editor && raw.editor.instance) {
+      editor = raw.editor;
+    } else if (selected && (!legacyFields || same(selected.instance, legacyFields.instance))) {
+      const path =
+        detailFields?.kind === 'nested' ? detailFields.page.path : (legacyFields?.path ?? []);
+      editor = {
+        instance: selected,
+        path,
+        field: raw.editor.field,
+        value: raw.editor.value,
+      };
+    }
+  }
+  return { inventory, selected, detailFields, editor };
+}
 export function createPluginSettings(
   host: Host,
   operations: SettingsOperations,
@@ -117,10 +170,11 @@ export function createPluginSettings(
   context: UiContext,
   restored?: PluginSettingsSnapshot,
 ) {
-  const inventory = signal<Inventory | null>(restored?.inventory ?? null);
-  const selected = signal<ManagedInstance | null>(restored?.selected ?? null);
-  const fields = signal<Fields | null>(restored?.fields ?? null);
-  const editor = signal<Editor | null>(restored?.editor ?? null);
+  const normalized = normalizeRestoredSnapshot(restored);
+  const inventory = signal<Inventory | null>(normalized.inventory);
+  const selected = signal<ManagedInstance | null>(normalized.selected);
+  const detailFields = signal<DetailFields | null>(normalized.detailFields);
+  const editor = signal<Editor | null>(normalized.editor);
   const query = signal(restored?.query ?? '');
   const tab = signal<PluginSettingsTab>(restored?.tab ?? 'installed');
   const installingCommunity = signal<string | null>(null);
@@ -234,19 +288,31 @@ export function createPluginSettings(
   const enabled = signal(false);
   let alive = true,
     generation = 0;
-  // Continuation failures stop automatic reads until navigation or refresh,
+  // Continuation failures stop automatic reads per member page until navigation or refresh,
   // while the loaded fields and separately owned editor remain usable.
-  let paging: 'ready' | 'loading' | 'failed' = 'ready';
+  const paging = new Map<string, 'loading' | 'failed'>();
   const visible = () => alive && enabled() && active();
   const rootUi = createRootUiSettings(runtime, context, visible);
   rootUi.query.set(restored?.interfaceQuery ?? '');
-  const action = (): PluginAction => ({
-    view: view(),
-    revision: fields()?.source.revision ?? inventory()?.source.revision ?? null,
-    instance: selected()?.instance ?? null,
-    path: fields()?.path ?? [],
-    field: editor()?.field.key ?? null,
-  });
+  const currentRevision = () => {
+    const detail = detailFields();
+    if (detail?.kind === 'nested') return detail.page.source.revision;
+    if (detail?.kind === 'group' && detail.pages.length > 0) {
+      return detail.pages[0].page.source.revision;
+    }
+    return inventory()?.source.revision ?? null;
+  };
+  const action = (): PluginAction => {
+    const detail = detailFields();
+    const activeEditor = editor();
+    return {
+      view: view(),
+      revision: currentRevision(),
+      instance: activeEditor?.instance.instance ?? selected()?.instance ?? null,
+      path: activeEditor?.path ?? (detail?.kind === 'nested' ? detail.page.path : []),
+      field: activeEditor?.field.key ?? null,
+    };
+  };
   const current = (request: PluginAction) => visible() && same(request, action());
   const disabled = () =>
     !visible() ||
@@ -259,29 +325,88 @@ export function createPluginSettings(
     generation += 1;
     view.set(view() + 1);
     loading.set(false);
-    paging = 'ready';
+    paging.clear();
   };
-  const readFields = async (instance: ManagedInstance, source: DeploymentRef, path: Path) => {
+  const allGroups = computed<PluginEntryGroup[]>(() =>
+    groupManagedInstances(inventory()?.instances ?? []),
+  );
+  const groupFor = (
+    instance: ManagedInstance | null,
+    groups: readonly PluginEntryGroup[] = allGroups(),
+  ): PluginEntryGroup | null => {
+    if (!instance) return null;
+    const found = groups.find((group) =>
+      group.members.some((member) => same(member.instance, instance.instance)),
+    );
+    if (found) return found;
+    return {
+      id: JSON.stringify(instance.instance),
+      baseName: instance.path.join(' / '),
+      primary: instance,
+      members: [instance],
+    };
+  };
+  const selectedGroup = computed<PluginEntryGroup | null>(() => groupFor(selected()));
+  const queryFieldsPage = async (instance: ManagedInstance, source: DeploymentRef, path: Path) => {
+    const result = await host.query('management', 'readSettings', {
+      source,
+      instance: instance.instance,
+      path,
+      after: null,
+    });
+    if (
+      !same(result.source, source) ||
+      !same(result.instance, instance.instance) ||
+      !same(result.path, path)
+    ) {
+      throw new UiError('Plugin settings returned a different target.');
+    }
+    return result;
+  };
+  const readNestedFields = async (instance: ManagedInstance, source: DeploymentRef, path: Path) => {
     const reading = ++generation;
-    fields.set(null);
-    loading.set(true);
+    batch(() => {
+      detailFields.set(null);
+      loading.set(true);
+    });
     try {
-      const result = await host.query('management', 'readSettings', {
-        source,
-        instance: instance.instance,
-        path,
-        after: null,
-      });
+      const result = await queryFieldsPage(instance, source, path);
       if (!visible() || reading !== generation) return;
-      if (
-        !same(result.source, source) ||
-        !same(result.instance, instance.instance) ||
-        !same(result.path, path)
-      )
-        throw new UiError('Plugin settings returned a different target.');
       batch(() => {
         loading.set(false);
-        fields.set(result);
+        detailFields.set({ kind: 'nested', instance, page: result });
+      });
+    } catch (reason) {
+      if (visible() && reading === generation) operations.report(reason);
+    } finally {
+      if (alive && reading === generation) loading.set(false);
+    }
+  };
+  const readGroupFields = async (group: PluginEntryGroup, source: DeploymentRef) => {
+    const configurable = group.members.filter((member) => !member.structural);
+    if (configurable.length === 0) {
+      batch(() => {
+        detailFields.set(null);
+        loading.set(false);
+      });
+      return;
+    }
+    const reading = ++generation;
+    batch(() => {
+      detailFields.set(null);
+      loading.set(true);
+    });
+    try {
+      const pages = await Promise.all(
+        configurable.map(async (member) => ({
+          instance: member,
+          page: await queryFieldsPage(member, source, []),
+        })),
+      );
+      if (!visible() || reading !== generation) return;
+      batch(() => {
+        loading.set(false);
+        detailFields.set({ kind: 'group', pages });
       });
     } catch (reason) {
       if (visible() && reading === generation) operations.report(reason);
@@ -294,7 +419,7 @@ export function createPluginSettings(
     const reading = ++generation;
     batch(() => {
       inventory.set(null);
-      fields.set(null);
+      detailFields.set(null);
       loading.set(true);
     });
     try {
@@ -321,12 +446,14 @@ export function createPluginSettings(
       const retained = keep
         ? (instances.find((instance) => same(instance.instance, keep)) ?? null)
         : null;
+      const groups = groupManagedInstances(instances);
+      const retainedGroup = groupFor(retained, groups);
       batch(() => {
         inventory.set({ source: first.source, instances });
-        selected.set(retained);
+        selected.set(retainedGroup?.primary ?? retained);
         loading.set(false);
       });
-      if (retained && !retained.structural) await readFields(retained, first.source, []);
+      if (retainedGroup) await readGroupFields(retainedGroup, first.source);
     } catch (reason) {
       if (visible() && reading === generation) operations.report(reason);
     } finally {
@@ -349,7 +476,7 @@ export function createPluginSettings(
       cancelRead();
       editor.set(null);
       inventory.set(null);
-      fields.set(null);
+      detailFields.set(null);
     });
     operations.notice.set(
       message(
@@ -376,13 +503,19 @@ export function createPluginSettings(
     }
     const instance = selected();
     if (!instance) return true;
-    const page = fields();
+    const detail = detailFields();
     cancelRead();
-    if (page?.path.length && inventory()) {
-      void readFields(instance, inventory()!.source, page.path.slice(0, -1) as Path);
+    if (detail?.kind === 'nested' && detail.page.path.length && inventory()) {
+      const parentPath = detail.page.path.slice(0, -1) as Path;
+      if (parentPath.length === 0) {
+        const group = selectedGroup();
+        if (group) void readGroupFields(group, inventory()!.source);
+      } else {
+        void readNestedFields(detail.instance, inventory()!.source, parentPath);
+      }
     } else {
       selected.set(null);
-      fields.set(null);
+      detailFields.set(null);
     }
     return false;
   };
@@ -420,7 +553,7 @@ export function createPluginSettings(
       return {
         inventory: inventory(),
         selected: selected(),
-        fields: fields(),
+        detailFields: detailFields(),
         editor: editor(),
         query: query(),
         interfaceQuery: rootUi.query(),
@@ -431,7 +564,8 @@ export function createPluginSettings(
     },
     inventory,
     selected,
-    fields,
+    selectedGroup,
+    detailFields,
     editor,
     query,
     loading,
@@ -440,12 +574,16 @@ export function createPluginSettings(
     action,
     navigation: () => JSON.stringify(action()),
     title: () =>
-      editor() ? tr('Plugin setting') : selected() ? pluginTitle(selected()!) : tr('Plugins'),
+      editor()
+        ? tr('Plugin setting')
+        : selectedGroup()
+          ? pluginTitle(selectedGroup()!.primary)
+          : tr('Plugins'),
     installingCommunity,
     communityInstance(repo: string, packageId?: string | null) {
       const resolvedId = packageId || installedCommunityIds()[repo];
-      if (resolvedId) return inventory()?.instances.find((item) => item.package.id === resolvedId);
-      return undefined;
+      if (!resolvedId) return undefined;
+      return allGroups().find((group) => group.primary.package.id === resolvedId)?.primary;
     },
     installCommunity(repo: string) {
       const current = inventory();
@@ -556,15 +694,6 @@ export function createPluginSettings(
                   .filter((item) => item.path.length === 1)
                   .map((item) => item.path[0]),
               );
-              const allocateName = (preferred: string) => {
-                let candidate = preferred;
-                let suffix = 2;
-                while (taken.has(candidate)) {
-                  candidate = preferred + '-' + String(suffix++);
-                }
-                taken.add(candidate);
-                return candidate;
-              };
               const source = downloaded.value.source;
               const pkg = downloaded.value.package;
               const entries = downloaded.value.entries;
@@ -576,16 +705,23 @@ export function createPluginSettings(
               const localHosts = new Map<string | null, string>();
 
               if (hasComposition) {
+                const groupBase = allocateGroupBase(baseName, [''], taken);
                 const bindings = await resolveEntryBindings(source, pkg, 'composition');
                 edits.push({
                   kind: 'insert',
-                  name: allocateName(baseName),
+                  name: groupBase,
                   package: pkg,
                   usePackage: 'composition',
                   settings: [],
                   bindings,
                 });
               } else {
+                const suffixes: string[] = [];
+                if (hasHost) suffixes.push('');
+                for (const entryName of namedHosts) suffixes.push(`-${entryName}`);
+                const hasHosts = hasHost || namedHosts.length > 0;
+                if (hasUi) suffixes.push(hasHosts ? '-ui' : '');
+                const groupBase = allocateGroupBase(baseName, suffixes, taken);
                 const hostSpecs: {
                   entryKey: string | null;
                   instanceName: string;
@@ -594,14 +730,14 @@ export function createPluginSettings(
                 if (hasHost) {
                   hostSpecs.push({
                     entryKey: null,
-                    instanceName: allocateName(baseName),
+                    instanceName: groupBase,
                     usePackage: 'host',
                   });
                 }
                 for (const entryName of namedHosts) {
                   hostSpecs.push({
                     entryKey: entryName,
-                    instanceName: allocateName(baseName + '-' + entryName),
+                    instanceName: `${groupBase}-${entryName}`,
                     usePackage: { hostEntry: entryName },
                   });
                 }
@@ -626,7 +762,7 @@ export function createPluginSettings(
                   });
                 }
                 if (hasUi) {
-                  const uiName = allocateName(localHosts.size > 0 ? baseName + '-ui' : baseName);
+                  const uiName = localHosts.size > 0 ? `${groupBase}-ui` : groupBase;
                   const bindings = await resolveEntryBindings(
                     source,
                     pkg,
@@ -733,22 +869,27 @@ export function createPluginSettings(
         { background: true },
       );
     },
-    filtered: computed(
-      () =>
-        inventory()?.instances.filter((instance) =>
+    filteredGroups: computed(() => {
+      const needle = query().toLowerCase();
+      if (!needle) return allGroups();
+      return allGroups().filter((group) =>
+        group.members.some((instance) =>
           `${pluginTitle(instance)} ${instance.path.join('/')} ${instance.package.id}`
             .toLowerCase()
-            .includes(query().toLowerCase()),
-        ) ?? [],
-    ),
+            .includes(needle),
+        ),
+      );
+    }),
     activate() {
       if (!alive || enabled()) return;
       enabled.set(true);
       rootUi.activate();
       cancelRead();
       if (!inventory()) void load();
-      else if (selected() && !selected()!.structural && !fields() && !editor())
-        void readFields(selected()!, inventory()!.source, []);
+      else {
+        const group = selectedGroup();
+        if (group && !detailFields() && !editor()) void readGroupFields(group, inventory()!.source);
+      }
     },
     deactivate() {
       enabled.set(false);
@@ -766,7 +907,7 @@ export function createPluginSettings(
       if (visible()) void load();
       else {
         inventory.set(null);
-        fields.set(null);
+        detailFields.set(null);
       }
     },
     back,
@@ -774,7 +915,7 @@ export function createPluginSettings(
       cancelRead();
       closeEditor();
       selected.set(null);
-      fields.set(null);
+      detailFields.set(null);
     },
     cancel() {
       if (!operations.busy()) closeEditor();
@@ -791,12 +932,31 @@ export function createPluginSettings(
       operations.error.set('');
       void load();
     },
-    async loadMore(request: PluginAction) {
-      const page = fields();
-      if (!current(request) || loading() || paging !== 'ready' || page?.next == null) return;
+    async loadMore(request: PluginAction, targetInstance: InstanceId) {
+      const detail = detailFields();
+      const entry =
+        detail?.kind === 'nested'
+          ? same(detail.instance.instance, targetInstance)
+            ? { instance: detail.instance, page: detail.page }
+            : null
+          : detail?.kind === 'group'
+            ? (detail.pages.find((item) => same(item.instance.instance, targetInstance)) ?? null)
+            : null;
+      const page = entry?.page;
+      const pageKey = page ? JSON.stringify(page.instance) : null;
+      if (
+        !current(request) ||
+        loading() ||
+        !page ||
+        !pageKey ||
+        paging.has(pageKey) ||
+        page.next == null
+      ) {
+        return;
+      }
       const reading = generation;
       const after = page.next;
-      paging = 'loading';
+      paging.set(pageKey, 'loading');
       try {
         const next = await host.query('management', 'readSettings', {
           source: page.source,
@@ -814,11 +974,22 @@ export function createPluginSettings(
             'Plugin settings changed their source while reading. Refresh to continue.',
           );
         if (next.next === after) throw new UiError('Plugin settings paging did not advance.');
-        paging = 'ready';
-        fields.set({ ...next, fields: [...page.fields, ...next.fields] });
+        paging.delete(pageKey);
+        const merged = { ...next, fields: [...page.fields, ...next.fields] };
+        const latest = detailFields();
+        if (latest?.kind === 'nested' && same(latest.instance.instance, page.instance)) {
+          detailFields.set({ kind: 'nested', instance: latest.instance, page: merged });
+        } else if (latest?.kind === 'group') {
+          detailFields.set({
+            kind: 'group',
+            pages: latest.pages.map((item) =>
+              same(item.instance.instance, page.instance) ? { ...item, page: merged } : item,
+            ),
+          });
+        }
       } catch (reason) {
         if (visible() && reading === generation) {
-          paging = 'failed';
+          paging.set(pageKey, 'failed');
           operations.report(reason);
         }
       }
@@ -827,37 +998,71 @@ export function createPluginSettings(
       if (!current(request) || disabled() || selected()) return;
       const target = inventory()!.instances.find((item) => same(item.instance, instance));
       if (!target) return;
+      const group = groupFor(target)!;
       cancelRead();
-      selected.set(target);
-      fields.set(null);
-      if (!target.structural) void readFields(target, inventory()!.source, []);
+      selected.set(group.primary);
+      detailFields.set(null);
+      void readGroupFields(group, inventory()!.source);
     },
-    group({ request, key }: { request: PluginAction; key: string }) {
-      const field = fields()?.fields.find((field) => field.key === key);
+    group({
+      request,
+      key,
+      instance,
+    }: {
+      request: PluginAction;
+      key: string;
+      instance: InstanceId;
+    }) {
+      const detail = detailFields();
+      const entry =
+        detail?.kind === 'nested'
+          ? same(detail.instance.instance, instance)
+            ? { instance: detail.instance, page: detail.page }
+            : null
+          : detail?.kind === 'group'
+            ? (detail.pages.find((item) => same(item.instance.instance, instance)) ?? null)
+            : null;
+      const field = entry?.page.fields.find((item) => item.key === key);
       if (
         !current(request) ||
         disabled() ||
         editor() ||
+        !entry ||
         !field?.editable ||
         !['object', 'array'].includes(field.kind)
       )
         return;
       cancelRead();
-      void readFields(selected()!, inventory()!.source, [...request.path, key] as Path);
+      void readNestedFields(entry.instance, inventory()!.source, [...entry.page.path, key] as Path);
     },
-    edit({ request, key }: { request: PluginAction; key: string }) {
-      const field = fields()?.fields.find((field) => field.key === key);
+    edit({ request, key, instance }: { request: PluginAction; key: string; instance: InstanceId }) {
+      const detail = detailFields();
+      const entry =
+        detail?.kind === 'nested'
+          ? same(detail.instance.instance, instance)
+            ? { instance: detail.instance, page: detail.page }
+            : null
+          : detail?.kind === 'group'
+            ? (detail.pages.find((item) => same(item.instance.instance, instance)) ?? null)
+            : null;
+      const field = entry?.page.fields.find((item) => item.key === key);
       if (
         !current(request) ||
         disabled() ||
         editor() ||
+        !entry ||
         !field?.editable ||
         ['object', 'array', 'unsupported'].includes(field.kind)
       )
         return;
       batch(() => {
         view.set(view() + 1);
-        editor.set({ field, value: initialValue(field) });
+        editor.set({
+          instance: entry.instance,
+          path: entry.page.path,
+          field,
+          value: initialValue(field),
+        });
       });
     },
     change({ request, value }: { request: PluginAction; value: SettingValue | null }) {
@@ -879,80 +1084,30 @@ export function createPluginSettings(
         await settle(
           await operations.mutate('management', 'configure', {
             expectedRevision: request.revision,
-            instance: request.instance,
-            changes: [{ path: [...request.path, form.field.key], value }],
+            instance: form.instance.instance,
+            changes: [{ path: [...form.path, form.field.key], value }],
           }),
         );
       });
     },
     toggle({ request, enabled: next }: { request: PluginAction; enabled: boolean }) {
-      const instance = selected();
-      if (
-        !current(request) ||
-        disabled() ||
-        editor() ||
-        !instance ||
-        request.revision === null ||
-        (next && instance.parentDisabled) ||
-        next === !instance.disabled
-      )
+      const group = selectedGroup();
+      if (!current(request) || disabled() || editor() || !group || request.revision === null) {
         return;
+      }
+      const targets = next
+        ? group.members.filter((member) => member.disabled && !member.parentDisabled)
+        : group.members.filter((member) => !member.disabled);
+      if (targets.length === 0) return;
+      const [primary, ...rest] = targets;
       return operations.run(async () => {
         if (!current(request)) return;
-        const all = inventory()?.instances ?? [];
-        let related: InstanceId[] | undefined;
-        if (instance.path.length === 1) {
-          const name = instance.path[0];
-          const isUi = instance.usePackage === 'ui';
-          if (name.startsWith('community-')) {
-            const siblings = all.filter(
-              (item) =>
-                item.path.length === 1 &&
-                item.path[0].startsWith('community-') &&
-                item.package.id === instance.package.id &&
-                !same(item.instance, instance.instance),
-            );
-            const linked = !next
-              ? isUi
-                ? []
-                : siblings.filter((item) => !item.disabled).map((item) => item.instance)
-              : isUi
-                ? siblings
-                    .filter((item) => item.disabled && item.usePackage !== 'ui')
-                    .map((item) => item.instance)
-                : siblings.filter((item) => item.disabled).map((item) => item.instance);
-            if (linked.length > 0) related = linked;
-          } else {
-            const pair = !next
-              ? !isUi
-                ? all.find(
-                    (item) =>
-                      item.path.length === 1 &&
-                      item.path[0] === name + '-ui' &&
-                      item.usePackage === 'ui' &&
-                      item.package.id === instance.package.id &&
-                      !item.disabled,
-                  )
-                : undefined
-              : isUi && name.endsWith('-ui')
-                ? all.find(
-                    (item) =>
-                      item.path.length === 1 &&
-                      item.path[0] === name.slice(0, -3) &&
-                      item.usePackage !== 'ui' &&
-                      item.package.id === instance.package.id &&
-                      item.disabled,
-                  )
-                : undefined;
-            if (pair) related = [pair.instance];
-          }
-        }
         await settle(
           await operations.mutate('management', 'setEnabled', {
             expectedRevision: request.revision,
-            instance: instance.instance,
+            instance: primary.instance,
             enabled: next,
-            ...(related ? { related } : {}),
+            ...(rest.length > 0 ? { related: rest.map((member) => member.instance) } : {}),
           }),
         );
       });
