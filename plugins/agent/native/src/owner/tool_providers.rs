@@ -94,17 +94,8 @@ impl Registry {
     }
 }
 
-fn require_compatible_floor(
-    floor: &maka_sandbox::Sandbox,
-    read_only: bool,
-) -> Result<(), &'static str> {
-    let compatible = match floor {
-        maka_sandbox::Sandbox::Disabled => true,
-        maka_sandbox::Sandbox::Managed { .. } if read_only => true,
-        maka_sandbox::Sandbox::Managed { .. } => crate::mcp::floor_allows_mcp(floor),
-        maka_sandbox::Sandbox::External { .. } => false,
-    };
-    if compatible {
+fn require_compatible_floor(floor: &maka_sandbox::Sandbox) -> Result<(), &'static str> {
+    if crate::mcp::floor_allows_mcp(floor) {
         Ok(())
     } else {
         Err(
@@ -174,10 +165,8 @@ impl ToolPreparer for RunProviderTool {
                 .map_err(|error| ToolRejection::PreparationFailed {
                     message: error.to_string(),
                 })?;
-            require_compatible_floor(&floor, binding.read_only).map_err(|message| {
-                ToolRejection::PolicyDenied {
-                    message: message.into(),
-                }
+            require_compatible_floor(&floor).map_err(|message| ToolRejection::PolicyDenied {
+                message: message.into(),
             })?;
             let input = binding.input_projection.decode(input)?;
             let live = access.live_configuration().await.map_err(|error| {
@@ -196,7 +185,7 @@ impl ToolPreparer for RunProviderTool {
                 Box::pin(async move {
                     access.target_for_context(&context).await?;
                     let floor = access.sandbox_floor(&context.call.origin).await?;
-                    require_compatible_floor(&floor, read_only)
+                    require_compatible_floor(&floor)
                         .map_err(|message| ToolError::Failed(message.into()))?;
                     let live = access.live_configuration().await?;
                     if !tool_permitted(&live, &name, read_only) {
@@ -637,7 +626,9 @@ mod tests {
         Package::new(files).unwrap()
     }
 
-    struct HealthyProvider;
+    struct HealthyProvider {
+        parallel_barrier: Arc<tokio::sync::Barrier>,
+    }
     impl Handler for HealthyProvider {
         fn call(
             &self,
@@ -645,6 +636,7 @@ mod tests {
             input: Value,
             context: maka_host_runtime::application::Context,
         ) -> futures_util::future::BoxFuture<'static, HandlerResult> {
+            let barrier = self.parallel_barrier.clone();
             Box::pin(async move {
                 match method.as_str() {
                     "listTools" => Ok(HandlerValue::Json(
@@ -712,6 +704,28 @@ mod tests {
                     )),
                     "callTool" => {
                         let req: CallToolInput = serde_json::from_value(input).unwrap();
+                        if req
+                            .arguments
+                            .get("parallelBarrier")
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                        {
+                            barrier.wait().await;
+                            if req.arguments.get("waitForCancel").and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                context.scope().cancellation.cancelled().await;
+                                return Err(HandlerError::from("cancelled"));
+                            }
+                            return Ok(HandlerValue::Json(
+                                serde_json::to_value(CallToolOutput {
+                                    content: json!({ "parallelOk": req.arguments["id"] }),
+                                    is_error: false,
+                                    images: Vec::new(),
+                                })
+                                .unwrap(),
+                            ));
+                        }
                         if req.arguments.get("fail").and_then(Value::as_bool) == Some(true) {
                             return Ok(HandlerValue::Json(
                                 serde_json::to_value(CallToolOutput {
@@ -725,10 +739,16 @@ mod tests {
                         if req.arguments.get("withImage").and_then(Value::as_bool) == Some(true) {
                             // Valid 1x1 transparent PNG.
                             const ONE_BY_ONE_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+                            // Canonical base64 for "not a png" (valid base64, invalid PNG bytes).
+                            const NON_IMAGE_BYTES_B64: &str = "bm90IGEgcG5n";
                             let data = if req.arguments.get("corruptImage").and_then(Value::as_bool)
                                 == Some(true)
                             {
                                 "not-valid-base64!!!".into()
+                            } else if req.arguments.get("nonImageBytes").and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                NON_IMAGE_BYTES_B64.into()
                             } else {
                                 ONE_BY_ONE_PNG_B64.into()
                             };
@@ -803,14 +823,11 @@ mod tests {
 
     #[test]
     fn floor_policy_blocks_isolated_runs_and_unknown_receipts_preserve_outcome_unknown() {
-        assert!(require_compatible_floor(&Sandbox::Disabled, false).is_ok());
+        assert!(require_compatible_floor(&Sandbox::Disabled).is_ok());
         assert!(
-            require_compatible_floor(
-                &Sandbox::External {
-                    network: maka_sandbox::Network::Denied,
-                },
-                false,
-            )
+            require_compatible_floor(&Sandbox::External {
+                network: maka_sandbox::Network::Denied,
+            })
             .is_err()
         );
         let sample_ref = maka_plugin_core::operation::RecoveryRef {
@@ -943,7 +960,10 @@ mod tests {
                                 "tools".into(),
                                 Published {
                                     contract: contract(),
-                                    value: Arc::new(HealthyProvider) as Arc<dyn Handler>,
+                                    value: Arc::new(HealthyProvider {
+                                        parallel_barrier: Arc::new(tokio::sync::Barrier::new(2)),
+                                    })
+                                        as Arc<dyn Handler>,
                                 },
                             )])),
                             owner: Arc::new(()),
@@ -1253,7 +1273,7 @@ mod tests {
         );
         // Code Mode live & replay delivery unwraps content directly (never {content, isError}).
         assert_eq!(
-            super::super::driver_cells::operation_output(*ok_reply)
+            super::super::driver_cells::operation_output(*ok_reply, Some(&ok_out.projection))
                 .unwrap()
                 .into_code_value()
                 .unwrap(),
@@ -1298,7 +1318,7 @@ mod tests {
         );
         // Code Mode live & replay delivery rejects into catch when provider sets isError: true.
         assert!(matches!(
-            super::super::driver_cells::operation_output(*err_reply),
+            super::super::driver_cells::operation_output(*err_reply, Some(&err_out.projection)),
             Err(ToolError::Failed(msg)) if msg == "artifact rejected"
         ));
 
@@ -1357,22 +1377,25 @@ mod tests {
         let ToolOutput::Operation(img_reply) = img_out.output else {
             panic!("expected Operation output");
         };
-        let ToolOutput::Mcp(code_mcp) =
-            super::super::driver_cells::operation_output(*img_reply).unwrap()
-        else {
-            panic!("expected MCP ContentBlock output for Code Mode image delivery");
-        };
-        assert_eq!(code_mcp.content.len(), 2);
-        assert!(matches!(
-            &code_mcp.content[0],
-            ContentBlock::Text { text } if text == "rendered preview"
-        ));
-        assert!(matches!(
-            &code_mcp.content[1],
-            ContentBlock::Image { mime_type, .. } if mime_type == "image/png"
-        ));
+        let code_img =
+            super::super::driver_cells::operation_output(*img_reply, Some(&img_out.projection))
+                .unwrap()
+                .into_code_value()
+                .unwrap();
+        assert_eq!(
+            code_img["content"][0],
+            json!({ "type": "text", "text": "rendered preview" })
+        );
+        assert_eq!(code_img["content"][1]["kind"], json!("image"));
+        assert_eq!(code_img["content"][1]["mimeType"], json!("image/png"));
+        assert_eq!(code_img["content"][1]["detail"], json!("high"));
+        assert_eq!(code_img["content"][1]["ref"]["kind"], json!("session_file"));
+        assert!(
+            code_img["content"][1].get("data").is_none(),
+            "Code Mode must deliver lightweight artifact ref instead of raw base64"
+        );
 
-        // Corrupt base64 image degrades cleanly to DurableToolProjection::Failure.
+        // Corrupt base64 degrades to Failure and rejects in Code Mode instead of poisoning the Cell.
         let bad_img_op = Uuid::new_v4();
         let bad_img_req = services
             .request(
@@ -1400,6 +1423,126 @@ mod tests {
         .unwrap();
         assert_eq!(bad_img_out.projection, DurableToolProjection::Failure);
         assert!(bad_img_out.artifacts.is_empty());
+        let ToolOutput::Operation(bad_img_reply) = bad_img_out.output else {
+            panic!("expected Operation output");
+        };
+        assert!(matches!(
+            super::super::driver_cells::operation_output(
+                *bad_img_reply,
+                Some(&bad_img_out.projection),
+            ),
+            Err(ToolError::Failed(_))
+        ));
+
+        // Canonical base64 wrapping non-image bytes must fail magic-byte validation too.
+        let fake_img_op = Uuid::new_v4();
+        let fake_img_req = services
+            .request(
+                maka_capabilities::call::Identity::Agent {
+                    execution: execution.clone(),
+                    operation_id: Some("op-5".into()),
+                },
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let fake_img_out = dispatch_call(
+            fake_img_req,
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true, "nonImageBytes": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            fake_img_op,
+        )
+        .await
+        .unwrap()
+        .into_durable("call-5", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert_eq!(fake_img_out.projection, DurableToolProjection::Failure);
+        assert!(fake_img_out.artifacts.is_empty());
+        let ToolOutput::Operation(fake_img_reply) = fake_img_out.output else {
+            panic!("expected Operation output");
+        };
+        assert!(matches!(
+            super::super::driver_cells::operation_output(
+                *fake_img_reply,
+                Some(&fake_img_out.projection),
+            ),
+            Err(ToolError::Failed(_))
+        ));
+
+        // Two concurrent calls to parallel ArtifactPreview overlap via a 2-party barrier,
+        // and cancelling only one terminates it without disturbing its sibling.
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        let req_a = services
+            .request(
+                maka_capabilities::call::Identity::Agent {
+                    execution: execution.clone(),
+                    operation_id: Some("par-a".into()),
+                },
+                cancel_a.clone(),
+            )
+            .unwrap();
+        let req_b = services
+            .request(
+                maka_capabilities::call::Identity::Agent {
+                    execution: execution.clone(),
+                    operation_id: Some("par-b".into()),
+                },
+                cancel_b.clone(),
+            )
+            .unwrap();
+        let idx = registry.bindings[1].provider_index;
+        let fut_a = tokio::spawn(dispatch_call(
+            req_a,
+            idx,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "parallelBarrier": true, "waitForCancel": true, "id": "a" }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            Uuid::new_v4(),
+        ));
+        let fut_b = tokio::spawn(dispatch_call(
+            req_b,
+            idx,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "parallelBarrier": true, "waitForCancel": false, "id": "b" }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            Uuid::new_v4(),
+        ));
+
+        let res_b = tokio::time::timeout(Duration::from_secs(5), fut_b)
+            .await
+            .expect("parallel sibling B must complete while A is still in-flight")
+            .unwrap()
+            .unwrap()
+            .into_durable("par-b", std::time::SystemTime::now(), &execution)
+            .unwrap();
+        assert!(!res_b.is_error);
+        assert_eq!(
+            res_b.projection,
+            DurableToolProjection::Json {
+                value: json!({ "parallelOk": "b" }),
+            }
+        );
+
+        cancel_a.cancel();
+        let res_a = tokio::time::timeout(Duration::from_secs(5), fut_a)
+            .await
+            .expect("cancelled call A must terminate")
+            .unwrap()
+            .unwrap()
+            .into_durable("par-a", std::time::SystemTime::now(), &execution)
+            .unwrap();
+        assert!(res_a.is_error);
     }
 
     #[test]
@@ -1424,14 +1567,10 @@ mod tests {
             network: maka_sandbox::Network::Denied,
         };
 
-        assert!(require_compatible_floor(&Sandbox::Disabled, false).is_ok());
-        assert!(require_compatible_floor(&Sandbox::Disabled, true).is_ok());
-        assert!(require_compatible_floor(&rw_managed, false).is_ok());
-        assert!(require_compatible_floor(&rw_managed, true).is_ok());
-        assert!(require_compatible_floor(&ro_managed, false).is_err());
-        assert!(require_compatible_floor(&ro_managed, true).is_ok());
-        assert!(require_compatible_floor(&external, false).is_err());
-        assert!(require_compatible_floor(&external, true).is_err());
+        assert!(require_compatible_floor(&Sandbox::Disabled).is_ok());
+        assert!(require_compatible_floor(&rw_managed).is_ok());
+        assert!(require_compatible_floor(&ro_managed).is_err());
+        assert!(require_compatible_floor(&external).is_err());
 
         assert!(!tool_access_permitted(
             WorkspaceAccess::ReadOnly,

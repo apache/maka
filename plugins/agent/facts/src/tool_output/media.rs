@@ -316,6 +316,15 @@ pub(super) fn normalize_mime(mime: &str) -> Option<String> {
 
 /// The T2 identity and part position make exact retries stable without a new
 /// media authority. Bytes and descriptor are submitted in the same EventWrite.
+fn bytes_match_image_mime(bytes: &[u8], mime: &str) -> bool {
+    if mime == "image/avif" {
+        return bytes.len() >= 12
+            && &bytes[4..8] == b"ftyp"
+            && matches!(&bytes[8..12], b"avif" | b"avis" | b"mif1" | b"msf1");
+    }
+    crate::attachment::sniff_mime(bytes) == Some(mime)
+}
+
 pub(super) fn image_artifact(
     bytes: Vec<u8>,
     mime: &str,
@@ -325,6 +334,9 @@ pub(super) fn image_artifact(
     execution: &ExecutionIdentity,
 ) -> Result<(ImageOutput, ProjectionArtifactWrite), &'static str> {
     let mime_type = normalize_mime(mime).ok_or("unsafe tool image MIME")?;
+    if !bytes_match_image_mime(&bytes, &mime_type) {
+        return Err("tool image bytes do not match declared MIME");
+    }
     let (reference, artifact) = media_artifact(bytes, &mime_type, event_id, part, time, execution)?;
     Ok((
         ImageOutput {

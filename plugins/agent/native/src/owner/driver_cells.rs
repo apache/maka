@@ -923,6 +923,7 @@ impl RunCells {
         if let Some(rejected) = &child.rejected {
             return Err(ToolError::Failed(rejected.diagnostic.clone()));
         }
+        let mut recorded_projection = None;
         if let Some(result) = child
             .provider_result
             .as_ref()
@@ -954,6 +955,9 @@ impl RunCells {
             if child.reply.is_none() {
                 return Err(persistence("Cell Host result lost original receipt"));
             }
+            if let StoredCellReturn::Operation(body) = returned.body {
+                recorded_projection = Some(body.projection);
+            }
         }
         if let Some(reply) = &child.reply {
             let reply = self
@@ -961,7 +965,11 @@ impl RunCells {
                 .operation_reply(&self.access.execution().session_id, cell, reply.clone())
                 .await
                 .map_err(persistence)?;
-            return operation_output(reply);
+            let projection = recorded_projection
+                .map(|stored| stored.resolve(&reply))
+                .transpose()
+                .map_err(persistence)?;
+            return operation_output(reply, projection.as_ref());
         }
         Err(ToolError::OutcomeUnknown(
             "Original Cell child has no recorded outcome; it will not be resent".into(),
@@ -2098,6 +2106,7 @@ impl NativeCellPort {
         let PreparedChildReturn {
             blob,
             value,
+            projection,
             is_error,
             observed,
             material,
@@ -2169,7 +2178,7 @@ impl NativeCellPort {
             return Err(error);
         }
         match value {
-            ToolOutput::Operation(reply) => operation_output(*reply),
+            ToolOutput::Operation(reply) => operation_output(*reply, Some(&projection)),
             value => output(value, is_error),
         }
     }
@@ -2177,6 +2186,7 @@ impl NativeCellPort {
 pub(super) struct PreparedChildReturn {
     pub(super) blob: ContentBlob,
     value: ToolOutput,
+    projection: maka_agent_facts::tool_output::DurableToolProjection,
     pub(super) is_error: bool,
     pub(super) observed: Option<maka_agent_facts::operation::RecordedOperationReply>,
     pub(super) material: Option<ContentBlob>,
@@ -2212,6 +2222,7 @@ pub(super) fn prepare_child_return(
         })
         .collect();
     let is_error = normalized.is_error;
+    let projection = normalized.projection;
     let (blob, value, observed, material) = match normalized.output {
         ToolOutput::Operation(reply) => {
             let (recorded, material) =
@@ -2221,7 +2232,7 @@ pub(super) fn prepare_child_return(
                 artifacts,
                 body: StoredOperationReturn {
                     operation: recorded.clone(),
-                    projection: OperationProjection::record(&reply, normalized.projection)
+                    projection: OperationProjection::record(&reply, projection.clone())
                         .map_err(persistence)?,
                     is_error,
                     loaded_tools: Default::default(),
@@ -2236,7 +2247,7 @@ pub(super) fn prepare_child_return(
                 artifacts,
                 body: CellReturnedResult {
                     output,
-                    projection: Some(normalized.projection),
+                    projection: Some(projection.clone()),
                     is_error,
                 },
             };
@@ -2247,6 +2258,7 @@ pub(super) fn prepare_child_return(
     Ok(PreparedChildReturn {
         blob,
         value,
+        projection,
         is_error,
         observed,
         material,
@@ -2356,7 +2368,11 @@ fn output(output: ToolOutput, is_error: bool) -> Result<ToolOutput, ToolError> {
     }
     Ok(output)
 }
-pub(super) fn operation_output(reply: OperationReply) -> Result<ToolOutput, ToolError> {
+pub(super) fn operation_output(
+    reply: OperationReply,
+    projection: Option<&maka_agent_facts::tool_output::DurableToolProjection>,
+) -> Result<ToolOutput, ToolError> {
+    use maka_agent_facts::tool_output::{DurableToolProjection, ProjectionPart};
     use maka_plugin_core::operation::{OperationOutcome, OperationResult};
     if !matches!(
         &reply.receipt,
@@ -2406,29 +2422,48 @@ pub(super) fn operation_output(reply: OperationReply) -> Result<ToolOutput, Tool
                         .unwrap_or_else(|| out.content.to_string());
                     Err(ToolError::Failed(message))
                 } else if !out.images.is_empty() {
-                    let mut blocks = Vec::with_capacity(out.images.len() + 1);
-                    let structured_content = match out.content {
-                        Value::Null => None,
-                        Value::String(text) => {
-                            if !text.is_empty() {
-                                blocks.push(maka_agent_facts::capability::ContentBlock::Text {
-                                    text,
-                                });
+                    match projection {
+                        Some(DurableToolProjection::Content { parts }) => {
+                            let mut blocks = Vec::with_capacity(out.images.len() + 1);
+                            let structured_content = match out.content {
+                                Value::Null => None,
+                                Value::String(text) => {
+                                    if !text.is_empty() {
+                                        blocks.push(serde_json::json!({
+                                            "type": "text",
+                                            "text": text,
+                                        }));
+                                    }
+                                    None
+                                }
+                                other => Some(other),
+                            };
+                            let mut projected_images = 0usize;
+                            for part in parts {
+                                if let ProjectionPart::Artifact { image } = part {
+                                    blocks.push(image.to_json());
+                                    projected_images += 1;
+                                }
                             }
-                            None
+                            if projected_images != out.images.len() {
+                                return Err(ToolError::Failed(
+                                    "plugin tool returned invalid image output".into(),
+                                ));
+                            }
+                            let mut response = serde_json::Map::new();
+                            response.insert("content".into(), Value::Array(blocks));
+                            if let Some(structured) = structured_content {
+                                response.insert("structuredContent".into(), structured);
+                            }
+                            Ok(ToolOutput::Json(Value::Object(response)))
                         }
-                        other => Some(other),
-                    };
-                    for image in out.images {
-                        blocks.push(maka_agent_facts::capability::ContentBlock::Image {
-                            data: image.data,
-                            mime_type: image.mime_type,
-                        });
+                        Some(DurableToolProjection::Failure) => Err(ToolError::Failed(
+                            "plugin tool returned invalid image output".into(),
+                        )),
+                        _ => Err(ToolError::OutcomeUnknown(
+                            "plugin tool image projection is unavailable".into(),
+                        )),
                     }
-                    Ok(ToolOutput::Mcp(maka_agent_facts::capability::CallResult {
-                        content: blocks,
-                        structured_content,
-                    }))
                 } else {
                     Ok(ToolOutput::Json(out.content))
                 }
