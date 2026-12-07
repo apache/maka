@@ -1153,6 +1153,7 @@ impl Host {
                                 let application = self.application.client();
                                 let endpoints = tokio::select! {
                                     biased;
+                                    () = self.stop.cancelled() => return Err("Host is closing".into()),
                                     () = session.transport.wait_for_close() => return Err("Host session is closing".into()),
                                     endpoints = Endpoints::start(&application, selections) => endpoints?,
                                 };

@@ -846,6 +846,9 @@ impl NativeDriver {
     pub(super) async fn join_original_workers(&self) -> Result<(), RunError> {
         self.workers.close();
         self.workers.wait().await;
+        if let Some(cells) = self.run_cells() {
+            cells.join_original_workers().await;
+        }
         match &self.backend {
             NativeBackend::Model { model, .. } => model.original_worker_join().await?,
             NativeBackend::Executor(executor) => {
@@ -868,6 +871,9 @@ impl NativeDriver {
             signals.push(Box::pin(async move {
                 workers.wait().await;
             }));
+            if let Some(cells) = self.run_cells() {
+                signals.extend(cells.original_cleanup_signals());
+            }
             match &self.backend {
                 NativeBackend::Model { model, .. } => {
                     signals.extend(model.original_cleanup_signals());
@@ -924,7 +930,7 @@ impl NativeDriver {
                 executor.workers.close();
                 let executor = executor.original_cleanup_confirmed().await?;
                 let cells = match self.run_cells() {
-                    Some(cells) if cells.coordinator.is_idle() => {
+                    Some(cells) if cells.coordinator.is_idle() && !cells.has_original_workers() => {
                         cells.original_cleanup_confirmed().await?
                     }
                     Some(_) => false,

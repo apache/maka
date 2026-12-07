@@ -307,6 +307,7 @@ pub(crate) struct Owner {
     lsp_pool: maka_fs_tools::symbols::LspPool,
     github: github::GitHubHub,
     producer_gate: Arc<Mutex<()>>,
+    unrecoverable_close: std::sync::atomic::AtomicBool,
     stop: CancellationToken,
 }
 impl Owner {
@@ -792,6 +793,7 @@ impl Owner {
             lsp_pool: maka_fs_tools::symbols::LspPool::new(),
             github: github::GitHubHub::default(),
             producer_gate: Arc::default(),
+            unrecoverable_close: std::sync::atomic::AtomicBool::new(false),
             stop,
         });
         if let Err(error) = owner.durable.ensure_diagnostics(owner.run_owner()).await {
@@ -1707,20 +1709,67 @@ impl Owner {
                     "Agent configuration store cleanup failed");
             }
             owner.try_confirm_retained_scopes().await;
+            let component_result = projects
+                .and(mcp)
+                .and(scheduler)
+                .and(todo)
+                .and(bot)
+                .and(goals)
+                .and(executors)
+                .and(auxiliary.map_err(|error| error.to_string()))
+                .and(configuration.map_err(|_| "agent_configuration_cleanup_unconfirmed".into()));
             let runs = owner.runs.lock().await;
-            if !runs.retained_cleanup.is_empty() || !runs.preparing.is_empty() {
+            let preparing_pending = !runs.preparing.is_empty();
+            let retained_pending = !runs.retained_cleanup.is_empty();
+            let observer_exited = runs
+                .retained_cleanup
+                .values()
+                .flatten()
+                .any(|scope| scope.observer_exited());
+            drop(runs);
+            if component_result.is_err() || preparing_pending || observer_exited {
+                owner
+                    .unrecoverable_close
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            if retained_pending || preparing_pending {
                 return Err("agent_cleanup_unconfirmed".into());
             }
-            projects?;
-            mcp?;
-            scheduler?;
-            todo?;
-            bot?;
-            goals?;
-            executors?;
-            auxiliary.map_err(|error| error.to_string())?;
-            configuration.map_err(|_| "agent_configuration_cleanup_unconfirmed".into())
+            component_result
         })
+    }
+    pub fn cleanup_recovery(self: &Arc<Self>) -> Option<BoxFuture<'static, Result<(), String>>> {
+        if self
+            .unrecoverable_close
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        let owner = self.clone();
+        Some(Box::pin(async move {
+            let mut changes = owner.physical_changes();
+            loop {
+                changes.borrow_and_update();
+                {
+                    let runs = owner.runs.lock().await;
+                    if runs.retained_cleanup.is_empty() && runs.preparing.is_empty() {
+                        return Ok(());
+                    }
+                    if !runs.preparing.is_empty()
+                        || runs
+                            .retained_cleanup
+                            .values()
+                            .flatten()
+                            .any(|scope| scope.observer_exited())
+                    {
+                        return Err("agent_cleanup_unconfirmed".into());
+                    }
+                }
+                if changes.changed().await.is_err() {
+                    return Err("agent_cleanup_unconfirmed".into());
+                }
+            }
+        }))
     }
 }
 struct Idle {

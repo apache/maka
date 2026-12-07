@@ -1606,6 +1606,9 @@ impl maka_host_runtime::application::NativeOwner for Agent {
     fn close(&self) -> BoxFuture<'static, Result<(), String>> {
         self.0.close()
     }
+    fn cleanup_recovery(&self) -> Option<BoxFuture<'static, Result<(), String>>> {
+        self.0.cleanup_recovery()
+    }
 }
 
 pub(crate) async fn catalog_page_for_tool(

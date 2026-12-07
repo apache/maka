@@ -19,4 +19,5 @@
 
 mod windows_sandbox;
 
+mod cleanup_recovery;
 mod remote_host;
