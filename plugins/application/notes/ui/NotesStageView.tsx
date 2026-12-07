@@ -35,6 +35,7 @@ import {
   createRichEditor,
   Input,
   insertContent,
+  Popover,
   replaceSuggestion,
   RichEditor,
   setSuggestionOpen,
@@ -56,6 +57,7 @@ import {
   Button,
   C,
   captionTextStyle,
+  floatingStyle,
   fontSizes,
   fontWeights,
   lineWidth,
@@ -834,6 +836,64 @@ export function NotesStageView(props: {
       if (alive) {
         docSession.setError(
           reason instanceof Error ? reason.message : tr('Unable to delete folder.'),
+        );
+      }
+    }
+  };
+
+  const handleMoveNote = async (id: string, targetFolder: string) => {
+    const leaf = id.split('/').at(-1) ?? id;
+    const cleanFolder = targetFolder.trim().replace(/^\/+|\/+$/g, '');
+    const targetId = cleanFolder ? `${cleanFolder}/${leaf}` : leaf;
+    if (targetId === id) return;
+    try {
+      const moved = await store.moveNote(id, targetId);
+      if (alive) {
+        docSession.handlePersonalWatchMoved(id, moved.id, moved.revision);
+      }
+    } catch (reason) {
+      if (alive) {
+        docSession.setError(reason instanceof Error ? reason.message : tr('Unable to save note.'));
+      }
+    }
+  };
+
+  const handleMoveFolder = async (fromPath: string, targetFolder: string) => {
+    const cleanFrom = fromPath.trim().replace(/^\/+|\/+$/g, '');
+    const cleanTarget = targetFolder.trim().replace(/^\/+|\/+$/g, '');
+    if (!cleanFrom) return;
+    const leaf = cleanFrom.split('/').at(-1) ?? cleanFrom;
+    const dstPath = cleanTarget ? `${cleanTarget}/${leaf}` : leaf;
+    if (dstPath === cleanFrom || dstPath.startsWith(`${cleanFrom}/`)) return;
+    try {
+      const prefix = `${cleanFrom}/`;
+      const affectedFolders = store
+        .folders()
+        .filter((f) => f === cleanFrom || f.startsWith(prefix))
+        .sort((a, b) => a.length - b.length);
+      await store.createFolder(dstPath);
+      for (const f of affectedFolders) {
+        if (f === cleanFrom) continue;
+        await store.createFolder(`${dstPath}/${f.slice(prefix.length)}`);
+      }
+      const affectedNotes = store.notes().filter((n) => n.id.startsWith(prefix));
+      for (const n of affectedNotes) {
+        const nextId = `${dstPath}/${n.id.slice(prefix.length)}`;
+        const moved = await store.moveNote(n.id, nextId);
+        if (alive) {
+          docSession.handlePersonalWatchMoved(n.id, moved.id, moved.revision);
+        }
+      }
+      for (const f of [...affectedFolders].reverse()) {
+        await store.deleteFolder(f);
+      }
+      if (!affectedFolders.includes(cleanFrom)) {
+        await store.deleteFolder(cleanFrom);
+      }
+    } catch (reason) {
+      if (alive) {
+        docSession.setError(
+          reason instanceof Error ? reason.message : tr('Unable to create folder.'),
         );
       }
     }
@@ -1656,70 +1716,259 @@ export function NotesStageView(props: {
           flexShrink: 0,
         }}
       >
-        <Button
-          accessibilityLabel={
-            stageProps.fullscreen() ? tr('Toggle sidebar') : tr('Switch document')
+        <If
+          when={stageProps.fullscreen()}
+          else={
+            <Popover
+              open={switcherOpen()}
+              onOpenChange={({ open }) => {
+                switcherOpen.set(open);
+                if (open) {
+                  linksPopoverOpen.set(false);
+                  exportMenuOpen.set(false);
+                }
+              }}
+              placement="bottom"
+              align="start"
+              offset={6}
+              margin={8}
+              style={{ flexShrink: 1, minWidth: 0 }}
+              popupStyle={{ ...floatingStyle(), width: 280, maxHeight: 360, padding: 8 }}
+              trigger={
+                <Button
+                  accessibilityLabel={tr('Switch document')}
+                  style={{
+                    height: 26,
+                    paddingHorizontal: 6,
+                    borderRadius: radius(6),
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                    flexShrink: 1,
+                    minWidth: 0,
+                    backgroundColor: switcherOpen() ? stateLayer('selected') : 'transparent',
+                  }}
+                >
+                  <Icon
+                    name={docMode() === 'workspace' ? 'markdown' : 'note'}
+                    size={14}
+                    color={C.secondary}
+                  />
+                  <Text
+                    style={[
+                      {
+                        ...captionTextStyle,
+                        color: C.text,
+                        fontWeight: fontWeights.medium,
+                        flexShrink: 1,
+                      },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
+                    {currentTitle()}
+                  </Text>
+                  <Icon name="down" size={12} color={C.muted} />
+                </Button>
+              }
+            >
+              <Scroll style={{ maxHeight: 340 }}>
+                <NotesDocList
+                  notes={store.notes}
+                  folders={store.folders}
+                  workspaceDocs={workspaceDocs}
+                  isPersonalSelected={(id) => docMode() === 'personal' && activePersonalId() === id}
+                  isWorkspaceSelected={(label) =>
+                    docMode() === 'workspace' && workspaceTarget()?.title === label
+                  }
+                  onCreateNew={(folder) => void createNewPersonalNote(tr('Untitled'), folder)}
+                  onCreateFolder={handleCreateFolder}
+                  onDeleteFolder={handleDeleteFolder}
+                  onMoveNote={handleMoveNote}
+                  onMoveFolder={handleMoveFolder}
+                  onOpenPersonal={(id) => {
+                    switcherOpen.set(false);
+                    void openPersonalNote(id);
+                  }}
+                  onOpenWorkspace={(file) => {
+                    switcherOpen.set(false);
+                    openCollectionItem({
+                      key: `ws:${file.label}`,
+                      scope: 'workspace',
+                      title: file.title,
+                      subtitle: file.label,
+                      links: file.links,
+                      workspacePath: file.path,
+                      workspaceLabel: file.label,
+                    });
+                  }}
+                />
+              </Scroll>
+            </Popover>
           }
-          onPress={() => {
-            if (stageProps.fullscreen()) sidebarOpen.set(!sidebarOpen());
-            else {
-              linksPopoverOpen.set(false);
-              switcherOpen.set(!switcherOpen());
-            }
-          }}
-          style={{
-            height: 26,
-            paddingHorizontal: 6,
-            borderRadius: radius(6),
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 4,
-            flexShrink: 1,
-            minWidth: 0,
-          }}
         >
-          <Icon
-            name={docMode() === 'workspace' ? 'markdown' : 'note'}
-            size={14}
-            color={C.secondary}
-          />
-          <Text
-            style={[
-              { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium, flexShrink: 1 },
-              { numberOfLines: 1 },
-            ]}
+          <Button
+            accessibilityLabel={tr('Toggle sidebar')}
+            onPress={() => sidebarOpen.set(!sidebarOpen())}
+            style={{
+              height: 26,
+              paddingHorizontal: 6,
+              borderRadius: radius(6),
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+              flexShrink: 1,
+              minWidth: 0,
+            }}
           >
-            {currentTitle()}
-          </Text>
-          <If when={!stageProps.fullscreen()}>
-            <Icon name="down" size={12} color={C.muted} />
-          </If>
-        </Button>
+            <Icon
+              name={docMode() === 'workspace' ? 'markdown' : 'note'}
+              size={14}
+              color={C.secondary}
+            />
+            <Text
+              style={[
+                {
+                  ...captionTextStyle,
+                  color: C.text,
+                  fontWeight: fontWeights.medium,
+                  flexShrink: 1,
+                },
+                { numberOfLines: 1 },
+              ]}
+            >
+              {currentTitle()}
+            </Text>
+          </Button>
+        </If>
 
         <View style={{ flex: 1 }} />
 
-        {/* Docked Links/Backlinks Pill (when links exist) */}
+        {/* Docked Links/Backlinks Popover (when links exist) */}
         <If when={!stageProps.fullscreen() && totalLinksCount() > 0}>
-          <Button
-            accessibilityLabel={tr('Linked pages & backlinks')}
-            tooltip={textTooltip(() => tr('Linked pages & backlinks'))}
-            onPress={() => {
-              switcherOpen.set(false);
-              linksPopoverOpen.set(!linksPopoverOpen());
+          <Popover
+            open={linksPopoverOpen()}
+            onOpenChange={({ open }) => {
+              linksPopoverOpen.set(open);
+              if (open) {
+                switcherOpen.set(false);
+                exportMenuOpen.set(false);
+              }
             }}
-            style={{
-              height: 24,
-              paddingHorizontal: 7,
-              borderRadius: radius(6),
-              backgroundColor: linksPopoverOpen() ? stateLayer('selected') : C.card,
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 3,
-            }}
+            placement="bottom"
+            align="end"
+            offset={6}
+            margin={8}
+            popupStyle={{ ...floatingStyle(), width: 260, maxHeight: 320, padding: 8 }}
+            trigger={
+              <Button
+                accessibilityLabel={tr('Linked pages & backlinks')}
+                tooltip={textTooltip(() => tr('Linked pages & backlinks'))}
+                style={{
+                  height: 24,
+                  paddingHorizontal: 7,
+                  borderRadius: radius(6),
+                  backgroundColor: linksPopoverOpen() ? stateLayer('selected') : C.card,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 3,
+                }}
+              >
+                <Icon name="link" size={11} color={C.accentText} />
+                <Text style={{ ...captionTextStyle, color: C.secondary }}>{totalLinksCount()}</Text>
+              </Button>
+            }
           >
-            <Icon name="link" size={11} color={C.accentText} />
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>{totalLinksCount()}</Text>
-          </Button>
+            <Scroll style={{ maxHeight: 300 }} contentStyle={{ gap: 10 }}>
+              <If when={currentOutgoingLinks().length > 0}>
+                <View style={{ gap: 2 }}>
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      color: C.muted,
+                      fontWeight: fontWeights.medium,
+                      paddingHorizontal: 6,
+                      paddingVertical: 2,
+                    }}
+                  >
+                    {tr('Linked Pages')}
+                  </Text>
+                  <Each of={currentOutgoingLinks()} key={(t) => t}>
+                    {(target) => (
+                      <Button
+                        accessibilityLabel={tr('Open linked page {title}', { title: target() })}
+                        onPress={() => {
+                          linksPopoverOpen.set(false);
+                          openOrCreateWikiLink(target());
+                        }}
+                        style={{
+                          minHeight: 28,
+                          paddingHorizontal: 6,
+                          borderRadius: radius(6),
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 6,
+                        }}
+                      >
+                        <Icon name="right" size={11} color={C.accentText} />
+                        <Text
+                          style={[
+                            { ...captionTextStyle, color: C.text, flex: 1 },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {target()}
+                        </Text>
+                      </Button>
+                    )}
+                  </Each>
+                </View>
+              </If>
+              <If when={currentBacklinks().length > 0}>
+                <View style={{ gap: 2 }}>
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      color: C.muted,
+                      fontWeight: fontWeights.medium,
+                      paddingHorizontal: 6,
+                      paddingVertical: 2,
+                    }}
+                  >
+                    {tr('Backlinks')}
+                  </Text>
+                  <Each of={currentBacklinks()} key={(item) => item.key}>
+                    {(item) => (
+                      <Button
+                        accessibilityLabel={tr('Open backlink {title}', { title: item().title })}
+                        onPress={() => {
+                          linksPopoverOpen.set(false);
+                          openCollectionItem(item());
+                        }}
+                        style={{
+                          minHeight: 28,
+                          paddingHorizontal: 6,
+                          borderRadius: radius(6),
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 6,
+                        }}
+                      >
+                        <Icon name="back" size={11} color={C.muted} />
+                        <Text
+                          style={[
+                            { ...captionTextStyle, color: C.text, flex: 1 },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {item().title}
+                        </Text>
+                      </Button>
+                    )}
+                  </Each>
+                </View>
+              </If>
+            </Scroll>
+          </Popover>
         </If>
 
         <Button
@@ -1781,25 +2030,70 @@ export function NotesStageView(props: {
         </If>
 
         <If when={sessionState().doc !== null}>
-          <Button
-            accessibilityLabel={tr('Export note')}
-            tooltip={textTooltip(() => tr('Export HTML / PDF'))}
-            onPress={() => {
-              switcherOpen.set(false);
-              linksPopoverOpen.set(false);
-              exportMenuOpen.set(!exportMenuOpen());
+          <Popover
+            open={exportMenuOpen()}
+            onOpenChange={({ open }) => {
+              exportMenuOpen.set(open);
+              if (open) {
+                switcherOpen.set(false);
+                linksPopoverOpen.set(false);
+              }
             }}
-            style={{
-              width: 26,
-              height: 26,
-              borderRadius: radius(6),
-              backgroundColor: exportMenuOpen() ? stateLayer('selected') : 'transparent',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
+            placement="bottom"
+            align="end"
+            offset={6}
+            margin={8}
+            popupStyle={{ ...floatingStyle(), width: 184, padding: 6, gap: 2 }}
+            trigger={
+              <Button
+                accessibilityLabel={tr('Export note')}
+                tooltip={textTooltip(() => tr('Export HTML / PDF'))}
+                style={{
+                  width: 26,
+                  height: 26,
+                  borderRadius: radius(6),
+                  backgroundColor: exportMenuOpen() ? stateLayer('selected') : 'transparent',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="download" size={14} color={C.secondary} />
+              </Button>
+            }
           >
-            <Icon name="download" size={14} color={C.secondary} />
-          </Button>
+            <Button
+              accessibilityLabel={tr('Export as HTML')}
+              disabled={exporting()}
+              onPress={() => void exportCurrentNote('html')}
+              style={{
+                minHeight: 30,
+                paddingHorizontal: 10,
+                borderRadius: radius(6),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <Icon name="globe" size={13} color={C.secondary} />
+              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Export as HTML')}</Text>
+            </Button>
+            <Button
+              accessibilityLabel={tr('Export as PDF')}
+              disabled={exporting()}
+              onPress={() => void exportCurrentNote('pdf')}
+              style={{
+                minHeight: 30,
+                paddingHorizontal: 10,
+                borderRadius: radius(6),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <Icon name="file" size={13} color={C.secondary} />
+              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Export as PDF')}</Text>
+            </Button>
+          </Popover>
         </If>
 
         <Button
@@ -1818,37 +2112,39 @@ export function NotesStageView(props: {
         </Button>
 
         <If when={docMode() === 'personal' && activePersonalId() !== null}>
-          <Button
-            accessibilityLabel={confirmDelete() ? tr('Confirm delete note') : tr('Delete note')}
-            tooltip={textTooltip(() =>
-              confirmDelete() ? tr('Click again to delete note') : tr('Delete note'),
-            )}
-            onPress={() => {
-              if (!confirmDelete()) {
-                confirmDelete.set(true);
-                return;
-              }
-              confirmDelete.set(false);
-              void docSession.deleteCurrentPersonal();
-            }}
-            style={{
-              height: 26,
-              paddingHorizontal: confirmDelete() ? 8 : 0,
-              width: confirmDelete() ? undefined : 26,
-              borderRadius: radius(6),
-              backgroundColor: confirmDelete() ? C.danger : 'transparent',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            <If when={confirmDelete()} else={<Icon name="trash" size={14} color={C.muted} />}>
-              <Text
-                style={{ ...captionTextStyle, color: C.onAccent, fontWeight: fontWeights.medium }}
-              >
-                {tr('Delete?')}
-              </Text>
-            </If>
-          </Button>
+          <View onFocusOut={() => confirmDelete.set(false)}>
+            <Button
+              accessibilityLabel={confirmDelete() ? tr('Confirm delete note') : tr('Delete note')}
+              tooltip={textTooltip(() =>
+                confirmDelete() ? tr('Click again to delete note') : tr('Delete note'),
+              )}
+              onPress={() => {
+                if (!confirmDelete()) {
+                  confirmDelete.set(true);
+                  return;
+                }
+                confirmDelete.set(false);
+                void docSession.deleteCurrentPersonal();
+              }}
+              style={{
+                height: 26,
+                paddingHorizontal: confirmDelete() ? 8 : 0,
+                width: confirmDelete() ? undefined : 26,
+                borderRadius: radius(6),
+                backgroundColor: confirmDelete() ? C.danger : 'transparent',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <If when={confirmDelete()} else={<Icon name="trash" size={14} color={C.muted} />}>
+                <Text
+                  style={{ ...captionTextStyle, color: C.onAccent, fontWeight: fontWeights.medium }}
+                >
+                  {tr('Delete?')}
+                </Text>
+              </If>
+            </Button>
+          </View>
         </If>
 
         <If when={docMode() === 'workspace' && workspaceTarget() !== null}>
@@ -1974,6 +2270,8 @@ export function NotesStageView(props: {
             onCreateNew={(folder) => void createNewPersonalNote(tr('Untitled'), folder)}
             onCreateFolder={handleCreateFolder}
             onDeleteFolder={handleDeleteFolder}
+            onMoveNote={handleMoveNote}
+            onMoveFolder={handleMoveFolder}
             onOpenPersonal={(id) => {
               switcherOpen.set(false);
               void openPersonalNote(id);
@@ -2581,202 +2879,6 @@ export function NotesStageView(props: {
             </View>
           </If>
         </View>
-
-        {/* Docked Document Switcher Popover */}
-        <If when={!stageProps.fullscreen() && switcherOpen()}>
-          <View
-            style={{
-              ...sheetStyle(12),
-              position: 'absolute',
-              top: 8,
-              left: 10,
-              width: 280,
-              maxHeight: 360,
-              padding: 8,
-              zIndex: 20,
-            }}
-          >
-            <Scroll style={{ maxHeight: 340 }}>
-              <NotesDocList
-                notes={store.notes}
-                folders={store.folders}
-                workspaceDocs={workspaceDocs}
-                isPersonalSelected={(id) => docMode() === 'personal' && activePersonalId() === id}
-                isWorkspaceSelected={(label) =>
-                  docMode() === 'workspace' && workspaceTarget()?.title === label
-                }
-                onCreateNew={(folder) => void createNewPersonalNote(tr('Untitled'), folder)}
-                onCreateFolder={handleCreateFolder}
-                onDeleteFolder={handleDeleteFolder}
-                onOpenPersonal={(id) => {
-                  switcherOpen.set(false);
-                  void openPersonalNote(id);
-                }}
-                onOpenWorkspace={(file) =>
-                  openCollectionItem({
-                    key: `ws:${file.label}`,
-                    scope: 'workspace',
-                    title: file.title,
-                    subtitle: file.label,
-                    links: file.links,
-                    workspacePath: file.path,
-                    workspaceLabel: file.label,
-                  })
-                }
-              />
-            </Scroll>
-          </View>
-        </If>
-
-        {/* Export HTML / PDF Popover */}
-        <If when={exportMenuOpen()}>
-          <View
-            style={{
-              ...sheetStyle(10),
-              position: 'absolute',
-              top: 8,
-              right: 10,
-              width: 184,
-              padding: 6,
-              gap: 2,
-              zIndex: 22,
-            }}
-          >
-            <Button
-              accessibilityLabel={tr('Export as HTML')}
-              disabled={exporting()}
-              onPress={() => void exportCurrentNote('html')}
-              style={{
-                minHeight: 30,
-                paddingHorizontal: 10,
-                borderRadius: radius(6),
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 8,
-              }}
-            >
-              <Icon name="globe" size={13} color={C.secondary} />
-              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Export as HTML')}</Text>
-            </Button>
-            <Button
-              accessibilityLabel={tr('Export as PDF')}
-              disabled={exporting()}
-              onPress={() => void exportCurrentNote('pdf')}
-              style={{
-                minHeight: 30,
-                paddingHorizontal: 10,
-                borderRadius: radius(6),
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 8,
-              }}
-            >
-              <Icon name="file" size={13} color={C.secondary} />
-              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Export as PDF')}</Text>
-            </Button>
-          </View>
-        </If>
-
-        {/* Docked Links & Backlinks Popover */}
-        <If when={!stageProps.fullscreen() && linksPopoverOpen()}>
-          <View
-            style={{
-              ...sheetStyle(12),
-              position: 'absolute',
-              top: 8,
-              right: 10,
-              width: 260,
-              maxHeight: 320,
-              padding: 8,
-              zIndex: 20,
-            }}
-          >
-            <Scroll style={{ maxHeight: 300 }} contentStyle={{ gap: 10 }}>
-              <If when={currentOutgoingLinks().length > 0}>
-                <View style={{ gap: 2 }}>
-                  <Text
-                    style={{
-                      ...captionTextStyle,
-                      color: C.muted,
-                      fontWeight: fontWeights.medium,
-                      paddingHorizontal: 6,
-                      paddingVertical: 2,
-                    }}
-                  >
-                    {tr('Linked Pages')}
-                  </Text>
-                  <Each of={currentOutgoingLinks()} key={(t) => t}>
-                    {(target) => (
-                      <Button
-                        accessibilityLabel={tr('Open linked page {title}', { title: target() })}
-                        onPress={() => openOrCreateWikiLink(target())}
-                        style={{
-                          minHeight: 28,
-                          paddingHorizontal: 6,
-                          borderRadius: radius(6),
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: 6,
-                        }}
-                      >
-                        <Icon name="right" size={11} color={C.accentText} />
-                        <Text
-                          style={[
-                            { ...captionTextStyle, color: C.text, flex: 1 },
-                            { numberOfLines: 1 },
-                          ]}
-                        >
-                          {target()}
-                        </Text>
-                      </Button>
-                    )}
-                  </Each>
-                </View>
-              </If>
-              <If when={currentBacklinks().length > 0}>
-                <View style={{ gap: 2 }}>
-                  <Text
-                    style={{
-                      ...captionTextStyle,
-                      color: C.muted,
-                      fontWeight: fontWeights.medium,
-                      paddingHorizontal: 6,
-                      paddingVertical: 2,
-                    }}
-                  >
-                    {tr('Backlinks')}
-                  </Text>
-                  <Each of={currentBacklinks()} key={(item) => item.key}>
-                    {(item) => (
-                      <Button
-                        accessibilityLabel={tr('Open backlink {title}', { title: item().title })}
-                        onPress={() => openCollectionItem(item())}
-                        style={{
-                          minHeight: 28,
-                          paddingHorizontal: 6,
-                          borderRadius: radius(6),
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: 6,
-                        }}
-                      >
-                        <Icon name="back" size={11} color={C.muted} />
-                        <Text
-                          style={[
-                            { ...captionTextStyle, color: C.text, flex: 1 },
-                            { numberOfLines: 1 },
-                          ]}
-                        >
-                          {item().title}
-                        </Text>
-                      </Button>
-                    )}
-                  </Each>
-                </View>
-              </If>
-            </Scroll>
-          </View>
-        </If>
       </View>
     </View>
   );

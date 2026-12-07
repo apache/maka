@@ -100,6 +100,7 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
               </Button>
             </If>
             <Button
+              focusable={false}
               accessibilityLabel={editing() ? tr('Apply diagram') : tr('Edit Mermaid source')}
               onPress={() => (editing() ? commit() : openEditor())}
               style={{
@@ -129,10 +130,15 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
           >
             <Input
               multiline
+              autoFocus
               value={draft()}
               onChange={({ value }) => {
                 draft.set(value);
                 props.updateAttributes({ source: value });
+              }}
+              onBlur={commit}
+              onKeyDown={({ key }) => {
+                if (key === 'Escape') editing.set(false);
               }}
               placeholder="flowchart LR&#10;  A[Start] --> B[End]"
               style={{

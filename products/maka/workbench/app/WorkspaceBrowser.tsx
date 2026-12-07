@@ -64,6 +64,7 @@ import {
   controlDisabledStyle,
   floatingStyle,
   ink,
+  lineWidth,
   PILL,
   quietFocusStyle,
   layered,
@@ -71,6 +72,7 @@ import {
   selectedRowStyle,
   stateLayer,
 } from './ui';
+import { createDropSession, DragGhostOverlay } from './dragDrop';
 import { Icon } from './Icon';
 import type { Browsing, BrowserProject, BrowserScope, BrowserWorkspace } from './browsing';
 import { ProjectMenuItems } from './ProjectActions';
@@ -473,6 +475,26 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     return last;
   });
   const groupsById = computed(() => new Map(groups().map((group) => [group.key, group])));
+  const sessionDrop = createDropSession<AgentSession, { kind: 'pin' | 'unpin' }>({
+    canDrop: (session, target) => {
+      if (session.archived) return false;
+      return target.data.kind === 'pin' ? !session.pinned : session.pinned;
+    },
+    onDrop: (session, target) => {
+      void props.changeSession(
+        { kind: target.data.kind, session: sessionActionTarget(session) },
+        props.selected(),
+      );
+    },
+  });
+  effect(() => {
+    const active = sessionDrop.state();
+    if (active && !active.item.pinned && !hasPinned()) {
+      const timer = setTimeout(() => sessionDrop.refreshTargets(), 20);
+      cleanup(() => clearTimeout(timer));
+    }
+  });
+  const isDropTargetHovered = (id: string) => sessionDrop.hoveredTargetId() === id;
   const renderedSessionIds = computed(() =>
     platform.idiom === 'terminal'
       ? new Set(visibleSessions().map((session) => session.id))
@@ -1342,6 +1364,66 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           action={{ label: tr('Refresh'), onPress: inputAction(refresh, null) }}
         />
       </If>
+      <DragGhostOverlay
+        active={() => {
+          const s = sessionDrop.state();
+          if (!s) return null;
+          return {
+            label: s.label,
+            point: s.point,
+            icon: sessionDrop.icon(),
+            targetLabel: s.target?.label,
+          };
+        }}
+      />
+      <If
+        when={
+          platform.idiom !== 'terminal' &&
+          !choosingWorkspace() &&
+          browser.filter() === 'all' &&
+          Boolean(sessionDrop.state()) &&
+          !sessionDrop.state()!.item.pinned &&
+          !hasPinned()
+        }
+      >
+        <View
+          ref={sessionDrop.registerTarget(
+            'drop:pin-banner',
+            { kind: 'pin' },
+            { label: tr('Pinned'), priority: 10 },
+          )}
+          style={{
+            height: 30,
+            marginBottom: 6,
+            paddingHorizontal: 10,
+            borderRadius: radius(8),
+            borderWidth: lineWidth(),
+            borderStyle: isDropTargetHovered('drop:pin-banner') ? 'solid' : 'dashed',
+            borderColor: isDropTargetHovered('drop:pin-banner') ? C.accent : C.line,
+            backgroundColor: isDropTargetHovered('drop:pin-banner')
+              ? stateLayer('selected')
+              : C.card,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+          }}
+        >
+          <Icon
+            name="pin"
+            size={13}
+            color={isDropTargetHovered('drop:pin-banner') ? C.accentText : C.muted}
+          />
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: isDropTargetHovered('drop:pin-banner') ? C.accentText : C.secondary,
+              fontWeight: fontWeights.medium,
+            }}
+          >
+            {tr('Pinned')}
+          </Text>
+        </View>
+      </If>
       <List
         ref={(node) => {
           list = node;
@@ -1488,13 +1570,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 );
               }
               if (key() === 'section:projects') {
+                const unpinHovered = () => isDropTargetHovered('drop:projects');
                 return (
                   <View
+                    ref={sessionDrop.registerTarget(
+                      'drop:projects',
+                      { kind: 'unpin' },
+                      { label: tr('Unpin'), priority: 10 },
+                    )}
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
                       height: 28,
                       marginTop: key() === rowIds()[0] ? 0 : 8,
+                      borderRadius: radius(8),
+                      borderWidth: lineWidth(),
+                      borderColor: unpinHovered() ? C.accent : 'transparent',
+                      backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
                     }}
                   >
                     <View style={{ flex: 1, minWidth: 0, paddingLeft: 8 }}>
@@ -1591,13 +1683,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               if (initialGroup) {
                 const group = () => groupsById().get(groupKey) ?? initialGroup;
                 if (initialGroup.key.startsWith('time:')) {
+                  const unpinHovered = () => isDropTargetHovered(`drop:${group().key}`);
                   return (
                     <View
+                      ref={sessionDrop.registerTarget(
+                        `drop:${group().key}`,
+                        { kind: 'unpin' },
+                        { label: tr('Unpin'), priority: 10 },
+                      )}
                       style={{
                         height: 28,
                         justifyContent: 'center',
                         paddingHorizontal: 8,
                         marginTop: key() === rowIds()[0] ? 0 : 8,
+                        borderRadius: radius(8),
+                        borderWidth: lineWidth(),
+                        borderColor: unpinHovered() ? C.accent : 'transparent',
+                        backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
                       }}
                     >
                       <Text role="header" style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}>
@@ -1648,14 +1750,25 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const canRemove = () =>
                   projectRow() && Boolean(props.removeProject) && removeTarget() !== null;
                 const hasMenu = () => projectRow() && (canCreate() || canRename() || canRemove());
+                const dropId = `drop:group:${group().key}`;
+                const groupDropHovered = () => isDropTargetHovered(dropId);
                 const row = (
                   <View
+                    ref={sessionDrop.registerTarget(
+                      dropId,
+                      { kind: pinned ? 'pin' : 'unpin' },
+                      { label: pinned ? tr('Pinned') : tr('Unpin'), priority: 10 },
+                    )}
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
                       height: groupHeight,
                       // Each workspace after the first starts its own block.
                       marginTop: key() === rowIds()[0] || afterProjectsSection() ? 0 : 8,
+                      borderRadius: radius(8),
+                      borderWidth: lineWidth(),
+                      borderColor: groupDropHovered() ? C.accent : 'transparent',
+                      backgroundColor: groupDropHovered() ? stateLayer('selected') : 'transparent',
                     }}
                   >
                     <Button
@@ -1958,6 +2071,19 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   })
                             }
                             onPress={inputAction(select, { id: key(), origin: props.selected() })}
+                            {...sessionDrop.draggableProps(
+                              () => session()!,
+                              () => ({
+                                label: session()?.title || tr('Untitled conversation'),
+                                icon: 'conversation',
+                                disabled:
+                                  !session() ||
+                                  session()!.archived ||
+                                  isBubble() ||
+                                  browser.filter() !== 'all' ||
+                                  props.switching(),
+                              }),
+                            )}
                             style={{
                               flex: 1,
                               minWidth: 0,
@@ -1972,6 +2098,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   : Math.max(16, Math.ceil(40 * fontScale()) - 24),
                               justifyContent: 'center',
                               borderRadius: radius(8),
+                              opacity: sessionDrop.state()?.item.id === key() ? 0.35 : 1,
                               backgroundColor:
                                 platform.idiom === 'terminal'
                                   ? highlightedId() === key()

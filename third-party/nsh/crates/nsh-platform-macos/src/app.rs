@@ -1017,7 +1017,10 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
-            dispatch2::DispatchQueue::main().exec_async(sync_running_active);
+            dispatch2::DispatchQueue::main().exec_async(|| {
+                crate::popup::resign_key_unfocused();
+                sync_running_active();
+            });
         }
 
         // The user's close press: the app's `closeOnPress` says whether it

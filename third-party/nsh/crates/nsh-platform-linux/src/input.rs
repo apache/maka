@@ -754,6 +754,9 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
         T::ButtonPress
             if button() == Some(gdk::BUTTON_PRIMARY) && window_resize(surface, x, y).is_some() =>
         {
+            if let Some(hit) = pick(&event_root(surface), x, y) {
+                surface.control(|c| c.press_on_native(hit.view.id(), point(Points(x), Points(y))));
+            }
             if let (Some(edge), Some(window)) =
                 (window_resize(surface, x, y), event_window(surface))
             {
@@ -763,14 +766,17 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
             return glib::Propagation::Stop;
         }
         T::ButtonPress if button() == Some(gdk::BUTTON_PRIMARY) && window_drag(surface, x, y) => {
+            let hit = pick(&event_root(surface), x, y);
+            if let Some(hit) = &hit {
+                surface.control(|c| c.press_on_native(hit.view.id(), point(Points(x), Points(y))));
+            }
             up(surface, Key::Mouse, x, y, time, true);
-            *surface.input.window_press.borrow_mut() =
-                pick(&event_root(surface), x, y).map(|hit| WindowPress {
-                    event: event.clone(),
-                    x,
-                    y,
-                    view: hit.view,
-                });
+            *surface.input.window_press.borrow_mut() = hit.map(|hit| WindowPress {
+                event: event.clone(),
+                x,
+                y,
+                view: hit.view,
+            });
             return glib::Propagation::Stop;
         }
         T::ButtonPress if button() == Some(gdk::BUTTON_PRIMARY) => {
@@ -1862,6 +1868,7 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
         })
         .flatten();
     if let Some(view) = thumb {
+        surface.control(|c| c.press_on_native(hit.view.id(), point(Points(x), Points(y))));
         let id = input.next_id.get();
         input.next_id.set(id.wrapping_add(1));
         let mut p = Pointer {

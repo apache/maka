@@ -105,6 +105,7 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
               </Button>
             </If>
             <Button
+              focusable={false}
               accessibilityLabel={editing() ? tr('Apply formula') : tr('Edit LaTeX source')}
               onPress={() => (editing() ? commit() : openEditor())}
               style={{
@@ -141,6 +142,11 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
               value={draft()}
               onChange={({ value }) => draft.set(value)}
               onSubmit={commit}
+              onBlur={commit}
+              onKeyDown={({ key }) => {
+                if (key === 'Escape') editing.set(false);
+              }}
+              autoFocus
               multiline
               placeholder="\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}"
               style={{

@@ -75,6 +75,8 @@ export function ModalDialog(props: {
   accessibilityDescription?: string;
   height?: number;
   launcher?: boolean;
+  /** Whether clicking the backdrop scrim triggers `onCancel`. Defaults to true except for alert dialogs. */
+  dismissOnBackdrop?: boolean;
   onOpen?(): void;
   onCancel(): void;
   style?: ViewStyle;
@@ -84,6 +86,8 @@ export function ModalDialog(props: {
 }) {
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
+  const dismissOnBackdrop =
+    props.dismissOnBackdrop ?? (props.role !== 'alertdialog' && props.size !== 'alert');
   return (
     <WindowDialog
       animation="none"
@@ -95,7 +99,7 @@ export function ModalDialog(props: {
       closeOnSwipe={false}
       onOpen={props.onOpen}
       onCancel={props.onCancel}
-      backdropStyle={props.launcher ? { backgroundColor: C.scrim } : undefined}
+      backdropStyle={dismissOnBackdrop ? { backgroundColor: C.scrim } : undefined}
       style={{
         flex: 1,
         justifyContent: props.launcher ? 'flex-start' : 'center',
@@ -107,7 +111,7 @@ export function ModalDialog(props: {
           (props.launcher && windowSize().height >= 480
             ? Math.round(windowSize().height / 8)
             : dialogTop(16)) + insets().top,
-        ...(props.launcher ? { pointerEvents: 'box-none' } : { backgroundColor: C.scrim }),
+        ...(dismissOnBackdrop ? { pointerEvents: 'box-none' } : { backgroundColor: C.scrim }),
       }}
     >
       <View

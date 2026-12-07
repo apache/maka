@@ -18,19 +18,15 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { Canvas, cleanup, computed, signal, Text, View, type ViewRef } from 'nsh';
+import { Canvas, computed, signal, Text, View } from 'nsh';
 import {
   composerToolbar,
-  createToolbarDragController,
   isDefaultComposerToolbarLayout,
   type ComposerToolbarSlot,
   type ComposerToolbarWidget,
   type ContextUsageDisplay,
-  type MeasuredToolbarTrack,
-  type SlotBounds,
-  type ToolbarDragPoint,
-  type ToolbarDragPreview,
 } from './composerToolbar';
+import { createReorderSession, DragGhostOverlay } from './dragDrop';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import {
@@ -111,57 +107,23 @@ function GripDots(props: { color: string }) {
 
 export function ComposerToolbarSettings() {
   const selected = signal<ComposerToolbarWidget | null>(null);
-  const drag = signal<ToolbarDragPreview | null>(null);
-  const slotRefs = new Map<ComposerToolbarSlot, ViewRef>();
-  let trackRef: ViewRef | null = null;
 
   const isOff = (widget: ComposerToolbarWidget) =>
     (widget === 'context' && composerToolbar.contextUsage() === 'off') ||
     (widget === 'usage' && !composerToolbar.usageLimits()) ||
     (widget === 'role' && !composerToolbar.rolePicker());
 
-  const dragController = createToolbarDragController({
-    onPreview: (preview) => drag.set(preview),
-    onCommit: (widget, targetIndex) => composerToolbar.moveWidget(widget, targetIndex),
+  const reorder = createReorderSession<ComposerToolbarSlot>({
+    axis: 'horizontal',
+    alongMargin: 16,
+    crossMargin: 24,
+    getOrder: () => composerToolbar.layout(),
+    onCommit: (slot, targetIndex) => {
+      if (slot !== 'spacer') composerToolbar.moveWidget(slot, targetIndex);
+    },
   });
-  cleanup(() => dragController.cancel());
-
-  const measureTrack = (
-    layout: readonly ComposerToolbarSlot[],
-  ): Promise<MeasuredToolbarTrack | null> => {
-    const track = trackRef;
-    if (!track) return Promise.resolve(null);
-    return Promise.all([
-      track.measure(),
-      ...layout.map((slot) => slotRefs.get(slot)?.measure() ?? Promise.resolve(null)),
-    ]).then(([trackBox, ...slotBoxes]) => {
-      if (!trackBox) return null;
-      const slots: SlotBounds[] = [];
-      let spacer: SlotBounds | null = null;
-      for (let i = 0; i < layout.length; i++) {
-        const box = slotBoxes[i];
-        const bounds: SlotBounds = box
-          ? { left: box.pagePosition.x, width: box.bounds.size.width }
-          : { left: trackBox.pagePosition.x, width: 0 };
-        slots.push(bounds);
-        if (layout[i] === 'spacer') spacer = bounds;
-      }
-      return {
-        left: trackBox.pagePosition.x,
-        top: trackBox.pagePosition.y,
-        width: trackBox.bounds.size.width,
-        height: trackBox.bounds.size.height,
-        slots,
-        spacer,
-      };
-    });
-  };
-
-  const beginDrag = (widget: ComposerToolbarWidget, point: ToolbarDragPoint) => {
-    const layout = composerToolbar.layout();
-    selected.set(widget);
-    dragController.start(widget, layout.indexOf(widget), point, measureTrack(layout));
-  };
+  const drag = () => reorder.state();
+  const overSpacer = () => drag()?.insideTrack && drag()?.hoveredSlotId === 'spacer';
 
   const selectedIndex = () => {
     const current = selected();
@@ -228,10 +190,14 @@ export function ComposerToolbarSettings() {
             }}
           >
             <FixedAnchor icon="plus" color={C.muted} />
-            <View
-              ref={(node) => {
-                trackRef = node;
+            <DragGhostOverlay
+              active={() => {
+                const s = drag();
+                return s ? { label: s.label, point: s.point } : null;
               }}
+            />
+            <View
+              ref={reorder.setTrackRef}
               style={{
                 flex: 1,
                 minWidth: 0,
@@ -251,10 +217,7 @@ export function ComposerToolbarSettings() {
                   if (slot === 'spacer') {
                     return (
                       <View
-                        ref={(node) => {
-                          if (node) slotRefs.set('spacer', node);
-                          else slotRefs.delete('spacer');
-                        }}
+                        ref={reorder.registerSlot('spacer')}
                         style={{
                           flex: 1,
                           minWidth: 20,
@@ -262,10 +225,8 @@ export function ComposerToolbarSettings() {
                           borderRadius: radius(6),
                           borderWidth: lineWidth(),
                           borderStyle: 'dashed',
-                          borderColor: drag()?.overSpacer ? C.accent : C.line,
-                          backgroundColor: drag()?.overSpacer
-                            ? stateLayer('selected')
-                            : 'transparent',
+                          borderColor: overSpacer() ? C.accent : C.line,
+                          backgroundColor: overSpacer() ? stateLayer('selected') : 'transparent',
                           alignItems: 'center',
                           justifyContent: 'center',
                           paddingHorizontal: 4,
@@ -277,7 +238,7 @@ export function ComposerToolbarSettings() {
                             {
                               fontSize: fontSizes.caption,
                               lineHeight: 14,
-                              color: drag()?.overSpacer ? C.accentText : C.muted,
+                              color: overSpacer() ? C.accentText : C.muted,
                               flexShrink: 1,
                               minWidth: 0,
                             },
@@ -290,31 +251,20 @@ export function ComposerToolbarSettings() {
                     );
                   }
                   const widget = slot;
+                  const dragHandlers = reorder.draggableProps(
+                    () => widget,
+                    () => ({ label: widgetLabel(widget) }),
+                  );
                   return (
                     <View
-                      ref={(node) => {
-                        if (node) slotRefs.set(widget, node);
-                        else slotRefs.delete(widget);
-                      }}
+                      ref={reorder.registerSlot(widget)}
                       role="button"
                       accessibilityLabel={widgetLabel(widget)}
                       onPress={() => selected.set(selected() === widget ? null : widget)}
-                      onMoveShouldSetResponder={(_event, gesture) =>
-                        Math.hypot(gesture.dx, gesture.dy) > 4
-                      }
-                      onResponderTerminationRequest={() => false}
+                      {...dragHandlers}
                       onResponderGrant={(event) => {
-                        beginDrag(widget, { pageX: event.pageX, pageY: event.pageY });
-                        return true;
-                      }}
-                      onResponderMove={(event) => {
-                        dragController.move({ pageX: event.pageX, pageY: event.pageY });
-                      }}
-                      onResponderRelease={(event) => {
-                        dragController.release({ pageX: event.pageX, pageY: event.pageY });
-                      }}
-                      onResponderTerminate={() => {
-                        dragController.cancel();
+                        selected.set(widget);
+                        return dragHandlers.onResponderGrant(event);
                       }}
                       style={{
                         height: 30,
@@ -330,8 +280,8 @@ export function ComposerToolbarSettings() {
                         gap: 4,
                         flexShrink: 1,
                         minWidth: 0,
-                        cursor: drag()?.widget === widget ? 'grabbing' : 'grab',
-                        opacity: drag()?.widget === widget ? 0.35 : 1,
+                        cursor: drag()?.id === widget ? 'grabbing' : 'grab',
+                        opacity: drag()?.id === widget ? 0.35 : 1,
                       }}
                       hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
                       focusStyle={quietFocusStyle()}
@@ -355,14 +305,14 @@ export function ComposerToolbarSettings() {
                   );
                 }}
               </Each>
-              <If when={drag() !== null}>
+              <If when={drag()?.insideTrack}>
                 <View
                   style={[
                     {
                       position: 'absolute',
                       top: 2,
                       bottom: 2,
-                      left: drag()?.indicatorX ?? 0,
+                      left: drag()?.indicatorOffset ?? 0,
                       width: 2,
                       borderRadius: 1,
                       backgroundColor: C.accent,

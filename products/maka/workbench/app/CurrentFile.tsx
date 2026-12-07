@@ -1536,6 +1536,7 @@ function SourceEditorView(props: {
           align="start"
           offset={6}
           margin={8}
+          onPressOutside={() => hoverCard.set(null)}
           onCancel={() => hoverCard.set(null)}
         >
           <View

@@ -33,6 +33,7 @@ import { hasOpenModalSurface } from '../ModalDialog';
 import { inlineTitleBar, PANEL_HEADER_HEIGHT, windowDrag } from '../chrome';
 import { CurrentDiff } from '../CurrentDiff';
 import { CurrentFile } from '../CurrentFile';
+import { createReorderSession, DragGhostOverlay } from '../dragDrop';
 import { RegionEmptyError } from '../Feedback';
 import { Icon } from '../Icon';
 import type { ImagePreview } from '../ImageThumbnail';
@@ -235,6 +236,20 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
     return t?.kind === 'pr';
   };
 
+  const sectionReorder = createReorderSession<StageSectionTab>({
+    axis: 'horizontal',
+    getOrder: () => resources.openSections(),
+    onCommit: (section, targetIndex) =>
+      resources.reorderSection({ sessionId, section, targetIndex }),
+  });
+
+  const tabReorder = createReorderSession<string>({
+    axis: 'horizontal',
+    getOrder: () => nonTerminalTabs().map((t) => String(t.instance)),
+    onCommit: (id, targetIndex) =>
+      resources.reorderTab({ sessionId, instance: Number(id), targetIndex }),
+  });
+
   return (
     <View
       ref={(node) => {
@@ -310,6 +325,19 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
           </Button>
         </If>
 
+        <DragGhostOverlay
+          active={() => {
+            const sec = sectionReorder.state();
+            if (sec) {
+              return { label: sec.label, point: sec.point, icon: sectionReorder.icon() };
+            }
+            const tab = tabReorder.state();
+            if (tab) {
+              return { label: tab.label, point: tab.point, icon: tabReorder.icon() };
+            }
+            return null;
+          }}
+        />
         <Scroll horizontal focusable={false} style={{ flex: 1, minWidth: 0 }}>
           <View
             style={{
@@ -321,199 +349,289 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             }}
           >
             {/* Section Stage Tabs */}
-            <Each of={resources.openSections()} key={(sec) => sec}>
-              {(sec, idx) => {
-                const selected = () => isSectionSelected(sec());
-                const meta = () => sectionMeta(sec());
-                return (
-                  <View
-                    style={{
-                      height: 26,
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      borderRadius: radius(8),
-                      backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
-                    }}
-                  >
-                    <Button
-                      ref={
-                        idx() === 0
-                          ? (node) => {
-                              firstControl = node;
-                              if (resources.focusRequest()) {
-                                resources.focusHandled();
-                                if (props.docked) node.focus();
-                              }
-                            }
-                          : undefined
-                      }
-                      selected={selected()}
-                      accessibilityLabel={meta().a11y}
-                      onPress={inputAction(resources.inventory, {
-                        sessionId,
-                        kind: sec(),
-                      })}
-                      style={{
-                        minHeight: 26,
-                        height: 26,
-                        paddingLeft: 8,
-                        paddingRight: 4,
-                        borderRadius: radius(8),
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        justifyContent: 'flex-start',
-                        gap: 6,
-                        maxWidth: 176,
-                      }}
-                      hoverStyle={{ opacity: 0.9 }}
-                      activeStyle={{ opacity: 0.78 }}
-                      focusStyle={{ backgroundColor: C.pressed }}
-                    >
-                      <Icon
-                        name={meta().icon}
-                        size={13}
-                        color={selected() ? C.text : C.secondary}
-                      />
-                      <Text
-                        style={[
-                          {
-                            ...captionTextStyle,
-                            color: selected() ? C.text : C.secondary,
-                            fontWeight: selected() ? fontWeights.medium : undefined,
-                            flexShrink: 1,
-                            minWidth: 0,
-                          },
-                          { numberOfLines: 1 },
-                        ]}
+            <If when={resources.openSections().length > 0}>
+              <View
+                ref={sectionReorder.setTrackRef}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  position: 'relative',
+                }}
+              >
+                <Each of={resources.openSections()} key={(sec) => sec}>
+                  {(sec, idx) => {
+                    const selected = () => isSectionSelected(sec());
+                    const meta = () => sectionMeta(sec());
+                    const dragging = () => sectionReorder.state()?.id === sec();
+                    const dragHandlers = sectionReorder.draggableProps(
+                      () => sec(),
+                      () => ({
+                        label: meta().label,
+                        icon: meta().icon,
+                        disabled: resources.openSections().length <= 1,
+                      }),
+                    );
+                    return (
+                      <View
+                        ref={sectionReorder.registerSlot(sec())}
+                        style={{
+                          height: 26,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          borderRadius: radius(8),
+                          backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
+                          opacity: dragging() ? 0.35 : 1,
+                        }}
                       >
-                        {meta().label}
-                      </Text>
-                    </Button>
-                    <Button
-                      accessibilityLabel={tr('Close {name}', { name: meta().label })}
-                      onPress={inputAction(resources.closeSection, {
-                        sessionId,
-                        section: sec(),
-                      })}
-                      style={{
-                        width: 22,
-                        height: 22,
-                        marginRight: 2,
-                        borderRadius: radius(4),
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                      focusStyle={quietFocusStyle()}
-                    >
-                      <Icon name="close" size={12} color={C.muted} />
-                    </Button>
-                  </View>
-                );
-              }}
-            </Each>
+                        <Button
+                          ref={
+                            idx() === 0
+                              ? (node) => {
+                                  firstControl = node;
+                                  if (resources.focusRequest()) {
+                                    resources.focusHandled();
+                                    if (props.docked) node.focus();
+                                  }
+                                }
+                              : undefined
+                          }
+                          selected={selected()}
+                          accessibilityLabel={meta().a11y}
+                          onPress={inputAction(resources.inventory, {
+                            sessionId,
+                            kind: sec(),
+                          })}
+                          {...dragHandlers}
+                          style={{
+                            minHeight: 26,
+                            height: 26,
+                            paddingLeft: 8,
+                            paddingRight: 4,
+                            borderRadius: radius(8),
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'flex-start',
+                            gap: 6,
+                            maxWidth: 176,
+                            cursor:
+                              resources.openSections().length > 1
+                                ? dragging()
+                                  ? 'grabbing'
+                                  : 'grab'
+                                : 'pointer',
+                          }}
+                          hoverStyle={{ opacity: 0.9 }}
+                          activeStyle={{ opacity: 0.78 }}
+                          focusStyle={{ backgroundColor: C.pressed }}
+                        >
+                          <Icon
+                            name={meta().icon}
+                            size={13}
+                            color={selected() ? C.text : C.secondary}
+                          />
+                          <Text
+                            style={[
+                              {
+                                ...captionTextStyle,
+                                color: selected() ? C.text : C.secondary,
+                                fontWeight: selected() ? fontWeights.medium : undefined,
+                                flexShrink: 1,
+                                minWidth: 0,
+                              },
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            {meta().label}
+                          </Text>
+                        </Button>
+                        <Button
+                          accessibilityLabel={tr('Close {name}', { name: meta().label })}
+                          onPress={inputAction(resources.closeSection, {
+                            sessionId,
+                            section: sec(),
+                          })}
+                          style={{
+                            width: 22,
+                            height: 22,
+                            marginRight: 2,
+                            borderRadius: radius(4),
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <Icon name="close" size={12} color={C.muted} />
+                        </Button>
+                      </View>
+                    );
+                  }}
+                </Each>
+                <If when={sectionReorder.state()?.insideTrack}>
+                  <View
+                    style={[
+                      {
+                        position: 'absolute',
+                        top: 2,
+                        bottom: 2,
+                        left: sectionReorder.state()?.indicatorOffset ?? 0,
+                        width: 2,
+                        borderRadius: 1,
+                        backgroundColor: C.accent,
+                      },
+                      { pointerEvents: 'none' },
+                    ]}
+                  />
+                </If>
+              </View>
+            </If>
 
-            {/* File / PR / Diff / Image Stage Tabs */}
-            <Each of={nonTerminalTabs()} key={(tab) => tab.instance}>
-              {(tab, idx) => {
-                const selected = () => resources.active() === tab().instance;
-                const shortTitle = () => tabDisplayTitle(tab());
-                return (
-                  <View
-                    style={{
-                      height: 26,
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      borderRadius: radius(8),
-                      backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
-                    }}
-                  >
-                    <Button
-                      ref={
-                        resources.openSections().length === 0 && idx() === 0
-                          ? (node) => {
-                              firstControl = node;
-                              if (resources.focusRequest()) {
-                                resources.focusHandled();
-                                if (props.docked) node.focus();
-                              }
-                            }
-                          : undefined
-                      }
-                      selected={selected()}
-                      onPress={inputAction(resources.select, {
-                        sessionId: tab().sessionId,
-                        instance: tab().instance,
-                      })}
-                      accessibilityLabel={tr('Preview {name}', {
-                        name: tab().title,
-                      })}
-                      tooltip={textTooltip(() => tab().title, 'bottom')}
-                      style={{
-                        minHeight: 26,
-                        height: 26,
-                        paddingLeft: 8,
-                        paddingRight: 4,
-                        borderRadius: radius(8),
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        justifyContent: 'flex-start',
-                        gap: 6,
-                        maxWidth: 192,
-                      }}
-                      hoverStyle={{ opacity: 0.9 }}
-                      activeStyle={{ opacity: 0.78 }}
-                      focusStyle={{ backgroundColor: C.pressed }}
-                    >
-                      <Icon
-                        name={tabIcon(tab())}
-                        size={13}
-                        color={
-                          tab().kind === 'pr' ? C.accentText : selected() ? C.text : C.secondary
-                        }
-                      />
-                      <Text
-                        style={[
-                          {
-                            ...captionTextStyle,
-                            color: selected() ? C.text : C.secondary,
-                            fontWeight: selected() ? fontWeights.medium : undefined,
-                            flexShrink: 1,
-                            minWidth: 0,
-                          },
-                          { numberOfLines: 1 },
-                        ]}
+            {/* File / PR / Diff / Image / Notes Stage Tabs */}
+            <If when={nonTerminalTabs().length > 0}>
+              <View
+                ref={tabReorder.setTrackRef}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  position: 'relative',
+                }}
+              >
+                <Each of={nonTerminalTabs()} key={(tab) => tab.instance}>
+                  {(tab, idx) => {
+                    const selected = () => resources.active() === tab().instance;
+                    const shortTitle = () => tabDisplayTitle(tab());
+                    const tabId = () => String(tab().instance);
+                    const dragging = () => tabReorder.state()?.id === tabId();
+                    const dragHandlers = tabReorder.draggableProps(tabId, () => ({
+                      label: shortTitle(),
+                      icon: tabIcon(tab()),
+                      disabled: nonTerminalTabs().length <= 1,
+                    }));
+                    return (
+                      <View
+                        ref={tabReorder.registerSlot(tabId())}
+                        style={{
+                          height: 26,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          borderRadius: radius(8),
+                          backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
+                          opacity: dragging() ? 0.35 : 1,
+                        }}
                       >
-                        {shortTitle()}
-                      </Text>
-                    </Button>
-                    <Button
-                      onPress={inputAction(resources.closeTab, {
-                        sessionId: tab().sessionId,
-                        instance: tab().instance,
-                      })}
-                      accessibilityLabel={tr('Close {name}', {
-                        name: tab().title,
-                      })}
-                      tooltip={textTooltip(
-                        () => tr('Close {name}', { name: tab().title }),
-                        'bottom',
-                      )}
-                      style={{
-                        width: 22,
-                        height: 22,
-                        marginRight: 2,
-                        borderRadius: radius(4),
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                      focusStyle={quietFocusStyle()}
-                    >
-                      <Icon name="close" size={12} color={C.muted} />
-                    </Button>
-                  </View>
-                );
-              }}
-            </Each>
+                        <Button
+                          ref={
+                            resources.openSections().length === 0 && idx() === 0
+                              ? (node) => {
+                                  firstControl = node;
+                                  if (resources.focusRequest()) {
+                                    resources.focusHandled();
+                                    if (props.docked) node.focus();
+                                  }
+                                }
+                              : undefined
+                          }
+                          selected={selected()}
+                          onPress={inputAction(resources.select, {
+                            sessionId: tab().sessionId,
+                            instance: tab().instance,
+                          })}
+                          {...dragHandlers}
+                          accessibilityLabel={tr('Preview {name}', {
+                            name: tab().title,
+                          })}
+                          tooltip={textTooltip(() => tab().title, 'bottom')}
+                          style={{
+                            minHeight: 26,
+                            height: 26,
+                            paddingLeft: 8,
+                            paddingRight: 4,
+                            borderRadius: radius(8),
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'flex-start',
+                            gap: 6,
+                            maxWidth: 192,
+                            cursor:
+                              nonTerminalTabs().length > 1
+                                ? dragging()
+                                  ? 'grabbing'
+                                  : 'grab'
+                                : 'pointer',
+                          }}
+                          hoverStyle={{ opacity: 0.9 }}
+                          activeStyle={{ opacity: 0.78 }}
+                          focusStyle={{ backgroundColor: C.pressed }}
+                        >
+                          <Icon
+                            name={tabIcon(tab())}
+                            size={13}
+                            color={
+                              tab().kind === 'pr' ? C.accentText : selected() ? C.text : C.secondary
+                            }
+                          />
+                          <Text
+                            style={[
+                              {
+                                ...captionTextStyle,
+                                color: selected() ? C.text : C.secondary,
+                                fontWeight: selected() ? fontWeights.medium : undefined,
+                                flexShrink: 1,
+                                minWidth: 0,
+                              },
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            {shortTitle()}
+                          </Text>
+                        </Button>
+                        <Button
+                          onPress={inputAction(resources.closeTab, {
+                            sessionId: tab().sessionId,
+                            instance: tab().instance,
+                          })}
+                          accessibilityLabel={tr('Close {name}', {
+                            name: tab().title,
+                          })}
+                          tooltip={textTooltip(
+                            () => tr('Close {name}', { name: tab().title }),
+                            'bottom',
+                          )}
+                          style={{
+                            width: 22,
+                            height: 22,
+                            marginRight: 2,
+                            borderRadius: radius(4),
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <Icon name="close" size={12} color={C.muted} />
+                        </Button>
+                      </View>
+                    );
+                  }}
+                </Each>
+                <If when={tabReorder.state()?.insideTrack}>
+                  <View
+                    style={[
+                      {
+                        position: 'absolute',
+                        top: 2,
+                        bottom: 2,
+                        left: tabReorder.state()?.indicatorOffset ?? 0,
+                        width: 2,
+                        borderRadius: 1,
+                        backgroundColor: C.accent,
+                      },
+                      { pointerEvents: 'none' },
+                    ]}
+                  />
+                </If>
+              </View>
+            </If>
 
             {/* + New Tab Button right after the last tab */}
             <Button

@@ -684,6 +684,29 @@ fn pressed(window: Option<&NSWindow>, e: &NSEvent) {
     }
 }
 
+pub(crate) fn deactivated() {
+    press_beyond_all();
+}
+
+pub(crate) fn resign_key_unfocused() {
+    let open: Vec<Rc<Popup>> = OPEN.with_borrow(|o| o.clone());
+    if open.is_empty() {
+        return;
+    }
+    let mut told: Vec<(u64, NodeId)> = Vec::new();
+    for popup in &open {
+        let own_key = popup.owner.isKeyWindow()
+            || open
+                .iter()
+                .any(|p| p.owner == popup.owner && p.panel.isKeyWindow());
+        if own_key || told.contains(&(popup.surface, popup.root_id)) {
+            continue;
+        }
+        told.push((popup.surface, popup.root_id));
+        press_beyond(popup.surface, popup.root_id);
+    }
+}
+
 fn press_beyond_all() {
     let mut told: Vec<(u64, NodeId)> =
         OPEN.with_borrow(|o| o.iter().map(|p| (p.surface, p.root_id)).collect());

@@ -324,6 +324,7 @@ fn install(mtm: MainThreadMarker) {
     // longer held, and their releases may never come. No release is made
     // up for them.
     let resigned = RcBlock::new(|_: NonNull<NSNotification>| {
+        crate::popup::deactivated();
         for surface in surfaces() {
             crate::keyboard::deactivated(&surface);
         }

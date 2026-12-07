@@ -259,7 +259,12 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
             </View>
           }
         >
-          <View style={{ padding: 10, gap: 8 }}>
+          <View
+            onFocusOut={() => {
+              if (url() && editing()) editing.set(false);
+            }}
+            style={{ padding: 10, gap: 8 }}
+          >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
               <Icon name="globe" size={14} color={C.muted} />
               <Input
@@ -269,6 +274,9 @@ export function createWebEmbedBlockView(callbacks?: WebEmbedCallbacks) {
                   if (urlError()) urlError.set('');
                 }}
                 onSubmit={commitUrl}
+                onKeyDown={({ key }) => {
+                  if (key === 'Escape' && url()) editing.set(false);
+                }}
                 placeholder="https://example.com"
                 autoFocus
                 style={{

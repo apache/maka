@@ -4868,6 +4868,17 @@ export function Conversation(props: ConversationProps) {
   };
   const inspectorSideBySide = signal(false);
   const inspectorWidth = 284;
+  effect(() => {
+    if (
+      focused() &&
+      props.visible() &&
+      !hasOpenModalSurface() &&
+      inspectorOpen() &&
+      !inspectorSideBySide()
+    ) {
+      return keymap.bind('escape', () => inspectorOpen.set(false), { when: 'always' });
+    }
+  });
   const ownHandle: ConversationHandle = {
     navigateAdjacentTurn,
     inspectorInset: () =>
@@ -6685,6 +6696,20 @@ export function Conversation(props: ConversationProps) {
             );
           }}
         </Each>
+        <If
+          when={
+            inspectorOpen() &&
+            !inspectorSideBySide() &&
+            !ownHandle.empty() &&
+            platform.idiom !== 'terminal'
+          }
+        >
+          <View
+            accessibilityElementsHidden
+            onPress={() => inspectorOpen.set(false)}
+            style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}
+          />
+        </If>
         <If when={inspectorOpen() && !ownHandle.empty() && platform.idiom !== 'terminal'}>
           <View
             style={

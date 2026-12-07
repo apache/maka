@@ -143,8 +143,12 @@ export function SpecBlockView(props: RichNodeViewProps) {
           </View>
           <Input
             multiline
+            autoFocus
             value={draft()}
             onChange={({ value }) => draft.set(value)}
+            onKeyDown={({ key }) => {
+              if (key === 'Escape') editing.set(false);
+            }}
             style={{
               ...captionTextStyle,
               minHeight: 160,
