@@ -253,51 +253,136 @@ export interface QuickToolsDeployment {
   ): Promise<{ next(): Promise<DeploymentRef | null>; close(): Promise<void> }>;
 }
 
+export type LegacyDisabledMigrationErrorCode = 'rejected' | 'conflict';
+
+export class LegacyDisabledMigrationError extends Error {
+  readonly code: LegacyDisabledMigrationErrorCode;
+  readonly reason: string | undefined;
+
+  constructor(code: LegacyDisabledMigrationErrorCode, reason?: string) {
+    super(code);
+    this.code = code;
+    this.reason = reason;
+  }
+}
+
 export interface LegacyDisabledStorage {
   getItem(key: string): Promise<string | null>;
+  setItem(key: string, value: string): Promise<void>;
   removeItem(key: string): Promise<void>;
+}
+
+export interface MigrateLegacyDisabledOptions {
+  readonly initialInventory?: QuickToolsInventory;
+  readonly shouldRetryError?: (reason: unknown, attempt: number) => Promise<boolean>;
 }
 
 const MAX_MIGRATION_ATTEMPTS = 3;
 
+function parseLegacyDisabledKeys(raw: string): string[] | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      !Array.isArray(parsed) ||
+      !parsed.every((item): item is string => typeof item === 'string')
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function parseEntryPath(entry: string): string[] | null {
+  try {
+    const parsed: unknown = JSON.parse(entry);
+    if (Array.isArray(parsed) && parsed.every((part): part is string => typeof part === 'string')) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function pruneLegacyDisabledPlugins(
+  storage: LegacyDisabledStorage,
+  pathsToRemove: readonly (readonly string[])[],
+): Promise<boolean> {
+  if (pathsToRemove.length === 0) return false;
+  const raw = await storage.getItem(LEGACY_DISABLED_PLUGINS_KEY);
+  if (raw === null) return false;
+  const parsed = parseLegacyDisabledKeys(raw);
+  if (parsed === null) {
+    await storage.removeItem(LEGACY_DISABLED_PLUGINS_KEY);
+    return true;
+  }
+  const { value: normalized, migrated } = migrateDisabledPlugins(parsed);
+  const remaining = normalized.filter((entry) => {
+    const path = parseEntryPath(entry);
+    return path === null || !pathsToRemove.some((target) => sameStringArray(path, target));
+  });
+  if (remaining.length === 0) {
+    await storage.removeItem(LEGACY_DISABLED_PLUGINS_KEY);
+    return true;
+  }
+  if (migrated || remaining.length !== normalized.length) {
+    await storage.setItem(LEGACY_DISABLED_PLUGINS_KEY, JSON.stringify(remaining));
+    return true;
+  }
+  return false;
+}
+
 export async function migrateLegacyDisabledPlugins(
   storage: LegacyDisabledStorage,
   deployment: QuickToolsDeployment,
-  initialInventory?: QuickToolsInventory,
-): Promise<{ inventory: QuickToolsInventory; migrated: boolean }> {
-  let inventory = initialInventory ?? (await deployment.instances());
+  options?: MigrateLegacyDisabledOptions,
+): Promise<{ inventory: QuickToolsInventory; migrated: boolean; damaged: boolean }> {
+  let inventory = options?.initialInventory ?? (await deployment.instances());
   const raw = await storage.getItem(LEGACY_DISABLED_PLUGINS_KEY);
-  if (raw === null) return { inventory, migrated: false };
-  const parsed: unknown = JSON.parse(raw);
-  if (!Array.isArray(parsed) || !parsed.every((item): item is string => typeof item === 'string')) {
-    throw new Error('The legacy disabled quick tools list is damaged.');
+  if (raw === null) return { inventory, migrated: false, damaged: false };
+  const parsed = parseLegacyDisabledKeys(raw);
+  if (parsed === null) {
+    // Drop corrupted legacy JSON so startup converges instead of wedging every launch.
+    await storage.removeItem(LEGACY_DISABLED_PLUGINS_KEY);
+    return { inventory, migrated: true, damaged: true };
   }
   for (let attempt = 0; attempt < MAX_MIGRATION_ATTEMPTS; attempt += 1) {
     const { targetsToDisable } = planLegacyDisabledMigration(parsed, inventory.instances);
     if (targetsToDisable.length === 0) {
       await storage.removeItem(LEGACY_DISABLED_PLUGINS_KEY);
-      return { inventory, migrated: true };
+      return { inventory, migrated: true, damaged: false };
     }
     const [primary, ...related] = targetsToDisable;
-    const result = await deployment.setEnabled({
-      expectedRevision: inventory.source.revision,
-      instance: primary!,
-      enabled: false,
-      ...(related.length > 0 ? { related } : {}),
-    });
+    let result: ManagementResultForDeploymentRef;
+    try {
+      result = await deployment.setEnabled({
+        expectedRevision: inventory.source.revision,
+        instance: primary!,
+        enabled: false,
+        ...(related.length > 0 ? { related } : {}),
+      });
+    } catch (reason) {
+      if (
+        attempt + 1 < MAX_MIGRATION_ATTEMPTS &&
+        options?.shouldRetryError &&
+        (await options.shouldRetryError(reason, attempt))
+      ) {
+        inventory = await deployment.instances();
+        continue;
+      }
+      throw reason;
+    }
     if (result.status === 'conflict') {
       inventory = await deployment.instances();
       continue;
     }
     if (result.status === 'rejected') {
-      throw new Error(
-        `Could not migrate disabled quick tools: ${result.diagnostic ?? result.reason}`,
-      );
+      throw new LegacyDisabledMigrationError('rejected', result.diagnostic ?? result.reason);
     }
     await storage.removeItem(LEGACY_DISABLED_PLUGINS_KEY);
-    return { inventory: await deployment.instances(), migrated: true };
+    return { inventory: await deployment.instances(), migrated: true, damaged: false };
   }
-  throw new Error(
-    'Could not migrate disabled quick tools because plugin configuration kept changing.',
-  );
+  throw new LegacyDisabledMigrationError('conflict');
 }

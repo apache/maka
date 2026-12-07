@@ -57,7 +57,7 @@ import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/wor
 import { createSettingsList } from './settingsList';
 import { stateLayer } from './ui';
 import { PluginIcon } from './PluginIcon';
-import { groupEnabledState, type PluginEntryGroup } from './pluginGrouping';
+import type { PluginEntryGroup } from './pluginGrouping';
 import { localizedPresentation, searchLabels, tr } from './locale';
 import { contributionTitle } from './plugins/context';
 import {
@@ -72,7 +72,10 @@ import {
   disabledQuickToolPrefixes,
   groupQuickTools,
   isQuickToolInstance,
+  LEGACY_DISABLED_PLUGINS_KEY,
+  LegacyDisabledMigrationError,
   migrateLegacyDisabledPlugins,
+  pruneLegacyDisabledPlugins,
   quickToolGroupEnabled,
   quickToolGroups,
   quickToolToggleTargets,
@@ -92,7 +95,7 @@ import {
   settingsColumnStyle,
   settingsInset,
 } from './SettingsPage';
-import { errorText, renderText, UiError } from './text';
+import { errorMessage, errorText, renderText, UiError } from './text';
 
 export type { QuickToolsDeployment, QuickToolsInventory };
 
@@ -130,6 +133,32 @@ export type Attached = { tool: UiContributionRef; handle: QuickToolHandle };
 
 const ENABLED_KEY = 'maka.quick-launcher.tools-enabled';
 const MAX_TOGGLE_ATTEMPTS = 2;
+const WATCH_RETRY_DELAYS_MS = [500, 1500, 5000] as const;
+const JOURNAL_BUSY_DELAYS_MS = [250, 500] as const;
+
+function isJournalBusy(reason: unknown): boolean {
+  const detail = errorMessage(reason);
+  return (
+    detail === 'client journal still has active preparation' ||
+    detail === 'client operation ended before dispatch'
+  );
+}
+
+function toQuickToolsError(reason: unknown): unknown {
+  if (reason instanceof LegacyDisabledMigrationError) {
+    return reason.code === 'conflict'
+      ? new UiError(
+          'Plugin configuration changed elsewhere. Discard this edit and refresh before trying again.',
+        )
+      : new UiError('Plugin change rejected: {reason}', {
+          reason: reason.reason ?? 'unknown',
+        });
+  }
+  if (isJournalBusy(reason)) {
+    return new UiError('Earlier settings actions must be resolved before another change.');
+  }
+  return reason;
+}
 
 export function quickPluginName(tool: UiContributionRef): string {
   const { presentation, package: owner } = tool.instance;
@@ -151,7 +180,6 @@ export type QuickToolPlugin = {
   readonly title: string;
   readonly icon: string | null | undefined;
   readonly enabled: boolean;
-  readonly parentDisabled: boolean;
   readonly canToggle: boolean;
 };
 
@@ -213,6 +241,24 @@ export function createQuickTools(
     return next;
   };
 
+  const activeTimers = new Set<() => void>();
+  const waitMs = (ms: number): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (!alive) {
+        resolve(false);
+        return;
+      }
+      const finish = (completed: boolean) => {
+        clearTimeout(id);
+        activeTimers.delete(cancel);
+        resolve(completed);
+      };
+      const cancel = () => finish(false);
+      const id = setTimeout(() => finish(true), ms);
+      activeTimers.add(cancel);
+    });
+
+  let hasResidualLegacyDisabled = false;
   let watchSubscription: { close(): Promise<void> } | null = null;
   let watchGeneration = 0;
 
@@ -229,7 +275,11 @@ export function createQuickTools(
     const isCurrent = () => alive && ticket === watchGeneration;
     void (async () => {
       let source = initialSource;
+      let previousWatchSource: QuickToolsInventory['source'] | null = null;
+      let stalledAttempts = 0;
       while (isCurrent()) {
+        const startSource = source;
+        let advanced = false;
         let stream: { next(): Promise<typeof source | null>; close(): Promise<void> } | undefined;
         try {
           stream = await deployment.watch!(source);
@@ -242,20 +292,47 @@ export function createQuickTools(
             const nextSource = await stream.next();
             if (!isCurrent()) return;
             if (nextSource === null) break;
+            if (!sameValue(nextSource, source)) {
+              advanced = true;
+              stalledAttempts = 0;
+            }
             source = nextSource;
             await refreshInventory();
           }
         } catch {
           if (!isCurrent()) return;
-          const refreshed = await refreshInventory().catch(() => null);
-          if (!isCurrent() || !refreshed) return;
-          source = refreshed.source;
         } finally {
           if (stream) {
             if (watchSubscription === stream) watchSubscription = null;
             await stream.close().catch(() => {});
           }
         }
+        if (!isCurrent()) return;
+        const refreshed = await refreshInventory().catch(() => null);
+        if (!isCurrent()) return;
+        if (refreshed && !sameValue(refreshed.source, startSource)) {
+          source = refreshed.source;
+          previousWatchSource = startSource;
+          stalledAttempts = 0;
+          continue;
+        }
+        if (advanced) {
+          previousWatchSource = startSource;
+          stalledAttempts = 0;
+          continue;
+        }
+        const repeated =
+          previousWatchSource !== null && sameValue(previousWatchSource, startSource);
+        previousWatchSource = startSource;
+        stalledAttempts += 1;
+        if (stalledAttempts > WATCH_RETRY_DELAYS_MS.length) return;
+        const delay =
+          WATCH_RETRY_DELAYS_MS[
+            repeated
+              ? Math.min(stalledAttempts, WATCH_RETRY_DELAYS_MS.length) - 1
+              : stalledAttempts - 1
+          ]!;
+        if (!(await waitMs(delay)) || !isCurrent()) return;
       }
     })();
   };
@@ -263,8 +340,14 @@ export function createQuickTools(
   if (deployment) {
     void track(async () => {
       try {
-        const result = await migrateLegacyDisabledPlugins(Storage, deployment);
+        const result = await migrateLegacyDisabledPlugins(Storage, deployment, {
+          shouldRetryError: async (reason, attempt) => {
+            if (!isJournalBusy(reason) || attempt >= JOURNAL_BUSY_DELAYS_MS.length) return false;
+            return waitMs(JOURNAL_BUSY_DELAYS_MS[attempt]!);
+          },
+        });
         if (!alive) return;
+        hasResidualLegacyDisabled = false;
         batch(() => {
           inventory.set(result.inventory);
           failure.set(null);
@@ -273,11 +356,13 @@ export function createQuickTools(
         startWatch(result.inventory.source);
       } catch (reason) {
         if (!alive) return;
+        hasResidualLegacyDisabled =
+          (await Storage.getItem(LEGACY_DISABLED_PLUGINS_KEY).catch(() => null)) !== null;
         const fallback = await deployment.instances().catch(() => null);
         if (!alive) return;
         batch(() => {
           if (fallback) inventory.set(fallback);
-          failure.set(reason);
+          failure.set(toQuickToolsError(reason));
           ready.set(fallback !== null);
         });
         if (fallback) startWatch(fallback.source);
@@ -288,6 +373,7 @@ export function createQuickTools(
   cleanup(() => {
     alive = false;
     watchGeneration += 1;
+    for (const cancel of [...activeTimers]) cancel();
     const current = watchSubscription;
     watchSubscription = null;
     void current?.close().catch(() => {});
@@ -347,7 +433,6 @@ export function createQuickTools(
           sameStringArray(item.instance.instance, uiMember.instance),
         );
         const isEnabled = quickToolGroupEnabled(group);
-        const state = groupEnabledState(group.members);
         return {
           key: group.id,
           group,
@@ -356,7 +441,6 @@ export function createQuickTools(
           title: memberTools.length === 1 ? title(memberTools[0]!) : managedPluginName(uiMember),
           icon: uiMember.presentation?.icon,
           enabled: isEnabled,
-          parentDisabled: state.allParentDisabled,
           canToggle: ready() && !mutating() && quickToolToggleTargets(group, !isEnabled).length > 0,
         };
       });
@@ -369,7 +453,6 @@ export function createQuickTools(
       title: group.tools.length > 1 ? quickPluginName(group.primary) : title(group.primary),
       icon: group.primary.instance.presentation?.icon,
       enabled: true,
-      parentDisabled: false,
       canToggle: false,
     }));
   });
@@ -378,12 +461,13 @@ export function createQuickTools(
 
   const toggleGroupById = (groupId: string, desiredEnabled: boolean) => {
     if (!deployment || !ready() || mutating()) return;
+    mutating.set(true);
     void track(async () => {
-      if (!alive) return;
-      mutating.set(true);
       try {
+        if (!alive) return;
         failure.set(null);
         let current = inventory() ?? (await deployment.instances());
+        let journalRetries = 0;
         for (let attempt = 0; attempt < MAX_TOGGLE_ATTEMPTS; attempt += 1) {
           const group = quickToolGroups(current.instances).find((item) => item.id === groupId);
           if (!group) {
@@ -396,12 +480,24 @@ export function createQuickTools(
             return;
           }
           const [primary, ...rest] = targets;
-          const result = await deployment.setEnabled({
-            expectedRevision: current.source.revision,
-            instance: primary!.instance,
-            enabled: desiredEnabled,
-            ...(rest.length > 0 ? { related: rest.map((member) => member.instance) } : {}),
-          });
+          let result: ManagementResultForDeploymentRef;
+          try {
+            result = await deployment.setEnabled({
+              expectedRevision: current.source.revision,
+              instance: primary!.instance,
+              enabled: desiredEnabled,
+              ...(rest.length > 0 ? { related: rest.map((member) => member.instance) } : {}),
+            });
+          } catch (reason) {
+            if (isJournalBusy(reason) && journalRetries < JOURNAL_BUSY_DELAYS_MS.length) {
+              const delay = JOURNAL_BUSY_DELAYS_MS[journalRetries++]!;
+              if (!(await waitMs(delay)) || !alive) return;
+              current = await deployment.instances();
+              attempt -= 1;
+              continue;
+            }
+            throw reason;
+          }
           if (result.status === 'conflict') {
             current = await deployment.instances();
             continue;
@@ -411,6 +507,14 @@ export function createQuickTools(
               reason: result.diagnostic ?? result.reason,
             });
           }
+          if (hasResidualLegacyDisabled) {
+            await pruneLegacyDisabledPlugins(
+              Storage,
+              group.members.map((member) => member.path),
+            ).catch(() => {});
+            hasResidualLegacyDisabled =
+              (await Storage.getItem(LEGACY_DISABLED_PLUGINS_KEY).catch(() => null)) !== null;
+          }
           await refreshInventory();
           return;
         }
@@ -418,7 +522,7 @@ export function createQuickTools(
           'Plugin configuration changed elsewhere. Discard this edit and refresh before trying again.',
         );
       } catch (reason) {
-        if (alive) failure.set(reason);
+        if (alive) failure.set(toQuickToolsError(reason));
       } finally {
         if (alive) mutating.set(false);
       }
@@ -558,6 +662,12 @@ export function QuickToolSettings(props: {
   const terminal = platform.idiom === 'terminal';
   const entries = () => quick.entries().filter((item) => item.tool.key === props.tool.key);
   const page = () => quick.page(props.tool);
+  const commandProblem = () => {
+    const reason = quick.commands.failure();
+    return reason === null
+      ? ''
+      : renderText(errorText(reason, 'Could not load or save quick tool settings.'));
+  };
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
       <If when={entries().length > 0}>
@@ -578,7 +688,7 @@ export function QuickToolSettings(props: {
           </View>
         </Scroll>
       </If>
-      <If when={quick.commands.failure() !== null}>
+      <If when={commandProblem() !== ''}>
         <View
           style={{
             ...settingsColumnStyle(),
@@ -586,11 +696,7 @@ export function QuickToolSettings(props: {
             paddingBottom: terminal ? 0 : 12,
           }}
         >
-          <SettingsProblem
-            message={renderText(
-              errorText(quick.commands.failure(), 'Could not load or save quick tool settings.'),
-            )}
-          />
+          <SettingsProblem message={commandProblem()} />
         </View>
       </If>
       <If when={page() !== undefined}>
@@ -866,6 +972,12 @@ export function QuickToolsSettings(props: {
         : plugin.tools.length === 1
           ? summary(plugin.tools[0]!)
           : '';
+  const problemMessage = () => {
+    const reason = quick.failure() ?? quick.commands.failure();
+    return reason === null
+      ? ''
+      : renderText(errorText(reason, 'Could not load or save quick tool settings.'));
+  };
   return (
     <If
       when={selected() === null && activeGroup() === null}
@@ -921,15 +1033,8 @@ export function QuickToolsSettings(props: {
             </SettingsAnchor>
           </If>
         </SettingsSection>
-        <If when={quick.failure() !== null || quick.commands.failure() !== null}>
-          <SettingsProblem
-            message={renderText(
-              errorText(
-                quick.failure() ?? quick.commands.failure(),
-                'Could not load or save quick tool settings.',
-              ),
-            )}
-          />
+        <If when={problemMessage() !== ''}>
+          <SettingsProblem message={problemMessage()} />
         </If>
         <If when={quick.enabled()}>
           <SettingsSection

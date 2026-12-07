@@ -23,8 +23,10 @@ import {
   disabledQuickToolPrefixes,
   groupQuickTools,
   LEGACY_DISABLED_PLUGINS_KEY,
+  LegacyDisabledMigrationError,
   migrateDisabledPlugins,
   migrateLegacyDisabledPlugins,
+  pruneLegacyDisabledPlugins,
   quickToolGroups,
   quickToolToggleTargets,
   resolveQuickToolPage,
@@ -63,6 +65,9 @@ function makeMemoryStorage(initial = {}) {
     map,
     async getItem(key) {
       return map.has(key) ? map.get(key) : null;
+    },
+    async setItem(key, value) {
+      map.set(key, value);
     },
     async removeItem(key) {
       map.delete(key);
@@ -449,7 +454,62 @@ test('migrateLegacyDisabledPlugins cleans up obsolete empty or already-disabled 
   assert.equal(storage.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
 });
 
-test('migrateLegacyDisabledPlugins preserves legacy key on rejection or damaged JSON so retry never loses data', async () => {
+test('migrateLegacyDisabledPlugins raises structured errors on rejection/conflict and converges damaged JSON', async () => {
+  const makeDeployment = (mode) => ({
+    async instances() {
+      return {
+        source: { stateDomain: 'local', deployment: 'app', revision: 1 },
+        instances: [
+          makeManaged({
+            instance: ['id-calc'],
+            path: ['calculator-ui'],
+            packageId: 'maka.calculator',
+            disabled: false,
+            contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
+          }),
+        ],
+      };
+    },
+    async setEnabled() {
+      if (mode === 'conflict') return { status: 'conflict', currentRevision: 2 };
+      return { status: 'rejected', reason: 'instance_unavailable', diagnostic: 'locked' };
+    },
+  });
+
+  const rejectedStorage = makeMemoryStorage({
+    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([JSON.stringify(['calculator-ui'])]),
+  });
+  await assert.rejects(
+    () => migrateLegacyDisabledPlugins(rejectedStorage, makeDeployment('rejected')),
+    (err) =>
+      err instanceof LegacyDisabledMigrationError &&
+      err.code === 'rejected' &&
+      err.reason === 'locked',
+  );
+  assert.equal(rejectedStorage.map.has(LEGACY_DISABLED_PLUGINS_KEY), true);
+
+  const conflictStorage = makeMemoryStorage({
+    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([JSON.stringify(['calculator-ui'])]),
+  });
+  await assert.rejects(
+    () => migrateLegacyDisabledPlugins(conflictStorage, makeDeployment('conflict')),
+    (err) => err instanceof LegacyDisabledMigrationError && err.code === 'conflict',
+  );
+  assert.equal(conflictStorage.map.has(LEGACY_DISABLED_PLUGINS_KEY), true);
+
+  // Corrupted legacy JSON converges by deleting the unreadable key instead of wedging startup forever.
+  const damagedStorage = makeMemoryStorage({
+    [LEGACY_DISABLED_PLUGINS_KEY]: '{"not":"an array"}',
+  });
+  const damaged = await migrateLegacyDisabledPlugins(damagedStorage, makeDeployment('rejected'));
+  assert.equal(damaged.migrated, true);
+  assert.equal(damaged.damaged, true);
+  assert.equal(damagedStorage.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
+});
+
+test('migrateLegacyDisabledPlugins retries transient errors via hook and preserves key when retries exhaust', async () => {
+  let calls = 0;
+  let succeedOnSecond = true;
   const deployment = {
     async instances() {
       return {
@@ -466,19 +526,58 @@ test('migrateLegacyDisabledPlugins preserves legacy key on rejection or damaged 
       };
     },
     async setEnabled() {
-      return { status: 'rejected', reason: 'instance_unavailable', diagnostic: 'locked' };
+      calls += 1;
+      if (calls === 1 || !succeedOnSecond) {
+        throw new Error('client journal still has active preparation');
+      }
+      return {
+        status: 'committed',
+        value: { stateDomain: 'local', deployment: 'app', revision: 2 },
+      };
     },
   };
 
-  const rejectedStorage = makeMemoryStorage({
+  const storage = makeMemoryStorage({
     [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([JSON.stringify(['calculator-ui'])]),
   });
-  await assert.rejects(() => migrateLegacyDisabledPlugins(rejectedStorage, deployment), /locked/);
-  assert.equal(rejectedStorage.map.has(LEGACY_DISABLED_PLUGINS_KEY), true);
-
-  const damagedStorage = makeMemoryStorage({
-    [LEGACY_DISABLED_PLUGINS_KEY]: '{"not":"an array"}',
+  const res = await migrateLegacyDisabledPlugins(storage, deployment, {
+    shouldRetryError: async () => true,
   });
-  await assert.rejects(() => migrateLegacyDisabledPlugins(damagedStorage, deployment), /damaged/);
-  assert.equal(damagedStorage.map.has(LEGACY_DISABLED_PLUGINS_KEY), true);
+  assert.equal(res.migrated, true);
+  assert.equal(calls, 2);
+  assert.equal(storage.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
+
+  succeedOnSecond = false;
+  const stuckStorage = makeMemoryStorage({
+    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([JSON.stringify(['calculator-ui'])]),
+  });
+  await assert.rejects(
+    () =>
+      migrateLegacyDisabledPlugins(stuckStorage, deployment, {
+        shouldRetryError: async () => true,
+      }),
+    /client journal still has active preparation/,
+  );
+  assert.equal(stuckStorage.map.has(LEGACY_DISABLED_PLUGINS_KEY), true);
+});
+
+test('pruneLegacyDisabledPlugins removes explicitly toggled plugins so residual migration cannot revert user intent', async () => {
+  const storage = makeMemoryStorage({
+    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([
+      JSON.stringify(['conversations-ui']),
+      JSON.stringify(['calculator-ui']),
+    ]),
+  });
+  const prunedFirst = await pruneLegacyDisabledPlugins(storage, [['quick-chat-ui']]);
+  assert.equal(prunedFirst, true);
+  assert.deepEqual(JSON.parse(storage.map.get(LEGACY_DISABLED_PLUGINS_KEY)), [
+    JSON.stringify(['calculator-ui']),
+  ]);
+
+  const prunedSecond = await pruneLegacyDisabledPlugins(storage, [['calculator-ui']]);
+  assert.equal(prunedSecond, true);
+  assert.equal(storage.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
+
+  const prunedEmpty = await pruneLegacyDisabledPlugins(storage, [['calculator-ui']]);
+  assert.equal(prunedEmpty, false);
 });
