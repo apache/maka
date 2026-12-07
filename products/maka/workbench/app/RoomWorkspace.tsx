@@ -116,6 +116,16 @@ import { motionEnabled, ROOM_SPRING } from './roomMotion';
 type RoomManageOutput = Output<'agent', 'roomManage'>;
 const reasonText = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
 
+const SENDING_PLACEHOLDER: AgentRoomMessage = {
+  id: 'sending',
+  sequence: 0,
+  at: 0,
+  author: { kind: 'human' },
+  content: { text: '', attachments: [] },
+  mentions: [],
+  deliveries: [],
+};
+
 export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDirectory) {
   const known = signal(new Map<string, AgentSession>());
   const participants = signal(new Map<string, AgentRoomMember>());
@@ -1136,6 +1146,24 @@ export function RoomTimeline(props: {
   const topicDraft = signal('');
   const editingMessageId = signal<string | null>(null);
   const editDraft = signal('');
+  // The human message the composer is sending, shown until history holds the posted one.
+  // Matched by the loaded tail sequence at send time, not by clocks: a remote Host's clock
+  // can differ from this machine's.
+  const sending = signal<{ message: AgentRoomMessage; after: number } | null>(null);
+  const postedSending = (message: AgentRoomMessage) => {
+    const outgoing = sending();
+    return (
+      outgoing !== null &&
+      message.author.kind === 'human' &&
+      message.sequence > outgoing.after &&
+      message.content.text.trim() === outgoing.message.content.text.trim()
+    );
+  };
+  const visibleSending = () => {
+    const outgoing = sending();
+    if (outgoing === null || after() !== null) return null;
+    return messages().some(postedSending) ? null : outgoing.message;
+  };
 
   const rise = createAnimatedValue(motionEnabled() ? 6 : 0);
   const fade = createAnimatedValue(motionEnabled() ? 0.92 : 1);
@@ -1209,7 +1237,7 @@ export function RoomTimeline(props: {
     if (markLive) {
       const existingIds = new Set(messages().map((m) => m.id));
       for (const item of page.items) {
-        if (!existingIds.has(item.id)) liveAddedIds.add(item.id);
+        if (!existingIds.has(item.id) && !postedSending(item)) liveAddedIds.add(item.id);
       }
     }
     const merged = mode === 'replace' ? page.items : [...messages(), ...page.items];
@@ -1733,7 +1761,7 @@ export function RoomTimeline(props: {
               </View>
             </If>
 
-            <If when={ready() && messages().length === 0}>
+            <If when={ready() && messages().length === 0 && visibleSending() === null}>
               <RoomEmptySeating
                 members={members}
                 onOpenAgent={openAgent}
@@ -1793,6 +1821,54 @@ export function RoomTimeline(props: {
                 );
               }}
             </Each>
+
+            <If when={visibleSending() !== null}>
+              {(() => {
+                const outgoing = () =>
+                  visibleSending() ?? sending()?.message ?? SENDING_PLACEHOLDER;
+                const prev = () => messages().at(-1);
+                return (
+                  <RoomMessageRow
+                    sending
+                    sessionId={props.sessionId}
+                    through={throughSignal}
+                    message={outgoing}
+                    isFirst={() => messages().length === 0}
+                    isContinuation={() => isGroupContinuation(prev(), outgoing())}
+                    showDateDivider={() => {
+                      const p = prev();
+                      return !p || roomDayKey(p.at) !== roomDayKey(outgoing().at);
+                    }}
+                    dayLabel={dayLabel(outgoing().at)}
+                    timeLabel={time(outgoing().at)}
+                    isLive={() => true}
+                    isHighlighted={() => false}
+                    highlightTick={() => 0}
+                    isEditing={() => false}
+                    editDraft={() => ''}
+                    setEditDraft={() => {}}
+                    inspecting={() => null}
+                    repliedMessage={() =>
+                      outgoing().replyTo ? map().get(outgoing().replyTo!) : undefined
+                    }
+                    name={props.name}
+                    burstFor={() => 0}
+                    onReply={() => {}}
+                    onJump={(id) => void focusMessage(id)}
+                    onReact={() => {}}
+                    onTogglePin={() => {}}
+                    onStartEdit={() => {}}
+                    onSaveEdit={() => {}}
+                    onCancelEdit={() => {}}
+                    onDelete={() => {}}
+                    onOpenAgent={openAgent}
+                    onOpenLink={openLink}
+                    onPreviewImage={(image) => viewer.set(image)}
+                    onUserScroll={() => {}}
+                  />
+                );
+              })()}
+            </If>
 
             <If when={after()}>
               <Button
@@ -1874,6 +1950,14 @@ export function RoomTimeline(props: {
         openAgent={openAgent}
         posted={async () => {
           await refresh();
+        }}
+        sending={(message) => {
+          sending.set(message ? { message, after: sending()?.after ?? loadedSequence() } : null);
+          if (message && after() === null) {
+            // Following the row's layout keeps it in view even when the user was a little above the end.
+            atEnd.set(true);
+            scroll?.scrollToEnd({ animated: !reduceMotion() });
+          }
         }}
         preview={(image) => viewer.set(image)}
         attach={(handle) => {
