@@ -157,7 +157,71 @@ impl Owner {
     }
 }
 
+pub(crate) fn apply_behavior_sections(
+    mut prompt: Option<SystemPrompt>,
+    policy_revision: u64,
+    source_revision: &SourceRevision,
+    language: Language,
+    role: Option<&maka_agent_api::role::AppliedRole>,
+    session_system_prompt: Option<&str>,
+    available_roles_section: &str,
+) -> Result<Option<SystemPrompt>, String> {
+    let mut append_section = |section: &str| {
+        if section.is_empty() {
+            return;
+        }
+        let prompt = prompt.get_or_insert_with(|| {
+            let mut source = source_revision.clone();
+            source.kind = SourceKind::PromptSection;
+            SystemPrompt {
+                text: String::new(),
+                policy_revision,
+                sources: vec![source],
+            }
+        });
+        prompt.text.push_str(section);
+    };
+    if let Some(role) = role
+        && (!role.instruction.is_empty() || !role.skills.is_empty())
+    {
+        let mut section = String::from(maka_agent_facts::i18n::assistant::session_role_heading(
+            language,
+        ));
+        if !role.instruction.is_empty() {
+            section.push_str(&role.instruction);
+        }
+        if !role.skills.is_empty() {
+            section.push_str(maka_agent_facts::i18n::assistant::role_skills_heading(
+                language,
+            ));
+            section.push_str(&role.skills.join(", "));
+        }
+        append_section(&section);
+    }
+    append_section(available_roles_section);
+    if let Some(instructions) = session_system_prompt
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        let mut section = String::from(
+            maka_agent_facts::i18n::assistant::session_system_prompt_heading(language),
+        );
+        section.push_str("<session_instructions>\n");
+        section.push_str(instructions);
+        section.push_str("\n</session_instructions>");
+        append_section(&section);
+    }
+    if let Some(p) = &prompt {
+        p.validate().map_err(|_| "agent_prompt_invalid")?;
+    }
+    Ok(prompt)
+}
+
 impl Owner {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "behavior capture combines policy snapshot, workspace, role, and session instructions at admission"
+    )]
     pub(super) async fn capture_behavior(
         &self,
         workspace: Option<&Workspace>,
@@ -165,54 +229,179 @@ impl Owner {
         snapshot: &RuntimePolicySnapshot,
         language: Language,
         role: Option<&maka_agent_api::role::AppliedRole>,
+        session_system_prompt: Option<&str>,
         advertise_roles: bool,
     ) -> Result<Option<SystemPrompt>, String> {
-        let mut prompt = self
+        let prompt = self
             .capture_base_behavior(workspace, snapshot, language)
             .await?;
-        let mut append_section = |section: &str| {
-            if section.is_empty() {
-                return;
-            }
-            let prompt = prompt.get_or_insert_with(|| {
-                let mut source = self.revision.clone();
-                source.kind = SourceKind::PromptSection;
-                SystemPrompt {
-                    text: String::new(),
-                    policy_revision: snapshot.revision,
-                    sources: vec![source],
-                }
-            });
-            prompt.text.push_str(section);
-        };
-        if let Some(role) = role
-            && (!role.instruction.is_empty() || !role.skills.is_empty())
-        {
-            let mut section = String::from(
-                maka_agent_facts::i18n::assistant::session_role_heading(language),
-            );
-            if !role.instruction.is_empty() {
-                section.push_str(&role.instruction);
-            }
-            if !role.skills.is_empty() {
-                section.push_str(maka_agent_facts::i18n::assistant::role_skills_heading(
-                    language,
-                ));
-                section.push_str(&role.skills.join(", "));
-            }
-            append_section(&section);
-        }
-        if advertise_roles {
+        let roles_section = if advertise_roles {
             let available = self
                 .available_roles_for_prompt(role_workspace)
                 .await
                 .unwrap_or_default();
-            let roles_section = super::roles::format_available_roles_prompt(&available, language);
-            append_section(&roles_section);
+            super::roles::format_available_roles_prompt(&available, language)
+        } else {
+            String::new()
+        };
+        apply_behavior_sections(
+            prompt,
+            snapshot.revision,
+            &self.revision,
+            language,
+            role,
+            session_system_prompt,
+            &roles_section,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_api::role::{
+        AppliedRole, RoleLocation, RolePermissions, RoleSlug, RoleWorkspace,
+    };
+
+    fn test_source() -> SourceRevision {
+        SourceRevision {
+            kind: SourceKind::PromptSection,
+            name: "test".into(),
+            package_id: "maka.agent".into(),
+            entry_id: "agent".into(),
+            activation: "1".into(),
+            revision: "1".into(),
         }
-        if let Some(p) = &prompt {
-            p.validate().map_err(|_| "agent_prompt_invalid")?;
+    }
+
+    fn base_prompt(text: &str) -> SystemPrompt {
+        SystemPrompt {
+            text: text.into(),
+            policy_revision: 3,
+            sources: vec![test_source()],
         }
-        Ok(prompt)
+    }
+
+    fn test_role(instruction: &str) -> AppliedRole {
+        AppliedRole {
+            slug: RoleSlug::parse("reviewer").expect("valid slug"),
+            name: "Reviewer".into(),
+            description: "Code reviewer".into(),
+            location: Some(RoleLocation::ProjectMaka),
+            instruction: instruction.into(),
+            backend: None,
+            backend_label: None,
+            backend_source_name: None,
+            permissions: RolePermissions::default(),
+            workspace: RoleWorkspace::default(),
+            skills: vec![],
+        }
+    }
+
+    #[test]
+    fn unset_or_blank_session_system_prompt_leaves_prompt_unchanged() {
+        let base = base_prompt("Base instructions\n\nWorkspace AGENTS.md");
+        let unchanged = apply_behavior_sections(
+            Some(base.clone()),
+            3,
+            &test_source(),
+            Language::EN,
+            None,
+            None,
+            "",
+        )
+        .expect("compose without session prompt");
+        assert_eq!(unchanged, Some(base.clone()));
+
+        let blank = apply_behavior_sections(
+            Some(base.clone()),
+            3,
+            &test_source(),
+            Language::EN,
+            None,
+            Some("   \n\t "),
+            "",
+        )
+        .expect("compose with blank session prompt");
+        assert_eq!(blank, Some(base));
+
+        let empty_base =
+            apply_behavior_sections(None, 3, &test_source(), Language::EN, None, None, "")
+                .expect("empty base without session prompt");
+        assert_eq!(empty_base, None);
+    }
+
+    #[test]
+    fn session_system_prompt_injects_after_workspace_role_and_available_roles() {
+        let base = base_prompt(
+            "Base instructions\n\n<global_instruction>\nGlobal\n</global_instruction>\n\nWorkspace AGENTS.md",
+        );
+        let role = test_role("Check error handling carefully.");
+        let available_roles = "\n\n# Available Agent Roles\n- reviewer";
+
+        let composed = apply_behavior_sections(
+            Some(base),
+            3,
+            &test_source(),
+            Language::EN,
+            Some(&role),
+            Some("  Reply in concise bullet points.  "),
+            available_roles,
+        )
+        .expect("compose with session prompt")
+        .expect("prompt must exist");
+
+        let workspace_idx = composed
+            .text
+            .find("Workspace AGENTS.md")
+            .expect("workspace");
+        let role_idx = composed
+            .text
+            .find("Check error handling carefully.")
+            .expect("role");
+        let avail_idx = composed
+            .text
+            .find("# Available Agent Roles")
+            .expect("available roles");
+        let heading_idx = composed
+            .text
+            .find("# Session instructions")
+            .expect("session heading");
+        let block_idx = composed
+            .text
+            .find(
+                "<session_instructions>\nReply in concise bullet points.\n</session_instructions>",
+            )
+            .expect("session block");
+
+        assert!(workspace_idx < role_idx);
+        assert!(role_idx < avail_idx);
+        assert!(avail_idx < heading_idx);
+        assert!(heading_idx < block_idx);
+    }
+
+    #[test]
+    fn session_system_prompt_creates_valid_prompt_when_base_is_none() {
+        let composed = apply_behavior_sections(
+            None,
+            7,
+            &test_source(),
+            Language::ZH_CN,
+            None,
+            Some("始终使用中文简短回复。"),
+            "",
+        )
+        .expect("compose from None base")
+        .expect("prompt must be created");
+
+        assert_eq!(composed.policy_revision, 7);
+        assert!(!composed.sources.is_empty());
+        assert!(composed.text.contains("# 会话级系统提示词"));
+        assert!(
+            composed.text.contains(
+                "<session_instructions>\n始终使用中文简短回复。\n</session_instructions>"
+            )
+        );
+        composed.validate().expect("composed prompt must validate");
     }
 }

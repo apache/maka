@@ -69,6 +69,8 @@ mod execution;
 pub use execution::*;
 mod compaction;
 pub use compaction::*;
+mod system_prompt;
+pub use system_prompt::*;
 mod session_tools;
 pub use session_tools::*;
 
@@ -354,6 +356,9 @@ pub struct Create {
     #[serde(default)]
     #[schemars(extend("uniqueItems" = true))]
     pub tools: Option<Vec<String>>,
+    /// Optional conversation-specific instructions appended after workspace and role rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     /// A concise, specific task name people can recognize in navigation; avoid generic worker numbers.
     #[schemars(length(min = 1))]
     pub title: String,
@@ -931,6 +936,8 @@ pub struct Session {
     pub backend: Option<BackendPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_system_prompt: bool,
     pub data_source: Box<DataSource>,
     pub permissions: WorkspacePermissions,
     pub boundary_revision: u64,
@@ -2869,6 +2876,14 @@ pub fn contract() -> Contract {
                 (
                     "setCompactionPrompt".into(),
                     method::<SetCompactionPrompt, MetadataResult>(MethodMode::Mutation),
+                ),
+                (
+                    "systemPrompt".into(),
+                    method::<SessionRead, SessionSystemPrompt>(MethodMode::Query),
+                ),
+                (
+                    "setSystemPrompt".into(),
+                    method::<SetSessionSystemPrompt, MetadataResult>(MethodMode::Mutation),
                 ),
                 (
                     "compact".into(),

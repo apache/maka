@@ -330,6 +330,7 @@ impl Owner {
             backend: parent.backend,
             applied_role: parent.applied_role,
             compaction_prompt: parent.compaction_prompt,
+            system_prompt: parent.system_prompt,
             collaboration_mode: CollaborationMode::Agent,
             tools,
             title: input.title,

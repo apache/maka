@@ -4,6 +4,7 @@
     "user_display_name_heading": "\n\nUser display name (JSON data for addressing):\n",
     "workspace_instructions_intro": "User instructions for this workspace and session, subject to system, developer and permission rules. Global files come from the user config directory; project files come from the session cwd.",
     "session_role_heading": "\n\n# Session role\nFollow these role instructions unless the user's explicit requirements for the current task conflict with them.\n\n",
+    "session_system_prompt_heading": "\n\n# Session instructions\nFollow these conversation-specific instructions from the user, subject to system, developer, and permission rules. They take precedence over general workspace and role defaults when they conflict, unless a later explicit user message overrides them.\n\n",
     "available_roles_heading": "\n\n# Available Agent Roles\nPass `role: \"<slug>\"` to `SessionCreate` to spawn a session preconfigured with a role's boundaries, optional backend, skills, and instructions. Manage role files in `.maka/agents/<slug>.md` or via `AgentRole` only when the user explicitly asks:\n",
     "role_skills_heading": "\n\nAssociated skills for this role (load via Skill tool when relevant): "
   },

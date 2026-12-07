@@ -993,6 +993,7 @@ impl Owner {
                             job.approval.thinking_level,
                         )),
                         compaction_prompt: None,
+                        system_prompt: None,
                         applied_role: None,
                         collaboration_mode: CollaborationMode::Agent,
                         tools: Some(allowed_tools.clone()),

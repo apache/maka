@@ -31,6 +31,7 @@ import { SettingsButton } from './SettingsPage';
 import { AppliedRoleDialog } from './AppliedRoleDetails';
 import { SessionTree } from './SessionTree';
 import { SessionCompactionPrompt } from './SessionCompactionPrompt';
+import { SessionSystemPrompt } from './SessionSystemPrompt';
 
 export function SessionActions(props: {
   session: SessionActionTarget;
@@ -156,6 +157,14 @@ export function SessionActions(props: {
           role={session().appliedRole!}
           backend={session().backend}
           close={() => back('role')}
+        />
+      </If>
+      <If when={page() === 'system_prompt'}>
+        <SessionSystemPrompt
+          session={session()}
+          current={() => active() && page() === 'system_prompt'}
+          close={props.close}
+          change={props.change}
         />
       </If>
       <If when={page() === 'compaction_prompt'}>

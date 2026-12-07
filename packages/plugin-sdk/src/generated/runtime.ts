@@ -7865,6 +7865,10 @@ export interface AgentCreate {
    */
   tools?: string[] | null;
   /**
+   * Optional conversation-specific instructions appended after workspace and role rules.
+   */
+  systemPrompt?: string | null;
+  /**
    * A concise, specific task name people can recognize in navigation; avoid generic worker numbers.
    */
   title: string;
@@ -8120,6 +8124,7 @@ export interface AgentSession {
   branch: AgentSessionBranch | null;
   backend?: AgentBackendPreference | null;
   tools?: string[] | null;
+  hasSystemPrompt?: boolean;
   dataSource: AgentDataSource;
   permissions: AgentWorkspacePermissions;
   boundaryRevision: number;

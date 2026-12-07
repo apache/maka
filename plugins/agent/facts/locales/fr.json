@@ -4,6 +4,7 @@
     "user_display_name_heading": "\n\nNom d'affichage de l'utilisateur (données JSON pour s'adresser à lui) :\n",
     "workspace_instructions_intro": "Instructions utilisateur pour cet espace de travail et cette session, soumises aux règles système, développeur et d'autorisation. Les fichiers globaux proviennent du répertoire de configuration utilisateur ; les fichiers de projet proviennent du cwd de la session.",
     "session_role_heading": "\n\n# Rôle de la session\nSuivez ces instructions de rôle, sauf si les exigences explicites de l'utilisateur pour la tâche en cours entrent en conflit avec elles.\n\n",
+    "session_system_prompt_heading": "\n\n# Instructions de la session\nSuivez ces instructions spécifiques de l'utilisateur pour cette conversation, dans le respect des règles système, développeur et d'autorisation. Elles prévalent sur les règles générales de l'espace de travail et du rôle en cas de conflit, sauf si un message ultérieur explicite de l'utilisateur les remplace.\n\n",
     "available_roles_heading": "\n\n# Rôles d'agent disponibles\nPassez `role: \"<slug>\"` à `SessionCreate` pour démarrer une session avec les limites, le backend optionnel, les skills et les instructions d'un rôle. Gérez les rôles via `.maka/agents/<slug>.md` ou `AgentRole` uniquement sur demande explicite de l'utilisateur :\n",
     "role_skills_heading": "\n\nSkills associés à ce rôle (chargez-les via l'outil Skill si pertinent) : "
   },

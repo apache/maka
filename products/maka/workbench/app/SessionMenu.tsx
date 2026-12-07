@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Text } from 'nsh';
+import { Text, View } from 'nsh';
 import { MenuItem, MenuSeparator } from 'nsh/base';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -26,6 +26,7 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
+  menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
@@ -39,6 +40,7 @@ export type SessionMenuAction =
   | 'fork'
   | 'remove'
   | 'compaction_prompt'
+  | 'system_prompt'
   | 'pin'
   | 'unpin'
   | 'archive'
@@ -55,6 +57,7 @@ export function SessionMenuItems(props: {
     action: SessionMenuAction;
     label: string;
     text: string;
+    detail?: string;
     icon: Parameters<typeof Icon>[0]['name'];
     disabled?: boolean;
     danger?: boolean;
@@ -75,6 +78,12 @@ export function SessionMenuItems(props: {
       >
         {item.text}
       </Text>
+      <If when={!!item.detail}>
+        <View style={{ flex: 1 }} />
+        <Text accessibilityElementsHidden style={{ ...menuDetailTextStyle, color: C.muted }}>
+          {item.detail}
+        </Text>
+      </If>
     </MenuItem>
   );
   return (
@@ -123,6 +132,16 @@ export function SessionMenuItems(props: {
       />
       <MenuSeparator style={menuSeparatorStyle()} />
       <Item action="fork" label={tr('Fork conversation')} text={tr('Fork…')} icon="fork" />
+      <Item
+        action="system_prompt"
+        label={
+          session.hasSystemPrompt ? tr('Edit session prompt (custom)') : tr('Edit session prompt')
+        }
+        text={tr('Session prompt…')}
+        detail={session.hasSystemPrompt ? tr('Custom') : undefined}
+        icon="note"
+        disabled={session.archived}
+      />
       <Item
         action="compaction_prompt"
         label={tr('Edit conversation compaction prompt')}

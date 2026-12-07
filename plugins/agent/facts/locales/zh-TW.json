@@ -4,6 +4,7 @@
     "user_display_name_heading": "\n\n使用者顯示名稱（JSON 資料，用於稱呼）：\n",
     "workspace_instructions_intro": "適用於此工作區和對話的使用者指令，遵循系統、開發者和權限規則。全域檔案來自使用者設定目錄；專案檔案來自對話的 cwd。",
     "session_role_heading": "\n\n# 會話角色說明\n在目前任務的明確要求不與之衝突的前提下，遵循以下角色設定：\n\n",
+    "session_system_prompt_heading": "\n\n# 會話級系統提示詞\n在遵守系統、開發者與權限規則的前提下，遵循以下針對本會話的使用者指令。若與通用工作區或角色預設設定衝突，以本會話指令為準，除非後續使用者的明確訊息另有覆蓋。\n\n",
     "available_roles_heading": "\n\n# 可用角色（Agent Roles）\n在 `SessionCreate` 中傳入 `role: \"<slug>\"` 即可依角色預設的權限邊界、可選模型/執行器、技能與指令建立會話。僅在使用者明確要求時透過 `.maka/agents/<slug>.md` 或 `AgentRole` 管理角色：\n",
     "role_skills_heading": "\n\n此角色關聯的技能（相關時透過 Skill 工具載入）："
   },
