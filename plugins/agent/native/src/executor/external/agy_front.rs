@@ -18,11 +18,11 @@
  */
 
 use super::*;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use maka_process::isolated::{Descriptor, SessionSpool, TaskOwner};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -30,12 +30,13 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::watch;
-use tokio_util::codec::{FramedRead, LinesCodec};
+use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 
 /// Private helper mode for a single isolated Antigravity ACP Run.
 pub const FRONT_HELPER: &str = "--maka-agy-acp-front";
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_QUEUED_HOST_FRAMES: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 struct Launch {
@@ -102,9 +103,6 @@ pub(super) async fn open(
         Ok(child) => child,
         Err(error) => return Err(OpenError::BeforeLaunch(Box::new(owner), provider(error))),
     };
-    // Helper is now running and owns the session spool; seal/reap via wait_for_close on any error.
-    drop(owner);
-
     let mut stdin = child.stdin.take().expect("piped helper stdin");
     let mut stdout: BufReader<Box<dyn AsyncRead + Unpin + Send>> =
         BufReader::new(Box::new(child.stdout.take().expect("piped helper stdout")));
@@ -136,19 +134,64 @@ pub(super) async fn open(
     .await;
 
     match ready {
-        Ok(()) => Ok(Session {
-            stdin,
-            stdout,
-            child,
-        }),
+        Ok(()) => {
+            drop(owner);
+            Ok(Session {
+                stdin,
+                stdout,
+                child,
+            })
+        }
         Err(error) => {
             drop(stdin);
             drop(stdout);
-            match wait_for_close(&resource, child).await {
-                Ok(()) => Err(OpenError::Closed(error)),
-                Err(_) => Err(OpenError::Unconfirmed(error)),
+            Err(close_during_open(&resource, child, owner, error).await)
+        }
+    }
+}
+
+async fn close_during_open(
+    resource: &Descriptor,
+    mut child: Child,
+    owner: TaskOwner,
+    error: Error,
+) -> OpenError {
+    use maka_process::isolated::{EvidenceInterest, EvidenceWatch, cleanup_evidence};
+    let Ok(mut watch) = EvidenceWatch::open(resource, EvidenceInterest::Cleanup).await else {
+        return OpenError::Unconfirmed(error);
+    };
+    enum OpenClose {
+        Closed,
+        BeforeLaunch,
+        Unconfirmed,
+    }
+    let outcome = tokio::select! {
+        result = watch.wait() => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            if result.is_ok() {
+                OpenClose::Closed
+            } else {
+                OpenClose::Unconfirmed
             }
         }
+        status = child.wait() => match status {
+            Ok(_) => match cleanup_evidence(resource).await {
+                Ok(Some(_)) => OpenClose::Closed,
+                // Helper exited before SessionSpool::open published session.lock,
+                // so agy was never spawned and launch custody can seal NeverLaunched.
+                Ok(None) => OpenClose::BeforeLaunch,
+                Err(_) => OpenClose::Unconfirmed,
+            },
+            Err(_) => OpenClose::Unconfirmed,
+        },
+    };
+    if watch.close().await.is_err() {
+        return OpenError::Unconfirmed(error);
+    }
+    match outcome {
+        OpenClose::Closed => OpenError::Closed(error),
+        OpenClose::BeforeLaunch => OpenError::BeforeLaunch(Box::new(owner), error),
+        OpenClose::Unconfirmed => OpenError::Unconfirmed(error),
     }
 }
 
@@ -210,6 +253,16 @@ async fn write_json_line(dest: &mut (impl AsyncWrite + Unpin), value: &Value) ->
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
     dest.write_all(&bytes).await
+}
+
+async fn next_host_frame(
+    queued: &mut VecDeque<String>,
+    host_in: &mut (impl Stream<Item = Result<String, LinesCodecError>> + Unpin),
+) -> Option<Result<String, LinesCodecError>> {
+    if let Some(row) = queued.pop_front() {
+        return Some(Ok(row));
+    }
+    host_in.next().await
 }
 
 async fn copy_committed(
@@ -321,8 +374,18 @@ pub async fn serve_front() -> io::Result<()> {
         }
     };
 
-    host_out.write_all(b"ready\n").await?;
-    host_out.flush().await?;
+    if let Err(error) = async {
+        host_out.write_all(b"ready\n").await?;
+        host_out.flush().await
+    }
+    .await
+    {
+        let _ = child.terminate().await;
+        let _ = child.wait().await;
+        let _ = diagnostics.await;
+        let _ = spool.seal().await;
+        return Err(error);
+    }
 
     let (written, committed) = watch::channel(0u64);
     let forward = tokio::spawn(async move {
@@ -343,6 +406,7 @@ pub async fn serve_front() -> io::Result<()> {
     };
     let mut max_client_id = 0u64;
     let mut host_detached = false;
+    let mut queued_host: VecDeque<String> = VecDeque::new();
     let mut close_deadline: Option<tokio::time::Instant> = None;
     let wait_termination = async {
         #[cfg(unix)]
@@ -386,7 +450,7 @@ pub async fn serve_front() -> io::Result<()> {
                         SessionState::Opening { .. } | SessionState::Closing { .. } => break,
                     }
                 }
-                row = host_in.next(), if !host_detached => match row {
+                row = next_host_frame(&mut queued_host, &mut host_in), if !host_detached => match row {
                     Some(Ok(row)) => {
                         write_line(&mut spool.input, &row).await?;
                         spool.input.flush().await?;
@@ -404,13 +468,28 @@ pub async fn serve_front() -> io::Result<()> {
                                     .map(str::to_owned);
                             }
                         }
-                        let written = tokio::select! {
-                            biased;
-                            () = &mut wait_termination, if !signal_received => {
-                                signal_received = true;
-                                break;
+                        let mut write_fut = std::pin::pin!(write_line(&mut stdin, &row));
+                        let written = loop {
+                            tokio::select! {
+                                biased;
+                                () = &mut wait_termination, if !signal_received => {
+                                    signal_received = true;
+                                    break None;
+                                }
+                                result = &mut write_fut => break Some(result),
+                                next = host_in.next(), if queued_host.len() < MAX_QUEUED_HOST_FRAMES => {
+                                    match next {
+                                        Some(Ok(next_row)) => queued_host.push_back(next_row),
+                                        Some(Err(_)) | None => {
+                                            host_detached = true;
+                                            break None;
+                                        }
+                                    }
+                                }
                             }
-                            result = write_line(&mut stdin, &row) => result,
+                        };
+                        let Some(written) = written else {
+                            break;
                         };
                         if let Err(error) = written {
                             if error.kind() == io::ErrorKind::BrokenPipe {
@@ -432,12 +511,18 @@ pub async fn serve_front() -> io::Result<()> {
                                 });
                                 let deadline = tokio::time::Instant::now() + CLOSE_TIMEOUT;
                                 close_deadline = Some(deadline);
-                                match tokio::time::timeout_at(
-                                    deadline,
-                                    write_json_line(&mut stdin, &close),
-                                )
-                                .await
-                                {
+                                let written = tokio::select! {
+                                    biased;
+                                    () = &mut wait_termination, if !signal_received => {
+                                        signal_received = true;
+                                        break;
+                                    }
+                                    result = tokio::time::timeout_at(
+                                        deadline,
+                                        write_json_line(&mut stdin, &close),
+                                    ) => result,
+                                };
+                                match written {
                                     Ok(Ok(())) => state = SessionState::Closing { close_id },
                                     Ok(Err(_)) | Err(_) => break,
                                 }
@@ -477,8 +562,24 @@ pub async fn serve_front() -> io::Result<()> {
                                 "id": id,
                                 "error": { "code": -32601, "message": "Unsupported ACP callback" }
                             });
-                            let _ = write_json_line(&mut stdin, &reply).await;
-                            continue;
+                            let Some(deadline) = close_deadline else {
+                                break;
+                            };
+                            let written = tokio::select! {
+                                biased;
+                                () = &mut wait_termination, if !signal_received => {
+                                    signal_received = true;
+                                    break;
+                                }
+                                result = tokio::time::timeout_at(
+                                    deadline,
+                                    write_json_line(&mut stdin, &reply),
+                                ) => result,
+                            };
+                            match written {
+                                Ok(Ok(())) => continue,
+                                Ok(Err(_)) | Err(_) => break,
+                            }
                         }
                         emit_output(&mut spool, &written, &row).await?;
                     }

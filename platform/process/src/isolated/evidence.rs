@@ -60,6 +60,7 @@ mod watch {
                 }
                 Ok(event) => {
                     if event.need_rescan()
+                        || event.paths.is_empty()
                         || event
                             .paths
                             .iter()
@@ -132,9 +133,7 @@ mod watch {
                 let (send, changed) = wake::channel(1);
                 let (done, settled) = mpsc::channel();
                 let failed = Arc::new(AtomicBool::new(false));
-                let has_session_lock = Arc::new(AtomicBool::new(
-                    open_optional(&pinned.owner, "session.lock")?.is_some(),
-                ));
+                let has_session_lock = Arc::new(AtomicBool::new(false));
                 let handler = Handler {
                     changed: send,
                     failed: failed.clone(),
@@ -168,6 +167,9 @@ mod watch {
                     if file_identity(&pinned.owner)? != file_identity(&pin(&path)?.owner)? {
                         return Err(invalid("original evidence watch directory changed"));
                     }
+                    if open_optional(&pinned.owner, "session.lock")?.is_some() {
+                        has_session_lock.store(true, Ordering::Release);
+                    }
                     Ok(())
                 })();
                 if let Err(error) = checked {
@@ -196,8 +198,9 @@ mod watch {
                 if self.checking.is_none() {
                     let pinned = self.pinned.clone();
                     let interest = self.interest;
+                    let has_session_lock = self.has_session_lock.clone();
                     self.checking = Some(tokio::task::spawn_blocking(move || {
-                        ready(&pinned, interest)
+                        ready(&pinned, interest, &has_session_lock)
                     }));
                 }
                 let checked = self.checking.as_mut().expect("original level read").await;
@@ -322,10 +325,16 @@ fn task_receipt(pinned: &Pinned) -> io::Result<TaskReceipt> {
 pub(super) fn snapshot_identity(owner: &File) -> io::Result<super::FileIdentity> {
     file_identity(&open_regular(owner, "snapshot.json")?)
 }
-fn session_owner_exited(pinned: &Pinned) -> io::Result<Option<Closure>> {
+fn session_owner_exited(
+    pinned: &Pinned,
+    has_session_lock: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<Option<Closure>> {
     let Some(lock) = open_optional(&pinned.owner, "session.lock")? else {
         return Ok(None);
     };
+    if let Some(flag) = has_session_lock {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
     match lock.try_lock_shared() {
         Ok(()) => {
             let _ = lock.unlock();
@@ -339,9 +348,12 @@ fn session_owner_exited(pinned: &Pinned) -> io::Result<Option<Closure>> {
     }
 }
 
-fn read_closure(pinned: &Pinned) -> io::Result<Option<Closure>> {
+fn read_closure(
+    pinned: &Pinned,
+    has_session_lock: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<Option<Closure>> {
     let Some(file) = open_optional(&pinned.owner, "closure.json")? else {
-        return session_owner_exited(pinned);
+        return session_owner_exited(pinned, has_session_lock);
     };
     let closure: Closure = read_json(file)?;
     let (resource, snapshot) = match &closure {
@@ -362,7 +374,7 @@ fn read_closure(pinned: &Pinned) -> io::Result<Option<Closure>> {
     Ok(Some(closure))
 }
 fn read_cleanup(pinned: &Pinned) -> io::Result<Option<CleanupEvidence>> {
-    let Some(closure) = read_closure(pinned)? else {
+    let Some(closure) = read_closure(pinned, None)? else {
         return Ok(None);
     };
     let snapshot = snapshot(pinned)?;
@@ -382,7 +394,10 @@ fn read_cleanup(pinned: &Pinned) -> io::Result<Option<CleanupEvidence>> {
 }
 pub(super) fn group_closed(resource: &std::path::Path) -> io::Result<bool> {
     let pinned = pin(resource)?;
-    if !matches!(read_closure(&pinned)?, Some(Closure::GroupClosed { .. })) {
+    if !matches!(
+        read_closure(&pinned, None)?,
+        Some(Closure::GroupClosed { .. })
+    ) {
         return Ok(false);
     }
     task_receipt(&pinned)?;
@@ -397,9 +412,13 @@ pub async fn cleanup_evidence(descriptor: &Descriptor) -> Result<Option<CleanupE
             .map_err(Error::Io)
     }
 }
-fn ready(pinned: &Pinned, interest: EvidenceInterest) -> io::Result<bool> {
+fn ready(
+    pinned: &Pinned,
+    interest: EvidenceInterest,
+    has_session_lock: &std::sync::atomic::AtomicBool,
+) -> io::Result<bool> {
     match interest {
-        EvidenceInterest::Cleanup => Ok(read_closure(pinned)?.is_some()),
+        EvidenceInterest::Cleanup => Ok(read_closure(pinned, Some(has_session_lock))?.is_some()),
         EvidenceInterest::ChildExited => {
             let Some(file) = open_optional(&pinned.owner, "exited.json")? else {
                 return Ok(false);
@@ -462,7 +481,7 @@ pub async fn closed_evidence(descriptor: &Descriptor) -> Result<Option<ClosedEvi
 
 fn read_closed(resource: PathBuf) -> io::Result<Option<ClosedEvidence>> {
     let pinned = pin(&resource)?;
-    let Some(closure) = read_closure(&pinned)? else {
+    let Some(closure) = read_closure(&pinned, None)? else {
         return Ok(None);
     };
     let (exit_code, signal) = match closure {
