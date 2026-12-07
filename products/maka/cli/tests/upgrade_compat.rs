@@ -97,6 +97,7 @@ const VERIFY_ENV: &str = "MAKA_COMPAT_VERIFY_CAPSULE";
 const BIN_ENV: &str = "MAKA_COMPAT_BIN";
 const ATTACHMENT_BYTES: &[u8] = "compat capsule attachment — 兼容性附件\n".as_bytes();
 const COMPACTION_PROMPT: &str = "Preserve upgrade compatibility markers across restarts.";
+const SESSION_SYSTEM_PROMPT: &str = "Preserve session system prompt markers across restarts.";
 const AUTOMATIC_MEMORY_PROMPT: &str = "Compatibility fixture for automatic memory.";
 const AUTOMATIC_USAGE_PROMPT: &str = "Record this preference for the upgrade usage check.";
 const PRESET_NAME: &str = "Compat Reviewer";
@@ -171,6 +172,8 @@ struct CapsuleManifest {
     connection_id: String,
     connection_slug: String,
     primary_session_id: String,
+    #[serde(default)]
+    session_system_prompt: Option<String>,
     #[serde(default)]
     keyed_message_id: Option<String>,
     forked_session_id: String,
@@ -1788,6 +1791,21 @@ async fn produce_capsule(
             .unwrap()
             .to_owned();
 
+        let set_prompt = call(
+            &client,
+            "agent",
+            "setSystemPrompt",
+            json!({
+                "sessionId": primary_session_id,
+                "expectedRevision": created_session["session"]["revision"],
+                "prompt": SESSION_SYSTEM_PROMPT,
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(set_prompt["kind"], "committed", "{set_prompt}");
+        assert_eq!(set_prompt["session"]["hasSystemPrompt"], true, "{set_prompt}");
+
         let payload: Arc<dyn ReadResource> = Arc::new(FixtureAttachment);
         let uploaded = call(
             &client,
@@ -1854,6 +1872,7 @@ async fn produce_capsule(
         )
         .await;
         assert_eq!(forked["kind"], "forked", "{forked}");
+        assert_eq!(forked["session"]["hasSystemPrompt"], true, "{forked}");
         let forked_session_id = forked["session"]["id"].as_str().unwrap().to_owned();
 
         // 3b. Side question (a fork whose lineage carries `side`).
@@ -2242,6 +2261,7 @@ async fn produce_capsule(
             connection_id,
             connection_slug: "compat-loopback".into(),
             primary_session_id,
+            session_system_prompt: Some(SESSION_SYSTEM_PROMPT.into()),
             keyed_message_id: Some(sent["messageId"].as_str().unwrap().to_owned()),
             forked_session_id,
             side_session_id: Some(side_session_id),
@@ -2830,6 +2850,36 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             );
         }
 
+        // Session system prompt persistence & fork inheritance across upgrade.
+        for session_id in [&manifest.primary_session_id, &manifest.forked_session_id] {
+            let prompt_view = call(
+                &client,
+                "agent",
+                "systemPrompt",
+                json!({"sessionId": session_id}),
+                Attachments::new(),
+            )
+            .await;
+            let obs = call(
+                &client,
+                "agent",
+                "observe",
+                json!({"sessionId": session_id}),
+                Attachments::new(),
+            )
+            .await;
+            if let Some(expected) = &manifest.session_system_prompt {
+                assert_eq!(
+                    prompt_view["prompt"],
+                    json!(expected),
+                    "StoredSessionConfiguration.systemPrompt lost across upgrade for {session_id}: {prompt_view}"
+                );
+                assert_eq!(obs["session"]["hasSystemPrompt"], true, "{obs}");
+            } else {
+                assert_eq!(prompt_view["prompt"], Value::Null, "{prompt_view}");
+            }
+        }
+
         // A side question stays one: listed under its conversation, not among the others.
         if let Some(side_session_id) = &manifest.side_session_id {
             let ids = |page: &Value| {
@@ -3366,6 +3416,106 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             found_post_note,
             "post-upgrade annotated quote missing from history projection: {forked_history}"
         );
+
+        // Exercise maka-app-client setSystemPrompt control journal persistence and CONTROLS recovery.
+        {
+            let obs_before = call(
+                &client,
+                "agent",
+                "observe",
+                json!({"sessionId": manifest.primary_session_id}),
+                Attachments::new(),
+            )
+            .await;
+            let rev_before = obs_before["session"]["revision"].as_u64().unwrap();
+            let app_journal_path = work_tmp.path().join("app-controls-compat.sqlite");
+            let post_system_prompt = format!("Post-upgrade session instructions {post_nonce}.");
+            let pending_op_id = Uuid::new_v4();
+            {
+                let app_client = maka_app_client::Client::new(
+                    Client::connect(&address, Some(client.epoch())).await.unwrap(),
+                    maka_app_client::Journal::open(&app_journal_path).await.unwrap(),
+                    "receipts".into(),
+                )
+                .unwrap();
+                let mutation = app_client
+                    .control(
+                        pending_op_id,
+                        "setSystemPrompt",
+                        json!({
+                            "sessionId": manifest.primary_session_id,
+                            "expectedRevision": rev_before,
+                            "prompt": post_system_prompt,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                mutation.prepare().await.unwrap();
+            }
+
+            let reopened_client = maka_app_client::Client::new(
+                Client::connect(&address, Some(client.epoch())).await.unwrap(),
+                maka_app_client::Journal::open(&app_journal_path).await.unwrap(),
+                "receipts".into(),
+            )
+            .unwrap();
+            let recovered = reopened_client.pending_controls().await.unwrap();
+            assert_eq!(recovered.len(), 1, "expected one recovered setSystemPrompt control: {recovered:?}");
+            assert_eq!(recovered[0].id, pending_op_id);
+            assert_eq!(recovered[0].endpoint, "agent");
+            assert_eq!(recovered[0].method, "setSystemPrompt");
+            assert_eq!(
+                recovered[0].session_id.as_deref(),
+                Some(manifest.primary_session_id.as_str())
+            );
+            assert_eq!(recovered[0].correlation["expectedRevision"], json!(rev_before));
+            reopened_client.dismiss_control(pending_op_id).await.unwrap();
+            assert!(
+                reopened_client.pending_controls().await.unwrap().is_empty(),
+                "dismissed setSystemPrompt control must leave pending_controls empty"
+            );
+
+            let commit_op_id = Uuid::new_v4();
+            let mutation = reopened_client
+                .control(
+                    commit_op_id,
+                    "setSystemPrompt",
+                    json!({
+                        "sessionId": manifest.primary_session_id,
+                        "expectedRevision": rev_before,
+                        "prompt": post_system_prompt,
+                    }),
+                )
+                .await
+                .unwrap();
+            mutation.prepare().await.unwrap();
+            let reply = mutation.confirm().await.unwrap();
+            let committed = match reply.receipt {
+                Receipt::Recorded {
+                    outcome:
+                        OperationOutcome::Returned {
+                            result: OperationResult::Success { value },
+                        },
+                    ..
+                } => value,
+                other => panic!("unexpected setSystemPrompt client receipt: {other:?}"),
+            };
+            assert_eq!(committed["kind"], "committed", "{committed}");
+            assert_eq!(committed["session"]["hasSystemPrompt"], true, "{committed}");
+            assert!(
+                reopened_client.pending_controls().await.unwrap().is_empty(),
+                "settled setSystemPrompt control must leave pending_controls empty"
+            );
+            let prompt_after = call(
+                &client,
+                "agent",
+                "systemPrompt",
+                json!({"sessionId": manifest.primary_session_id}),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(prompt_after["prompt"], json!(post_system_prompt), "{prompt_after}");
+        }
 
         let destination = dirs.workspace.join("post-upgrade-workspace");
         fs::create_dir_all(&destination).unwrap();

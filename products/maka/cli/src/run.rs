@@ -1296,7 +1296,6 @@ fn format_rejection(reason: &Rejection) -> &'static str {
         Rejection::PermissionChangeRequiresUser => "permission change requires user approval",
         Rejection::TitleInvalid => "title is invalid",
         Rejection::LabelsInvalid => "labels are invalid",
-        Rejection::SystemPromptTooLong => "system prompt exceeds maximum length",
         Rejection::ToolsUnavailable => "tools unavailable",
         Rejection::Busy => "session is busy",
         Rejection::WorkspaceUnavailable => "workspace unavailable",

@@ -20,15 +20,6 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename = "AgentSystemPromptDelivery")]
-pub enum SystemPromptDelivery {
-    Native,
-    ExternalForwarded,
-    ExternalUnsupported,
-}
-
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionSystemPrompt")]
@@ -37,9 +28,6 @@ pub struct SessionSystemPrompt {
     pub revision: u64,
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
     pub prompt: Option<String>,
-    #[schemars(range(min = 1, max = 9_007_199_254_740_991u64))]
-    pub max_length: u64,
-    pub delivery: SystemPromptDelivery,
 }
 
 #[derive(Deserialize, JsonSchema)]

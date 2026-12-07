@@ -701,7 +701,6 @@ pub enum Rejection {
     PermissionChangeRequiresUser,
     TitleInvalid,
     LabelsInvalid,
-    SystemPromptTooLong,
     ToolsUnavailable,
     Busy,
     WorkspaceUnavailable,

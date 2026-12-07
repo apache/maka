@@ -240,7 +240,7 @@ impl Owner {
         })
     }
 
-    pub(super) async fn compaction_busy(&self, session: &str) -> Result<bool, String> {
+    async fn compaction_busy(&self, session: &str) -> Result<bool, String> {
         let Some(run) = self
             .durable
             .latest_run(session.to_owned())

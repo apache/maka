@@ -3025,7 +3025,6 @@ export type AgentSessionManageOutput_AgentRejection =
   | 'permission_change_requires_user'
   | 'title_invalid'
   | 'labels_invalid'
-  | 'system_prompt_too_long'
   | 'tools_unavailable'
   | 'busy'
   | 'workspace_unavailable'
@@ -3652,10 +3651,6 @@ export type AgentSystemPermissionStatusOutput_ClosureReason =
 export type AgentSystemPermissionStatusOutput_SystemPermissionGrant =
   | 'accessibility'
   | 'screen_recording';
-export type AgentSystemPromptOutput_AgentSystemPromptDelivery =
-  | 'native'
-  | 'external_forwarded'
-  | 'external_unsupported';
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
@@ -6216,8 +6211,6 @@ export interface ServiceMethods {
       output: {
         revision: number;
         prompt: string | null;
-        maxLength: number;
-        delivery: AgentSystemPromptOutput_AgentSystemPromptDelivery;
       };
     };
     testScheduleScript: {

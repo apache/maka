@@ -21,20 +21,9 @@ use crate::contract::{Workspace, WorkspaceAccess, WorkspacePermissions};
 use maka_sandbox::workspace::{BindingRef, BindingStamp};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_SESSION_SYSTEM_PROMPT_CHARS: usize = 32_000;
-
-pub fn normalize_system_prompt(raw: Option<&str>) -> Result<Option<String>, &'static str> {
-    let Some(value) = raw else {
-        return Ok(None);
-    };
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.chars().count() > MAX_SESSION_SYSTEM_PROMPT_CHARS {
-        return Err("agent_system_prompt_too_long");
-    }
-    Ok(Some(trimmed.to_owned()))
+pub fn normalize_system_prompt(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -200,25 +189,13 @@ mod tests {
     }
 
     #[test]
-    fn normalize_system_prompt_trims_clears_and_bounds() {
-        assert_eq!(normalize_system_prompt(None), Ok(None));
-        assert_eq!(normalize_system_prompt(Some("")), Ok(None));
-        assert_eq!(normalize_system_prompt(Some("   \n\t  ")), Ok(None));
+    fn normalize_system_prompt_trims_and_clears() {
+        assert_eq!(normalize_system_prompt(None), None);
+        assert_eq!(normalize_system_prompt(Some("")), None);
+        assert_eq!(normalize_system_prompt(Some("   \n\t  ")), None);
         assert_eq!(
             normalize_system_prompt(Some("  Focus on Rust safety. \n")),
-            Ok(Some("Focus on Rust safety.".to_owned()))
-        );
-        let exact = "a".repeat(MAX_SESSION_SYSTEM_PROMPT_CHARS);
-        assert_eq!(normalize_system_prompt(Some(&exact)), Ok(Some(exact)));
-        let exact_unicode = "中".repeat(MAX_SESSION_SYSTEM_PROMPT_CHARS);
-        assert_eq!(
-            normalize_system_prompt(Some(&exact_unicode)),
-            Ok(Some(exact_unicode))
-        );
-        let too_long = "a".repeat(MAX_SESSION_SYSTEM_PROMPT_CHARS + 1);
-        assert_eq!(
-            normalize_system_prompt(Some(&too_long)),
-            Err("agent_system_prompt_too_long")
+            Some("Focus on Rust safety.".to_owned())
         );
     }
 }

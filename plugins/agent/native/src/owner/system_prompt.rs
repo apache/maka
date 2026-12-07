@@ -19,27 +19,10 @@
 
 use super::send::NativeMutation;
 use super::*;
-use maka_agent_api::session::{MAX_SESSION_SYSTEM_PROMPT_CHARS, normalize_system_prompt};
-
-pub(super) fn delivery_for_backend(backend: Option<&BackendPreference>) -> SystemPromptDelivery {
-    match backend {
-        None | Some(BackendPreference::Model { .. }) => SystemPromptDelivery::Native,
-        Some(BackendPreference::Executor { selection }) if selection.executor == "external" => {
-            SystemPromptDelivery::ExternalForwarded
-        }
-        Some(BackendPreference::Executor { .. }) => SystemPromptDelivery::ExternalUnsupported,
-    }
-}
+use maka_agent_api::session::normalize_system_prompt;
 
 impl Owner {
-    pub async fn system_prompt(
-        &self,
-        input: SessionRead,
-        scope: &maka_capabilities::call::Scope,
-    ) -> Result<SessionSystemPrompt, String> {
-        if scope.identity.agent().is_some() {
-            return Err("agent_system_prompt_requires_user".into());
-        }
+    pub async fn system_prompt(&self, input: SessionRead) -> Result<SessionSystemPrompt, String> {
         if !self.owns(&input.session_id) {
             return Err("agent_session_unavailable".into());
         }
@@ -64,8 +47,6 @@ impl Owner {
         Ok(SessionSystemPrompt {
             revision: record.metadata.revision,
             prompt: configuration.system_prompt,
-            max_length: MAX_SESSION_SYSTEM_PROMPT_CHARS as u64,
-            delivery: delivery_for_backend(configuration.backend.as_ref()),
         })
     }
 
@@ -75,18 +56,16 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
         _operation: &maka_plugin_core::operation::RecoveryRef,
     ) -> Result<NativeMutation<MetadataResult>, String> {
+        if scope.identity.agent().is_some() {
+            return Err("agent_system_prompt_requires_user".into());
+        }
         let rejected = |reason| {
             Ok(NativeMutation::Returned(MetadataResult::Rejected {
                 reason,
             }))
         };
-        if scope.identity.agent().is_some() {
-            return rejected(Rejection::PermissionChangeRequiresUser);
-        }
         let ordered = Arc::new(self.runs.ordered(&input.session_id).await);
-        let Ok(normalized) = normalize_system_prompt(input.prompt.as_deref()) else {
-            return rejected(Rejection::SystemPromptTooLong);
-        };
+        let normalized = normalize_system_prompt(input.prompt.as_deref());
         if self.stop.is_cancelled()
             || scope.cancellation.is_cancelled()
             || self.runs.state().await.closing
@@ -101,11 +80,6 @@ impl Owner {
             if self.bot.is(&input.session_id) {
                 return rejected(Rejection::SessionUnavailable);
             }
-        }
-        if self.runs.state().await.busy(&input.session_id)
-            || self.compaction_busy(&input.session_id).await?
-        {
-            return rejected(Rejection::Busy);
         }
         let Some(record) = self
             .canonical_catalog()?
@@ -135,23 +109,36 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maka_agent_facts::durable::RunId;
+    use maka_agent_facts::{
+        configuration::CatalogMutationResult, durable::RunId, provider::Credential,
+    };
     use maka_capabilities::call::Identity;
+    use maka_config::{
+        ConfigurationStore,
+        oauth::enrollment::{LoginCompletion, LoginPreparation},
+    };
     use maka_event_log::{
         ROOT_MIGRATIONS,
         root::{RootNamespaces, RootOwner},
-        sessions::SessionMutation,
     };
     use maka_host_runtime::application::{
-        NativeActivation, NativeRegistry,
+        Attachments, NativeActivation, NativeRegistry, NativeRequest, NativeServices,
         host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
+    };
+    use maka_mock_ai::{
+        ControlPlaneConfig, FinishReason, MockAiBuilder, MockAiServer, ModelEntry,
+        NormalizedRequest, TurnPlan, Usage,
     };
     use maka_packages::Package;
     use maka_plugin_core::{
         contract::{Availability, Cardinality, Export, Import},
+        operation::{OperationOutcome, OperationResult, Receipt},
         package::{Declaration, EntryDeclaration, Implementation},
     };
     use serde_json::json;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+    use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
@@ -170,457 +157,938 @@ mod tests {
         Package::new(files).expect("test package")
     }
 
-    fn returned_value(reply: &maka_plugin_core::operation::OperationReply) -> Value {
-        let json = serde_json::to_value(reply).expect("operation reply json");
-        json["receipt"]["outcome"]["result"]["value"].clone()
+    fn returned_result(
+        reply: &maka_plugin_core::operation::OperationReply,
+    ) -> Result<Value, String> {
+        match &reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                ..
+            } => Ok(value.clone()),
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Failure { diagnostic },
+                    },
+                ..
+            } => Err(diagnostic.clone()),
+            other => panic!("unexpected operation receipt: {other:?}"),
+        }
     }
 
-    #[tokio::test]
-    async fn system_prompt_persists_updates_conflicts_and_clears_in_root_store() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = Arc::new(
-            RootOwner::create(
-                &dir.path().join("root"),
-                &RootNamespaces {
-                    ownership: dir.path().join("ownership"),
-                    control: dir.path().join("control"),
-                },
-            )
-            .expect("create root"),
-        );
-        let store = RootStore::open(root, ROOT_MIGRATIONS)
-            .await
-            .expect("open store");
-        let workspace_dir = dir.path().join("ws");
-        std::fs::create_dir_all(&workspace_dir).expect("create workspace");
-        let workspace = Workspace {
-            project_id: None,
-            path: workspace_dir.to_string_lossy().into_owned(),
-            worktree: None,
-        };
-        let binding = store
-            .attach_workspace("sess_", &workspace)
-            .await
-            .expect("attach workspace");
+    type MockHandler =
+        Arc<dyn Fn(&NormalizedRequest) -> TurnPlan + std::marker::Send + Sync + 'static>;
 
-        let config = StoredSessionConfiguration {
-            incognito: false,
-            parent_session_id: None,
-            backend: None,
-            applied_role: None,
-            collaboration_mode: CollaborationMode::Agent,
-            tools: None,
-            compaction_prompt: None,
-            system_prompt: None,
-            title: "Prompt persistence".into(),
-            title_is_manual: true,
-            pinned: false,
-            labels: vec![],
-            workspace: binding,
-            permissions: WorkspacePermissions {
-                access: WorkspaceAccess::WorkspaceWrite,
-                request_permissions: false,
-            },
-            native_access_before_external: None,
-            boundary_revision: 0,
-        };
-        let session_id = "sess_system_prompt_persist";
-        store
-            .create_session(session_id, "fp-1", &config, 1_700_000_000_000)
-            .await
-            .expect("create session");
-
-        let initial = store
-            .get_session::<StoredSessionConfiguration>(session_id)
-            .await
-            .expect("read initial")
-            .expect("session exists");
-        assert_eq!(initial.revision, 1);
-        assert_eq!(initial.configuration.system_prompt, None);
-
-        let normalized = normalize_system_prompt(Some("  Prefer concise Rust answers. \n"))
-            .expect("valid prompt");
-        let updated = store
-            .update_session_metadata::<StoredSessionConfiguration, _>(
-                session_id,
-                initial.revision,
-                move |cfg| {
-                    cfg.system_prompt = normalized;
-                    Ok(())
-                },
-            )
-            .await
-            .expect("update metadata");
-        let committed_rev = match updated {
-            SessionMutation::Committed(record) => {
-                assert_eq!(
-                    record.configuration.system_prompt.as_deref(),
-                    Some("Prefer concise Rust answers.")
-                );
-                record.revision
-            }
-            _ => panic!("expected committed mutation"),
-        };
-        assert_eq!(committed_rev, 2);
-
-        let read_back = store
-            .get_session::<StoredSessionConfiguration>(session_id)
-            .await
-            .expect("read back")
-            .expect("session exists");
-        assert_eq!(read_back.revision, 2);
-        assert_eq!(
-            read_back.configuration.system_prompt.as_deref(),
-            Some("Prefer concise Rust answers.")
-        );
-
-        let conflict = store
-            .update_session_metadata::<StoredSessionConfiguration, _>(session_id, 1, |cfg| {
-                cfg.system_prompt = Some("Stale".into());
-                Ok(())
-            })
-            .await
-            .expect("stale revision check");
-        assert!(matches!(
-            conflict,
-            SessionMutation::RevisionConflict {
-                expected: 1,
-                actual: 2
-            }
-        ));
-
-        let cleared_val = normalize_system_prompt(Some("   \n\t  ")).expect("empty clears");
-        let cleared = store
-            .update_session_metadata::<StoredSessionConfiguration, _>(
-                session_id,
-                committed_rev,
-                move |cfg| {
-                    cfg.system_prompt = cleared_val;
-                    Ok(())
-                },
-            )
-            .await
-            .expect("clear metadata");
-        assert!(matches!(
-            cleared,
-            SessionMutation::Committed(ref record)
-                if record.revision == 3 && record.configuration.system_prompt.is_none()
-        ));
-
-        let after_clear = store
-            .get_session::<StoredSessionConfiguration>(session_id)
-            .await
-            .expect("read after clear")
-            .expect("session exists");
-        assert_eq!(after_clear.revision, 3);
-        assert_eq!(after_clear.configuration.system_prompt, None);
+    struct TestHarness {
+        _dir: tempfile::TempDir,
+        ws_dir: std::path::PathBuf,
+        connection_id: Option<String>,
+        _mock: Option<MockAiServer>,
+        _host: Arc<Host>,
+        services: NativeServices,
+        captured_system_prompts: Arc<StdMutex<Vec<Option<String>>>>,
     }
 
-    #[tokio::test]
-    async fn agent_identity_is_rejected_for_system_prompt_query_and_mutation() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ws_dir = dir.path().join("ws");
-        std::fs::create_dir_all(&ws_dir).expect("create workspace");
-        let root = Arc::new(
-            RootOwner::create(
-                &dir.path().join("root"),
-                &RootNamespaces {
-                    ownership: dir.path().join("ownership"),
-                    control: dir.path().join("control"),
-                },
-            )
-            .expect("create root"),
-        );
-        let mut migrations = ROOT_MIGRATIONS.to_vec();
-        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
-        let store = Arc::new(
-            RootStore::open(root, &migrations)
-                .await
-                .expect("open store"),
-        );
-        let data = store.data_writer().expect("data writer");
-        let state = maka_agent_state::Store::new(
-            data.clone(),
-            maka_agent_state::DriverDomain::new(data).expect("driver domain"),
-        )
-        .expect("agent state");
-
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let tx = Arc::new(Mutex::new(Some(tx)));
-        let mut native = NativeRegistry::default();
-        crate::provide(
-            &mut native,
-            Arc::new(maka_providers::catalog::Catalog::new(
-                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
-            )),
-            state,
-            std::env::current_exe().expect("current exe"),
-        )
-        .expect("provide agent");
-        native
-            .insert(
-                "test.gateway".into(),
-                Arc::new(move |ctx, _| {
-                    let tx = tx.clone();
-                    Box::pin(async move {
-                        if let Some(sender) = tx.lock().await.take() {
-                            let _ = sender.send(ctx.services());
-                        }
-                        NativeActivation {
-                            exports: Ok(BTreeMap::new()),
-                            owner: Arc::new(()),
-                        }
+    impl TestHarness {
+        async fn new(mock_handler: Option<MockHandler>) -> Self {
+            let captured_system_prompts = Arc::new(StdMutex::new(Vec::new()));
+            let mock = if let Some(handler) = mock_handler {
+                let captured = captured_system_prompts.clone();
+                let server = MockAiBuilder::new()
+                    .control(ControlPlaneConfig {
+                        models: vec![ModelEntry::simple("fixture-default")],
+                        ..Default::default()
                     })
-                }),
-            )
-            .expect("insert gateway");
+                    .handler_fn(move |request, _ctx| {
+                        captured
+                            .lock()
+                            .expect("lock captured")
+                            .push(request.system_text.clone());
+                        handler(request)
+                    })
+                    .start()
+                    .await
+                    .expect("start mock ai");
+                Some(server)
+            } else {
+                None
+            };
 
-        let agent_pkg = test_pkg(
-            "test.agent",
-            Declaration {
-                host: Some(EntryDeclaration {
-                    implementation: Implementation::Native {
-                        implementation: crate::IMPLEMENTATION.into(),
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ws_dir = dir.path().join("ws");
+            std::fs::create_dir_all(&ws_dir).expect("create workspace");
+            let root = Arc::new(
+                RootOwner::create(
+                    &dir.path().join("root"),
+                    &RootNamespaces {
+                        ownership: dir.path().join("ownership"),
+                        control: dir.path().join("control"),
                     },
-                    configuration: crate::configuration_schema().into(),
-                    imports: BTreeMap::new(),
-                    exports: BTreeMap::from([(
-                        crate::EXPORT.into(),
-                        Export {
-                            contract: crate::contract(),
-                            availability: Availability::Required,
-                        },
-                    )]),
-                }),
-                hosts: BTreeMap::new(),
-                ui: None,
-                composition: None,
-            },
-        );
-        let gateway_pkg = test_pkg(
-            "test.gateway",
-            Declaration {
-                host: Some(EntryDeclaration {
-                    implementation: Implementation::Native {
-                        implementation: "test.gateway".into(),
-                    },
-                    configuration: json!({"type": "object"}).into(),
-                    imports: BTreeMap::from([(
-                        "agent".into(),
-                        Import {
-                            contract: crate::contract(),
-                            cardinality: Cardinality::One,
-                        },
-                    )]),
-                    exports: BTreeMap::new(),
-                }),
-                hosts: BTreeMap::new(),
-                ui: None,
-                composition: None,
-            },
-        );
-        let deployment = Uuid::new_v4();
-        let gateway_key = Uuid::from_u128(11);
-        let source = store
-            .commit_application(
-                deployment,
-                0,
-                serde_json::from_value(json!({
-                    "instances": {
-                        "agent": {
-                            "key": Uuid::from_u128(12),
-                            "package": { "source": "pinned", "package": agent_pkg.application_ref() },
-                            "usePackage": "host",
-                            "configuration": {
-                                "values": {
-                                    "permissions": {
-                                        "access": "read_only",
-                                        "requestPermissions": false
-                                    },
-                                    "workspaceRoots": [{
-                                        "label": "ws",
-                                        "path": ws_dir.to_string_lossy()
-                                    }],
-                                    "tools": []
+                )
+                .expect("create root"),
+            );
+
+            let connection_id = if let Some(server) = &mock {
+                let config = Arc::new(
+                    ConfigurationStore::for_root(root.clone())
+                        .await
+                        .expect("open config store"),
+                );
+                let provider = json!({
+                    "packageId": "maka.providers",
+                    "entryId": "maka.providers",
+                    "scope": "profile",
+                    "name": "openai-compatible"
+                });
+                let base = server.base_url();
+                let CatalogMutationResult::Committed {
+                    connection: Some(connection),
+                    ..
+                } = config
+                    .create_connection(
+                        serde_json::from_value(json!({
+                            "expectedCatalogRevision": 0,
+                            "connection": {
+                                "slug": "system-prompt-fixture",
+                                "name": "System Prompt Fixture",
+                                "provider": provider,
+                                "configuration": {"baseUrl": base},
+                                "enabled": true,
+                                "enabledModelIds": ["fixture-default"],
+                                "modelOverrides": {
+                                    "fixture-default": {"contextWindow": 128000}
                                 }
                             }
-                        },
-                        "gateway": {
-                            "key": gateway_key,
-                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
-                            "usePackage": "host",
-                            "bindings": {
-                                "agent": [{"kind": "instance", "path": ["agent"], "export": crate::EXPORT}]
+                        }))
+                        .expect("connection input"),
+                    )
+                    .await
+                    .expect("create connection")
+                else {
+                    panic!("expected committed connection");
+                };
+                let LoginPreparation::Ready(login) = config
+                    .prepare_oauth_login(
+                        serde_json::from_value(json!({
+                            "expectedCredential": null,
+                            "attemptId": Uuid::new_v4(),
+                            "target": {
+                                "kind": "existing",
+                                "expected": {
+                                    "connectionId": connection.connection_id,
+                                    "revision": connection.revision,
+                                    "provider": provider,
+                                    "slug": "system-prompt-fixture",
+                                    "configuration": {"baseUrl": base}
+                                },
+                                "configuration": {"baseUrl": base}
+                            },
+                            "authentication": {
+                                "method": "api-key",
+                                "input": {"apiKey": "system-prompt-test-key"}
                             }
+                        }))
+                        .expect("login input"),
+                    )
+                    .await
+                    .expect("prepare credential")
+                else {
+                    panic!("expected ready login");
+                };
+                assert!(login.claim().await.expect("claim login"));
+                assert!(matches!(
+                    login
+                        .complete(
+                            Credential {
+                                secret: "system-prompt-test-key".into(),
+                                refresh_at: None,
+                            },
+                            1,
+                        )
+                        .await
+                        .expect("complete login"),
+                    LoginCompletion::Committed(_)
+                ));
+                let catalog_rev = config.catalog().await.expect("catalog").revision;
+                assert!(matches!(
+                    config
+                        .set_default_target(
+                            serde_json::from_value(json!({
+                                "expectedCatalogRevision": catalog_rev,
+                                "target": {
+                                    "connectionId": connection.connection_id,
+                                    "modelId": "fixture-default"
+                                }
+                            }))
+                            .expect("default target input"),
+                        )
+                        .await
+                        .expect("set default target"),
+                    CatalogMutationResult::Committed { .. }
+                ));
+                let id = connection.connection_id;
+                drop(config);
+                Some(id)
+            } else {
+                None
+            };
+
+            let mut migrations = ROOT_MIGRATIONS.to_vec();
+            migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+            let store = Arc::new(
+                RootStore::open(root, &migrations)
+                    .await
+                    .expect("open store"),
+            );
+            let data = store.data_writer().expect("data writer");
+            let state = maka_agent_state::Store::new(
+                data.clone(),
+                maka_agent_state::DriverDomain::new(data).expect("driver domain"),
+            )
+            .expect("agent state");
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let tx = Arc::new(Mutex::new(Some(tx)));
+            let mut native = NativeRegistry::default();
+            crate::provide(
+                &mut native,
+                Arc::new(maka_providers::catalog::Catalog::new(
+                    maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+                )),
+                state,
+                std::env::current_exe().expect("current exe"),
+            )
+            .expect("provide agent");
+            native
+                .insert(
+                    "test.gateway".into(),
+                    Arc::new(move |ctx, _| {
+                        let tx = tx.clone();
+                        Box::pin(async move {
+                            if let Some(sender) = tx.lock().await.take() {
+                                let _ = sender.send(ctx.services());
+                            }
+                            NativeActivation {
+                                exports: Ok(BTreeMap::new()),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert gateway");
+
+            let agent_pkg = test_pkg(
+                "test.agent",
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: crate::IMPLEMENTATION.into(),
+                        },
+                        configuration: crate::configuration_schema().into(),
+                        imports: BTreeMap::new(),
+                        exports: BTreeMap::from([(
+                            crate::EXPORT.into(),
+                            Export {
+                                contract: crate::contract(),
+                                availability: Availability::Required,
+                            },
+                        )]),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            );
+            let gateway_pkg = test_pkg(
+                "test.gateway",
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: "test.gateway".into(),
+                        },
+                        configuration: json!({"type": "object"}).into(),
+                        imports: BTreeMap::from([(
+                            "agent".into(),
+                            Import {
+                                contract: crate::contract(),
+                                cardinality: Cardinality::One,
+                            },
+                        )]),
+                        exports: BTreeMap::new(),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            );
+
+            let deployment = Uuid::new_v4();
+            let gateway_key = Uuid::from_u128(1);
+            let source = store
+                .commit_application(
+                    deployment,
+                    0,
+                    serde_json::from_value(json!({
+                        "instances": {
+                            "agent": {
+                                "key": Uuid::from_u128(2),
+                                "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                                "usePackage": "host",
+                                "configuration": {
+                                    "values": {
+                                        "permissions": {
+                                            "access": "read_only",
+                                            "requestPermissions": false
+                                        },
+                                        "workspaceRoots": [{
+                                            "label": "ws",
+                                            "path": ws_dir.to_string_lossy()
+                                        }],
+                                        "tools": []
+                                    }
+                                }
+                            },
+                            "gateway": {
+                                "key": gateway_key,
+                                "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                                "usePackage": "host",
+                                "bindings": {
+                                    "agent": [{"kind": "instance", "path": ["agent"], "export": crate::EXPORT}]
+                                }
+                            }
+                        }
+                    }))
+                    .expect("application spec"),
+                    vec![],
+                    vec![agent_pkg, gateway_pkg],
+                )
+                .await
+                .expect("commit application");
+
+            let configuration = HostConfiguration::PublicHost {
+                endpoints: serde_json::from_value(json!({
+                    "agent": {
+                        "consumer": [gateway_key],
+                        "import": "agent",
+                        "grant": {
+                            "methods": [
+                                "create",
+                                "systemPrompt",
+                                "setSystemPrompt",
+                                "changeSession",
+                                "send",
+                                "fork",
+                                "observe",
+                                "work",
+                                "workReadiness"
+                            ],
+                            "recovery": false
                         }
                     }
                 }))
-                .expect("deployment"),
-                vec![],
-                vec![agent_pkg, gateway_pkg],
-            )
-            .await
-            .expect("commit application");
+                .expect("endpoints"),
+                product_methods: Default::default(),
+            };
+            store
+                .select_committed_application_launch(
+                    source,
+                    serde_json::to_value(&configuration).expect("host config json"),
+                )
+                .await
+                .expect("select launch");
 
-        let configuration = HostConfiguration::PublicHost {
-            endpoints: serde_json::from_value(json!({
-                "agent": {
-                    "consumer": [gateway_key],
-                    "import": "agent",
-                    "grant": {
-                        "methods": ["create", "systemPrompt", "setSystemPrompt"],
-                        "recovery": false
-                    }
-                }
-            }))
-            .expect("endpoints"),
-            product_methods: Default::default(),
-        };
-        store
-            .select_committed_application_launch(
-                source,
-                serde_json::to_value(&configuration).expect("config json"),
-            )
-            .await
-            .expect("select launch");
-
-        let _host = Host::open_with_options(
-            store.clone(),
-            deployment,
-            native,
-            None,
-            configuration,
-            Options {
-                lifecycle_mode: LifecycleMode::Ephemeral,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("open host");
-
-        let services = rx.await.expect("gateway services");
-
-        let user_req = services
-            .request(
-                Identity::Remote {
-                    request_id: Uuid::new_v4(),
+            let host = Host::open_with_options(
+                store.clone(),
+                deployment,
+                native,
+                None,
+                configuration,
+                Options {
+                    lifecycle_mode: LifecycleMode::Ephemeral,
+                    ..Default::default()
                 },
-                CancellationToken::new(),
             )
-            .expect("user request");
-        let created_reply = user_req
-            .mutate(
-                "agent",
-                0,
-                "create".into(),
-                json!({
-                    "title": "Agent boundary check",
-                    "automaticTitle": false,
-                    "labels": [],
-                    "tools": [],
-                    "workspace": { "kind": "directory", "path": ws_dir.to_string_lossy() }
-                }),
-                Uuid::new_v4(),
-                json!({}),
-                maka_host_runtime::application::Attachments::new(),
-            )
-            .expect("create call")
             .await
-            .expect("create session");
-        let created = returned_value(&created_reply);
-        assert_eq!(created["kind"], "created", "{created}");
-        let session_id = created["session"]["id"].as_str().expect("session id");
-        let revision = created["session"]["revision"].as_u64().expect("revision");
+            .expect("open host");
 
-        let committed_reply = user_req
+            let services = rx.await.expect("gateway services");
+            Self {
+                _dir: dir,
+                ws_dir,
+                connection_id,
+                _mock: mock,
+                _host: host,
+                services,
+                captured_system_prompts,
+            }
+        }
+
+        fn user_req(&self) -> NativeRequest {
+            self.services
+                .request(
+                    Identity::Remote {
+                        request_id: Uuid::new_v4(),
+                    },
+                    CancellationToken::new(),
+                )
+                .expect("user request")
+        }
+
+        fn agent_req(&self, session_id: &str) -> NativeRequest {
+            self.services
+                .request(
+                    Identity::Agent {
+                        execution: ExecutionIdentity {
+                            session_id: session_id.into(),
+                            turn_id: "turn-1".into(),
+                            run_id: RunId::new(),
+                        },
+                        operation_id: Some("op-1".into()),
+                    },
+                    CancellationToken::new(),
+                )
+                .expect("agent request")
+        }
+
+        async fn query(
+            &self,
+            req: &NativeRequest,
+            method: &str,
+            input: Value,
+        ) -> Result<Value, String> {
+            req.call("agent", 0, method.into(), input, Attachments::new())
+                .map_err(|error| error.to_string())?
+                .await
+                .map_err(|error| error.to_string())
+        }
+
+        async fn mutate(
+            &self,
+            req: &NativeRequest,
+            method: &str,
+            input: Value,
+        ) -> Result<Value, String> {
+            let reply = req
+                .mutate(
+                    "agent",
+                    0,
+                    method.into(),
+                    input,
+                    Uuid::new_v4(),
+                    json!({}),
+                    Attachments::new(),
+                )
+                .map_err(|error| error.to_string())?
+                .await
+                .map_err(|error| error.to_string())?;
+            returned_result(&reply)
+        }
+
+        async fn create_session(&self, title: &str) -> (String, u64) {
+            let user = self.user_req();
+            let mut input = json!({
+                "title": title,
+                "automaticTitle": false,
+                "labels": [],
+                "tools": [],
+                "workspace": { "kind": "directory", "path": self.ws_dir.to_string_lossy() }
+            });
+            if let Some(connection_id) = &self.connection_id {
+                input["backend"] = json!({
+                    "kind": "model",
+                    "connectionId": connection_id,
+                    "modelId": "fixture-default",
+                    "thinkingLevel": null
+                });
+            }
+            let created = self
+                .mutate(&user, "create", input)
+                .await
+                .expect("create session");
+            assert_eq!(created["kind"], "created", "{created}");
+            let id = created["session"]["id"]
+                .as_str()
+                .expect("session id")
+                .to_owned();
+            let rev = created["session"]["revision"].as_u64().expect("revision");
+            (id, rev)
+        }
+
+        async fn send_message(&self, session_id: &str, message: &str) -> String {
+            let user = self.user_req();
+            let queued = self
+                .mutate(
+                    &user,
+                    "send",
+                    json!({
+                        "sessionId": session_id,
+                        "message": message
+                    }),
+                )
+                .await
+                .expect("send message");
+            assert_eq!(queued["kind"], "queued", "{queued}");
+            queued["messageId"].as_str().expect("message id").to_owned()
+        }
+
+        async fn wait_run_completed(&self, session_id: &str, message_id: &str) {
+            let user = self.user_req();
+            let target = json!({"kind": "message", "messageId": message_id});
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            let run_id = loop {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timeout waiting for run completion on {session_id}/{message_id}"
+                );
+                let work = self
+                    .query(
+                        &user,
+                        "work",
+                        json!({"sessionId": session_id, "target": target}),
+                    )
+                    .await
+                    .expect("query work");
+                if work["kind"] == "delivered" {
+                    let state = work["execution"]["state"]["kind"].as_str().expect("state");
+                    if state == "completed" {
+                        break work["execution"]["runId"].clone();
+                    }
+                    assert!(
+                        matches!(state, "admitted" | "running" | "waiting"),
+                        "unexpected run state: {work}"
+                    );
+                } else {
+                    assert_eq!(work["kind"], "pending", "unexpected work status: {work}");
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+
+            let run_target = json!({"kind": "run", "runId": run_id});
+            loop {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timeout waiting for workReadiness on {session_id}"
+                );
+                let readiness = self
+                    .query(
+                        &user,
+                        "workReadiness",
+                        json!({"sessionId": session_id, "target": run_target}),
+                    )
+                    .await
+                    .expect("query workReadiness");
+                match readiness["kind"].as_str().expect("readiness kind") {
+                    "ready" => return,
+                    "pending" => tokio::time::sleep(Duration::from_millis(20)).await,
+                    other => panic!("unexpected workReadiness {other}: {readiness}"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn system_prompt_lifecycle_permissions_and_archived_boundary() {
+        let harness = TestHarness::new(None).await;
+        let user = harness.user_req();
+        let (session_id, rev) = harness.create_session("Prompt lifecycle").await;
+        assert_eq!(rev, 1);
+
+        let initial = harness
+            .query(&user, "systemPrompt", json!({ "sessionId": session_id }))
+            .await
+            .expect("initial systemPrompt query");
+        assert_eq!(initial, json!({ "revision": 1, "prompt": null }));
+
+        let committed = harness
             .mutate(
-                "agent",
-                0,
-                "setSystemPrompt".into(),
+                &user,
+                "setSystemPrompt",
                 json!({
                     "sessionId": session_id,
-                    "expectedRevision": revision,
-                    "prompt": "  User-authored constraint.  "
+                    "expectedRevision": 1,
+                    "prompt": "  Prefer concise Rust answers. \n"
                 }),
-                Uuid::new_v4(),
-                json!({}),
-                maka_host_runtime::application::Attachments::new(),
             )
-            .expect("setSystemPrompt call")
             .await
-            .expect("user setSystemPrompt");
-        let committed = returned_value(&committed_reply);
+            .expect("set system prompt");
         assert_eq!(committed["kind"], "committed", "{committed}");
+        assert_eq!(committed["session"]["revision"], 2);
         assert_eq!(committed["session"]["hasSystemPrompt"], true);
-        let next_revision = committed["session"]["revision"]
-            .as_u64()
-            .expect("next revision");
 
-        let agent_req = services
-            .request(
-                Identity::Agent {
-                    execution: ExecutionIdentity {
-                        session_id: session_id.into(),
-                        turn_id: "turn-1".into(),
-                        run_id: RunId::new(),
-                    },
-                    operation_id: Some("op-1".into()),
-                },
-                CancellationToken::new(),
-            )
-            .expect("agent request");
-
-        let query_err = agent_req
-            .call(
-                "agent",
-                0,
-                "systemPrompt".into(),
-                json!({ "sessionId": session_id }),
-                maka_host_runtime::application::Attachments::new(),
-            )
-            .expect("systemPrompt call")
+        let read_back = harness
+            .query(&user, "systemPrompt", json!({ "sessionId": session_id }))
             .await
-            .expect_err("agent identity must be denied systemPrompt query");
-        assert!(
-            query_err
-                .to_string()
-                .contains("agent_system_prompt_requires_user"),
-            "unexpected query error: {query_err}"
+            .expect("read back system prompt");
+        assert_eq!(
+            read_back,
+            json!({ "revision": 2, "prompt": "Prefer concise Rust answers." })
         );
 
-        let rejected_reply = agent_req
+        let conflict = harness
             .mutate(
-                "agent",
-                0,
-                "setSystemPrompt".into(),
+                &user,
+                "setSystemPrompt",
                 json!({
                     "sessionId": session_id,
-                    "expectedRevision": next_revision,
+                    "expectedRevision": 1,
+                    "prompt": "Stale edit"
+                }),
+            )
+            .await
+            .expect("stale revision conflict");
+        assert_eq!(
+            conflict,
+            json!({ "kind": "revision_conflict", "expected": 1, "actual": 2 })
+        );
+
+        // Agent identity may read systemPrompt (matching compactionPrompt) but cannot mutate it.
+        let agent = harness.agent_req(&session_id);
+        let agent_read = harness
+            .query(&agent, "systemPrompt", json!({ "sessionId": session_id }))
+            .await
+            .expect("agent identity may read systemPrompt");
+        assert_eq!(
+            agent_read,
+            json!({ "revision": 2, "prompt": "Prefer concise Rust answers." })
+        );
+
+        let agent_write_err = harness
+            .mutate(
+                &agent,
+                "setSystemPrompt",
+                json!({
+                    "sessionId": session_id,
+                    "expectedRevision": 2,
                     "prompt": "Injected by agent"
                 }),
-                Uuid::new_v4(),
-                json!({}),
-                maka_host_runtime::application::Attachments::new(),
             )
-            .expect("agent setSystemPrompt call")
             .await
-            .expect("agent setSystemPrompt returns structured rejection");
-        let rejected = returned_value(&rejected_reply);
-        assert_eq!(rejected["kind"], "rejected", "{rejected}");
-        assert_eq!(rejected["reason"], "permission_change_requires_user");
+            .expect_err("agent identity must be denied setSystemPrompt");
+        assert!(
+            agent_write_err.contains("agent_system_prompt_requires_user"),
+            "unexpected agent write error: {agent_write_err}"
+        );
 
-        let persisted = user_req
-            .call(
-                "agent",
-                0,
-                "systemPrompt".into(),
-                json!({ "sessionId": session_id }),
-                maka_host_runtime::application::Attachments::new(),
+        let cleared = harness
+            .mutate(
+                &user,
+                "setSystemPrompt",
+                json!({
+                    "sessionId": session_id,
+                    "expectedRevision": 2,
+                    "prompt": "   \n\t  "
+                }),
             )
-            .expect("user systemPrompt call")
             .await
-            .expect("user query after rejected agent mutation");
-        assert_eq!(persisted["prompt"], "User-authored constraint.");
-        assert_eq!(persisted["revision"], next_revision);
+            .expect("clear system prompt");
+        assert_eq!(cleared["kind"], "committed", "{cleared}");
+        assert_eq!(cleared["session"]["revision"], 3);
+        assert!(
+            cleared["session"].get("hasSystemPrompt").is_none()
+                || cleared["session"]["hasSystemPrompt"] == false,
+            "cleared session must not advertise hasSystemPrompt: {cleared}"
+        );
+
+        let archived = harness
+            .mutate(
+                &user,
+                "changeSession",
+                json!({
+                    "sessionId": session_id,
+                    "expectedRevision": 3,
+                    "action": "archive"
+                }),
+            )
+            .await
+            .expect("archive session");
+        assert_eq!(archived["kind"], "changed", "{archived}");
+        let archived_rev = archived["session"]["revision"]
+            .as_u64()
+            .expect("archived revision");
+
+        let archived_read = harness
+            .query(&user, "systemPrompt", json!({ "sessionId": session_id }))
+            .await
+            .expect("archived session allows read-only systemPrompt query");
+        assert_eq!(archived_read["revision"], archived_rev);
+        assert_eq!(archived_read["prompt"], Value::Null);
+
+        let archived_write = harness
+            .mutate(
+                &user,
+                "setSystemPrompt",
+                json!({
+                    "sessionId": session_id,
+                    "expectedRevision": archived_rev,
+                    "prompt": "Cannot edit archived"
+                }),
+            )
+            .await
+            .expect("archived write returns structured rejection");
+        assert_eq!(
+            archived_write,
+            json!({ "kind": "rejected", "reason": "session_unavailable" })
+        );
+    }
+
+    #[tokio::test]
+    async fn send_delivers_updates_clears_and_allows_busy_edits_for_session_system_prompt() {
+        let busy_started = Arc::new(Notify::new());
+        let busy_started_for_handler = busy_started.clone();
+        let harness = TestHarness::new(Some(Arc::new(move |request| {
+            let is_busy_turn = request.messages.iter().any(|message| {
+                serde_json::to_string(message)
+                    .unwrap_or_default()
+                    .contains("hold-busy-turn")
+            });
+            if is_busy_turn {
+                busy_started_for_handler.notify_one();
+                return TurnPlan::new()
+                    .push_text_chunked("slow-busy-reply", 5)
+                    .with_chunk_delay_ms(250)
+                    .with_usage(Usage::new(12, 6))
+                    .finish(FinishReason::Stop);
+            }
+            TurnPlan::new()
+                .push_text_chunked("ok", 2)
+                .with_usage(Usage::new(10, 4))
+                .finish(FinishReason::Stop)
+        })))
+        .await;
+
+        let user = harness.user_req();
+        let (session_id, rev) = harness.create_session("Send delivery").await;
+
+        // 1. Default session without system_prompt delivers no <session_instructions>.
+        let msg1 = harness.send_message(&session_id, "turn-1-default").await;
+        harness.wait_run_completed(&session_id, &msg1).await;
+        {
+            let prompts = harness.captured_system_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 1);
+            assert!(
+                !prompts[0]
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("<session_instructions>"),
+                "unexpected session instructions before set: {:?}",
+                prompts[0]
+            );
+        }
+
+        // 2. Setting system_prompt delivers <session_instructions> on the next send.
+        let set_alpha = harness
+            .mutate(
+                &user,
+                "setSystemPrompt",
+                json!({
+                    "sessionId": session_id,
+                    "expectedRevision": rev,
+                    "prompt": "Rule alpha: answer in haiku."
+                }),
+            )
+            .await
+            .expect("set rule alpha");
+        assert_eq!(set_alpha["kind"], "committed", "{set_alpha}");
+        let rev_alpha = set_alpha["session"]["revision"].as_u64().unwrap();
+
+        let msg2 = harness.send_message(&session_id, "turn-2-alpha").await;
+        harness.wait_run_completed(&session_id, &msg2).await;
+        {
+            let prompts = harness.captured_system_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 2);
+            let delivered = prompts[1].as_deref().expect("system text on turn 2");
+            assert!(
+                delivered.contains(
+                    "<session_instructions>\nRule alpha: answer in haiku.\n</session_instructions>"
+                ),
+                "turn 2 missing Rule alpha: {delivered}"
+            );
+        }
+
+        // 3. Updating system_prompt while a run is busy succeeds and applies to subsequent runs only.
+        let msg3 = harness.send_message(&session_id, "hold-busy-turn").await;
+        tokio::time::timeout(Duration::from_secs(10), busy_started.notified())
+            .await
+            .expect("busy turn reached mock model");
+
+        let set_beta = harness
+            .mutate(
+                &user,
+                "setSystemPrompt",
+                json!({
+                    "sessionId": session_id,
+                    "expectedRevision": rev_alpha,
+                    "prompt": "Rule beta: updated while busy."
+                }),
+            )
+            .await
+            .expect("setSystemPrompt while busy");
+        assert_eq!(
+            set_beta["kind"], "committed",
+            "busy session must allow setSystemPrompt: {set_beta}"
+        );
+        let rev_beta = set_beta["session"]["revision"].as_u64().unwrap();
+
+        harness.wait_run_completed(&session_id, &msg3).await;
+        {
+            let prompts = harness.captured_system_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 3);
+            let delivered = prompts[2].as_deref().expect("system text on turn 3");
+            assert!(
+                delivered.contains("Rule alpha: answer in haiku."),
+                "in-flight turn 3 should have used frozen Rule alpha: {delivered}"
+            );
+        }
+
+        // 4. Subsequent run observes the updated prompt.
+        let msg4 = harness.send_message(&session_id, "turn-4-beta").await;
+        harness.wait_run_completed(&session_id, &msg4).await;
+        {
+            let prompts = harness.captured_system_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 4);
+            let delivered = prompts[3].as_deref().expect("system text on turn 4");
+            assert!(
+                delivered.contains(
+                    "<session_instructions>\nRule beta: updated while busy.\n</session_instructions>"
+                ),
+                "turn 4 missing Rule beta: {delivered}"
+            );
+            assert!(
+                !delivered.contains("Rule alpha"),
+                "turn 4 leaked stale Rule alpha: {delivered}"
+            );
+        }
+
+        // 5. Clearing system_prompt stops delivering <session_instructions> on the next send.
+        let cleared = harness
+            .mutate(
+                &user,
+                "setSystemPrompt",
+                json!({
+                    "sessionId": session_id,
+                    "expectedRevision": rev_beta,
+                    "prompt": null
+                }),
+            )
+            .await
+            .expect("clear system prompt");
+        assert_eq!(cleared["kind"], "committed", "{cleared}");
+
+        let msg5 = harness.send_message(&session_id, "turn-5-cleared").await;
+        harness.wait_run_completed(&session_id, &msg5).await;
+        {
+            let prompts = harness.captured_system_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 5);
+            let delivered = prompts[4].as_deref().unwrap_or_default();
+            assert!(
+                !delivered.contains("<session_instructions>") && !delivered.contains("Rule beta"),
+                "turn 5 must not deliver cleared session prompt: {delivered}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_inherits_parent_session_system_prompt_and_delivers_on_send() {
+        let harness = TestHarness::new(Some(Arc::new(|_request| {
+            TurnPlan::new()
+                .push_text_chunked("fork-ok", 4)
+                .with_usage(Usage::new(10, 4))
+                .finish(FinishReason::Stop)
+        })))
+        .await;
+
+        let user = harness.user_req();
+        let (parent_id, parent_rev) = harness.create_session("Parent prompt").await;
+
+        let set_parent = harness
+            .mutate(
+                &user,
+                "setSystemPrompt",
+                json!({
+                    "sessionId": parent_id,
+                    "expectedRevision": parent_rev,
+                    "prompt": "Inherited parent rule."
+                }),
+            )
+            .await
+            .expect("set parent prompt");
+        assert_eq!(set_parent["kind"], "committed", "{set_parent}");
+
+        let msg_parent = harness.send_message(&parent_id, "parent-turn-1").await;
+        harness.wait_run_completed(&parent_id, &msg_parent).await;
+
+        let observed_parent = harness
+            .query(&user, "observe", json!({ "sessionId": parent_id }))
+            .await
+            .expect("observe parent");
+        let fork_expected_rev = observed_parent["session"]["revision"]
+            .as_u64()
+            .expect("parent rev");
+
+        let forked = harness
+            .mutate(
+                &user,
+                "fork",
+                json!({
+                    "sessionId": parent_id,
+                    "expectedRevision": fork_expected_rev,
+                    "position": { "kind": "end" },
+                    "title": "Forked prompt",
+                    "labels": []
+                }),
+            )
+            .await
+            .expect("fork session");
+        assert_eq!(forked["kind"], "forked", "{forked}");
+        assert_eq!(forked["session"]["hasSystemPrompt"], true);
+        let fork_id = forked["session"]["id"].as_str().expect("fork id");
+        let fork_rev = forked["session"]["revision"].as_u64().expect("fork rev");
+
+        let fork_prompt = harness
+            .query(&user, "systemPrompt", json!({ "sessionId": fork_id }))
+            .await
+            .expect("query forked systemPrompt");
+        assert_eq!(
+            fork_prompt,
+            json!({ "revision": fork_rev, "prompt": "Inherited parent rule." })
+        );
+
+        let msg_fork = harness.send_message(fork_id, "fork-turn-1").await;
+        harness.wait_run_completed(fork_id, &msg_fork).await;
+        {
+            let prompts = harness.captured_system_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 2);
+            let delivered = prompts[1].as_deref().expect("system text on fork turn");
+            assert!(
+                delivered.contains(
+                    "<session_instructions>\nInherited parent rule.\n</session_instructions>"
+                ),
+                "forked session send missing inherited prompt: {delivered}"
+            );
+        }
+
+        // Updating the fork's prompt leaves the parent's prompt intact.
+        let updated_fork = harness
+            .mutate(
+                &user,
+                "setSystemPrompt",
+                json!({
+                    "sessionId": fork_id,
+                    "expectedRevision": fork_rev,
+                    "prompt": "Fork-only override."
+                }),
+            )
+            .await
+            .expect("update fork prompt");
+        assert_eq!(updated_fork["kind"], "committed", "{updated_fork}");
+
+        let parent_after = harness
+            .query(&user, "systemPrompt", json!({ "sessionId": parent_id }))
+            .await
+            .expect("query parent after fork update");
+        assert_eq!(parent_after["prompt"], "Inherited parent rule.");
     }
 }

@@ -18,7 +18,6 @@
  */
 
 import { cleanup, inputAction, platform, signal, Text, View } from 'nsh';
-import { Icon } from './Icon';
 import { LoadingState } from './Loading';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsEditor } from './SettingsField';
@@ -37,21 +36,16 @@ import {
   bodyTextStyle,
   captionTextStyle,
   controlDisabledStyle,
+  controlHoverStyle,
   controlStyle,
-  lineWidth,
-  menuDetailTextStyle,
+  quietActiveStyle,
   quietFocusStyle,
-  radius,
 } from './ui';
-
-type Delivery = 'native' | 'external_forwarded' | 'external_unsupported';
 
 type Form = {
   revision: number;
   original: string | null;
   draft: string;
-  maxLength: number;
-  delivery: Delivery;
 };
 
 type State =
@@ -61,10 +55,6 @@ type State =
 function normalizePrompt(value: string): string | null {
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
-}
-
-function trimmedCharCount(value: string): number {
-  return Array.from(value.trim()).length;
 }
 
 export function SessionSystemPrompt(props: {
@@ -92,14 +82,6 @@ export function SessionSystemPrompt(props: {
     return 'form' in value ? [value.form] : [];
   };
   const pending = () => state().kind === 'saving' || state().kind === 'reloading';
-  const charCount = () => {
-    const value = form();
-    return value ? trimmedCharCount(value.draft) : 0;
-  };
-  const tooLong = () => {
-    const value = form();
-    return value !== null && trimmedCharCount(value.draft) > value.maxLength;
-  };
   const dirty = () => {
     const value = form();
     return value !== null && normalizePrompt(value.draft) !== value.original;
@@ -123,8 +105,6 @@ export function SessionSystemPrompt(props: {
           revision: result.revision,
           original: result.prompt,
           draft: result.prompt ?? '',
-          maxLength: result.maxLength,
-          delivery: result.delivery,
         },
       });
     } catch (reason) {
@@ -150,7 +130,7 @@ export function SessionSystemPrompt(props: {
   };
   const save = async () => {
     const value = state();
-    if (!current() || value.kind !== 'editing' || !dirty() || tooLong()) return;
+    if (!current() || value.kind !== 'editing' || !dirty()) return;
     state.set({ kind: 'saving', form: value.form });
     error.set('');
     try {
@@ -171,12 +151,9 @@ export function SessionSystemPrompt(props: {
   };
   void load();
   return (
-    <ModalDialog size="editor" height={640} onCancel={close}>
-      <View style={{ gap: 6 }}>
-        <DialogHeader
-          title={tr('Session prompt')}
-          detail={tr('Applies only to this conversation. Leave empty to use default instructions.')}
-        />
+    <ModalDialog size="editor" height={800} onCancel={close}>
+      <View style={{ gap: 8 }}>
+        <DialogHeader title={tr('Session prompt')} />
         <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
           {target.title || tr('Untitled conversation')}
         </Text>
@@ -186,60 +163,14 @@ export function SessionSystemPrompt(props: {
       </If>
       <Each of={forms()} key={() => target.id}>
         {(value) => (
-          <>
-            <If when={value().delivery !== 'native'}>
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'flex-start',
-                  gap: 8,
-                  paddingHorizontal: 12,
-                  paddingVertical: 8,
-                  backgroundColor: C.surface,
-                  borderWidth: lineWidth(),
-                  borderColor: C.lineSoft,
-                  borderRadius: radius(8),
-                }}
-              >
-                <Icon
-                  name={value().delivery === 'external_unsupported' ? 'warning' : 'info'}
-                  color={value().delivery === 'external_unsupported' ? C.warning : C.secondary}
-                />
-                <Text style={{ ...menuDetailTextStyle, color: C.secondary, flex: 1 }}>
-                  {value().delivery === 'external_unsupported'
-                    ? tr(
-                        'This conversation uses an external executor that may ignore Maka session prompts. Switch to a native model to guarantee system prompt injection.',
-                      )
-                    : tr(
-                        'This conversation uses an external CLI executor. Session prompt instructions are sent as Maka instructions rather than replacing the CLI’s built-in system prompt.',
-                      )}
-                </Text>
-              </View>
-            </If>
-            <SettingsEditor
-              label={tr('Session prompt')}
-              placeholder={tr('Add instructions that apply only to this conversation…')}
-              value={value().draft}
-              change={edit}
-              composing={composing.set}
-              disabled={pending()}
-              autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
-            />
-            <If when={tooLong() || charCount() > 0}>
-              <Text
-                style={{
-                  ...menuDetailTextStyle,
-                  color: tooLong() ? C.danger : C.muted,
-                }}
-              >
-                {tooLong()
-                  ? tr('Session prompt exceeds the {limit}-character limit.', {
-                      limit: value().maxLength,
-                    })
-                  : String(charCount()) + ' / ' + String(value().maxLength)}
-              </Text>
-            </If>
-          </>
+          <SettingsEditor
+            label={tr('Session prompt')}
+            value={value().draft}
+            change={edit}
+            composing={composing.set}
+            disabled={pending()}
+            autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
+          />
         )}
       </Each>
       <If when={error()}>
@@ -255,6 +186,8 @@ export function SessionSystemPrompt(props: {
               accessibilityLabel={tr('Clear session prompt')}
               onPress={inputAction(clear, null)}
               style={controlStyle()}
+              hoverStyle={controlHoverStyle()}
+              activeStyle={quietActiveStyle()}
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
@@ -280,7 +213,7 @@ export function SessionSystemPrompt(props: {
           label={state().kind === 'saving' ? tr('Saving…') : tr('Save')}
           accessibilityLabel={tr('Save session prompt')}
           tone="primary"
-          disabled={state().kind !== 'editing' || !dirty() || tooLong()}
+          disabled={state().kind !== 'editing' || !dirty()}
           onPress={() => void save()}
         />
       </DialogFooter>

@@ -697,8 +697,8 @@ impl Handler for Agent {
             "compactionPrompt" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.compaction_prompt(decode(input)?).await?)
             }),
-            "systemPrompt" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(owner.system_prompt(decode(input)?, context.scope()).await?)
+            "systemPrompt" => json_rpc(&mut args, |owner, input, _context| async move {
+                encode(owner.system_prompt(decode(input)?).await?)
             }),
             "computerApps" => json_rpc(&mut args, |owner, input, _context| async move {
                 let input: SessionRead = decode(input)?;
