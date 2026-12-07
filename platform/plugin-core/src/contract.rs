@@ -438,6 +438,11 @@ fn resolve_local_ref<'a>(
     if pointer.is_empty() {
         return Some(root);
     }
+    // `Value::pointer` does not percent-decode URI fragments; conservatively reject
+    // encoded fragments so they cannot alias literal `%XX` keys in `$defs`.
+    if pointer.contains('%') {
+        return None;
+    }
     root.pointer(pointer)
 }
 
@@ -1019,6 +1024,25 @@ mod tests {
             "properties": { "v": { "$dynamicRef": "#T" } }
         });
         assert!(!schema_subsumes(&dyn_sup, &dyn_sub));
+
+        // 7. Percent-encoded JSON Pointer fragments must be rejected conservatively.
+        let pct_sup = json!({
+            "$defs": {
+                "Request class": { "type": "string" },
+                "Request%20class": { "type": "string" }
+            },
+            "type": "object",
+            "properties": { "r": { "$ref": "#/$defs/Request%20class" } }
+        });
+        let pct_sub = json!({
+            "$defs": {
+                "Request class": { "type": "integer" },
+                "Request%20class": { "type": "string" }
+            },
+            "type": "object",
+            "properties": { "r": { "$ref": "#/$defs/Request%20class" } }
+        });
+        assert!(!schema_subsumes(&pct_sup, &pct_sub));
     }
 
     impl Contract {
