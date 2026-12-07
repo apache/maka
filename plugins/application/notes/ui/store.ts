@@ -98,7 +98,7 @@ function unwrapMutationReply<T>(attempt: { reply: unknown }): T {
 /**
  * Host-backed Personal Notes store talking directly to the Rust `maka.notes.Notes` service.
  * Notes are durable UTF-8 `.md` files on the Host state root, visible to Agents via
- * NoteList/NoteRead/NoteWrite and synced live via `watch`.
+ * NoteSearch/NoteRead/NotePatch and synced live via `watch`.
  */
 export const VIDEO_ASSET_EXT_RE = /\.(mp4|m4v|mov|webm|mkv|ogv)(\?.*)?$/i;
 

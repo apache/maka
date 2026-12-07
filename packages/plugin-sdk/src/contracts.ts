@@ -96575,6 +96575,197 @@ export const contracts: {
             },
           },
         },
+        applyPatch: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              patch: {
+                type: ['string', 'null'],
+              },
+              moves: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/NoteMoveOp',
+                },
+              },
+              expectedRevisions: {
+                type: 'object',
+                additionalProperties: {
+                  type: 'string',
+                },
+              },
+            },
+            title: 'NotesApplyPatchInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteMoveOp: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  from: {
+                    type: 'string',
+                  },
+                  to: {
+                    type: 'string',
+                  },
+                },
+                required: ['from', 'to'],
+              },
+            },
+          },
+          output: {
+            oneOf: [
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'applied',
+                  },
+                  changes: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/NotesApplyPatchChange',
+                    },
+                  },
+                },
+                required: ['kind', 'changes'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'conflict',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                  expectedRevision: {
+                    type: 'string',
+                  },
+                  current: {
+                    $ref: '#/$defs/NoteDocument',
+                  },
+                },
+                required: ['kind', 'id', 'expectedRevision', 'current'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'not_found',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'id'],
+              },
+            ],
+            title: 'NotesApplyPatchOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NotesApplyPatchChange: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'added',
+                      },
+                      note: {
+                        $ref: '#/$defs/NoteDocument',
+                      },
+                    },
+                    required: ['kind', 'note'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'updated',
+                      },
+                      note: {
+                        $ref: '#/$defs/NoteDocument',
+                      },
+                    },
+                    required: ['kind', 'note'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deleted',
+                      },
+                      id: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'id'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'moved',
+                      },
+                      fromId: {
+                        type: 'string',
+                      },
+                      note: {
+                        $ref: '#/$defs/NoteDocument',
+                      },
+                    },
+                    required: ['kind', 'fromId', 'note'],
+                  },
+                ],
+              },
+              NoteDocument: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['id', 'title', 'uri', 'content', 'revision', 'updatedAt'],
+              },
+            },
+          },
+          resources: {},
+        },
         beginAssetUpload: {
           mode: 'mutation',
           input: {
@@ -97395,10 +97586,33 @@ export const contracts: {
               id: {
                 type: 'string',
               },
+              mode: {
+                $ref: '#/$defs/NotesReadMode',
+                default: 'full',
+              },
+              heading: {
+                type: ['string', 'null'],
+              },
+              startLine: {
+                type: ['integer', 'null'],
+                format: 'uint',
+                minimum: 0,
+              },
+              endLine: {
+                type: ['integer', 'null'],
+                format: 'uint',
+                minimum: 0,
+              },
             },
             required: ['id'],
             title: 'NotesReadInput',
             $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NotesReadMode: {
+                type: 'string',
+                enum: ['full', 'outline'],
+              },
+            },
           },
           output: {
             type: 'object',
@@ -97413,6 +97627,27 @@ export const contracts: {
                     type: 'null',
                   },
                 ],
+              },
+              outline: {
+                type: ['array', 'null'],
+                items: {
+                  $ref: '#/$defs/NoteOutlineHeading',
+                },
+              },
+              totalLines: {
+                type: ['integer', 'null'],
+                format: 'uint',
+                minimum: 0,
+              },
+              startLine: {
+                type: ['integer', 'null'],
+                format: 'uint',
+                minimum: 0,
+              },
+              endLine: {
+                type: ['integer', 'null'],
+                format: 'uint',
+                minimum: 0,
               },
             },
             title: 'NotesReadOutput',
@@ -97444,6 +97679,32 @@ export const contracts: {
                   },
                 },
                 required: ['id', 'title', 'uri', 'content', 'revision', 'updatedAt'],
+              },
+              NoteOutlineHeading: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  level: {
+                    type: 'integer',
+                    format: 'uint8',
+                    minimum: 0,
+                    maximum: 255,
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  startLine: {
+                    type: 'integer',
+                    format: 'uint',
+                    minimum: 0,
+                  },
+                  endLine: {
+                    type: 'integer',
+                    format: 'uint',
+                    minimum: 0,
+                  },
+                },
+                required: ['level', 'text', 'startLine', 'endLine'],
               },
             },
           },
@@ -97622,6 +97883,144 @@ export const contracts: {
                   },
                 },
                 required: ['id', 'uri', 'mimeType', 'byteLength', 'playbackUrl'],
+              },
+            },
+          },
+          resources: {},
+        },
+        search: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              query: {
+                type: ['string', 'null'],
+              },
+              folder: {
+                type: ['string', 'null'],
+              },
+              tag: {
+                type: ['string', 'null'],
+              },
+              status: {
+                type: ['string', 'null'],
+              },
+              limit: {
+                type: ['integer', 'null'],
+                format: 'uint',
+                minimum: 0,
+              },
+              offset: {
+                type: ['integer', 'null'],
+                format: 'uint',
+                minimum: 0,
+              },
+            },
+            title: 'NotesSearchInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              notes: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/NoteSearchHit',
+                },
+              },
+              folders: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+                default: [],
+              },
+              totalMatches: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+              },
+              truncated: {
+                type: 'boolean',
+              },
+            },
+            required: ['notes', 'totalMatches', 'truncated'],
+            title: 'NotesSearchOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteSearchHit: {
+                type: 'object',
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'title',
+                  'uri',
+                  'status',
+                  'tags',
+                  'links',
+                  'revision',
+                  'updatedAt',
+                ],
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  status: {
+                    type: 'string',
+                  },
+                  tags: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  priority: {
+                    type: ['string', 'null'],
+                  },
+                  links: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  matches: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/NoteSearchMatch',
+                    },
+                  },
+                },
+              },
+              NoteSearchMatch: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  line: {
+                    type: 'integer',
+                    format: 'uint',
+                    minimum: 0,
+                  },
+                  snippet: {
+                    type: 'string',
+                  },
+                },
+                required: ['line', 'snippet'],
               },
             },
           },

@@ -40,7 +40,7 @@ import {
 } from '../../../../products/maka/workbench/app/ui';
 import { formatNoteUri } from './store';
 
-export type NotesToolMethod = 'list' | 'read' | 'write';
+export type NotesToolMethod = 'list' | 'search' | 'read' | 'write' | 'applyPatch';
 
 export interface NotesToolCardProps extends UiToolProps {
   readonly method: NotesToolMethod;
@@ -528,15 +528,24 @@ function NoteListResult(props: {
 function NotesToolArguments(props: NotesToolCardProps) {
   // Suppress redundant arguments once a non-error result renders the canonical note card.
   const hasSuccessfulResult = () => !!props.tool.result && !props.tool.result.isError;
-  const open = (id: string) => props.openNote(formatNoteUri(id), props.sessionId);
+  const open = (id: string) =>
+    props.openNote(id.startsWith('note://') ? id : formatNoteUri(id), props.sessionId);
 
-  if (props.method === 'list') {
-    const query = () => {
+  if (props.method === 'list' || props.method === 'search') {
+    const querySummary = () => {
       const args = record(props.value);
-      return typeof args?.query === 'string' ? args.query.trim() : '';
+      if (!args) return '';
+      const parts: string[] = [];
+      if (typeof args.query === 'string' && args.query.trim()) parts.push(args.query.trim());
+      if (typeof args.folder === 'string' && args.folder.trim())
+        parts.push(`folder:${args.folder.trim()}`);
+      if (typeof args.tag === 'string' && args.tag.trim()) parts.push(`#${args.tag.trim()}`);
+      if (typeof args.status === 'string' && args.status.trim())
+        parts.push(`status:${args.status.trim()}`);
+      return parts.join(' · ');
     };
     return (
-      <If when={query().length > 0}>
+      <If when={querySummary().length > 0}>
         <View
           style={{
             flexDirection: 'row',
@@ -559,8 +568,69 @@ function NotesToolArguments(props: NotesToolCardProps) {
               { userSelect: 'text' },
             ]}
           >
-            {query()}
+            {querySummary()}
           </Text>
+        </View>
+      </If>
+    );
+  }
+
+  if (props.method === 'applyPatch') {
+    const parsed = () => {
+      const args = record(props.value);
+      if (!args) return null;
+      const patch = typeof args.patch === 'string' ? args.patch.trim() : '';
+      const moves = Array.isArray(args.moves)
+        ? args.moves
+            .map((m) => {
+              const r = record(m);
+              if (!r || typeof r.from !== 'string' || typeof r.to !== 'string') return null;
+              return { from: r.from.trim(), to: r.to.trim() };
+            })
+            .filter((item): item is { from: string; to: string } => item !== null)
+        : [];
+      if (!patch && moves.length === 0) return null;
+      return { patch, moves };
+    };
+    return (
+      <If when={parsed() !== null} else={<LiteralFallback field="arguments" value={props.value} />}>
+        <View style={{ gap: 8, minWidth: 0 }}>
+          <If when={(parsed()?.moves.length ?? 0) > 0}>
+            <View style={{ gap: 4, minWidth: 0 }}>
+              <Each of={parsed()?.moves ?? []} key={(m) => `${m.from}->${m.to}`}>
+                {(mv) => (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: radius(8),
+                      backgroundColor: C.background,
+                      minWidth: 0,
+                    }}
+                  >
+                    <Text
+                      style={[{ ...codeTextStyle, color: C.secondary }, { userSelect: 'text' }]}
+                    >
+                      {mv().from}
+                    </Text>
+                    <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+                      →
+                    </Text>
+                    <Text style={[{ ...codeTextStyle, color: C.text }, { userSelect: 'text' }]}>
+                      {mv().to}
+                    </Text>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
+          <If when={(parsed()?.patch.length ?? 0) > 0}>
+            <ContentPreview content={parsed()!.patch} />
+          </If>
         </View>
       </If>
     );
@@ -714,7 +784,7 @@ function NotesToolResult(props: NotesToolCardProps) {
   const renderCompleted = (payload: unknown) => {
     const obj = record(payload);
 
-    if (props.method === 'list') {
+    if (props.method === 'list' || props.method === 'search') {
       if (!Array.isArray(obj?.notes)) return <LiteralFallback field="result" value={props.value} />;
       const notes = obj.notes
         .map(parseNoteSummary)
@@ -722,13 +792,59 @@ function NotesToolResult(props: NotesToolCardProps) {
       const folders = Array.isArray(obj.folders)
         ? obj.folders.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
         : [];
+      const snippets = obj.notes.flatMap((raw) => {
+        const entry = record(raw);
+        if (!entry || typeof entry.id !== 'string' || !Array.isArray(entry.matches)) return [];
+        const id = entry.id;
+        return entry.matches
+          .map((m) => {
+            const mr = record(m);
+            if (!mr || typeof mr.line !== 'number' || typeof mr.snippet !== 'string') return null;
+            return { id, line: mr.line, snippet: mr.snippet };
+          })
+          .filter((item): item is { id: string; line: number; snippet: string } => item !== null);
+      });
       return (
-        <NoteListResult
-          notes={notes}
-          folders={folders}
-          sessionId={props.sessionId}
-          openNote={props.openNote}
-        />
+        <View style={{ gap: 8, minWidth: 0 }}>
+          <NoteListResult
+            notes={notes}
+            folders={folders}
+            sessionId={props.sessionId}
+            openNote={props.openNote}
+          />
+          <If when={snippets.length > 0}>
+            <View style={{ gap: 4, minWidth: 0 }}>
+              <Each of={snippets.slice(0, 8)} key={(s) => `${s.id}:${s.line}`}>
+                {(hit) => (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                      paddingHorizontal: 8,
+                      paddingVertical: 4,
+                      borderRadius: radius(6),
+                      backgroundColor: C.background,
+                      minWidth: 0,
+                    }}
+                  >
+                    <Text style={[{ ...codeTextStyle, color: C.muted }, { userSelect: 'none' }]}>
+                      {`${hit().id}:${hit().line}`}
+                    </Text>
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                        { numberOfLines: 1, userSelect: 'text' },
+                      ]}
+                    >
+                      {hit().snippet}
+                    </Text>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
+        </View>
       );
     }
 
@@ -738,18 +854,109 @@ function NotesToolResult(props: NotesToolCardProps) {
       const doc = parseNoteDoc(obj.note);
       if (!doc) return <LiteralFallback field="result" value={props.value} />;
       const lines = countLines(doc.content);
+      const startLine = typeof obj.startLine === 'number' ? obj.startLine : null;
+      const endLine = typeof obj.endLine === 'number' ? obj.endLine : null;
+      const outlineItems = Array.isArray(obj.outline)
+        ? obj.outline
+            .map((h) => {
+              const hr = record(h);
+              if (!hr || typeof hr.level !== 'number' || typeof hr.text !== 'string') return null;
+              return `${'#'.repeat(Math.max(1, Math.min(6, hr.level)))} ${hr.text}`;
+            })
+            .filter((s): s is string => s !== null)
+        : [];
+      const rangeMeta =
+        startLine !== null && endLine !== null && endLine >= startLine
+          ? `L${startLine}-L${endLine}`
+          : lines > 0
+            ? tr('tool.code_lines_count', { count: lines })
+            : undefined;
       return (
         <View style={{ gap: 8, minWidth: 0 }}>
           <NoteHeaderCard
             title={doc.title}
             id={doc.id}
             uri={doc.uri}
-            meta={lines > 0 ? tr('tool.code_lines_count', { count: lines }) : undefined}
+            meta={rangeMeta}
             onOpen={() => open(doc.uri)}
           />
-          <ContentPreview content={doc.content} />
+          <If when={doc.content.length > 0}>
+            <ContentPreview content={doc.content} />
+          </If>
+          <If when={doc.content.length === 0 && outlineItems.length > 0}>
+            <ContentPreview content={outlineItems.join('\n')} />
+          </If>
         </View>
       );
+    }
+
+    if (props.method === 'applyPatch') {
+      if (obj?.kind === 'applied' && Array.isArray(obj.changes)) {
+        const changes = obj.changes.map((entry) => record(entry)).filter(Boolean) as Record<
+          string,
+          unknown
+        >[];
+        return (
+          <View style={{ gap: 8, minWidth: 0 }}>
+            <Each of={changes} key={(c, idx) => `${String(c.kind)}:${idx}`}>
+              {(change) => {
+                const kind = String(change().kind ?? '');
+                if (kind === 'deleted') {
+                  const rawId = change().id;
+                  const id = typeof rawId === 'string' ? rawId : '';
+                  return (
+                    <NoteHeaderCard
+                      title={id}
+                      id={id}
+                      badge={tr('Delete note')}
+                      badgeTone="muted"
+                    />
+                  );
+                }
+                const doc = parseNoteDoc(change().note);
+                if (!doc) return <LiteralFallback field="result" value={change()} />;
+                const badge =
+                  kind === 'added'
+                    ? tr('Note created')
+                    : kind === 'moved'
+                      ? tr('Note moved')
+                      : tr('Note updated');
+                const lines = countLines(doc.content);
+                return (
+                  <NoteHeaderCard
+                    title={doc.title}
+                    id={doc.id}
+                    uri={doc.uri}
+                    badge={badge}
+                    badgeTone="success"
+                    meta={lines > 0 ? tr('tool.code_lines_count', { count: lines }) : undefined}
+                    onOpen={() => open(doc.uri)}
+                  />
+                );
+              }}
+            </Each>
+          </View>
+        );
+      }
+      if (obj?.kind === 'conflict') {
+        const current = parseNoteDoc(obj.current);
+        return current ? (
+          <NoteHeaderCard
+            title={current.title}
+            id={current.id}
+            uri={current.uri}
+            badge={tr('Note revision conflict')}
+            badgeTone="warning"
+            onOpen={() => open(current.uri)}
+          />
+        ) : (
+          <WarningNotice text={tr('Note revision conflict')} />
+        );
+      }
+      if (obj?.kind === 'not_found') {
+        return <WarningNotice text={tr('Note not found')} />;
+      }
+      return <LiteralFallback field="result" value={props.value} />;
     }
 
     if (props.method === 'write') {
