@@ -24,6 +24,7 @@ import {
   desktopSidebarGroups,
   mergeUnreadSessions,
   projectSessionLimit,
+  projectUnreadSessions,
   withinLimit,
 } from '../app/conversationGroups.ts';
 import { collectUnread } from '../app/unread.ts';
@@ -161,4 +162,98 @@ test('mergeUnreadSessions appends off-page unread sessions without duplicating l
     ['s-1', 's-2', 's-old-unread'],
   );
   assert.equal(mergeUnreadSessions(loaded, [makeSession('s-2')]), loaded);
+});
+
+test('withinLimit surfaces an older parent when its nested waiting child is unread without unnesting it', () => {
+  const projects = [makeProject('proj-1', 'Maka')];
+  const sessions = Array.from({ length: 8 }, (_, index) => makeSession(`s-${index + 1}`));
+  const bubbles = [
+    {
+      id: 'child-8',
+      parentSessionId: 's-8',
+      pinned: false,
+      archived: false,
+    },
+  ];
+  const [group] = desktopSidebarGroups(sessions, projects, bubbles, {
+    byTime: false,
+    withEmpty: false,
+    attachBubbles: true,
+  });
+
+  assert.equal(group.nested.has('child-8'), true);
+  const shown = withinLimit(
+    group,
+    group.sessions,
+    projectSessionLimit(group),
+    new Set(['child-8']),
+  );
+  assert.deepEqual(shown, ['s-1', 's-2', 's-3', 's-4', 's-5', 's-6', 's-8', 'child-8']);
+});
+
+test('projectUnreadSessions includes pinned unread sessions owned by the project and respects path groups', () => {
+  const projects = [makeProject('proj-1', 'Maka'), makeProject('proj-2', 'Other')];
+  const sessions = [
+    makeSession('p1-pinned', {
+      pinned: true,
+      hasUnread: true,
+      tailMessageId: 'm-1',
+      workspace: { projectId: 'proj-1', path: '/work/proj-1' },
+    }),
+    makeSession('p1-regular', {
+      hasUnread: true,
+      tailMessageId: 'm-2',
+      workspace: { projectId: 'proj-1', path: '/work/proj-1' },
+    }),
+    makeSession('p1-no-tail', {
+      hasUnread: true,
+      tailMessageId: null,
+      workspace: { projectId: 'proj-1', path: '/work/proj-1' },
+    }),
+    makeSession('p2-unread', {
+      hasUnread: true,
+      tailMessageId: 'm-3',
+      workspace: { projectId: 'proj-2', path: '/work/proj-2' },
+    }),
+    makeSession('path-unread', {
+      hasUnread: true,
+      tailMessageId: 'm-4',
+      workspace: { projectId: null, path: '/work/scratch' },
+    }),
+  ];
+  const groups = desktopSidebarGroups(sessions, projects, [], {
+    byTime: false,
+    withEmpty: false,
+    attachBubbles: false,
+  });
+  const proj1Group = groups.find((g) => g.key === 'project:proj-1');
+  const pathGroup = groups.find((g) => g.key === 'path:/work/scratch');
+
+  assert.deepEqual(
+    projectUnreadSessions(proj1Group, sessions).map((s) => s.id),
+    ['p1-pinned', 'p1-regular'],
+  );
+  assert.deepEqual(
+    projectUnreadSessions(pathGroup, sessions).map((s) => s.id),
+    ['path-unread'],
+  );
+});
+
+test('collectUnread excludes Bot session using fallback identity while Bot outbox stream is null', () => {
+  const sessions = [
+    makeSession('s-bot', { hasUnread: true }),
+    makeSession('s-user', { hasUnread: true }),
+  ];
+  const summary = collectUnread(sessions, {
+    isBot: false,
+    sessionId: 's-bot',
+    through: 0,
+    readThrough: 0,
+  });
+  assert.equal(summary.count, 1);
+  assert.deepEqual(
+    summary.sessions.map((s) => s.id),
+    ['s-user'],
+  );
+  assert.equal(summary.bot, null);
 });

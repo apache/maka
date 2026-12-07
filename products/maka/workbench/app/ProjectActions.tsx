@@ -49,6 +49,7 @@ export function ProjectMenuItems(props: {
   name: string;
   canCreate: boolean;
   canMarkRead?: boolean;
+  markReadDisabled?: boolean;
   canRename: boolean;
   canRemove: boolean;
   removeConfirms: boolean;
@@ -61,11 +62,13 @@ export function ProjectMenuItems(props: {
     label: string;
     text: string;
     icon: Parameters<typeof Icon>[0]['name'];
+    disabled?: boolean;
     danger?: boolean;
     onSelect(): void;
   }) => (
     <MenuItem
       accessibilityLabel={item.label}
+      disabled={item.disabled}
       onSelect={item.onSelect}
       style={{ ...menuRowStyle(), minWidth: 220 }}
       hoverStyle={menuRowHoverStyle()}
@@ -96,6 +99,7 @@ export function ProjectMenuItems(props: {
           label={tr('Mark all conversations in {name} as read', { name: props.name })}
           text={tr('Mark all as read')}
           icon="doneAll"
+          disabled={props.markReadDisabled}
           onSelect={() => props.onMarkRead?.()}
         />
       </If>

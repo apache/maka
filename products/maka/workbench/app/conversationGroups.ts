@@ -224,8 +224,8 @@ export function mergeUnreadSessions<T extends { id: string }>(
 }
 
 /**
- * The first `limit` top-level conversations plus any top-level conversations in `keep`
- * (such as unread threads), each with those nested under it.
+ * The first `limit` top-level conversations plus any top-level conversation (or parent
+ * of a nested child) in `keep`, each with those nested under it.
  */
 export function withinLimit(
   group: ConversationGroup<unknown>,
@@ -235,10 +235,59 @@ export function withinLimit(
 ): string[] {
   let top = 0;
   let open = false;
-  return sessions.filter((id) => {
-    if (!group.nested.has(id)) open = ++top <= limit || Boolean(keep?.has(id));
+  return sessions.filter((id, index) => {
+    if (!group.nested.has(id)) {
+      let keepFamily = Boolean(keep?.has(id));
+      if (!keepFamily && keep && keep.size > 0) {
+        for (
+          let next = index + 1;
+          next < sessions.length && group.nested.has(sessions[next]!);
+          next += 1
+        ) {
+          if (keep.has(sessions[next]!)) {
+            keepFamily = true;
+            break;
+          }
+        }
+      }
+      open = ++top <= limit || keepFamily;
+    }
     return open;
   });
+}
+
+/**
+ * Unread conversations owned by a project or path group, including pinned sessions
+ * that render in the Pinned group rather than inside `group.sessions`.
+ */
+export function projectUnreadSessions<
+  T extends {
+    id: string;
+    archived: boolean;
+    hasUnread: boolean;
+    tailMessageId?: string | null;
+    workspace: { projectId?: string | null; path: string };
+  },
+>(group: ConversationGroup<{ reference: { id: string } }>, candidates: readonly T[]): T[] {
+  const groupIds = new Set(group.sessions);
+  const projectId = group.project?.reference.id ?? null;
+  const path = group.key.startsWith('path:') ? group.path : null;
+  const seen = new Set<string>();
+  const matched: T[] = [];
+  for (const session of candidates) {
+    if (seen.has(session.id) || session.archived || !session.hasUnread || !session.tailMessageId) {
+      continue;
+    }
+    const belongs =
+      groupIds.has(session.id) ||
+      (projectId !== null && session.workspace.projectId === projectId) ||
+      (path !== null && !session.workspace.projectId && session.workspace.path === path);
+    if (belongs) {
+      seen.add(session.id);
+      matched.push(session);
+    }
+  }
+  return matched;
 }
 
 /** Step through the visible conversations, keeping a hidden current row as a starting point. */

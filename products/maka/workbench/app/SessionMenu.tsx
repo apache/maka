@@ -51,6 +51,7 @@ export function SessionMenuItems(props: {
   childrenAvailable?: boolean;
   besideAvailable?: boolean;
   onMarkRead?: (() => void) | undefined;
+  markReadDisabled?: boolean;
   select(action: SessionMenuAction): void;
 }) {
   const session = props.session;
@@ -114,7 +115,7 @@ export function SessionMenuItems(props: {
       <If when={Boolean(props.onMarkRead)}>
         <MenuItem
           accessibilityLabel={tr('Mark conversation as read')}
-          disabled={session.archived}
+          disabled={session.archived || Boolean(props.markReadDisabled)}
           onSelect={() => props.onMarkRead?.()}
           style={{ ...menuRowStyle(), minWidth: 220 }}
           hoverStyle={menuRowHoverStyle()}

@@ -86,6 +86,7 @@ import {
   groupWorkspace,
   mergeUnreadSessions,
   projectSessionLimit,
+  projectUnreadSessions,
   withinLimit,
   type ConversationGroup,
 } from './conversationGroups';
@@ -177,6 +178,10 @@ export type WorkspaceBrowserProps = {
    */
   /** Shared unread summary driving the app badge and sidebar mark-read controls. */
   unread?(): UnreadSummary;
+  /** Root-catalog unread conversations eligible to merge into top-level sidebar groups. */
+  rootUnread?(): readonly AgentSession[];
+  /** Whether the full app-wide unread snapshot (catalog + Bot head) is ready for bulk clear. */
+  unreadReady?(): boolean;
   /** Marks specific conversations as read without switching to them. */
   markSessionsRead?(sessions: readonly AgentSession[]): void;
   /** Marks every unread conversation (including Bot outbox) as read. */
@@ -336,20 +341,32 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       .filter((session) => !session.archived && session.id !== bot && session.hasUnread);
     return { sessions, bot: null, count: sessions.length };
   });
-  const unreadCount = () => unreadSummary().count;
+  const canMarkAllRead = () => {
+    if (!props.markAllRead) return false;
+    if (props.unreadReady && !props.unreadReady()) return false;
+    const summary = unreadSummary();
+    return (
+      summary.bot !== null || summary.sessions.some((session) => Boolean(session.tailMessageId))
+    );
+  };
   const visibleSessions = computed(() => {
     const bot = props.botSession?.() ?? null;
     const loaded = browser.sessions();
+    const rootUnread = props.rootUnread?.() ?? [];
     const merged =
       browser.filter() === 'all' && browser.scope().kind === 'all'
-        ? mergeUnreadSessions(loaded, unreadSummary().sessions)
+        ? mergeUnreadSessions(loaded, rootUnread)
         : loaded;
     return workspaceSessions(merged, bot, browser.filter(), platform.idiom !== 'terminal');
   });
   const unreadIds = computed(() => {
     const ids = new Set<string>();
-    for (const session of visibleSessions()) if (session.hasUnread) ids.add(session.id);
-    for (const session of unreadSummary().sessions) if (session.hasUnread) ids.add(session.id);
+    for (const session of visibleSessions()) {
+      if (!session.archived && session.hasUnread) ids.add(session.id);
+    }
+    for (const session of unreadSummary().sessions) {
+      if (!session.archived && session.hasUnread) ids.add(session.id);
+    }
     return ids;
   });
   // Running and waiting first-hand work of the Bot, waiting first; the open
@@ -1306,7 +1323,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             {tr('Conversations')}
           </Text>
-          <If when={unreadCount() > 0 && Boolean(props.markAllRead)}>
+          <If when={canMarkAllRead()}>
             <Button
               accessibilityLabel={tr('Mark all as read')}
               tooltip={textTooltip(() => tr('Mark all as read'))}
@@ -1802,11 +1819,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const canRemove = () =>
                   projectRow() && Boolean(props.removeProject) && removeTarget() !== null;
                 const groupUnread = () =>
-                  group()
-                    .sessions.map((id) => sessionsById().get(id))
-                    .filter((item): item is AgentSession =>
-                      Boolean(item && item.hasUnread && !item.archived && item.tailMessageId),
-                    );
+                  projectUnreadSessions(group(), [
+                    ...unreadSummary().sessions,
+                    ...sessionsById().values(),
+                  ]);
                 const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
                 const canMarkRead = () =>
                   projectRow() &&
@@ -1931,6 +1947,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       name={group().name}
                       canCreate={canCreate()}
                       canMarkRead={canMarkRead()}
+                      markReadDisabled={props.connectionLost() || Boolean(props.markingRead?.())}
                       canRename={canRename()}
                       canRemove={canRemove()}
                       removeConfirms={
@@ -1998,6 +2015,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         ? () => props.markSessionsRead?.([current])
                         : undefined
                     }
+                    markReadDisabled={props.connectionLost() || Boolean(props.markingRead?.())}
                     select={(action) => showActions({ ...target, action })}
                   />
                 );
