@@ -355,7 +355,64 @@ const MAX_REF_HOPS: usize = 16;
 /// Returns `true` only when every JSON value accepted by `sub` is guaranteed to
 /// be accepted by `sup`. Unrecognized or cross-keyword schema constructs are
 /// rejected unless the whole subtree is identical without cross-root `$ref`s.
+fn supported_dialect(root: &serde_json::Value) -> bool {
+    match root.as_object().and_then(|m| m.get("$schema")) {
+        None => true,
+        Some(serde_json::Value::String(uri)) => matches!(
+            uri.as_str(),
+            "https://json-schema.org/draft/2020-12/schema"
+                | "http://json-schema.org/draft-07/schema#"
+                | "https://json-schema.org/draft-07/schema#"
+        ),
+        Some(_) => false,
+    }
+}
+
+fn has_unsupported_context_keyword(value: &serde_json::Value, is_root: bool) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                match k.as_str() {
+                    "$dynamicRef" | "$dynamicAnchor" | "$recursiveRef" | "$recursiveAnchor"
+                    | "$id" | "$vocabulary" | "$anchor" => return true,
+                    "$schema" if !is_root => return true,
+                    // `properties` and `$defs` keys are field/definition names, not keywords;
+                    // still inspect their child schemas.
+                    "properties" | "$defs" | "definitions" => {
+                        if let serde_json::Value::Object(children) = v
+                            && children
+                                .values()
+                                .any(|child| has_unsupported_context_keyword(child, false))
+                        {
+                            return true;
+                        }
+                    }
+                    _ => {
+                        if has_unsupported_context_keyword(v, false) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .any(|item| has_unsupported_context_keyword(item, false)),
+        _ => false,
+    }
+}
+
 fn schema_subsumes(sup: &serde_json::Value, sub: &serde_json::Value) -> bool {
+    if sup.as_object().and_then(|m| m.get("$schema"))
+        != sub.as_object().and_then(|m| m.get("$schema"))
+        || !supported_dialect(sup)
+        || !supported_dialect(sub)
+        || has_unsupported_context_keyword(sup, true)
+        || has_unsupported_context_keyword(sub, true)
+    {
+        return false;
+    }
     let mut active = Vec::new();
     schema_subsumes_inner(sup, sup, sub, sub, &mut active, false, 0)
 }
@@ -363,7 +420,10 @@ fn schema_subsumes(sup: &serde_json::Value, sub: &serde_json::Value) -> bool {
 fn contains_ref(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => {
-            map.contains_key("$ref") || map.values().any(contains_ref)
+            map.contains_key("$ref")
+                || map.contains_key("$dynamicRef")
+                || map.contains_key("$recursiveRef")
+                || map.values().any(contains_ref)
         }
         serde_json::Value::Array(arr) => arr.iter().any(contains_ref),
         _ => false,
@@ -930,6 +990,35 @@ mod tests {
             "unevaluatedProperties": false
         });
         assert!(!schema_subsumes(&uneval_sup, &uneval_sub));
+
+        // 5. Differing or unsupported `$schema` dialects (e.g. Draft 4 vs 2020-12) must be rejected.
+        let draft4_const = json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "type": "string",
+            "const": "ready"
+        });
+        let draft2020_const = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "string",
+            "const": "ready"
+        });
+        assert!(!schema_subsumes(&draft2020_const, &draft4_const));
+        assert!(!schema_subsumes(&draft4_const, &draft2020_const));
+
+        // 6. `$dynamicRef` / `$dynamicAnchor` across roots must never short-circuit as equal.
+        let dyn_sup = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": { "node": { "$dynamicAnchor": "T", "type": "string" } },
+            "type": "object",
+            "properties": { "v": { "$dynamicRef": "#T" } }
+        });
+        let dyn_sub = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": { "node": { "$dynamicAnchor": "T", "type": "integer" } },
+            "type": "object",
+            "properties": { "v": { "$dynamicRef": "#T" } }
+        });
+        assert!(!schema_subsumes(&dyn_sup, &dyn_sub));
     }
 
     impl Contract {
