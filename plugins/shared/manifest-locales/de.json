@@ -88,6 +88,7 @@
   "title.Installed plugins": "Installierte Plugins",
   "title.Interface scale": "Oberflächenskalierung",
   "title.Jump to latest": "Zum Neuesten springen",
+  "title.List notes": "Notizen auflisten",
   "title.MCP servers": "MCP-Server",
   "title.Manage a Goal, or start one with /goal followed by an objective": "Ein Ziel verwalten oder mit /goal gefolgt von einem Ziel starten",
   "title.Models": "Modelle",
@@ -99,6 +100,7 @@
   "title.Plugin marketplace": "Plugin-Marktplatz",
   "title.Quick Links": "Schnelllinks",
   "title.Quick tools": "Schnelltools",
+  "title.Read note": "Notiz lesen",
   "title.Read this turn’s independent activity panel": "Unabhängiges Aktivitätspanel dieses Durchgangs lesen",
   "title.Remote Access": "Fernzugriff",
   "title.Reset interface scale to 100%": "Oberflächenskalierung auf 100% zurücksetzen",
@@ -120,5 +122,6 @@
   "title.System permissions": "Systemberechtigungen",
   "title.Text Snippets": "Textbausteine",
   "title.Web search": "Websuche",
+  "title.Write note": "Notiz schreiben",
   "title.Your persistent Bot conversation, created on first use": "Ihre dauerhafte Bot-Unterhaltung, wird bei erster Nutzung erstellt"
 }

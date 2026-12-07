@@ -24,6 +24,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.notes',
   displayName: 'Notes',
+  icon: 'note',
   description:
     'Agent-native live documents with rich media, interactive blocks, and workspace Markdown unification.',
   application: {
@@ -61,9 +62,24 @@ export default localizePackage({
           kind: 'view',
           contract: 'maka.storage.plugin',
         },
-        'note-list': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/list' },
-        'note-read': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/read' },
-        'note-write': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/write' },
+        'note-list': {
+          kind: 'tool_renderer',
+          presentation: 'maka.notes.Notes@1/list',
+          title: localizedTitle('List notes'),
+          icon: 'note',
+        },
+        'note-read': {
+          kind: 'tool_renderer',
+          presentation: 'maka.notes.Notes@1/read',
+          title: localizedTitle('Read note'),
+          icon: 'note',
+        },
+        'note-write': {
+          kind: 'tool_renderer',
+          presentation: 'maka.notes.Notes@1/write',
+          title: localizedTitle('Write note'),
+          icon: 'note',
+        },
       },
     },
   },

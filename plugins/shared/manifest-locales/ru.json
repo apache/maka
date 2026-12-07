@@ -88,6 +88,7 @@
   "title.Installed plugins": "Установленные плагины",
   "title.Interface scale": "Масштаб интерфейса",
   "title.Jump to latest": "К последним",
+  "title.List notes": "Список заметок",
   "title.MCP servers": "Серверы MCP",
   "title.Manage a Goal, or start one with /goal followed by an objective": "Управляйте целью или запустите новую командой /goal с описанием задачи",
   "title.Models": "Модели",
@@ -99,6 +100,7 @@
   "title.Plugin marketplace": "Каталог плагинов",
   "title.Quick Links": "Быстрые ссылки",
   "title.Quick tools": "Быстрые инструменты",
+  "title.Read note": "Прочитать заметку",
   "title.Read this turn’s independent activity panel": "Открыть отдельную панель активности этого хода",
   "title.Remote Access": "Удалённый доступ",
   "title.Reset interface scale to 100%": "Сбросить масштаб интерфейса на 100%",
@@ -120,5 +122,6 @@
   "title.System permissions": "Системные разрешения",
   "title.Text Snippets": "Фрагменты текста",
   "title.Web search": "Поиск в интернете",
+  "title.Write note": "Записать заметку",
   "title.Your persistent Bot conversation, created on first use": "Ваш постоянный диалог с Bot, создаваемый при первом использовании"
 }

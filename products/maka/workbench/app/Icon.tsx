@@ -188,6 +188,10 @@ function draw(cx: CanvasRenderingContext2D, el: LucideElement) {
 
 export type IconName = keyof typeof icons;
 
+export function isIconName(name: string): name is IconName {
+  return Object.hasOwn(icons, name);
+}
+
 /**
  * Material Symbols Rounded (weight 500) icon. `filled` draws the filled variant, used
  * for selected and active states.

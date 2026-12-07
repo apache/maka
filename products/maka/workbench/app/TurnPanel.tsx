@@ -61,6 +61,7 @@ import { ToolImageStrip, type ImagePreview, type ToolImageRef } from './ToolImag
 import type { HistoryTool } from '../../../../packages/plugin-sdk/src/index.js';
 import { LiveToolRow } from './ToolCard';
 import { toolActivitySummary, type ToolActivity } from './toolActivity';
+import { viewRuntimeContext } from './plugins/viewContext';
 import { activityIcon, activityPresentation, activityTitle } from './toolActivityPresentation';
 import { cardFamily, type ToolFamily } from './toolCards';
 
@@ -823,6 +824,7 @@ function GroupHeader(props: TurnPanelProps) {
     const timer = setInterval(() => clock.set(Date.now()), 1000);
     cleanup(() => clearInterval(timer));
   });
+  const plugins = viewRuntimeContext();
   const counts = () =>
     (desktop ? activityVerbs(props.group(), props.row) : '') ||
     activityCounts([props.group()], props.row) ||
@@ -852,7 +854,7 @@ function GroupHeader(props: TurnPanelProps) {
     if (groupLatestIsThought(props.group(), props.row)) return tr('Analyzing the request');
     const work = latestWork(props.group(), props.row);
     const latest = work ? work.lastCall : props.row(props.group().rowIds.at(-1) ?? '')?.tool?.call;
-    return latest ? activityTitle(latest) : tr('Working…');
+    return latest ? activityTitle(latest, plugins) : tr('Working…');
   });
   // On the desktop a title stays long enough to be read: one that is replaced
   // sooner is never shown, so the row does not flicker through every state.
@@ -881,7 +883,7 @@ function GroupHeader(props: TurnPanelProps) {
   // down every row would be read as a pattern, not as what each group did.
   const icon = () => {
     const presentation = groupLatestToolPresentation(props.group(), props.row);
-    return presentation === undefined ? undefined : activityIcon(presentation);
+    return presentation === undefined ? undefined : activityIcon(presentation, plugins);
   };
   if (desktop)
     return (

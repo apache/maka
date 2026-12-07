@@ -42,6 +42,8 @@ pub struct PackageDescription {
 pub struct PackagePresentation {
     pub display_name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     #[serde(default)]
     pub localizations: BTreeMap<String, PackageDescription>,
 }
@@ -164,6 +166,10 @@ pub enum UiContribution {
     },
     ToolRenderer {
         presentation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<UiText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
     },
     Settings {
         title: UiText,
@@ -227,7 +233,30 @@ impl UiEntry {
                     &title.fallback
                 }
                 UiContribution::Settings { title } => &title.fallback,
-                UiContribution::ToolRenderer { presentation } => presentation,
+                UiContribution::ToolRenderer {
+                    presentation,
+                    title,
+                    icon,
+                } => {
+                    if let Some(title) = title
+                        && title.fallback.is_empty()
+                    {
+                        return Err(Error::Declaration(format!(
+                            "UI tool renderer {id} has an empty title"
+                        )));
+                    }
+                    if let Some(icon) = icon
+                        && (icon.is_empty()
+                            || !icon
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                    {
+                        return Err(Error::Declaration(format!(
+                            "UI tool renderer {id} has invalid icon {icon}"
+                        )));
+                    }
+                    presentation
+                }
             };
             if label.is_empty() {
                 return Err(Error::Declaration(format!(

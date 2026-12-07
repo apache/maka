@@ -88,6 +88,7 @@
   "title.Installed plugins": "インストール済みプラグイン",
   "title.Interface scale": "表示倍率",
   "title.Jump to latest": "最新へ移動",
+  "title.List notes": "ノート一覧",
   "title.MCP servers": "MCP サーバー",
   "title.Manage a Goal, or start one with /goal followed by an objective": "ゴールを管理するか、/goal に続けて目標を入力して開始",
   "title.Models": "モデル",
@@ -99,6 +100,7 @@
   "title.Plugin marketplace": "プラグインマーケットプレイス",
   "title.Quick Links": "クイックリンク",
   "title.Quick tools": "クイックツール",
+  "title.Read note": "ノートを読み取る",
   "title.Read this turn’s independent activity panel": "このターンの独立したアクティビティパネルを表示",
   "title.Remote Access": "リモートアクセス",
   "title.Reset interface scale to 100%": "表示倍率を 100% にリセット",
@@ -120,5 +122,6 @@
   "title.System permissions": "システム権限",
   "title.Text Snippets": "テキストスニペット",
   "title.Web search": "ウェブ検索",
+  "title.Write note": "ノートに書き込む",
   "title.Your persistent Bot conversation, created on first use": "初回利用時に作成される常駐 Bot との会話"
 }

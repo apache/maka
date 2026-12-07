@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { activityTitle } from './toolActivityPresentation';
+import { viewRuntimeContext } from './plugins/viewContext';
+import { activityTitle, type ToolRendererLookup } from './toolActivityPresentation';
 import { computed, inputAction, PanResponder, platform, Scroll, signal, Text, View } from 'nsh';
 import type { JSX, ViewRef } from 'nsh';
 import { Input } from 'nsh/base';
@@ -72,8 +73,8 @@ export function trajectoryRole(row: Row): string {
   }
 }
 
-export function trajectoryLabel(row: Row): string {
-  return row.tool?.call ? activityTitle(row.tool.call) : trajectoryRole(row);
+export function trajectoryLabel(row: Row, plugins?: ToolRendererLookup | null): string {
+  return row.tool?.call ? activityTitle(row.tool.call, plugins) : trajectoryRole(row);
 }
 
 function timeOfDay(value: number | undefined): string {
@@ -657,9 +658,10 @@ export function TrajectoryRecord(props: {
   folded(): boolean;
   toggle?(): void;
 }) {
+  const plugins = viewRuntimeContext();
   const summary = () => {
     const row = props.row();
-    return row.tool ? trajectoryLabel(row) : oneLine(row.text);
+    return row.tool ? trajectoryLabel(row, plugins) : oneLine(row.text);
   };
   const status = () => {
     const row = props.row();
@@ -686,7 +688,7 @@ export function TrajectoryRecord(props: {
     >
       <Button
         accessibilityLabel={tr('Inspect {record}', {
-          record: trajectoryLabel(props.row()),
+          record: trajectoryLabel(props.row(), plugins),
         })}
         tooltip={textTooltip(summary)}
         selected={props.selected()}
@@ -745,10 +747,11 @@ export function TrajectoryInspector(props: {
   maxHeight(): number;
   close(): void;
 }) {
+  const plugins = viewRuntimeContext();
   const viewState: MessageViewState = { expanded: signal(true), sourceMode: signal(false) };
   return (
     <Inspector
-      title={() => trajectoryLabel(props.row())}
+      title={() => trajectoryLabel(props.row(), plugins)}
       subtitle={() => timestamp(props.row())}
       close={props.close}
     >

@@ -18,7 +18,7 @@
  */
 
 import type { DisplayText } from '../../../../packages/plugin-sdk/src/index.js';
-import type { Icon } from './Icon';
+import { isIconName, type Icon } from './Icon';
 import { displayText, tr } from './locale';
 import { scriptReply } from './scriptReply';
 import {
@@ -79,6 +79,28 @@ export function activityPresentation(key: string | null | undefined) {
   return key ? presentations.get(key) : undefined;
 }
 
+type ToolRendererDeclaration = {
+  kind: 'tool_renderer';
+  title?: DisplayText | null;
+  icon?: string | null;
+};
+
+export type ToolRendererLookup = {
+  renderer(
+    presentation: string | null | undefined,
+  ): { declaration: ToolRendererDeclaration | { kind: string } } | undefined;
+};
+
+function rendererDeclaration(
+  key: string | null | undefined,
+  plugins: ToolRendererLookup | null | undefined,
+): ToolRendererDeclaration | undefined {
+  const declaration = plugins?.renderer(key)?.declaration;
+  return declaration?.kind === 'tool_renderer'
+    ? (declaration as ToolRendererDeclaration)
+    : undefined;
+}
+
 export function activityTitle(
   tool:
     | {
@@ -88,19 +110,27 @@ export function activityTitle(
       }
     | null
     | undefined,
+  plugins?: ToolRendererLookup | null,
 ): string {
   if (tool?.presentation === providerSearchKey)
     return [tr('Search the web'), tool.title && displayText(tool.title)]
       .filter(Boolean)
       .join(' · ');
   if (tool?.title) return displayText(tool.title);
+  const declaredTitle = rendererDeclaration(tool?.presentation, plugins)?.title;
+  if (declaredTitle) return displayText(declaredTitle);
   const descriptor = activityPresentation(tool?.presentation);
   if (descriptor) return descriptor.title();
   const family = cardFamily(tool?.presentation);
   return family ? tr(workspaceTitles[family][0]) : (tool?.name ?? tr('Tool'));
 }
 
-export function activityIcon(key: string | null | undefined): ToolIcon {
+export function activityIcon(
+  key: string | null | undefined,
+  plugins?: ToolRendererLookup | null,
+): ToolIcon {
+  const declaredIcon = rendererDeclaration(key, plugins)?.icon;
+  if (declaredIcon && isIconName(declaredIcon)) return declaredIcon;
   const descriptor = activityPresentation(key);
   if (descriptor) return descriptor.icon;
   const family = cardFamily(key);

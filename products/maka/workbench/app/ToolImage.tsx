@@ -37,6 +37,7 @@ import {
   stateLayer,
   textTooltip,
 } from './ui';
+import { viewRuntimeContext } from './plugins/viewContext';
 import { activityTitle } from './toolActivityPresentation';
 import type { ImagePreview } from './ImageThumbnail';
 export type { ImagePreview } from './ImageThumbnail';
@@ -142,6 +143,7 @@ export function ToolImageStrip(props: {
   // Terminal cells are too coarse for thumbnails; expanded tools still show each image.
   if (platform.idiom === 'terminal') return <View />;
   const host = useHost();
+  const plugins = viewRuntimeContext();
   let alive = true;
   let more: ViewRef | undefined;
   cleanup(() => {
@@ -186,7 +188,7 @@ export function ToolImageStrip(props: {
         if (!alive || pending?.task !== task) return false;
         const result = new Map<string, Item>();
         for (const tool of tools) {
-          const title = activityTitle(tool.call);
+          const title = activityTitle(tool.call, plugins);
           for (const ref of toolImages(tool)) result.set(address(ref), { ref, title });
         }
         if (!result.size) return false;
