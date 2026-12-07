@@ -429,6 +429,120 @@ async fn prepare_live_publication_keeps_narrowed_product_endpoint_current() {
         "unexpected error: {secret_err}"
     );
 
+    // Old launcher -> new Host: an older launcher sends Request::Publication without
+    // include_authorized_methods, sees full provider methods in catalogue, and calls Configure
+    // with {ping, secret} on the product_methods-owned endpoint. Host must omit
+    // authorized_methods for legacy Publication requests, clamp product_methods back to
+    // consumer-authorized {ping} without persisting "secret", and keep rejecting explicit grants.
+    let legacy_stream = maka_host_runtime::ipc::LocalStream::connect(&socket)
+        .await
+        .unwrap();
+    let (legacy_read, mut legacy_write) = tokio::io::split(legacy_stream);
+    let legacy_opening = json!({
+        "version": maka_host_runtime::application::host::VERSION,
+        "epoch": host.epoch(),
+        "request": { "kind": "publication" }
+    });
+    maka_host_runtime::application::transport::wire::write(&mut legacy_write, &legacy_opening)
+        .await
+        .unwrap();
+    let mut legacy_reader =
+        maka_host_runtime::application::transport::wire::Reader::new(legacy_read);
+    let legacy_resp: serde_json::Value = legacy_reader.read().await.unwrap();
+    assert_eq!(legacy_resp["kind"], json!("publication"));
+    assert!(
+        !legacy_resp["value"]["Ok"]
+            .as_object()
+            .unwrap()
+            .contains_key("authorized_methods"),
+        "legacy Publication response must omit authorized_methods: {legacy_resp}"
+    );
+
+    let live_pub = client.publication().await.unwrap();
+    let mut old_launcher_desired = live_pub.configuration.clone();
+    {
+        let Selection::PublicHost { endpoints, .. } = &mut old_launcher_desired;
+        endpoints
+            .get_mut("svc")
+            .unwrap()
+            .grant
+            .methods
+            .insert("secret".into());
+    }
+    client
+        .configure(
+            live_pub.source.clone(),
+            live_pub.configuration.clone(),
+            old_launcher_desired,
+        )
+        .await
+        .expect("old launcher product_methods refresh must succeed without widening grant");
+
+    // "secret" must NEVER be written to persisted/live configuration and remains uncallable.
+    let after_pub = client.publication().await.unwrap();
+    let Selection::PublicHost { endpoints, .. } = &after_pub.configuration;
+    assert_eq!(
+        endpoints["svc"].grant.methods,
+        BTreeSet::from(["ping".to_string()])
+    );
+    let mut secret_after = client
+        .call("svc", "secret".to_string(), json!({}), Default::default())
+        .await
+        .unwrap();
+    assert!(
+        secret_after.start().await.is_err(),
+        "secret must remain rejected after legacy product_methods refresh"
+    );
+
+    // Explicit (non-product_methods) grant requesting "secret" MUST still be strictly rejected.
+    let mut explicit_widening = after_pub.configuration.clone();
+    {
+        let Selection::PublicHost {
+            endpoints,
+            product_methods,
+        } = &mut explicit_widening;
+        product_methods.clear();
+        endpoints
+            .get_mut("svc")
+            .unwrap()
+            .grant
+            .methods
+            .insert("secret".into());
+    }
+    assert!(
+        client
+            .configure(
+                after_pub.source.clone(),
+                after_pub.configuration.clone(),
+                explicit_widening,
+            )
+            .await
+            .is_err(),
+        "explicit grant outside consumer subset must be rejected"
+    );
+
+    // New launcher -> old Host wire compat: opt-in Publication request is accepted by v1 unit
+    // variant Request::Publication, and v1 Publication response (without authorized_methods)
+    // falls back cleanly to catalogue contract methods.
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    enum V1Request {
+        Publication,
+    }
+    let opt_in_json = serde_json::to_value(
+        maka_host_runtime::application::host::protocol::Request::Publication {
+            include_authorized_methods: true,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        serde_json::from_value::<V1Request>(opt_in_json).unwrap(),
+        V1Request::Publication
+    ));
+    let v1_pub: maka_host_runtime::application::host::Publication =
+        serde_json::from_value(legacy_resp["value"]["Ok"].clone()).unwrap();
+    assert!(v1_pub.authorized_methods.is_none());
+
     drop(client);
     serve_stop.cancel();
     let _ = serve_task.await;

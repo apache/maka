@@ -109,6 +109,8 @@ pub struct Publication {
     /// The current committed head, not a claim that this incarnation adopted it.
     pub source: DeploymentRef,
     pub configuration: Configuration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_methods: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -140,9 +142,10 @@ pub enum Request {
     },
     Status,
     /// Trusted current-account owner only; remote and external UI peers cannot read it.
-    Publication,
-    /// Trusted current-account owner only; returns consumer-authorized methods per endpoint.
-    AuthorizedMethods,
+    Publication {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_authorized_methods: bool,
+    },
     Quit {
         session: Uuid,
         #[serde(default)]
@@ -218,7 +221,6 @@ pub enum Response {
     },
     Status(Status),
     Publication(Result<Publication>),
-    AuthorizedMethods(Result<BTreeMap<String, BTreeSet<String>>>),
     Configured(Result<()>),
     Retired(Result<bool>),
     Closed,

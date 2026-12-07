@@ -369,22 +369,7 @@ impl Host {
         }
     }
 
-    async fn authorized_methods(
-        &self,
-    ) -> Result<BTreeMap<String, std::collections::BTreeSet<String>>> {
-        let _gate = self.access_gate.lock().await;
-        if self.stop.is_cancelled() {
-            return Err("Host is closing".into());
-        }
-        let Configuration::PublicHost { endpoints, .. } =
-            self.configuration.lock().unwrap().clone();
-        let resolved = Endpoints::capture(&self.application.client(), &endpoints).await?;
-        endpoints
-            .keys()
-            .map(|name| Ok((name.clone(), resolved.authorized_methods(name)?)))
-            .collect()
-    }
-    async fn publication(&self) -> Result<Publication> {
+    async fn publication(&self, include_authorized_methods: bool) -> Result<Publication> {
         let _gate = self.access_gate.lock().await;
         if self.stop.is_cancelled() {
             return Err("Host is closing".into());
@@ -395,10 +380,76 @@ impl Host {
             .await
             .map_err(|error| error.to_string())?
             .ok_or("Host deployment source missing")?;
+        let configuration = self.configuration.lock().unwrap().clone();
+        let authorized_methods = if include_authorized_methods {
+            let Configuration::PublicHost { endpoints, .. } = &configuration;
+            let resolved = Endpoints::capture(&self.application.client(), endpoints).await?;
+            Some(
+                endpoints
+                    .keys()
+                    .map(|name| Ok((name.clone(), resolved.authorized_methods(name)?)))
+                    .collect::<Result<BTreeMap<_, _>>>()?,
+            )
+        } else {
+            None
+        };
         Ok(Publication {
             source,
-            configuration: self.configuration.lock().unwrap().clone(),
+            configuration,
+            authorized_methods,
         })
+    }
+
+    async fn normalize_product_methods(&self, configuration: &mut Configuration) -> Result<()> {
+        let Configuration::PublicHost {
+            endpoints,
+            product_methods,
+        } = configuration;
+        if product_methods.is_empty() {
+            return Ok(());
+        }
+        let app = self.application.client();
+        for name in product_methods.iter() {
+            let Some(endpoint) = endpoints.get_mut(name) else {
+                continue;
+            };
+            let captured = app
+                .capture_import(endpoint.consumer.clone(), endpoint.import.clone())
+                .await?;
+            let (contract, allowed) = match &captured {
+                super::CapturedImport::Ready(binding) => {
+                    (binding.contract(), binding.allowed_methods())
+                }
+                super::CapturedImport::Unavailable {
+                    contract,
+                    allowed_methods,
+                    ..
+                } => (contract, allowed_methods.as_deref()),
+            };
+            let Some(allowed) = allowed else {
+                continue;
+            };
+            if contract.transport != maka_plugin_core::contract::Transport::Remote {
+                continue;
+            }
+            let maka_plugin_core::contract::Interface::Service { methods } = &contract.interface
+            else {
+                continue;
+            };
+            let provider_methods: std::collections::BTreeSet<String> =
+                methods.keys().cloned().collect();
+            if endpoint.grant.methods == provider_methods {
+                let authorized: std::collections::BTreeSet<String> = methods
+                    .keys()
+                    .filter(|method| allowed.contains(method.as_str()))
+                    .cloned()
+                    .collect();
+                if !authorized.is_empty() {
+                    endpoint.grant.methods = authorized;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// This configuration step is durable independently of source replacement.
@@ -407,7 +458,7 @@ impl Host {
         &self,
         source: DeploymentRef,
         previous: Configuration,
-        configuration: Configuration,
+        mut configuration: Configuration,
     ) -> Result<()> {
         previous.validate()?;
         configuration.validate()?;
@@ -418,6 +469,7 @@ impl Host {
         if self.stop.is_cancelled() {
             return Err("Host is closing".into());
         }
+        self.normalize_product_methods(&mut configuration).await?;
         let Configuration::PublicHost { endpoints, .. } = &configuration;
         let resolved = Endpoints::capture(&self.application.client(), endpoints).await?;
         configuration.validate_product_methods(&previous, &resolved)?;
@@ -748,19 +800,13 @@ impl Host {
                 drop(gate);
                 wire::write(&mut output, &Response::Status(self.status())).await
             }
-            Request::Publication => {
+            Request::Publication {
+                include_authorized_methods,
+            } => {
                 authority.local()?;
                 wire::write(
                     &mut output,
-                    &Response::Publication(self.publication().await),
-                )
-                .await
-            }
-            Request::AuthorizedMethods => {
-                authority.local()?;
-                wire::write(
-                    &mut output,
-                    &Response::AuthorizedMethods(self.authorized_methods().await),
+                    &Response::Publication(self.publication(include_authorized_methods).await),
                 )
                 .await
             }

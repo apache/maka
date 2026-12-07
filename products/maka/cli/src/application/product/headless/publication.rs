@@ -267,13 +267,22 @@ pub(crate) async fn prepare_live_publication(
     if product_methods.is_empty() {
         return Ok(LivePublication::Current);
     }
-    let authorized = client.authorized_methods().await?;
     let mut desired = publication.configuration.clone();
     if refresh_methods(&mut desired, |name, _| {
-        authorized
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("unknown public Host endpoint: {name:?}").into())
+        if let Some(authorized) = &publication.authorized_methods {
+            return authorized
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("unknown public Host endpoint: {name:?}").into());
+        }
+        let contract = &client.catalogue().describe(name)?.contract;
+        let Interface::Service { methods } = &contract.interface else {
+            return Err(format!("public Host endpoint {name:?} requires a service").into());
+        };
+        if contract.transport != Transport::Remote || methods.is_empty() {
+            return Err(format!("public Host endpoint {name:?} requires a public service").into());
+        }
+        Ok(methods.keys().cloned().collect())
     })?
     .is_empty()
     {

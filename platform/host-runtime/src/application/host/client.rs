@@ -623,25 +623,16 @@ impl Client {
         }
         match self
             .target
-            .owner_control(self.connected.epoch, Request::Publication)
+            .owner_control(
+                self.connected.epoch,
+                Request::Publication {
+                    include_authorized_methods: true,
+                },
+            )
             .await?
         {
             Response::Publication(result) => result,
             _ => Err("Host publication response mismatch".into()),
-        }
-    }
-
-    pub async fn authorized_methods(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
-        if self.phase != Phase::Ready || self.peer.is_some() {
-            return Err("Host authorized methods require a ready local owner session".into());
-        }
-        match self
-            .target
-            .owner_control(self.connected.epoch, Request::AuthorizedMethods)
-            .await?
-        {
-            Response::AuthorizedMethods(result) => result,
-            _ => Err("Host authorized methods response mismatch".into()),
         }
     }
 
