@@ -123,6 +123,7 @@ export function BotWorkerPills(props: {
 }) {
   const expanded = signal(false);
   const dragging = signal<WorkerPillDragState | null>(null);
+  const dragActive = computed(() => dragging() !== null);
   let suppressedPressId: string | null = null;
   let suppressedPressTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -192,7 +193,7 @@ export function BotWorkerPills(props: {
   });
 
   effect(() => {
-    if (dragging() !== null) {
+    if (dragActive()) {
       return keymap.bind('escape', () => dragController.cancel(), { when: 'always' });
     }
   });
@@ -251,11 +252,7 @@ export function BotWorkerPills(props: {
                 focusable
                 accessibilityLabel={workerLabel(worker(), tr)}
                 tooltip={
-                  <Tooltip
-                    disabled={dragging() !== null}
-                    placement="top"
-                    style={richTooltipStyle()}
-                  >
+                  <Tooltip disabled={dragActive()} placement="top" style={richTooltipStyle()}>
                     <View style={{ gap: 2 }}>
                       <If when={fullTitle().length > 0}>
                         <Text
@@ -416,7 +413,7 @@ export function BotWorkerPills(props: {
 
             return (
               <ContextMenu
-                disabled={dragging() !== null || (!canReference() && !props.open)}
+                disabled={dragActive() || (!canReference() && !props.open)}
                 offset={4}
                 margin={8}
                 popupStyle={floatingStyle()}
@@ -481,7 +478,7 @@ export function BotWorkerPills(props: {
           </Button>
         </If>
       </View>
-      <If when={dragging() !== null}>
+      <If when={dragActive()}>
         {(() => {
           const current = () => dragging()!;
           const marker = () => workerMarker(current().worker.activity);
