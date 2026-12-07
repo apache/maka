@@ -599,9 +599,41 @@ Plugin instructions"
     }
 
     #[test]
-    fn higher_precedence_user_skill_id_is_not_hijacked_by_lower_precedence_plugin_manifest_name() {
+    fn every_visible_candidate_resolves_back_to_its_exact_ref_across_tiers() {
+        let is_part = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        };
+        let candidate_token = |name: &str, reference: &str| {
+            if is_part(name) {
+                format!("/skill:{name}")
+            } else {
+                format!("/skill:{reference}")
+            }
+        };
+
+        // Case 1: project dir "guide" (name="team-guide") + user dir "guide" (name="guide")
+        //       + plugin dir "guide" (name="Spaced Guide") + shared dir "guide" (name="shared-guide").
         let mut snap = DiscoverySnapshot::default();
-        let user_md = "---\nname: team-guide\ndescription: User guide\n---\nUSER_GUIDE_BODY";
+        let proj_md = "---\nname: team-guide\ndescription: Project\n---\nPROJ_BODY";
+        snap.inventory.push(DiscoveredSkill {
+            location: SkillLocation {
+                reference: "project:0123456789abcdef:maka:guide".into(),
+                id: "guide".into(),
+                path: PathBuf::from("/proj/maka/guide"),
+                discovery_root: PathBuf::from("/proj"),
+                scope: SkillScope::Project,
+                source: SkillSource::Maka,
+                precedence: 0,
+            },
+            document: Arc::new(crate::parse(proj_md).unwrap()),
+            content_sha256: maka_agent_facts::artifact::content_digest(proj_md.as_bytes()),
+            shadowed_by: None,
+            resources: Default::default(),
+        });
+        let user_md = "---\nname: guide\ndescription: User\n---\nUSER_BODY";
         snap.inventory.push(DiscoveredSkill {
             location: SkillLocation {
                 reference: "user:agents:guide".into(),
@@ -610,7 +642,7 @@ Plugin instructions"
                 discovery_root: PathBuf::from("/user/agents"),
                 scope: SkillScope::User,
                 source: SkillSource::Agents,
-                precedence: 0,
+                precedence: 1,
             },
             document: Arc::new(crate::parse(user_md).unwrap()),
             content_sha256: maka_agent_facts::artifact::content_digest(user_md.as_bytes()),
@@ -618,18 +650,46 @@ Plugin instructions"
             resources: Default::default(),
         });
         snap.include_plugin_skills(
-            &[PluginSkillSource {
-                package_id: "example.books".into(),
-                package_label: "Books".into(),
-                skill_id: "books".into(),
-                skill_markdown:
-                    b"---\nname: guide\ndescription: Plugin book guide\n---\nPLUGIN_BOOKS_BODY"
-                        .to_vec(),
-                resources: BTreeMap::new(),
-            }],
-            1,
+            &[
+                PluginSkillSource {
+                    package_id: "example.books".into(),
+                    package_label: "Books".into(),
+                    skill_id: "guide".into(),
+                    skill_markdown:
+                        b"---\nname: Spaced Guide\ndescription: Plugin spaced\n---\nPLUGIN_SPACED_BODY"
+                            .to_vec(),
+                    resources: BTreeMap::new(),
+                },
+                PluginSkillSource {
+                    package_id: "example.tools".into(),
+                    package_label: "Tools".into(),
+                    skill_id: "guide".into(),
+                    skill_markdown:
+                        b"---\nname: tools-guide\ndescription: Plugin slug\n---\nPLUGIN_SLUG_BODY"
+                            .to_vec(),
+                    resources: BTreeMap::new(),
+                },
+            ],
+            2,
         )
         .unwrap();
+        let shared_md = "---\nname: shared-guide\ndescription: Shared\n---\nSHARED_BODY";
+        snap.inventory.push(DiscoveredSkill {
+            location: SkillLocation {
+                reference: "shared:guide".into(),
+                id: "guide".into(),
+                path: PathBuf::from("shared/guide"),
+                discovery_root: PathBuf::from("shared"),
+                scope: SkillScope::Custom,
+                source: SkillSource::Maka,
+                precedence: 3,
+            },
+            document: Arc::new(crate::parse(shared_md).unwrap()),
+            content_sha256: maka_agent_facts::artifact::content_digest(shared_md.as_bytes()),
+            shadowed_by: None,
+            resources: Default::default(),
+        });
+        snap.resolve_precedence();
 
         let prefs = crate::Preferences::Available(BTreeMap::new());
         let host = crate::HostCapabilities::default();
@@ -638,48 +698,81 @@ Plugin instructions"
             preferences: &prefs,
             host: &host,
         };
+        let search = catalog.search("", Some(10));
+        assert_eq!(search.matches.len(), 5);
+        for item in &search.matches {
+            let token = candidate_token(item.skill.name, item.skill.reference);
+            let prep = catalog.prepare_invocation(
+                &format!("Use {token} please"),
+                &[],
+                maka_agent_facts::language::Language::EN,
+            );
+            let crate::PreparedInvocation::Ready { result, .. } = prep else {
+                panic!("expected ready preparation for {}", item.skill.reference);
+            };
+            assert!(
+                matches!(
+                    &result.receipts[0],
+                    crate::SkillInvocationReceipt::Loaded(r) if r.skill_ref == item.skill.reference
+                ),
+                "candidate {} emitted {token} but resolved to {:?}",
+                item.skill.reference,
+                result.receipts[0]
+            );
+        }
 
-        // Selecting user skill from Composer inserts clean /skill:guide -> must execute user skill.
-        let user_prep = catalog.prepare_invocation(
-            "Use /skill:guide now",
-            &[],
-            maka_agent_facts::language::Language::EN,
-        );
-        let crate::PreparedInvocation::Ready {
-            text: user_text,
-            result: user_result,
-            ..
-        } = user_prep
-        else {
-            panic!("expected ready preparation for user skill");
+        // Case 2: shared:guide (name="guide") + plugin:example.books:guide (name="team-guide")
+        //         Selecting shared:guide -> /skill:guide -> receipt is shared:guide.
+        let mut snap2 = DiscoverySnapshot::default();
+        snap2
+            .include_plugin_skills(
+                &[PluginSkillSource {
+                    package_id: "example.books".into(),
+                    package_label: "Books".into(),
+                    skill_id: "guide".into(),
+                    skill_markdown: b"---\nname: team-guide\ndescription: Plugin\n---\nPLUGIN_BODY"
+                        .to_vec(),
+                    resources: BTreeMap::new(),
+                }],
+                0,
+            )
+            .unwrap();
+        let shared_guide_md = "---\nname: guide\ndescription: Shared\n---\nSHARED_GUIDE_BODY";
+        snap2.inventory.push(DiscoveredSkill {
+            location: SkillLocation {
+                reference: "shared:guide".into(),
+                id: "guide".into(),
+                path: PathBuf::from("shared/guide"),
+                discovery_root: PathBuf::from("shared"),
+                scope: SkillScope::Custom,
+                source: SkillSource::Maka,
+                precedence: 1,
+            },
+            document: Arc::new(crate::parse(shared_guide_md).unwrap()),
+            content_sha256: maka_agent_facts::artifact::content_digest(shared_guide_md.as_bytes()),
+            shadowed_by: None,
+            resources: Default::default(),
+        });
+        snap2.resolve_precedence();
+        let catalog2 = crate::Catalog {
+            discovery: &snap2,
+            preferences: &prefs,
+            host: &host,
         };
-        assert!(user_text.contains("USER_GUIDE_BODY"));
-        assert!(!user_text.contains("PLUGIN_BOOKS_BODY"));
-        assert!(matches!(
-            &user_result.receipts[0],
-            crate::SkillInvocationReceipt::Loaded(r) if r.skill_ref == "user:agents:guide"
-        ));
-
-        // Selecting plugin skill from Composer inserts /skill:plugin:example.books:books -> executes plugin skill.
-        let plugin_prep = catalog.prepare_invocation(
-            "Use /skill:plugin:example.books:books now",
-            &[],
-            maka_agent_facts::language::Language::EN,
-        );
-        let crate::PreparedInvocation::Ready {
-            text: plugin_text,
-            result: plugin_result,
-            ..
-        } = plugin_prep
-        else {
-            panic!("expected ready preparation for plugin skill");
-        };
-        assert!(plugin_text.contains("PLUGIN_BOOKS_BODY"));
-        assert!(!plugin_text.contains("USER_GUIDE_BODY"));
-        assert!(matches!(
-            &plugin_result.receipts[0],
-            crate::SkillInvocationReceipt::Loaded(r) if r.skill_ref == "plugin:example.books:books"
-        ));
+        for item in &catalog2.search("", Some(10)).matches {
+            let token = candidate_token(item.skill.name, item.skill.reference);
+            let crate::PreparedInvocation::Ready { result, .. } = catalog2.prepare_invocation(
+                &format!("Use {token}"),
+                &[],
+                maka_agent_facts::language::Language::EN,
+            ) else {
+                panic!("expected ready preparation for {}", item.skill.reference);
+            };
+            assert!(matches!(
+                &result.receipts[0],
+                crate::SkillInvocationReceipt::Loaded(r) if r.skill_ref == item.skill.reference
+            ));
+        }
     }
 
     #[test]

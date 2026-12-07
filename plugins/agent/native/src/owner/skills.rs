@@ -477,14 +477,16 @@ fn candidates(value: serde_json::Value) -> Result<SkillCandidates, String> {
                             .bytes()
                             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
                 };
-                let token = if entry.reference.starts_with("plugin:") {
+                // Visible manifest names are globally unique after precedence shadowing;
+                // fall back to exact ref only when the display name is not a single token.
+                let token = if is_part(&entry.name) {
+                    entry.name.as_str()
+                } else {
                     entry
                         .reference
                         .split(':')
                         .all(is_part)
                         .then_some(entry.reference.as_str())?
-                } else {
-                    is_part(&entry.id).then_some(entry.id.as_str())?
                 };
                 Some(SkillCandidate {
                     invocation: format!("/skill:{token}"),
@@ -503,7 +505,7 @@ mod candidate_tests {
     use serde_json::json;
 
     #[test]
-    fn plugin_skill_candidates_preserve_exact_ref_in_invocation() {
+    fn skill_candidates_emit_unique_resolvable_invocations() {
         let revision = maka_agent_facts::artifact::content_digest(b"rev");
         let parsed = candidates(json!({
             "revision": revision,
@@ -521,23 +523,27 @@ mod candidate_tests {
                     "description": "Beta"
                 },
                 {
-                    "ref": "user:maka:review",
-                    "id": "review",
-                    "name": "review",
-                    "description": "User review skill"
+                    "ref": "user:agents:guide",
+                    "id": "guide",
+                    "name": "team-guide",
+                    "description": "User guide whose dir id collides with plugin name"
+                },
+                {
+                    "ref": "plugin:example.books:guide",
+                    "id": "guide",
+                    "name": "Spaced Guide Name",
+                    "description": "Non-token display name falls back to exact ref"
                 }
             ]
         }))
         .unwrap();
-        assert_eq!(parsed.skills.len(), 3);
+        assert_eq!(parsed.skills.len(), 4);
+        assert_eq!(parsed.skills[0].invocation, "/skill:alpha-guide");
+        assert_eq!(parsed.skills[1].invocation, "/skill:beta-guide");
+        assert_eq!(parsed.skills[2].invocation, "/skill:team-guide");
         assert_eq!(
-            parsed.skills[0].invocation,
-            "/skill:plugin:community.guide-a:guide"
+            parsed.skills[3].invocation,
+            "/skill:plugin:example.books:guide"
         );
-        assert_eq!(
-            parsed.skills[1].invocation,
-            "/skill:plugin:community.guide-b:guide"
-        );
-        assert_eq!(parsed.skills[2].invocation, "/skill:review");
     }
 }
