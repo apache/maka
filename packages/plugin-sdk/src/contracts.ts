@@ -71963,9 +71963,46 @@ export const contracts: {
                 type: 'boolean',
                 default: false,
               },
+              images: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentToolProviderImage',
+                },
+              },
             },
             additionalProperties: false,
             required: ['content'],
+            $defs: {
+              AgentToolProviderImage: {
+                type: 'object',
+                properties: {
+                  data: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  mimeType: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  detail: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ImageDetail',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['data', 'mimeType'],
+              },
+              ImageDetail: {
+                type: 'string',
+                enum: ['auto', 'low', 'high', 'original'],
+              },
+            },
           },
           resources: {},
         },
@@ -72007,6 +72044,14 @@ export const contracts: {
                   nestable: {
                     type: 'boolean',
                     default: true,
+                  },
+                  parallel: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  readOnly: {
+                    type: 'boolean',
+                    default: false,
                   },
                   presentation: {
                     type: ['string', 'null'],

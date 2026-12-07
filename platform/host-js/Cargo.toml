@@ -31,6 +31,7 @@ maka-host-runtime.workspace = true
 maka-js-runtime.workspace = true
 maka-plugin-core.workspace = true
 maka-process.workspace = true
+maka-sandbox.workspace = true
 reqwest.workspace = true
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7.1"

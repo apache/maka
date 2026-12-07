@@ -3738,6 +3738,7 @@ export type AgentWatchRolesOutput_RoleAvailability =
       kind: 'invalidFile';
       message: string;
     };
+export type ToolProviderCallToolOutput_ImageDetail = 'auto' | 'low' | 'high' | 'original';
 /**
  * Language preference: "auto" or a canonical BCP 47 locale tag.
  */
@@ -6405,6 +6406,7 @@ export interface ServiceMethods {
       output: {
         content: unknown;
         isError?: boolean;
+        images?: ToolProviderCallToolOutput_AgentToolProviderImage[];
       };
     };
     listTools: {
@@ -9825,11 +9827,18 @@ export interface AgentWatchRolesOutput_RoleBackendDisplay {
   serviceTier?: string | null;
   backend?: AgentWatchRolesOutput_AgentBackendPreference | null;
 }
+export interface ToolProviderCallToolOutput_AgentToolProviderImage {
+  data: string;
+  mimeType: string;
+  detail?: ToolProviderCallToolOutput_ImageDetail | null;
+}
 export interface ToolProviderListToolsOutput_AgentToolProviderTool {
   name: string;
   description: string;
   inputSchema: unknown;
   nestable?: boolean;
+  parallel?: boolean;
+  readOnly?: boolean;
   presentation?: string | null;
 }
 export interface SettingsAssistantPreferencesOutput_MessagePredictionSettings {

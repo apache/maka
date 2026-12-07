@@ -620,6 +620,13 @@ impl ActivationRuntime {
                 env,
                 clear_env,
             } => {
+                if let Some((ctx, _)) = request_context
+                    && !sandbox_floor_allows_process_spawn(ctx.scope().sandbox_floor())
+                {
+                    return Err(
+                        "ProcessSpawn is not permitted under the current sandbox floor".into(),
+                    );
+                }
                 let runtime = self.clone();
                 Ok(Box::pin(async move {
                     runtime
@@ -1038,6 +1045,55 @@ impl maka_js_runtime::plugin::RequestBridge for Request {
     }
 }
 
+fn sandbox_floor_allows_process_spawn(floor: &maka_sandbox::Sandbox) -> bool {
+    match floor {
+        maka_sandbox::Sandbox::Disabled => true,
+        maka_sandbox::Sandbox::Managed { filesystem, .. } => {
+            filesystem.default == maka_sandbox::filesystem::Access::Write
+                || filesystem
+                    .rules
+                    .iter()
+                    .any(|rule| rule.access == maka_sandbox::filesystem::Access::Write)
+        }
+        maka_sandbox::Sandbox::External { .. } => false,
+    }
+}
+
 fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sandbox_floor_allows_process_spawn;
+    use maka_sandbox::{Network, Sandbox, filesystem};
+
+    #[test]
+    fn process_spawn_sandbox_floor_policy() {
+        let ro_managed = Sandbox::Managed {
+            filesystem: filesystem::Policy {
+                default: filesystem::Access::Read,
+                rules: Vec::new(),
+                deny_globs: Vec::new(),
+            },
+            network: Network::Denied,
+        };
+        let rw_managed = Sandbox::Managed {
+            filesystem: filesystem::Policy {
+                default: filesystem::Access::Read,
+                rules: vec![filesystem::Rule::subtree(
+                    std::path::PathBuf::from("/tmp/ws"),
+                    filesystem::Access::Write,
+                )],
+                deny_globs: Vec::new(),
+            },
+            network: Network::Denied,
+        };
+        assert!(sandbox_floor_allows_process_spawn(&Sandbox::Disabled));
+        assert!(sandbox_floor_allows_process_spawn(&rw_managed));
+        assert!(!sandbox_floor_allows_process_spawn(&ro_managed));
+        assert!(!sandbox_floor_allows_process_spawn(&Sandbox::External {
+            network: Network::Denied,
+        }));
+    }
 }

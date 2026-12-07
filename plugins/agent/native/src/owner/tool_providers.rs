@@ -21,13 +21,16 @@
 //! `maka.agent.ToolProvider` plugin instances (JS Host or Native Rust).
 
 use super::access::RunAccess;
-use maka_agent_api::tool_provider::{
-    CallToolInput, CallToolOutput, IMPORT, ListToolsInput, ListToolsOutput,
+use maka_agent_api::{
+    contract::WorkspaceAccess,
+    session::ResolvedConfiguration,
+    tool_provider::{CallToolInput, CallToolOutput, IMPORT, ListToolsInput, ListToolsOutput},
 };
 use maka_agent_authority::permissions::Access;
 use maka_agent_facts::{
+    capability::ContentBlock,
     tool_call::ToolRejection,
-    tool_output::{DurableToolProjection, ToolOutput, ToolSuccess},
+    tool_output::{DurableToolProjection, ToolContent, ToolOutput, ToolSuccess},
     tools::{
         PreparationFuture, PreparedEffect, ToolCallContext, ToolDefinition, ToolError, ToolHandler,
         ToolNesting, ToolPreparer, ToolRegistration, ToolSemantics,
@@ -49,6 +52,7 @@ struct ProviderBinding {
     provider_index: usize,
     tool_name: String,
     input_projection: Projection,
+    read_only: bool,
     presentation: Option<String>,
 }
 
@@ -90,14 +94,45 @@ impl Registry {
     }
 }
 
-fn require_compatible_floor(floor: &maka_sandbox::Sandbox) -> Result<(), &'static str> {
-    if crate::mcp::floor_allows_mcp(floor) {
+fn require_compatible_floor(
+    floor: &maka_sandbox::Sandbox,
+    read_only: bool,
+) -> Result<(), &'static str> {
+    let compatible = match floor {
+        maka_sandbox::Sandbox::Disabled => true,
+        maka_sandbox::Sandbox::Managed { .. } if read_only => true,
+        maka_sandbox::Sandbox::Managed { .. } => crate::mcp::floor_allows_mcp(floor),
+        maka_sandbox::Sandbox::External { .. } => false,
+    };
+    if compatible {
         Ok(())
     } else {
         Err(
             "IsolationUnavailable: this plugin tool provider cannot prove compatibility with the Run's sandbox floor",
         )
     }
+}
+
+fn tool_access_permitted(
+    access: WorkspaceAccess,
+    allowlist: Option<&[String]>,
+    name: &str,
+    read_only: bool,
+) -> bool {
+    let access_allowed = match access {
+        WorkspaceAccess::WorkspaceWrite | WorkspaceAccess::DangerFullAccess => true,
+        WorkspaceAccess::ReadOnly => read_only,
+    };
+    access_allowed && allowlist.is_none_or(|names| names.iter().any(|allowed| allowed == name))
+}
+
+fn tool_permitted(configuration: &ResolvedConfiguration, name: &str, read_only: bool) -> bool {
+    tool_access_permitted(
+        configuration.permissions.access,
+        configuration.tools.as_deref(),
+        name,
+        read_only,
+    )
 }
 
 struct RunProviderTool {
@@ -139,8 +174,10 @@ impl ToolPreparer for RunProviderTool {
                 .map_err(|error| ToolRejection::PreparationFailed {
                     message: error.to_string(),
                 })?;
-            require_compatible_floor(&floor).map_err(|message| ToolRejection::PolicyDenied {
-                message: message.into(),
+            require_compatible_floor(&floor, binding.read_only).map_err(|message| {
+                ToolRejection::PolicyDenied {
+                    message: message.into(),
+                }
             })?;
             let input = binding.input_projection.decode(input)?;
             let live = access.live_configuration().await.map_err(|error| {
@@ -148,20 +185,21 @@ impl ToolPreparer for RunProviderTool {
                     message: error.to_string(),
                 }
             })?;
-            if !crate::mcp::permitted(&live, &name) {
+            if !tool_permitted(&live, &name, binding.read_only) {
                 return Err(ToolRejection::PolicyDenied {
                     message: "plugin tool is outside the current session permissions".into(),
                 });
             }
             let presentation = binding.presentation.clone();
+            let read_only = binding.read_only;
             let prepared = PreparedEffect::new(move |cancel| {
                 Box::pin(async move {
                     access.target_for_context(&context).await?;
                     let floor = access.sandbox_floor(&context.call.origin).await?;
-                    require_compatible_floor(&floor)
+                    require_compatible_floor(&floor, read_only)
                         .map_err(|message| ToolError::Failed(message.into()))?;
                     let live = access.live_configuration().await?;
-                    if !crate::mcp::permitted(&live, &name) {
+                    if !tool_permitted(&live, &name, read_only) {
                         return Err(ToolError::Failed(
                             "plugin tool permissions changed before dispatch".into(),
                         ));
@@ -280,6 +318,25 @@ fn decode_reply(reply: OperationReply) -> Result<ToolSuccess, ToolError> {
                             ToolSuccess::projected(raw, DurableToolProjection::Text { text })
                                 .reporting_error(true),
                         )
+                    }
+                    Ok(out) if !out.images.is_empty() => {
+                        let mut parts = Vec::with_capacity(out.images.len() + 1);
+                        match &out.content {
+                            Value::Null => {}
+                            Value::String(text) if text.is_empty() => {}
+                            Value::String(text) => parts.push(ToolContent::Text(text.clone())),
+                            other => parts.push(ToolContent::Text(other.to_string())),
+                        }
+                        for image in out.images {
+                            parts.push(ToolContent::Media {
+                                content: ContentBlock::Image {
+                                    data: image.data,
+                                    mime_type: image.mime_type,
+                                },
+                                detail: image.detail,
+                            });
+                        }
+                        Ok(ToolSuccess::content(raw, parts))
                     }
                     Ok(out) => Ok(ToolSuccess::projected(
                         raw,
@@ -490,7 +547,11 @@ async fn load_with_timeout(
                 } else {
                     ToolNesting::DirectOnly
                 },
-                semantics: ToolSemantics::ExclusiveStep,
+                semantics: if tool.parallel {
+                    ToolSemantics::Parallel
+                } else {
+                    ToolSemantics::ExclusiveStep
+                },
                 handler: ToolHandler::Declaration(tool.name.clone()),
             };
             match catalog
@@ -505,6 +566,7 @@ async fn load_with_timeout(
                         provider_index,
                         tool_name: tool.name,
                         input_projection,
+                        read_only: tool.read_only,
                         presentation: tool.presentation,
                     });
                 }
@@ -535,9 +597,10 @@ async fn load_with_timeout(
 mod tests {
     use super::*;
     use maka_agent_api::tool_provider::{
-        CallToolInput, CallToolOutput, ListToolsOutput, ProvidedTool, contract,
+        CallToolInput, CallToolOutput, ListToolsOutput, ProvidedTool, ToolImageOutput, contract,
     };
     use maka_agent_facts::durable::{ExecutionIdentity, RunId};
+    use maka_agent_facts::tool_output::{ImageDetail, ProjectionPart};
     use maka_event_log::{
         ROOT_MIGRATIONS,
         root::{RootNamespaces, RootOwner},
@@ -592,6 +655,8 @@ mod tests {
                                     description: "colliding builtin".into(),
                                     input_schema: json!({"type": "object"}),
                                     nestable: false,
+                                    parallel: false,
+                                    read_only: false,
                                     presentation: None,
                                 },
                                 ProvidedTool {
@@ -599,6 +664,8 @@ mod tests {
                                     description: "reserved code mode name".into(),
                                     input_schema: json!({"type": "object"}),
                                     nestable: true,
+                                    parallel: false,
+                                    read_only: false,
                                     presentation: None,
                                 },
                                 ProvidedTool {
@@ -606,6 +673,8 @@ mod tests {
                                     description: "broken schema".into(),
                                     input_schema: json!({"type": 12345}),
                                     nestable: true,
+                                    parallel: false,
+                                    read_only: false,
                                     presentation: None,
                                 },
                                 ProvidedTool {
@@ -613,6 +682,8 @@ mod tests {
                                     description: "invalid presentation key".into(),
                                     input_schema: json!({"type": "object"}),
                                     nestable: true,
+                                    parallel: false,
+                                    read_only: false,
                                     presentation: Some("invalid presentation key".into()),
                                 },
                                 ProvidedTool {
@@ -620,9 +691,20 @@ mod tests {
                                     description: "create artifact".into(),
                                     input_schema: json!({"type": "object"}),
                                     nestable: true,
+                                    parallel: false,
+                                    read_only: false,
                                     presentation: Some(
                                         "openartifacts.open-artifacts@1/ArtifactCreate".into(),
                                     ),
+                                },
+                                ProvidedTool {
+                                    name: "ArtifactPreview".into(),
+                                    description: "inspect artifact snapshot".into(),
+                                    input_schema: json!({"type": "object"}),
+                                    nestable: true,
+                                    parallel: true,
+                                    read_only: true,
+                                    presentation: None,
                                 },
                             ],
                         })
@@ -635,6 +717,30 @@ mod tests {
                                 serde_json::to_value(CallToolOutput {
                                     content: json!("artifact rejected"),
                                     is_error: true,
+                                    images: Vec::new(),
+                                })
+                                .unwrap(),
+                            ));
+                        }
+                        if req.arguments.get("withImage").and_then(Value::as_bool) == Some(true) {
+                            // Valid 1x1 transparent PNG.
+                            const ONE_BY_ONE_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+                            let data = if req.arguments.get("corruptImage").and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                "not-valid-base64!!!".into()
+                            } else {
+                                ONE_BY_ONE_PNG_B64.into()
+                            };
+                            return Ok(HandlerValue::Json(
+                                serde_json::to_value(CallToolOutput {
+                                    content: json!("rendered preview"),
+                                    is_error: false,
+                                    images: vec![ToolImageOutput {
+                                        data,
+                                        mime_type: "image/png".into(),
+                                        detail: Some(ImageDetail::High),
+                                    }],
                                 })
                                 .unwrap(),
                             ));
@@ -649,6 +755,7 @@ mod tests {
                                     "sandbox": format!("{:?}", context.scope().sandbox_floor()),
                                 }),
                                 is_error: false,
+                                images: Vec::new(),
                             })
                             .unwrap(),
                         ))
@@ -696,11 +803,14 @@ mod tests {
 
     #[test]
     fn floor_policy_blocks_isolated_runs_and_unknown_receipts_preserve_outcome_unknown() {
-        assert!(require_compatible_floor(&Sandbox::Disabled).is_ok());
+        assert!(require_compatible_floor(&Sandbox::Disabled, false).is_ok());
         assert!(
-            require_compatible_floor(&Sandbox::External {
-                network: maka_sandbox::Network::Denied,
-            })
+            require_compatible_floor(
+                &Sandbox::External {
+                    network: maka_sandbox::Network::Denied,
+                },
+                false,
+            )
             .is_err()
         );
         let sample_ref = maka_plugin_core::operation::RecoveryRef {
@@ -1030,13 +1140,25 @@ mod tests {
         let (registry, defs, frozen_bindings) =
             load_with_timeout(&services, &mut catalog, Duration::from_millis(120)).await;
 
-        assert_eq!(defs.len(), 1);
+        assert_eq!(defs.len(), 2);
         assert_eq!(defs[0].name, "ArtifactCreate");
+        assert_eq!(defs[1].name, "ArtifactPreview");
         assert!(catalog.as_catalog().contains("ArtifactCreate"));
+        assert!(catalog.as_catalog().contains("ArtifactPreview"));
+        assert_eq!(
+            catalog.as_catalog().semantics("ArtifactCreate"),
+            Ok(ToolSemantics::ExclusiveStep)
+        );
+        assert_eq!(
+            catalog.as_catalog().semantics("ArtifactPreview"),
+            Ok(ToolSemantics::Parallel)
+        );
         assert!(!catalog.as_catalog().contains("BadSchemaTool"));
         assert!(!catalog.as_catalog().contains("BadPresentationTool"));
         assert!(!catalog.as_catalog().contains("exec"));
-        assert_eq!(registry.bindings.len(), 1);
+        assert_eq!(registry.bindings.len(), 2);
+        assert!(!registry.bindings[0].read_only);
+        assert!(registry.bindings[1].read_only);
         assert_eq!(
             registry.bindings[0].presentation.as_deref(),
             Some("openartifacts.open-artifacts@1/ArtifactCreate")
@@ -1178,6 +1300,169 @@ mod tests {
         assert!(matches!(
             super::super::driver_cells::operation_output(*err_reply),
             Err(ToolError::Failed(msg)) if msg == "artifact rejected"
+        ));
+
+        // Image output projects to durable Content + Artifact with ImageDetail and
+        // materializes as MCP image blocks in Code Mode.
+        let img_op = Uuid::new_v4();
+        let img_req = services
+            .request(
+                maka_capabilities::call::Identity::Agent {
+                    execution: execution.clone(),
+                    operation_id: Some("op-3".into()),
+                },
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let img_out = dispatch_call(
+            img_req,
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            img_op,
+        )
+        .await
+        .unwrap()
+        .into_durable("call-3", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert!(!img_out.is_error);
+        assert_eq!(img_out.artifacts.len(), 1);
+        assert_eq!(
+            img_out.artifacts[0].artifact().mime_type.as_deref(),
+            Some("image/png")
+        );
+        let DurableToolProjection::Content { parts } = &img_out.projection else {
+            panic!(
+                "expected Content projection for image output, got {:?}",
+                img_out.projection
+            );
+        };
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0],
+            ProjectionPart::Text {
+                text: "rendered preview".into()
+            }
+        );
+        let ProjectionPart::Artifact { image } = &parts[1] else {
+            panic!("expected Artifact part, got {:?}", parts[1]);
+        };
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(image.detail, Some(ImageDetail::High));
+
+        let ToolOutput::Operation(img_reply) = img_out.output else {
+            panic!("expected Operation output");
+        };
+        let ToolOutput::Mcp(code_mcp) =
+            super::super::driver_cells::operation_output(*img_reply).unwrap()
+        else {
+            panic!("expected MCP ContentBlock output for Code Mode image delivery");
+        };
+        assert_eq!(code_mcp.content.len(), 2);
+        assert!(matches!(
+            &code_mcp.content[0],
+            ContentBlock::Text { text } if text == "rendered preview"
+        ));
+        assert!(matches!(
+            &code_mcp.content[1],
+            ContentBlock::Image { mime_type, .. } if mime_type == "image/png"
+        ));
+
+        // Corrupt base64 image degrades cleanly to DurableToolProjection::Failure.
+        let bad_img_op = Uuid::new_v4();
+        let bad_img_req = services
+            .request(
+                maka_capabilities::call::Identity::Agent {
+                    execution: execution.clone(),
+                    operation_id: Some("op-4".into()),
+                },
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let bad_img_out = dispatch_call(
+            bad_img_req,
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true, "corruptImage": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            bad_img_op,
+        )
+        .await
+        .unwrap()
+        .into_durable("call-4", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert_eq!(bad_img_out.projection, DurableToolProjection::Failure);
+        assert!(bad_img_out.artifacts.is_empty());
+    }
+
+    #[test]
+    fn read_only_tool_policy_and_sandbox_floor_matrix() {
+        let ro_managed = Sandbox::Managed {
+            filesystem: maka_sandbox::filesystem::Policy {
+                default: maka_sandbox::filesystem::Access::Read,
+                rules: Vec::new(),
+                deny_globs: Vec::new(),
+            },
+            network: maka_sandbox::Network::Denied,
+        };
+        let rw_managed = Sandbox::Managed {
+            filesystem: maka_sandbox::filesystem::Policy {
+                default: maka_sandbox::filesystem::Access::Write,
+                rules: Vec::new(),
+                deny_globs: Vec::new(),
+            },
+            network: maka_sandbox::Network::Denied,
+        };
+        let external = Sandbox::External {
+            network: maka_sandbox::Network::Denied,
+        };
+
+        assert!(require_compatible_floor(&Sandbox::Disabled, false).is_ok());
+        assert!(require_compatible_floor(&Sandbox::Disabled, true).is_ok());
+        assert!(require_compatible_floor(&rw_managed, false).is_ok());
+        assert!(require_compatible_floor(&rw_managed, true).is_ok());
+        assert!(require_compatible_floor(&ro_managed, false).is_err());
+        assert!(require_compatible_floor(&ro_managed, true).is_ok());
+        assert!(require_compatible_floor(&external, false).is_err());
+        assert!(require_compatible_floor(&external, true).is_err());
+
+        assert!(!tool_access_permitted(
+            WorkspaceAccess::ReadOnly,
+            None,
+            "ArtifactCreate",
+            false,
+        ));
+        assert!(tool_access_permitted(
+            WorkspaceAccess::ReadOnly,
+            None,
+            "ArtifactPreview",
+            true,
+        ));
+        let allowlist = vec!["OtherTool".to_string()];
+        assert!(!tool_access_permitted(
+            WorkspaceAccess::ReadOnly,
+            Some(&allowlist),
+            "ArtifactPreview",
+            true,
+        ));
+        assert!(tool_access_permitted(
+            WorkspaceAccess::WorkspaceWrite,
+            None,
+            "ArtifactCreate",
+            false,
+        ));
+        assert!(tool_access_permitted(
+            WorkspaceAccess::WorkspaceWrite,
+            None,
+            "ArtifactPreview",
+            true,
         ));
     }
 }

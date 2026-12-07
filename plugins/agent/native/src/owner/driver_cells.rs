@@ -2405,6 +2405,30 @@ pub(super) fn operation_output(reply: OperationReply) -> Result<ToolOutput, Tool
                         .map(str::to_owned)
                         .unwrap_or_else(|| out.content.to_string());
                     Err(ToolError::Failed(message))
+                } else if !out.images.is_empty() {
+                    let mut blocks = Vec::with_capacity(out.images.len() + 1);
+                    let structured_content = match out.content {
+                        Value::Null => None,
+                        Value::String(text) => {
+                            if !text.is_empty() {
+                                blocks.push(maka_agent_facts::capability::ContentBlock::Text {
+                                    text,
+                                });
+                            }
+                            None
+                        }
+                        other => Some(other),
+                    };
+                    for image in out.images {
+                        blocks.push(maka_agent_facts::capability::ContentBlock::Image {
+                            data: image.data,
+                            mime_type: image.mime_type,
+                        });
+                    }
+                    Ok(ToolOutput::Mcp(maka_agent_facts::capability::CallResult {
+                        content: blocks,
+                        structured_content,
+                    }))
                 } else {
                     Ok(ToolOutput::Json(out.content))
                 }
