@@ -508,6 +508,14 @@ impl CellView {
                 .values()
                 .all(CellChild::physical_cleanup_confirmed)
     }
+    pub fn settled_for_cancellation(&self) -> bool {
+        !matches!(self.status, CellStatus::Running)
+            && self.vm_uncertainty.is_none()
+            && self
+                .children
+                .values()
+                .all(|child| child.known() && child.cleanup_terminal())
+    }
     pub fn has_unsettled_effects(&self) -> bool {
         !self.physical_cleanup_confirmed()
             || self.children.values().any(|child| !child.known())
@@ -519,7 +527,9 @@ impl CellView {
         }
         match terminal {
             Some(Terminal::Completed) => self.settlement_pending(),
-            Some(Terminal::Cancelled | Terminal::Failed) => self.has_unsettled_effects(),
+            Some(Terminal::Cancelled | Terminal::Failed) => {
+                self.has_unsettled_effects() && !self.settled_for_cancellation()
+            }
             None => self.pending(),
         }
     }
@@ -993,6 +1003,17 @@ impl CellChild {
                 Some(Receipt::Recorded {
                     cleanup: OperationCleanup::Confirmed,
                     ..
+                })
+            )
+    }
+    pub fn cleanup_terminal(&self) -> bool {
+        self.physical_cleanup_confirmed()
+            || matches!(
+                self.reply.as_ref().map(|reply| &reply.receipt),
+                Some(Receipt::Recorded {
+                    outcome: OperationOutcome::Returned { .. }
+                        | OperationOutcome::NotExecuted { .. },
+                    cleanup: OperationCleanup::Failed { .. },
                 })
             )
     }
