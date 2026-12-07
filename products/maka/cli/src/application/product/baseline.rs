@@ -199,3 +199,128 @@ pub(super) async fn rebase(
     next.base.as_mut().unwrap().package = package.application_ref();
     Ok(Some((next, package)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_event_log::applications::PreparedApplication;
+    use maka_plugin_core::composition::PackageUse;
+
+    #[tokio::test]
+    async fn rebase_adds_quick_qa_ui_in_place_while_preserving_existing_identities() {
+        let (bundled, authoring) = super::super::load_product().unwrap();
+        let release = super::super::bundle_fingerprint().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let root_path = dunce::canonicalize(workspace.path()).unwrap();
+        let environment = Environment {
+            workspace: root_path.clone(),
+            roots: vec![DirectoryRootSpec {
+                label: "workspace".into(),
+                path: root_path,
+            }],
+            home: None,
+            helper: helper().unwrap(),
+            locale: "en".into(),
+        };
+        let deployment = Uuid::new_v4();
+        let (_, current_baseline) = generate(
+            environment,
+            deployment,
+            BTreeMap::new(),
+            &bundled,
+            &authoring,
+            &release,
+        )
+        .await
+        .unwrap();
+
+        let mut legacy_files = current_baseline.files().clone();
+        let mut legacy_meta: Metadata =
+            serde_json::from_slice(legacy_files.get(METADATA).unwrap()).unwrap();
+        legacy_meta.release = "pre-quick-qa-baseline".into();
+        legacy_meta.identities.remove("quick-qa");
+        legacy_meta.identities.remove("quick-qa-ui");
+        let preserved_identities = legacy_meta.identities.clone();
+        legacy_files.insert(METADATA.into(), serde_json::to_vec(&legacy_meta).unwrap());
+
+        let mut legacy_manifest: Value =
+            serde_json::from_slice(legacy_files.get("maka.extension.json").unwrap()).unwrap();
+        legacy_manifest["application"]["composition"]["children"]
+            .as_object_mut()
+            .unwrap()
+            .remove("quick-qa-ui");
+        legacy_files.insert(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&legacy_manifest).unwrap(),
+        );
+
+        let legacy_baseline = Package::new(legacy_files).unwrap();
+        let legacy_input = wrapped(&legacy_baseline);
+        let legacy_installed: Vec<Package> = bundled
+            .values()
+            .filter(|pkg| pkg.application_ref().id != "maka.quick-qa")
+            .cloned()
+            .chain([legacy_baseline])
+            .collect();
+        let legacy_prepared =
+            PreparedApplication::new(legacy_input.clone(), Vec::new(), legacy_installed.clone())
+                .unwrap();
+        assert!(
+            legacy_prepared
+                .plan()
+                .instances()
+                .values()
+                .all(|inst| inst.package.id != "maka.quick-qa")
+        );
+
+        let (rebased_input, rebased_baseline) = rebase(
+            &legacy_input,
+            &legacy_installed,
+            &bundled,
+            deployment,
+            &authoring,
+            &release,
+        )
+        .await
+        .unwrap()
+        .expect("outdated baseline must rebase");
+
+        let rebased_meta = metadata(&rebased_baseline).unwrap();
+        assert_eq!(rebased_meta.release, release);
+        for (slot, id) in &preserved_identities {
+            assert_eq!(
+                rebased_meta.identities.get(slot),
+                Some(id),
+                "rebase must preserve identity for slot {slot}"
+            );
+        }
+        assert!(rebased_meta.identities.contains_key("quick-qa"));
+        assert!(rebased_meta.identities.contains_key("quick-qa-ui"));
+
+        let upgraded_packages: Vec<Package> = bundled
+            .values()
+            .cloned()
+            .chain([rebased_baseline])
+            .collect();
+        let upgraded =
+            PreparedApplication::new(rebased_input, Vec::new(), upgraded_packages).unwrap();
+        let quick_qa = upgraded
+            .plan()
+            .instances()
+            .values()
+            .find(|inst| inst.path == ["quick-qa-ui"])
+            .expect("rebased deployment must include quick-qa-ui");
+        assert_eq!(quick_qa.package.id, "maka.quick-qa");
+        assert_eq!(quick_qa.use_package, PackageUse::Ui);
+        assert!(
+            !quick_qa.bindings.get("agent").map_or(true, Vec::is_empty),
+            "quick-qa-ui must bind the agent service"
+        );
+        let ui = quick_qa
+            .ui_entry()
+            .expect("quick-qa-ui must expose a UI entry");
+        assert!(ui.contributions.contains_key("tool"));
+        assert!(ui.contributions.contains_key("question"));
+        assert!(ui.contributions.contains_key("preferences"));
+    }
+}

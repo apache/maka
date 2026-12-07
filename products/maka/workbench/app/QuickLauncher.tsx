@@ -39,20 +39,14 @@ import {
   type Signal,
 } from 'nsh';
 import { Input, Menu, MenuItem, MenuSeparator } from 'nsh/base';
-import type {
-  AgentCreated,
-  AgentSession,
-  AgentSessionPosition,
-} from '../../../../packages/plugin-sdk/src/index.js';
+import type { AgentCreated } from '../../../../packages/plugin-sdk/src/index.js';
 import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
 import { roomResult } from './roomMessage';
-import { createQuickQuestion, type QuickThread } from './quickQuestion';
 import { supportsLauncherCommand, watchLauncherCommand } from './launcherCommand';
 import { inputEditor } from './ComposerEditor';
 import { attachDictation } from './InlineDictation';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
-import { QuickQuestionPanel } from './QuickQuestionPanel';
 import type { ConversationLauncher } from '../../../../plugins/agent/conversations/ui/QuickConversations';
 import { rememberInput, historyAtSelection, shouldRememberQuery } from './quick-input-history';
 import {
@@ -83,7 +77,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { matchOf } from '../../../../plugins/shared/quick-search';
 import { Icon } from './Icon';
-import { HostProvider, createHost, uiHost, loadDraft, saveDraft, type Output } from './host';
+import { createHost, uiHost, loadDraft, saveDraft, type Output } from './host';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import {
   MakaMark,
@@ -115,6 +109,7 @@ import {
   selectedRowIndex,
   type RowSelection,
   isFrequent,
+  migrateUsage,
   parseUsage,
   ranked,
   recommended,
@@ -189,21 +184,29 @@ function createUsageStore(): UsageStore {
   const failure = signal<ReturnType<typeof errorText> | null>(null);
   const report = (reason: unknown) =>
     failure.set(errorText(reason, 'Could not load or save launcher history.'));
+  let saving: Promise<void> = Promise.resolve();
+  let recorded = false;
   Storage.getItem(USAGE_KEY)
     .then((stored) => {
-      const parsed = parseUsage(stored);
+      const { value, migrated } = migrateUsage(parseUsage(stored));
       batch(() => {
-        usage.set(parsed);
+        if (!recorded) usage.set(value);
         loaded.set(true);
       });
+      if (migrated && !recorded) {
+        const serialized = JSON.stringify(value);
+        saving = saving
+          .then(() => Storage.setItem(USAGE_KEY, serialized))
+          .then(() => failure.set(null), report);
+      }
     })
     .catch(report);
-  let saving: Promise<void> = Promise.resolve();
   return {
     current: usage,
     loaded,
     failure,
     record(key) {
+      recorded = true;
       const next = recordUse(usage(), key, Date.now());
       usage.set(next);
       const value = JSON.stringify(next);
@@ -461,10 +464,6 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
 
 type VoiceRequest = 'automatic' | 'manual' | null;
 
-function isQuickHistory(entry: ToolEntry | null) {
-  return entry !== null && conversationTool(entry.tool) && entry.entry.id === 'history';
-}
-
 function scopeLimit(entry: ToolEntry | null, total: number): number | undefined {
   const maxItems = entry?.entry.maxItems;
   if (maxItems === 'unlimited') return total;
@@ -604,12 +603,7 @@ export function Launcher(props: {
       return match === null ? [] : [{ ...row, match }];
     });
     const matches = [...candidates(), ...found];
-    return ranked(
-      matches,
-      props.usage.current(),
-      scopeLimit(props.scope(), matches.length) ??
-        (isQuickHistory(props.scope()) ? matches.length : undefined),
-    );
+    return ranked(matches, props.usage.current(), scopeLimit(props.scope(), matches.length));
   };
   const recommendations = (): Row[] => {
     const usage = props.usage.current();
@@ -975,11 +969,7 @@ export function Launcher(props: {
         'mod+enter',
         () => {
           const target = modEnterFallback();
-          if (target) {
-            runFallback(target);
-          } else if (!props.scope() && query().trim()) {
-            conversationCommands()?.askQuestion?.(query().trim());
-          }
+          if (target) runFallback(target);
         },
         options,
       ),
@@ -1230,41 +1220,6 @@ export function Launcher(props: {
                 </View>
               )}
             </Each>
-          </If>
-          <If
-            when={
-              fallbacks().length === 0 &&
-              Boolean(conversationCommands()?.askQuestion) &&
-              props.scope() === null &&
-              Boolean(query().trim())
-            }
-          >
-            <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
-              <Button
-                accessibilityLabel={tr('Quick question')}
-                onPress={() => conversationCommands()?.askQuestion?.(query().trim())}
-                style={{
-                  height: 28,
-                  paddingHorizontal: 8,
-                  borderRadius: radius(PILL),
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 4,
-                }}
-              >
-                <Text
-                  style={{
-                    color: C.secondary,
-                    fontSize: fontSizes.small,
-                    lineHeight: 16,
-                    fontWeight: fontWeights.medium,
-                  }}
-                >
-                  {tr('Quick question')}
-                </Text>
-                <QuickKeycap label={keymap.label('mod+enter')} />
-              </Button>
-            </View>
           </If>
         </View>
         <View
@@ -1671,104 +1626,18 @@ export function QuickLauncher(
     if (result.kind !== 'opened') throw Error(result.reason);
     return result.sessionId;
   };
-  const question = createQuickQuestion(questionBot);
-  const reading = signal(false);
   const launcherOverlay = signal(false);
-  const promoting = signal(false);
-  type HistoryItem = {
-    id: string;
-    title: string;
-    updatedAt: number;
-    local?: QuickThread;
-  };
-  const library = signal<HistoryItem[]>([]);
-  const libraryStatus = signal('');
-  let loadingLibrary = 0;
   let creating = false;
-  const formalQuestions = async () => {
-    const matches: AgentSession[] = [];
-    let position: AgentSessionPosition = { kind: 'start' };
-    for (;;) {
-      const result: Output<'agent', 'list'> = await quickHost.query('agent', 'list', {
-        kind: 'agent',
-        filter: 'all',
-        position,
-      });
-      matches.push(...result.sessions.filter((item) => item.labels.includes('quick-question')));
-      if (!result.after) return matches;
-      position = { kind: 'after', revision: result.revision, cursor: result.after };
-    }
-  };
-  const promote = async () => {
-    const item = question.thread();
-    if (!item || promoting() || question.running() || !item.turns.length) return;
-    promoting.set(true);
-    question.error.set('');
-    try {
-      const existing = (await formalQuestions()).find((s) => s.labels.includes('quick:' + item.id));
-      let id = existing?.id;
-      if (!id) {
-        const sessionId = await questionBot();
-        const bot = await quickHost.query('agent', 'observe', { sessionId });
-        const receipt = (await host.mutation('agent', 'import', {
-          kind: 'quick_question',
-          thread: item.id,
-          turns: item.turns.map(({ question, answer, replyInfo }) => ({
-            question,
-            answer,
-            replyInfo,
-          })),
-          title: [...item.turns[0]!.question].slice(0, 80).join('').replace(/\s+/g, ' ').trim(),
-          path: bot.session.workspace.path,
-          backend: bot.session.backend ?? bot.rememberedBackend,
-        })) as { reply: unknown };
-        const result = roomResult<Output<'agent', 'import'>>(receipt.reply);
-        if (result.kind !== 'imported') throw Error(result.kind);
-        id = result.session.id;
-      }
-      await question.remove(item.id);
-      await props.openMainSession(id);
-    } catch (reason) {
-      question.error.set(String(reason));
-    } finally {
-      promoting.set(false);
-    }
-  };
-  const openHistory = async () => {
-    const request = ++loadingLibrary;
-    try {
-      library.set([]);
-      libraryStatus.set(tr('Loading…'));
-      const [sessions, local] = await Promise.all([formalQuestions(), question.list()]);
-      if (request !== loadingLibrary || !props.opened() || !inQuickHistory()) return;
-      const published = new Set(sessions.flatMap((item) => item.labels));
-      const matches: HistoryItem[] = [
-        ...sessions,
-        ...local
-          .filter((item) => !published.has('quick:' + item.id))
-          .map((item) => ({
-            id: item.id,
-            title: item.turns[0]!.question,
-            updatedAt: item.updatedAt,
-            local: item,
-          })),
-      ];
-      library.set(matches.sort((a, b) => b.updatedAt - a.updatedAt));
-      libraryStatus.set(matches.length ? '' : tr('No conversations yet.'));
-    } catch (reason) {
-      if (request === loadingLibrary) libraryStatus.set(String(reason));
-    }
-  };
-  const createSession = async (sessionId: string, quickQuestion: boolean, role?: RoleSummary) => {
+  const createSession = async (sessionId: string, role?: RoleSummary) => {
     const source = await quickHost.query('agent', 'observe', { sessionId });
     const workspace =
       role?.workspace === 'worktree' && source.session.workspace.path
         ? ({ kind: 'isolated_git', path: source.session.workspace.path } as const)
         : ({ kind: 'session', sessionId } as const);
     const receipt = await quickHost.control('create', {
-      title: role ? role.name : quickQuestion ? tr('New quick question') : tr('New conversation'),
+      title: role ? role.name : tr('New conversation'),
       automaticTitle: true,
-      labels: quickQuestion ? ['quick-question'] : [],
+      labels: [],
       workspace,
       ...(role
         ? {
@@ -1784,30 +1653,6 @@ export function QuickLauncher(
     if (result.kind !== 'created') throw Error(result.reason);
     if (role) rememberUsedRole(role.slug);
     return result.session.id;
-  };
-  const askQuestion = async (text: string) => {
-    if (creating || !text) return;
-    creating = true;
-    try {
-      await quick.questionPreferenceReady;
-      if (!props.opened()) return;
-      if (!quick.syncQuestions()) {
-        if (question.running()) return;
-        remember(text);
-        reading.set(true);
-        await question.ask(text, null);
-        return;
-      }
-      const sessionId = await questionBot();
-      if (!props.opened()) return;
-      const id = await createSession(sessionId, true);
-      remember(text);
-      if (props.opened()) props.open(id, text);
-    } catch (reason) {
-      failure.set(errorText(reason, 'Quick question failed.'));
-    } finally {
-      creating = false;
-    }
   };
   const inputs = signal<string[]>([]);
   const historyKey = 'maka.quick-launcher.search-history';
@@ -1850,11 +1695,6 @@ export function QuickLauncher(
     );
   const tool = signal<ToolScope | null>(null);
   const scope = () => tool()?.entry ?? null;
-  const inQuickHistory = () => isQuickHistory(scope());
-  effect(() => {
-    if (props.opened() && inQuickHistory() && !reading()) void openHistory();
-    else ++loadingLibrary;
-  });
   type Panel =
     | { editor: QuickTextEditor }
     | { tool: UiContributionRef; viewId: string; params?: unknown };
@@ -1881,9 +1721,7 @@ export function QuickLauncher(
   if (supportsLauncherCommand(platform.os)) {
     const watcher = watchLauncherCommand(shell, (held) => commandHeld.set(held), false);
     cleanup(watcher.close);
-    effect(() =>
-      watcher.focus(focused() && quick.enabled() && !reading() && !props.conversing() && !panel()),
-    );
+    effect(() => watcher.focus(focused() && quick.enabled() && !props.conversing() && !panel()));
   }
 
   const enter = (entry: ToolEntry, text: string) =>
@@ -1951,7 +1789,7 @@ export function QuickLauncher(
     try {
       if (id === null) {
         const source = props.currentSession() ?? (await questionBot());
-        id = await createSession(source, false, role);
+        id = await createSession(source, role);
       }
       if (props.opened() && (await props.vacate(id)) && props.opened()) props.open(id);
     } catch (reason) {
@@ -1963,7 +1801,6 @@ export function QuickLauncher(
   const clearSurface = () => {
     listenOnOpen.set(null);
     back();
-    reading.set(false);
     failure.set(null);
     page.set(null);
   };
@@ -2085,44 +1922,12 @@ export function QuickLauncher(
               visible: props.opened,
               home: () => scope() === null && !query().trim(),
               currentSession: props.currentSession,
-              askQuestion: (text) => void askQuestion(text),
               sessionQuery: () =>
                 props.opened() && scope()?.tool.key === tool.key && scope()?.entry.id === 'sessions'
                   ? query()
                   : null,
               openBot: () => void askBot(''),
               openSession: (id, role) => void openOrdinarySession(id, role),
-              historyItems: () => {
-                if (!inQuickHistory() || scope()?.tool.key !== tool.key) return [];
-                const text = query().trim();
-                return library().flatMap((item) => {
-                  const match = text ? matchOf([item.title], text) : 0;
-                  if (match === null) return [];
-                  return [
-                    {
-                      id: 'history/' + item.id,
-                      title: item.title,
-                      icon: 'note' as const,
-                      source: tr('Quick Q&A'),
-                      action: tr('Open'),
-                      match,
-                      run: () => {
-                        if (!item.local) {
-                          void openOrdinarySession(item.id);
-                          return;
-                        }
-                        if (question.running() && question.thread()?.id !== item.id) return;
-                        if (!question.running()) {
-                          question.thread.set(item.local);
-                          question.error.set('');
-                        }
-                        reading.set(true);
-                      },
-                    },
-                  ];
-                });
-              },
-              historyStatus: () => (inQuickHistory() ? libraryStatus() : ''),
             } satisfies ConversationLauncher,
           }
         : {}),
@@ -2151,7 +1956,6 @@ export function QuickLauncher(
       selection.set(null);
       tool.set(null);
       back();
-      reading.set(false);
       failure.set(null);
       page.set(null);
       if (entered !== null) enter(entered, '');
@@ -2227,7 +2031,6 @@ export function QuickLauncher(
         // settings Escape goes back, and a picker the page opens must not close it.
         closeOnEscape={
           !launcherOverlay() &&
-          !reading() &&
           !props.conversing() &&
           page() === null &&
           scope() === null &&
@@ -2248,7 +2051,6 @@ export function QuickLauncher(
           listenOnOpen.set(null);
           panelBlurred.set(true);
           back();
-          reading.set(false);
           page.set(null);
           tool.set(null);
           props.closed();
@@ -2256,62 +2058,36 @@ export function QuickLauncher(
       >
         <QuickPopupSurface visible={() => props.opened() && quick.enabled()}>
           <If
-            when={reading()}
+            when={props.conversing()}
             else={
               <If
-                when={props.conversing()}
+                when={panel() !== null}
                 else={
-                  <If
-                    when={panel() !== null}
-                    else={
-                      <Launcher
-                        overlay={launcherOverlay}
-                        history={inputs}
-                        remember={remember}
-                        askBot={(text) => void askBot(text)}
-                        quick={quick}
-                        usage={usage}
-                        focused={focused}
-                        commandHeld={commandHeld}
-                        listenOnOpen={listenOnOpen}
-                        query={query}
-                        failure={failure}
-                        page={page}
-                        scope={scope}
-                        selection={selection}
-                        enter={enter}
-                        leave={leave}
-                      />
-                    }
-                  >
-                    {renderPanel(panel()!)}
-                  </If>
+                  <Launcher
+                    overlay={launcherOverlay}
+                    history={inputs}
+                    remember={remember}
+                    askBot={(text) => void askBot(text)}
+                    quick={quick}
+                    usage={usage}
+                    focused={focused}
+                    commandHeld={commandHeld}
+                    listenOnOpen={listenOnOpen}
+                    query={query}
+                    failure={failure}
+                    page={page}
+                    scope={scope}
+                    selection={selection}
+                    enter={enter}
+                    leave={leave}
+                  />
                 }
               >
-                <View style={[frameStyle(), { maxHeight: MAX_HEIGHT }]}>
-                  {props.conversation()}
-                </View>
+                {renderPanel(panel()!)}
               </If>
             }
           >
-            <HostProvider value={quickHost}>
-              <View style={[frameStyle(), { maxHeight: MAX_HEIGHT }]}>
-                <QuickQuestionPanel
-                  question={question}
-                  promoting={promoting}
-                  promote={() => void promote()}
-                  back={() => {
-                    reading.set(false);
-                    if (!inQuickHistory()) {
-                      const history = quick
-                        .entries()
-                        .find((item) => conversationTool(item.tool) && item.entry.id === 'history');
-                      if (history) enter(history, '');
-                    }
-                  }}
-                />
-              </View>
-            </HostProvider>
+            <View style={[frameStyle(), { maxHeight: MAX_HEIGHT }]}>{props.conversation()}</View>
           </If>
           <If when={props.opened() && quick.enabled()}>
             <Toaster top={12} right={12} maxWidth={340} />

@@ -21,8 +21,8 @@ import { batch, cleanup, effect, keymap, mount, signal, Text, View, type ViewRef
 import type { SettingsPageNavigation } from '../../../../../packages/plugin-sdk/src/workbench-views';
 import type { UiContributionRef } from '../../../../../packages/plugin-sdk/src/workbench';
 import { createQuickTools, QuickToolsSettings, type QuickTools } from '../../app/QuickTools';
-import { QuickQuestionPanel } from '../../app/QuickQuestionPanel';
-import { createQuickQuestion } from '../../app/quickQuestion';
+import { QuickQuestionPanel } from '../../../../../plugins/application/quick-qa/ui/panel';
+import { createQuickQuestion } from '../../../../../plugins/application/quick-qa/ui/store';
 import { Launcher } from '../../app/QuickLauncher';
 import { createCommands } from '../../app/QuickCommands';
 import { Button } from '../../app/ui';
