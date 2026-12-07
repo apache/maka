@@ -1590,7 +1590,7 @@ fn prepare(
     packages: Vec<Package>,
     native: &NativeRegistry,
     durable: bool,
-) -> Result<(Plan, BTreeMap<PackageRef, Package>)> {
+) -> Result<(Plan, BTreeMap<PackageRef, Arc<Package>>)> {
     let mut declarations = Packages::default();
     for package in &packages {
         declarations
@@ -1627,12 +1627,13 @@ fn prepare_plan(
     native: &NativeRegistry,
     durable: bool,
     plan: Plan,
-) -> Result<(Plan, BTreeMap<PackageRef, Package>)> {
-    // Only JS Host entries read module bytes from Owner.sources at activation.
+) -> Result<(Plan, BTreeMap<PackageRef, Arc<Package>>)> {
+    // Retain only packages whose runtime bytes are needed in-process (JS Host modules
+    // or declared plugin skills); large UI-only bundles stay out of Owner.sources.
     let sources = packages
         .into_iter()
-        .filter(has_js_host_entry)
-        .map(|p| (p.application_ref(), p))
+        .filter(|p| has_js_host_entry(p) || !p.manifest().skills.is_empty())
+        .map(|p| (p.application_ref(), Arc::new(p)))
         .collect();
     for instance in plan.instances().values().filter(|i| !i.disabled) {
         if let Some(entry) = instance.host_entry() {

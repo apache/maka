@@ -84,7 +84,7 @@ impl Manifest {
             return Err(Error::Invalid("invalid package locale".into()));
         }
         let mut skill_ids = std::collections::BTreeSet::new();
-        let mut lowered_dirs: Vec<String> = Vec::with_capacity(self.skills.len());
+        let mut normalized_dirs = std::collections::BTreeSet::new();
         for dir in &self.skills {
             validate_path(dir)?;
             let id = dir
@@ -102,18 +102,19 @@ impl Manifest {
             if !skill_ids.insert(id.to_ascii_lowercase()) {
                 return Err(Error::Invalid(format!("duplicate package skill id: {id}")));
             }
-            lowered_dirs.push(dir.to_ascii_lowercase());
-        }
-        lowered_dirs.sort();
-        for pair in lowered_dirs.windows(2) {
-            if pair[0] == pair[1]
-                || pair[1]
-                    .strip_prefix(&pair[0])
-                    .is_some_and(|rest| rest.starts_with('/'))
-            {
+            if !normalized_dirs.insert(dir.to_lowercase()) {
                 return Err(Error::Invalid(
                     "package skill directories must not overlap".into(),
                 ));
+            }
+        }
+        for dir in &normalized_dirs {
+            for (index, _) in dir.match_indices('/') {
+                if normalized_dirs.contains(&dir[..index]) {
+                    return Err(Error::Invalid(
+                        "package skill directories must not overlap".into(),
+                    ));
+                }
             }
         }
         Ok(())

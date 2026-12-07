@@ -86,6 +86,53 @@ async function manifestAt(authoring, name, path) {
   return manifest;
 }
 
+async function copySkillDirectory(source, skillDir, directory, inputs) {
+  packagePath(skillDir);
+  const rootPath = resolve(source, skillDir);
+  const rootStat = await lstat(rootPath).catch(() => null);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`Invalid skill directory in package: ${skillDir}`);
+  }
+  let sawEntry = false;
+  async function walk(relDir) {
+    const absDir = resolve(source, relDir);
+    inputs.add(absDir);
+    const entries = await readdir(absDir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const relPath = packagePath(posix.join(relDir, entry.name));
+      const absPath = resolve(source, relPath);
+      const stat = await lstat(absPath);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Symlink is not allowed in packaged skill directory: ${relPath}`);
+      }
+      if (stat.isDirectory()) {
+        await walk(relPath);
+      } else if (stat.isFile()) {
+        if (relPath === 'maka.extension.json') {
+          throw new Error('Skill asset collides with maka.extension.json');
+        }
+        if (relPath === posix.join(skillDir, 'SKILL.md')) {
+          sawEntry = true;
+        }
+        const target = resolve(directory, relPath);
+        if (await exists(target)) {
+          throw new Error(`Skill asset collides with existing package file: ${relPath}`);
+        }
+        await mkdir(dirname(target), { recursive: true });
+        await copyFile(absPath, target);
+        inputs.add(absPath);
+      } else {
+        throw new Error(`Unsupported non-regular file in packaged skill directory: ${relPath}`);
+      }
+    }
+  }
+  await walk(skillDir);
+  if (!sawEntry) {
+    throw new Error(`Packaged skill directory is missing SKILL.md: ${skillDir}`);
+  }
+}
+
 function packagePath(path) {
   if (
     typeof path !== 'string' ||
@@ -261,6 +308,11 @@ export async function bundle({ packages, output, composition }) {
         }
         for (const input of compiled.inputs) inputs.add(input);
         inputs.add(entry);
+      }
+      if (Array.isArray(manifest.skills)) {
+        for (const skillDir of manifest.skills) {
+          await copySkillDirectory(source, skillDir, directory, inputs);
+        }
       }
       await writeFile(resolve(directory, 'maka.extension.json'), JSON.stringify(manifest) + '\n');
       names.push(name);

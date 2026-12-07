@@ -35,8 +35,8 @@ pub use catalog::{Catalog, HostCapabilities, LoadedInstructions, Preference, Pre
 pub use context::{SearchMatch, SearchResult, SkillMetadata};
 pub use discovery::{
     DiscoveredSkill, DiscoveryDiagnostic, DiscoveryFailure, DiscoverySnapshot, LocationId,
-    PluginSkillSource, RejectedSkill, ScanError, SkillLocation, Source, prepare_bundled,
-    safe_source_id, scan, scan_with_bundled,
+    PluginSkillSource, PreparedPluginSkill, RejectedSkill, ScanError, SkillLocation, Source,
+    prepare_bundled, safe_source_id, scan, scan_with_bundled,
 };
 pub use document::{InvalidDocument, SkillDocument, parse};
 pub use fields::{Issue, IssueCode, Manifest, PartialManifest, Severity, SkillAttributes};

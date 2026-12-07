@@ -82,6 +82,8 @@ pub struct NativeContext {
     pub(super) persistence: Option<NativePersistence>,
     pub(super) services: NativeServices,
     pub(super) root_router: Option<Arc<dyn RootRouter>>,
+    pub(super) active_packages:
+        tokio::sync::watch::Receiver<Arc<BTreeMap<PackageRef, Arc<maka_packages::Package>>>>,
 }
 impl NativeContext {
     /// Exact immutable package selected by the actual deployment plan.
@@ -105,6 +107,14 @@ impl NativeContext {
     /// Ephemeral applications have no persistence.
     pub fn persistence(&self) -> Option<&NativePersistence> {
         self.persistence.as_ref()
+    }
+
+    /// Live immutable packages for instances currently in `Phase::Active` in this Host
+    /// that declare bundled skills.
+    pub fn active_packages(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Arc<BTreeMap<PackageRef, Arc<maka_packages::Package>>>> {
+        self.active_packages.clone()
     }
 }
 

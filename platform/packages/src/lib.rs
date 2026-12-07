@@ -578,10 +578,12 @@ body",
                 .contains("duplicate package skill id")
         );
 
+        // Include an intervening sibling ("alpha-2" sorts between "alpha" and "alpha/nested" in ASCII).
         let overlapping = Package::new(make_files(
-            json!(["skills/alpha", "skills/alpha/nested"]),
+            json!(["skills/alpha", "skills/alpha-2", "skills/alpha/nested"]),
             vec![
                 ("skills/alpha/SKILL.md", b"body"),
+                ("skills/alpha-2/SKILL.md", b"body"),
                 ("skills/alpha/nested/SKILL.md", b"body"),
             ],
         ))

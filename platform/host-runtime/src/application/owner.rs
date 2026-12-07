@@ -297,7 +297,8 @@ pub(super) struct Owner {
     pending: Vec<Instance>,
     activations: BTreeMap<InstanceId, Activation>,
     owned: BTreeMap<InstanceId, Owned>,
-    sources: BTreeMap<PackageRef, Package>,
+    sources: BTreeMap<PackageRef, Arc<Package>>,
+    active_packages: watch::Sender<Arc<BTreeMap<PackageRef, Arc<Package>>>>,
     native: NativeRegistry,
     issuer: Issuer,
     preparation_resources: maka_capabilities::model_preparation::ModelPreparationResources,
@@ -328,7 +329,7 @@ impl Owner {
     pub fn new(
         plan: Plan,
         input: Input,
-        sources: BTreeMap<PackageRef, Package>,
+        sources: BTreeMap<PackageRef, Arc<Package>>,
         native: NativeRegistry,
         issuer: Issuer,
         preparation_resources: maka_capabilities::model_preparation::ModelPreparationResources,
@@ -358,6 +359,7 @@ impl Owner {
             activations: BTreeMap::new(),
             owned: BTreeMap::new(),
             sources,
+            active_packages: watch::channel(Arc::new(BTreeMap::new())).0,
             native,
             issuer,
             preparation_resources,
@@ -1011,6 +1013,7 @@ impl Owner {
                     activation: activation.clone(),
                     package: instance.package.clone(),
                     root_router: self.native.root_router.clone(),
+                    active_packages: self.active_packages.subscribe(),
                     services: NativeServices {
                         selected_method: None,
                         activation: activation.clone(),
@@ -2731,7 +2734,32 @@ impl Owner {
                 .collect(),
         }
     }
+    fn sync_active_packages(&self) {
+        let mut active = BTreeMap::new();
+        for activation in self.activations.values() {
+            if self
+                .runtime
+                .status(activation)
+                .is_ok_and(|status| status.phase == Phase::Active)
+                && let Ok(instance) = self.runtime.instance(activation)
+                && let Some(package) = self.sources.get(&instance.package)
+                && !package.manifest().skills.is_empty()
+            {
+                active
+                    .entry(instance.package.clone())
+                    .or_insert_with(|| Arc::clone(package));
+            }
+        }
+        let unchanged = {
+            let current = self.active_packages.borrow();
+            current.len() == active.len() && current.keys().eq(active.keys())
+        };
+        if !unchanged {
+            self.active_packages.send_replace(Arc::new(active));
+        }
+    }
     fn publish(&self) {
+        self.sync_active_packages();
         self.updates.send_replace(self.snapshot());
     }
 }

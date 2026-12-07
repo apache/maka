@@ -280,18 +280,61 @@ pub struct PluginSkillSource {
     pub resources: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
+#[derive(Debug, Clone)]
+enum PreparedPluginDocument {
+    Valid {
+        document: Box<SkillDocument>,
+        resources: crate::Resources,
+    },
+    Rejected(Box<InvalidDocument>),
+}
+
+/// Precompiled immutable plugin skill cached per active package revision so warm
+/// discovery avoids reparsing Markdown, copying resource bytes, or rehashing.
+#[derive(Debug, Clone)]
+pub struct PreparedPluginSkill {
+    pub package_id: String,
+    pub package_label: String,
+    pub skill_id: String,
+    pub reference: String,
+    content_sha256: String,
+    parsed: PreparedPluginDocument,
+}
+
+impl PreparedPluginSkill {
+    pub fn compile(source: PluginSkillSource) -> Result<Self, ScanError> {
+        let content_sha256 = maka_agent_facts::artifact::content_digest(&source.skill_markdown);
+        let parsed = match crate::parse(&String::from_utf8_lossy(&source.skill_markdown)) {
+            Ok(document) => PreparedPluginDocument::Valid {
+                document: Box::new(document),
+                resources: crate::Resources::from_package_files(source.resources)?,
+            },
+            Err(document) => PreparedPluginDocument::Rejected(document),
+        };
+        let reference = format!("plugin:{}:{}", source.package_id, source.skill_id);
+        Ok(Self {
+            package_id: source.package_id,
+            package_label: source.package_label,
+            skill_id: source.skill_id,
+            reference,
+            content_sha256,
+            parsed,
+        })
+    }
+}
+
 impl DiscoverySnapshot {
-    /// Include immutable skills declared by active, enabled plugin packages.
+    /// Include precompiled immutable skills declared by active plugin packages.
     /// Paths are purely logical; no host filesystem capability is created.
-    pub fn include_plugin_skills(
+    pub fn include_prepared_plugin_skills(
         &mut self,
-        skills: &[PluginSkillSource],
+        skills: &[PreparedPluginSkill],
         precedence: usize,
-    ) -> Result<(), ScanError> {
+    ) {
         for skill in skills {
             let root = PathBuf::from("plugin").join(&skill.package_id);
             let location = SkillLocation {
-                reference: format!("plugin:{}:{}", skill.package_id, skill.skill_id),
+                reference: skill.reference.clone(),
                 id: skill.skill_id.clone(),
                 path: root.join(&skill.skill_id),
                 discovery_root: root,
@@ -299,30 +342,43 @@ impl DiscoverySnapshot {
                 source: SkillSource::Maka,
                 precedence,
             };
-            let content_sha256 = maka_agent_facts::artifact::content_digest(&skill.skill_markdown);
-            match crate::parse(&String::from_utf8_lossy(&skill.skill_markdown)) {
-                Ok(document) => {
-                    let resources = crate::Resources::from_package_files(
-                        skill.resources.iter().map(|(k, v)| (k.clone(), v.clone())),
-                    )?;
+            match &skill.parsed {
+                PreparedPluginDocument::Valid {
+                    document,
+                    resources,
+                } => {
                     self.inventory.push(DiscoveredSkill {
                         location,
-                        document,
-                        content_sha256,
+                        document: (**document).clone(),
+                        content_sha256: skill.content_sha256.clone(),
                         shadowed_by: None,
-                        resources,
+                        resources: resources.clone(),
                     });
                 }
-                Err(document) => {
+                PreparedPluginDocument::Rejected(document) => {
                     self.rejected.push(RejectedSkill {
                         location,
-                        document: *document,
-                        content_sha256,
+                        document: (**document).clone(),
+                        content_sha256: skill.content_sha256.clone(),
                     });
                 }
             }
         }
         self.resolve_precedence();
+    }
+
+    /// Convenience wrapper compiling raw plugin skill sources into this snapshot.
+    pub fn include_plugin_skills(
+        &mut self,
+        skills: &[PluginSkillSource],
+        precedence: usize,
+    ) -> Result<(), ScanError> {
+        let prepared: Vec<_> = skills
+            .iter()
+            .cloned()
+            .map(PreparedPluginSkill::compile)
+            .collect::<Result<_, _>>()?;
+        self.include_prepared_plugin_skills(&prepared, precedence);
         Ok(())
     }
 
@@ -486,5 +542,55 @@ Plugin instructions"
             shadowed.shadowed_by.as_deref(),
             Some("user:maka:shared-name")
         );
+
+        // Two distinct plugins sharing the same leaf skill_id ("guide") with distinct names
+        // must both inject their instructions when requested by exact reference.
+        let mut multi_snap = DiscoverySnapshot::default();
+        multi_snap
+            .include_plugin_skills(
+                &[
+                    PluginSkillSource {
+                        package_id: "community.alpha".into(),
+                        package_label: "Alpha".into(),
+                        skill_id: "guide".into(),
+                        skill_markdown:
+                            b"---\nname: alpha-guide\ndescription: Alpha\n---\nAlpha instructions."
+                                .to_vec(),
+                        resources: std::collections::BTreeMap::new(),
+                    },
+                    PluginSkillSource {
+                        package_id: "community.beta".into(),
+                        package_label: "Beta".into(),
+                        skill_id: "guide".into(),
+                        skill_markdown:
+                            b"---\nname: beta-guide\ndescription: Beta\n---\nBeta instructions."
+                                .to_vec(),
+                        resources: std::collections::BTreeMap::new(),
+                    },
+                ],
+                0,
+            )
+            .unwrap();
+        let empty_prefs = crate::Preferences::Available(std::collections::BTreeMap::new());
+        let empty_host = crate::HostCapabilities::default();
+        let multi_cat = crate::Catalog {
+            discovery: &multi_snap,
+            preferences: &empty_prefs,
+            host: &empty_host,
+        };
+        let prepared = multi_cat.prepare_invocation(
+            "run both",
+            &[
+                "plugin:community.alpha:guide".into(),
+                "plugin:community.beta:guide".into(),
+            ],
+            maka_agent_facts::language::Language::EN,
+        );
+        let crate::PreparedInvocation::Ready { text, result, .. } = prepared else {
+            panic!("expected Ready invocation for two same-id distinct-ref plugin skills");
+        };
+        assert_eq!(result.loaded.len(), 2);
+        assert!(text.contains("Alpha instructions."));
+        assert!(text.contains("Beta instructions."));
     }
 }
