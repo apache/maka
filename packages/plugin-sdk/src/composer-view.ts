@@ -253,6 +253,8 @@ export type ComposerSendBlockKind = 'transcript' | 'workspace' | 'attachments' |
 export interface ComposerSendBlock {
   readonly kind: ComposerSendBlockKind;
   readonly message: string;
+  /** Usually clears within a moment; surfaces show it only once it lasts. */
+  readonly transient?: boolean;
 }
 
 /** A stable projection of the resident session, without its lifecycle or subscriptions. */

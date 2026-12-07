@@ -37,6 +37,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
 import { Icon } from './Icon';
+import { sendBlockNotice } from './delayed';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { RoomReactionBurst } from './RoomReactions';
@@ -426,10 +427,10 @@ export function SideComposer(props: {
     if (!session) return '';
     return session.error() || session.sends().find((send) => send.state === 'failed')?.detail || '';
   };
-  const blockWarning = () => {
-    const block = props.session()?.sendBlock() ?? null;
-    return block && (block.kind === 'attachments' || block.kind === 'draft') ? block.message : '';
-  };
+  const blockWarning = sendBlockNotice(() => props.session()?.sendBlock() ?? null, [
+    'attachments',
+    'draft',
+  ]);
   const notice = () => failure() || blockWarning();
   const canSend = () => {
     const session = props.session();

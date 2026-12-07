@@ -23,6 +23,7 @@ import type { ComposerSession } from '../../../../packages/plugin-sdk/src/workbe
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../composer/ui/DraftQuotes';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
+import { sendBlockNotice } from '../../../../products/maka/workbench/app/delayed';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { CompactInputBar } from '../../../../products/maka/workbench/app/QuickBar';
 import {
@@ -51,10 +52,10 @@ export function CompactComposer(props: {
     if (!session) return '';
     return session.error() || session.sends().find((send) => send.state === 'failed')?.detail || '';
   };
-  const blockWarning = () => {
-    const block = props.session()?.sendBlock() ?? null;
-    return block && (block.kind === 'attachments' || block.kind === 'draft') ? block.message : '';
-  };
+  const blockWarning = sendBlockNotice(() => props.session()?.sendBlock() ?? null, [
+    'attachments',
+    'draft',
+  ]);
   const send = () => {
     const session = props.session();
     if (!session || unavailable()) return;
