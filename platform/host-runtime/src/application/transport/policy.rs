@@ -225,17 +225,23 @@ pub struct Endpoint {
 }
 impl Endpoint {
     pub fn new(binding: Binding, grant: Grant) -> Result<Self> {
-        check_grant(binding.contract(), &grant)?;
+        check_grant(binding.contract(), binding.allowed_methods(), &grant)?;
         Ok(Self { binding, grant })
     }
 }
-pub(super) fn check_grant(contract: &Contract, grant: &Grant) -> Result<()> {
+pub(super) fn check_grant(
+    contract: &Contract,
+    allowed_methods: Option<&BTreeSet<String>>,
+    grant: &Grant,
+) -> Result<()> {
     let Interface::Service { methods } = &contract.interface else {
         return Err("Application endpoint requires a service".into());
     };
     if contract.transport != Transport::Remote
         || grant.methods.is_empty()
-        || grant.methods.iter().any(|name| !methods.contains_key(name))
+        || grant.methods.iter().any(|name| {
+            !methods.contains_key(name) || allowed_methods.is_some_and(|set| !set.contains(name))
+        })
     {
         return Err("invalid Application endpoint grant".into());
     }

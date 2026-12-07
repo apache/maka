@@ -277,10 +277,10 @@ impl Manager {
         let import = imports
             .get(&request.import)
             .ok_or("consumer import unavailable")?;
-        let compatible = |export: &maka_plugin_core::contract::Export| {
-            export.availability == Availability::Required
-                && import.contract.accepts(&export.contract)
-        };
+        let compatible =
+            |availability: Availability, contract: &maka_plugin_core::contract::Contract| {
+                availability == Availability::Required && import.contract.accepts(contract)
+            };
         let mut candidates = vec![];
         for instance in plan.instances().values().filter(|i| !i.disabled) {
             if matches!(&request.consumer, BindingConsumer::Root { name } if instance.path == [name.clone()])
@@ -288,7 +288,10 @@ impl Manager {
                 continue;
             }
             for (name, export) in &instance.exports {
-                if compatible(&export.declaration) {
+                let effective = instance
+                    .effective_export_contract(name)
+                    .unwrap_or(&export.declaration.contract);
+                if compatible(export.declaration.availability, effective) {
                     let label = format!("{} / {name}", instance.path.join(" / "));
                     candidates.push(BindingCandidate::Bound {
                         key: format!("instance:{label}"),
@@ -308,7 +311,10 @@ impl Manager {
             }
         }
         for observed in &loaded.source().remote_exports {
-            if compatible(&observed.declaration) {
+            if compatible(
+                observed.declaration.availability,
+                &observed.declaration.contract,
+            ) {
                 let remote = &observed.capability;
                 let key = format!(
                     "remote:{}:{}:{}",
@@ -339,7 +345,7 @@ impl Manager {
                 if let Some(application) = package.manifest().application.as_ref() {
                     for (host_name, entry) in application.all_host_entries() {
                         for (name, export) in &entry.exports {
-                            if compatible(export) {
+                            if compatible(export.availability, &export.contract) {
                                 let reference = package.application_ref();
                                 let base_label =
                                     if package.manifest().display_name.trim().is_empty() {

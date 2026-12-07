@@ -66,10 +66,8 @@ impl Configuration {
     pub(super) fn validate_product_methods(
         &self,
         previous: &Self,
-        catalogue: &Catalogue,
+        resolved: &super::super::transport::Endpoints,
     ) -> Result<()> {
-        use maka_plugin_core::contract::Interface;
-
         let Self::PublicHost {
             endpoints,
             product_methods,
@@ -91,13 +89,10 @@ impl Configuration {
             {
                 return Err("product-managed Host endpoint binding changed; clear its product method ownership before rebinding".into());
             }
-            let binding = catalogue.describe(name)?;
-            let Interface::Service { methods } = &binding.contract.interface else {
-                return Err("product-managed Host endpoint requires a service".into());
-            };
-            // Ownership follows the current contract, not differences from an
-            // older resolved snapshot: product contracts may remove methods too.
-            if !after.grant.methods.iter().eq(methods.keys()) {
+            let methods = resolved.authorized_methods(name)?;
+            // Ownership follows the consumer's authorized contract surface, not
+            // differences from an older snapshot: contracts may remove methods too.
+            if !after.grant.methods.iter().eq(methods.iter()) {
                 return Err("product-managed Host endpoint methods differ from the current service contract; clear its product method ownership for an explicit grant".into());
             }
         }
@@ -114,6 +109,8 @@ pub struct Publication {
     /// The current committed head, not a claim that this incarnation adopted it.
     pub source: DeploymentRef,
     pub configuration: Configuration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_methods: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,7 +142,10 @@ pub enum Request {
     },
     Status,
     /// Trusted current-account owner only; remote and external UI peers cannot read it.
-    Publication,
+    Publication {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_authorized_methods: bool,
+    },
     Quit {
         session: Uuid,
         #[serde(default)]

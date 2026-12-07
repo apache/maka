@@ -995,7 +995,7 @@ impl Owner {
                     .map_err(|e| e.to_string())?;
                 Ok((
                     name.clone(),
-                    self.capture_binding(capability, Arc::new(declaration.contract.clone()))?,
+                    self.capture_binding(capability, Arc::new(declaration.contract.clone()), None)?,
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
@@ -1239,7 +1239,28 @@ impl Owner {
         }
         Ok(())
     }
+    fn import_allowed_methods(
+        instance: &maka_plugin_core::plan::Instance,
+        import: &str,
+        provider_contract: &Contract,
+    ) -> Result<Option<Arc<BTreeSet<String>>>> {
+        if !matches!(provider_contract.interface, Interface::Service { .. }) {
+            return Ok(None);
+        }
+        let Some(decl) = instance
+            .entry
+            .as_ref()
+            .and_then(|entry| entry.imports().get(import))
+        else {
+            return Err("unknown consumer service import".into());
+        };
+        let Interface::Service { methods } = &decl.contract.interface else {
+            return Err("consumer import requires a service contract".into());
+        };
+        Ok(Some(Arc::new(methods.keys().cloned().collect())))
+    }
     fn capture_bindings(&self, consumer: &Activation, import: &str) -> Result<Vec<Binding>> {
+        let consumer_instance = self.runtime.instance(consumer).map_err(|e| e.to_string())?;
         self.runtime
             .bind(consumer, import)
             .map_err(|e| e.to_string())?
@@ -1251,7 +1272,9 @@ impl Owner {
                     .map_err(|e| e.to_string())?
                     .contract
                     .clone();
-                self.capture_binding(capability, contract)
+                let allowed_methods =
+                    Self::import_allowed_methods(consumer_instance, import, &contract)?;
+                self.capture_binding(capability, contract, allowed_methods)
             })
             .collect()
     }
@@ -1259,6 +1282,7 @@ impl Owner {
         &self,
         capability: Capability<Service>,
         contract: Arc<Contract>,
+        allowed_methods: Option<Arc<BTreeSet<String>>>,
     ) -> Result<Binding> {
         let instance = self
             .runtime
@@ -1319,6 +1343,7 @@ impl Owner {
             digest.into(),
             Arc::new(instance.package.clone()),
             Arc::new(AtomicBool::new(false)),
+            allowed_methods,
         ))
     }
     fn capture_ui(
@@ -1395,6 +1420,8 @@ impl Owner {
         else {
             return Err("Host import requires a local provider".into());
         };
+        let allowed_methods =
+            Self::import_allowed_methods(instance, import, &declared.declaration.contract)?;
         if let Some(activation) = self.activations.get(consumer)
             && self
                 .runtime
@@ -1407,6 +1434,7 @@ impl Owner {
                     || binding.provider().instance() != provider
                     || binding.export() != export
                     || binding.contract() != &declared.declaration.contract
+                    || binding.allowed_methods() != allowed_methods.as_deref()
                 {
                     return Err("Host registration differs from its declared import".into());
                 }
@@ -1417,6 +1445,7 @@ impl Owner {
             provider: provider.clone(),
             export: export.clone(),
             contract: declared.declaration.contract.clone(),
+            allowed_methods,
         })
     }
     fn command(&mut self, command: Command) {
@@ -1485,6 +1514,9 @@ impl Owner {
                         binding.observe_lifetime(&error);
                         error.to_string()
                     })?;
+                    if !binding.allows_method(&method) {
+                        return Err("undeclared service method".into());
+                    }
                     service
                         .methods
                         .get(&method)

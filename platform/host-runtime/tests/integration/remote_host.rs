@@ -521,7 +521,9 @@ async fn native_peers_can_call_but_cannot_control_the_host_and_are_revocable() {
             session: connected.session,
             ephemeral_only: false,
         },
-        Request::Publication,
+        Request::Publication {
+            include_authorized_methods: false,
+        },
     ] {
         assert_peer_closed(opening(&open, request, None).await.inner).await;
     }

@@ -175,3 +175,377 @@ fn rebase_admits_new_first_party_product_endpoints_without_overriding_opt_out_or
     let Selection::PublicHost { endpoints, .. } = &generic;
     assert!(!endpoints.contains_key("notes"));
 }
+
+#[tokio::test]
+async fn prepare_live_publication_keeps_narrowed_product_endpoint_current() {
+    use maka_event_log::{
+        ROOT_MIGRATIONS,
+        root::{RootNamespaces, RootOwner, private_directory},
+    };
+    use maka_host_runtime::application::{
+        Handler, HandlerResult, HandlerValue, NativeActivation, NativeRegistry,
+        host::{Host, LifecycleMode, Options},
+        transport::Reply,
+    };
+    use maka_plugin_core::{
+        contract::{Contract, Method, MethodMode},
+        runtime::Published,
+    };
+    use std::sync::Arc;
+
+    let query_method = || Method {
+        mode: MethodMode::Query,
+        input: json!({ "type": "object" }).into(),
+        output: json!({ "type": "object" }).into(),
+        progress: None,
+        resources: BTreeMap::new(),
+    };
+    let full_contract = Contract {
+        name: "test.LiveRefresh".into(),
+        version: 1,
+        transport: Transport::Remote,
+        interface: Interface::Service {
+            methods: BTreeMap::from([
+                ("ping".into(), query_method()),
+                ("secret".into(), query_method()),
+            ]),
+        },
+    };
+    let narrowed_contract = Contract {
+        name: "test.LiveRefresh".into(),
+        version: 1,
+        transport: Transport::Remote,
+        interface: Interface::Service {
+            methods: BTreeMap::from([("ping".into(), query_method())]),
+        },
+    };
+
+    let provider_pkg = Package::new(BTreeMap::from([(
+        "maka.extension.json".into(),
+        serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "id": "test.refresh.provider",
+            "displayName": "Refresh Provider",
+            "application": {
+                "host": {
+                    "implementation": { "kind": "native", "implementation": "test.refresh.provider" },
+                    "configuration": { "type": "object" },
+                    "exports": {
+                        "svc": { "contract": full_contract, "availability": "required" }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )]))
+    .unwrap();
+
+    let consumer_pkg = Package::new(BTreeMap::from([(
+        "maka.extension.json".into(),
+        serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "id": "test.refresh.consumer",
+            "displayName": "Refresh Consumer",
+            "application": {
+                "host": {
+                    "implementation": { "kind": "native", "implementation": "test.refresh.consumer" },
+                    "configuration": { "type": "object" },
+                    "imports": {
+                        "svc": { "contract": narrowed_contract, "cardinality": { "kind": "one" } }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )]))
+    .unwrap();
+
+    struct SvcHandler;
+    impl Handler for SvcHandler {
+        fn call(
+            &self,
+            method: String,
+            _: serde_json::Value,
+            _: maka_host_runtime::application::Context,
+        ) -> futures_util::future::BoxFuture<'static, HandlerResult> {
+            Box::pin(async move { Ok(HandlerValue::Json(json!({ "method": method }))) })
+        }
+    }
+
+    let mut native = NativeRegistry::default();
+    let full_for_provider = full_contract.clone();
+    native
+        .insert(
+            "test.refresh.provider".into(),
+            Arc::new(move |_, _| {
+                let full_for_provider = full_for_provider.clone();
+                Box::pin(async move {
+                    NativeActivation {
+                        exports: Ok(BTreeMap::from([(
+                            "svc".into(),
+                            Published {
+                                contract: full_for_provider,
+                                value: Arc::new(SvcHandler) as Arc<dyn Handler>,
+                            },
+                        )])),
+                        owner: Arc::new(()),
+                    }
+                })
+            }),
+        )
+        .unwrap();
+    native
+        .insert(
+            "test.refresh.consumer".into(),
+            Arc::new(|_, _| {
+                Box::pin(async {
+                    NativeActivation {
+                        exports: Ok(BTreeMap::new()),
+                        owner: Arc::new(()),
+                    }
+                })
+            }),
+        )
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().join("root");
+    private_directory(&root_dir).unwrap();
+    let root = Arc::new(
+        RootOwner::create(
+            &root_dir,
+            &RootNamespaces {
+                ownership: dir.path().join("ownership"),
+                control: dir.path().join("control"),
+            },
+        )
+        .unwrap(),
+    );
+    let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+    let deployment = Uuid::new_v4();
+    let consumer_key = Uuid::new_v4();
+    let source = store
+        .commit_application(
+            deployment,
+            0,
+            serde_json::from_value(json!({
+                "instances": {
+                    "provider": {
+                        "key": Uuid::new_v4(),
+                        "package": { "source": "pinned", "package": provider_pkg.application_ref() },
+                        "usePackage": "host"
+                    },
+                    "consumer": {
+                        "key": consumer_key,
+                        "package": { "source": "pinned", "package": consumer_pkg.application_ref() },
+                        "usePackage": "host",
+                        "bindings": {
+                            "svc": [{ "kind": "instance", "path": ["provider"], "export": "svc" }]
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![provider_pkg, consumer_pkg],
+        )
+        .await
+        .unwrap();
+
+    let configuration = Selection::PublicHost {
+        endpoints: serde_json::from_value(json!({
+            "svc": {
+                "consumer": [consumer_key],
+                "import": "svc",
+                "grant": { "methods": ["ping"], "recovery": false }
+            }
+        }))
+        .unwrap(),
+        product_methods: BTreeSet::from(["svc".into()]),
+    };
+    store
+        .select_committed_application_launch(source, serde_json::to_value(&configuration).unwrap())
+        .await
+        .unwrap();
+
+    let host = Host::open_with_options(
+        store,
+        deployment,
+        native,
+        None,
+        configuration,
+        Options {
+            lifecycle_mode: LifecycleMode::Ephemeral,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    #[cfg(unix)]
+    let socket = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let socket_dir = dir.path().join("sock");
+        std::fs::create_dir(&socket_dir).unwrap();
+        std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        socket_dir.join("host.sock")
+    };
+    #[cfg(windows)]
+    let socket =
+        std::path::PathBuf::from(format!(r"\\.\pipe\maka-pub-test-{}", uuid::Uuid::new_v4()));
+    let listener = maka_host_runtime::ipc::LocalListener::bind(&socket).unwrap();
+    let serve_stop = tokio_util::sync::CancellationToken::new();
+    let serving = host.clone();
+    let stop_for_task = serve_stop.clone();
+    let serve_task = tokio::spawn(async move {
+        let _ = serving.serve_local(listener, stop_for_task).await;
+    });
+    let client = Client::connect(&socket, None).await.unwrap();
+
+    // Live publication refresh must stay Current instead of trying to widen grant to "secret".
+    assert!(matches!(
+        prepare_live_publication(&client).await.unwrap(),
+        LivePublication::Current
+    ));
+
+    // "ping" stays callable and "secret" stays rejected.
+    let mut ok_call = client
+        .call("svc", "ping".to_string(), json!({}), Default::default())
+        .await
+        .unwrap();
+    ok_call.start().await.unwrap();
+    let ok_reply = ok_call.receive().await.unwrap();
+    assert!(matches!(
+        ok_reply,
+        Reply::Finished { result: Ok(ref v), .. } if v == &json!({ "method": "ping" })
+    ));
+
+    let mut secret_call = client
+        .call("svc", "secret".to_string(), json!({}), Default::default())
+        .await
+        .unwrap();
+    let secret_err = secret_call
+        .start()
+        .await
+        .expect_err("secret must be rejected");
+    assert!(
+        secret_err.contains("not granted") || secret_err.contains("undeclared"),
+        "unexpected error: {secret_err}"
+    );
+
+    // Old launcher -> new Host: an older launcher sends Request::Publication without
+    // include_authorized_methods, sees full provider methods in catalogue, and calls Configure
+    // with {ping, secret} on the product_methods-owned endpoint. Host must omit
+    // authorized_methods for legacy Publication requests, clamp product_methods back to
+    // consumer-authorized {ping} without persisting "secret", and keep rejecting explicit grants.
+    let legacy_stream = maka_host_runtime::ipc::connect(&socket).await.unwrap();
+    let (legacy_read, mut legacy_write) = tokio::io::split(legacy_stream);
+    let legacy_opening = json!({
+        "version": maka_host_runtime::application::host::VERSION,
+        "epoch": host.epoch(),
+        "request": { "kind": "publication" }
+    });
+    maka_host_runtime::application::transport::wire::write(&mut legacy_write, &legacy_opening)
+        .await
+        .unwrap();
+    let mut legacy_reader =
+        maka_host_runtime::application::transport::wire::Reader::new(legacy_read);
+    let legacy_resp: serde_json::Value = legacy_reader.read().await.unwrap();
+    assert_eq!(legacy_resp["kind"], json!("publication"));
+    assert!(
+        !legacy_resp["value"]["Ok"]
+            .as_object()
+            .unwrap()
+            .contains_key("authorized_methods"),
+        "legacy Publication response must omit authorized_methods: {legacy_resp}"
+    );
+
+    let live_pub = client.publication().await.unwrap();
+    let mut old_launcher_desired = live_pub.configuration.clone();
+    {
+        let Selection::PublicHost { endpoints, .. } = &mut old_launcher_desired;
+        endpoints
+            .get_mut("svc")
+            .unwrap()
+            .grant
+            .methods
+            .insert("secret".into());
+    }
+    client
+        .configure(
+            live_pub.source.clone(),
+            live_pub.configuration.clone(),
+            old_launcher_desired,
+        )
+        .await
+        .expect("old launcher product_methods refresh must succeed without widening grant");
+
+    // "secret" must NEVER be written to persisted/live configuration and remains uncallable.
+    let after_pub = client.publication().await.unwrap();
+    let Selection::PublicHost { endpoints, .. } = &after_pub.configuration;
+    assert_eq!(
+        endpoints["svc"].grant.methods,
+        BTreeSet::from(["ping".to_string()])
+    );
+    let mut secret_after = client
+        .call("svc", "secret".to_string(), json!({}), Default::default())
+        .await
+        .unwrap();
+    assert!(
+        secret_after.start().await.is_err(),
+        "secret must remain rejected after legacy product_methods refresh"
+    );
+
+    // Explicit (non-product_methods) grant requesting "secret" MUST still be strictly rejected.
+    let mut explicit_widening = after_pub.configuration.clone();
+    {
+        let Selection::PublicHost {
+            endpoints,
+            product_methods,
+        } = &mut explicit_widening;
+        product_methods.clear();
+        endpoints
+            .get_mut("svc")
+            .unwrap()
+            .grant
+            .methods
+            .insert("secret".into());
+    }
+    assert!(
+        client
+            .configure(
+                after_pub.source.clone(),
+                after_pub.configuration.clone(),
+                explicit_widening,
+            )
+            .await
+            .is_err(),
+        "explicit grant outside consumer subset must be rejected"
+    );
+
+    // New launcher -> old Host wire compat: opt-in Publication request is accepted by v1 unit
+    // variant Request::Publication, and v1 Publication response (without authorized_methods)
+    // falls back cleanly to catalogue contract methods.
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    enum V1Request {
+        Publication,
+    }
+    let opt_in_json = serde_json::to_value(
+        maka_host_runtime::application::host::protocol::Request::Publication {
+            include_authorized_methods: true,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        serde_json::from_value::<V1Request>(opt_in_json).unwrap(),
+        V1Request::Publication
+    ));
+    let v1_pub: maka_host_runtime::application::host::Publication =
+        serde_json::from_value(legacy_resp["value"]["Ok"].clone()).unwrap();
+    assert!(v1_pub.authorized_methods.is_none());
+
+    drop(client);
+    serve_stop.cancel();
+    let _ = serve_task.await;
+    host.shutdown().await.unwrap();
+}

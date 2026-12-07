@@ -22,7 +22,7 @@ use super::Grant;
 use super::{Description, Endpoint};
 use crate::application::Result;
 use crate::application::{CapturedImport, Client};
-use maka_plugin_core::composition::InstanceId;
+use maka_plugin_core::{composition::InstanceId, contract::Interface};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,7 +54,10 @@ pub struct Endpoints {
 #[derive(Clone)]
 enum Entry {
     Ready(Endpoint),
-    Unavailable(Description),
+    Unavailable {
+        description: Description,
+        allowed_methods: Option<std::sync::Arc<BTreeSet<String>>>,
+    },
 }
 impl From<BTreeMap<String, Endpoint>> for Endpoints {
     fn from(endpoints: BTreeMap<String, Endpoint>) -> Self {
@@ -119,14 +122,18 @@ impl Endpoints {
                 provider,
                 export,
                 contract,
+                allowed_methods,
             } => {
-                super::policy::check_grant(&contract, &grant)?;
-                Entry::Unavailable(Description {
-                    provider,
-                    export,
-                    contract,
-                    registration_epoch: None,
-                })
+                super::policy::check_grant(&contract, allowed_methods.as_deref(), &grant)?;
+                Entry::Unavailable {
+                    description: Description {
+                        provider,
+                        export,
+                        contract,
+                        registration_epoch: None,
+                    },
+                    allowed_methods,
+                }
             }
         };
         if self.entries.insert(name, entry).is_some() {
@@ -143,8 +150,33 @@ impl Endpoints {
     pub(super) fn get(&self, name: &str) -> Option<&Endpoint> {
         match self.entries.get(name)? {
             Entry::Ready(endpoint) => Some(endpoint),
-            Entry::Unavailable(_) => None,
+            Entry::Unavailable { .. } => None,
         }
+    }
+    /// Methods authorized for this endpoint by the consumer's declared import surface.
+    pub(crate) fn authorized_methods(&self, name: &str) -> Result<BTreeSet<String>> {
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or("unknown Application endpoint")?;
+        let (contract, allowed) = match entry {
+            Entry::Ready(endpoint) => (
+                endpoint.binding.contract(),
+                endpoint.binding.allowed_methods(),
+            ),
+            Entry::Unavailable {
+                description,
+                allowed_methods,
+            } => (&description.contract, allowed_methods.as_deref()),
+        };
+        let Interface::Service { methods } = &contract.interface else {
+            return Err("Application endpoint requires a service".into());
+        };
+        Ok(methods
+            .keys()
+            .filter(|method| allowed.is_none_or(|subset| subset.contains(method.as_str())))
+            .cloned()
+            .collect())
     }
     pub fn epochs(&self) -> BTreeMap<String, Option<uuid::Uuid>> {
         self.entries
@@ -154,7 +186,7 @@ impl Endpoints {
                     name.clone(),
                     match entry {
                         Entry::Ready(endpoint) => Some(endpoint.binding.registration_epoch()),
-                        Entry::Unavailable(_) => None,
+                        Entry::Unavailable { .. } => None,
                     },
                 )
             })
@@ -173,7 +205,7 @@ impl Endpoints {
                             contract: endpoint.binding.contract().clone(),
                             registration_epoch: Some(endpoint.binding.registration_epoch()),
                         },
-                        Entry::Unavailable(description) => description.clone(),
+                        Entry::Unavailable { description, .. } => description.clone(),
                     },
                 )
             })

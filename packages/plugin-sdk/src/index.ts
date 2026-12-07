@@ -21,6 +21,12 @@
 export type * from './generated/runtime.js';
 export type { ServiceMethods } from './generated/methods.js';
 export { contracts } from './contracts.js';
+export {
+  pickContract,
+  type ContractMethodName,
+  type PickedContract,
+  type ServiceContract,
+} from './contract-subset.js';
 export { configurations } from './configurations.js';
 export type * from './workbench.js';
 export type * from './stage.js';

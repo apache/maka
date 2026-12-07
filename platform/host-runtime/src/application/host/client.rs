@@ -623,7 +623,12 @@ impl Client {
         }
         match self
             .target
-            .owner_control(self.connected.epoch, Request::Publication)
+            .owner_control(
+                self.connected.epoch,
+                Request::Publication {
+                    include_authorized_methods: true,
+                },
+            )
             .await?
         {
             Response::Publication(result) => result,

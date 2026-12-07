@@ -22,6 +22,7 @@
     "clean": "node ../../scripts/clean-paths.mjs dist tsconfig.tsbuildinfo",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.acceptance.json",
+    "test": "node --test tests/*.test.mjs",
     "schema:generate": "node scripts/generate.mjs generate",
     "schema:check": "node scripts/generate.mjs check"
   },

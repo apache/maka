@@ -68,7 +68,11 @@ export async function productTests(root = repository) {
     bundleDirPresent = false;
   }
   const pluginTests = globSync(
-    ['plugins/**/*.test.mjs', 'products/maka/workbench/tests/*.test.mjs'],
+    [
+      'packages/plugin-sdk/tests/*.test.mjs',
+      'plugins/**/*.test.mjs',
+      'products/maka/workbench/tests/*.test.mjs',
+    ],
     { cwd: root },
   )
     .map((path) => path.replaceAll('\\', '/'))
