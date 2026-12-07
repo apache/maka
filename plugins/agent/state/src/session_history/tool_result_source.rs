@@ -53,6 +53,7 @@ pub struct ToolResultReader {
     // Source slices and cursors share scope strings instead of reallocating them on clone.
     access: Arc<Access>,
     stop: CancellationToken,
+    preloaded: Option<Arc<std::collections::BTreeMap<ContentRef, Arc<[u8]>>>>,
 }
 pub enum ToolResultSource {
     Returned(ReturnedToolSource),
@@ -574,7 +575,17 @@ impl ToolResultReader {
                 run,
             }),
             stop: stop.clone(),
+            preloaded: None,
         }
+    }
+    pub fn with_preloaded(
+        mut self,
+        preloaded: Arc<std::collections::BTreeMap<ContentRef, Arc<[u8]>>>,
+    ) -> Self {
+        if !preloaded.is_empty() {
+            self.preloaded = Some(preloaded);
+        }
+        self
     }
     pub fn snapshot(snapshot: &Snapshot, run: RunId, stop: &CancellationToken) -> Self {
         Self {
@@ -583,6 +594,7 @@ impl ToolResultReader {
                 run,
             }),
             stop: stop.clone(),
+            preloaded: None,
         }
     }
     pub fn imported(snapshot: &Snapshot, message_ordinal: u64, stop: &CancellationToken) -> Self {
@@ -592,6 +604,7 @@ impl ToolResultReader {
                 message_ordinal,
             }),
             stop: stop.clone(),
+            preloaded: None,
         }
     }
     pub async fn source(&self, reference: &ContentRef) -> io::Result<JsonSource> {
@@ -599,6 +612,29 @@ impl ToolResultReader {
         // slice, including an empty source. Snapshot::chunk is closure-scoped.
         self.with_content(reference, |_| Ok(())).await?;
         Ok(self.scoped_source(reference))
+    }
+    async fn inline_or_source(
+        &self,
+        reference: &ContentRef,
+        inline_limit: u64,
+    ) -> io::Result<JsonSource> {
+        if let Some(bytes) = self.preloaded.as_ref().and_then(|map| map.get(reference)) {
+            return Ok(JsonSource::new(SourceBytes::Inline(
+                tokio_util::bytes::Bytes::from_owner(bytes.clone()),
+            )));
+        }
+        if reference.bytes <= inline_limit {
+            let cap = reference.bytes as usize;
+            let bytes = self
+                .with_content(reference, move |blob| {
+                    let mut buf = Vec::with_capacity(cap);
+                    std::io::Read::read_to_end(blob, &mut buf)?;
+                    Ok(buf)
+                })
+                .await?;
+            return Ok(JsonSource::new(SourceBytes::Inline(bytes.into())));
+        }
+        self.source(reference).await
     }
     async fn with_content<T: Send + 'static>(
         &self,
@@ -678,7 +714,12 @@ impl ToolResultReader {
             let start = entry.value_range.start + reply_range.start;
             let end = entry.value_range.start + reply_range.end;
             parts.push(children.bytes().slice(position..start)?);
-            parts.push(self.operation_source(reply, &budget).await?.0.into_bytes());
+            parts.push(
+                self.operation_source_with_inline(reply, &budget, 0)
+                    .await?
+                    .0
+                    .into_bytes(),
+            );
             position = end;
         }
         if parts.is_empty() {
@@ -728,6 +769,16 @@ impl ToolResultReader {
         reply: JsonSource,
         budget: &Arc<dyn SourceBudget>,
     ) -> io::Result<(JsonSource, Option<JsonSource>)> {
+        self.operation_source_with_inline(reply, budget, 8 * 1024)
+            .await
+    }
+
+    async fn operation_source_with_inline(
+        &self,
+        reply: JsonSource,
+        budget: &Arc<dyn SourceBudget>,
+        inline_limit: u64,
+    ) -> io::Result<(JsonSource, Option<JsonSource>)> {
         let Some(result) =
             json::field(&reply, &["receipt", "outcome", "result"], budget.clone()).await?
         else {
@@ -749,7 +800,7 @@ impl ToolResultReader {
             budget.clone(),
         )
         .await?;
-        let original = self.source(&reference).await?;
+        let original = self.inline_or_source(&reference, inline_limit).await?;
         let mut fields = json::ObjectCursor::open(original.clone(), budget.clone()).await?;
         let Some((kind, Some(0))) = fields.next_named(["kind"].into_iter()).await? else {
             return Err(invalid("original operation result has no kind"));
@@ -1030,6 +1081,11 @@ impl ToolResultReader {
         reference: &ContentRef,
         inline_limit: Option<usize>,
     ) -> io::Result<JsonSource> {
+        if let Some(bytes) = self.preloaded.as_ref().and_then(|map| map.get(reference)) {
+            return Ok(JsonSource::new(SourceBytes::Inline(
+                tokio_util::bytes::Bytes::from_owner(bytes.clone()),
+            )));
+        }
         if !inline_limit.is_some_and(|limit| reference.bytes <= limit as u64) {
             return self.source(reference).await;
         }
