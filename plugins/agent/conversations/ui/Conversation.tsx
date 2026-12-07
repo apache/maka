@@ -215,18 +215,11 @@ import { CompactionDivider } from '../../../../products/maka/workbench/app/Compa
 import {
   botTurnEnding,
   reportedWorker,
-  activeWorkers,
   botChatHidesRow,
   createBotTranscript,
 } from '../../../../products/maka/workbench/app/botTranscript';
-import { createBotWorkers } from '../../../../products/maka/workbench/app/botWorkers';
 import { createScopedCatalog } from '../../../../products/maka/workbench/app/scopedCatalog';
-import {
-  BotNote,
-  BotReply,
-  BotWaiting,
-  BotWorking,
-} from '../../../../products/maka/workbench/app/BotReply';
+import { BotNote, BotReply, BotWorking } from '../../../../products/maka/workbench/app/BotReply';
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
 import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
 import { sameValue } from '../../../shared/value';
@@ -775,13 +768,6 @@ export function Conversation(props: ConversationProps) {
   // In the Bot Session, Chat shows what the Bot told the user (SendUser); its own
   // replies and steps stay in Trajectory.
   const bot = createBotTranscript(host, sessionId, () => props.botSession?.());
-  // The Bot's own conversations come from the Host's catalog stream; the sidebar list
-  // holds only top-level ones. Not read for a replaced Bot, which has no live workers.
-  const botWorkers = createBotWorkers(
-    host,
-    () => sessionId,
-    () => bot.identity() === 'bot' && props.visible() && !formerBot(),
-  );
   // A Bot that was replaced is a Bot only as an archived record of what it told the user.
   // Restored, it is an ordinary conversation again: it holds no SendUser, so its own
   // replies must show in Chat.
@@ -1525,8 +1511,7 @@ export function Conversation(props: ConversationProps) {
       }
     | { kind: 'bot'; key: string; turnId: string; worker?: string }
     | { kind: 'botNote'; key: string; turnId: string }
-    | { kind: 'botWorking'; key: string }
-    | { kind: 'botWaiting'; key: string };
+    | { kind: 'botWorking'; key: string };
   const chatSections = new WeakMap<
     ProcessProjection,
     {
@@ -1827,13 +1812,6 @@ export function Conversation(props: ConversationProps) {
       speak();
       // The running Turn may not be projected yet (its message is still pending).
       working(undefined);
-      // A worker that is running, or waiting for the user's approval or answer, has not
-      // ended its run, so the Bot has nothing to say about it yet; Chat is where the user
-      // would look for it.
-      if (
-        activeWorkers(botWorkers.sessions(), sessionId, undefined, botWorkers.receipts()).length > 0
-      )
-        result.push({ kind: 'botWaiting', key: 'bot/waiting' });
     }
     return result;
   }
@@ -5821,18 +5799,6 @@ export function Conversation(props: ConversationProps) {
                 }}
               />
             );
-          if (initial.kind === 'botWaiting') {
-            // Progress changes only invalidate the status rows, even in a long Bot transcript.
-            const workers = computed(() =>
-              activeWorkers(
-                botWorkers.sessions(),
-                sessionId,
-                botWorkers.progress(),
-                botWorkers.receipts(),
-              ),
-            );
-            return <BotWaiting workers={workers} open={canOpenWorker() ? openWorker : undefined} />;
-          }
           if (initial.kind === 'botNote')
             return <BotNote text={() => tr('The Bot did not reply this time')} />;
           if (initial.kind === 'bot') {

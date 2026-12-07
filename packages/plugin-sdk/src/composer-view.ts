@@ -43,9 +43,12 @@ import type {
 import type { ServiceMethods } from './generated/methods.js';
 import type { UiSubscription } from './workbench.js';
 
+export type ComposerReferenceInsertResult = 'applied' | 'composing' | 'rejected';
+
 export interface ComposerFocusHandle {
   focus(): void;
   bindKey(key: string, action: () => void, options?: { fallback?: boolean }): () => void;
+  insertReference?(token: string): Promise<ComposerReferenceInsertResult>;
 }
 
 export interface ComposerCommand {
@@ -384,6 +387,24 @@ export interface ComposerViewInput<Element = unknown> {
   dropFiles?(drop: (event: { uris: string[] }) => void): void;
   /** Files dragged from another application are over the conversation. */
   fileDragging?(): boolean;
+  /** Optional product-owned content rendered directly above the composer tray. */
+  readonly aboveTray?: Element;
+  /** Registers a live measurement callback for the composer card so external drags can hit-test drops. */
+  measureComposerCard?(measure: (() => Promise<ComposerDropBounds | null>) | null): void;
+  /** External drag-and-drop highlight state for the composer card. */
+  dropHighlight?(): ComposerDropHighlight | null;
+}
+
+export interface ComposerDropBounds {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface ComposerDropHighlight {
+  readonly active: boolean;
+  readonly label?: string;
 }
 
 export type ComposerContextUsage = {

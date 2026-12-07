@@ -26,7 +26,6 @@ export {
   botChatHidesRow,
   botTurnEnding,
   reportedWorker,
-  activeWorkers,
 } from './botTranscriptCore';
 export type { ActiveWorker } from './botTranscriptCore';
 

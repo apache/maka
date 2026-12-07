@@ -27,6 +27,7 @@ import {
   fontSizes,
   fontWeights,
   lineWidth,
+  PILL,
   radius,
   raisedShadow,
   textTooltip,
@@ -52,6 +53,8 @@ import type { AgentExecution } from '../../../../packages/plugin-sdk/src/generat
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type {
   ComposerBackend,
+  ComposerDropBounds,
+  ComposerReferenceInsertResult,
   ComposerSession,
   ComposerShelfStatus,
   ComposerViewInput,
@@ -86,6 +89,7 @@ import {
 import { FileDropHint } from '../../../../products/maka/workbench/app/FileDropHint';
 import { DraftQuotes } from './DraftQuotes';
 import { ComposerCompletion, createComposerCompletion } from './ComposerCompletion';
+import { referenceEdit, validSelection } from './composerCompletionSyntax';
 import {
   dictationPreferences,
   supportsDictation,
@@ -117,6 +121,23 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     commands: props.commands,
     active: props.active,
   });
+  let composerCardRef: ViewRef | null = null;
+  const measureComposerCard = async (): Promise<ComposerDropBounds | null> => {
+    const box = await composerCardRef?.measure();
+    if (!box) return null;
+    return {
+      x: box.pagePosition.x,
+      y: box.pagePosition.y,
+      width: box.bounds.size.width,
+      height: box.bounds.size.height,
+    };
+  };
+  props.measureComposerCard?.(measureComposerCard);
+  cleanup(() => {
+    composerCardRef = null;
+    props.measureComposerCard?.(null);
+  });
+  const externalDrop = () => props.dropHighlight?.() ?? null;
   const dictation = signal<ReturnType<typeof attachDictation> | null>(null);
   const dictationError = createText();
   if (desktopAvailable && supportsDictation()) {
@@ -734,6 +755,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         </View>
       </If>
       {props.request}
+      <If when={!hero()}>{props.aboveTray}</If>
       <View style={{ flexShrink: 0, ...composerTrayStyle(24) }}>
         <If when={props.session() === null && shelfStatuses().length > 0}>
           <ComposerShelf inset={24}>
@@ -764,6 +786,9 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           }}
         </Each>
         <View
+          ref={(node) => {
+            composerCardRef = node;
+          }}
           onFocusIn={() => cardFocused.set(true)}
           onFocusOut={() => cardFocused.set(false)}
           accessibilityLabel={tr('Conversation composer')}
@@ -773,7 +798,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
               ? { backgroundColor: C.raised, borderWidth: lineWidth(), borderColor: C.line }
               : composerFieldStyle(editorFocused())),
             borderRadius: cardRadius(),
-            ...(fileDragging() ? { borderColor: C.accent } : {}),
+            ...(fileDragging() || externalDrop()?.active ? { borderColor: C.accent } : {}),
             ...(platform.idiom === 'terminal'
               ? {
                   paddingHorizontal: 16,
@@ -969,7 +994,47 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                       <SkillInput
                         ref={(node) => {
                           editor.set(node);
-                          props.attach(node);
+                          const target = owner ?? local;
+                          props.attach({
+                            focus: () => node.focus(),
+                            bindKey: (key, action, options) => node.bindKey(key, action, options),
+                            insertReference: async (
+                              token: string,
+                            ): Promise<ComposerReferenceInsertResult> => {
+                              if (
+                                !target ||
+                                (props.session() ?? pending()) !== target ||
+                                (owner && !owner.editable()) ||
+                                (local && local.sending())
+                              ) {
+                                return 'rejected';
+                              }
+                              if (node.composing() || completion.composing()) return 'composing';
+                              const text = target.draft();
+                              const currentSelection = selection();
+                              if (!validSelection(text, currentSelection)) return 'rejected';
+                              const edit = referenceEdit(text, currentSelection, null, token);
+                              completion.close();
+                              let applied: boolean;
+                              try {
+                                applied = await node.replaceRange({
+                                  ...edit,
+                                  expectedText: text,
+                                  expectedSelection: currentSelection,
+                                });
+                              } catch {
+                                return 'rejected';
+                              }
+                              if ((props.session() ?? pending()) !== target) return 'rejected';
+                              if (!applied) {
+                                return node.composing() || completion.composing()
+                                  ? 'composing'
+                                  : 'rejected';
+                              }
+                              node.focus();
+                              return 'applied';
+                            },
+                          });
                           node.bindKey('mod+u', toggleAttachments);
                           completion.attach(owner?.sessionId ?? null, node);
                           predictionEditor.set(owner ? { owner, node } : null);
@@ -1330,6 +1395,51 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           </ToolbarCompactProvider>
           <If when={fileDragging()}>
             <FileDropHint radius={cardRadius()} />
+          </If>
+          <If when={!fileDragging() && Boolean(externalDrop()?.active)}>
+            <View
+              style={[
+                {
+                  position: 'absolute',
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  bottom: 0,
+                  borderRadius: cardRadius(),
+                  backgroundColor: stateLayer('selected'),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  paddingHorizontal: 12,
+                },
+                { pointerEvents: 'none' },
+              ]}
+            >
+              <If when={Boolean(externalDrop()?.label)}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: radius(PILL),
+                    backgroundColor: C.floating,
+                    borderWidth: lineWidth(),
+                    borderColor: C.accent,
+                  }}
+                >
+                  <Icon name="reply" size={13} color={C.accentText} />
+                  <Text
+                    style={[
+                      { ...captionTextStyle, fontWeight: fontWeights.medium, color: C.accentText },
+                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                    ]}
+                  >
+                    {externalDrop()?.label}
+                  </Text>
+                </View>
+              </If>
+            </View>
           </If>
           <ComposerCompletion state={completion} />
         </View>
