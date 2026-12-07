@@ -245,7 +245,10 @@ function PluginGroup(props: {
                     muted={state().allDisabled || state().allParentDisabled}
                   />
                 }
-                description={pluginDescription(primary()) || row().baseName}
+                description={
+                  pluginDescription(primary()) ||
+                  (row().members.length > 1 ? row().baseName : primary().path.join(' / '))
+                }
                 tone={state().allDisabled ? 'muted' : undefined}
                 status={
                   state().allParentDisabled
@@ -304,14 +307,14 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
     return items;
   };
   const visibleSections = (): MemberFields[] => {
-    const current = owner.fields();
-    if (current?.path.length) {
-      return [{ instance: owner.selected()!, page: current }];
+    const detail = owner.detailFields();
+    if (!detail) return [];
+    if (detail.kind === 'nested') {
+      return [{ instance: detail.instance, page: detail.page }];
     }
-    const all = owner.memberFields();
-    if (all.length <= 1) return all;
-    const nonEmpty = all.filter((entry) => entry.page.fields.length > 0);
-    return nonEmpty.length > 0 ? nonEmpty : [all[0]];
+    if (detail.pages.length <= 1) return detail.pages;
+    const nonEmpty = detail.pages.filter((entry) => entry.page.fields.length > 0);
+    return nonEmpty.length > 0 ? nonEmpty : [detail.pages[0]];
   };
   return (
     <SettingsBody>

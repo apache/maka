@@ -124,6 +124,20 @@ export function groupManagedInstances(instances: readonly ManagedInstance[]): Pl
   });
 }
 
+export function allocateGroupBase(
+  preferredBase: string,
+  suffixes: readonly string[],
+  taken: ReadonlySet<string>,
+): string {
+  const effective = suffixes.length > 0 ? suffixes : [''];
+  let candidate = preferredBase;
+  let suffix = 2;
+  while (effective.some((part) => taken.has(`${candidate}${part}`))) {
+    candidate = `${preferredBase}-${String(suffix++)}`;
+  }
+  return candidate;
+}
+
 export function groupEnabledState(members: readonly ManagedInstance[]) {
   const allDisabled = members.every((member) => member.disabled);
   const allEnabled = members.every((member) => !member.disabled);

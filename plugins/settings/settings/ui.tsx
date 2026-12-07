@@ -151,7 +151,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     ? {
         inventory: restored?.plugins?.inventory ?? null,
         selected: null,
-        fields: null,
+        detailFields: null,
         editor: null,
         query: restored?.plugins?.query ?? '',
         interfaceQuery: restored?.plugins?.interfaceQuery ?? '',

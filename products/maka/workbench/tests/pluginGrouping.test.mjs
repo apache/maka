@@ -19,7 +19,12 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { entryLabel, groupEnabledState, groupManagedInstances } from '../app/pluginGrouping.ts';
+import {
+  allocateGroupBase,
+  entryLabel,
+  groupEnabledState,
+  groupManagedInstances,
+} from '../app/pluginGrouping.ts';
 
 function makeInstance(overrides) {
   return {
@@ -132,6 +137,34 @@ test('never merges nested composition children even with same package id', () =>
 
   const groups = groupManagedInstances([childA, childB]);
   assert.equal(groups.length, 2);
+});
+
+test('allocateGroupBase avoids partial suffix collision so new multi-entry installs stay grouped', () => {
+  const taken = new Set(['community-org--tool-ui']);
+  const base = allocateGroupBase('community-org--tool', ['', '-ui'], taken);
+  assert.equal(base, 'community-org--tool-2');
+
+  const existing = makeInstance({
+    path: ['community-org--tool-ui'],
+    packageId: 'community.tool-ui-only',
+    usePackage: 'ui',
+  });
+  const installedHost = makeInstance({
+    path: [base],
+    packageId: 'community.tool',
+    usePackage: 'host',
+  });
+  const installedUi = makeInstance({
+    path: [`${base}-ui`],
+    packageId: 'community.tool',
+    usePackage: 'ui',
+  });
+
+  const groups = groupManagedInstances([existing, installedHost, installedUi]);
+  assert.equal(groups.length, 2);
+  const toolGroup = groups.find((g) => g.primary.package.id === 'community.tool');
+  assert.equal(toolGroup.members.length, 2);
+  assert.equal(toolGroup.baseName, 'community-org--tool-2');
 });
 
 test('reports partial enabled state accurately', () => {
