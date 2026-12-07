@@ -239,6 +239,7 @@ pub(super) fn finish_capture(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PinCapture {
     Excluded,
     Queued,
@@ -619,10 +620,23 @@ impl Owner {
         if !unprepared.has_content() {
             return Err("agent_message_invalid".into());
         }
-        let mut preflight = None;
+        struct PreflightState {
+            basis: CapturedRun,
+            active_run: Option<maka_agent_facts::durable::RunId>,
+            handoff_interrupted: Option<maka_agent_facts::durable::RunId>,
+            active_delivery: ActiveDelivery,
+            pins: PinCapture,
+            session_revision: u64,
+            policy_epoch: (u64, u64),
+            catalog_revision: u64,
+            skill_tools: Vec<String>,
+            catalog_digest: Option<String>,
+            message: MessageInput,
+            required_tools: std::collections::BTreeSet<String>,
+        }
+        let mut preflight: Option<PreflightState> = None;
         if let Some(decisions_policy) = self.decisions_enabled_and_ready(parent).await {
-            let probe_admission = self.runs.session(&id).await;
-            if probe_admission.state().await.closing || self.stop.is_cancelled() {
+            if self.stop.is_cancelled() {
                 return Err("agent_closed".into());
             }
             let probe_latest = self.latest_session_run(&id).await?;
@@ -688,6 +702,18 @@ impl Owner {
             } else {
                 PinCapture::NewRun
             };
+            let probe_session_revision = self.mutable_session(&id).await?.revision;
+            let (probe_policy_snap, probe_memory_epoch) = self
+                .configuration
+                .runtime_policy_with_memory_epoch()
+                .await
+                .map_err(|_| "agent_preferences_unavailable")?;
+            let probe_catalog_revision = self
+                .configuration
+                .catalog()
+                .await
+                .map_err(|_| "agent_preferences_unavailable")?
+                .revision;
             let probe_basis = match self
                 .capture_current_run(
                     &id,
@@ -715,8 +741,11 @@ impl Owner {
                 }
                 Err(error) => return Err(error.into()),
             };
-            // Release global lifecycle read guard before optional Decisions API HTTP I/O.
-            drop(probe_admission);
+            let probe_steering =
+                probe_active.is_some() && matches!(probe_active_delivery, ActiveDelivery::Steer);
+            if !probe_steering {
+                self.check_pinned_model(&id, &probe_basis)?;
+            }
             if let Some(model) = &probe_basis.model {
                 let selected = self
                     .selected_tools(&id, &probe_basis, model.editing_tools)
@@ -725,6 +754,7 @@ impl Owner {
                     .as_ref()
                     .map(crate::tools::Declarations::names)
                     .unwrap_or_default();
+                let catalog_digest = selected.as_ref().map(|s| s.as_catalog().digest());
                 match self
                     .prepare_skills(
                         unprepared.clone(),
@@ -765,15 +795,20 @@ impl Owner {
                             parent,
                         )
                         .await;
-                        preflight = Some((
-                            probe_basis.language,
-                            probe_basis.workspace.path,
+                        preflight = Some(PreflightState {
+                            active_run: probe_active.as_ref().map(|v| v.run),
+                            handoff_interrupted: probe_handoff.as_ref().map(|h| h.interrupted()),
+                            active_delivery: probe_active_delivery,
+                            pins: probe_pins,
+                            session_revision: probe_session_revision,
+                            policy_epoch: (probe_policy_snap.revision, probe_memory_epoch),
+                            catalog_revision: probe_catalog_revision,
+                            basis: probe_basis,
                             skill_tools,
-                            Some((model.tool_mode, model.code_language)),
-                            probe_basis.tool_discovery,
-                            *message,
+                            catalog_digest,
+                            message: *message,
                             required_tools,
-                        ));
+                        });
                     }
                     skills::Input::Rejected { reason, skills } => {
                         return Ok(PreparedSend::Returned(SendResult::Rejected {
@@ -881,42 +916,94 @@ impl Owner {
         } else {
             PinCapture::NewRun
         };
-        let mut basis = match self
-            .capture_current_run(&id, backend, operation.fingerprint.clone(), pins, parent)
-            .await
-        {
-            Ok(basis) => basis,
-            Err(error @ (CaptureError::ModelUnavailable | CaptureError::WorkspaceUnavailable)) => {
-                return Ok(PreparedSend::Returned(SendResult::Rejected {
-                    session_id: id,
-                    reason: match error {
-                        CaptureError::WorkspaceUnavailable => SendRejection::WorkspaceUnavailable,
-                        _ => SendRejection::ModelUnavailable,
-                    },
-                    skills: None,
-                }));
-            }
-            Err(error) => return Err(error.into()),
+        let current_active_run = active.as_ref().map(|v| v.run);
+        let current_handoff_id = handoff.as_ref().map(|h| h.interrupted());
+        let reuse_probe_basis = if let Some(state) = preflight.as_ref() {
+            state.active_run == current_active_run
+                && state.handoff_interrupted == current_handoff_id
+                && std::mem::discriminant(&state.active_delivery)
+                    == std::mem::discriminant(&active_delivery)
+                && state.pins == pins
+                && self.mutable_session(&id).await.ok().map(|s| s.revision)
+                    == Some(state.session_revision)
+                && self
+                    .configuration
+                    .runtime_policy_with_memory_epoch()
+                    .await
+                    .ok()
+                    .map(|(snap, epoch)| (snap.revision, epoch))
+                    == Some(state.policy_epoch)
+                && self
+                    .configuration
+                    .catalog()
+                    .await
+                    .ok()
+                    .map(|cat| cat.revision)
+                    == Some(state.catalog_revision)
+                && state.basis.mcp_catalog.as_ref().is_some_and(|cat| {
+                    self.mcp_projects
+                        .current_activation(&state.basis.workspace, &id, cat)
+                        .is_ok_and(|cur| Arc::ptr_eq(&cur, cat))
+                })
+        } else {
+            false
         };
-        let current_skill_tools = self.skill_tool_names(
-            &id,
-            &basis,
-            basis.model.as_ref().and_then(|m| m.editing_tools),
-        )?;
-        let current_model_mode = basis
-            .model
-            .as_ref()
-            .map(|model| (model.tool_mode, model.code_language));
-        let preprepared = preflight.take().and_then(
-            |(lang, ws_path, tools, model_mode, tool_discovery, message, required_tools)| {
-                (lang == basis.language
-                    && ws_path == basis.workspace.path
-                    && tools == current_skill_tools
-                    && model_mode == current_model_mode
-                    && tool_discovery == basis.tool_discovery)
-                    .then_some((message, required_tools))
-            },
-        );
+        let (mut basis, current_skill_tools, preprepared) = if reuse_probe_basis {
+            let state = preflight.take().expect("validated preflight state");
+            (
+                state.basis,
+                state.skill_tools,
+                Some((state.message, state.required_tools)),
+            )
+        } else {
+            let basis = match self
+                .capture_current_run(&id, backend, operation.fingerprint.clone(), pins, parent)
+                .await
+            {
+                Ok(basis) => basis,
+                Err(
+                    error @ (CaptureError::ModelUnavailable | CaptureError::WorkspaceUnavailable),
+                ) => {
+                    return Ok(PreparedSend::Returned(SendResult::Rejected {
+                        session_id: id,
+                        reason: match error {
+                            CaptureError::WorkspaceUnavailable => {
+                                SendRejection::WorkspaceUnavailable
+                            }
+                            _ => SendRejection::ModelUnavailable,
+                        },
+                        skills: None,
+                    }));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let selected = self.selected_tools(
+                &id,
+                &basis,
+                basis.model.as_ref().and_then(|m| m.editing_tools),
+            )?;
+            let current_skill_tools = selected.names();
+            let current_catalog_digest = Some(selected.as_catalog().digest());
+            let current_model_mode = basis
+                .model
+                .as_ref()
+                .map(|model| (model.tool_mode, model.code_language));
+            let preprepared = preflight.take().and_then(|state| {
+                let probe_model_mode = state
+                    .basis
+                    .model
+                    .as_ref()
+                    .map(|model| (model.tool_mode, model.code_language));
+                (state.basis.language == basis.language
+                    && state.basis.workspace.path == basis.workspace.path
+                    && state.skill_tools == current_skill_tools
+                    && state.catalog_digest == current_catalog_digest
+                    && probe_model_mode == current_model_mode
+                    && state.basis.tool_discovery == basis.tool_discovery)
+                    .then_some((state.message, state.required_tools))
+            });
+            (basis, current_skill_tools, preprepared)
+        };
         if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
             basis.memory_admission = queued_eligibility;
             return self
