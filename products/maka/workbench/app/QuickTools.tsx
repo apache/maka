@@ -477,6 +477,7 @@ export function QuickToolsSettings(props: {
   const mark = (item: UiContributionRef) => (
     <PluginIcon
       packageId={item.instance.package.id}
+      icon={item.instance.presentation?.icon}
       toolId={item.id}
       entry={quick.handles().get(item.key)?.entries()[0]}
       muted={!quick.toolEnabled(item)}

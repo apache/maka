@@ -520,6 +520,8 @@ export type UiContribution =
   | {
       kind: 'tool_renderer';
       presentation: string;
+      title?: UiText | null;
+      icon?: string | null;
     }
   | {
       kind: 'settings';
@@ -5798,6 +5800,7 @@ export interface UiInstance {
 export interface PackagePresentation {
   displayName: string;
   description: string;
+  icon?: string | null;
   localizations?: {
     [k: string]: PackageDescription | undefined;
   };

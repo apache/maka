@@ -46,7 +46,6 @@ import { StorageSettings } from '../../../products/maka/workbench/app/StorageSet
 import { createStorageSettings } from '../../../products/maka/workbench/app/storageSettingsState';
 import { WebSearchSettings } from '../../../products/maka/workbench/app/WebSearchSettings';
 import { createWebSearchSettings } from '../../../products/maka/workbench/app/webSearchSettingsState';
-import { CommunityPlugins } from '../../../products/maka/workbench/app/CommunityPlugins';
 import { PluginSettings } from '../../../products/maka/workbench/app/PluginSettings';
 import { SkillSettings } from '../../../products/maka/workbench/app/SkillSettings';
 import { createExternalAgentSettings } from '../../../products/maka/workbench/app/externalAgentSettingsState';
@@ -120,13 +119,18 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const host = createHost(context.application);
   const operations = createSettingsOperations(host);
   const defaultRoute: SettingsRoute = { instance: context.instance, id: 'connections' };
+  const pluginsRoute: SettingsRoute = { instance: context.instance, id: 'plugins' };
   const isOwnExternalAgents = (candidate: SettingsRoute | null | undefined) =>
     candidate?.id === 'external-agents' && sameValue(candidate.instance, context.instance);
+  const isOwnMarketplace = (candidate: SettingsRoute | null | undefined) =>
+    candidate?.id === 'marketplace' && sameValue(candidate.instance, context.instance);
   const route = signal<SettingsRoute | null>(
     restored?.route
       ? isOwnExternalAgents(restored.route)
         ? defaultRoute
-        : restored.route
+        : isOwnMarketplace(restored.route)
+          ? pluginsRoute
+          : restored.route
       : defaultRoute,
   );
   const restoredConnections: ModelSettingsSnapshot | undefined =
@@ -143,6 +147,19 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           initialModel: null,
         }
       : restored?.connections;
+  const restoredPlugins: PluginSettingsSnapshot | undefined = isOwnMarketplace(restored?.route)
+    ? {
+        inventory: restored?.plugins?.inventory ?? null,
+        selected: null,
+        fields: null,
+        editor: null,
+        query: restored?.plugins?.query ?? '',
+        interfaceQuery: restored?.plugins?.interfaceQuery ?? '',
+        communityQuery: restored?.plugins?.communityQuery ?? '',
+        tab: 'marketplace',
+        communityCategory: restored?.plugins?.communityCategory ?? 'all',
+      }
+    : restored?.plugins;
   let closeSettings: (() => void) | null = null;
   const mounted = new Map<string, number>();
   const mountedOwners = new Map<PageOwner, number>();
@@ -171,10 +188,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const plugins = createPluginSettings(
     host,
     operations,
-    () => active('plugins')() || active('marketplace')(),
+    active('plugins'),
     runtime,
     context,
-    restored?.plugins,
+    restoredPlugins,
   );
   const externalAgents = createExternalAgentSettings(
     host,
@@ -253,7 +270,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     void next.then((ok) => {
       if (recoveredRefresh === next) recoveredRefresh = null;
       if (ok) plugins.reset();
-      else if (active('plugins')() || active('marketplace')()) {
+      else if (active('plugins')()) {
         const detail = externalAgents.failure();
         if (detail) operations.report(new Error(detail));
       }
@@ -799,24 +816,6 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             () => <RemoteAccessSettings owner={remoteAccess} />,
           ),
       },
-      marketplace: {
-        kind: 'settings',
-        search: () => settingsItems('marketplace'),
-        render: (props) =>
-          mountPage(
-            'marketplace',
-            plugins,
-            props,
-            {
-              title: () => tr('Plugin marketplace'),
-              nested: () => false,
-              navigation: () => 'marketplace',
-              back: () => true,
-              busy: operations.navigationBusy,
-            },
-            () => <CommunityPlugins owner={plugins} />,
-          ),
-      },
       plugins: {
         kind: 'settings',
         search: () => settingsItems('plugins'),
@@ -831,6 +830,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               navigation: plugins.navigation,
               back: plugins.back,
               returnToRoot: () => plugins.returnToRoot(),
+              revealTarget: (id) => {
+                if (id === 'marketplace' || id === 'search-plugins') {
+                  plugins.setTab('marketplace');
+                  return id === 'search-plugins' ? 'search-plugins' : null;
+                }
+                plugins.setTab('installed');
+                return id === 'installed' ? null : id;
+              },
               leave: plugins.leave,
               backLabel: () => tr('Back from plugins settings'),
               busy: () => operations.navigationBusy() || plugins.rootUi.busy(),

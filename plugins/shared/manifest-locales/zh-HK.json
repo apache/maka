@@ -34,9 +34,8 @@
   "pkg.maka.workbench.description": "透過 UI 貢獻組合 Maka 工作台佈局。",
   "title.Add connections, API keys and models": "新增連線、API 密鑰和模型",
   "title.Add to queue": "加入隊列",
-  "title.Installed plugins": "已安裝插件",
   "title.Network": "網絡",
-  "title.Plugin marketplace": "插件市集",
+  "title.Plugins": "插件",
   "title.Remote Access": "遙距存取",
   "title.Start a conversation in another folder": "在其他檔案夾中開始對話"
 }

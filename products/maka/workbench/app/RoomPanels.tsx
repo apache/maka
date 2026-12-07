@@ -1025,7 +1025,7 @@ export function RoomMembersModal(props: {
   };
 
   return (
-    <ModalDialog size="form" onCancel={props.onClose}>
+    <ModalDialog size="form" dismissOnBackdrop onCancel={props.onClose}>
       <DialogHeader title={tr('Room members')} />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
         <If when={activeMembers().length === 0}>

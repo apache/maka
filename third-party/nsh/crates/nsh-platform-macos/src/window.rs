@@ -2711,16 +2711,16 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &objc2_foundation::NSNotification) {
             let (key, id) = *self.ivars();
-            let Some(blur) = Surface::with_key(key).and_then(|surface| pending_blur(&surface, id))
-            else {
-                return;
-            };
+            let blur = Surface::with_key(key).and_then(|surface| pending_blur(&surface, id));
             // After AppKit picked the next key window.
             DispatchQueue::main().exec_async(move || {
-                if let Some(surface) = Surface::with_key(key) {
-                    resigned_key(&surface, blur);
+                crate::popup::resign_key_unfocused();
+                if let Some(blur) = blur {
+                    if let Some(surface) = Surface::with_key(key) {
+                        resigned_key(&surface, blur);
+                    }
+                    crate::app::sync_window_active(key);
                 }
-                crate::app::sync_window_active(key);
             });
         }
     }

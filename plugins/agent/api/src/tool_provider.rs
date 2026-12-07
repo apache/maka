@@ -45,6 +45,8 @@ pub struct ProvidedTool {
     pub input_schema: Value,
     #[serde(default = "default_true")]
     pub nestable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<String>,
 }
 
 fn default_true() -> bool {

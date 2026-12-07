@@ -187,18 +187,92 @@ mod tests {
 
     #[test]
     fn author_descriptions_round_trip_with_localized_copy() {
-        let manifest = json!({"schemaVersion":1,"id":"example.notes", "displayName":"Notes", "description":"Write and find your notes.", "localizations":{"zh-CN":{"displayName":"笔记","description":"记录和查找笔记。"}}, "application":{"host":{"implementation":{"kind":"native","implementation":"example.notes"},"configuration":{"type":"object"}}}});
-        let package = Package::new(BTreeMap::from([(
-            MANIFEST_FILE.into(),
-            serde_json::to_vec(&manifest).unwrap(),
-        )]))
+        let manifest = json!({
+            "schemaVersion": 1,
+            "id": "example.notes",
+            "displayName": "Notes",
+            "description": "Write and find your notes.",
+            "icon": "note",
+            "localizations": {"zh-CN": {"displayName": "笔记", "description": "记录和查找笔记。"}},
+            "application": {
+                "host": {"implementation": {"kind": "native", "implementation": "example.notes"}, "configuration": {"type": "object"}},
+                "ui": {
+                    "module": "ui.js",
+                    "configuration": {"type": "object"},
+                    "contributions": {
+                        "note-read": {
+                            "kind": "tool_renderer",
+                            "presentation": "example.notes@1/Read",
+                            "title": {"fallback": "Read note"},
+                            "icon": "note"
+                        }
+                    }
+                }
+            }
+        });
+        let package = Package::new(BTreeMap::from([
+            (MANIFEST_FILE.into(), serde_json::to_vec(&manifest).unwrap()),
+            ("ui.js".into(), b"export function activate(){}".to_vec()),
+        ]))
         .unwrap();
         let restored = Package::from_bundle(&package.to_bundle()).unwrap();
         let presentation = restored.manifest().presentation();
         assert_eq!(presentation.display_name.as_str(), "Notes");
+        assert_eq!(presentation.icon.as_deref(), Some("note"));
         assert_eq!(
             presentation.localizations["zh-CN"].description.as_str(),
             "记录和查找笔记。"
+        );
+
+        let mut bad_icon = manifest.clone();
+        bad_icon["icon"] = json!("bad icon!");
+        assert!(
+            Package::new(BTreeMap::from([
+                (MANIFEST_FILE.into(), serde_json::to_vec(&bad_icon).unwrap()),
+                ("ui.js".into(), b"export function activate(){}".to_vec()),
+            ]))
+            .is_err()
+        );
+
+        let mut bad_renderer_icon = manifest.clone();
+        bad_renderer_icon["application"]["ui"]["contributions"]["note-read"]["icon"] = json!(" ");
+        assert!(
+            Package::new(BTreeMap::from([
+                (
+                    MANIFEST_FILE.into(),
+                    serde_json::to_vec(&bad_renderer_icon).unwrap()
+                ),
+                ("ui.js".into(), b"export function activate(){}".to_vec()),
+            ]))
+            .is_err()
+        );
+
+        let mut bad_renderer_presentation = manifest.clone();
+        bad_renderer_presentation["application"]["ui"]["contributions"]["note-read"]["presentation"] =
+            json!("invalid presentation key");
+        assert!(
+            Package::new(BTreeMap::from([
+                (
+                    MANIFEST_FILE.into(),
+                    serde_json::to_vec(&bad_renderer_presentation).unwrap()
+                ),
+                ("ui.js".into(), b"export function activate(){}".to_vec()),
+            ]))
+            .is_err()
+        );
+
+        let mut empty_renderer_title = manifest;
+        empty_renderer_title["application"]["ui"]["contributions"]["note-read"]["title"] =
+            json!({"fallback": ""});
+        assert!(
+            Package::new(BTreeMap::from([
+                (
+                    MANIFEST_FILE.into(),
+                    serde_json::to_vec(&empty_renderer_title).unwrap()
+                ),
+                ("ui.js".into(), b"export function activate(){}".to_vec()),
+            ]))
+            .is_err()
         );
     }
 

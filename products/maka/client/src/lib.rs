@@ -170,6 +170,7 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
                     | "edit"
                     | "patch"
                     | "moveNote"
+                    | "moveFolder"
                     | "createFolder"
                     | "deleteFolder"
                     | "delete"

@@ -176,6 +176,7 @@ import {
   TrajectoryTurn,
   trajectoryLabel,
 } from '../../../../products/maka/workbench/app/TrajectoryLedger';
+import { viewRuntimeContext } from '../../../../products/maka/workbench/app/plugins/viewContext';
 import {
   projectTrajectory,
   trajectoryOverlaps,
@@ -279,6 +280,7 @@ import {
 import {
   groupWork,
   TurnPanel,
+  canonicalCallForTool,
   liveActivityTitle,
   TurnSummary,
 } from '../../../../products/maka/workbench/app/TurnPanel';
@@ -523,6 +525,7 @@ const historyFollowThreshold = 24;
 
 export function Conversation(props: ConversationProps) {
   const host = useHost();
+  const plugins = viewRuntimeContext();
   const focused = signal(false);
   const client = props.client;
   const sessionId = client.sessionId;
@@ -566,11 +569,6 @@ export function Conversation(props: ConversationProps) {
   const archived = signal(false);
   const run = signal<ConversationStatus>('loading');
   const runId = signal<RunId | null>(null);
-  effect(() => {
-    const stop = props.stopAction();
-    if (focused() && props.visible() && !hasOpenModalSurface() && runId() !== null)
-      return keymap.bind('escape', stop, { when: 'always' });
-  });
   const runBackend = signal<AgentRunBackend | null>(null);
   const toolProgressById = computed(
     () =>
@@ -1604,7 +1602,7 @@ export function Conversation(props: ConversationProps) {
               const row = currentRow(entry.rowId);
               return (
                 row !== undefined &&
-                (!query || trajectoryRecordMatches(row, query, trajectoryLabel(row))) &&
+                (!query || trajectoryRecordMatches(row, query, trajectoryLabel(row, plugins))) &&
                 (!range ||
                   (row.timestamp !== undefined && trajectoryOverlaps(range, row.timestamp)))
               );
@@ -4871,6 +4869,24 @@ export function Conversation(props: ConversationProps) {
   };
   const inspectorSideBySide = signal(false);
   const inspectorWidth = 284;
+  const floatingInspector = () => inspectorOpen() && !inspectorSideBySide();
+  effect(() => {
+    if (focused() && props.visible() && !hasOpenModalSurface() && floatingInspector()) {
+      return keymap.bind('escape', () => inspectorOpen.set(false), { when: 'always' });
+    }
+  });
+  effect(() => {
+    const stop = props.stopAction();
+    if (
+      focused() &&
+      props.visible() &&
+      !hasOpenModalSurface() &&
+      !floatingInspector() &&
+      runId() !== null
+    ) {
+      return keymap.bind('escape', stop, { when: 'always' });
+    }
+  });
   const ownHandle: ConversationHandle = {
     navigateAdjacentTurn,
     inspectorInset: () =>
@@ -5675,7 +5691,12 @@ export function Conversation(props: ConversationProps) {
                     if (open && groupLatestIsThought(open, currentRow))
                       return tr('Analyzing the request');
                   }
-                  return liveActivityTitle(live, tool);
+                  return liveActivityTitle(
+                    live,
+                    tool,
+                    tool ? canonicalCallForTool(tool, groups(), currentRow) : undefined,
+                    plugins,
+                  );
                 }}
                 waiting={() =>
                   initial.turnKey === runTurn() && activity().kind === 'waiting_for_user'
@@ -6688,6 +6709,20 @@ export function Conversation(props: ConversationProps) {
             );
           }}
         </Each>
+        <If
+          when={
+            inspectorOpen() &&
+            !inspectorSideBySide() &&
+            !ownHandle.empty() &&
+            platform.idiom !== 'terminal'
+          }
+        >
+          <View
+            accessibilityElementsHidden
+            onPress={() => inspectorOpen.set(false)}
+            style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}
+          />
+        </If>
         <If when={inspectorOpen() && !ownHandle.empty() && platform.idiom !== 'terminal'}>
           <View
             style={
