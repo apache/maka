@@ -192,6 +192,22 @@ const desktopApp = {
       'NSMicrophoneUsageDescription',
       'Maka uses the microphone to transcribe speech into your message draft.',
     ],
+    // macOS ATS treats `*.localhost` (e.g. local plugin sandboxes) outside
+    // `NSAllowsLocalNetworking`; allow web content and loopback subdomains
+    // without loosening native `URLSession` TLS on public hosts.
+    [
+      'NSAppTransportSecurity',
+      {
+        NSAllowsLocalNetworking: true,
+        NSAllowsArbitraryLoadsInWebContent: true,
+        NSExceptionDomains: {
+          localhost: {
+            NSIncludesSubdomains: true,
+            NSExceptionAllowsInsecureHTTPLoads: true,
+          },
+        },
+      },
+    ],
   ],
 };
 
@@ -446,6 +462,20 @@ function infoPlist({
       .replaceAll('<', '&lt;')
       .replaceAll('>', '&gt;')
       .replaceAll('"', '&quot;');
+  const plistValue = (value, indent) => {
+    if (typeof value === 'boolean') return `${indent}<${value}/>`;
+    if (typeof value === 'string') return `${indent}<string>${escape(value)}</string>`;
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return [
+        `${indent}<dict>`,
+        ...Object.entries(value).map(([k, v]) => plistEntry(k, v, `${indent}  `)),
+        `${indent}</dict>`,
+      ].join('\n');
+    }
+    throw new TypeError(`Unsupported Info.plist value: ${typeof value}`);
+  };
+  const plistEntry = (key, value, indent) =>
+    `${indent}<key>${escape(key)}</key>\n${plistValue(value, indent)}`;
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -470,11 +500,7 @@ function infoPlist({
     '  </array>',
     '  <key>NSHighResolutionCapable</key>',
     '  <true/>',
-    ...extra.map(([key, value]) =>
-      value === true
-        ? `  <key>${key}</key>\n  <true/>`
-        : `  <key>${key}</key>\n  <string>${escape(value)}</string>`,
-    ),
+    ...extra.map(([key, value]) => plistEntry(key, value, '  ')),
     '</dict>',
     '</plist>',
     '',
