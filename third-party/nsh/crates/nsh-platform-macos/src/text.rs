@@ -14,7 +14,8 @@ use nsh_core::{
     ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextPosition,
 };
 use nsh_platform_apple::core_text::{
-    background_key, decoration_key, ellipsis_key, flush_factor, italic, italic_face, reaches_past,
+    background_key, decoration_key, ellipsis_key, flush_factor, is_near_natural_line_height,
+    italic, italic_face, last_line_height_deficit, placed_line_ascent, reaches_past,
     run_visual_span, slant_fallbacks, strikethrough_key, stroke_decoration, truncated_line_growth,
     underline_key,
 };
@@ -337,6 +338,12 @@ pub struct Prepared {
     /// `writingDirection` (`AttributedText::writing_direction`): right to
     /// left, left to right, or from the content (`None`).
     writing_direction: Option<bool>,
+    /// Fixed paragraph `lineHeight` (`0.0`: none).
+    line_height: CGFloat,
+    /// Whether `line_height` is near a span font's natural rounded height,
+    /// where CoreText can leave a fallback-font last line shorter than
+    /// `line_height`.
+    may_undermeasure_last_line: bool,
     /// How far the root strut's baseline is below its line's top with a
     /// fixed `lineHeight` (`None`: no fixed line height).
     strut_up: Option<CGFloat>,
@@ -380,6 +387,7 @@ pub(crate) struct CoreTextLayout {
     align: TextAlign,
     rtl: bool,
     writing_direction: Option<bool>,
+    line_height: CGFloat,
     strut_up: Option<CGFloat>,
     strut_size: CGFloat,
     placeholders: Vec<(CFIndex, CGFloat)>,
@@ -401,6 +409,8 @@ impl std::ops::Deref for CoreTextLayout {
                 align: self.align,
                 rtl: self.rtl,
                 writing_direction: self.writing_direction,
+                line_height: self.line_height,
+                may_undermeasure_last_line: false,
                 strut_up: self.strut_up,
                 strut_size: self.strut_size,
                 attachments: self.placeholders.clone(),
@@ -1190,6 +1200,32 @@ fn prepare_options(
     let attributed: &CFAttributedString = &string;
     // SAFETY: a valid attributed string.
     let framesetter = unsafe { CTFramesetter::with_attributed_string(attributed) };
+    let lh = line_height(text);
+    let strut_style = text.paragraph_strut_or_first();
+    let (strut_up, may_undermeasure_last_line) = if lh > 0.0 {
+        let strut_font = engine.fonts.get(&strut_style);
+        // SAFETY: a valid font.
+        let (ascent, descent, leading) = unsafe {
+            (
+                strut_font.ascent(),
+                strut_font.descent(),
+                strut_font.leading(),
+            )
+        };
+        // CoreText reports fixed-height line ascents in whole
+        // points; quantize the strut the same way so a line of only
+        // smaller spans lands exactly on a root-font line's baseline.
+        let up = (ascent + (lh - (ascent + descent + leading)) / 2.0).round();
+        let near = !text.text.is_empty()
+            && (is_near_natural_line_height(&strut_font, lh)
+                || text
+                    .spans
+                    .iter()
+                    .any(|span| is_near_natural_line_height(&engine.fonts.get(&span.style), lh)));
+        (Some(up), near)
+    } else {
+        (None, false)
+    };
     Prepared {
         framesetter,
         typesetting: Default::default(),
@@ -1200,20 +1236,10 @@ fn prepare_options(
         align: text.align,
         rtl: text.rtl,
         writing_direction: text.writing_direction,
-        strut_size: text.paragraph_strut_or_first().font_size.0 as CGFloat,
-        strut_up: if line_height(text) > 0.0 {
-            let style = text.paragraph_strut_or_first();
-            let font = engine.fonts.get(&style);
-            // SAFETY: a valid font.
-            let (ascent, descent, leading) =
-                unsafe { (font.ascent(), font.descent(), font.leading()) };
-            // CoreText reports fixed-height line ascents in whole
-            // points; quantize the strut the same way so a line of only
-            // smaller spans lands exactly on a root-font line's baseline.
-            Some((ascent + (line_height(text) - (ascent + descent + leading)) / 2.0).round())
-        } else {
-            None
-        },
+        line_height: lh,
+        may_undermeasure_last_line,
+        strut_size: strut_style.font_size.0 as CGFloat,
+        strut_up,
         attachments: text
             .attachments
             .iter()
@@ -1272,7 +1298,30 @@ impl TextEngine for CoreTextEngine {
                 std::ptr::null_mut(),
             )
         };
-        let size = Size::new(Points(size.width as f32), Points(size.height as f32));
+        let deficit = if prepared.may_undermeasure_last_line && size.height > 0.0 {
+            let frame_width = if width.is_finite() && width > 0.0 && width <= 1.0e6 {
+                width
+            } else {
+                size.width.ceil() + 1.0
+            };
+            // SAFETY: `range` lies within `prepared.string` and `frame_width`
+            // is positive and finite.
+            unsafe {
+                last_line_height_deficit(
+                    &prepared.framesetter,
+                    range,
+                    frame_width,
+                    size.height,
+                    prepared.line_height,
+                )
+            }
+        } else {
+            0.0
+        };
+        let size = Size::new(
+            Points(size.width as f32),
+            Points((size.height + deficit) as f32),
+        );
         // The last line as the box this returns lays it out: truncated as
         // wide as the box.
         let (up, down) = last.map_or((0.0, 0.0), |last| {
@@ -1312,6 +1361,7 @@ impl TextEngine for CoreTextEngine {
             align: prepared.align,
             rtl: prepared.rtl,
             writing_direction: prepared.writing_direction,
+            line_height: prepared.line_height,
             strut_up: prepared.strut_up,
             strut_size: prepared.strut_size,
             placeholders: prepared.attachments.clone(),
@@ -1349,7 +1399,7 @@ impl TextEngine for CoreTextEngine {
                         .typographic_bounds(&mut ascent, &mut descent, &mut leading)
                 };
                 if let Some(strut) = l.strut_ascent {
-                    let total = ascent + descent + leading;
+                    let total = (ascent + descent + leading).max(layout.line_height);
                     ascent = strut;
                     descent = (total - leading - strut).max(0.0);
                 }
@@ -1610,6 +1660,7 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
     // move such a line down to the strut's baseline; a taller span or
     // attachment already reaches at least that far and is left as laid out.
     if let Some(strut_up) = prepared.strut_up {
+        let mut line_top = height;
         for line in &mut lines {
             let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
             // SAFETY: a valid line and out pointers.
@@ -1617,14 +1668,23 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
                 line.line
                     .typographic_bounds(&mut ascent, &mut descent, &mut leading)
             };
+            let placed_ascent = placed_line_ascent(
+                ascent,
+                descent,
+                leading,
+                line_top,
+                line.origin.y,
+                prepared.line_height,
+            );
             let truncated = line.hit_end > line.range.location + line.range.length;
-            if ascent < strut_up
+            if placed_ascent < strut_up
                 && !truncated
                 && !reaches_past_strut(&line.line, prepared.strut_size)
             {
-                line.origin.y -= strut_up - ascent;
+                line.origin.y -= strut_up - placed_ascent;
                 line.strut_ascent = Some(strut_up);
             }
+            line_top -= (ascent + descent + leading).max(prepared.line_height);
         }
     }
     let attachments = if prepared.attachments.is_empty() {
@@ -2196,7 +2256,7 @@ impl<'a> LineBox<'a> {
                 .typographic_bounds(&mut ascent, &mut descent, &mut leading)
         };
         if let Some(strut) = l.strut_ascent {
-            let total = ascent + descent + leading;
+            let total = (ascent + descent + leading).max(layout.line_height);
             ascent = strut;
             descent = (total - leading - strut).max(0.0);
         }
@@ -5078,6 +5138,237 @@ mod first_baseline {
         assert!(
             (small_only.0 - root_only.0).abs() < 0.01 && (small_only.1 - root_only.1).abs() < 0.01,
             "small only {small_only:?}, root only {root_only:?}"
+        );
+    }
+
+    /// Pure CJK text whose fixed `lineHeight` equals CoreText's natural
+    /// rounded height (such as `13pt / lineHeight 16` in captions) falls back
+    /// to PingFang with a smaller typographic ascent and descent than the
+    /// system UI font. CoreText skips expanding `CTLine` typographic bounds
+    /// while still placing the baseline at the natural offset from the line
+    /// top; the strut pass must not double-shift the baseline downward (which
+    /// clipped bottom strokes at `y = 0`) and `measure` must keep the full
+    /// fixed line height.
+    #[test]
+    fn cjk_at_natural_line_height_keeps_full_height_and_unclipped_descenders() {
+        let engine = CoreTextEngine::default();
+        let make = |content: &str, font_size: f32, line_height: f32| {
+            let mut text = AttributedText::default();
+            text.push(
+                content,
+                ResolvedTextStyle {
+                    font_size: Points(font_size),
+                    line_height: Points(line_height),
+                    ..Default::default()
+                },
+            );
+            text
+        };
+        let inspect = |text: &AttributedText, max_width: f32| {
+            let prepared = engine.prepare(text);
+            let measured = engine.measure(&prepared, Some(Points(max_width)));
+            let layout = engine.layout(&prepared, measured);
+            let core = layout.downcast::<CoreTextLayout>().expect("CoreTextLayout");
+            let baselines: Vec<CGFloat> = core
+                .lines
+                .iter()
+                .map(|line| core.height - line.origin.y)
+                .collect();
+            let ink_bottoms: Vec<CGFloat> = core
+                .lines
+                .iter()
+                .map(|line| {
+                    // SAFETY: `line.line` is a valid CTLine.
+                    let glyph_bounds = unsafe {
+                        line.line
+                            .bounds_with_options(CTLineBoundsOptions::UseGlyphPathBounds)
+                    };
+                    line.origin.y + glyph_bounds.origin.y
+                })
+                .collect();
+            let lines = engine.lines(&layout);
+            (measured.height.0, baselines, ink_bottoms, lines)
+        };
+
+        // 13pt / lineHeight 16: pure CJK captions vs mixed ASCII+CJK vs ASCII.
+        let (mix_h, mix_b, mix_ink, _) = inspect(&make("2 个模型", 13.0, 16.0), 300.0);
+        let (asc_h, asc_b, asc_ink, _) = inspect(&make("Hello gjpqy", 13.0, 16.0), 300.0);
+        assert!((mix_h - 16.0).abs() < 0.01, "mixed height {mix_h}");
+        assert!((asc_h - 16.0).abs() < 0.01, "ascii height {asc_h}");
+        assert!(mix_ink[0] > 0.0, "mixed ink bottom {:?}", mix_ink);
+        assert!(asc_ink[0] > 0.0, "ascii ink bottom {:?}", asc_ink);
+
+        for sample in ["用于新对话。", "暂时无法读取额度"] {
+            let (h, b, ink, lines) = inspect(&make(sample, 13.0, 16.0), 300.0);
+            assert!(
+                (h - 16.0).abs() < 0.01,
+                "{sample}: expected height 16.0, got {h}"
+            );
+            assert!(
+                (b[0] - mix_b[0]).abs() < 0.01 && (b[0] - asc_b[0]).abs() < 0.01,
+                "{sample}: baseline {:?} should match mixed {:?} and ascii {:?}",
+                b,
+                mix_b,
+                asc_b
+            );
+            assert!(
+                ink[0] > 0.5,
+                "{sample}: glyph ink bottom must stay safely above y = 0, got {:?}",
+                ink
+            );
+            assert!(
+                lines[0].descender.0 > 0.0,
+                "{sample}: line descender should stay positive, got {:?}",
+                lines[0].descender
+            );
+        }
+
+        // Other font sizes where integer lineHeight matches CoreText's natural
+        // rounded height.
+        for (fs, lh) in [
+            (10.0, 12.0),
+            (11.0, 13.0),
+            (12.0, 15.0),
+            (14.0, 17.0),
+            (15.0, 18.0),
+            (22.0, 26.0),
+            (28.0, 33.0),
+        ] {
+            let (h, b, ink, _) = inspect(&make("用于新对话。", fs, lh), 400.0);
+            let (_, asc_b, _, _) = inspect(&make("Hello gjpqy", fs, lh), 400.0);
+            assert!(
+                h >= lh - 0.01,
+                "{fs}/{lh}: measured height {h} shorter than lineHeight"
+            );
+            assert!(
+                (b[0] - asc_b[0]).abs() < 0.01,
+                "{fs}/{lh}: CJK baseline {:?} vs ASCII {:?}",
+                b,
+                asc_b
+            );
+            assert!(
+                ink[0] > 0.5,
+                "{fs}/{lh}: CJK ink bottom {:?} must stay above y = 0",
+                ink
+            );
+        }
+
+        // Multi-line wrapped pure CJK at 13 / 16: every line gets 16pt and
+        // the last line is unclipped.
+        let (wrap_h, wrap_b, wrap_ink, _) = inspect(
+            &make(
+                "用于新对话的默认模型设置说明文字内容非常长会自动换行显示多行",
+                13.0,
+                16.0,
+            ),
+            120.0,
+        );
+        assert!(
+            wrap_b.len() >= 3,
+            "expected >=3 wrapped lines, got {:?}",
+            wrap_b
+        );
+        assert!(
+            (wrap_h - wrap_b.len() as f32 * 16.0).abs() < 0.01,
+            "wrapped height {wrap_h} vs {} * 16",
+            wrap_b.len()
+        );
+        for pair in wrap_b.windows(2) {
+            assert!(
+                ((pair[1] - pair[0]) - 16.0).abs() < 0.01,
+                "wrapped line step {:?} expected 16.0",
+                wrap_b
+            );
+        }
+        for (idx, &bot) in wrap_ink.iter().enumerate() {
+            assert!(bot > 0.5, "wrapped line {idx} ink bottom {bot} clipped");
+        }
+
+        // Explicit newline from mixed line into pure CJK last line.
+        let (nl_h, nl_b, nl_ink, _) = inspect(
+            &make(
+                "2 个模型
+用于新对话。",
+                13.0,
+                16.0,
+            ),
+            300.0,
+        );
+        assert!((nl_h - 32.0).abs() < 0.01, "2-line height {nl_h}");
+        assert!(
+            ((nl_b[1] - nl_b[0]) - 16.0).abs() < 0.01,
+            "2-line step {:?}",
+            nl_b
+        );
+        assert!(nl_ink[1] > 0.5, "2-line last ink bottom {:?}", nl_ink);
+
+        // No explicit lineHeight: pure CJK must still stay unclipped.
+        let (_, _, no_lh_ink, _) = inspect(&make("用于新对话。", 13.0, 0.0), 300.0);
+        assert!(
+            no_lh_ink[0] > 0.0,
+            "no lineHeight ink bottom {:?}",
+            no_lh_ink
+        );
+
+        // Smaller CJK span inside a 13 / 16 root strut still aligns to the
+        // root strut baseline without clipping.
+        let root_13_16 = ResolvedTextStyle {
+            font_size: Points(13.0),
+            line_height: Points(16.0),
+            ..Default::default()
+        };
+        let small_10 = ResolvedTextStyle {
+            font_size: Points(10.0),
+            line_height: Points(16.0),
+            ..Default::default()
+        };
+        let mut small_text = AttributedText {
+            paragraph_strut: Some(root_13_16),
+            ..Default::default()
+        };
+        small_text.push("用于新对话。", small_10);
+        let (small_h, small_b, small_ink, _) = inspect(&small_text, 300.0);
+        assert!((small_h - 16.0).abs() < 0.01, "small span height {small_h}");
+        assert!(
+            (small_b[0] - mix_b[0]).abs() < 0.01,
+            "small span baseline {:?} should align to root {:?}",
+            small_b,
+            mix_b
+        );
+        assert!(small_ink[0] > 0.5, "small span ink bottom {:?}", small_ink);
+
+        // 13pt CJK span inside a 16pt / 16 root strut (span hits 13/16
+        // natural height while root strut baseline is deeper): aligns to the
+        // root strut and keeps positive ink bottom and descender.
+        let root_16_16 = ResolvedTextStyle {
+            font_size: Points(16.0),
+            line_height: Points(16.0),
+            ..Default::default()
+        };
+        let mut root_16_ref = AttributedText {
+            paragraph_strut: Some(root_16_16),
+            ..Default::default()
+        };
+        root_16_ref.push("Hello", root_16_16);
+        let (_, root_16_b, _, _) = inspect(&root_16_ref, 300.0);
+        let mut span_13_in_16 = AttributedText {
+            paragraph_strut: Some(root_16_16),
+            ..Default::default()
+        };
+        span_13_in_16.push("用于新对话。", root_13_16);
+        let (h16, b16, ink16, lines16) = inspect(&span_13_in_16, 300.0);
+        assert!((h16 - 16.0).abs() < 0.01, "13-in-16/16 height {h16}");
+        assert!(
+            (b16[0] - root_16_b[0]).abs() < 0.01,
+            "13-in-16/16 baseline {:?} vs root {:?}",
+            b16,
+            root_16_b
+        );
+        assert!(ink16[0] > 0.0, "13-in-16/16 ink bottom {:?}", ink16);
+        assert!(
+            lines16[0].descender.0 > 0.0,
+            "13-in-16/16 descender {:?}",
+            lines16[0].descender
         );
     }
 }

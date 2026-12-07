@@ -573,6 +573,91 @@ unsafe fn line_slot(source: &CFAttributedString, line: &CTLine) -> (CGFloat, CGF
     }
 }
 
+/// Whether `line_height` is an integer near `font`'s natural height
+/// (`ascent + descent + leading`). When `MinimumLineHeight` and
+/// `MaximumLineHeight` equal a font's natural rounded line height, CoreText
+/// skips expanding `CTLine` typographic bounds to `line_height`, which can
+/// leave a fallback-font last line (such as pure CJK falling back from the
+/// system UI font to PingFang) 1–2 pt shorter than `line_height`.
+pub fn is_near_natural_line_height(font: &CTFont, line_height: CGFloat) -> bool {
+    if line_height <= 0.0 || (line_height - line_height.round()).abs() > 1e-4 {
+        return false;
+    }
+    // SAFETY: `font` is a valid CoreText font reference.
+    let natural = unsafe { font.ascent() + font.descent() + font.leading() };
+    (line_height - natural).abs() <= 1.5
+}
+
+/// Distance from a line's top to CoreText's placed baseline under a fixed
+/// `line_height`. When CoreText expands the line's typographic bounds to at
+/// least `line_height`, `ascent.ceil()` is the quantized top-to-baseline
+/// distance; when CoreText takes its natural-line-height fast path and leaves
+/// raw (or fallback-font) metrics unexpanded, `line_top - origin_y` reflects
+/// where CoreText actually placed the baseline so the strut pass does not
+/// double-shift the line downward.
+pub fn placed_line_ascent(
+    ascent: CGFloat,
+    descent: CGFloat,
+    leading: CGFloat,
+    line_top: CGFloat,
+    origin_y: CGFloat,
+    line_height: CGFloat,
+) -> CGFloat {
+    if ascent + descent + leading >= line_height - 0.01 {
+        ascent.ceil()
+    } else {
+        (line_top - origin_y).max(ascent.ceil())
+    }
+}
+
+/// Height CoreText omitted from the last line of `range` when a fixed
+/// `line_height` hit its natural-line-height fast path and the last line
+/// fell back to a font with a smaller descent than the base font.
+///
+/// # Safety
+///
+/// `framesetter` must be valid and `range` must lie within its string.
+pub unsafe fn last_line_height_deficit(
+    framesetter: &CTFramesetter,
+    range: CFRange,
+    width: CGFloat,
+    height: CGFloat,
+    line_height: CGFloat,
+) -> CGFloat {
+    if line_height <= 0.0 || height <= 0.0 || width <= 0.0 {
+        return 0.0;
+    }
+    if height < line_height {
+        return line_height - height;
+    }
+    let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height));
+    // SAFETY: caller guarantees `framesetter` and `range` are valid; `rect`
+    // has positive finite dimensions.
+    unsafe {
+        let path = CGPath::with_rect(rect, std::ptr::null());
+        let frame = framesetter.frame(range, &path, None);
+        let lines = frame.lines();
+        let count = lines.count();
+        if count == 0 {
+            return 0.0;
+        }
+        let last = &*lines.value_at_index(count - 1).cast::<CTLine>();
+        let (mut last_a, mut last_d, mut last_l) = (0.0, 0.0, 0.0);
+        last.typographic_bounds(&mut last_a, &mut last_d, &mut last_l);
+        if last_a + last_d + last_l >= line_height - 0.01 {
+            return 0.0;
+        }
+        let mut line_top = height;
+        for i in 0..count - 1 {
+            let line = &*lines.value_at_index(i).cast::<CTLine>();
+            let (mut a, mut d, mut l) = (0.0, 0.0, 0.0);
+            line.typographic_bounds(&mut a, &mut d, &mut l);
+            line_top -= (a + d + l).max(line_height);
+        }
+        (line_height - line_top).max(0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{ffi::c_void, ptr::NonNull};
@@ -956,5 +1041,155 @@ mod tests {
         let set = unsafe { string.attribute(0, Some(kCTFontAttributeName), &mut effective) };
         assert!(set.is_some_and(|f| std::ptr::eq((&*f as *const CFType).cast::<CTFont>(), &*font)));
         assert_eq!((effective.location, effective.length), (0, range.length));
+    }
+
+    #[test]
+    fn placed_line_ascent_distinguishes_expanded_and_natural_fast_path_lines() {
+        // Expanded fixed-height line (small 12.6pt span inside 22.75pt line
+        // height): CoreText reports quantized ascent 16.0, total 22.75.
+        assert_eq!(placed_line_ascent(16.0, 6.75, 0.0, 23.0, 7.0, 22.75), 16.0);
+        // Natural-height fast path (pure CJK 13pt / 16pt): CoreText leaves
+        // typographic bounds at PingFang's raw 11.18 + 1.82 = 13.0 while
+        // placing the baseline 13.0pt below the line top (line_top 15 - oy 2).
+        assert_eq!(placed_line_ascent(11.18, 1.82, 0.0, 15.0, 2.0, 16.0), 13.0);
+        // Unexpanded taller font (e.g. PingFang 13.78 + 4.42 = 18.20 in 18pt):
+        // quantized ascent above baseline is ceil(13.78) = 14.0.
+        assert_eq!(placed_line_ascent(13.78, 4.42, 0.0, 19.0, 5.0, 18.0), 14.0);
+    }
+
+    #[test]
+    fn near_natural_line_height_and_last_line_deficit_detect_cjk_shortfall() {
+        use objc2_core_text::{
+            CTFontUIFontType, CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier,
+            kCTParagraphStyleAttributeName,
+        };
+
+        // SAFETY: valid system UI font request.
+        let sys13 = unsafe {
+            CTFont::new_ui_font_for_language(CTFontUIFontType::System, 13.0, None)
+                .expect("system 13pt font")
+        };
+        assert!(is_near_natural_line_height(&sys13, 16.0));
+        assert!(!is_near_natural_line_height(&sys13, 20.0));
+        assert!(!is_near_natural_line_height(&sys13, 16.5));
+        assert!(!is_near_natural_line_height(&sys13, 0.0));
+
+        let make_framesetter = |content: &str, lh: CGFloat| {
+            let attr =
+                CFMutableAttributedString::new(None, 0).expect("CFMutableAttributedString::new");
+            let whole = CFRange {
+                location: 0,
+                length: 0,
+            };
+            let s = Some(&*attr);
+            let text = CFString::from_str(content);
+            // SAFETY: valid mutable attributed string and whole range.
+            unsafe { CFMutableAttributedString::replace_string(s, whole, Some(&text)) };
+            let range = CFRange {
+                location: 0,
+                length: content.encode_utf16().count() as CFIndex,
+            };
+            let mut min_lh = lh;
+            let mut max_lh = lh;
+            let settings = [
+                CTParagraphStyleSetting {
+                    spec: CTParagraphStyleSpecifier::MinimumLineHeight,
+                    valueSize: std::mem::size_of::<CGFloat>(),
+                    value: NonNull::from(&mut min_lh).cast(),
+                },
+                CTParagraphStyleSetting {
+                    spec: CTParagraphStyleSpecifier::MaximumLineHeight,
+                    valueSize: std::mem::size_of::<CGFloat>(),
+                    value: NonNull::from(&mut max_lh).cast(),
+                },
+            ];
+            // SAFETY: settings point at live CGFloat values of declared size.
+            let ps = unsafe { CTParagraphStyle::new(settings.as_ptr(), settings.len()) };
+            // SAFETY: valid range and CoreText attributes.
+            unsafe {
+                CFMutableAttributedString::set_attribute(
+                    s,
+                    range,
+                    Some(kCTFontAttributeName),
+                    Some(sys13.as_ref()),
+                );
+                CFMutableAttributedString::set_attribute(
+                    s,
+                    range,
+                    Some(kCTParagraphStyleAttributeName),
+                    Some(ps.as_ref()),
+                );
+                CTFramesetter::with_attributed_string(&attr)
+            }
+        };
+
+        let whole = CFRange {
+            location: 0,
+            length: 0,
+        };
+        // Single-line pure CJK 13 / 16: CoreText suggests 15pt -> 1pt deficit.
+        let fs_cjk = make_framesetter("用于新对话。", 16.0);
+        // SAFETY: valid framesetter and whole-string range.
+        let sug_cjk = unsafe {
+            fs_cjk.suggest_frame_size_with_constraints(
+                whole,
+                None,
+                CGSize::new(300.0, CGFloat::MAX),
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: valid framesetter, range, and positive finite dimensions.
+        let deficit_cjk =
+            unsafe { last_line_height_deficit(&fs_cjk, whole, 300.0, sug_cjk.height, 16.0) };
+        assert!(
+            ((sug_cjk.height + deficit_cjk) - 16.0).abs() < 0.01,
+            "sug {} + deficit {}",
+            sug_cjk.height,
+            deficit_cjk
+        );
+
+        // Two-line mixed + pure CJK 13 / 16: CoreText suggests 31pt -> 1pt deficit.
+        let fs_two = make_framesetter(
+            "2 个模型
+暂时无法读取额度",
+            16.0,
+        );
+        // SAFETY: valid framesetter and whole-string range.
+        let sug_two = unsafe {
+            fs_two.suggest_frame_size_with_constraints(
+                whole,
+                None,
+                CGSize::new(300.0, CGFloat::MAX),
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: valid framesetter, range, and positive finite dimensions.
+        let deficit_two =
+            unsafe { last_line_height_deficit(&fs_two, whole, 300.0, sug_two.height, 16.0) };
+        assert!(
+            ((sug_two.height + deficit_two) - 32.0).abs() < 0.01,
+            "sug {} + deficit {}",
+            sug_two.height,
+            deficit_two
+        );
+
+        // Mixed 13 / 16 already suggests 16pt -> 0pt deficit.
+        let fs_mix = make_framesetter("2 个模型", 16.0);
+        // SAFETY: valid framesetter and whole-string range.
+        let sug_mix = unsafe {
+            fs_mix.suggest_frame_size_with_constraints(
+                whole,
+                None,
+                CGSize::new(300.0, CGFloat::MAX),
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: valid framesetter, range, and positive finite dimensions.
+        let deficit_mix =
+            unsafe { last_line_height_deficit(&fs_mix, whole, 300.0, sug_mix.height, 16.0) };
+        assert!(
+            deficit_mix.abs() < 0.01,
+            "expected 0 deficit, got {deficit_mix}"
+        );
     }
 }
