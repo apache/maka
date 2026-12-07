@@ -69,6 +69,7 @@ const CONTROL_METHODS: &[&str] = &[
     "compact",
     "continueRun",
     "setCompactionPrompt",
+    "setSystemPrompt",
     "markRead",
     "markBotRead",
     "roomManage",
@@ -243,7 +244,12 @@ fn control_correlation(method: &str, input: &Value, owner: &ServiceOwner) -> Res
     }
     if matches!(
         method,
-        "metadata" | "setCompactionPrompt" | "changeSession" | "changeSessionWorkspace" | "fork"
+        "metadata"
+            | "setCompactionPrompt"
+            | "setSystemPrompt"
+            | "changeSession"
+            | "changeSessionWorkspace"
+            | "fork"
     ) {
         let revision = input
             .get("expectedRevision")

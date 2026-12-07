@@ -3562,6 +3562,7 @@ export type AgentRejection =
   | 'permission_change_requires_user'
   | 'title_invalid'
   | 'labels_invalid'
+  | 'system_prompt_too_long'
   | 'tools_unavailable'
   | 'busy'
   | 'workspace_unavailable'
@@ -8113,6 +8114,7 @@ export interface AgentSession {
   branch: AgentSessionBranch | null;
   backend?: AgentBackendPreference | null;
   tools?: string[] | null;
+  hasSystemPrompt?: boolean;
   dataSource: AgentDataSource;
   permissions: AgentWorkspacePermissions;
   boundaryRevision: number;

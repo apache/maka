@@ -21,6 +21,22 @@ use crate::contract::{Workspace, WorkspaceAccess, WorkspacePermissions};
 use maka_sandbox::workspace::{BindingRef, BindingStamp};
 use serde::{Deserialize, Serialize};
 
+pub const MAX_SESSION_SYSTEM_PROMPT_CHARS: usize = 32_000;
+
+pub fn normalize_system_prompt(raw: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_SESSION_SYSTEM_PROMPT_CHARS {
+        return Err("agent_system_prompt_too_long");
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StoredSessionConfiguration {
@@ -38,6 +54,8 @@ pub struct StoredSessionConfiguration {
     pub tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     pub title: String,
     pub title_is_manual: bool,
     #[serde(default)]
@@ -73,6 +91,8 @@ pub struct ResolvedConfiguration {
     pub tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     pub title: String,
     pub title_is_manual: bool,
     #[serde(default)]
@@ -104,6 +124,7 @@ impl StoredSessionConfiguration {
             collaboration_mode: self.collaboration_mode,
             tools: self.tools,
             compaction_prompt: self.compaction_prompt,
+            system_prompt: self.system_prompt,
             title: self.title,
             title_is_manual: self.title_is_manual,
             pinned: self.pinned,
@@ -123,5 +144,81 @@ impl ResolvedConfiguration {
             boundary_revision: self.boundary_revision,
             binding: self.binding,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_stored_json(extra: serde_json::Value) -> serde_json::Value {
+        let mut base = serde_json::json!({
+            "title": "Test",
+            "titleIsManual": true,
+            "labels": [],
+            "workspace": { "id": "00000000-0000-4000-8000-000000000001", "permissionEpochAtAttach": 1, "metadataEpochAtAttach": 1 },
+            "permissions": { "access": "workspace_write", "requestPermissions": false },
+            "boundary_revision": 0
+        });
+        if let (Some(target), Some(add)) = (base.as_object_mut(), extra.as_object()) {
+            for (k, v) in add {
+                target.insert(k.clone(), v.clone());
+            }
+        }
+        base
+    }
+
+    #[test]
+    fn legacy_stored_configuration_without_system_prompt_deserializes() {
+        let legacy = sample_stored_json(serde_json::json!({}));
+        let decoded: StoredSessionConfiguration =
+            serde_json::from_value(legacy).expect("legacy configuration must deserialize");
+        assert_eq!(decoded.system_prompt, None);
+        let reencoded = serde_json::to_value(&decoded).expect("serialize");
+        assert!(
+            reencoded.get("systemPrompt").is_none(),
+            "None system_prompt must be omitted from JSON"
+        );
+    }
+
+    #[test]
+    fn stored_configuration_round_trips_system_prompt() {
+        let json = sample_stored_json(serde_json::json!({
+            "systemPrompt": "Always respond concisely in bullet points."
+        }));
+        let decoded: StoredSessionConfiguration =
+            serde_json::from_value(json).expect("deserialize");
+        assert_eq!(
+            decoded.system_prompt.as_deref(),
+            Some("Always respond concisely in bullet points.")
+        );
+        let reencoded = serde_json::to_value(&decoded).expect("serialize");
+        assert_eq!(
+            reencoded.get("systemPrompt").and_then(|v| v.as_str()),
+            Some("Always respond concisely in bullet points.")
+        );
+    }
+
+    #[test]
+    fn normalize_system_prompt_trims_clears_and_bounds() {
+        assert_eq!(normalize_system_prompt(None), Ok(None));
+        assert_eq!(normalize_system_prompt(Some("")), Ok(None));
+        assert_eq!(normalize_system_prompt(Some("   \n\t  ")), Ok(None));
+        assert_eq!(
+            normalize_system_prompt(Some("  Focus on Rust safety. \n")),
+            Ok(Some("Focus on Rust safety.".to_owned()))
+        );
+        let exact = "a".repeat(MAX_SESSION_SYSTEM_PROMPT_CHARS);
+        assert_eq!(normalize_system_prompt(Some(&exact)), Ok(Some(exact)));
+        let exact_unicode = "中".repeat(MAX_SESSION_SYSTEM_PROMPT_CHARS);
+        assert_eq!(
+            normalize_system_prompt(Some(&exact_unicode)),
+            Ok(Some(exact_unicode))
+        );
+        let too_long = "a".repeat(MAX_SESSION_SYSTEM_PROMPT_CHARS + 1);
+        assert_eq!(
+            normalize_system_prompt(Some(&too_long)),
+            Err("agent_system_prompt_too_long")
+        );
     }
 }

@@ -206,6 +206,7 @@ pub(crate) fn summary_for(data_source: &DataSource, record: Record) -> Result<Se
         backend: session.configuration.backend,
         applied_role: session.configuration.applied_role,
         tools: session.configuration.tools,
+        has_system_prompt: session.configuration.system_prompt.is_some(),
         data_source: Box::new(data_source.clone()),
         permissions: session.configuration.permissions,
         boundary_revision: session.configuration.boundary_revision,

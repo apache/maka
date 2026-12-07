@@ -30,11 +30,17 @@ export type SessionActionTarget = Pick<
   workspace: Pick<AgentSession['workspace'], 'path'>;
   appliedRole?: AgentSession['appliedRole'];
   backend?: AgentSession['backend'];
+  hasSystemPrompt?: boolean;
 };
 // Catalog activity is presentation data; it must not rebind a metadata action.
 export function sessionActionTarget(
   session: Pick<AgentSession, 'id' | 'title' | 'pinned' | 'workspace'> &
-    Partial<Pick<AgentSession, 'revision' | 'labels' | 'archived' | 'appliedRole' | 'backend'>>,
+    Partial<
+      Pick<
+        AgentSession,
+        'revision' | 'labels' | 'archived' | 'appliedRole' | 'backend' | 'hasSystemPrompt'
+      >
+    >,
 ): SessionActionTarget {
   return {
     id: session.id,
@@ -46,6 +52,7 @@ export function sessionActionTarget(
     workspace: { path: session.workspace.path },
     appliedRole: session.appliedRole ?? null,
     backend: session.backend ?? null,
+    hasSystemPrompt: Boolean(session.hasSystemPrompt),
   };
 }
 
@@ -53,6 +60,7 @@ export type SessionAction =
   | { kind: 'rename'; session: SessionActionTarget; title: string }
   | { kind: 'fork'; session: SessionActionTarget; title: string; position: AgentForkPosition }
   | { kind: 'compaction_prompt'; session: SessionActionTarget; prompt: string | null }
+  | { kind: 'system_prompt'; session: SessionActionTarget; prompt: string | null }
   | { kind: 'archive' | 'restore' | 'remove' | 'pin' | 'unpin'; session: SessionActionTarget };
 export type SessionActionResult =
   | { kind: 'updated' | 'forked'; session: AgentSession }
@@ -78,6 +86,7 @@ const SESSION_CONTROL_LABELS: Readonly<Partial<Record<string, MessageKey>>> = {
   fork: 'Fork conversation',
   metadata: 'Update conversation',
   setCompactionPrompt: 'Save compaction instructions',
+  setSystemPrompt: 'Save session prompt',
 };
 
 /**
@@ -137,7 +146,9 @@ export async function performSessionAction(
           })
         : action.kind === 'compaction_prompt'
           ? await control('setCompactionPrompt', { ...identity, prompt: action.prompt })
-          : await control('changeSession', { ...identity, action: action.kind });
+          : action.kind === 'system_prompt'
+            ? await control('setSystemPrompt', { ...identity, prompt: action.prompt })
+            : await control('changeSession', { ...identity, action: action.kind });
   if (result.kind === 'revision_conflict') throw new SessionRevisionConflict();
   if (result.kind === 'rejected') {
     const reason =
@@ -145,11 +156,13 @@ export async function performSessionAction(
         ? new UiError(
             'The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.',
           )
-        : result.reason === 'busy'
-          ? new UiError(
-              'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
-            )
-          : new UiError('Conversation action rejected: {reason}', { reason: result.reason });
+        : result.reason === 'system_prompt_too_long'
+          ? new UiError('Session prompt exceeds the maximum length.')
+          : result.reason === 'busy'
+            ? new UiError(
+                'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
+              )
+            : new UiError('Conversation action rejected: {reason}', { reason: result.reason });
     throw reason;
   }
   if (result.kind === 'removed') return { kind: 'removed', sessionId: result.sessionId };

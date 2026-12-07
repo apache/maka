@@ -90,6 +90,7 @@ mod skills;
 mod steering;
 mod symbols;
 mod system_permission;
+mod system_prompt;
 mod title;
 mod todo;
 mod tool_providers;
@@ -1388,6 +1389,7 @@ impl Owner {
                 backend: backend.clone(),
                 applied_role: applied_role.clone(),
                 compaction_prompt: None,
+                system_prompt: None,
                 collaboration_mode: CollaborationMode::Agent,
                 tools: tools.clone(),
                 title: input.title.clone(),

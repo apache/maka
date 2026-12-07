@@ -869,6 +869,7 @@ export function createConversationUi(
     respond: 'Submit response',
     selectBackend: 'Change model',
     setCompactionPrompt: 'Save compaction instructions',
+    setSystemPrompt: 'Save session prompt',
     stop: 'Stop response',
     stopComputerApp: 'Stop computer access',
     trustProjectMcp: 'Update project MCP access',
@@ -905,6 +906,7 @@ export function createConversationUi(
     'changeSessionWorkspace',
     'fork',
     'setCompactionPrompt',
+    'setSystemPrompt',
   ];
   const control: Control = async (method, input) => {
     const urgent = method === 'stop' || method === 'stopComputerApp';

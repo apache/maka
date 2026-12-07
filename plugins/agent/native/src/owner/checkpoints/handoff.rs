@@ -407,6 +407,7 @@ impl Owner {
                     backend: Some(input.backend),
                     applied_role: input.applied_role.or(inherited_role),
                     compaction_prompt: None,
+                    system_prompt: None,
                     collaboration_mode: CollaborationMode::Agent,
                     tools: Some(input.tools),
                     title: input.title,

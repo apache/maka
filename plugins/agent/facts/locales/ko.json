@@ -4,6 +4,7 @@
     "user_display_name_heading": "\n\n사용자 표시 이름(호칭용 JSON 데이터):\n",
     "workspace_instructions_intro": "이 워크스페이스와 세션에 적용되는 사용자 지침이며, 시스템, 개발자 및 권한 규칙의 적용을 받습니다. 전역 파일은 사용자 설정 디렉터리에서, 프로젝트 파일은 세션의 cwd에서 불러옵니다.",
     "session_role_heading": "\n\n# 세션 역할\n현재 작업에 대한 사용자의 명시적 요구 사항과 충돌하지 않는 한 다음 역할 지침을 따르세요.\n\n",
+    "session_system_prompt_heading": "\n\n# 세션 지침\n시스템, 개발자 및 권한 규칙의 범위 내에서 이 대화에 대한 사용자의 개별 지침을 따르세요. 일반 워크스페이스나 역할 기본값과 충돌할 경우 이 지침이 우선하며, 이후 사용자의 명시적인 메시지가 이를 재정의하지 않는 한 유지됩니다.\n\n",
     "available_roles_heading": "\n\n# 사용 가능한 에이전트 역할\n`SessionCreate`에 `role: \"<slug>\"`를 전달하면 역할의 권한 경계, 선택적 백엔드, 스킬 및 지침이 적용된 세션을 생성합니다. 역할 관리는 사용자의 명시적 요청 시에만 `.maka/agents/<slug>.md` 또는 `AgentRole`로 수행하세요:\n",
     "role_skills_heading": "\n\n이 역할에 연결된 스킬(관련 시 Skill 도구로 로드): "
   },

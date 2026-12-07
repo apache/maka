@@ -37,6 +37,7 @@ type SettingsInputProps = {
   label: string;
   value: string;
   change(value: string): void;
+  composing?(value: boolean): void;
   readonly?: boolean;
   disabled?: boolean;
   autoFocus?: boolean;
@@ -65,6 +66,7 @@ export function SettingsEditor(props: SettingsInputProps) {
       value={props.value}
       placeholder={props.placeholder}
       onChange={({ value }) => props.change(value)}
+      onCompositionChange={({ composing }) => props.composing?.(composing)}
       multiline
       submitBehavior="newline"
       readonly={props.readonly || props.disabled}

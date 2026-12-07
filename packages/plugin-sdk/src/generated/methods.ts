@@ -3025,6 +3025,7 @@ export type AgentSessionManageOutput_AgentRejection =
   | 'permission_change_requires_user'
   | 'title_invalid'
   | 'labels_invalid'
+  | 'system_prompt_too_long'
   | 'tools_unavailable'
   | 'busy'
   | 'workspace_unavailable'
@@ -3651,6 +3652,10 @@ export type AgentSystemPermissionStatusOutput_ClosureReason =
 export type AgentSystemPermissionStatusOutput_SystemPermissionGrant =
   | 'accessibility'
   | 'screen_recording';
+export type AgentSystemPromptOutput_AgentSystemPromptDelivery =
+  | 'native'
+  | 'external_forwarded'
+  | 'external_unsupported';
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
@@ -6116,6 +6121,15 @@ export interface ServiceMethods {
             kind: 'changed';
           };
     };
+    setSystemPrompt: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        expectedRevision: number;
+        prompt: string | null;
+      };
+      output: Runtime.AgentMetadataResult;
+    };
     skillCandidates: {
       mode: 'query';
       /**
@@ -6194,6 +6208,16 @@ export interface ServiceMethods {
         outcome: AgentSystemPermissionStatusOutput_AgentSystemPermissionOutcome | null;
         grants: AgentSystemPermissionStatusOutput_AgentSystemPermissionState[];
         requestable: boolean;
+      };
+    };
+    systemPrompt: {
+      mode: 'query';
+      input: Runtime.AgentSessionRead;
+      output: {
+        revision: number;
+        prompt: string | null;
+        maxLength: number;
+        delivery: AgentSystemPromptOutput_AgentSystemPromptDelivery;
       };
     };
     testScheduleScript: {

@@ -391,6 +391,7 @@ impl Owner {
         let advertise_roles = allowed_tools
             .as_deref()
             .is_none_or(|names| names.iter().any(|name| name == "SessionCreate"));
+        let is_bot = self.settings.bot && self.bot.is(id);
         let behavior = self.bot_behavior(
             id,
             self.capture_behavior(
@@ -399,6 +400,9 @@ impl Owner {
                 &snapshot,
                 language,
                 session.configuration.applied_role.as_ref(),
+                (!is_bot)
+                    .then_some(session.configuration.system_prompt.as_deref())
+                    .flatten(),
                 advertise_roles,
             )
             .await?,

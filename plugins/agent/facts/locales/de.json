@@ -4,6 +4,7 @@
     "user_display_name_heading": "\n\nAnzeigename des Benutzers (JSON-Daten für die Anrede):\n",
     "workspace_instructions_intro": "Benutzeranweisungen für diesen Arbeitsbereich und diese Sitzung, vorbehaltlich System-, Entwickler- und Berechtigungsregeln. Globale Dateien stammen aus dem Benutzer-Konfigurationsverzeichnis; Projektdateien stammen aus dem cwd der Sitzung.",
     "session_role_heading": "\n\n# Sitzungsrolle\nBefolgen Sie diese Rollenanweisungen, sofern die ausdrücklichen Anforderungen des Benutzers für die aktuelle Aufgabe ihnen nicht widersprechen.\n\n",
+    "session_system_prompt_heading": "\n\n# Sitzungsanweisungen\nBefolgen Sie diese gesprächsspezifischen Anweisungen des Benutzers im Rahmen der System-, Entwickler- und Berechtigungsregeln. Bei Konflikten haben sie Vorrang vor allgemeinen Arbeitsbereichs- und Rollenvorgaben, sofern eine spätere ausdrückliche Benutzernachricht sie nicht überschreibt.\n\n",
     "available_roles_heading": "\n\n# Verfügbare Agent-Rollen\nÜbergeben Sie `role: \"<slug>\"` an `SessionCreate`, um eine Sitzung mit den Grenzen, optionalem Backend, Skills und Anweisungen einer Rolle zu starten. Verwalten Sie Rollen über `.maka/agents/<slug>.md` oder `AgentRole` nur auf ausdrücklichen Benutzerwunsch:\n",
     "role_skills_heading": "\n\nZugeordnete Skills für diese Rolle (bei Bedarf über das Skill-Tool laden): "
   },
