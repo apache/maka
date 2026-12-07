@@ -481,10 +481,8 @@ fn candidates(value: serde_json::Value) -> Result<SkillCandidates, String> {
                 // Plugin candidates always bind exact ref (short and immune to display-name
                 // truncation or cross-snapshot swap); non-plugin candidates use their unique
                 // visible manifest name to keep composer text free of 64-hex project hashes.
-                let name_truncated =
-                    entry.metadata_truncated && entry.name.encode_utf16().count() >= 128;
                 let token = if entry.reference.starts_with("plugin:")
-                    || name_truncated
+                    || entry.metadata_truncated
                     || !is_part(&entry.name)
                 {
                     entry
@@ -544,8 +542,8 @@ mod candidate_tests {
                 {
                     "ref": "user:agents:local-guide",
                     "id": "local-guide",
-                    "name": "x".repeat(128),
-                    "description": "Truncated 129-char display name falls back to exact ref",
+                    "name": "x".repeat(127),
+                    "description": "Truncated surrogate-pair display name falls back to exact ref",
                     "metadataTruncated": true
                 }
             ]

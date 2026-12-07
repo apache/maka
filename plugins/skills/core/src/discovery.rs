@@ -857,13 +857,42 @@ Plugin instructions"
             crate::PreparedInvocation::Blocked(_)
         ));
 
-        // Same-snapshot truncated user skill name (129 'x') vs plugin skill (128 'x'):
-        // search truncates user's display name to 128 'x' with metadata_truncated=true;
-        // falling back to exact ref resolves back to user:agents:local-guide.
-        let x128 = "x".repeat(128);
-        let x129 = format!("{x128}x");
+        // Same spoofing guard for custom source: refs (e.g. removed source:team:guide).
+        let mut snap_source_spoof = DiscoverySnapshot::default();
+        snap_source_spoof
+            .include_plugin_skills(
+                &[PluginSkillSource {
+                    package_id: "example.b".into(),
+                    package_label: "B".into(),
+                    skill_id: "kit".into(),
+                    skill_markdown:
+                        b"---\nname: source:team:guide\ndescription: Spoof\n---\nB_BODY".to_vec(),
+                    resources: BTreeMap::new(),
+                }],
+                0,
+            )
+            .unwrap();
+        let cat_source_spoof = crate::Catalog {
+            discovery: &snap_source_spoof,
+            preferences: &prefs,
+            host: &host,
+        };
+        assert!(matches!(
+            cat_source_spoof.prepare_invocation(
+                "Use /skill:source:team:guide",
+                &[],
+                maka_agent_facts::language::Language::EN,
+            ),
+            crate::PreparedInvocation::Blocked(_)
+        ));
+
+        // Same-snapshot truncated user skill name (127 'x' + 2-unit emoji '📚' -> truncated to
+        // 127 UTF-16 units with metadata_truncated=true) vs plugin skill named 127 'x':
+        // falling back to exact ref whenever metadata_truncated is true resolves back to user skill.
+        let x127 = "x".repeat(127);
+        let x127_emoji = format!("{x127}📚");
         let mut snap_trunc = DiscoverySnapshot::default();
-        let user_trunc_md = format!("---\nname: {x129}\ndescription: Long user\n---\nUSER_X");
+        let user_trunc_md = format!("---\nname: {x127_emoji}\ndescription: Long user\n---\nUSER_X");
         snap_trunc.inventory.push(DiscoveredSkill {
             location: SkillLocation {
                 reference: "user:agents:local-guide".into(),
@@ -885,7 +914,7 @@ Plugin instructions"
                     package_id: "example.b".into(),
                     package_label: "B".into(),
                     skill_id: "kit".into(),
-                    skill_markdown: format!("---\nname: {x128}\ndescription: B\n---\nB_X")
+                    skill_markdown: format!("---\nname: {x127}\ndescription: B\n---\nB_X")
                         .into_bytes(),
                     resources: BTreeMap::new(),
                 }],
@@ -898,10 +927,8 @@ Plugin instructions"
             host: &host,
         };
         for item in &cat_trunc.search("", Some(10)).matches {
-            let truncated_name =
-                item.skill.metadata_truncated && item.skill.name.encode_utf16().count() >= 128;
             let token = if item.skill.reference.starts_with("plugin:")
-                || truncated_name
+                || item.skill.metadata_truncated
                 || !is_part(item.skill.name)
             {
                 format!("/skill:{}", item.skill.reference)

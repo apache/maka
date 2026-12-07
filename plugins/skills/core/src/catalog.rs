@@ -143,7 +143,10 @@ impl Catalog<'_> {
         // disabling an override does not silently enable its shadowed version.
         let qualified_ref = matches!(
             key.split_once(':'),
-            Some(("plugin" | "project" | "user" | "bundled" | "shared", _))
+            Some((
+                "plugin" | "project" | "user" | "source" | "bundled" | "shared",
+                _
+            ))
         );
         let skill = self
             .discovery
