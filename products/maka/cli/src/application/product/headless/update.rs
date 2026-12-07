@@ -2417,4 +2417,137 @@ mod tests {
         assert!(!input.instances["d"].disabled);
         assert!(Plan::prepare(&input, &declarations, &Default::default()).is_ok());
     }
+
+    #[test]
+    fn forwarded_mixed_cycle_isolates_intermediate_third_party_forwarder() {
+        // Core gateway --(Optional)--> thirdparty forward --(One)--> Core agent --(One)--> Core gateway
+        let gateway = host_pkg(
+            "maka.gateway",
+            BTreeMap::from([(
+                "agent".into(),
+                Import {
+                    contract: agent_contract(false, false),
+                    cardinality: Cardinality::Optional,
+                },
+            )]),
+            BTreeMap::from([(
+                "gateway".into(),
+                Export {
+                    contract: bridge_contract(),
+                    availability: Availability::Required,
+                },
+            )]),
+        );
+        let agent = host_pkg(
+            "maka.agent",
+            BTreeMap::from([(
+                "gateway".into(),
+                Import {
+                    contract: bridge_contract(),
+                    cardinality: Cardinality::One,
+                },
+            )]),
+            BTreeMap::from([(
+                "agent".into(),
+                Export {
+                    contract: agent_contract(false, false),
+                    availability: Availability::Required,
+                },
+            )]),
+        );
+        let forward = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "community.forward",
+                "displayName": "Community Forwarder",
+                "application": {
+                    "composition": {
+                        "imports": {
+                            "agent": {
+                                "contract": agent_contract(false, false),
+                                "cardinality": { "kind": "one" }
+                            }
+                        },
+                        "exports": {
+                            "agent": { "kind": "import", "name": "agent" }
+                        },
+                        "children": {}
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+
+        let mut input = Input {
+            base: None,
+            ui: None,
+            instances: BTreeMap::from([
+                (
+                    "gateway".into(),
+                    pinned_node(
+                        1,
+                        &gateway,
+                        BTreeMap::from([(
+                            "agent".into(),
+                            vec![Target::Instance {
+                                path: vec!["forward".into()],
+                                export: "agent".into(),
+                            }],
+                        )]),
+                    ),
+                ),
+                (
+                    "forward".into(),
+                    Node {
+                        key: Uuid::from_u128(2),
+                        package: forward.application_ref().into(),
+                        use_package: PackageUse::Composition,
+                        configuration: NodeConfig::default(),
+                        parameters: NodeConfig::default(),
+                        bindings: BTreeMap::from([(
+                            "agent".into(),
+                            vec![Target::Instance {
+                                path: vec!["agent".into()],
+                                export: "agent".into(),
+                            }],
+                        )]),
+                        disabled: false,
+                        overrides: Vec::new(),
+                    },
+                ),
+                (
+                    "agent".into(),
+                    pinned_node(
+                        3,
+                        &agent,
+                        BTreeMap::from([(
+                            "gateway".into(),
+                            vec![Target::Instance {
+                                path: vec!["gateway".into()],
+                                export: "gateway".into(),
+                            }],
+                        )]),
+                    ),
+                ),
+            ]),
+        };
+
+        let declarations = declarations_from(&[gateway, agent, forward]).unwrap();
+        let bundled_ids = BTreeSet::from([
+            "maka.gateway".into(),
+            "maka.agent".into(),
+            baseline::ID.into(),
+        ]);
+        let (_, isolated) =
+            isolate_incompatible_third_party(&mut input, &declarations, &bundled_ids, |_| None)
+                .unwrap();
+        assert_eq!(isolated.len(), 1);
+        assert_eq!(isolated[0].path, vec!["forward"]);
+        assert!(input.instances["forward"].disabled);
+        assert!(!input.instances["gateway"].disabled);
+        assert!(!input.instances["agent"].disabled);
+        assert!(Plan::prepare(&input, &declarations, &Default::default()).is_ok());
+    }
 }

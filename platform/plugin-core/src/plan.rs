@@ -379,7 +379,7 @@ impl Plan {
                 instance.effective_exports = effective_exports;
                 instances.insert(id.clone(), instance);
             }
-            validate_dependencies(&instances, &builder.nodes)?;
+            validate_dependencies(&instances, &builder.nodes, &resolver.resolved.borrow())?;
             let ui = input
                 .ui
                 .as_ref()
@@ -835,6 +835,7 @@ struct ResolvedBinding {
     binding: Binding,
     effective: Arc<crate::contract::Contract>,
     source: Option<InstanceId>,
+    via: Vec<InstanceId>,
 }
 
 #[derive(Clone, Default)]
@@ -1099,6 +1100,7 @@ impl Resolver<'_> {
                         },
                         effective: Arc::new(declaration.contract.clone()),
                         source: Some(instance.clone()),
+                        via: Vec::new(),
                     }),
                     PendingExport::Forward(_) => {
                         if let Some(first_disabled) = disabled.first() {
@@ -1118,6 +1120,11 @@ impl Resolver<'_> {
                                 ),
                                 self.diag_node(instance),
                             ));
+                        }
+                        for entry in &mut bindings {
+                            if !entry.via.contains(instance) {
+                                entry.via.push(instance.clone());
+                            }
                         }
                     }
                 },
@@ -1166,7 +1173,17 @@ impl Resolver<'_> {
         resolved: &BTreeMap<Resolving, Resolved>,
     ) -> Result<Resolved, Error> {
         if let Some(key) = self.target_key(target, namespace, import_owner)? {
-            return Ok(resolved[&key].clone());
+            let mut result = resolved[&key].clone();
+            if matches!(target, Target::Import { .. })
+                && let Some(owner) = import_owner
+            {
+                for entry in &mut result.bindings {
+                    if !entry.via.contains(owner) {
+                        entry.via.push(owner.clone());
+                    }
+                }
+            }
+            return Ok(result);
         }
         let Target::Remote {
             deployment,
@@ -1198,30 +1215,42 @@ impl Resolver<'_> {
                 },
                 effective: Arc::new(declaration.contract.clone()),
                 source: None,
+                via: Vec::new(),
             }],
             disabled: Vec::new(),
         })
     }
 }
 
+fn binding_uses_instance(entry: &ResolvedBinding, target: &InstanceId) -> bool {
+    matches!(&entry.binding.provider, Provider::Local { instance, .. } if instance == target)
+        || entry.via.contains(target)
+}
+
 fn consumer_can_omit(
     instances: &BTreeMap<InstanceId, Instance>,
     nodes: &BTreeMap<InstanceId, Pending<'_>>,
+    resolved: &BTreeMap<Resolving, Resolved>,
     consumer_id: &InstanceId,
     target: &InstanceId,
 ) -> bool {
     let consumer = &instances[consumer_id];
     let imports = nodes[consumer_id].imports;
-    consumer.bindings.iter().all(|(import_name, bindings)| {
+    consumer.bindings.keys().all(|import_name| {
+        let Some(entry_set) =
+            resolved.get(&Resolving::Import(consumer_id.clone(), import_name.clone()))
+        else {
+            return true;
+        };
         let mut touches_target = false;
         let mut remaining_count = 0usize;
         let mut remaining_guaranteed = 0usize;
-        for binding in bindings {
-            if matches!(&binding.provider, Provider::Local { instance, .. } if instance == target) {
+        for entry in &entry_set.bindings {
+            if binding_uses_instance(entry, target) {
                 touches_target = true;
             } else {
                 remaining_count += 1;
-                if binding.declaration.availability == Availability::Required {
+                if entry.binding.declaration.availability == Availability::Required {
                     remaining_guaranteed += 1;
                 }
             }
@@ -1236,6 +1265,7 @@ fn consumer_can_omit(
 fn validate_dependencies(
     instances: &BTreeMap<InstanceId, Instance>,
     nodes: &BTreeMap<InstanceId, Pending<'_>>,
+    resolved: &BTreeMap<Resolving, Resolved>,
 ) -> Result<(), Box<PlanDiagnostic>> {
     let mut done = BTreeSet::new();
     for root in instances.keys() {
@@ -1255,16 +1285,36 @@ fn validate_dependencies(
             if !active.insert(id) {
                 let pos = stack.iter().position(|&node| node == id).unwrap_or(0);
                 let ring = &stack[pos..];
-                let mut ranked: Vec<_> = ring
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, &node_id)| {
-                        let pred = ring[(idx + ring.len() - 1) % ring.len()];
-                        let pred_omittable = consumer_can_omit(instances, nodes, pred, node_id);
+                let mut candidates: Vec<(&InstanceId, &InstanceId)> = Vec::new();
+                for (idx, &node_id) in ring.iter().enumerate() {
+                    let pred = ring[(idx + ring.len() - 1) % ring.len()];
+                    candidates.push((pred, node_id));
+                    for import_name in instances[pred].bindings.keys() {
+                        if let Some(entry_set) =
+                            resolved.get(&Resolving::Import(pred.clone(), import_name.clone()))
+                        {
+                            for entry in &entry_set.bindings {
+                                if matches!(&entry.binding.provider, Provider::Local { instance, .. } if instance == node_id)
+                                {
+                                    for hop in &entry.via {
+                                        if hop != pred && hop != node_id {
+                                            candidates.push((pred, hop));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut ranked: Vec<_> = candidates
+                    .into_iter()
+                    .map(|(pred, node_id)| {
+                        let pred_omittable =
+                            consumer_can_omit(instances, nodes, resolved, pred, node_id);
                         let all_omittable = instances
                             .keys()
                             .filter(|cid| !instances[*cid].disabled)
-                            .all(|cid| consumer_can_omit(instances, nodes, cid, node_id));
+                            .all(|cid| consumer_can_omit(instances, nodes, resolved, cid, node_id));
                         let inst = &instances[node_id];
                         (
                             !all_omittable,
