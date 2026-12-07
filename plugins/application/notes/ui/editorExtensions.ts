@@ -428,7 +428,8 @@ export function buildNotesEditorConfig(callbacks: {
   return {
     extensions: [
       StarterKit.configure({
-        heading: { levels: [1, 2, 3, 4] },
+        heading: { levels: [1, 2, 3, 4, 5, 6] },
+        codeBlockHighlight: {},
       }),
       TableKit,
       NotesSuggestionsExtension,

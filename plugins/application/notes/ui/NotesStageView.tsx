@@ -34,6 +34,7 @@ import {
 import {
   command,
   createRichEditor,
+  Editor,
   Input,
   insertContent,
   Popover,
@@ -41,7 +42,6 @@ import {
   RichEditor,
   setSuggestionOpen,
   TextView,
-  toggleMark,
 } from 'nsh/base';
 import type {
   QuoteRef,
@@ -59,15 +59,16 @@ import {
   C,
   captionTextStyle,
   floatingStyle,
-  fontSizes,
   fontWeights,
   lineWidth,
   radius,
-  sheetStyle,
   stateLayer,
   textTooltip,
 } from '../../../../products/maka/workbench/app/ui';
 import { buildNotesEditorConfig, SLASH_ITEMS, type SlashItem } from './editorExtensions';
+import { buildNotesEditorStyles, NOTES_EDITOR_CLASSES } from './editorTheme';
+import { renderNotesBubbleMenu } from './NotesBubbleMenu';
+import { NotesOutlinePanel } from './NotesOutlinePanel';
 import {
   countDocumentStats,
   extractDocumentTitle,
@@ -188,6 +189,9 @@ export function NotesStageView(props: {
   const linkEditing = signal(false);
   const linkDraft = signal('');
   const sidebarOpen = signal(true);
+  const outlineOpen = signal(false);
+  const activeHeadingPos = signal<number | null>(null);
+  const selectionTick = signal(0);
   const workspaceDocs = signal<readonly WorkspaceMarkdownFile[]>([]);
   const outline = signal<readonly OutlineHeading[]>([]);
   const slashQuery = signal<string | null>(null);
@@ -1061,6 +1065,7 @@ export function NotesStageView(props: {
   };
 
   const jumpToHeading = (heading: OutlineHeading) => {
+    if (sourceMode()) return;
     editor.run(command('setTextSelection', { position: heading.pos }));
     editor.run(command('scrollIntoView'));
     editor.focus();
@@ -1253,6 +1258,18 @@ export function NotesStageView(props: {
   const stopTx = editor.on('transaction', () => {
     const sel = editor.selection;
     selectionNonEmpty.set(Boolean(sel && sel.from !== sel.to));
+    selectionTick.set(untracked(selectionTick) + 1);
+    const headings = untracked(outline);
+    if (sel && typeof sel.from === 'number' && headings.length > 0) {
+      let currentPos: number | null = headings[0]!.pos;
+      for (const h of headings) {
+        if (h.pos <= sel.from) currentPos = h.pos;
+        else break;
+      }
+      if (untracked(activeHeadingPos) !== currentPos) activeHeadingPos.set(currentPos);
+    } else if (untracked(activeHeadingPos) !== null) {
+      activeHeadingPos.set(null);
+    }
 
     // Slash "/" command menu
     const s = editor.suggestion('slash');
@@ -1386,26 +1403,28 @@ export function NotesStageView(props: {
       .catch(() => undefined);
   });
 
-  cleanup(
-    keymap.bind('mod+l', () => {
-      if (!stageProps.active()) return;
-      quoteSelectionToAgent();
-    }),
-  );
+  effect(() => {
+    if (!stageProps.active() || !sessionState().doc) return;
+    const unbindSource = keymap.bind('mod+shift+m', () => toggleSourceMode());
+    return () => {
+      unbindSource();
+    };
+  });
 
-  cleanup(
-    keymap.bind('mod+f', () => {
-      if (!stageProps.active() || !sessionState().doc || sourceMode()) return;
-      findOpen.set(true);
-    }),
-  );
-
-  cleanup(
-    keymap.bind('mod+shift+m', () => {
-      if (!stageProps.active() || !sessionState().doc) return;
-      toggleSourceMode();
-    }),
-  );
+  effect(() => {
+    if (!stageProps.active() || !sessionState().doc || sourceMode()) return;
+    const unbindQuote = keymap.bind('mod+l', () => quoteSelectionToAgent());
+    const unbindFind = keymap.bind('mod+f', () => findOpen.set(true));
+    const sidebarShowsOutline = stageProps.fullscreen() && sidebarOpen();
+    const unbindOutline = sidebarShowsOutline
+      ? null
+      : keymap.bind('mod+shift+o', () => outlineOpen.set(!outlineOpen()));
+    return () => {
+      unbindQuote();
+      unbindFind();
+      unbindOutline?.();
+    };
+  });
 
   cleanup(() => {
     docSession.dispose(stageProps.tabKey, untracked(stageProps.params));
@@ -1428,263 +1447,40 @@ export function NotesStageView(props: {
     });
   };
 
-  const activeBubbleMenu = (): JSX.Element | undefined => {
-    if (slashQuery() !== null && filteredSlashItems().length > 0) {
-      return (
-        <View
-          style={{
-            ...sheetStyle(12),
-            width: 280,
-            maxHeight: 260,
-            padding: 6,
-          }}
-        >
-          <Scroll style={{ maxHeight: 248 }}>
-            <Each of={filteredSlashItems()} key={(item) => item.id}>
-              {(item, idx) => (
-                <Button
-                  accessibilityLabel={tr(item().label)}
-                  onPress={() => runSlashItem(item())}
-                  style={{
-                    minHeight: 34,
-                    paddingHorizontal: 8,
-                    paddingVertical: 5,
-                    borderRadius: radius(8),
-                    backgroundColor:
-                      idx() === slashIndex() ? stateLayer('selected') : 'transparent',
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 8,
-                  }}
-                >
-                  <Icon name={item().icon} size={14} color={C.accentText} />
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text
-                      style={{
-                        ...captionTextStyle,
-                        color: C.text,
-                        fontWeight: fontWeights.medium,
-                      }}
-                    >
-                      {tr(item().label)}
-                    </Text>
-                    <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
-                      {tr(item().detail)}
-                    </Text>
-                  </View>
-                </Button>
-              )}
-            </Each>
-          </Scroll>
-        </View>
-      );
-    }
-    if (wikiQuery() !== null && filteredWikiItems().length > 0) {
-      return (
-        <View
-          style={{
-            ...sheetStyle(12),
-            width: 280,
-            maxHeight: 240,
-            padding: 6,
-          }}
-        >
-          <Scroll style={{ maxHeight: 228 }}>
-            <Each
-              of={filteredWikiItems()}
-              key={(item) => `${item.title}:${item.isNew ? '1' : '0'}`}
-            >
-              {(item, idx) => (
-                <Button
-                  accessibilityLabel={tr('Link to {title}', { title: item().title })}
-                  onPress={() => runWikiItem(item())}
-                  style={{
-                    minHeight: 34,
-                    paddingHorizontal: 8,
-                    paddingVertical: 5,
-                    borderRadius: radius(8),
-                    backgroundColor: idx() === wikiIndex() ? stateLayer('selected') : 'transparent',
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 8,
-                  }}
-                >
-                  <Icon name={item().isNew ? 'plus' : 'link'} size={13} color={C.accentText} />
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text
-                      style={[
-                        { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
-                        { numberOfLines: 1 },
-                      ]}
-                    >
-                      {item().title}
-                    </Text>
-                    <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
-                      {item().subtitle}
-                    </Text>
-                  </View>
-                </Button>
-              )}
-            </Each>
-          </Scroll>
-        </View>
-      );
-    }
-    if (!selectionNonEmpty()) return undefined;
-    return (
-      <View
-        style={{
-          ...sheetStyle(10),
-          flexDirection: 'row',
-          alignItems: 'center',
-          padding: 4,
-          gap: 2,
-        }}
-      >
-        <Button
-          accessibilityLabel={tr('Bold')}
-          onPress={() => editor.run(toggleMark('bold'))}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: radius(6),
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.bold }}>
-            B
-          </Text>
-        </Button>
-        <Button
-          accessibilityLabel={tr('Italic')}
-          onPress={() => editor.run(toggleMark('italic'))}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: radius(6),
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <Text style={{ ...captionTextStyle, color: C.text, fontStyle: 'italic' }}>I</Text>
-        </Button>
-        <Button
-          accessibilityLabel={tr('Strikethrough')}
-          onPress={() => editor.run(toggleMark('strike'))}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: radius(6),
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <Text style={{ ...captionTextStyle, color: C.text, textDecorationLine: 'line-through' }}>
-            S
-          </Text>
-        </Button>
-        <If
-          when={linkEditing()}
-          else={
-            <Button
-              accessibilityLabel={tr('Add or edit link')}
-              onPress={() => {
-                linkDraft.set('');
-                linkEditing.set(true);
-              }}
-              style={{
-                width: 28,
-                height: 28,
-                borderRadius: radius(6),
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <Icon name="link" size={13} color={C.text} />
-            </Button>
-          }
-        >
-          <Input
-            value={linkDraft()}
-            onChange={({ value }) => linkDraft.set(value)}
-            onSubmit={() => {
-              const raw = linkDraft().trim();
-              linkEditing.set(false);
-              linkDraft.set('');
-              if (!raw) {
-                editor.run(command('unsetLink'));
-              } else {
-                const href =
-                  /^https?:\/\//i.test(raw) || raw.startsWith('note://') ? raw : `https://${raw}`;
-                editor.run(command('setLink', { href }));
-              }
-            }}
-            placeholder="https://…"
-            autoFocus
-            style={{
-              ...captionTextStyle,
-              width: 150,
-              height: 24,
-              paddingHorizontal: 6,
-              borderRadius: radius(5),
-              backgroundColor: C.panel,
-              color: C.text,
-            }}
-          />
-        </If>
-        <Button
-          accessibilityLabel={tr('Inline code')}
-          onPress={() => editor.run(toggleMark('code'))}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: radius(6),
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <Icon name="code" size={14} color={C.text} />
-        </Button>
-        <Button
-          accessibilityLabel={tr('Heading 2')}
-          onPress={() => editor.run(command('toggleHeading', { level: 2 }))}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: radius(6),
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
-            H2
-          </Text>
-        </Button>
-        <View style={{ width: 1, height: 16, backgroundColor: C.lineSoft, marginHorizontal: 2 }} />
-        <Button
-          accessibilityLabel={tr('Quote to Session')}
-          tooltip={textTooltip(() => tr('Quote to Session · ⌘L'))}
-          onPress={quoteSelectionToAgent}
-          style={{
-            height: 28,
-            paddingHorizontal: 8,
-            borderRadius: radius(6),
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 4,
-          }}
-        >
-          <Icon name="ask" size={14} color={C.accentText} />
-          <Text
-            style={{ ...captionTextStyle, color: C.accentText, fontWeight: fontWeights.medium }}
-          >
-            {tr('Quote')}
-          </Text>
-        </Button>
-      </View>
-    );
-  };
+  const activeBubbleMenu = (): JSX.Element | undefined =>
+    renderNotesBubbleMenu({
+      editor,
+      slashItems: filteredSlashItems,
+      slashQuery,
+      slashIndex,
+      onRunSlashItem: runSlashItem,
+      wikiItems: filteredWikiItems,
+      wikiQuery,
+      wikiIndex,
+      onRunWikiItem: runWikiItem,
+      selectionNonEmpty,
+      selectionTick,
+      linkEditing,
+      linkDraft,
+      onStartLinkEdit: () => {
+        linkDraft.set('');
+        linkEditing.set(true);
+      },
+      onLinkDraftChange: (value) => linkDraft.set(value),
+      onSubmitLink: () => {
+        const raw = linkDraft().trim();
+        linkEditing.set(false);
+        linkDraft.set('');
+        if (!raw) {
+          editor.run(command('unsetLink'));
+        } else {
+          const href =
+            /^https?:\/\//i.test(raw) || raw.startsWith('note://') ? raw : `https://${raw}`;
+          editor.run(command('setLink', { href }));
+        }
+      },
+      onQuoteSelection: quoteSelectionToAgent,
+    });
 
   const totalLinksCount = () => currentOutgoingLinks().length + currentBacklinks().length;
 
@@ -1988,6 +1784,23 @@ export function NotesStageView(props: {
         </Button>
 
         <If when={sessionState().doc !== null && !sourceMode()}>
+          <If when={!(stageProps.fullscreen() && sidebarOpen())}>
+            <Button
+              accessibilityLabel={tr('Outline')}
+              tooltip={textTooltip(() => tr('Outline'))}
+              onPress={() => outlineOpen.set(!outlineOpen())}
+              style={{
+                width: 26,
+                height: 26,
+                borderRadius: radius(6),
+                backgroundColor: outlineOpen() ? stateLayer('selected') : 'transparent',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon name="queue" size={14} color={outlineOpen() ? C.accentText : C.secondary} />
+            </Button>
+          </If>
           <Button
             accessibilityLabel={tr('Find in note')}
             tooltip={textTooltip(() => tr('Find in note · ⌘F'))}
@@ -2298,7 +2111,7 @@ export function NotesStageView(props: {
             notes={store.notes}
             folders={store.folders}
             workspaceDocs={workspaceDocs}
-            outline={outline}
+            outline={() => (sourceMode() ? [] : outline())}
             outgoingLinks={currentOutgoingLinks}
             backlinks={currentBacklinks}
             isPersonalSelected={(id) => docMode() === 'personal' && activePersonalId() === id}
@@ -2749,9 +2562,10 @@ export function NotesStageView(props: {
 
           {/* Raw Markdown Source Editor */}
           <If when={sourceMode() && sessionState().doc !== null}>
-            <View style={{ flex: 1, minHeight: 0, padding: 14 }}>
-              <Input
-                multiline
+            <View style={{ flex: 1, minHeight: 0 }}>
+              <Editor
+                language="markdown"
+                softWrap
                 value={sessionState().doc?.rawDraft ?? sourceDraft()}
                 onChange={({ value }) => {
                   sourceDraft.set(value);
@@ -2759,14 +2573,8 @@ export function NotesStageView(props: {
                 }}
                 style={{
                   flex: 1,
-                  minHeight: 240,
-                  fontFamily: 'monospace',
-                  fontSize: 13,
-                  lineHeight: 21,
-                  color: C.text,
-                  backgroundColor: C.card,
-                  borderRadius: radius(8),
-                  padding: 12,
+                  minHeight: 0,
+                  backgroundColor: C.panel,
                 }}
               />
             </View>
@@ -2847,44 +2655,13 @@ export function NotesStageView(props: {
               if (paste.uris.length > 0) handleFileUris(paste.uris);
               if (paste.files.length > 0) void handlePastedFiles(paste.files);
             }}
-            styles={{
-              root: {
-                color: C.text,
-                ...bodyTextStyle,
-              },
-              placeholder: { color: C.muted },
-              nodes: {
-                'heading[level=1]': {
-                  fontSize: fontSizes.title,
-                  fontWeight: fontWeights.bold,
-                  color: C.text,
-                },
-                'heading[level=2]': {
-                  fontSize: fontSizes.heading,
-                  fontWeight: fontWeights.semibold,
-                  color: C.text,
-                },
-                'heading[level=3]': {
-                  fontSize: fontSizes.body,
-                  fontWeight: fontWeights.semibold,
-                  color: C.text,
-                },
-                blockquote: { color: C.secondary },
-                codeBlock: {
-                  backgroundColor: C.card,
-                  borderRadius: radius(8),
-                  padding: 10,
-                },
-              },
-            }}
+            classes={NOTES_EDITOR_CLASSES}
+            styles={buildNotesEditorStyles(stageProps.fullscreen())}
             style={{
               display: sessionState().doc === null || sourceMode() ? 'none' : 'flex',
               flex: 1,
               minHeight: 0,
               backgroundColor: C.panel,
-              paddingHorizontal: stageProps.fullscreen() ? 48 : 20,
-              paddingTop: 18,
-              paddingBottom: 140,
             }}
           />
           <If when={sessionState().doc !== null}>
@@ -2917,6 +2694,22 @@ export function NotesStageView(props: {
             </View>
           </If>
         </View>
+
+        <If
+          when={
+            outlineOpen() &&
+            !sourceMode() &&
+            sessionState().doc !== null &&
+            !(stageProps.fullscreen() && sidebarOpen())
+          }
+        >
+          <NotesOutlinePanel
+            outline={outline}
+            activeHeadingPos={activeHeadingPos}
+            onJumpToHeading={jumpToHeading}
+            onClose={() => outlineOpen.set(false)}
+          />
+        </If>
       </View>
     </View>
   );
