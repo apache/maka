@@ -434,6 +434,10 @@ export function QuickToolsSettings(props: {
     list.select(item.key);
     selected.set(item);
   };
+  const toggle = (item: UiContributionRef) => {
+    list.focus(item.key);
+    quick.toggleTool(item);
+  };
   const close = () => tool.leave(props.exitTool ?? (() => selected.set(null)));
   const parent = props.input?.settings;
   if (parent)
@@ -576,7 +580,7 @@ export function QuickToolsSettings(props: {
                             leading={mark(item())}
                             checked={quick.toolEnabled(item())}
                             disabled={!quick.ready()}
-                            onPress={() => quick.toggleTool(item())}
+                            onPress={() => toggle(item())}
                           />
                         }
                       >
@@ -604,7 +608,7 @@ export function QuickToolsSettings(props: {
                               accessibilityLabel={quick.title(item())}
                               checked={quick.toolEnabled(item())}
                               disabled={!quick.ready()}
-                              onChange={() => quick.toggleTool(item())}
+                              onChange={() => toggle(item())}
                             />
                           </View>
                         </View>
