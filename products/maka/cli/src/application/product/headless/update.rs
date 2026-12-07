@@ -444,7 +444,7 @@ async fn synchronize_loaded_packages(
     let (next, isolated) = if let Some((mut input, package)) = rebuilt {
         available.push(package);
         let declarations = declarations_from(&available)?;
-        let isolated =
+        let (_, isolated) =
             isolate_incompatible_third_party(&mut input, &declarations, &bundled_ids, |_| None)?;
         (input, isolated)
     } else if loaded
@@ -465,7 +465,12 @@ async fn synchronize_loaded_packages(
     };
     let mut change_lines = changes(Some(&loaded.source().input), &next);
     for item in &isolated {
-        let escaped = item.alias.replace('~', "~0").replace('/', "~1");
+        let escaped = item
+            .path
+            .iter()
+            .map(|seg| seg.replace('~', "~0").replace('/', "~1"))
+            .collect::<Vec<_>>()
+            .join("/");
         change_lines.push(format!(
             "/instances/{escaped}/disabled: false -> true (auto-disabled incompatible third-party plugin {}: {})",
             item.package, item.reason
@@ -523,6 +528,14 @@ async fn synchronize_loaded_packages(
             .begin_application_restore(record.deployment, serde_json::to_vec(&preparation)?)
             .await?;
         super::prepare_saved(store, Roots::Saved).await?;
+        for item in &isolated {
+            eprintln!(
+                "maka: auto-disabled incompatible third-party plugin {} ({}): {}",
+                item.path.join("/"),
+                item.package,
+                item.reason
+            );
+        }
         outcome.applied = true;
     }
     Ok(outcome)
@@ -559,7 +572,7 @@ fn replacement<'a>(
 }
 
 struct IsolatedPlugin {
-    alias: String,
+    path: Vec<String>,
     package: String,
     reason: String,
 }
@@ -582,68 +595,106 @@ fn declarations_from(
     Ok(declarations)
 }
 
+fn has_disabled_prefix(overrides: &[Override], path: &[String]) -> bool {
+    overrides.iter().any(|patch| {
+        patch.disabled == Some(true) && !patch.path.is_empty() && path.starts_with(&patch.path)
+    })
+}
+
+fn is_disabled_in_input(input: &Input, path: &[String]) -> bool {
+    let Some((root, relative)) = path.split_first() else {
+        return false;
+    };
+    if let Some(node) = input.instances.get(root) {
+        node.disabled || (!relative.is_empty() && has_disabled_prefix(&node.overrides, relative))
+    } else {
+        input
+            .base
+            .as_ref()
+            .is_some_and(|base| has_disabled_prefix(&base.overrides, path))
+    }
+}
+
+fn disable_in_input(input: &mut Input, path: &[String]) -> Result<(), HostError> {
+    if path.len() == 1
+        && let Some(node) = input.instances.get_mut(&path[0])
+    {
+        node.disabled = true;
+        return Ok(());
+    }
+    input.override_mut(path)?.disabled = Some(true);
+    Ok(())
+}
+
 /// Keeps built-in product upgrades and cold start resilient when a genuinely
 /// breaking release conflicts with an installed third-party plugin: disables
-/// only the offending third-party instance(s) in place (preserving data,
-/// configuration, and optional bindings) while still failing closed on any
-/// built-in core error.
+/// only the offending third-party instance(s) in place at their exact path
+/// (preserving healthy siblings, baseline packages, data, configuration, and
+/// optional bindings) while still failing closed on any built-in core error.
 fn isolate_incompatible_third_party(
     input: &mut Input,
     declarations: &maka_plugin_core::package::Packages,
     bundled_ids: &BTreeSet<String>,
     replace: impl Fn(&PackageRef) -> Option<PackageRef>,
-) -> Result<Vec<IsolatedPlugin>, HostError> {
-    let mut isolated = Vec::new();
+) -> Result<(Vec<PackageChange>, Vec<IsolatedPlugin>), HostError> {
+    let mut isolated: Vec<IsolatedPlugin> = Vec::new();
+    let mut attempted: BTreeSet<Vec<String>> = BTreeSet::new();
     loop {
         match Plan::prepare_replacing_diagnosed(input, declarations, &Default::default(), &replace)
         {
-            Ok(_) => return Ok(isolated),
+            Ok((_, changes)) => return Ok((changes, isolated)),
             Err(diag) => {
-                let third_party_root = |path: Option<&[String]>| -> Option<String> {
-                    let root = path?.first()?;
-                    let node = input.instances.get(root)?;
-                    if node.disabled {
-                        return None;
-                    }
-                    if input
-                        .ui
-                        .as_ref()
-                        .is_some_and(|ui| ui.path.first() == Some(root))
+                let ui_path = diag.ui_path.as_deref();
+                let pick = |node: &maka_plugin_core::plan::DiagnosticNode| -> Option<(Vec<String>, String)> {
+                    if node.path.is_empty()
+                        || attempted.contains(&node.path)
+                        || is_disabled_in_input(input, &node.path)
                     {
                         return None;
                     }
-                    let PackageSelection::Pinned { package } = &node.package else {
-                        return None;
-                    };
-                    if bundled_ids.contains(&package.id) {
+                    if ui_path.is_some_and(|ui| ui.starts_with(&node.path)) {
                         return None;
                     }
-                    Some(root.clone())
-                };
-                let target = third_party_root(diag.instance_path.as_deref())
-                    .or_else(|| third_party_root(diag.provider_path.as_deref()));
-                let Some(alias) = target else {
-                    return Err(diag.error.into());
-                };
-                let node = input
-                    .instances
-                    .get_mut(&alias)
-                    .expect("third-party instance exists");
-                let package = match &node.package {
-                    PackageSelection::Pinned { package } => {
-                        format!("{}@{}", package.id, package.revision)
+                    let pkg = node.package.as_ref()?;
+                    if bundled_ids.contains(&pkg.id) {
+                        return None;
                     }
-                    PackageSelection::Current => "(current)".into(),
+                    Some((node.path.clone(), format!("{}@{}", pkg.id, pkg.revision)))
                 };
-                node.disabled = true;
-                let reason = diag.error.to_string();
-                eprintln!(
-                    "maka: auto-disabled incompatible third-party plugin {alias} ({package}): {reason}"
-                );
+                let target = diag
+                    .instance
+                    .as_ref()
+                    .and_then(pick)
+                    .or_else(|| diag.provider.as_ref().and_then(pick))
+                    .or_else(|| diag.cycle.iter().find_map(pick));
+                let Some((path, package)) = target else {
+                    if isolated.is_empty() {
+                        return Err(diag.error.into());
+                    }
+                    let causes = isolated
+                        .iter()
+                        .map(|item| {
+                            format!(
+                                "{} ({}): {}",
+                                item.path.join("/"),
+                                item.package,
+                                item.reason
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return Err(format!(
+                        "{} (after attempting to isolate incompatible third-party plugin(s): {causes})",
+                        diag.error
+                    )
+                    .into());
+                };
+                attempted.insert(path.clone());
+                disable_in_input(input, &path)?;
                 isolated.push(IsolatedPlugin {
-                    alias,
+                    path,
                     package,
-                    reason,
+                    reason: diag.error.to_string(),
                 });
             }
         }
@@ -658,12 +709,8 @@ fn updated_source(
 ) -> Result<(Input, Vec<IsolatedPlugin>), HostError> {
     super::decisions::source(&mut input, replacements)?;
     let declarations = declarations_from(available)?;
-    let isolated =
+    let (changes, isolated) =
         isolate_incompatible_third_party(&mut input, &declarations, bundled_ids, |package| {
-            replacement(package, replacements).cloned()
-        })?;
-    let (_, changes) =
-        Plan::prepare_replacing(&input, &declarations, &Default::default(), |package| {
             replacement(package, replacements).cloned()
         })?;
     for PackageChange { path, package } in changes {
@@ -1601,7 +1648,7 @@ mod tests {
         ])
         .unwrap();
         let bundled_ids = BTreeSet::from(["maka.agent".into(), baseline::ID.into()]);
-        let isolated =
+        let (_, isolated) =
             isolate_incompatible_third_party(&mut input, &declarations, &bundled_ids, |_| None)
                 .unwrap();
         assert_eq!(isolated.len(), 2);
@@ -1609,5 +1656,546 @@ mod tests {
         assert!(input.instances["broken-tools"].disabled);
         assert!(!input.instances["healthy"].disabled);
         assert!(Plan::prepare(&input, &declarations, &Default::default()).is_ok());
+    }
+
+    #[test]
+    fn composite_pack_isolates_only_broken_child_preserving_healthy_sibling_and_ui() {
+        let new_agent = host_pkg(
+            "maka.agent",
+            BTreeMap::from([(
+                "toolProviders".into(),
+                Import {
+                    contract: tool_provider_contract(false),
+                    cardinality: Cardinality::Many { min: 0, max: 32 },
+                },
+            )]),
+            BTreeMap::new(),
+        );
+        let broken_tools = host_pkg(
+            "community.pack.tools",
+            BTreeMap::new(),
+            BTreeMap::from([(
+                "tools".into(),
+                Export {
+                    contract: tool_provider_contract(true),
+                    availability: Availability::Required,
+                },
+            )]),
+        );
+        let healthy_notes = host_pkg("community.pack.notes", BTreeMap::new(), BTreeMap::new());
+        let pack_ui = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "community.pack.ui",
+                    "displayName": "Pack UI",
+                    "application": {
+                        "ui": {
+                            "module": "ui/index.js",
+                            "configuration": { "type": "object" },
+                            "imports": {},
+                            "contributions": { "main": { "kind": "root" } }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            ("ui/index.js".into(), b"export default {};".to_vec()),
+        ]))
+        .unwrap();
+        let pack_comp = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "community.pack",
+                "displayName": "Community Pack",
+                "application": {
+                    "composition": {
+                        "children": {
+                            "tools": {
+                                "key": Uuid::from_u128(10),
+                                "package": { "source": "pinned", "package": broken_tools.application_ref() },
+                                "usePackage": "host"
+                            },
+                            "notes": {
+                                "key": Uuid::from_u128(11),
+                                "package": { "source": "pinned", "package": healthy_notes.application_ref() },
+                                "usePackage": "host"
+                            },
+                            "ui": {
+                                "key": Uuid::from_u128(12),
+                                "package": { "source": "pinned", "package": pack_ui.application_ref() },
+                                "usePackage": "ui"
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+
+        let mut input = Input {
+            base: None,
+            ui: Some(maka_plugin_core::composition::UiTarget {
+                path: vec!["pack".into(), "ui".into()],
+                id: "main".into(),
+            }),
+            instances: BTreeMap::from([
+                (
+                    "agent".into(),
+                    pinned_node(
+                        1,
+                        &new_agent,
+                        BTreeMap::from([(
+                            "toolProviders".into(),
+                            vec![Target::Instance {
+                                path: vec!["pack".into(), "tools".into()],
+                                export: "tools".into(),
+                            }],
+                        )]),
+                    ),
+                ),
+                (
+                    "pack".into(),
+                    Node {
+                        key: Uuid::from_u128(2),
+                        package: pack_comp.application_ref().into(),
+                        use_package: PackageUse::Composition,
+                        configuration: NodeConfig::default(),
+                        parameters: NodeConfig::default(),
+                        bindings: BTreeMap::new(),
+                        disabled: false,
+                        overrides: Vec::new(),
+                    },
+                ),
+            ]),
+        };
+
+        let declarations =
+            declarations_from(&[new_agent, broken_tools, healthy_notes, pack_ui, pack_comp])
+                .unwrap();
+        let bundled_ids = BTreeSet::from(["maka.agent".into(), baseline::ID.into()]);
+        let (_, isolated) =
+            isolate_incompatible_third_party(&mut input, &declarations, &bundled_ids, |_| None)
+                .unwrap();
+        assert_eq!(isolated.len(), 1);
+        assert_eq!(isolated[0].path, vec!["pack", "tools"]);
+        assert!(!input.instances["pack"].disabled);
+
+        let plan = Plan::prepare(&input, &declarations, &Default::default()).unwrap();
+        let by_path = |path: &[&str]| {
+            plan.instances()
+                .values()
+                .find(|inst| {
+                    inst.path.len() == path.len() && inst.path.iter().zip(path).all(|(a, b)| a == b)
+                })
+                .expect("instance exists")
+        };
+        assert!(by_path(&["pack", "tools"]).disabled);
+        assert!(!by_path(&["pack", "notes"]).disabled);
+        assert!(!by_path(&["pack", "ui"]).disabled);
+    }
+
+    #[test]
+    fn baseline_overridden_third_party_slot_is_isolated_via_base_override() {
+        let new_agent = host_pkg(
+            "maka.agent",
+            BTreeMap::from([(
+                "toolProviders".into(),
+                Import {
+                    contract: tool_provider_contract(false),
+                    cardinality: Cardinality::Many { min: 0, max: 32 },
+                },
+            )]),
+            BTreeMap::new(),
+        );
+        let default_slot = host_pkg(
+            "maka.default.tools",
+            BTreeMap::new(),
+            BTreeMap::from([(
+                "tools".into(),
+                Export {
+                    contract: tool_provider_contract(false),
+                    availability: Availability::Required,
+                },
+            )]),
+        );
+        let third_party_tools = host_pkg(
+            "community.tools",
+            BTreeMap::new(),
+            BTreeMap::from([(
+                "tools".into(),
+                Export {
+                    contract: tool_provider_contract(true),
+                    availability: Availability::Required,
+                },
+            )]),
+        );
+        let baseline_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": baseline::ID,
+                "displayName": "Maka baseline",
+                "application": {
+                    "composition": {
+                        "children": {
+                            "agent": {
+                                "key": Uuid::from_u128(1),
+                                "package": { "source": "pinned", "package": new_agent.application_ref() },
+                                "usePackage": "host",
+                                "bindings": {
+                                    "toolProviders": [{
+                                        "kind": "instance",
+                                        "path": ["tool-slot"],
+                                        "export": "tools"
+                                    }]
+                                }
+                            },
+                            "tool-slot": {
+                                "key": Uuid::from_u128(2),
+                                "package": { "source": "pinned", "package": default_slot.application_ref() },
+                                "usePackage": "host"
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+
+        let mut input = Input {
+            base: Some(
+                serde_json::from_value(json!({
+                    "package": baseline_pkg.application_ref(),
+                    "overrides": [{
+                        "path": ["tool-slot"],
+                        "package": third_party_tools.application_ref()
+                    }]
+                }))
+                .unwrap(),
+            ),
+            instances: BTreeMap::new(),
+            ui: None,
+        };
+        let declarations =
+            declarations_from(&[new_agent, default_slot, third_party_tools, baseline_pkg]).unwrap();
+        let bundled_ids = BTreeSet::from([
+            "maka.agent".into(),
+            "maka.default.tools".into(),
+            baseline::ID.into(),
+        ]);
+        let (_, isolated) =
+            isolate_incompatible_third_party(&mut input, &declarations, &bundled_ids, |_| None)
+                .unwrap();
+        assert_eq!(isolated.len(), 1);
+        assert_eq!(isolated[0].path, vec!["tool-slot"]);
+        assert_eq!(
+            input.base.as_ref().unwrap().overrides[0].disabled,
+            Some(true)
+        );
+        assert!(Plan::prepare(&input, &declarations, &Default::default()).is_ok());
+    }
+
+    #[test]
+    fn mixed_dependency_cycle_isolates_third_party_while_pure_core_cycle_fails_closed() {
+        let make_node_pkg = |id: &str, import_name: &str, export_name: &str, card: Cardinality| {
+            host_pkg(
+                id,
+                BTreeMap::from([(
+                    import_name.into(),
+                    Import {
+                        contract: bridge_contract(),
+                        cardinality: card,
+                    },
+                )]),
+                BTreeMap::from([(
+                    export_name.into(),
+                    Export {
+                        contract: bridge_contract(),
+                        availability: Availability::Required,
+                    },
+                )]),
+            )
+        };
+        let core_a = make_node_pkg("maka.a", "ext", "a", Cardinality::Optional);
+        let core_b = make_node_pkg("maka.b", "a", "b", Cardinality::One);
+        let third_x = make_node_pkg("community.x", "b", "x", Cardinality::One);
+        let declarations =
+            declarations_from(&[core_a.clone(), core_b.clone(), third_x.clone()]).unwrap();
+        let bundled_ids = BTreeSet::from(["maka.a".into(), "maka.b".into(), baseline::ID.into()]);
+
+        let mut mixed_input = Input {
+            base: None,
+            ui: None,
+            instances: BTreeMap::from([
+                (
+                    "a".into(),
+                    pinned_node(
+                        1,
+                        &core_a,
+                        BTreeMap::from([(
+                            "ext".into(),
+                            vec![Target::Instance {
+                                path: vec!["x".into()],
+                                export: "x".into(),
+                            }],
+                        )]),
+                    ),
+                ),
+                (
+                    "x".into(),
+                    pinned_node(
+                        2,
+                        &third_x,
+                        BTreeMap::from([(
+                            "b".into(),
+                            vec![Target::Instance {
+                                path: vec!["b".into()],
+                                export: "b".into(),
+                            }],
+                        )]),
+                    ),
+                ),
+                (
+                    "b".into(),
+                    pinned_node(
+                        3,
+                        &core_b,
+                        BTreeMap::from([(
+                            "a".into(),
+                            vec![Target::Instance {
+                                path: vec!["a".into()],
+                                export: "a".into(),
+                            }],
+                        )]),
+                    ),
+                ),
+            ]),
+        };
+        let (_, isolated) =
+            isolate_incompatible_third_party(&mut mixed_input, &declarations, &bundled_ids, |_| {
+                None
+            })
+            .unwrap();
+        assert_eq!(isolated.len(), 1);
+        assert_eq!(isolated[0].path, vec!["x"]);
+        assert!(mixed_input.instances["x"].disabled);
+        assert!(Plan::prepare(&mixed_input, &declarations, &Default::default()).is_ok());
+
+        // Pure built-in cycle must still fail closed.
+        let mut pure_input = Input {
+            base: None,
+            ui: None,
+            instances: BTreeMap::from([
+                (
+                    "a".into(),
+                    pinned_node(
+                        1,
+                        &core_a,
+                        BTreeMap::from([(
+                            "ext".into(),
+                            vec![Target::Instance {
+                                path: vec!["b".into()],
+                                export: "b".into(),
+                            }],
+                        )]),
+                    ),
+                ),
+                (
+                    "b".into(),
+                    pinned_node(
+                        3,
+                        &core_b,
+                        BTreeMap::from([(
+                            "a".into(),
+                            vec![Target::Instance {
+                                path: vec!["a".into()],
+                                export: "a".into(),
+                            }],
+                        )]),
+                    ),
+                ),
+            ]),
+        };
+        let err =
+            isolate_incompatible_third_party(&mut pure_input, &declarations, &bundled_ids, |_| {
+                None
+            })
+            .err()
+            .expect("pure built-in cycle must fail closed")
+            .to_string();
+        assert!(err.contains("cyclic capability dependency"), "{err}");
+    }
+
+    #[test]
+    fn required_builtin_binding_and_base_ui_fail_closed_preserving_root_cause() {
+        let new_agent = host_pkg(
+            "maka.agent",
+            BTreeMap::from([(
+                "requiredTool".into(),
+                Import {
+                    contract: tool_provider_contract(false),
+                    cardinality: Cardinality::One,
+                },
+            )]),
+            BTreeMap::from([(
+                "agent".into(),
+                Export {
+                    contract: agent_contract(false, false),
+                    availability: Availability::Required,
+                },
+            )]),
+        );
+        let broken_tools = host_pkg(
+            "community.broken.tools",
+            BTreeMap::new(),
+            BTreeMap::from([(
+                "tools".into(),
+                Export {
+                    contract: tool_provider_contract(true),
+                    availability: Availability::Required,
+                },
+            )]),
+        );
+        let declarations = declarations_from(&[new_agent.clone(), broken_tools.clone()]).unwrap();
+        let bundled_ids = BTreeSet::from(["maka.agent".into(), baseline::ID.into()]);
+        let mut req_input = Input {
+            base: None,
+            ui: None,
+            instances: BTreeMap::from([
+                (
+                    "agent".into(),
+                    pinned_node(
+                        1,
+                        &new_agent,
+                        BTreeMap::from([(
+                            "requiredTool".into(),
+                            vec![Target::Instance {
+                                path: vec!["broken-tools".into()],
+                                export: "tools".into(),
+                            }],
+                        )]),
+                    ),
+                ),
+                (
+                    "broken-tools".into(),
+                    pinned_node(2, &broken_tools, BTreeMap::new()),
+                ),
+            ]),
+        };
+        let err =
+            isolate_incompatible_third_party(&mut req_input, &declarations, &bundled_ids, |_| None)
+                .err()
+                .expect("built-in Cardinality::One on incompatible third-party must fail closed")
+                .to_string();
+        assert!(
+            err.contains("listTools") && err.contains("disabled provider"),
+            "expected fail-closed error preserving contract root cause, got: {err}"
+        );
+
+        // Third-party UI selected via base.ui must be protected and return the contract error directly.
+        let agent_no_req = host_pkg(
+            "maka.agent",
+            BTreeMap::new(),
+            BTreeMap::from([(
+                "agent".into(),
+                Export {
+                    contract: agent_contract(false, false),
+                    availability: Availability::Required,
+                },
+            )]),
+        );
+        let third_party_ui = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "community.custom.ui",
+                    "displayName": "Custom UI",
+                    "application": {
+                        "ui": {
+                            "module": "ui/index.js",
+                            "configuration": { "type": "object" },
+                            "imports": {
+                                "agent": {
+                                    "contract": agent_contract(true, false),
+                                    "cardinality": { "kind": "one" }
+                                }
+                            },
+                            "contributions": { "main": { "kind": "root" } }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            ("ui/index.js".into(), b"export default {};".to_vec()),
+        ]))
+        .unwrap();
+        let baseline_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": baseline::ID,
+                "displayName": "Maka baseline",
+                "application": {
+                    "composition": {
+                        "children": {
+                            "agent": {
+                                "key": Uuid::from_u128(1),
+                                "package": { "source": "pinned", "package": agent_no_req.application_ref() },
+                                "usePackage": "host"
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+        let ui_decls =
+            declarations_from(&[agent_no_req, third_party_ui.clone(), baseline_pkg.clone()])
+                .unwrap();
+        let mut ui_input = Input {
+            base: Some(
+                serde_json::from_value(json!({
+                    "package": baseline_pkg.application_ref(),
+                    "ui": { "path": ["custom-ui"], "id": "main" }
+                }))
+                .unwrap(),
+            ),
+            instances: BTreeMap::from([(
+                "custom-ui".into(),
+                Node {
+                    key: Uuid::from_u128(9),
+                    package: third_party_ui.application_ref().into(),
+                    use_package: PackageUse::Ui,
+                    configuration: NodeConfig::default(),
+                    parameters: NodeConfig::default(),
+                    bindings: BTreeMap::from([(
+                        "agent".into(),
+                        vec![Target::Instance {
+                            path: vec!["agent".into()],
+                            export: "agent".into(),
+                        }],
+                    )]),
+                    disabled: false,
+                    overrides: Vec::new(),
+                },
+            )]),
+            ui: None,
+        };
+        let ui_err =
+            isolate_incompatible_third_party(&mut ui_input, &ui_decls, &bundled_ids, |_| None)
+                .err()
+                .expect("selected base.ui must not be auto-disabled")
+                .to_string();
+        assert!(
+            ui_err.contains("catalog") && !ui_err.contains("disabled"),
+            "expected direct contract error for protected base.ui, got: {ui_err}"
+        );
     }
 }

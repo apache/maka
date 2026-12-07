@@ -658,13 +658,13 @@ fn schemas_structurally_equal(
         return true;
     }
     seen.push(pair);
-    let ok = match sup {
-        serde_json::Value::Object(map) => {
-            if map.contains_key("$dynamicRef") || map.contains_key("$recursiveRef") {
+    let ok = match (sup, sub) {
+        (serde_json::Value::Object(sup_map), serde_json::Value::Object(sub_map)) => {
+            if sup_map.contains_key("$dynamicRef") || sup_map.contains_key("$recursiveRef") {
                 false
-            } else if let serde_json::Value::Object(sub_map) = sub {
-                let ref_ok = match map.get("$ref").and_then(serde_json::Value::as_str) {
-                    Some(ref_str) => match (
+            } else {
+                let ref_ok = match sup_map.get("$ref") {
+                    Some(serde_json::Value::String(ref_str)) => match (
                         resolve_local_ref(sup_root, ref_str),
                         resolve_local_ref(sub_root, ref_str),
                     ) {
@@ -673,41 +673,179 @@ fn schemas_structurally_equal(
                         }
                         _ => false,
                     },
+                    Some(_) => false,
                     None => true,
                 };
                 ref_ok
-                    && map.iter().all(|(k, sv)| {
-                        k == "$defs"
-                            || k == "definitions"
-                            || k == "$ref"
-                            || sub_map.get(k).is_some_and(|bv| {
-                                schemas_structurally_equal(
+                    && sup_map.iter().all(|(k, sv)| {
+                        let Some(bv) = sub_map.get(k) else {
+                            return false;
+                        };
+                        match k.as_str() {
+                            "$defs" | "definitions" | "$ref" => true,
+                            "properties" | "patternProperties" | "dependentSchemas" => {
+                                match (sv, bv) {
+                                    (
+                                        serde_json::Value::Object(sm),
+                                        serde_json::Value::Object(bm),
+                                    ) => sm.iter().all(|(prop, sp)| {
+                                        bm.get(prop).is_some_and(|bp| {
+                                            schemas_structurally_equal(
+                                                sup_root,
+                                                sp,
+                                                sub_root,
+                                                bp,
+                                                seen,
+                                                depth + 1,
+                                            )
+                                        })
+                                    }),
+                                    _ => false,
+                                }
+                            }
+                            "allOf" | "anyOf" | "oneOf" | "prefixItems" => match (sv, bv) {
+                                (serde_json::Value::Array(sa), serde_json::Value::Array(ba)) => {
+                                    sa.iter().zip(ba.iter()).all(|(si, bi)| {
+                                        schemas_structurally_equal(
+                                            sup_root,
+                                            si,
+                                            sub_root,
+                                            bi,
+                                            seen,
+                                            depth + 1,
+                                        )
+                                    })
+                                }
+                                _ => false,
+                            },
+                            "items" => match (sv, bv) {
+                                (serde_json::Value::Array(sa), serde_json::Value::Array(ba)) => {
+                                    sa.iter().zip(ba.iter()).all(|(si, bi)| {
+                                        schemas_structurally_equal(
+                                            sup_root,
+                                            si,
+                                            sub_root,
+                                            bi,
+                                            seen,
+                                            depth + 1,
+                                        )
+                                    })
+                                }
+                                _ => schemas_structurally_equal(
                                     sup_root,
                                     sv,
                                     sub_root,
                                     bv,
                                     seen,
                                     depth + 1,
-                                )
-                            })
+                                ),
+                            },
+                            "additionalProperties"
+                            | "additionalItems"
+                            | "contains"
+                            | "propertyNames"
+                            | "not"
+                            | "if"
+                            | "then"
+                            | "else"
+                            | "unevaluatedProperties"
+                            | "unevaluatedItems"
+                            | "contentSchema" => schemas_structurally_equal(
+                                sup_root,
+                                sv,
+                                sub_root,
+                                bv,
+                                seen,
+                                depth + 1,
+                            ),
+                            "dependencies" => match (sv, bv) {
+                                (serde_json::Value::Object(sm), serde_json::Value::Object(bm)) => {
+                                    sm.iter().all(|(prop, sp)| {
+                                        bm.get(prop).is_some_and(|bp| {
+                                            if sp.is_object() || sp.is_boolean() {
+                                                schemas_structurally_equal(
+                                                    sup_root,
+                                                    sp,
+                                                    sub_root,
+                                                    bp,
+                                                    seen,
+                                                    depth + 1,
+                                                )
+                                            } else {
+                                                !contains_ref(sp) && sp == bp
+                                            }
+                                        })
+                                    })
+                                }
+                                _ => false,
+                            },
+                            "const" | "enum" | "default" | "examples" => true,
+                            _ => !contains_ref(sv) && sv == bv,
+                        }
                     })
-            } else {
-                false
             }
         }
-        serde_json::Value::Array(arr) => {
-            if let serde_json::Value::Array(sub_arr) = sub {
-                arr.iter().zip(sub_arr.iter()).all(|(sv, bv)| {
-                    schemas_structurally_equal(sup_root, sv, sub_root, bv, seen, depth + 1)
-                })
-            } else {
-                false
-            }
-        }
-        _ => true,
+        (serde_json::Value::Bool(_), serde_json::Value::Bool(_)) => true,
+        _ => false,
     };
     seen.pop();
     ok
+}
+
+fn json_numbers_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some(ai), Some(bi)) = (a.as_i64(), b.as_i64()) {
+        return ai == bi;
+    }
+    if let (Some(au), Some(bu)) = (a.as_u64(), b.as_u64()) {
+        return au == bu;
+    }
+    fn int_eq_f64(i: i128, f: f64) -> bool {
+        if !f.is_finite() || f.fract() != 0.0 {
+            return false;
+        }
+        const MAX_EXCLUSIVE: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+        f >= i128::MIN as f64 && f < MAX_EXCLUSIVE && (f as i128) == i
+    }
+    match (
+        a.as_i64(),
+        a.as_u64(),
+        a.as_f64(),
+        b.as_i64(),
+        b.as_u64(),
+        b.as_f64(),
+    ) {
+        (Some(ai), _, _, None, None, Some(bf)) => int_eq_f64(ai as i128, bf),
+        (_, Some(au), _, None, None, Some(bf)) => int_eq_f64(au as i128, bf),
+        (None, None, Some(af), Some(bi), _, _) => int_eq_f64(bi as i128, af),
+        (None, None, Some(af), _, Some(bu), _) => int_eq_f64(bu as i128, af),
+        (None, None, Some(af), None, None, Some(bf)) => af == bf,
+        _ => false,
+    }
+}
+
+fn json_values_equal(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (a, b) {
+        (serde_json::Value::Number(an), serde_json::Value::Number(bn)) => {
+            json_numbers_equal(an, bn)
+        }
+        (serde_json::Value::Array(aa), serde_json::Value::Array(ba)) => {
+            aa.len() == ba.len()
+                && aa
+                    .iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| json_values_equal(x, y))
+        }
+        (serde_json::Value::Object(ao), serde_json::Value::Object(bo)) => {
+            ao.len() == bo.len()
+                && ao
+                    .iter()
+                    .all(|(k, av)| bo.get(k).is_some_and(|bv| json_values_equal(av, bv)))
+        }
+        _ => a == b,
+    }
 }
 
 fn allowed_literals(
@@ -715,87 +853,171 @@ fn allowed_literals(
     schema: &serde_json::Value,
 ) -> Option<Vec<serde_json::Value>> {
     let obj = resolve_node(root, schema)?.as_object()?;
-    if let Some(c) = obj.get("const") {
-        return Some(vec![c.clone()]);
+    match (obj.get("const"), obj.get("enum")) {
+        (Some(c), Some(serde_json::Value::Array(items))) => {
+            if items.iter().any(|item| json_values_equal(c, item)) {
+                Some(vec![c.clone()])
+            } else {
+                Some(Vec::new())
+            }
+        }
+        (Some(_), Some(_)) => None,
+        (Some(c), None) => Some(vec![c.clone()]),
+        (None, Some(serde_json::Value::Array(items))) => Some(items.clone()),
+        _ => None,
     }
-    if let Some(serde_json::Value::Array(items)) = obj.get("enum") {
-        return Some(items.clone());
-    }
-    None
 }
 
-/// Conservatively returns `true` only when no JSON value can satisfy both `a` and `b`.
-fn schemas_disjoint(
-    root: &serde_json::Value,
-    a: &serde_json::Value,
-    b: &serde_json::Value,
+fn types_disjoint(
+    a: &std::collections::BTreeSet<&str>,
+    b: &std::collections::BTreeSet<&str>,
 ) -> bool {
-    let (Some(a), Some(b)) = (resolve_node(root, a), resolve_node(root, b)) else {
-        return false;
-    };
-    if matches!(a, serde_json::Value::Bool(false)) || matches!(b, serde_json::Value::Bool(false)) {
-        return true;
-    }
-    let (serde_json::Value::Object(ao), serde_json::Value::Object(bo)) = (a, b) else {
-        return false;
-    };
-    if let (Some(at), Some(bt)) = (
-        ao.get("type").and_then(json_types),
-        bo.get("type").and_then(json_types),
-    ) && at.is_disjoint(&bt)
-    {
-        return true;
-    }
-    if let (Some(al), Some(bl)) = (allowed_literals(root, a), allowed_literals(root, b))
-        && al.iter().all(|av| !bl.contains(av))
-    {
-        return true;
-    }
-    let (Some(a_req), Some(b_req)) = (required_set(ao), required_set(bo)) else {
-        return false;
-    };
-    let a_props = ao.get("properties").and_then(serde_json::Value::as_object);
-    let b_props = bo.get("properties").and_then(serde_json::Value::as_object);
-    if let (Some(ap), Some(bp)) = (a_props, b_props) {
-        // Internally tagged unions (e.g. #[serde(tag = "kind")]): disjoint required discriminator.
-        for key in a_req.intersection(&b_req) {
-            if let (Some(av), Some(bv)) = (ap.get(*key), bp.get(*key))
-                && schemas_disjoint(root, av, bv)
-            {
-                return true;
-            }
-        }
-        // Externally tagged unions (e.g. {"A": ...} vs {"B": ...} with closed objects).
-        if matches!(
-            bo.get("additionalProperties"),
-            Some(serde_json::Value::Bool(false))
-        ) && a_req.iter().any(|k| !bp.contains_key(*k))
-        {
-            return true;
-        }
-        if matches!(
-            ao.get("additionalProperties"),
-            Some(serde_json::Value::Bool(false))
-        ) && b_req.iter().any(|k| !ap.contains_key(*k))
-        {
-            return true;
-        }
-    }
-    false
+    let overlap_number = (a.contains("number") && b.contains("integer"))
+        || (b.contains("number") && a.contains("integer"));
+    !overlap_number && a.is_disjoint(b)
 }
 
-fn pairwise_disjoint(root: &serde_json::Value, branches: &[serde_json::Value]) -> bool {
-    for i in 0..branches.len() {
-        for j in (i + 1)..branches.len() {
-            if !schemas_disjoint(root, &branches[i], &branches[j]) {
-                return false;
+fn is_exact_object_type(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    obj.get("type")
+        .and_then(json_types)
+        .is_some_and(|types| types.len() == 1 && types.contains("object"))
+}
+
+/// Conservatively returns `true` only when no JSON value accepted by `sub` can
+/// also satisfy `other` (under `mode`: in `OpenOutput`, `other` is a sibling
+/// consumer `oneOf` branch whose `additionalProperties: false` is relaxed, while
+/// `sub` itself is never relaxed).
+fn schemas_disjoint(
+    sub_root: &serde_json::Value,
+    sub: &serde_json::Value,
+    other_root: &serde_json::Value,
+    other: &serde_json::Value,
+    mode: SchemaMode,
+    seen: &mut Vec<(*const serde_json::Value, *const serde_json::Value)>,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return false;
+    }
+    let (Some(sub), Some(other)) = (resolve_node(sub_root, sub), resolve_node(other_root, other))
+    else {
+        return false;
+    };
+    if matches!(sub, serde_json::Value::Bool(false))
+        || matches!(other, serde_json::Value::Bool(false))
+    {
+        return true;
+    }
+    let pair = (
+        sub as *const serde_json::Value,
+        other as *const serde_json::Value,
+    );
+    if seen.contains(&pair) {
+        return false;
+    }
+    seen.push(pair);
+    let result = (|| {
+        let (serde_json::Value::Object(so), serde_json::Value::Object(oo)) = (sub, other) else {
+            return false;
+        };
+        if let Some(serde_json::Value::Array(branches)) =
+            oo.get("anyOf").or_else(|| oo.get("oneOf"))
+            && !branches.is_empty()
+            && branches
+                .iter()
+                .all(|b| schemas_disjoint(sub_root, sub, other_root, b, mode, seen, depth + 1))
+        {
+            return true;
+        }
+        if let (Some(st), Some(ot)) = (
+            so.get("type").and_then(json_types),
+            oo.get("type").and_then(json_types),
+        ) && types_disjoint(&st, &ot)
+        {
+            return true;
+        }
+        if let (Some(sl), Some(ol)) = (
+            allowed_literals(sub_root, sub),
+            allowed_literals(other_root, other),
+        ) && sl
+            .iter()
+            .all(|sv| ol.iter().all(|ov| !json_values_equal(sv, ov)))
+        {
+            return true;
+        }
+        if !is_exact_object_type(so) || !is_exact_object_type(oo) {
+            return false;
+        }
+        let (Some(s_req), Some(o_req)) = (required_set(so), required_set(oo)) else {
+            return false;
+        };
+        let s_props = so.get("properties").and_then(serde_json::Value::as_object);
+        let o_props = oo.get("properties").and_then(serde_json::Value::as_object);
+        if let (Some(sp), Some(op)) = (s_props, o_props) {
+            // Internally tagged unions (e.g. #[serde(tag = "kind")]): disjoint required discriminator.
+            for key in s_req.intersection(&o_req) {
+                if let (Some(sv), Some(ov)) = (sp.get(*key), op.get(*key))
+                    && schemas_disjoint(sub_root, sv, other_root, ov, mode, seen, depth + 1)
+                {
+                    return true;
+                }
             }
         }
-    }
-    true
+        // Externally tagged unions: closed sub forbids a key required by other.
+        if matches!(
+            so.get("additionalProperties"),
+            Some(serde_json::Value::Bool(false))
+        ) && !so.contains_key("patternProperties")
+            && o_req
+                .iter()
+                .any(|k| !s_props.is_some_and(|sp| sp.contains_key(*k)))
+        {
+            return true;
+        }
+        // In Strict mode, other is not relaxed either, so closed other forbidding
+        // a key required by sub also proves disjointness.
+        if mode == SchemaMode::Strict
+            && matches!(
+                oo.get("additionalProperties"),
+                Some(serde_json::Value::Bool(false))
+            )
+            && !oo.contains_key("patternProperties")
+            && s_req
+                .iter()
+                .any(|k| !o_props.is_some_and(|op| op.contains_key(*k)))
+        {
+            return true;
+        }
+        false
+    })();
+    seen.pop();
+    result
 }
 
 impl<'a> SubsumptionCtx<'a> {
+    fn subsumes_one_of(
+        &mut self,
+        sup_one: &'a [serde_json::Value],
+        sub: &'a serde_json::Value,
+        depth: usize,
+    ) -> bool {
+        sup_one.iter().enumerate().any(|(i, sup_branch)| {
+            self.subsumes(sup_branch, sub, false, depth)
+                && sup_one.iter().enumerate().all(|(j, other)| {
+                    i == j
+                        || schemas_disjoint(
+                            self.sub_root,
+                            sub,
+                            self.sup_root,
+                            other,
+                            self.mode,
+                            &mut Vec::new(),
+                            depth,
+                        )
+                })
+        })
+    }
+
     fn subsumes(
         &mut self,
         sup: &'a serde_json::Value,
@@ -923,7 +1145,10 @@ impl<'a> SubsumptionCtx<'a> {
             ) else {
                 return false;
             };
-            if !sub_lits.iter().all(|v| sup_lits.contains(v)) {
+            if !sub_lits
+                .iter()
+                .all(|v| sup_lits.iter().any(|sv| json_values_equal(v, sv)))
+            {
                 return false;
             }
         }
@@ -961,22 +1186,15 @@ impl<'a> SubsumptionCtx<'a> {
         match (sup_obj.get("oneOf"), sub_obj.get("oneOf")) {
             (None, None) => {}
             (Some(serde_json::Value::Array(sup_one)), Some(serde_json::Value::Array(sub_one))) => {
-                if !pairwise_disjoint(self.sup_root, sup_one)
-                    || !sub_one.iter().all(|b| {
-                        sup_one
-                            .iter()
-                            .any(|s| self.subsumes(s, b, false, depth + 1))
-                    })
+                if !sub_one
+                    .iter()
+                    .all(|b| self.subsumes_one_of(sup_one, b, depth + 1))
                 {
                     return false;
                 }
             }
             (Some(serde_json::Value::Array(sup_one)), None) => {
-                if !pairwise_disjoint(self.sup_root, sup_one)
-                    || !sup_one
-                        .iter()
-                        .any(|s| self.subsumes(s, sub, false, depth + 1))
-                {
+                if !self.subsumes_one_of(sup_one, sub, depth + 1) {
                     return false;
                 }
             }
@@ -1210,6 +1428,94 @@ mod tests {
                 }),
                 json!({ "r": 7 }),
             ),
+            // integer overlaps number in JSON Schema, so oneOf(integer, number) rejects 1.
+            (
+                json!({ "oneOf": [{ "type": "integer" }, { "type": "number" }] }),
+                json!({ "type": "integer" }),
+                json!(1),
+            ),
+            // Object keywords without "type": "object" do not constrain non-objects like null.
+            (
+                json!({
+                    "oneOf": [
+                        { "required": ["kind"], "properties": { "kind": { "const": "a" } } },
+                        { "required": ["kind"], "properties": { "kind": { "const": "b" } } }
+                    ]
+                }),
+                json!({ "required": ["kind"], "properties": { "kind": { "const": "a" } } }),
+                json!(null),
+            ),
+            // additionalProperties: false does not forbid keys matched by patternProperties.
+            (
+                json!({
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "required": ["a"],
+                            "properties": { "a": { "type": "string" } },
+                            "patternProperties": { "^x_": { "type": "integer" } },
+                            "additionalProperties": false
+                        },
+                        {
+                            "type": "object",
+                            "required": ["x_1"],
+                            "properties": { "x_1": { "type": "integer" } },
+                            "patternProperties": { "^a$": { "type": "string" } },
+                            "additionalProperties": false
+                        }
+                    ]
+                }),
+                json!({
+                    "type": "object",
+                    "required": ["a", "x_1"],
+                    "properties": { "a": { "type": "string" }, "x_1": { "type": "integer" } },
+                    "additionalProperties": false
+                }),
+                json!({ "a": "ok", "x_1": 1 }),
+            ),
+            // Contradictory const + enum accepts nothing.
+            (
+                json!({ "const": "a", "enum": ["b"] }),
+                json!({ "const": "a" }),
+                json!("a"),
+            ),
+            // JSON Schema numeric equality: 1 == 1.0, so oneOf(const 1, const 1.0) rejects 1.
+            (
+                json!({ "oneOf": [{ "const": 1 }, { "const": 1.0 }] }),
+                json!({ "const": 1 }),
+                json!(1),
+            ),
+            // Property literally named "definitions" or "$ref" must still resolve its $ref target.
+            (
+                json!({
+                    "$defs": { "Payload": { "type": "string" } },
+                    "type": "object",
+                    "required": ["definitions"],
+                    "properties": { "definitions": { "$ref": "#/$defs/Payload" } }
+                }),
+                json!({
+                    "$defs": { "Payload": { "type": "integer" } },
+                    "type": "object",
+                    "required": ["definitions"],
+                    "properties": { "definitions": { "$ref": "#/$defs/Payload" } }
+                }),
+                json!({ "definitions": 42 }),
+            ),
+            (
+                json!({
+                    "$defs": { "T": { "type": "string" } },
+                    "type": "object",
+                    "required": ["$ref"],
+                    "properties": { "$ref": { "$ref": "#/$defs/T" } }
+                }),
+                json!({
+                    "$defs": { "T": { "type": "integer" } },
+                    "type": "object",
+                    "required": ["$ref"],
+                    "properties": { "$ref": { "$ref": "#/$defs/T" } }
+                }),
+                json!({ "$ref": 42 }),
+            ),
         ];
 
         for (sup, sub, witness) in &pairs {
@@ -1224,13 +1530,35 @@ mod tests {
             }
         }
 
-        // Cyclic local `$ref` must terminate cleanly without stack overflow.
+        // Cyclic local `$ref` (including recursive required fields in oneOf) must terminate.
         let cyclic =
             json!({ "$defs": { "Loop": { "$ref": "#/$defs/Loop" } }, "$ref": "#/$defs/Loop" });
         let plain = json!({ "type": "object" });
         assert!(!schema_subsumes(&plain, &cyclic));
         assert!(!schema_subsumes(&cyclic, &plain));
         assert!(!schema_subsumes(&cyclic, &cyclic));
+
+        let recursive_one_of = json!({
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "required": ["next"],
+                    "properties": { "next": { "$ref": "#/$defs/Node" } }
+                }
+            },
+            "oneOf": [{ "$ref": "#/$defs/Node" }, { "$ref": "#/$defs/Node" }]
+        });
+        let recursive_sub = json!({
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "required": ["next"],
+                    "properties": { "next": { "$ref": "#/$defs/Node" } }
+                }
+            },
+            "$ref": "#/$defs/Node"
+        });
+        assert!(!schema_subsumes(&recursive_one_of, &recursive_sub));
     }
 
     #[test]
@@ -1375,6 +1703,72 @@ mod tests {
             1,
             closed.clone(),
             union_v1_broken
+        )));
+
+        // Externally tagged oneOf output: additive payload fields inside one variant pass,
+        // while a dual-tagged object matching both branches is rejected even in OpenOutput.
+        let ext_union_v1 = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["alpha"],
+                    "properties": {
+                        "alpha": {
+                            "type": "object",
+                            "required": ["x"],
+                            "properties": { "x": { "type": "string" } },
+                            "additionalProperties": false
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "required": ["beta"],
+                    "properties": { "beta": { "type": "string" } },
+                    "additionalProperties": false
+                }
+            ]
+        });
+        let ext_union_additive = json!({
+            "type": "object",
+            "required": ["alpha"],
+            "properties": {
+                "alpha": {
+                    "type": "object",
+                    "required": ["x", "extra"],
+                    "properties": {
+                        "x": { "type": "string" },
+                        "extra": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            "additionalProperties": false
+        });
+        let ext_union_dual_tag = json!({
+            "type": "object",
+            "required": ["alpha", "beta"],
+            "properties": {
+                "alpha": {
+                    "type": "object",
+                    "required": ["x"],
+                    "properties": { "x": { "type": "string" } },
+                    "additionalProperties": false
+                },
+                "beta": { "type": "string" }
+            },
+            "additionalProperties": false
+        });
+        assert!(make(1, closed.clone(), ext_union_v1.clone()).accepts(&make(
+            1,
+            closed.clone(),
+            ext_union_additive
+        )));
+        assert!(!make(1, closed.clone(), ext_union_v1).accepts(&make(
+            1,
+            closed.clone(),
+            ext_union_dual_tag
         )));
 
         // Strict contravariant input: provider refusing consumer's optional input is rejected.
