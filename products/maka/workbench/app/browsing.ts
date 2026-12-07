@@ -203,8 +203,17 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
           for (;;) {
             const next = await opened.next();
             if (!owns(read)) return;
-            if (next === null)
+            if (next === null) {
+              if (reconnects < 5) {
+                reconnects += 1;
+                page = null;
+                continuation = null;
+                if (reconnects > 1)
+                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                break;
+              }
               throw new UiError('Conversation updates ended. Refresh to reconnect.');
+            }
             reconnects = 0;
             if (page?.revision === next.revision) continue;
             // Preserve the requested read range, never append across revisions.
@@ -262,7 +271,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
           }
         } catch (reason) {
           if (!owns(read)) return;
-          if (isObservationCancelled(reason) && reconnects < 3) {
+          if (isObservationCancelled(reason) && reconnects < 5) {
             reconnects += 1;
             page = null;
             continuation = null;

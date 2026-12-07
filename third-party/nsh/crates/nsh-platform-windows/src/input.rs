@@ -599,6 +599,23 @@ unsafe extern "system" fn on_timer(
 
 // --- The views' hooks ---------------------------------------------------------------
 
+/// Reload pause: ends active pointer, gesture, and drag state while keeping
+/// mounted view registrations so a cancelled reload resumes intact.
+pub(crate) fn cancel_active(surface: &Surface) {
+    crate::file_drop::clear(surface);
+    let input = &surface.input;
+    input.window_press.borrow_mut().take();
+    for mut pointer in std::mem::take(&mut *input.pointers.borrow_mut()) {
+        release_pressed(surface, &mut pointer);
+    }
+    input.two.borrow_mut().take();
+    input.zoom.borrow_mut().take();
+    input.wheel.borrow_mut().take();
+    input.latch.borrow_mut().take();
+    input.raw.borrow_mut().clear();
+    input.js_block.set(false);
+}
+
 /// Forgets every gesture and the keyboard focus (the app stopped).
 pub(crate) fn reset(surface: &Surface) {
     crate::file_drop::reset(surface);
@@ -1381,6 +1398,9 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
 
 /// A pointer event from the window.
 pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
+    if surface.input_paused.get() {
+        return;
+    }
     // Before the press acts: the focus it moves does not show
     // (`focus-visible:`).
     if event.kind == PointerKind::Down {
@@ -1666,6 +1686,9 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
 
 /// A wheel event from the window.
 pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
+    if surface.input_paused.get() {
+        return;
+    }
     let (x, y) = (event.x, event.y);
     if raw_wheel(surface, &event) {
         return;
@@ -1705,6 +1728,9 @@ pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
 /// is reported to the focused custom view (or heard for Alt's release)
 /// and runs nothing else.
 pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
+    if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
+        return true;
+    }
     if event.down && event.vk == 0x1B && !crate::text_input::composing_focused(surface) {
         crate::text_input::disarm(surface);
     }

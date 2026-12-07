@@ -50,7 +50,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::sync::{Mutex, Notify};
@@ -298,7 +298,8 @@ struct Scope {
     receipts: String,
     journal: Journal,
     requests: Mutex<BTreeMap<Uuid, Arc<Request>>>,
-    binding_retired: AtomicBool,
+    refresh_generation: AtomicU64,
+    retired_generation: AtomicU64,
     upload_updates: tokio::sync::watch::Sender<()>,
     parent: Option<(Weak<Scope>, Uuid)>,
     children: Mutex<BTreeMap<Uuid, Client>>,
@@ -309,6 +310,7 @@ struct Scope {
 }
 struct Request {
     id: Uuid,
+    opened_generation: u64,
     operation: Option<Uuid>,
     observation_ended: AtomicBool,
     preparation: std::sync::Mutex<Option<std::fs::File>>,
@@ -361,7 +363,8 @@ impl Client {
             journal,
             receipts,
             requests: Mutex::new(BTreeMap::new()),
-            binding_retired: AtomicBool::new(false),
+            refresh_generation: AtomicU64::new(1),
+            retired_generation: AtomicU64::new(0),
             upload_updates: tokio::sync::watch::channel(()).0,
             parent: None,
             children: Mutex::new(BTreeMap::new()),
@@ -394,7 +397,8 @@ impl Client {
             receipts: self.0.receipts.clone(),
             journal: self.0.journal.clone(),
             requests: Mutex::new(BTreeMap::new()),
-            binding_retired: AtomicBool::new(false),
+            refresh_generation: AtomicU64::new(1),
+            retired_generation: AtomicU64::new(0),
             upload_updates: self.0.upload_updates.clone(),
             parent: Some((Arc::downgrade(&self.0), id)),
             children: Mutex::new(BTreeMap::new()),
@@ -417,7 +421,12 @@ impl Client {
     /// A typed admission refusal retired this captured service generation.
     /// It does not authorize replaying any request made through this scope.
     pub fn binding_retired(&self) -> bool {
-        self.0.binding_retired.load(Ordering::Acquire)
+        let current = self.0.refresh_generation.load(Ordering::Acquire);
+        self.0.retired_generation.load(Ordering::Acquire) >= current
+    }
+
+    pub fn refresh_generation(&self) -> u64 {
+        self.0.refresh_generation.load(Ordering::Acquire)
     }
 
     pub fn same_admission(&self, other: &Self) -> bool {
@@ -471,7 +480,20 @@ impl Client {
             return Err("client scope is closing".into());
         }
         host.refresh().await?;
-        self.0.binding_retired.store(false, Ordering::Release);
+        self.0.refresh_generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    pub async fn refresh_if_retired(&self) -> Result<()> {
+        let mut host = self.0.host.lock().await;
+        if self.0.opening_stop.is_cancelled() {
+            return Err("client scope is closing".into());
+        }
+        if !self.binding_retired() {
+            return Ok(());
+        }
+        host.refresh().await?;
+        self.0.refresh_generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -489,6 +511,7 @@ impl Client {
             if self.0.opening_stop.is_cancelled() {
                 return Err("client scope is closing".into());
             }
+            let opened_generation = self.0.refresh_generation.load(Ordering::Acquire);
             let description = host.catalogue().describe(endpoint)?.clone();
             let call = host.call(endpoint, method.into(), input, resources);
             let mut ticket = self.0.openings.reserve().map_err(error)?;
@@ -509,6 +532,7 @@ impl Client {
                         };
                         let request = Arc::new(Request {
                             id: Uuid::new_v4(),
+                            opened_generation,
                             operation,
                             observation_ended: AtomicBool::new(false),
                             preparation: std::sync::Mutex::new(preparation),
@@ -544,7 +568,9 @@ impl Client {
     }
     async fn release_if_clean(&self, request: &Request, state: &State) {
         if state.call.binding_retired() {
-            self.0.binding_retired.store(true, Ordering::Release);
+            self.0
+                .retired_generation
+                .fetch_max(request.opened_generation, Ordering::AcqRel);
         }
         if matches!(state.phase, Phase::Complete | Phase::Interrupted)
             || state.call.cleanup_confirmed()

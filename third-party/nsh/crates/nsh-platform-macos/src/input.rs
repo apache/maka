@@ -318,6 +318,28 @@ struct Wheel {
 
 // --- The views' hooks ---------------------------------------------------------------
 
+/// Reload pause: ends active pointer, gesture, and drag state while keeping
+/// mounted view registrations so a cancelled reload resumes intact.
+pub(crate) fn cancel_active(surface: &Surface) {
+    crate::file_drop::clear(surface);
+    let input = &surface.input;
+    input.window_press.borrow_mut().take();
+    input.window_root.borrow_mut().take();
+    input.window_control.borrow_mut().take();
+    if let Some(mut pointer) = input.pointer.borrow_mut().take() {
+        release_pressed(surface, &mut pointer);
+    }
+    input.hosted_left_down.set(false);
+    input.hosted_last.set(None);
+    input.pinch.borrow_mut().take();
+    input.rotation.borrow_mut().take();
+    input.zoom.borrow_mut().take();
+    input.wheel.borrow_mut().take();
+    input.momentum.borrow_mut().take();
+    input.latch.borrow_mut().take();
+    input.js_block.set(false);
+}
+
 /// The app stopped: forgets the pointer, hovered views and gestures.
 pub(crate) fn reset(surface: &Surface) {
     crate::file_drop::reset(surface);
@@ -1155,6 +1177,9 @@ pub(crate) fn event_root(surface: &Surface) -> NshView {
 
 /// A mouse, wheel or trackpad event over the root view.
 pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
+    if surface.input_paused.get() {
+        return;
+    }
     let ty = event.r#type();
     pen_sample(event, ty);
     let root = event_root(surface);
@@ -1416,6 +1441,9 @@ fn context_menu_hop(state: &crate::view::ViewState) -> input::ContextMenuHop {
 /// move that way. Fields keep their keys (they reach the root only when
 /// they do not use them).
 pub(crate) fn key(surface: &Rc<Surface>, event: &NSEvent, down: bool) -> bool {
+    if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
+        return true;
+    }
     // Before the key acts: the focus it moves shows (`focus-visible:`).
     // A modifier alone is a `flagsChanged`, never a key down.
     if down {
@@ -3670,7 +3698,7 @@ pub(crate) fn saw_hosted(surface: &Surface, event: &NSEvent) -> bool {
 /// `onPressOutside` counts it). A press it reports is tracked as theirs
 /// are, so whichever path sees the release ends it once.
 pub(crate) fn report_hosted(surface: &Rc<Surface>, root: Option<NshView>, event: &NSEvent) {
-    if saw_hosted(surface, event) {
+    if surface.input_paused.get() || saw_hosted(surface, event) {
         return;
     }
     let input = &surface.input;
@@ -4102,6 +4130,9 @@ pub(crate) fn scrolling(surface: &Surface, event: &NSEvent) -> bool {
 /// input path as the root's `scrollWheel:` does (not by sending it to the
 /// root, which can no-op when re-entered from a nested AppKit handler).
 pub(crate) fn forward_scroll(surface: &Rc<Surface>, ns_event: &NSEvent) {
+    if surface.input_paused.get() {
+        return;
+    }
     surface.measure(true, || {
         event(surface, ns_event);
         surface.revisit_if_moved();
@@ -4112,6 +4143,9 @@ pub(crate) fn forward_scroll(surface: &Rc<Surface>, ns_event: &NSEvent) {
 /// it), for a gesture that began on a hosted view which then passed it on:
 /// the surface sees a begin before the changes, as for its own gestures.
 pub(crate) fn begin_gesture(surface: &Rc<Surface>, ns_event: &NSEvent) {
+    if surface.input_paused.get() {
+        return;
+    }
     let root = event_root(surface);
     let p = crate::popup::event_point(&root, ns_event).unwrap_or_else(|| {
         root.ns()

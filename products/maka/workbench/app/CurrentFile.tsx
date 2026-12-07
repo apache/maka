@@ -300,7 +300,15 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
           for (;;) {
             const change = await opened.next();
             if (!ownsWatch(watch)) return;
-            if (change === null) throw new UiError('File updates ended. Retry to reconnect.');
+            if (change === null) {
+              if (reconnects < 5) {
+                reconnects += 1;
+                if (reconnects > 1)
+                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                break;
+              }
+              throw new UiError('File updates ended. Retry to reconnect.');
+            }
             reconnects = 0;
             if (change.kind === 'unavailable')
               throw new UiError(
@@ -316,7 +324,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
           }
         } catch (reason) {
           if (!ownsWatch(watch)) return;
-          if (isObservationCancelled(reason) && reconnects < 3) {
+          if (isObservationCancelled(reason) && reconnects < 5) {
             reconnects += 1;
             if (reconnects > 1)
               await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));

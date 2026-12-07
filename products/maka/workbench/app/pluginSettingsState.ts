@@ -106,13 +106,13 @@ export function createPluginSettings(
   const communityQuery = signal(restored?.communityQuery ?? '');
   const loading = signal(false);
   const view = signal(0);
+  const enabled = signal(false);
   let alive = true,
-    enabled = false,
     generation = 0;
   // Continuation failures stop automatic reads until navigation or refresh,
   // while the loaded fields and separately owned editor remain usable.
   let paging: 'ready' | 'loading' | 'failed' = 'ready';
-  const visible = () => alive && enabled && active();
+  const visible = () => alive && enabled() && active();
   const rootUi = createRootUiSettings(runtime, context, visible);
   rootUi.query.set(restored?.interfaceQuery ?? '');
   const action = (): PluginAction => ({
@@ -263,7 +263,7 @@ export function createPluginSettings(
   };
   cleanup(() => {
     alive = false;
-    enabled = false;
+    enabled.set(false);
     cancelRead();
   });
   return {
@@ -597,8 +597,8 @@ export function createPluginSettings(
         ) ?? [],
     ),
     activate() {
-      if (!alive || enabled) return;
-      enabled = true;
+      if (!alive || enabled()) return;
+      enabled.set(true);
       rootUi.activate();
       cancelRead();
       if (!inventory()) void load();
@@ -606,7 +606,7 @@ export function createPluginSettings(
         void readFields(selected()!, inventory()!.source, []);
     },
     deactivate() {
-      enabled = false;
+      enabled.set(false);
       cancelRead();
       discarding.clear();
     },

@@ -83,7 +83,10 @@ export function createSessionGoal(
         while (alive) {
           const next: AgentGoalView | null = await opened.next();
           if (!alive) return;
-          if (next === null) throw new UiError('Goal updates disconnected. Reconnecting…');
+          if (next === null)
+            throw immediateRetry
+              ? new Error('client subscription cancelled')
+              : new UiError('Goal updates disconnected. Reconnecting…');
           immediateRetry = true;
           batch(() => {
             show(next);

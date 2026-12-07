@@ -27,3 +27,17 @@ export const message = (key: MessageKey, values?: UiTextValues): Exclude<UiText,
   key,
   values,
 });
+
+export const errorMessage = (reason: unknown): string =>
+  reason instanceof Error ? reason.message : String(reason);
+
+export function isObservationCancelled(reason: unknown): boolean {
+  const detail = errorMessage(reason);
+  return (
+    detail === 'client subscription cancelled' ||
+    detail === 'original Host registration is no longer available' ||
+    detail === 'agent_closed' ||
+    detail.endsWith('_observation_cancelled') ||
+    detail.endsWith('_observation_closed')
+  );
+}
