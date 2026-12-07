@@ -120,6 +120,44 @@ test('build.mjs rejects missing SKILL.md and symlinks inside declared skill dire
       ),
       /Symlink is not allowed/,
     );
+
+    const outsideSkills = join(work, 'outside-skills');
+    await mkdir(join(outsideSkills, 'alpha'), { recursive: true });
+    await writeFile(
+      join(outsideSkills, 'alpha/SKILL.md'),
+      '---\nname: alpha\ndescription: Escaped\n---\nEscaped.\n',
+    );
+    const ancestorSymlinkPlugin = join(work, 'ancestor-symlink');
+    await mkdir(ancestorSymlinkPlugin, { recursive: true });
+    await writeFile(
+      join(ancestorSymlinkPlugin, 'package.ts'),
+      `export default {
+  schemaVersion: 1,
+  id: 'community.ancestor-symlink-test',
+  displayName: 'Ancestor Symlink Test',
+  skills: ['skills/alpha'],
+  application: {
+    host: {
+      implementation: { kind: 'javascript', module: 'host.mjs' },
+      configuration: { type: 'object' },
+    },
+  },
+};
+`,
+    );
+    await writeFile(
+      join(ancestorSymlinkPlugin, 'host.ts'),
+      'export async function activate() { return {}; }\n',
+    );
+    await symlink(outsideSkills, join(ancestorSymlinkPlugin, 'skills'));
+    await assert.rejects(
+      execFileAsync(
+        process.execPath,
+        [buildScript, '--plugin', ancestorSymlinkPlugin, '--output', join(work, 'out-ancestor')],
+        { cwd: repo, env: { ...process.env, MAKA_JS_DEPS: process.env.MAKA_JS_DEPS || repo } },
+      ),
+      /Symlink is not allowed/,
+    );
   } finally {
     await rm(work, { recursive: true, force: true });
   }

@@ -110,9 +110,9 @@ type ActivePackageMap =
 #[derive(Default)]
 struct PluginSkillCache {
     by_package:
-        BTreeMap<maka_plugin_core::package::PackageRef, Arc<Vec<maka_skills::PreparedPluginSkill>>>,
+        BTreeMap<maka_plugin_core::package::PackageRef, Vec<Arc<maka_skills::PreparedPluginSkill>>>,
     last_packages: Option<Arc<ActivePackageMap>>,
-    snapshot: Arc<Vec<maka_skills::PreparedPluginSkill>>,
+    snapshot: Arc<Vec<Arc<maka_skills::PreparedPluginSkill>>>,
 }
 
 #[derive(Clone)]
@@ -134,7 +134,7 @@ impl ActivePluginSkills {
     async fn load(
         &self,
         scope: &Scope,
-    ) -> Result<Arc<Vec<maka_skills::PreparedPluginSkill>>, String> {
+    ) -> Result<Arc<Vec<Arc<maka_skills::PreparedPluginSkill>>>, String> {
         if scope.cancellation.is_cancelled() {
             return Err("skills_cancelled".into());
         }
@@ -192,21 +192,21 @@ impl ActivePluginSkills {
 
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         for (pkg_ref, skills) in compiled {
-            guard.by_package.insert(pkg_ref, Arc::new(skills));
+            guard.by_package.insert(pkg_ref, skills);
         }
         guard
             .by_package
             .retain(|pkg_ref, _| live.contains_key(pkg_ref));
 
-        // Deterministic ordering and strict uniqueness of plugin:<package_id>:<skill_id>
-        // even when two revisions of the same package_id are simultaneously active.
+        // Deterministic ordering and case-insensitive uniqueness of plugin:<package_id>:<skill_id>
+        // matching Catalog::load lookup semantics even when two revisions of the same package_id are active.
         let mut seen_refs = BTreeSet::new();
         let mut combined = Vec::new();
         for pkg_ref in live.keys() {
             if let Some(pkg_skills) = guard.by_package.get(pkg_ref) {
                 for skill in pkg_skills.iter() {
-                    if seen_refs.insert(skill.reference.clone()) {
-                        combined.push(skill.clone());
+                    if seen_refs.insert(skill.reference.to_lowercase()) {
+                        combined.push(Arc::clone(skill));
                     }
                 }
             }
@@ -223,19 +223,18 @@ impl ActivePluginSkills {
     }
 }
 
+type CompiledPackageSkills = (
+    maka_plugin_core::package::PackageRef,
+    Vec<Arc<maka_skills::PreparedPluginSkill>>,
+);
+
 fn compile_plugin_packages(
     packages: &[(
         maka_plugin_core::package::PackageRef,
         Arc<maka_packages::Package>,
     )],
     cancellation: &tokio_util::sync::CancellationToken,
-) -> Result<
-    Vec<(
-        maka_plugin_core::package::PackageRef,
-        Vec<maka_skills::PreparedPluginSkill>,
-    )>,
-    String,
-> {
+) -> Result<Vec<CompiledPackageSkills>, String> {
     let mut out = Vec::with_capacity(packages.len());
     for (pkg_ref, package) in packages {
         if cancellation.is_cancelled() {
@@ -284,7 +283,7 @@ fn compile_plugin_packages(
                     resources,
                 })
                 .map_err(|_| "skills_discovery_unavailable".to_owned())?;
-            skills.push(compiled);
+            skills.push(Arc::new(compiled));
         }
         skills.sort_by(|a, b| a.skill_id.cmp(&b.skill_id));
         out.push((pkg_ref.clone(), skills));
@@ -377,7 +376,7 @@ impl Library {
     ) -> Result<
         (
             maka_skills::DiscoverySnapshot,
-            Arc<Vec<maka_skills::PreparedPluginSkill>>,
+            Arc<Vec<Arc<maka_skills::PreparedPluginSkill>>>,
         ),
         String,
     > {
@@ -448,7 +447,11 @@ impl Library {
                 skill.shadowed_by,
                 &skill.document.issues,
             );
-            entries.push((entry, skill.content_sha256, skill.document.body));
+            entries.push((
+                entry,
+                skill.content_sha256,
+                EntryBody::Valid(skill.document),
+            ));
         }
         for skill in discovery.rejected {
             let entry = entry(
@@ -465,7 +468,11 @@ impl Library {
                 None,
                 &skill.document.issues,
             );
-            entries.push((entry, skill.content_sha256, skill.document.body));
+            entries.push((
+                entry,
+                skill.content_sha256,
+                EntryBody::Invalid(skill.document),
+            ));
         }
         for (entry, _, _) in &mut entries {
             entry.location = self
@@ -533,12 +540,24 @@ impl Library {
         })
     }
 }
+enum EntryBody {
+    Valid(Arc<maka_skills::SkillDocument>),
+    Invalid(Arc<maka_skills::InvalidDocument>),
+}
+impl EntryBody {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Valid(doc) => &doc.body,
+            Self::Invalid(doc) => &doc.body,
+        }
+    }
+}
 struct Snapshot {
     writable: bool,
     targets: Vec<Target>,
     preferences_writable: bool,
     preference_revision: u64,
-    entries: Vec<(Entry, String, String)>,
+    entries: Vec<(Entry, String, EntryBody)>,
     diagnostics: Vec<String>,
     revision: String,
 }
@@ -645,13 +664,14 @@ impl Snapshot {
         if input.revision != self.revision {
             return Ok(Document::Changed);
         }
-        let Some((entry, _, text)) = self
+        let Some((entry, _, body)) = self
             .entries
             .into_iter()
             .find(|(entry, _, _)| entry.reference == input.reference)
         else {
             return Ok(Document::Unavailable);
         };
+        let text = body.as_str();
         let start = input.offset;
         if start > text.len() || !text.is_char_boundary(start) {
             return Err("skills_position_invalid".into());
@@ -946,16 +966,20 @@ mod plugin_skills_tests {
 
         // 1. Healthy active plugin (also tests bundled precedence via a second skill matching a built-in name,
         //    plus shared leaf skill_id "guide" with pkg_other_guide).
+        let mut long_api_doc = String::from("CreateArtifact accepts html and title.\n");
+        for i in 0..400 {
+            long_api_doc.push_str(&format!(
+                "row-{i:03}: detailed artifact schema reference line padding for multi-page read coverage.\n"
+            ));
+        }
+        long_api_doc.push_str("FINAL_PAGINATION_MARKER\n");
         let healthy_pkg = skill_pkg(
             "community.open-artifacts",
             "Open Artifacts",
             "test.healthy",
             "skills/open-artifacts",
             "---\nname: open-artifacts\ndescription: Author interactive artifacts\n---\nCall CreateArtifact.",
-            Some((
-                "references/api.md",
-                b"CreateArtifact accepts html and title.",
-            )),
+            Some(("references/api.md", long_api_doc.as_bytes())),
         );
         // 2. Plugin whose host activation FAILS: its skill must NEVER become visible.
         let failed_pkg = skill_pkg(
@@ -988,8 +1012,8 @@ mod plugin_skills_tests {
             "community.multi-rev",
             "Multi Rev",
             "test.healthy",
-            "skills/dup-skill",
-            "---\nname: dup-skill\ndescription: Rev 2\n---\nBody rev 2.",
+            "skills/Dup-Skill",
+            "---\nname: dup-skill-upper\ndescription: Rev 2\n---\nBody rev 2.",
             None,
         );
         // 5. Child plugin under a disabled parent composition: cascade-disabled, must not appear.
@@ -1133,7 +1157,7 @@ mod plugin_skills_tests {
                                     "sources": [],
                                     "projectRoots": [],
                                     "preferences": true,
-                                    "manage": false
+                                    "manage": true
                                 }
                             }
                         },
@@ -1327,7 +1351,7 @@ mod plugin_skills_tests {
                             "plugin:community.guide-b:guide",
                         ]
                         .iter()
-                        .all(|r| entries.iter().any(|e| e.reference == *r));
+                        .all(|r| entries.iter().any(|e| e.reference.eq_ignore_ascii_case(r)));
                         if have_all_healthy {
                             return (entries, preference_revision);
                         }
@@ -1354,10 +1378,10 @@ mod plugin_skills_tests {
         );
         assert_eq!(
             refs.iter()
-                .filter(|r| **r == "plugin:community.multi-rev:dup-skill")
+                .filter(|r| r.eq_ignore_ascii_case("plugin:community.multi-rev:dup-skill"))
                 .count(),
             1,
-            "multi-revision package_id must produce a single unique reference"
+            "multi-revision package_id must produce a single case-insensitive unique reference"
         );
 
         let open_entry = entries
@@ -1422,14 +1446,14 @@ mod plugin_skills_tests {
         .unwrap();
         assert!(load_val.to_string().contains("Call CreateArtifact."));
 
-        let res_val = call_skills(
+        let res_page1 = call_skills(
             "load",
             serde_json::to_value(&SkillToolRequest {
                 workspace: None,
                 tools: vec![],
                 input: ModelLoad {
                     name: "plugin:community.open-artifacts:open-artifacts".into(),
-                    revision: search_rev,
+                    revision: search_rev.clone(),
                     resource: Some(maka_agent_facts::read::ReadInput {
                         path: "references/api.md".into(),
                         offset: None,
@@ -1442,9 +1466,72 @@ mod plugin_skills_tests {
         )
         .await
         .unwrap();
-        assert!(res_val.to_string().contains("CreateArtifact accepts html"));
+        assert!(
+            res_page1
+                .to_string()
+                .contains("CreateArtifact accepts html")
+        );
+        let mut cursor = res_page1["next"].clone();
+        assert!(
+            !cursor.is_null(),
+            "large plugin resource must paginate with a non-null next cursor"
+        );
+        let mut saw_final_marker = false;
+        let mut extra_pages = 0;
+        while !cursor.is_null() {
+            extra_pages += 1;
+            let page = call_skills(
+                "load",
+                serde_json::to_value(&SkillToolRequest {
+                    workspace: None,
+                    tools: vec![],
+                    input: serde_json::from_value::<ModelLoad>(cursor).unwrap(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            if page["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("FINAL_PAGINATION_MARKER"))
+            {
+                saw_final_marker = true;
+            }
+            cursor = page["next"].clone();
+            assert!(extra_pages < 20, "pagination loop did not terminate");
+        }
+        assert!(
+            extra_pages >= 1 && saw_final_marker,
+            "following next cursors must reach the final page"
+        );
 
-        // 3. Delete mutation on plugin: ref is rejected (read-only).
+        // 2b. Selecting /skill:plugin:community.guide-b:guide executes guide-b (not guide-a)
+        //     even though both plugins share leaf skill_id "guide" and trailing ':' is punctuation.
+        let prep_val = call_skills(
+            "prepare",
+            serde_json::to_value(&SkillToolRequest {
+                workspace: None,
+                tools: vec![],
+                input: Prepare {
+                    language: maka_agent_facts::language::Language::EN,
+                    message: "Follow /skill:plugin:community.guide-b:guide: strictly".into(),
+                    load_tool: None,
+                    search_tool: None,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let prep_text = prep_val["text"].as_str().expect("ready preparation text");
+        assert!(prep_text.contains("Beta instructions."), "{prep_val}");
+        assert!(!prep_text.contains("Alpha instructions."), "{prep_val}");
+        assert_eq!(
+            prep_val["record"]["invocation"]["receipts"][0]["ref"],
+            json!("plugin:community.guide-b:guide")
+        );
+
+        // 3. Delete mutation on plugin: ref is explicitly rejected as read-only even with manage=true.
         let del_res = mutate_skills(
             "delete",
             serde_json::to_value(&ManageSkill {
@@ -1453,15 +1540,12 @@ mod plugin_skills_tests {
             })
             .unwrap(),
         )
-        .await;
+        .await
+        .expect("delete RPC should return structured ChangeResult::Rejected");
+        let del_change: ChangeResult = serde_json::from_value(del_res.clone()).unwrap();
         assert!(
-            matches!(
-                del_res.clone().and_then(
-                    |v| serde_json::from_value::<ChangeResult>(v).map_err(|e| e.to_string())
-                ),
-                Ok(ChangeResult::Rejected { .. }) | Err(_)
-            ),
-            "plugin skill delete must be rejected: {del_res:?}"
+            matches!(del_change, ChangeResult::Rejected { .. }),
+            "plugin skill delete must return ChangeResult::Rejected when manage=true: {del_res}"
         );
 
         // 4. User preference toggle (disable + pin) works on plugin: ref.

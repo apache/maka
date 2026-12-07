@@ -85,7 +85,7 @@ pub(super) fn is_token(node: &Node) -> bool {
 fn token_ranges(text: &str) -> Vec<Range<usize>> {
     static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?:^|[\t-\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}])(?P<token>/skill:[A-Za-z0-9._-]+|\[[@#](?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka://session/[A-Za-z0-9_-]+\))",
+            r"(?:^|[\t-\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}])(?P<token>/skill:[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*|\[[@#](?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka://session/[A-Za-z0-9_-]+\))",
         )
         .expect("the composer token pattern is valid")
     });

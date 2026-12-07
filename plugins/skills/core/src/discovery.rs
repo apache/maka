@@ -19,7 +19,7 @@
 
 use crate::{InvalidDocument, SkillDocument};
 use crate::{SkillScope, SkillSource};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 mod location;
@@ -66,7 +66,7 @@ pub struct SkillLocation {
 #[derive(Debug, Clone)]
 pub struct DiscoveredSkill {
     pub location: SkillLocation,
-    pub document: SkillDocument,
+    pub document: Arc<SkillDocument>,
     pub content_sha256: String,
     pub shadowed_by: Option<String>,
     pub resources: crate::Resources,
@@ -75,7 +75,7 @@ pub struct DiscoveredSkill {
 #[derive(Debug, Clone)]
 pub struct RejectedSkill {
     pub location: SkillLocation,
-    pub document: InvalidDocument,
+    pub document: Arc<InvalidDocument>,
     pub content_sha256: String,
 }
 
@@ -250,7 +250,7 @@ impl Scan {
             match crate::parse(&String::from_utf8_lossy(&bytes)) {
                 Ok(document) => snapshot.inventory.push(DiscoveredSkill {
                     location,
-                    document,
+                    document: Arc::new(document),
                     content_sha256: maka_agent_facts::artifact::content_digest(&bytes),
                     shadowed_by: None,
                     resources: crate::Resources::capture(
@@ -261,7 +261,7 @@ impl Scan {
                 }),
                 Err(document) => snapshot.rejected.push(RejectedSkill {
                     location,
-                    document: *document,
+                    document: Arc::from(document),
                     content_sha256: maka_agent_facts::artifact::content_digest(&bytes),
                 }),
             }
@@ -283,10 +283,10 @@ pub struct PluginSkillSource {
 #[derive(Debug, Clone)]
 enum PreparedPluginDocument {
     Valid {
-        document: Box<SkillDocument>,
+        document: Arc<SkillDocument>,
         resources: crate::Resources,
     },
-    Rejected(Box<InvalidDocument>),
+    Rejected(Arc<InvalidDocument>),
 }
 
 /// Precompiled immutable plugin skill cached per active package revision so warm
@@ -306,10 +306,10 @@ impl PreparedPluginSkill {
         let content_sha256 = maka_agent_facts::artifact::content_digest(&source.skill_markdown);
         let parsed = match crate::parse(&String::from_utf8_lossy(&source.skill_markdown)) {
             Ok(document) => PreparedPluginDocument::Valid {
-                document: Box::new(document),
+                document: Arc::new(document),
                 resources: crate::Resources::from_package_files(source.resources)?,
             },
-            Err(document) => PreparedPluginDocument::Rejected(document),
+            Err(document) => PreparedPluginDocument::Rejected(Arc::from(document)),
         };
         let reference = format!("plugin:{}:{}", source.package_id, source.skill_id);
         Ok(Self {
@@ -328,7 +328,7 @@ impl DiscoverySnapshot {
     /// Paths are purely logical; no host filesystem capability is created.
     pub fn include_prepared_plugin_skills(
         &mut self,
-        skills: &[PreparedPluginSkill],
+        skills: &[Arc<PreparedPluginSkill>],
         precedence: usize,
     ) {
         for skill in skills {
@@ -349,7 +349,7 @@ impl DiscoverySnapshot {
                 } => {
                     self.inventory.push(DiscoveredSkill {
                         location,
-                        document: (**document).clone(),
+                        document: Arc::clone(document),
                         content_sha256: skill.content_sha256.clone(),
                         shadowed_by: None,
                         resources: resources.clone(),
@@ -358,7 +358,7 @@ impl DiscoverySnapshot {
                 PreparedPluginDocument::Rejected(document) => {
                     self.rejected.push(RejectedSkill {
                         location,
-                        document: (**document).clone(),
+                        document: Arc::clone(document),
                         content_sha256: skill.content_sha256.clone(),
                     });
                 }
@@ -376,7 +376,7 @@ impl DiscoverySnapshot {
         let prepared: Vec<_> = skills
             .iter()
             .cloned()
-            .map(PreparedPluginSkill::compile)
+            .map(|source| PreparedPluginSkill::compile(source).map(Arc::new))
             .collect::<Result<_, _>>()?;
         self.include_prepared_plugin_skills(&prepared, precedence);
         Ok(())
@@ -430,7 +430,7 @@ User instructions";
                 source: SkillSource::Maka,
                 precedence: 0,
             },
-            document: crate::parse(existing_md).unwrap(),
+            document: Arc::new(crate::parse(existing_md).unwrap()),
             content_sha256: maka_agent_facts::artifact::content_digest(existing_md.as_bytes()),
             shadowed_by: None,
             resources: Default::default(),

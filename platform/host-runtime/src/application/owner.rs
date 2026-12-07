@@ -298,6 +298,7 @@ pub(super) struct Owner {
     activations: BTreeMap<InstanceId, Activation>,
     owned: BTreeMap<InstanceId, Owned>,
     sources: BTreeMap<PackageRef, Arc<Package>>,
+    has_skill_packages: bool,
     active_packages: watch::Sender<Arc<BTreeMap<PackageRef, Arc<Package>>>>,
     native: NativeRegistry,
     issuer: Issuer,
@@ -358,6 +359,7 @@ impl Owner {
             origins: BTreeMap::new(),
             activations: BTreeMap::new(),
             owned: BTreeMap::new(),
+            has_skill_packages: sources.values().any(|p| !p.manifest().skills.is_empty()),
             sources,
             active_packages: watch::channel(Arc::new(BTreeMap::new())).0,
             native,
@@ -455,6 +457,9 @@ impl Owner {
                 command = control.recv(), if control_open => match command {
                     Some(Retirement { activation, reply }) => {
                         let result = self.runtime.retire(&activation).map(|_| ()).map_err(|e| e.to_string());
+                        if result.is_ok() {
+                            self.sync_active_packages();
+                        }
                         let _ = reply.send(result);
                     }
                     None => control_open = false,
@@ -596,10 +601,12 @@ impl Owner {
             .collect();
         self.persisted.as_mut().expect("persisted deployment").0 = snapshot;
         self._input = input;
+        self.has_skill_packages = sources.values().any(|p| !p.manifest().skills.is_empty());
         self.sources = sources;
         self.startup_error = None;
         self.initialization_failures.clear();
         self.starting = true;
+        self.sync_active_packages();
         Ok(())
     }
     fn stop(&mut self) {
@@ -613,6 +620,7 @@ impl Owner {
                 .retire(activation)
                 .expect("activation belongs to this owner");
         }
+        self.sync_active_packages();
     }
     fn shutdown_if_idle(&mut self) -> Result<bool> {
         if self.closing {
@@ -709,6 +717,7 @@ impl Owner {
                 self.initialization_failures
                     .insert(retired.instance().clone());
             }
+            self.sync_active_packages();
         }
     }
     fn drive(&mut self) {
@@ -959,10 +968,14 @@ impl Owner {
                 .insert(instance.identity.clone(), source.clone());
         }
         let Some(InstanceEntry::Host(entry)) = instance.entry else {
-            return self
+            let result = self
                 .runtime
                 .publish(&activation, BTreeMap::new())
                 .map_err(|e| e.error.to_string());
+            if result.is_ok() {
+                self.sync_active_packages();
+            }
+            return result;
         };
         let imports = entry
             .imports
@@ -1227,6 +1240,7 @@ impl Owner {
                 self.runtime
                     .retire(&self.activations[&id])
                     .expect("VM activation belongs to owner");
+                self.sync_active_packages();
             }
         }
     }
@@ -2382,7 +2396,9 @@ impl Owner {
                     }
                     Ok(())
                 });
-                if let Err(error) = result {
+                if result.is_ok() {
+                    self.sync_active_packages();
+                } else if let Err(error) = result {
                     if self.closing || was_retiring {
                         // A late successful initializer must still close under
                         // its original resource; retirement is not startup failure.
@@ -2735,12 +2751,15 @@ impl Owner {
         }
     }
     fn sync_active_packages(&self) {
+        if !self.has_skill_packages && self.active_packages.borrow().is_empty() {
+            return;
+        }
         let mut active = BTreeMap::new();
         for activation in self.activations.values() {
             if self
                 .runtime
-                .status(activation)
-                .is_ok_and(|status| status.phase == Phase::Active)
+                .phase(activation)
+                .is_ok_and(|phase| phase == Phase::Active)
                 && let Ok(instance) = self.runtime.instance(activation)
                 && let Some(package) = self.sources.get(&instance.package)
                 && !package.manifest().skills.is_empty()
@@ -2759,7 +2778,6 @@ impl Owner {
         }
     }
     fn publish(&self) {
-        self.sync_active_packages();
         self.updates.send_replace(self.snapshot());
     }
 }

@@ -88,10 +88,18 @@ async function manifestAt(authoring, name, path) {
 
 async function copySkillDirectory(source, skillDir, directory, inputs) {
   packagePath(skillDir);
-  const rootPath = resolve(source, skillDir);
-  const rootStat = await lstat(rootPath).catch(() => null);
-  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    throw new Error(`Invalid skill directory in package: ${skillDir}`);
+  let prefix = '';
+  for (const segment of skillDir.split('/')) {
+    prefix = prefix ? posix.join(prefix, segment) : segment;
+    const absPrefix = resolve(source, prefix);
+    const stat = await lstat(absPrefix).catch(() => null);
+    if (stat?.isSymbolicLink()) {
+      throw new Error(`Symlink is not allowed in packaged skill directory: ${prefix}`);
+    }
+    if (!stat || !stat.isDirectory()) {
+      throw new Error(`Invalid skill directory in package: ${skillDir}`);
+    }
+    inputs.add(absPrefix);
   }
   let sawEntry = false;
   async function walk(relDir) {

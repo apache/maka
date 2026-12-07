@@ -470,19 +470,74 @@ fn candidates(value: serde_json::Value) -> Result<SkillCandidates, String> {
         skills: page
             .matches
             .into_iter()
-            .filter(|entry| {
-                !entry.id.is_empty()
-                    && entry
-                        .id
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            })
-            .map(|entry| SkillCandidate {
-                invocation: format!("/skill:{}", entry.id),
-                reference: entry.reference,
-                name: entry.name,
-                description: entry.description,
+            .filter_map(|entry| {
+                let is_part = |part: &str| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                };
+                let token = if entry.reference.starts_with("plugin:") {
+                    entry
+                        .reference
+                        .split(':')
+                        .all(is_part)
+                        .then_some(entry.reference.as_str())?
+                } else {
+                    is_part(&entry.id).then_some(entry.id.as_str())?
+                };
+                Some(SkillCandidate {
+                    invocation: format!("/skill:{token}"),
+                    reference: entry.reference,
+                    name: entry.name,
+                    description: entry.description,
+                })
             })
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::candidates;
+    use serde_json::json;
+
+    #[test]
+    fn plugin_skill_candidates_preserve_exact_ref_in_invocation() {
+        let revision = maka_agent_facts::artifact::content_digest(b"rev");
+        let parsed = candidates(json!({
+            "revision": revision,
+            "matches": [
+                {
+                    "ref": "plugin:community.guide-a:guide",
+                    "id": "guide",
+                    "name": "alpha-guide",
+                    "description": "Alpha"
+                },
+                {
+                    "ref": "plugin:community.guide-b:guide",
+                    "id": "guide",
+                    "name": "beta-guide",
+                    "description": "Beta"
+                },
+                {
+                    "ref": "user:maka:review",
+                    "id": "review",
+                    "name": "review",
+                    "description": "User review skill"
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.skills.len(), 3);
+        assert_eq!(
+            parsed.skills[0].invocation,
+            "/skill:plugin:community.guide-a:guide"
+        );
+        assert_eq!(
+            parsed.skills[1].invocation,
+            "/skill:plugin:community.guide-b:guide"
+        );
+        assert_eq!(parsed.skills[2].invocation, "/skill:review");
+    }
 }
