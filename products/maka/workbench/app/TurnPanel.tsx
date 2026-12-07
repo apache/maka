@@ -201,14 +201,20 @@ export function canonicalCallForTool(
   return undefined;
 }
 
-type CanonicalCall = Parameters<typeof activityTitle>[0];
+type CanonicalCall =
+  | (NonNullable<Parameters<typeof activityTitle>[0]> & {
+      dispatched?: boolean;
+    })
+  | null
+  | undefined;
 
 function runningToolTitle(
   tool: ToolActivity,
   call: CanonicalCall,
   plugins?: ToolRendererLookup | null,
 ): string {
-  const phase = tool.phase === 'preparing' ? tr('Preparing tool') : tr('Running tool');
+  const phase =
+    tool.phase === 'preparing' && !call?.dispatched ? tr('Preparing tool') : tr('Running tool');
   const title = tool.title
     ? displayText(tool.title)
     : call?.presentation

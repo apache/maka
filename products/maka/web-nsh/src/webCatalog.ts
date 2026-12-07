@@ -22,6 +22,7 @@ import * as conversationsUi from '../../../../plugins/agent/conversations/ui/ind
 import * as composerUi from '../../../../plugins/agent/composer/ui/index';
 import * as workspaceFilesUi from '../../../../plugins/workspace/workspace-files/ui/index';
 import * as notesUi from '../../../../plugins/application/notes/ui/index';
+import { localizedTitle } from '../../../../plugins/shared/manifest-i18n';
 import * as settingsUi from '../../../../plugins/settings/settings/ui';
 import { webHostRuntime } from './webHost';
 
@@ -332,19 +333,19 @@ export function buildWebUiCatalog() {
           'note-list': {
             kind: 'tool_renderer',
             presentation: 'maka.notes.Notes@1/list',
-            title: text('List notes'),
+            title: localizedTitle('List notes'),
             icon: 'note',
           },
           'note-read': {
             kind: 'tool_renderer',
             presentation: 'maka.notes.Notes@1/read',
-            title: text('Read note'),
+            title: localizedTitle('Read note'),
             icon: 'note',
           },
           'note-write': {
             kind: 'tool_renderer',
             presentation: 'maka.notes.Notes@1/write',
-            title: text('Write note'),
+            title: localizedTitle('Write note'),
             icon: 'note',
           },
         },

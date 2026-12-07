@@ -317,7 +317,7 @@ impl EntryDeclaration {
             if !self
                 .exports
                 .get(name)
-                .is_some_and(|declared| declared.contract.accepts(contract(value)))
+                .is_some_and(|declared| declared.contract == *contract(value))
             {
                 return Err(Error::Contract(format!(
                     "undeclared or changed export: {name}"

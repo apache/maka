@@ -315,19 +315,22 @@ impl Contract {
             (
                 Interface::Service { methods: required },
                 Interface::Service { methods: provided },
-            ) => required.iter().all(|(name, req)| {
-                provided.get(name).is_some_and(|prov| {
-                    req.mode == prov.mode
-                        && req.resources == prov.resources
-                        && schema_subsumes(&prov.input, &req.input)
-                        && schema_subsumes(&req.output, &prov.output)
-                        && match (&req.progress, &prov.progress) {
-                            (None, None) => true,
-                            (Some(r), Some(p)) => schema_subsumes(r, p),
-                            _ => false,
-                        }
-                })
-            }),
+            ) => {
+                required.len() == provided.len()
+                    && required.iter().all(|(name, req)| {
+                        provided.get(name).is_some_and(|prov| {
+                            req.mode == prov.mode
+                                && req.resources == prov.resources
+                                && schema_subsumes(&prov.input, &req.input)
+                                && schema_subsumes(&req.output, &prov.output)
+                                && match (&req.progress, &prov.progress) {
+                                    (None, None) => true,
+                                    (Some(r), Some(p)) => schema_subsumes(r, p),
+                                    _ => false,
+                                }
+                        })
+                    })
+            }
             (Interface::Value { schema: req }, Interface::Value { schema: prov }) => {
                 schema_subsumes(req, prov)
             }
@@ -346,11 +349,15 @@ impl Contract {
     }
 }
 
+const MAX_SCHEMA_DEPTH: usize = 64;
+const MAX_REF_HOPS: usize = 16;
+
 /// Returns `true` only when every JSON value accepted by `sub` is guaranteed to
-/// be accepted by `sup`. Unrecognized schema keywords require exact equality.
+/// be accepted by `sup`. Unrecognized or cross-keyword schema constructs are
+/// rejected unless the whole subtree is identical without cross-root `$ref`s.
 fn schema_subsumes(sup: &serde_json::Value, sub: &serde_json::Value) -> bool {
-    let mut visited = std::collections::BTreeSet::new();
-    schema_subsumes_inner(sup, sup, sub, sub, &mut visited)
+    let mut active = Vec::new();
+    schema_subsumes_inner(sup, sup, sub, sub, &mut active, false, 0)
 }
 
 fn contains_ref(value: &serde_json::Value) -> bool {
@@ -399,11 +406,33 @@ fn extract_pure_ref(schema: &serde_json::Value) -> Option<&str> {
     for (k, v) in map {
         match k.as_str() {
             "$ref" => found = v.as_str(),
-            "description" | "title" | "default" | "$schema" => {}
+            "description" | "title" | "default" | "$schema" | "$defs" | "definitions" => {}
             _ => return None,
         }
     }
     found
+}
+
+/// Follows local `$ref` chains and single-element `allOf` wrappers without
+/// structural progress. Returns `None` on unresolvable references or cycles.
+fn resolve_node<'a>(
+    root: &'a serde_json::Value,
+    mut current: &'a serde_json::Value,
+) -> Option<&'a serde_json::Value> {
+    let mut seen: Vec<*const serde_json::Value> = Vec::new();
+    for _ in 0..MAX_REF_HOPS {
+        current = unwrap_trivial_wrapper(current);
+        let Some(ref_str) = extract_pure_ref(current) else {
+            return Some(current);
+        };
+        let ptr = current as *const serde_json::Value;
+        if seen.contains(&ptr) {
+            return None;
+        }
+        seen.push(ptr);
+        current = resolve_local_ref(root, ref_str)?;
+    }
+    None
 }
 
 fn json_types(value: &serde_json::Value) -> Option<std::collections::BTreeSet<&str>> {
@@ -435,37 +464,20 @@ fn schema_subsumes_inner(
     sup: &serde_json::Value,
     sub_root: &serde_json::Value,
     sub: &serde_json::Value,
-    visited: &mut std::collections::BTreeSet<(String, String)>,
+    active: &mut Vec<(*const serde_json::Value, *const serde_json::Value)>,
+    stepped: bool,
+    depth: usize,
 ) -> bool {
-    let sup = unwrap_trivial_wrapper(sup);
-    let sub = unwrap_trivial_wrapper(sub);
-
-    let sup_ref = extract_pure_ref(sup);
-    let sub_ref = extract_pure_ref(sub);
-    if sup_ref.is_some() || sub_ref.is_some() {
-        let key = (
-            sup_ref.unwrap_or("").to_string(),
-            sub_ref.unwrap_or("").to_string(),
-        );
-        if sup_ref.is_some() && sub_ref.is_some() && !visited.insert(key.clone()) {
-            return true;
-        }
-        let next_sup = match sup_ref {
-            Some(r) => match resolve_local_ref(sup_root, r) {
-                Some(target) => target,
-                None => return sup == sub,
-            },
-            None => sup,
-        };
-        let next_sub = match sub_ref {
-            Some(r) => match resolve_local_ref(sub_root, r) {
-                Some(target) => target,
-                None => return sup == sub,
-            },
-            None => sub,
-        };
-        return schema_subsumes_inner(sup_root, next_sup, sub_root, next_sub, visited);
+    if depth >= MAX_SCHEMA_DEPTH {
+        return false;
     }
+
+    let Some(sup) = resolve_node(sup_root, sup) else {
+        return false;
+    };
+    let Some(sub) = resolve_node(sub_root, sub) else {
+        return false;
+    };
 
     if sup == sub && (sup_root == sub_root || !contains_ref(sup)) {
         return true;
@@ -474,6 +486,28 @@ fn schema_subsumes_inner(
     {
         return true;
     }
+
+    let pair = (
+        sup as *const serde_json::Value,
+        sub as *const serde_json::Value,
+    );
+    if active.contains(&pair) {
+        return stepped;
+    }
+    active.push(pair);
+    let result = schema_subsumes_object(sup_root, sup, sub_root, sub, active, depth);
+    active.pop();
+    result
+}
+
+fn schema_subsumes_object(
+    sup_root: &serde_json::Value,
+    sup: &serde_json::Value,
+    sub_root: &serde_json::Value,
+    sub: &serde_json::Value,
+    active: &mut Vec<(*const serde_json::Value, *const serde_json::Value)>,
+    depth: usize,
+) -> bool {
     let (serde_json::Value::Object(sup_obj), serde_json::Value::Object(sub_obj)) = (sup, sub)
     else {
         return false;
@@ -495,11 +529,45 @@ fn schema_subsumes_inner(
         "allOf",
     ];
 
-    // Any keyword not explicitly modeled here must match identically on both sides.
+    // Pure value-domain constraints that never alter sibling property/item evaluation.
+    const EXACT_VALUE_KEYWORDS: &[&str] = &[
+        "enum",
+        "const",
+        "format",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "minProperties",
+        "maxProperties",
+    ];
+
+    // Reject unknown or cross-keyword constructs (e.g. `oneOf`, `not`, `patternProperties`,
+    // `unevaluatedProperties`, `if`/`then`/`else`) unless handled by exact-equality fast path.
     for key in sup_obj.keys().chain(sub_obj.keys()) {
-        if !HANDLED.contains(&key.as_str()) && sup_obj.get(key) != sub_obj.get(key) {
-            return false;
+        let k = key.as_str();
+        if HANDLED.contains(&k) {
+            continue;
         }
+        if EXACT_VALUE_KEYWORDS.contains(&k) {
+            let sv = sup_obj.get(key);
+            let bv = sub_obj.get(key);
+            if sv != bv
+                || (sup_root != sub_root
+                    && (sv.is_some_and(contains_ref) || bv.is_some_and(contains_ref)))
+            {
+                return false;
+            }
+            continue;
+        }
+        return false;
     }
 
     // Compare `type` (superset must include every type allowed by subset).
@@ -521,26 +589,24 @@ fn schema_subsumes_inner(
         (None, None) => {}
         (Some(serde_json::Value::Array(sup_any)), Some(serde_json::Value::Array(sub_any))) => {
             if !sub_any.iter().all(|b| {
-                sup_any
-                    .iter()
-                    .any(|s| schema_subsumes_inner(sup_root, s, sub_root, b, visited))
+                sup_any.iter().any(|s| {
+                    schema_subsumes_inner(sup_root, s, sub_root, b, active, false, depth + 1)
+                })
             }) {
                 return false;
             }
         }
         (Some(serde_json::Value::Array(sup_any)), None) => {
-            if !sup_any
-                .iter()
-                .any(|s| schema_subsumes_inner(sup_root, s, sub_root, sub, visited))
-            {
+            if !sup_any.iter().any(|s| {
+                schema_subsumes_inner(sup_root, s, sub_root, sub, active, false, depth + 1)
+            }) {
                 return false;
             }
         }
         (None, Some(serde_json::Value::Array(sub_any))) => {
-            if !sub_any
-                .iter()
-                .all(|b| schema_subsumes_inner(sup_root, sup, sub_root, b, visited))
-            {
+            if !sub_any.iter().all(|b| {
+                schema_subsumes_inner(sup_root, sup, sub_root, b, active, false, depth + 1)
+            }) {
                 return false;
             }
         }
@@ -553,11 +619,9 @@ fn schema_subsumes_inner(
         (Some(serde_json::Value::Array(sup_all)), Some(serde_json::Value::Array(sub_all)))
             if sup_all.len() == sub_all.len() =>
         {
-            if !sup_all
-                .iter()
-                .zip(sub_all.iter())
-                .all(|(s, b)| schema_subsumes_inner(sup_root, s, sub_root, b, visited))
-            {
+            if !sup_all.iter().zip(sub_all.iter()).all(|(s, b)| {
+                schema_subsumes_inner(sup_root, s, sub_root, b, active, false, depth + 1)
+            }) {
                 return false;
             }
         }
@@ -576,7 +640,15 @@ fn schema_subsumes_inner(
     let default_open = serde_json::Value::Bool(true);
     let sup_add = sup_obj.get("additionalProperties").unwrap_or(&default_open);
     let sub_add = sub_obj.get("additionalProperties").unwrap_or(&default_open);
-    if !schema_subsumes_inner(sup_root, sup_add, sub_root, sub_add, visited) {
+    if !schema_subsumes_inner(
+        sup_root,
+        sup_add,
+        sub_root,
+        sub_add,
+        active,
+        true,
+        depth + 1,
+    ) {
         return false;
     }
 
@@ -594,14 +666,30 @@ fn schema_subsumes_inner(
 
     for (k, sub_prop) in sub_props {
         let sup_target = sup_props.get(k).unwrap_or(sup_add);
-        if !schema_subsumes_inner(sup_root, sup_target, sub_root, sub_prop, visited) {
+        if !schema_subsumes_inner(
+            sup_root,
+            sup_target,
+            sub_root,
+            sub_prop,
+            active,
+            true,
+            depth + 1,
+        ) {
             return false;
         }
     }
     for (k, sup_prop) in sup_props {
         if !sub_props.contains_key(k)
             && !matches!(sub_add, serde_json::Value::Bool(false))
-            && !schema_subsumes_inner(sup_root, sup_prop, sub_root, sub_add, visited)
+            && !schema_subsumes_inner(
+                sup_root,
+                sup_prop,
+                sub_root,
+                sub_add,
+                active,
+                true,
+                depth + 1,
+            )
         {
             return false;
         }
@@ -613,12 +701,15 @@ fn schema_subsumes_inner(
         (Some(s), Some(b))
             if (s.is_object() || s.is_boolean()) && (b.is_object() || b.is_boolean()) =>
         {
-            if !schema_subsumes_inner(sup_root, s, sub_root, b, visited) {
+            if !schema_subsumes_inner(sup_root, s, sub_root, b, active, true, depth + 1) {
                 return false;
             }
         }
         (s, b) => {
-            if s != b {
+            if s != b
+                || (sup_root != sub_root
+                    && (s.is_some_and(contains_ref) || b.is_some_and(contains_ref)))
+            {
                 return false;
             }
         }
@@ -626,7 +717,6 @@ fn schema_subsumes_inner(
 
     true
 }
-
 impl Cardinality {
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if let Self::Many { min, max } = self
@@ -779,6 +869,67 @@ mod tests {
         let provider_old_in = service_contract(1, empty_in, json!({"type": "object"}));
         assert!(!consumer_new_in.accepts(&provider_old_in));
         assert!(provider_old_in.accepts(&consumer_new_in));
+    }
+
+    #[test]
+    fn schema_subsumes_rejects_ref_def_breaks_anyof_pollution_cycles_and_cross_keywords() {
+        // 1. Unmodeled `oneOf` referencing mutated `$defs` must be rejected.
+        let oneof_str = json!({
+            "$defs": { "Level": { "type": "string", "enum": ["low", "high"] } },
+            "oneOf": [{ "type": "object", "properties": { "level": { "$ref": "#/$defs/Level" } } }]
+        });
+        let oneof_int = json!({
+            "$defs": { "Level": { "type": "integer" } },
+            "oneOf": [{ "type": "object", "properties": { "level": { "$ref": "#/$defs/Level" } } }]
+        });
+        assert!(!schema_subsumes(&oneof_str, &oneof_int));
+
+        // 2. Failed `anyOf` branch must backtrack active pairs so sibling branch cannot misclassify.
+        let anyof_sup = json!({
+            "$defs": { "A": { "type": "string" } },
+            "anyOf": [
+                { "type": "object", "properties": { "x": { "$ref": "#/$defs/A" }, "y": { "type": "number" } } },
+                { "type": "object", "properties": { "x": { "$ref": "#/$defs/A" }, "y": { "type": "string" } } }
+            ]
+        });
+        let anyof_sub = json!({
+            "$defs": { "B": { "type": "boolean" } },
+            "type": "object",
+            "properties": { "x": { "$ref": "#/$defs/B" }, "y": { "type": "string" } }
+        });
+        assert!(!schema_subsumes(&anyof_sup, &anyof_sub));
+
+        // 3. One-sided cyclic `$ref` terminates safely and is rejected (no stack overflow).
+        let cyclic_ref = json!({
+            "$defs": { "Loop": { "$ref": "#/$defs/Loop" } },
+            "$ref": "#/$defs/Loop"
+        });
+        let plain = json!({ "type": "object" });
+        assert!(!schema_subsumes(&plain, &cyclic_ref));
+        assert!(!schema_subsumes(&cyclic_ref, &plain));
+        assert!(!schema_subsumes(&cyclic_ref, &cyclic_ref));
+
+        // 4. Cross-keyword `patternProperties` and `unevaluatedProperties` are rejected conservatively.
+        let pat_sup = json!({
+            "properties": { "x_1": { "type": "number" } },
+            "patternProperties": { "^x_": { "type": "string" } },
+            "additionalProperties": false
+        });
+        let pat_sub = json!({
+            "patternProperties": { "^x_": { "type": "string" } },
+            "additionalProperties": false
+        });
+        assert!(!schema_subsumes(&pat_sup, &pat_sub));
+
+        let uneval_sup = json!({
+            "allOf": [{ "properties": { "a": { "type": "string" } } }],
+            "unevaluatedProperties": false
+        });
+        let uneval_sub = json!({
+            "allOf": [{ "properties": { "a": { "type": "string" }, "b": { "type": "string" } } }],
+            "unevaluatedProperties": false
+        });
+        assert!(!schema_subsumes(&uneval_sup, &uneval_sub));
     }
 
     impl Contract {
