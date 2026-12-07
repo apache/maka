@@ -123,6 +123,45 @@ export type PluginSettingsSnapshot = {
   tab?: PluginSettingsTab;
   communityCategory?: CommunityPluginCategory;
 };
+// Hot-reloading Settings hands off the previous bundle's snapshot by
+// (instance, packageId); normalize pre-grouping { fields, editor } once at this boundary.
+export function normalizeRestoredSnapshot(restored?: PluginSettingsSnapshot) {
+  const raw = restored as
+    | (PluginSettingsSnapshot & {
+        fields?: Fields | null;
+        editor?: Editor | { field: SettingField; value: SettingValue | null } | null;
+      })
+    | undefined;
+  const inventory = raw?.inventory ?? null;
+  const selected = raw?.selected ?? null;
+  const legacyFields = raw?.fields ?? null;
+  let detailFields: DetailFields | null = raw?.detailFields ?? null;
+  if (
+    !detailFields &&
+    selected &&
+    legacyFields &&
+    same(selected.instance, legacyFields.instance) &&
+    legacyFields.path.length > 0
+  ) {
+    detailFields = { kind: 'nested', instance: selected, page: legacyFields };
+  }
+  let editor: Editor | null = null;
+  if (raw?.editor) {
+    if ('instance' in raw.editor && raw.editor.instance) {
+      editor = raw.editor;
+    } else if (selected && (!legacyFields || same(selected.instance, legacyFields.instance))) {
+      const path =
+        detailFields?.kind === 'nested' ? detailFields.page.path : (legacyFields?.path ?? []);
+      editor = {
+        instance: selected,
+        path,
+        field: raw.editor.field,
+        value: raw.editor.value,
+      };
+    }
+  }
+  return { inventory, selected, detailFields, editor };
+}
 export function createPluginSettings(
   host: Host,
   operations: SettingsOperations,
@@ -131,10 +170,11 @@ export function createPluginSettings(
   context: UiContext,
   restored?: PluginSettingsSnapshot,
 ) {
-  const inventory = signal<Inventory | null>(restored?.inventory ?? null);
-  const selected = signal<ManagedInstance | null>(restored?.selected ?? null);
-  const detailFields = signal<DetailFields | null>(restored?.detailFields ?? null);
-  const editor = signal<Editor | null>(restored?.editor ?? null);
+  const normalized = normalizeRestoredSnapshot(restored);
+  const inventory = signal<Inventory | null>(normalized.inventory);
+  const selected = signal<ManagedInstance | null>(normalized.selected);
+  const detailFields = signal<DetailFields | null>(normalized.detailFields);
+  const editor = signal<Editor | null>(normalized.editor);
   const query = signal(restored?.query ?? '');
   const tab = signal<PluginSettingsTab>(restored?.tab ?? 'installed');
   const installingCommunity = signal<string | null>(null);
@@ -290,9 +330,12 @@ export function createPluginSettings(
   const allGroups = computed<PluginEntryGroup[]>(() =>
     groupManagedInstances(inventory()?.instances ?? []),
   );
-  const groupFor = (instance: ManagedInstance | null): PluginEntryGroup | null => {
+  const groupFor = (
+    instance: ManagedInstance | null,
+    groups: readonly PluginEntryGroup[] = allGroups(),
+  ): PluginEntryGroup | null => {
     if (!instance) return null;
-    const found = allGroups().find((group) =>
+    const found = groups.find((group) =>
       group.members.some((member) => same(member.instance, instance.instance)),
     );
     if (found) return found;
@@ -403,7 +446,8 @@ export function createPluginSettings(
       const retained = keep
         ? (instances.find((instance) => same(instance.instance, keep)) ?? null)
         : null;
-      const retainedGroup = groupFor(retained);
+      const groups = groupManagedInstances(instances);
+      const retainedGroup = groupFor(retained, groups);
       batch(() => {
         inventory.set({ source: first.source, instances });
         selected.set(retainedGroup?.primary ?? retained);
