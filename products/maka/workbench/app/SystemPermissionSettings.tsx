@@ -20,6 +20,7 @@
 import { cleanup, computed, effect, Notifications, Text, untracked, View } from 'nsh';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
+  RowLine,
   SettingsBody,
   SettingsLede,
   SettingsRow,
@@ -282,7 +283,10 @@ export function SystemPermissionSettings({
             <NotificationPermissionRow owner={owner} />
           </If>
           <If when={owner.desktopError()}>
-            <SettingsProblem message={owner.desktopError()} retry={owner.refresh} />
+            <View style={{ paddingVertical: 8 }}>
+              <RowLine />
+              <SettingsProblem message={owner.desktopError()} retry={owner.refresh} />
+            </View>
           </If>
           <If when={!owner.desktop() && !owner.desktopError()}>
             <SettingsSkeleton rows={3} />

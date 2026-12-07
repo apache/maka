@@ -183,7 +183,9 @@ export function createPermissionSettings(client: Client) {
         else stopGuide();
       } catch (e) {
         if (target === guide) {
-          actionError.set(String(e));
+          const message = String(e);
+          const sectionError = target.subject === 'desktop' ? desktopError() : hostError();
+          if (sectionError !== message) actionError.set(message);
           stopGuide();
         }
       }
@@ -205,8 +207,10 @@ export function createPermissionSettings(client: Client) {
         }
       } catch (e) {
         if (token === observation) {
+          const message = String(e);
           store(null);
-          error(String(e));
+          error(message);
+          if (actionError() === message) actionError.set('');
         }
       }
     }
