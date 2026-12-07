@@ -700,6 +700,7 @@ pub fn spawn_restarted_desktop(new_executable: &Path, root: Option<&Path>) -> Re
         "MAKA_HOST_ENDPOINT",
         "MAKA_HOST_EPOCH",
         "MAKA_LAUNCHER",
+        RELAUNCH_SUPPORTED_ENV,
     ] {
         command.env_remove(stale);
     }

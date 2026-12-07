@@ -205,8 +205,10 @@ export function createPermissionSettings(client: Client) {
         }
       } catch (e) {
         if (token === observation) {
+          const message = String(e);
           store(null);
-          error(String(e));
+          error(message);
+          if (actionError() === message) actionError.set('');
         }
       }
     }

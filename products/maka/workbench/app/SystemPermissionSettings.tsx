@@ -263,15 +263,9 @@ export function SystemPermissionSettings({
     if (!state) return false;
     return state !== 'missing' || desktopLeaseHost.hasDeclaredCapability('keyMapping');
   });
-  const showActionError = () =>
-    Boolean(
-      owner.actionError() &&
-        owner.actionError() !== owner.desktopError() &&
-        owner.actionError() !== owner.hostError(),
-    );
   return (
     <SettingsBody>
-      <If when={showActionError()}>
+      <If when={owner.actionError()}>
         <SettingsProblem message={owner.actionError()} />
       </If>
       <If when={desktopAvailable || owner.desktop()?.supported !== false}>

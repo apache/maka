@@ -274,6 +274,17 @@ export async function stageDesktopBundle(
       await writeFile(jit, jitEntitlementsPlist());
       await writeFile(desktop, jitEntitlementsPlist({ microphone: true }));
       const identity = resolveCodesignIdentity();
+      if (
+        identity === '-' &&
+        process.platform === 'darwin' &&
+        !process.env.CI &&
+        !process.env.MAKA_CODESIGN_IDENTITY?.trim() &&
+        process.stderr.isTTY
+      ) {
+        console.error(
+          "tip: run 'just setup-dev-signing' once to keep macOS TCC grants across rebuilds",
+        );
+      }
       for (const extra of executables) {
         const target = join(contents, 'MacOS', basename(extra));
         await copyFile(extra, target, constants.COPYFILE_FICLONE);

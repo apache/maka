@@ -30,10 +30,7 @@
 
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::OnceLock;
 
 /// Hidden mode dispatched by `maka-desktop-shell` before AppKit starts.
 pub const PROBE_ARG: &str = "__maka-desktop-permission-probe";
@@ -118,9 +115,6 @@ fn parse_probe_command(args: &[std::ffi::OsString]) -> Result<ProbeCommand, Stri
 }
 
 #[cfg(target_os = "macos")]
-static FINITE_PROBE_ENABLED: AtomicBool = AtomicBool::new(false);
-
-#[cfg(target_os = "macos")]
 static STARTED_EXECUTABLE: OnceLock<(u64, u64)> = OnceLock::new();
 
 #[cfg(target_os = "macos")]
@@ -132,21 +126,17 @@ fn executable_identity() -> Option<(u64, u64)> {
 
 #[cfg(target_os = "macos")]
 fn use_finite_probe() -> bool {
-    FINITE_PROBE_ENABLED.load(Ordering::Acquire)
-        && STARTED_EXECUTABLE
-            .get()
-            .is_some_and(|started| executable_identity().as_ref() == Some(started))
+    STARTED_EXECUTABLE
+        .get()
+        .is_some_and(|started| executable_identity().as_ref() == Some(started))
 }
 
 /// Enables short-lived child probing for this binary (called by `maka-desktop-shell`
 /// right after `cli::dispatch()` so probes never run on the resident process).
 pub fn enable_finite_probe() {
     #[cfg(target_os = "macos")]
-    {
-        if let Some(id) = executable_identity() {
-            let _ = STARTED_EXECUTABLE.set(id);
-        }
-        FINITE_PROBE_ENABLED.store(true, Ordering::Release);
+    if let Some(id) = executable_identity() {
+        let _ = STARTED_EXECUTABLE.set(id);
     }
 }
 
@@ -201,14 +191,11 @@ fn raw_request(grant: DesktopGrant, register_screen_recording: fn()) {
 
 #[cfg(target_os = "macos")]
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProbeSnapshot {
     responsible_pid: libc::pid_t,
-    #[serde(default)]
     accessibility: bool,
-    #[serde(default)]
     screen_recording: bool,
-    #[serde(default)]
     input_monitoring: bool,
 }
 
@@ -482,7 +469,7 @@ pub fn run_probe(
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::{ProbeSnapshot, responsible_matches};
+    use super::responsible_matches;
 
     #[test]
     fn responsible_matches_handles_shared_self_and_dead_ancestor() {
@@ -491,17 +478,5 @@ mod tests {
         assert!(responsible_matches(100, 100, 101, 101));
         assert!(!responsible_matches(100, 50, 101, 101));
         assert!(!responsible_matches(100, 100, 101, 999));
-    }
-
-    #[test]
-    fn probe_snapshot_tolerates_unknown_and_missing_grant_fields() {
-        let newer: ProbeSnapshot = serde_json::from_str(
-            r#"{"responsiblePid":42,"accessibility":true,"screenRecording":false,"futureGrant":true}"#,
-        )
-        .expect("newer probe output should deserialize");
-        assert_eq!(newer.responsible_pid, 42);
-        assert!(newer.accessibility);
-        assert!(!newer.screen_recording);
-        assert!(!newer.input_monitoring);
     }
 }
