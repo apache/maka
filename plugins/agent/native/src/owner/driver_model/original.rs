@@ -18,10 +18,7 @@
  */
 
 use super::{DriverModel, Evidence, ModelAttemptId, RunError, preparation};
-use futures_util::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
+use futures_util::{FutureExt, future::BoxFuture};
 use maka_agent_engine::{ModelCleanupPublication, ModelWitness, prepared_prompt::PreparedPrompt};
 use maka_agent_facts::durable::{FactId, RunId, UnixMillis};
 use maka_plugin_core::operation::OperationCleanup;
@@ -34,7 +31,17 @@ use tokio_util::{
     sync::CancellationToken,
     task::{TaskTracker, task_tracker::TaskTrackerToken},
 };
-type SourceClosure = Shared<BoxFuture<'static, Result<(), Arc<tokio::task::JoinError>>>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContinuationState {
+    Running,
+    Completed,
+    Failed,
+}
+#[derive(Clone)]
+struct Continuation {
+    attempt: ModelAttemptId,
+    state: Arc<Mutex<ContinuationState>>,
+}
 
 pub(super) struct ModelWork {
     pub(super) cancellation: CancellationToken,
@@ -90,7 +97,7 @@ pub(in crate::owner) struct OriginalModelCleanup {
     material: Arc<Mutex<Vec<PreparedPrompt>>>,
     partial_material: Arc<Mutex<Vec<Arc<maka_agent_facts::model::assembly::AttemptCut>>>>,
     runtime: Arc<Mutex<Vec<maka_model::ModelCleanupObserver>>>,
-    continuations: Arc<Mutex<Vec<(ModelAttemptId, SourceClosure)>>>,
+    continuations: Arc<Mutex<Vec<Continuation>>>,
     work: Arc<Mutex<BTreeMap<ModelAttemptId, Arc<ModelWork>>>>,
     failures: Arc<Mutex<Vec<maka_model::StreamCleanupError>>>,
 }
@@ -170,6 +177,7 @@ impl OriginalModelCleanup {
     }
     pub(super) fn retain_failure(&self, error: maka_model::StreamCleanupError) {
         self.failures.lock().unwrap().push(error);
+        self.changes.0.send_replace(());
     }
     pub(super) fn follow(
         &self,
@@ -188,85 +196,108 @@ impl OriginalModelCleanup {
             .expect("original model follow belongs to its admitted worker")
             .worker
             .token();
-        let job = tokio::spawn(async move {
-            if let Err(error) = observer.wait().await {
-                original.retain_failure(error);
-                original.physical.observe(&RunError::CleanupUnconfirmed);
-                if let Some(prompt) = prompt {
-                    original.retain(prompt);
+        struct ContinuationGuard {
+            state: Arc<Mutex<ContinuationState>>,
+            changes: CleanupChanges,
+        }
+        impl Drop for ContinuationGuard {
+            fn drop(&mut self) {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if *state == ContinuationState::Running {
+                    *state = ContinuationState::Failed;
                 }
-                if let Some(partial) = partial {
-                    original.retain_partial(partial);
-                }
-                return;
+                drop(state);
+                self.changes.0.send_replace(());
             }
-            if let Some(prompt) = prompt
-                && let Err(error) = prompt.close().await
-            {
-                original
-                    .physical
-                    .observe(&RunError::PreparationCleanup(error));
-                original.retain(prompt);
-                if let Some(partial) = partial {
-                    original.retain_partial(partial);
-                }
-                return;
-            }
-            let at = match super::witnessed_at() {
-                Ok(at) => at,
-                Err(error) => {
-                    original.remember_failure(attempt, Arc::new(error));
+        }
+        let state = Arc::new(Mutex::new(ContinuationState::Running));
+        self.continuations.lock().unwrap().push(Continuation {
+            attempt,
+            state: state.clone(),
+        });
+        tokio::spawn(async move {
+            let guard = ContinuationGuard {
+                state: state.clone(),
+                changes: original.changes.clone(),
+            };
+            async {
+                if let Err(error) = observer.wait().await {
+                    original.retain_failure(error);
+                    original.physical.observe(&RunError::CleanupUnconfirmed);
+                    if let Some(prompt) = prompt {
+                        original.retain(prompt);
+                    }
                     if let Some(partial) = partial {
                         original.retain_partial(partial);
                     }
                     return;
                 }
-            };
-            let pending_partial = match partial {
-                Some(partial) => {
-                    let blob = match super::private_partial_blob(&partial) {
-                        Ok(blob) => blob,
-                        Err(error) => {
-                            original.remember_failure(attempt, Arc::new(error));
-                            original.retain_partial(partial);
-                            return;
-                        }
-                    };
-                    let witness = original
-                        .owned
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .find(|owned| owned.attempt == attempt)
-                        .expect("original private partial witness")
-                        .witness
-                        .clone();
-                    Some(PendingObservation::new(
-                        witness.prepare_private_partial(blob, at),
-                    ))
+                if let Some(prompt) = prompt
+                    && let Err(error) = prompt.close().await
+                {
+                    original
+                        .physical
+                        .observe(&RunError::PreparationCleanup(error));
+                    original.retain(prompt);
+                    if let Some(partial) = partial {
+                        original.retain_partial(partial);
+                    }
+                    return;
                 }
-                None => None,
-            };
-            {
-                let mut owned = original.owned.lock().unwrap();
-                let owned = owned
-                    .iter_mut()
-                    .find(|owned| owned.attempt == attempt)
-                    .expect("original cleanup witness");
-                owned.partial = pending_partial;
-                owned.physical_closed = Some(at);
+                let at = match super::witnessed_at() {
+                    Ok(at) => at,
+                    Err(error) => {
+                        original.remember_failure(attempt, Arc::new(error));
+                        if let Some(partial) = partial {
+                            original.retain_partial(partial);
+                        }
+                        return;
+                    }
+                };
+                let pending_partial = match partial {
+                    Some(partial) => {
+                        let blob = match super::private_partial_blob(&partial) {
+                            Ok(blob) => blob,
+                            Err(error) => {
+                                original.remember_failure(attempt, Arc::new(error));
+                                original.retain_partial(partial);
+                                return;
+                            }
+                        };
+                        let witness = original
+                            .owned
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|owned| owned.attempt == attempt)
+                            .expect("original private partial witness")
+                            .witness
+                            .clone();
+                        Some(PendingObservation::new(
+                            witness.prepare_private_partial(blob, at),
+                        ))
+                    }
+                    None => None,
+                };
+                {
+                    let mut owned = original.owned.lock().unwrap();
+                    let owned = owned
+                        .iter_mut()
+                        .find(|owned| owned.attempt == attempt)
+                        .expect("original cleanup witness");
+                    owned.partial = pending_partial;
+                    owned.physical_closed = Some(at);
+                }
+                // The original pending publications now own all metadata; their ACK notifications
+                // must observe an empty physical worker, not a still-held observer token.
+                drop(follow);
+                if let Err(error) = original.reconcile_attempt(attempt).await {
+                    tracing::error!(%error, "original late model cleanup publication unresolved");
+                }
             }
-            // The original pending publications now own all metadata; their ACK notifications
-            // must observe an empty physical worker, not a still-held observer token.
-            drop(follow);
-            if let Err(error) = original.reconcile_attempt(attempt).await {
-                tracing::error!(%error, "original late model cleanup publication unresolved");
-            }
+            .await;
+            *guard.state.lock().unwrap() = ContinuationState::Completed;
         });
-        self.continuations.lock().unwrap().push((
-            attempt,
-            async move { job.await.map_err(Arc::new) }.boxed().shared(),
-        ));
     }
     fn remember_failure(&self, attempt: ModelAttemptId, error: Arc<RunError>) {
         if let Some(owned) = self
@@ -399,12 +430,14 @@ impl OriginalModelCleanup {
 
     pub(super) fn retain(&self, prompt: PreparedPrompt) {
         self.material.lock().unwrap().push(prompt);
+        self.changes.0.send_replace(());
     }
     pub(super) fn retain_partial(
         &self,
         partial: Arc<maka_agent_facts::model::assembly::AttemptCut>,
     ) {
         self.partial_material.lock().unwrap().push(partial);
+        self.changes.0.send_replace(());
     }
 }
 impl DriverModel {
@@ -438,28 +471,49 @@ impl DriverModel {
         if !work.started.load(Ordering::Acquire) {
             return Err(RunError::CleanupUnconfirmed);
         }
-        work.worker.wait().await;
+        tokio::select! {
+            biased;
+            () = self.activation_stop.cancelled() => return Err(RunError::CleanupUnconfirmed),
+            () = work.worker.wait() => {}
+        }
         if view.finish_requested() {
             let conversation = self.conversation.lock().unwrap().as_ref().cloned();
             if let Some(conversation) = conversation {
                 conversation.retire();
             }
         }
-        let continuations: Vec<_> = self
-            .original_cleanup
-            .continuations
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(id, _)| *id == attempt)
-            .map(|(_, continuation)| continuation.clone())
-            .collect();
-        for continuation in continuations {
-            continuation.await.map_err(|error| {
-                RunError::ReconciliationRequired(format!(
-                    "original model cleanup observer failed: {error}"
-                ))
-            })?;
+        let mut changes = self.original_cleanup.changes();
+        loop {
+            changes.borrow_and_update();
+            let mut running = false;
+            for continuation in self
+                .original_cleanup
+                .continuations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|continuation| continuation.attempt == attempt)
+            {
+                match *continuation.state.lock().unwrap() {
+                    ContinuationState::Completed => {}
+                    ContinuationState::Running => running = true,
+                    ContinuationState::Failed => {
+                        return Err(RunError::ReconciliationRequired(
+                            "original model cleanup observer failed".into(),
+                        ));
+                    }
+                }
+            }
+            if !running {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = self.activation_stop.cancelled() => return Err(RunError::CleanupUnconfirmed),
+                changed = changes.changed() => if changed.is_err() {
+                    return Err(RunError::CleanupUnconfirmed);
+                },
+            }
         }
         let view = self.state.frontier(run).await?;
         if view
@@ -490,24 +544,15 @@ impl DriverModel {
     ) -> BoxFuture<'static, Result<(), RunError>> {
         self.workers.close();
         let workers = self.workers.clone();
-        let original = self.original_cleanup.clone();
         let conversation = self.conversation.clone();
         async move {
-            // Only tracked main workers register follow-ups; draining seals this set.
+            // Drain owned local workers only; external adapter continuations notify
+            // via model_changes so an unconfirmed remote ACK cannot block close().
             workers.wait().await;
             let session = conversation.lock().unwrap().as_ref().cloned();
             if let Some(session) = session {
                 session.retire();
             }
-            let continuations = original.continuations.lock().unwrap().clone();
-            for (_, continuation) in continuations {
-                continuation.await.map_err(|error| {
-                    RunError::ReconciliationRequired(format!(
-                        "original model cleanup observer failed: {error}"
-                    ))
-                })?;
-            }
-            workers.wait().await;
             Ok(())
         }
         .boxed()
@@ -522,6 +567,32 @@ impl DriverModel {
                 })
                 .boxed(),
         ]
+    }
+    pub(in crate::owner) fn is_cleanup_unrecoverable(&self) -> bool {
+        !self.original_cleanup.physical.confirmed()
+            || !self
+                .original_cleanup
+                .partial_material
+                .lock()
+                .unwrap()
+                .is_empty()
+            || !self.original_cleanup.material.lock().unwrap().is_empty()
+            || self
+                .original_cleanup
+                .runtime
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|observer| observer.status().is_err())
+            || self
+                .original_cleanup
+                .continuations
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|continuation| {
+                    *continuation.state.lock().unwrap() == ContinuationState::Failed
+                })
     }
     pub(in crate::owner) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
         self.workers.close();
@@ -567,8 +638,8 @@ impl DriverModel {
             }
         }
         let continuations = self.original_cleanup.continuations.lock().unwrap().clone();
-        for (_, continuation) in continuations {
-            if !matches!(continuation.peek(), Some(Ok(()))) {
+        for continuation in continuations {
+            if *continuation.state.lock().unwrap() != ContinuationState::Completed {
                 return Ok(false);
             }
         }

@@ -252,6 +252,7 @@ impl Owner {
                 resources: self.services.model_preparation_resources(),
                 execution: target.clone(),
                 cancellation,
+                activation_stop: self.stop.clone(),
                 cleanup: Evidence::default(),
                 workers: TaskTracker::new(),
                 original_cleanup: Default::default(),

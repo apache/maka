@@ -480,7 +480,11 @@ impl Client {
         if self.0.opening_stop.is_cancelled() {
             return Err("client scope is closing".into());
         }
-        host.refresh().await?;
+        tokio::select! {
+            biased;
+            () = self.0.opening_stop.cancelled() => return Err("client scope is closing".into()),
+            result = host.refresh() => result?,
+        }
         self.0.refresh_generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -493,7 +497,11 @@ impl Client {
         if !self.binding_retired() {
             return Ok(());
         }
-        host.refresh().await?;
+        tokio::select! {
+            biased;
+            () = self.0.opening_stop.cancelled() => return Err("client scope is closing".into()),
+            result = host.refresh() => result?,
+        }
         self.0.refresh_generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -1980,4 +1988,218 @@ impl Subscription {
 }
 fn error(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_host_runtime::{
+        application::{
+            host::{
+                VERSION,
+                protocol::{Connected, Opening, Request, Response, SessionControl},
+            },
+            transport::{Catalogue, wire},
+        },
+        ipc::LocalListener,
+    };
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn quit_ephemeral_unblocks_in_flight_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let epoch = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "receipts": {
+                    "provider": provider,
+                    "export": "Receipts",
+                    "contract": receipt_reader_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        let connected = Connected {
+            version: VERSION,
+            epoch,
+            session,
+            source: DeploymentRef {
+                state_domain: "0".repeat(64),
+                deployment,
+                revision: 1,
+            },
+            consumers: BTreeMap::from([("receipts".into(), consumer)]),
+            catalogue,
+            ui: None,
+        };
+
+        let refresh_arrived = Arc::new(Notify::new());
+        let server_refresh_arrived = refresh_arrived.clone();
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+
+            // Hold the anchor Refresh request open until the separate Quit arrives.
+            let control: SessionControl = anchor.read().await.unwrap();
+            assert!(matches!(control, SessionControl::Refresh));
+            server_refresh_arrived.notify_one();
+
+            let mut quit_channel = wire::Reader::new(listener.accept().await.unwrap());
+            let quit_opening: Opening = quit_channel.read().await.unwrap();
+            assert!(matches!(
+                quit_opening.request,
+                Request::Quit {
+                    session: s,
+                    ephemeral_only: true
+                } if s == session
+            ));
+            wire::write(&mut quit_channel.inner, &Response::Closed)
+                .await
+                .unwrap();
+            drop(anchor);
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        let refresh_client = client.clone();
+        let refresh_task = tokio::spawn(async move { refresh_client.refresh().await });
+
+        tokio::time::timeout(Duration::from_secs(5), refresh_arrived.notified())
+            .await
+            .expect("refresh must reach Host anchor");
+
+        tokio::time::timeout(Duration::from_secs(5), client.quit_ephemeral())
+            .await
+            .expect("quit_ephemeral must not deadlock on in-flight refresh")
+            .expect("quit_ephemeral must succeed");
+
+        let refresh_error = tokio::time::timeout(Duration::from_secs(5), refresh_task)
+            .await
+            .expect("refresh must terminate on client close")
+            .unwrap()
+            .expect_err("refresh must fail when client is closing");
+        assert!(
+            refresh_error.contains("closing"),
+            "unexpected refresh error: {refresh_error}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_unblocks_in_flight_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let epoch = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "receipts": {
+                    "provider": provider,
+                    "export": "Receipts",
+                    "contract": receipt_reader_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        let connected = Connected {
+            version: VERSION,
+            epoch,
+            session,
+            source: DeploymentRef {
+                state_domain: "0".repeat(64),
+                deployment,
+                revision: 1,
+            },
+            consumers: BTreeMap::from([("receipts".into(), consumer)]),
+            catalogue,
+            ui: None,
+        };
+
+        let refresh_arrived = Arc::new(Notify::new());
+        let server_refresh_arrived = refresh_arrived.clone();
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+
+            let control: SessionControl = anchor.read().await.unwrap();
+            assert!(matches!(control, SessionControl::Refresh));
+            server_refresh_arrived.notify_one();
+
+            let mut close_channel = wire::Reader::new(listener.accept().await.unwrap());
+            let close_opening: Opening = close_channel.read().await.unwrap();
+            assert!(matches!(
+                close_opening.request,
+                Request::CloseSession { session: s } if s == session
+            ));
+            wire::write(&mut close_channel.inner, &Response::Closed)
+                .await
+                .unwrap();
+            drop(anchor);
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        let refresh_client = client.clone();
+        let refresh_task = tokio::spawn(async move { refresh_client.refresh().await });
+
+        tokio::time::timeout(Duration::from_secs(5), refresh_arrived.notified())
+            .await
+            .expect("refresh must reach Host anchor");
+
+        tokio::time::timeout(Duration::from_secs(5), client.close())
+            .await
+            .expect("close must not deadlock on in-flight refresh")
+            .expect("close must succeed via CloseSession");
+
+        let refresh_error = tokio::time::timeout(Duration::from_secs(5), refresh_task)
+            .await
+            .expect("refresh must terminate on client close")
+            .unwrap()
+            .expect_err("refresh must fail when client is closing");
+        assert!(
+            refresh_error.contains("closing"),
+            "unexpected refresh error: {refresh_error}"
+        );
+        server.await.unwrap();
+    }
 }

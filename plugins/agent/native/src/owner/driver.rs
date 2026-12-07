@@ -880,6 +880,12 @@ impl NativeDriver {
         }
         signals
     }
+    pub(super) fn is_cleanup_unrecoverable(&self) -> bool {
+        match &self.backend {
+            NativeBackend::Model { model, .. } => model.is_cleanup_unrecoverable(),
+            NativeBackend::Executor(_) => false,
+        }
+    }
     pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
         self.prepared.lock().await.clear();
         if let Some(cells) = self.run_cells() {
@@ -924,7 +930,7 @@ impl NativeDriver {
                 executor.workers.close();
                 let executor = executor.original_cleanup_confirmed().await?;
                 let cells = match self.run_cells() {
-                    Some(cells) if cells.coordinator.is_idle() => {
+                    Some(cells) if cells.coordinator.is_idle() && !cells.has_original_workers() => {
                         cells.original_cleanup_confirmed().await?
                     }
                     Some(_) => false,

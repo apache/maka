@@ -191,6 +191,13 @@ pub trait NativeOwner: Send + Sync + 'static {
         None
     }
     fn close(&self) -> BoxFuture<'static, Result<()>>;
+    /// Optional event-driven confirmation after a failed close whose only
+    /// remaining work is asynchronously settling retained scopes. Returning
+    /// Ok(()) attests that all physical cleanup for this activation has now
+    /// settled; cancellation never substitutes for confirmation.
+    fn cleanup_recovery(&self) -> Option<BoxFuture<'static, Result<()>>> {
+        None
+    }
 }
 /// An actual native admission fence. Commit permanently stops its producers;
 /// physical cleanup still belongs to NativeOwner::close.
@@ -1046,9 +1053,7 @@ impl Client {
             if let Some(error) = snapshot.startup_error {
                 return Err(error);
             }
-            if snapshot.starting
-                && let Some(error) = snapshot.cleanup_error
-            {
+            if let Some(error) = snapshot.cleanup_error {
                 return Err(error);
             }
             if snapshot.closing {
@@ -1073,6 +1078,14 @@ impl Client {
                 return Err("Host deployment is closing".into());
             }
             if snapshot.initialization_failures.contains(id) {
+                if let Some(error) = snapshot
+                    .instances
+                    .iter()
+                    .find(|s| s.activation.instance() == id && s.phase == Phase::Retiring)
+                    .and_then(|s| s.failures.first().cloned())
+                {
+                    return Err(error);
+                }
                 return Err("Host instance failed to initialize".into());
             }
             if let Some(status) = snapshot
@@ -1083,7 +1096,9 @@ impl Client {
                 return Ok(status.activation.clone());
             }
             if !snapshot.starting {
-                return Err("Host instance is unavailable".into());
+                return Err(snapshot
+                    .cleanup_error
+                    .unwrap_or_else(|| "Host instance is unavailable".into()));
             }
             updates
                 .changed()
@@ -1123,8 +1138,14 @@ impl Client {
                         break;
                     }
                     if !snapshot.starting {
-                        return Err("UI consumer is unavailable".into());
+                        return Err(snapshot
+                            .cleanup_error
+                            .unwrap_or_else(|| "UI consumer is unavailable".into()));
                     }
+                    updates.changed().await.map_err(|_| {
+                        "Host owner disappeared during UI binding capture".to_string()
+                    })?;
+                    continue;
                 }
             }
             if snapshot.loading.is_none()

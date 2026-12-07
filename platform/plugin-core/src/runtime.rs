@@ -695,6 +695,13 @@ impl<T> Runtime<T> {
     }
 
     /// Finish children and confirm all work/resources before replacing an owner.
+    pub fn parent(&self, activation: &Activation) -> Option<&InstanceId> {
+        self.owner(activation)
+            .ok()
+            .and_then(|live| live.plan.as_ref())
+            .and_then(|plan| plan.parent.as_ref())
+    }
+
     pub fn finish_cleanup(&mut self, activation: &Activation) -> Result<(), Error> {
         let live = self.owner(activation)?;
         if live.phase != Phase::Retiring {
@@ -733,6 +740,16 @@ impl<T> Runtime<T> {
             .values()
             .filter(|work| work.failure.is_none())
             .count())
+    }
+
+    /// First retained call cleanup failure for this activation, if any.
+    /// Unlike recoverable owner resources, settled call failures never clear.
+    pub fn call_failure(&self, activation: &Activation) -> Result<Option<String>, Error> {
+        Ok(self
+            .owner(activation)?
+            .calls
+            .values()
+            .find_map(|work| work.failure.clone()))
     }
 
     pub fn status(&self, activation: &Activation) -> Result<Status, Error> {
