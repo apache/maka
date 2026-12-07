@@ -215,7 +215,6 @@ import {
   hasWorkerReferenceInDraft,
   insertWorkerReferenceDraft,
   workerReferenceToken,
-  type WorkerPillDragState,
 } from '../../../../products/maka/workbench/app/botWorkerStatus';
 import { createScopedCatalog } from '../../../../products/maka/workbench/app/scopedCatalog';
 import { appUpdater } from '../../../../products/maka/workbench/app/appUpdater';
@@ -1765,10 +1764,10 @@ export function createConversationUi(
     );
   });
   let measureComposerCard: (() => Promise<ComposerDropBounds | null>) | null = null;
-  const workerDrag = signal<WorkerPillDragState | null>(null);
+  const draggedWorkerLabel = signal<string | null>(null);
   effect(() => {
     selected();
-    workerDrag.set(null);
+    draggedWorkerLabel.set(null);
   });
   const openBotWorker = (workerId: string) => {
     const beside = shell()?.openBeside;
@@ -3947,11 +3946,11 @@ export function createConversationUi(
                     measureComposerCard = measure;
                   }}
                   dropHighlight={() => {
-                    const drag = workerDrag();
-                    if (!drag?.overComposer) return null;
+                    const label = draggedWorkerLabel();
+                    if (!label) return null;
                     return {
                       active: true,
-                      label: tr('Drop to reference {label}', { label: drag.shortLabel }),
+                      label: tr('Drop to reference {label}', { label }),
                     };
                   }}
                   aboveTray={
@@ -3963,7 +3962,7 @@ export function createConversationUi(
                       measureDropTarget={() =>
                         measureComposerCard ? measureComposerCard() : Promise.resolve(null)
                       }
-                      onDragChange={(state) => workerDrag.set(state)}
+                      onDragOverTarget={(label) => draggedWorkerLabel.set(label)}
                     />
                   }
                   blocked={reloading}

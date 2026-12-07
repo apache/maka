@@ -1118,7 +1118,6 @@
   "Draft attachments": "草稿附件",
   "Draft changed. Dictation: {text}": "草稿已變更。聽寫內容：{text}",
   "Draft could not be saved or restored. Its existing contents are preserved.": "無法儲存或還原草稿。既有內容已保留。",
-  "Drag to composer to reference": "拖曳到輸入框以引用此工作",
   "Drag to sketch": "拖曳以繪製草圖",
   "Drag widgets to change their order or move them across the spacer.": "拖曳小工具調整順序，拖過空白分隔可在左、右兩側間移動。",
   "Drag widgets to reorder, or select one to move with buttons.": "拖曳調整順序，或點選某項後用按鈕微調。",

@@ -1118,7 +1118,6 @@
   "Draft attachments": "초안 첨부 파일",
   "Draft changed. Dictation: {text}": "초안이 변경되었습니다. 받아쓰기: {text}",
   "Draft could not be saved or restored. Its existing contents are preserved.": "초안을 저장하거나 복원할 수 없습니다. 기존 내용은 유지됩니다.",
-  "Drag to composer to reference": "입력창으로 드래그하여 참조",
   "Drag to sketch": "드래그하여 스케치",
   "Drag widgets to change their order or move them across the spacer.": "위젯을 드래그해 순서를 바꾸거나 여백 너머로 이동하세요.",
   "Drag widgets to reorder, or select one to move with buttons.": "위젯을 드래그해 순서를 바꾸거나 선택한 뒤 버튼으로 이동하세요.",
