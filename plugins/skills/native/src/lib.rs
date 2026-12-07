@@ -205,7 +205,7 @@ impl ActivePluginSkills {
         for pkg_ref in live.keys() {
             if let Some(pkg_skills) = guard.by_package.get(pkg_ref) {
                 for skill in pkg_skills.iter() {
-                    if seen_refs.insert(skill.reference.to_lowercase()) {
+                    if seen_refs.insert(skill.reference.clone()) {
                         combined.push(Arc::clone(skill));
                     }
                 }

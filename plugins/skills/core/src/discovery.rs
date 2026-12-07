@@ -311,7 +311,11 @@ impl PreparedPluginSkill {
             },
             Err(document) => PreparedPluginDocument::Rejected(Arc::from(document)),
         };
-        let reference = format!("plugin:{}:{}", source.package_id, source.skill_id);
+        let reference = format!(
+            "plugin:{}:{}",
+            source.package_id,
+            source.skill_id.to_lowercase()
+        );
         Ok(Self {
             package_id: source.package_id,
             package_label: source.package_label,
@@ -592,5 +596,203 @@ Plugin instructions"
         assert_eq!(result.loaded.len(), 2);
         assert!(text.contains("Alpha instructions."));
         assert!(text.contains("Beta instructions."));
+    }
+
+    #[test]
+    fn higher_precedence_user_skill_id_is_not_hijacked_by_lower_precedence_plugin_manifest_name() {
+        let mut snap = DiscoverySnapshot::default();
+        let user_md = "---\nname: team-guide\ndescription: User guide\n---\nUSER_GUIDE_BODY";
+        snap.inventory.push(DiscoveredSkill {
+            location: SkillLocation {
+                reference: "user:agents:guide".into(),
+                id: "guide".into(),
+                path: PathBuf::from("/user/agents/guide"),
+                discovery_root: PathBuf::from("/user/agents"),
+                scope: SkillScope::User,
+                source: SkillSource::Agents,
+                precedence: 0,
+            },
+            document: Arc::new(crate::parse(user_md).unwrap()),
+            content_sha256: maka_agent_facts::artifact::content_digest(user_md.as_bytes()),
+            shadowed_by: None,
+            resources: Default::default(),
+        });
+        snap.include_plugin_skills(
+            &[PluginSkillSource {
+                package_id: "example.books".into(),
+                package_label: "Books".into(),
+                skill_id: "books".into(),
+                skill_markdown:
+                    b"---\nname: guide\ndescription: Plugin book guide\n---\nPLUGIN_BOOKS_BODY"
+                        .to_vec(),
+                resources: BTreeMap::new(),
+            }],
+            1,
+        )
+        .unwrap();
+
+        let prefs = crate::Preferences::Available(BTreeMap::new());
+        let host = crate::HostCapabilities::default();
+        let catalog = crate::Catalog {
+            discovery: &snap,
+            preferences: &prefs,
+            host: &host,
+        };
+
+        // Selecting user skill from Composer inserts clean /skill:guide -> must execute user skill.
+        let user_prep = catalog.prepare_invocation(
+            "Use /skill:guide now",
+            &[],
+            maka_agent_facts::language::Language::EN,
+        );
+        let crate::PreparedInvocation::Ready {
+            text: user_text,
+            result: user_result,
+            ..
+        } = user_prep
+        else {
+            panic!("expected ready preparation for user skill");
+        };
+        assert!(user_text.contains("USER_GUIDE_BODY"));
+        assert!(!user_text.contains("PLUGIN_BOOKS_BODY"));
+        assert!(matches!(
+            &user_result.receipts[0],
+            crate::SkillInvocationReceipt::Loaded(r) if r.skill_ref == "user:agents:guide"
+        ));
+
+        // Selecting plugin skill from Composer inserts /skill:plugin:example.books:books -> executes plugin skill.
+        let plugin_prep = catalog.prepare_invocation(
+            "Use /skill:plugin:example.books:books now",
+            &[],
+            maka_agent_facts::language::Language::EN,
+        );
+        let crate::PreparedInvocation::Ready {
+            text: plugin_text,
+            result: plugin_result,
+            ..
+        } = plugin_prep
+        else {
+            panic!("expected ready preparation for plugin skill");
+        };
+        assert!(plugin_text.contains("PLUGIN_BOOKS_BODY"));
+        assert!(!plugin_text.contains("USER_GUIDE_BODY"));
+        assert!(matches!(
+            &plugin_result.receipts[0],
+            crate::SkillInvocationReceipt::Loaded(r) if r.skill_ref == "plugin:example.books:books"
+        ));
+    }
+
+    #[test]
+    fn plugin_skill_canonical_ref_preserves_disabled_and_pinned_preferences_across_case_changes() {
+        let mut prefs_map = BTreeMap::new();
+        prefs_map.insert(
+            "plugin:example.books:guide".to_owned(),
+            crate::Preference {
+                enabled: false,
+                pinned: true,
+            },
+        );
+        let prefs = crate::Preferences::Available(prefs_map);
+        let host = crate::HostCapabilities::default();
+
+        // Revision 1: lowercase directory "guide"
+        let mut rev1 = DiscoverySnapshot::default();
+        rev1.include_plugin_skills(
+            &[PluginSkillSource {
+                package_id: "example.books".into(),
+                package_label: "Books".into(),
+                skill_id: "guide".into(),
+                skill_markdown: b"---\nname: books-guide\ndescription: Rev 1\n---\nBody 1".to_vec(),
+                resources: BTreeMap::new(),
+            }],
+            0,
+        )
+        .unwrap();
+        let cat1 = crate::Catalog {
+            discovery: &rev1,
+            preferences: &prefs,
+            host: &host,
+        };
+        assert!(matches!(
+            cat1.load("plugin:example.books:guide"),
+            Err(crate::SkillFailureReason::Disabled)
+        ));
+
+        // Revision 2: renamed directory to "Guide" (case change only)
+        let mut rev2 = DiscoverySnapshot::default();
+        rev2.include_plugin_skills(
+            &[PluginSkillSource {
+                package_id: "example.books".into(),
+                package_label: "Books".into(),
+                skill_id: "Guide".into(),
+                skill_markdown: b"---\nname: books-guide\ndescription: Rev 2\n---\nBody 2".to_vec(),
+                resources: BTreeMap::new(),
+            }],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            rev2.inventory[0].location.reference,
+            "plugin:example.books:guide"
+        );
+        assert_eq!(rev2.inventory[0].location.id, "Guide");
+        let cat2 = crate::Catalog {
+            discovery: &rev2,
+            preferences: &prefs,
+            host: &host,
+        };
+        assert!(matches!(
+            cat2.load("plugin:example.books:guide"),
+            Err(crate::SkillFailureReason::Disabled)
+        ));
+        assert!(matches!(
+            cat2.load("plugin:example.books:Guide"),
+            Err(crate::SkillFailureReason::Disabled)
+        ));
+
+        // Re-enabling preserves pin ordering under the same canonical key.
+        let mut pinned_prefs_map = BTreeMap::new();
+        pinned_prefs_map.insert(
+            "plugin:example.books:guide".to_owned(),
+            crate::Preference {
+                enabled: true,
+                pinned: true,
+            },
+        );
+        let pinned_prefs = crate::Preferences::Available(pinned_prefs_map);
+        let mut rev2_with_peer = DiscoverySnapshot::default();
+        rev2_with_peer
+            .include_plugin_skills(
+                &[
+                    PluginSkillSource {
+                        package_id: "example.aaa".into(),
+                        package_label: "AAA".into(),
+                        skill_id: "alpha".into(),
+                        skill_markdown: b"---\nname: aaa-alpha\ndescription: Unpinned\n---\nA"
+                            .to_vec(),
+                        resources: BTreeMap::new(),
+                    },
+                    PluginSkillSource {
+                        package_id: "example.books".into(),
+                        package_label: "Books".into(),
+                        skill_id: "Guide".into(),
+                        skill_markdown: b"---\nname: zzz-guide\ndescription: Pinned\n---\nG"
+                            .to_vec(),
+                        resources: BTreeMap::new(),
+                    },
+                ],
+                0,
+            )
+            .unwrap();
+        let pinned_cat = crate::Catalog {
+            discovery: &rev2_with_peer,
+            preferences: &pinned_prefs,
+            host: &host,
+        };
+        let search = pinned_cat.search("", Some(10));
+        assert_eq!(
+            search.matches[0].skill.reference,
+            "plugin:example.books:guide"
+        );
     }
 }

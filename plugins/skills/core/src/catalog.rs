@@ -146,8 +146,17 @@ impl Catalog<'_> {
             .inventory
             .iter()
             .find(|skill| skill.location.reference.to_lowercase() == key)
-            .or_else(|| visible().find(|skill| skill.document.manifest.name.to_lowercase() == key))
-            .or_else(|| visible().find(|skill| skill.location.id.to_lowercase() == key))
+            .or_else(|| {
+                visible()
+                    .filter(|skill| {
+                        skill.document.manifest.name.to_lowercase() == key
+                            || skill.location.id.to_lowercase() == key
+                    })
+                    .min_by_key(|skill| {
+                        let exact_name = skill.document.manifest.name.to_lowercase() == key;
+                        (skill.location.precedence, !exact_name)
+                    })
+            })
             .ok_or(SkillFailureReason::NotFound)?;
         if skill.shadowed_by.is_some() {
             return Err(SkillFailureReason::NotFound);
