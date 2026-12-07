@@ -559,6 +559,7 @@ async fn load_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use maka_agent_api::tool_provider::{
         CallToolInput, CallToolOutput, ListToolsOutput, ProvidedTool, ToolImageOutput, contract,
     };
@@ -718,20 +719,66 @@ mod tests {
                             const TRUNCATED_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUg==";
                             // Canonical base64 for "not a png" (valid base64, invalid PNG bytes).
                             const NON_IMAGE_BYTES_B64: &str = "bm90IGEgcG5n";
-                            let data = if req.arguments.get("corruptImage").and_then(Value::as_bool)
+                            let (data, mime_type) = if req
+                                .arguments
+                                .get("corruptImage")
+                                .and_then(Value::as_bool)
                                 == Some(true)
                             {
-                                "not-valid-base64!!!".into()
+                                ("not-valid-base64!!!".into(), "image/png".into())
                             } else if req.arguments.get("truncatedPng").and_then(Value::as_bool)
                                 == Some(true)
                             {
-                                TRUNCATED_PNG_B64.into()
+                                (TRUNCATED_PNG_B64.into(), "image/png".into())
+                            } else if req.arguments.get("truncatedAvif").and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                // 32-byte ftyp-only AVIF container with valid avif brand but no image dimensions.
+                                let truncated_avif =
+                                    b"\x00\x00\x00\x20ftypavif\x00\x00\x00\x00avifmif1miafMA1B";
+                                (
+                                    base64::engine::general_purpose::STANDARD
+                                        .encode(truncated_avif),
+                                    "image/avif".into(),
+                                )
+                            } else if req.arguments.get("validAvif").and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                // Minimal AVIF container: ftyp(avif) + meta/iprp/ipco/ispe(1x1).
+                                let mut avif = Vec::new();
+                                avif.extend_from_slice(
+                                    b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1",
+                                );
+                                avif.extend_from_slice(b"\x00\x00\x00\x30meta\x00\x00\x00\x00");
+                                avif.extend_from_slice(b"\x00\x00\x00\x24iprp");
+                                avif.extend_from_slice(b"\x00\x00\x00\x1cipco");
+                                avif.extend_from_slice(b"\x00\x00\x00\x14ispe\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01");
+                                (
+                                    base64::engine::general_purpose::STANDARD.encode(&avif),
+                                    "image/avif".into(),
+                                )
+                            } else if req.arguments.get("nonAvifHeif").and_then(Value::as_bool)
+                                == Some(true)
+                            {
+                                // Valid 1x1 HEIF container without avif/avis brand must be rejected for image/avif.
+                                let mut heif = Vec::new();
+                                heif.extend_from_slice(
+                                    b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic",
+                                );
+                                heif.extend_from_slice(b"\x00\x00\x00\x30meta\x00\x00\x00\x00");
+                                heif.extend_from_slice(b"\x00\x00\x00\x24iprp");
+                                heif.extend_from_slice(b"\x00\x00\x00\x1cipco");
+                                heif.extend_from_slice(b"\x00\x00\x00\x14ispe\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01");
+                                (
+                                    base64::engine::general_purpose::STANDARD.encode(&heif),
+                                    "image/avif".into(),
+                                )
                             } else if req.arguments.get("nonImageBytes").and_then(Value::as_bool)
                                 == Some(true)
                             {
-                                NON_IMAGE_BYTES_B64.into()
+                                (NON_IMAGE_BYTES_B64.into(), "image/png".into())
                             } else {
-                                ONE_BY_ONE_PNG_B64.into()
+                                (ONE_BY_ONE_PNG_B64.into(), "image/png".into())
                             };
                             return Ok(HandlerValue::Json(
                                 serde_json::to_value(CallToolOutput {
@@ -739,7 +786,7 @@ mod tests {
                                     is_error: false,
                                     images: vec![ToolImageOutput {
                                         data,
-                                        mime_type: "image/png".into(),
+                                        mime_type,
                                         detail: Some(ImageDetail::High),
                                     }],
                                 })
@@ -1538,6 +1585,92 @@ mod tests {
             ),
             Err(ToolError::Failed(_))
         ));
+
+        // Truncated ftyp-only AVIF (valid avif brand, zero image dimensions) must fail instead of
+        // persisting an unrenderable image artifact.
+        let trunc_avif_out = dispatch_call(
+            services
+                .request(
+                    maka_capabilities::call::Identity::Agent {
+                        execution: execution.clone(),
+                        operation_id: Some("op-7".into()),
+                    },
+                    CancellationToken::new(),
+                )
+                .unwrap(),
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true, "truncatedAvif": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap()
+        .into_durable("call-7", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert_eq!(trunc_avif_out.projection, DurableToolProjection::Failure);
+        assert!(trunc_avif_out.artifacts.is_empty());
+
+        // Non-AVIF HEIF (valid ispe 1x1 dimensions but only mif1/heic brands) must be rejected
+        // when declared as image/avif.
+        let non_avif_out = dispatch_call(
+            services
+                .request(
+                    maka_capabilities::call::Identity::Agent {
+                        execution: execution.clone(),
+                        operation_id: Some("op-8".into()),
+                    },
+                    CancellationToken::new(),
+                )
+                .unwrap(),
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true, "nonAvifHeif": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap()
+        .into_durable("call-8", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert_eq!(non_avif_out.projection, DurableToolProjection::Failure);
+        assert!(non_avif_out.artifacts.is_empty());
+
+        // Valid AVIF with avif brand and non-zero ispe dimensions must succeed.
+        let valid_avif_out = dispatch_call(
+            services
+                .request(
+                    maka_capabilities::call::Identity::Agent {
+                        execution: execution.clone(),
+                        operation_id: Some("op-9".into()),
+                    },
+                    CancellationToken::new(),
+                )
+                .unwrap(),
+            registry.bindings[1].provider_index,
+            CallToolInput {
+                name: "ArtifactPreview".into(),
+                arguments: json!({ "withImage": true, "validAvif": true }),
+                session_id: "session-42".into(),
+                workspace_path: None,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap()
+        .into_durable("call-9", std::time::SystemTime::now(), &execution)
+        .unwrap();
+        assert_eq!(valid_avif_out.artifacts.len(), 1);
+        assert_eq!(
+            valid_avif_out.artifacts[0].artifact().mime_type.as_deref(),
+            Some("image/avif")
+        );
 
         // Two concurrent calls to parallel ArtifactPreview overlap via a 2-party barrier.
         // Cancel A while B is still held inside the handler, verify A terminates, then release

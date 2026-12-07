@@ -335,13 +335,12 @@ fn bytes_match_avif_brand(bytes: &[u8]) -> bool {
 }
 
 fn bytes_match_image_mime(bytes: &[u8], mime: &str) -> bool {
-    if mime == "image/avif" {
-        return bytes_match_avif_brand(bytes);
-    }
-    if crate::attachment::sniff_mime(bytes) != Some(mime) {
-        return false;
-    }
-    imagesize::blob_size(bytes).is_ok_and(|dim| dim.width > 0 && dim.height > 0)
+    let header_matches = if mime == "image/avif" {
+        bytes_match_avif_brand(bytes)
+    } else {
+        crate::attachment::sniff_mime(bytes) == Some(mime)
+    };
+    header_matches && imagesize::blob_size(bytes).is_ok_and(|dim| dim.width > 0 && dim.height > 0)
 }
 
 pub(super) fn image_artifact(
