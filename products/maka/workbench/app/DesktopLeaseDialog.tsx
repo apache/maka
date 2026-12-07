@@ -144,7 +144,9 @@ function DesktopLeasePromptContent(props: {
       accessibilityLabel={tr('desktopLeases.dialogTitle', {
         capability: tr(capabilityTitleKey(props.prompt.capability)),
       })}
-      onCancel={() => denyPendingDesktopLease('userDenied')}
+      onCancel={() => {
+        if (!submitting()) denyPendingDesktopLease('userDenied');
+      }}
     >
       <DialogHeader
         title={tr('desktopLeases.dialogTitle', {
@@ -239,14 +241,16 @@ function DesktopLeasePromptContent(props: {
           </Each>
           <If when={!probing() && !permissionsReady()}>
             <View class="flex-row items-center gap-2" style={{ paddingTop: 6 }}>
-              <SettingsButton
-                label={tr('desktopLeases.openSystemPermissions')}
-                tone="primary"
-                onPress={() => {
-                  denyPendingDesktopLease('permissionRequired');
-                  props.openSystemPermissions();
-                }}
-              />
+              <If when={desktopLeaseHost.canOpenSystemPermissions()}>
+                <SettingsButton
+                  label={tr('desktopLeases.openSystemPermissions')}
+                  tone="primary"
+                  onPress={() => {
+                    denyPendingDesktopLease('permissionRequired');
+                    props.openSystemPermissions();
+                  }}
+                />
+              </If>
               <SettingsButton
                 label={tr('permissionGuide.recheck')}
                 tone="quiet"
@@ -282,11 +286,13 @@ function DesktopLeasePromptContent(props: {
 export function DesktopLeaseDialog(props: { openSystemPermissions(): void }) {
   const prompt = () => desktopLeaseHost.pendingPrompt();
   return (
-    <If when={prompt()}>
-      <DesktopLeasePromptContent
-        prompt={prompt()!}
-        openSystemPermissions={props.openSystemPermissions}
-      />
-    </If>
+    <Each of={prompt() ? [prompt()!] : []} key={(item) => item.promptId}>
+      {(item) => (
+        <DesktopLeasePromptContent
+          prompt={item()}
+          openSystemPermissions={props.openSystemPermissions}
+        />
+      )}
+    </Each>
   );
 }

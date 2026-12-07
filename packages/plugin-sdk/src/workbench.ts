@@ -320,6 +320,7 @@ export type UiDesktopLeaseRequestResult =
       readonly status: 'denied';
       readonly reason:
         | 'undeclared'
+        | 'invalidRequest'
         | 'userDenied'
         | 'permissionRequired'
         | 'busy'

@@ -394,6 +394,7 @@ async fn follow_wsl(
         if quit {
             break 'connected;
         }
+        crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
         let (report_error, errors) = watch::channel(None);
         let reconnect_data_dir = data_dir.clone();
         if !run_on_view(

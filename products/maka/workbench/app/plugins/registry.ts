@@ -29,6 +29,7 @@ import {
 } from 'nsh';
 import { host as nativeHost } from 'maka/host';
 import type {
+  DesktopCapability,
   UiCatalog,
   UiContribution,
   UiInstance as CatalogInstance,
@@ -71,7 +72,11 @@ import type {
 } from '../../../../../packages/plugin-sdk/src/stage.js';
 import { UiError } from '../text';
 import { currentLocale, localizedPresentation } from '../locale';
-import { createDesktopLeasesHandle, leaseInstanceIdKey } from '../desktopLeaseHost';
+import {
+  allocateDesktopLeaseOwner,
+  createDesktopLeasesHandle,
+  leaseInstanceIdKey,
+} from '../desktopLeaseHost';
 import { sameValue } from '../../../../../plugins/shared/value';
 import { renderContribution, renderEmbeddedView } from './RuntimeView';
 
@@ -256,11 +261,45 @@ export function createPlugins(application = nativeHost) {
     statusHandles.delete(owner);
     handle.dispose();
   };
-  const disposeDesktopLeases = (owner: string) => {
-    const handle = leaseHandles.get(owner);
+  const disposeDesktopLeases = (entryKey: string) => {
+    const handle = leaseHandles.get(entryKey);
     if (!handle) return;
-    leaseHandles.delete(owner);
+    leaseHandles.delete(entryKey);
     handle.dispose();
+  };
+  const disposeAllDesktopLeases = () => {
+    for (const entryKey of [...leaseHandles.keys()]) {
+      disposeDesktopLeases(entryKey);
+    }
+  };
+  const sameCapabilities = (
+    left?: readonly DesktopCapability[],
+    right?: readonly DesktopCapability[],
+  ) => {
+    const a = left ?? [];
+    const b = right ?? [];
+    return a.length === b.length && a.every((cap, index) => cap === b[index]);
+  };
+  const disposeRetiredLeasesFor = (target: Catalog) => {
+    if (!local) return;
+    const previous = catalog();
+    if (previous && !sameValue(previous.ui ?? null, target.ui ?? null)) {
+      disposeAllDesktopLeases();
+      return;
+    }
+    const nextInstances = new Map(
+      target.instances.map((instance) => [JSON.stringify(instance.instance), instance]),
+    );
+    for (const entry of entries()) {
+      const next = nextInstances.get(entry.identity);
+      if (
+        !next ||
+        next.definitionBasis !== entry.instance.definitionBasis ||
+        !sameCapabilities(entry.instance.desktopCapabilities, next.desktopCapabilities)
+      ) {
+        disposeDesktopLeases(entry.key);
+      }
+    }
   };
   const systemMetrics: UiSystemMetrics = {
     snapshot() {
@@ -400,7 +439,11 @@ export function createPlugins(application = nativeHost) {
       const identity = JSON.stringify(instance.instance);
       const existing = old.get(identity);
       old.delete(identity);
-      if (existing && existing.instance.definitionBasis === instance.definitionBasis) {
+      if (
+        existing &&
+        existing.instance.definitionBasis === instance.definitionBasis &&
+        sameCapabilities(existing.instance.desktopCapabilities, instance.desktopCapabilities)
+      ) {
         existing.source = value.source;
         existing.instance = instance;
         return existing;
@@ -433,7 +476,12 @@ export function createPlugins(application = nativeHost) {
     for (const entry of entries()) {
       if (entry.state().kind !== 'active') continue;
       const next = nextInstances.get(entry.identity);
-      if (!next || next.definitionBasis !== entry.instance.definitionBasis) return true;
+      if (
+        !next ||
+        next.definitionBasis !== entry.instance.definitionBasis ||
+        !sameCapabilities(entry.instance.desktopCapabilities, next.desktopCapabilities)
+      )
+        return true;
     }
     const packages = new Set(value.instances.map((instance) => instance.package.revision));
     return [...importedPackages].some((revision) => !packages.has(revision));
@@ -448,6 +496,8 @@ export function createPlugins(application = nativeHost) {
     phase.set({ kind: 'adopting' });
     try {
       validate(target);
+      // Revoke retired leases before beginUiReload(), which AppKit refuses on macOS.
+      disposeRetiredLeasesFor(target);
       if (local && needsReload(target)) {
         phase.set({ kind: 'pause_requested' });
         await application.beginUiReload();
@@ -466,7 +516,9 @@ export function createPlugins(application = nativeHost) {
         }
         if (!alive) return;
         validate(desired!);
+        disposeRetiredLeasesFor(desired!);
         if (needsReload(desired!)) {
+          disposeAllDesktopLeases();
           application.reloadUi({ instances: held.instances });
           phase.set({ kind: 'reload_accepted' });
           return;
@@ -647,24 +699,29 @@ export function createPlugins(application = nativeHost) {
           return handle.api;
         })(),
         systemMetrics,
-        leases: (() => {
-          let handle = leaseHandles.get(entry.key);
-          if (!handle) {
-            const pluginName =
-              (instance.presentation && localizedPresentation(instance.presentation).displayName) ||
-              instance.path.join(' / ') ||
-              instance.package.id;
-            handle = createDesktopLeasesHandle({
-              owner: entry.key,
-              instanceId: leaseInstanceIdKey(instance.instance),
-              packageId: instance.package.id,
-              pluginName,
-              declaredCapabilities: instance.desktopCapabilities ?? [],
-            });
-            leaseHandles.set(entry.key, handle);
-          }
-          return handle.api;
-        })(),
+        ...(local
+          ? {
+              leases: (() => {
+                let handle = leaseHandles.get(entry.key);
+                if (!handle) {
+                  const pluginName =
+                    (instance.presentation &&
+                      localizedPresentation(instance.presentation).displayName) ||
+                    instance.path.join(' / ') ||
+                    instance.package.id;
+                  handle = createDesktopLeasesHandle({
+                    owner: allocateDesktopLeaseOwner(),
+                    instanceId: leaseInstanceIdKey(instance.instance),
+                    packageId: instance.package.id,
+                    pluginName,
+                    declaredCapabilities: instance.desktopCapabilities ?? [],
+                  });
+                  leaseHandles.set(entry.key, handle);
+                }
+                return handle.api;
+              })(),
+            }
+          : {}),
       },
       restored: restoredInstances.get(instanceKey(identityFor(entry))) ?? null,
       asset: (path) => {

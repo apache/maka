@@ -49,6 +49,8 @@ import {
   quietFocusStyle,
   fontSizes,
 } from './ui';
+import { DesktopLeaseDialog } from './DesktopLeaseDialog';
+import { openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
 import { LOADING_DELAY_MS, LoadingState } from './Loading';
 import { nativeDesktop } from './nativeDesktop';
 
@@ -156,6 +158,7 @@ function Bootstrap() {
           </If>
         </View>
       </If>
+      <DesktopLeaseDialog openSystemPermissions={openDesktopLeaseSystemPermissions} />
     </View>
   );
 }

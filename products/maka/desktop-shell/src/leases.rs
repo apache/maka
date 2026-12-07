@@ -166,6 +166,7 @@ struct StatusResponse {
 #[derive(Default)]
 struct LeaseRegistry {
     active: HashMap<PrivilegedCapability, LeaseRecord>,
+    current_generation: u64,
     next_seq: u64,
     revoke_hooks: BTreeMap<&'static str, RevokeHook>,
 }
@@ -184,6 +185,9 @@ impl LeaseRegistry {
         generation: u64,
         request: GrantRequest,
     ) -> Result<(GrantResponse, Option<LeaseSnapshot>, Vec<RevokeHook>), String> {
+        if generation < self.current_generation {
+            return Err("stale desktop lease connection generation".to_owned());
+        }
         let owner = sanitize_identifier("owner", &request.owner, MAX_OWNER_BYTES)?;
         let instance_id = sanitize_identifier("instanceId", &request.instance_id, MAX_ID_BYTES)?;
         let package_id = sanitize_identifier("packageId", &request.package_id, MAX_ID_BYTES)?;
@@ -356,10 +360,12 @@ impl LeaseRegistry {
         &mut self,
         generation: u64,
     ) -> (Vec<LeaseSnapshot>, Vec<RevokeHook>) {
+        self.current_generation = self.current_generation.max(generation);
+        let floor = self.current_generation;
         let capabilities: Vec<PrivilegedCapability> = self
             .active
             .iter()
-            .filter(|(_, record)| record.generation < generation)
+            .filter(|(_, record)| record.generation < floor)
             .map(|(&cap, _)| cap)
             .collect();
         let mut removed = Vec::with_capacity(capabilities.len());
@@ -488,11 +494,6 @@ pub(crate) fn on_revoke(
     guard.set_revoke_hook(key, Arc::new(hook));
 }
 
-pub(crate) fn verify(token: &str, owner: &str, capability: PrivilegedCapability) -> bool {
-    let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
-    guard.verify(token, owner, capability)
-}
-
 pub(crate) fn clear_all(reason: RevokeReason) {
     let (removed, hooks) = {
         let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
@@ -532,6 +533,10 @@ pub(crate) fn register(host: &HostChannel) {
 }
 
 fn handle_grant(call: HostCall, generation: u64, host: &HostChannel) {
+    if call.sender().is_closed() {
+        call.reject("the engine is closing");
+        return;
+    }
     let request: GrantRequest = match serde_json::from_value(call.data().clone()) {
         Ok(request) => request,
         Err(error) => {
@@ -641,14 +646,15 @@ fn handle_status(call: HostCall) {
             return;
         }
     };
-    let lease = {
+    let (lease, token_valid) = {
         let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
-        guard.status(&owner, request.capability)
+        let lease = guard.status(&owner, request.capability);
+        let token_valid = request
+            .token
+            .as_deref()
+            .is_some_and(|token| guard.verify(token, &owner, request.capability));
+        (lease, token_valid)
     };
-    let token_valid = request
-        .token
-        .as_deref()
-        .is_some_and(|token| verify(token, &owner, request.capability));
     call.resolve(
         serde_json::to_value(StatusResponse {
             active: lease.is_some(),
@@ -888,5 +894,30 @@ mod tests {
         let mut bad_owner = sample_request("ui-1\nspoof", PrivilegedCapability::KeyMapping);
         bad_owner.summary = "ok".to_owned();
         assert!(reg.grant(1, bad_owner).is_err());
+    }
+
+    #[test]
+    fn grant_rejects_stale_connection_generation() {
+        let mut reg = LeaseRegistry::default();
+        let (stale_removed, _) = reg.clear_generation_before(3);
+        assert!(stale_removed.is_empty());
+
+        let err = match reg.grant(
+            2,
+            sample_request("ui-old", PrivilegedCapability::KeyMapping),
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("stale connection generation grant must be rejected"),
+        };
+        assert!(err.contains("stale"));
+        assert!(reg.list(None, None).is_empty());
+
+        let (fresh, _, _) = reg
+            .grant(
+                3,
+                sample_request("ui-new", PrivilegedCapability::KeyMapping),
+            )
+            .unwrap();
+        assert!(reg.verify(&fresh.token, "ui-new", PrivilegedCapability::KeyMapping));
     }
 }

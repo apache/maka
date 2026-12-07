@@ -387,7 +387,12 @@ fn follow(
                         match request {
                             Request::Pause(ready) => view.pause_input(move |result| { let _ = ready.send(result); }),
                             Request::Resume => view.resume_input(),
-                            Request::Reload => view.load_with_config(current.config.clone()),
+                            Request::Reload => {
+                                crate::leases::clear_all(
+                                    crate::leases::RevokeReason::ConnectionClosed,
+                                );
+                                view.load_with_config(current.config.clone());
+                            }
                         }
                     }
                 }
@@ -403,6 +408,7 @@ fn follow(
             if detach.0.borrow().quitting || window.upgrade().is_none() {
                 return;
             }
+            crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
             let Some((stale, moving)) = detach.take() else { return; };
             let _ = detach.close(stale).await;
             drop(moving);
