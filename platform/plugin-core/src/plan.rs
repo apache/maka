@@ -70,6 +70,7 @@ pub struct Instance {
     pub path: Vec<String>,
     pub parent: Option<InstanceId>,
     pub package: PackageRef,
+    pub use_package: PackageUse,
     pub disabled: bool,
     pub configuration: Value,
     pub entry: Option<InstanceEntry>,
@@ -506,17 +507,28 @@ impl<'a> Builder<'a> {
                     .collect(),
             );
             let disabled = ancestor_disabled || node.disabled;
-            let (entry, imports, exports) = match node.use_package {
-                PackageUse::Host => {
+            let (entry, imports, exports) = match &node.use_package {
+                PackageUse::Host | PackageUse::HostEntry(_) => {
                     if !child_overrides.is_empty() || node.parameters != Configuration::default() {
                         return Err(Error::Composition(
                             "executable instance cannot own template parameters or child overrides"
                                 .into(),
                         ));
                     }
-                    let entry = declaration.host.as_ref().ok_or_else(|| {
-                        Error::Composition(format!("package {} has no Host entry", package.id))
-                    })?;
+                    let entry_name = node.use_package.host_entry().flatten();
+                    let entry =
+                        declaration
+                            .host_entry(entry_name)
+                            .ok_or_else(|| match entry_name {
+                                Some(name) => Error::Composition(format!(
+                                    "package {} has no Host entry '{name}'",
+                                    package.id
+                                )),
+                                None => Error::Composition(format!(
+                                    "package {} has no Host entry",
+                                    package.id
+                                )),
+                            })?;
                     crate::validate_value(&entry.configuration, &configuration)?;
                     let exports = entry
                         .exports
@@ -579,6 +591,7 @@ impl<'a> Builder<'a> {
                         path: path.clone(),
                         parent: parent.clone(),
                         package: package.clone(),
+                        use_package: node.use_package.clone(),
                         disabled,
                         configuration,
                         entry,

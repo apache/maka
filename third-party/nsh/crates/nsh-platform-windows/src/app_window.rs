@@ -90,6 +90,7 @@ enum ShowState {
 pub(crate) struct AppWindow {
     /// The dialog root it shows.
     id: NodeId,
+    name: String,
     hwnd: HWND,
     view: NshView,
     /// Its owner, which it stays above (and disables while it is modal).
@@ -183,6 +184,21 @@ pub(crate) fn hwnd_of(surface: &Surface, id: NodeId) -> Option<HWND> {
 /// Every native window the app currently has open on `surface`.
 pub(crate) fn hwnds(surface: &Surface) -> Vec<HWND> {
     surface.windows.borrow().iter().map(|w| w.hwnd).collect()
+}
+
+/// Whether the named app window is currently visible (or waiting to show on its
+/// first frame without having been hidden).
+pub(crate) fn is_visible(surface: &Surface, name: &str) -> bool {
+    surface.windows.borrow().iter().any(|w| {
+        if w.name != name || w.hidden.get() || w.closed.get() {
+            return false;
+        }
+        if !w.is_opened() {
+            return true;
+        }
+        // SAFETY: `w.hwnd` is an open app window owned by `surface`.
+        unsafe { IsWindowVisible(w.hwnd).as_bool() }
+    })
 }
 
 /// The app window with the keyboard focus (the host is not one): what test
@@ -448,6 +464,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     };
     let window = Rc::new(AppWindow {
         id,
+        name: options.id.clone(),
         hwnd,
         view: view.clone(),
         owner,
@@ -1485,6 +1502,7 @@ mod tests {
         .unwrap();
         surface.windows.borrow_mut().push(Rc::new(AppWindow {
             id,
+            name: String::new(),
             hwnd,
             view,
             owner: None,
@@ -1575,6 +1593,7 @@ mod tests {
             .unwrap();
             surface.windows.borrow_mut().push(Rc::new(AppWindow {
                 id,
+                name: String::new(),
                 hwnd,
                 view: view.clone(),
                 owner: None,
@@ -1792,6 +1811,7 @@ mod tests {
         .unwrap();
         surface.windows.borrow_mut().push(Rc::new(AppWindow {
             id,
+            name: String::new(),
             hwnd,
             view: view.clone(),
             owner: None,
@@ -1847,6 +1867,7 @@ mod tests {
         .unwrap();
         surface.windows.borrow_mut().push(Rc::new(AppWindow {
             id,
+            name: String::new(),
             hwnd,
             view,
             owner: None,
@@ -2712,6 +2733,7 @@ mod tests {
         .unwrap();
         let window = Rc::new(AppWindow {
             id,
+            name: String::new(),
             hwnd,
             view,
             owner: None,

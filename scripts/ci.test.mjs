@@ -1233,8 +1233,9 @@ test('fast PR check runs formatting, ASF headers, migration lock, i18n, oracle g
   assert.equal(calls.length, 8);
   assert.equal(calls[7].exe, process.execPath);
   assert.equal(calls[7].args[0], '--test');
-  assert.ok(calls[7].args.includes('scripts/ci/oracle-guard.test.mjs'));
-  assert.ok(calls[7].args.includes('scripts/ci/comment-hygiene.test.mjs'));
+  const testArgs = calls[7].args.map((arg) => arg.replaceAll('\\', '/'));
+  assert.ok(testArgs.includes('scripts/ci/oracle-guard.test.mjs'));
+  assert.ok(testArgs.includes('scripts/ci/comment-hygiene.test.mjs'));
 });
 
 test('scheduled CI events plan full validation across all maintained workers', async () => {

@@ -58,6 +58,8 @@ pub enum BindingCandidate {
         #[serde(default)]
         presentation: crate::package::PackagePresentation,
         package: PackageRef,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "hostEntry")]
+        host_entry: Option<String>,
         export: String,
     },
 }

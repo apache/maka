@@ -86,6 +86,9 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
 /// reported to JS, one passing the key through
 /// ([`nsh_core::keymap::KeyMatch::Notify`]) without consuming it.
 pub(crate) fn fires_now(surface: &Rc<Surface>, event: &NSEvent) -> bool {
+    if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
+        return true;
+    }
     // The monitor sees the key before any view: the window it is in (the
     // main one or a window of the app's own) is the one picked in.
     let Some(window) = event.window(surface.mtm) else {
@@ -235,6 +238,9 @@ pub(crate) fn command(
     stroke: Keystroke,
     fire: bool,
 ) -> bool {
+    if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
+        return true;
+    }
     let Some(table) = surface.keymap.table.borrow().clone() else {
         return false;
     };

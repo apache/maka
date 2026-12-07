@@ -428,6 +428,7 @@ element::builder::Image::fade_duration(ms)                            # time
 element::builder::Interactive::long_press_delay(ms)                   # time
 element::builder::Text::max_font_size_multiplier(multiplier)          # a font scale factor
 element::builder::Text::shrink_to_fit(min_scale)                      # a font scale factor
+element::element_ref::ElementRef::capture_frame(time)                 # time
 element::element_ref::ElementRef::seek(seconds)                       # time
 element::element_ref::ElementRef::zoom_to(scale)                      # a zoom scale factor
 element::env::Environment.font_scale                                  # a font scale factor

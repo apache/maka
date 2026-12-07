@@ -19,9 +19,15 @@
 
 import { cleanup, signal } from 'nsh';
 import { tr, type MessageKey } from './locale';
-import { message, type UiText, type UiTextValues } from './text-value';
+import {
+  errorMessage,
+  isObservationCancelled,
+  message,
+  type UiText,
+  type UiTextValues,
+} from './text-value';
 
-export { message, type UiText } from './text-value';
+export { errorMessage, isObservationCancelled, message, type UiText } from './text-value';
 
 export function renderText(value: UiText): string {
   if (typeof value === 'string') return value;
@@ -76,14 +82,6 @@ export class UiError extends Error {
 /** The original action is still being checked by its owner. */
 export class ActionPending extends Error {}
 
-export const errorMessage = (reason: unknown): string =>
-  reason instanceof Error ? reason.message : String(reason);
-
-export function isObservationCancelled(reason: unknown): boolean {
-  const detail = errorMessage(reason);
-  return detail === 'client subscription cancelled' || detail.endsWith('_observation_cancelled');
-}
-
 export function errorText(reason: unknown, fallback: MessageKey, values?: UiTextValues): UiText {
   if (reason instanceof ActionPending) return '';
   if (reason instanceof UiError) return reason.text;
@@ -110,10 +108,7 @@ export function errorText(reason: unknown, fallback: MessageKey, values?: UiText
       return message(
         'Maka does not have permission to read that file. Allow access in System Settings or save a copy to an accessible folder.',
       );
-    case 'agent_observation_closed':
-    case 'scheduler_observation_closed':
-    case 'agent_closed':
-      return message('Connection interrupted. Your draft is kept.');
+
     case 'scheduler_disabled':
       return message('Automations are disabled in settings.');
     case 'scheduler_authorization_changed':

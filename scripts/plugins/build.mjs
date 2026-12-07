@@ -215,10 +215,17 @@ export async function bundle({ packages, output, composition }) {
       const manifest = await manifestAt(resolve(stage, 'authoring'), name, path);
       const directory = resolve(stage, 'packages', name);
       await mkdir(directory, { recursive: true });
-      for (const entry of manifest.application.host ? [manifest.application.host] : []) {
+      const hostEntries = [
+        ...(manifest.application.host ? [manifest.application.host] : []),
+        ...Object.values(manifest.application.hosts ?? {}),
+      ];
+      const bundledModules = new Set();
+      for (const entry of hostEntries) {
         if (entry.implementation.kind !== 'javascript') continue;
         const module = entry.implementation.module;
         packagePath(module);
+        if (bundledModules.has(module)) continue;
+        bundledModules.add(module);
         const bundled = await build({
           absWorkingDir: repo,
           entryPoints: [await authoredSource(source, module, ['.ts', '.mts'])],

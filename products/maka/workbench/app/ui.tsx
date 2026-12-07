@@ -361,7 +361,7 @@ export const interactiveTransition = () =>
     : {
         transitionProperty: 'background-color, border-color, opacity',
         transitionDuration: durations.fast,
-        transitionTimingFunction: 'ease-out',
+        transitionTimingFunction: 'ease-out' as const,
       };
 
 // Cells have a fixed 16-point row; native pixels retain the prose leading.
@@ -1000,7 +1000,7 @@ export function Disclosure(props: {
       >
         <If when={leading() === 'mark'}>{props.mark?.()}</If>
         <If when={leading() === 'icon'}>
-          <Icon name={props.icon!} color={C.muted} />
+          <Icon name={props.icon!} color={C.secondary} />
         </If>
         <If when={leading() === 'chevron'}>
           <DisclosureChevron open={props.open} />

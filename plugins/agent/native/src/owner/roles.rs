@@ -174,7 +174,6 @@ fn parse_backend_yaml(value: &Yaml) -> Result<Option<RoleBackend>, String> {
                     runtime: runtime_name,
                     model,
                     thinking_level: thinking_effort,
-                    ..ExecutorSettings::default()
                 };
                 settings
                     .validate()
@@ -654,7 +653,7 @@ impl Statement for DeleteMigratedLegacyPresets {
             notification: Notification::NONE,
         })
     }
-    fn committed(value: ()) -> () {
+    fn committed(value: ()) {
         value
     }
     fn isolated_rejection(_: &StoreError) -> bool {
@@ -1630,7 +1629,9 @@ impl Owner {
         ) {
             return Err("saved_role_invalid".to_owned());
         }
-        Ok(RoleResult::Saved { role: saved })
+        Ok(RoleResult::Saved {
+            role: Box::new(saved),
+        })
     }
 
     pub(crate) async fn delete_role(
@@ -1738,7 +1739,9 @@ impl Owner {
                         scope,
                     )
                     .await?;
-                Ok(AgentRoleToolOutput::Read { role: detail })
+                Ok(AgentRoleToolOutput::Read {
+                    role: detail.map(Box::new),
+                })
             }
             AgentRoleToolAction::Save => {
                 let Some(slug) = input.slug else {

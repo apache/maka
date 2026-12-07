@@ -52,7 +52,13 @@ export const TOASTER_TOP = topChromeBar
 export function windowTitle(title: () => string | null) {
   if (!ownTitleBar) return;
   const win = currentWindow();
-  effect(() => win.set({ title: title() ?? 'Maka' }));
+  let previous: string | undefined;
+  effect(() => {
+    const next = title() ?? 'Maka';
+    if (next === previous) return;
+    previous = next;
+    win.set({ title: next });
+  });
 }
 
 /** Room for OS window controls at the left edge of a top-edge bar or fullscreen overlay. */

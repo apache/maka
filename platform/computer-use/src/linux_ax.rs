@@ -244,11 +244,6 @@ pub(crate) struct PublicSnapshot<'a> {
 }
 
 impl PublicSnapshot<'_> {
-    #[cfg(test)]
-    pub(crate) fn public_id(&self, raw_row: usize) -> Option<&str> {
-        self.ids.get(raw_row).map(String::as_str)
-    }
-
     pub(crate) fn metadata(&self) -> Result<serde_json::Value, serde_json::Error> {
         let mut metadata = serde_json::to_value(self.snapshot)?;
         for (row, id) in self.ids.iter().enumerate() {

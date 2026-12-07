@@ -81,9 +81,9 @@ mod roles;
 pub use roles::role_model_availability;
 mod projects;
 mod queue;
-mod quick_question;
 mod recall;
 mod runs;
+pub(crate) mod sample;
 mod scheduler;
 pub(crate) mod setup;
 mod skills;
@@ -262,7 +262,6 @@ pub(crate) struct Owner {
     todo: Arc<todo::Todo>,
     bot: Arc<bot::Bot>,
     goals: Arc<goal::Goals>,
-    quick_answer: Mutex<quick_question::QuickHistory>,
     prompt_handoffs: Arc<driver_model::PromptHandoffs>,
     auxiliary: auxiliary::Auxiliary,
     titles: title::Registry,
@@ -744,7 +743,6 @@ impl Owner {
             private_path_protection,
             goals,
             auxiliary,
-            quick_answer: Mutex::default(),
             prompt_handoffs: Arc::default(),
             todo,
             bot,

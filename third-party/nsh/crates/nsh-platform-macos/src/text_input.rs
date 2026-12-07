@@ -128,6 +128,7 @@ impl Editor {
     fn clear_undo(
         &self,
         fallback: Option<&Retained<NSUndoManager>>,
+        fallback_storage: Option<&Retained<NSTextStorage>>,
     ) -> Option<Retained<NSUndoManager>> {
         match self {
             Editor::Area { view, storage, .. } => {
@@ -136,19 +137,30 @@ impl Editor {
                 unsafe { manager.removeAllActionsWithTarget(storage) };
                 Some(manager)
             }
-            // A field has undo records only while the window's field editor
-            // edits it; they target that editor's text storage.
+            // AppKit leaves a single-line field's undo records on the window's
+            // undo manager targeting the shared field editor's text storage
+            // even after focus leaves the field.
             Editor::Line { field, .. } => {
-                let view = field.currentEditor()?.downcast::<NSTextView>().ok()?;
-                let manager = view.undoManager()?;
-                // SAFETY: the field editor's own text storage (an assign
-                // property, retained here while used), which AppKit
-                // registers its text undo operations with as target.
-                unsafe {
-                    let storage = view.textStorage()?;
-                    manager.removeAllActionsWithTarget(&storage);
+                if let Some(view) = field
+                    .currentEditor()
+                    .and_then(|e| e.downcast::<NSTextView>().ok())
+                {
+                    view.breakUndoCoalescing();
+                    let manager = view.undoManager().or_else(|| fallback.cloned())?;
+                    // SAFETY: the field editor's own text storage (an assign
+                    // property, retained here while used), which AppKit
+                    // registers its text undo operations with as target.
+                    unsafe {
+                        let storage = view.textStorage().or_else(|| fallback_storage.cloned())?;
+                        manager.removeAllActionsWithTarget(&storage);
+                    }
+                    return Some(manager);
                 }
-                None
+                let manager = fallback?.clone();
+                let storage = fallback_storage?;
+                // SAFETY: AppKit registers text undo operations with the field editor's text storage as target.
+                unsafe { manager.removeAllActionsWithTarget(storage) };
+                Some(manager)
             }
         }
     }
@@ -318,26 +330,6 @@ impl Editor {
             }),
         }
     }
-
-    /// Focuses it, with the caret at the end unless `keep_selection` (a
-    /// pending selection or `selectTextOnFocus` decides it; AppKit selects a
-    /// field's whole text when it takes the focus, an app's input does not).
-    fn focus(&self, keep_selection: bool) {
-        let responder = self.responder();
-        let Some(window) = responder.window() else {
-            return;
-        };
-        if self.focused() {
-            return;
-        }
-        crate::popup::make_first_responder(&window, Some(&responder));
-        if !keep_selection
-            && let Editor::Line { field, .. } = self
-            && let Some(editor) = field.currentEditor()
-        {
-            editor.setSelectedRange(NSRange::new(editor.string().length(), 0));
-        }
-    }
 }
 
 /// A pad hosted above the transforms around its input ([`lifted`]): the
@@ -356,6 +348,9 @@ pub(crate) struct InputState {
     editor: RefCell<Editor>,
     /// Retains a manager when available for cleanup after editor detachment.
     undo_manager: RefCell<Option<Retained<NSUndoManager>>>,
+    /// Retains the shared field editor's text storage while a single-line field
+    /// was edited so undo records can still be cleared after editing ends.
+    field_undo_storage: RefCell<Option<Retained<NSTextStorage>>>,
     /// Hears the editors (their `delegate` is weak).
     delegate: Retained<InputDelegate>,
     /// Fills the view and holds the editor ([`InputPad`]).
@@ -995,6 +990,13 @@ impl Ctx {
         range: NSRange,
         replacement: Option<&NSString>,
     ) -> bool {
+        if self.surface.upgrade().is_some_and(|surface| {
+            surface.input_paused.get()
+                && !is_replaying(&surface)
+                && !surface.blurring_for_pause.get()
+        }) {
+            return false;
+        }
         let Some(input) = self.user_edit() else {
             return true;
         };
@@ -1753,6 +1755,14 @@ define_text_view!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            if self
+                .ivars()
+                .get()
+                .and_then(|cx| cx.surface.upgrade())
+                .is_some_and(|surface| surface.input_paused.get())
+            {
+                return;
+            }
             let input = self.ivars().get().and_then(|cx| cx.input.upgrade());
             if let Some(input) = &input {
                 input.track_press(event, || {
@@ -1837,6 +1847,14 @@ define_text_view!(
         /// and its text pasted as `pasteBehavior` says.
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&AnyObject>) {
+            if self
+                .ivars()
+                .get()
+                .and_then(|cx| cx.surface.upgrade())
+                .is_some_and(|surface| surface.input_paused.get() && !is_replaying(&surface))
+            {
+                return;
+            }
             if self.ivars().get().is_some_and(|cx| hold_menu_paste(cx, false)) {
                 return;
             }
@@ -1848,6 +1866,14 @@ define_text_view!(
 
         #[unsafe(method(pasteAsPlainText:))]
         fn paste_as_plain_text(&self, sender: Option<&AnyObject>) {
+            if self
+                .ivars()
+                .get()
+                .and_then(|cx| cx.surface.upgrade())
+                .is_some_and(|surface| surface.input_paused.get() && !is_replaying(&surface))
+            {
+                return;
+            }
             if self.ivars().get().is_some_and(|cx| hold_menu_paste(cx, true)) {
                 return;
             }
@@ -2175,6 +2201,12 @@ define_text_view!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            if field_ctx(self)
+                .and_then(|cx| cx.surface.upgrade())
+                .is_some_and(|surface| surface.input_paused.get())
+            {
+                return;
+            }
             let input = field_ctx(self).and_then(|cx| cx.input.upgrade());
             if let Some(input) = &input {
                 input.track_press(event, || {
@@ -2205,6 +2237,12 @@ define_text_view!(
         /// and its text pasted as `pasteBehavior` says.
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&AnyObject>) {
+            if field_ctx(self)
+                .and_then(|cx| cx.surface.upgrade())
+                .is_some_and(|surface| surface.input_paused.get() && !is_replaying(&surface))
+            {
+                return;
+            }
             if field_ctx(self).is_some_and(|cx| hold_menu_paste(&cx, false)) {
                 return;
             }
@@ -2216,6 +2254,12 @@ define_text_view!(
 
         #[unsafe(method(pasteAsPlainText:))]
         fn paste_as_plain_text(&self, sender: Option<&AnyObject>) {
+            if field_ctx(self)
+                .and_then(|cx| cx.surface.upgrade())
+                .is_some_and(|surface| surface.input_paused.get() && !is_replaying(&surface))
+            {
+                return;
+            }
             if field_ctx(self).is_some_and(|cx| hold_menu_paste(&cx, true)) {
                 return;
             }
@@ -2721,6 +2765,15 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            if self
+                .ivars()
+                .cx
+                .surface
+                .upgrade()
+                .is_some_and(|surface| surface.input_paused.get())
+            {
+                return;
+            }
             // An editor that passes the press on (up the responder chain)
             // brings it back here: it ends here then.
             if !self.ivars().forwarding.replace(true) {
@@ -2970,18 +3023,34 @@ define_class!(
 impl InputState {
     fn clear_undo(&self, editor: &Editor) {
         let fallback = self.undo_manager.borrow().clone();
-        if let Some(manager) = editor.clear_undo(fallback.as_ref()) {
+        let fallback_storage = self.field_undo_storage.borrow().clone();
+        if let Some(manager) = editor.clear_undo(fallback.as_ref(), fallback_storage.as_ref()) {
             *self.undo_manager.borrow_mut() = Some(manager);
         }
     }
 
     fn remember_undo_manager(&self) {
         let editor = self.editor.borrow();
-        let Editor::Area { view, .. } = &*editor else {
-            return;
-        };
-        if let Some(manager) = view.undoManager() {
-            *self.undo_manager.borrow_mut() = Some(manager);
+        match &*editor {
+            Editor::Area { view, .. } => {
+                if let Some(manager) = view.undoManager() {
+                    *self.undo_manager.borrow_mut() = Some(manager);
+                }
+            }
+            Editor::Line { field, .. } => {
+                if let Some(view) = field
+                    .currentEditor()
+                    .and_then(|e| e.downcast::<NSTextView>().ok())
+                {
+                    if let Some(manager) = view.undoManager() {
+                        *self.undo_manager.borrow_mut() = Some(manager);
+                    }
+                    // SAFETY: `textStorage` is an assign property retained immediately here.
+                    if let Some(storage) = unsafe { view.textStorage() } {
+                        *self.field_undo_storage.borrow_mut() = Some(storage);
+                    }
+                }
+            }
         }
     }
 
@@ -3248,6 +3317,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         InputState {
             editor: RefCell::new(new_editor(mtm, &cx, &delegate, false, false)),
             undo_manager: RefCell::new(None),
+            field_undo_storage: RefCell::new(None),
             delegate,
             pad: InputPad::create(mtm, view, cx.clone()),
             placeholder,
@@ -3538,7 +3608,10 @@ fn new_editor(
 impl Drop for InputState {
     fn drop(&mut self) {
         let fallback = self.undo_manager.get_mut().clone();
-        self.editor.get_mut().clear_undo(fallback.as_ref());
+        let fallback_storage = self.field_undo_storage.get_mut().clone();
+        self.editor
+            .get_mut()
+            .clear_undo(fallback.as_ref(), fallback_storage.as_ref());
         // A pad hosted above the transforms around its input would outlive
         // it there.
         if let Some(lift) = self.lift.get_mut().take()
@@ -5362,6 +5435,10 @@ pub(crate) fn composing_focused(surface: &Surface) -> bool {
         }
         editor.hasMarkedText() || input.composition.borrow().is_some()
     })
+}
+
+pub(crate) fn focused_id(surface: &Surface) -> Option<nsh_core::NodeId> {
+    focused_editor(surface).map(|(view, _, _)| view.id())
 }
 
 /// Whether `surface` has an editable focused input ready to accept text.

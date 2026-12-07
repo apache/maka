@@ -21,7 +21,7 @@ use maka_event_log::{RootStore, StoreError, applications::PreparedApplication};
 use maka_host_runtime::DirectoryRootSpec;
 use maka_packages::Package;
 use maka_plugin_core::{
-    composition::{ConfigurationField, Input, PackageUse},
+    composition::{ConfigurationField, Input},
     deployment::{
         DeploymentRef,
         management::{ManagementRejection, ManagementResult},
@@ -83,13 +83,13 @@ fn configuration_values<'a>(
     let PackageSelection::Pinned { package } = &node.package else {
         return None;
     };
+    let entry_name = node.use_package.host_entry()?;
     let native = packages
         .iter()
         .find(|bytes| bytes.application_ref() == *package)
         .and_then(|bytes| bytes.manifest().application.as_ref())
-        .and_then(|declaration| declaration.host.as_ref());
-    if node.use_package != PackageUse::Host
-        || !node.configuration.parameters.is_empty()
+        .and_then(|declaration| declaration.host_entry(entry_name));
+    if !node.configuration.parameters.is_empty()
         || !matches!(native, Some(entry) if matches!(&entry.implementation,
             Implementation::Native { implementation } if implementation == expected))
     {

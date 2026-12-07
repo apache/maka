@@ -437,7 +437,11 @@ export type HostLogPage =
       hasMore: boolean;
     };
 export type HostLogReset = 'replaced' | 'truncated';
-export type PackageUse = 'host' | 'ui' | 'composition';
+export type PackageUse =
+  | ('host' | 'ui' | 'composition')
+  | {
+      hostEntry: string;
+    };
 export type Target =
   | {
       kind: 'instance';
@@ -581,6 +585,7 @@ export type BindingCandidate =
       label: string;
       presentation?: PackagePresentation;
       package: PackageRef;
+      hostEntry?: string | null;
       export: string;
     };
 export type Cardinality =
@@ -2580,7 +2585,7 @@ export type AgentScheduleRead =
 export type AgentScheduledEffect =
   | {
       kind: 'session';
-      delivery?: AutomationDelivery & string;
+      delivery?: AutomationDelivery;
       target: AgentScheduledTarget;
       model: ModelSelection;
       thinkingLevel?: ThinkingLevel | null;
@@ -5833,6 +5838,7 @@ export interface PackageInstalled {
 }
 export interface PackageEntries {
   host?: boolean;
+  hosts?: string[];
   ui?: boolean;
   composition?: boolean;
 }
@@ -5892,6 +5898,7 @@ export interface ManagedInstance {
   path: string[];
   package: PackageRef;
   presentation?: PackagePresentation;
+  usePackage?: PackageUse;
   structural: boolean;
   disabled: boolean;
   parentDisabled: boolean;
@@ -6057,6 +6064,9 @@ export interface DeploymentDocumentChunk {
 }
 export interface PackageDeclaration {
   host?: EntryDeclaration | null;
+  hosts?: {
+    [k: string]: EntryDeclaration | undefined;
+  };
   ui?: UiEntry | null;
   composition?: Template | null;
 }
@@ -6277,7 +6287,7 @@ export interface AgentServiceTool {
    * Explicit input projection. Skill tools receive the actual Agent tool names,
    * outside model-controlled arguments; this is compatibility data, not authority.
    */
-  input?: AgentToolInput & string;
+  input?: AgentToolInput;
   /**
    * Explicit versioned renderer key, frozen with the call; never inferred from its name.
    */
@@ -6599,7 +6609,7 @@ export interface ExecutorAuthenticationMethod {
   supported: boolean;
 }
 export interface ComputerConfiguration {
-  desktop?: Desktop & string;
+  desktop?: Desktop;
   browsers?: BrowserConnection[];
   /**
    * Explicit opt-in to recording computer output audio.
@@ -7830,7 +7840,7 @@ export interface AgentCreate {
   /**
    * Rooms receive messages without running a model. Their mentions address Agent sessions.
    */
-  kind?: AgentSessionKind & string;
+  kind?: AgentSessionKind;
   /**
    * Apply a file-driven Agent Role by slug at creation.
    */
@@ -8148,8 +8158,8 @@ export interface AppliedRole {
   backend?: AgentBackendPreference | null;
   backendLabel?: string | null;
   backendSourceName?: string | null;
-  permissions?: RolePermissions & string;
-  workspace?: RoleWorkspace & string;
+  permissions?: RolePermissions;
+  workspace?: RoleWorkspace;
   skills?: string[];
 }
 /**
@@ -8638,7 +8648,7 @@ export interface PermissionRequest {
    * before sources were recorded decode as Web, the only source that could
    * be granted network access then.
    */
-  source?: PermissionSource & string;
+  source?: PermissionSource;
 }
 export interface PermissionCommand {
   command: string;
@@ -9098,14 +9108,14 @@ export interface AgentHistoryRead {
   through?: number | null;
   position: HistoryPosition;
   includeThinking?: boolean;
-  view?: HistoryView & string;
+  view?: HistoryView;
   thought?: Cursor | null;
 }
 /**
  * Byte offset in one message field's UTF-8 text, not a bearer capability.
  */
 export interface Cursor {
-  field?: HistoryField & string;
+  field?: HistoryField;
   position: HistoryRowAddress;
   offset: number;
 }

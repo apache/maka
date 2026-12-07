@@ -145,6 +145,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       : restored?.connections;
   let closeSettings: (() => void) | null = null;
   const mounted = new Map<string, number>();
+  const mountedOwners = new Map<PageOwner, number>();
   const active = (id: string) => () => (mounted.get(id) ?? 0) > 0;
   const connections = createModelSettings(
     host,
@@ -219,7 +220,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     render: () => JSX.Element,
   ) => {
     mounted.set(id, (mounted.get(id) ?? 0) + 1);
-    owner.activate();
+    const nextOwners = (mountedOwners.get(owner) ?? 0) + 1;
+    mountedOwners.set(owner, nextOwners);
+    if (nextOwners === 1) owner.activate();
     const parent = (props.input as SettingsPageInput | undefined)?.settings;
     if (parent) cleanup(parent.attach(navigation));
     let foreground = untracked(lifecycle) === 'active';
@@ -232,7 +235,13 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       const remaining = (mounted.get(id) ?? 1) - 1;
       if (remaining === 0) mounted.delete(id);
       else mounted.set(id, remaining);
-      if (remaining === 0) owner.deactivate();
+      const remainingOwners = (mountedOwners.get(owner) ?? 1) - 1;
+      if (remainingOwners === 0) {
+        mountedOwners.delete(owner);
+        owner.deactivate();
+      } else {
+        mountedOwners.set(owner, remainingOwners);
+      }
     });
     return <HostProvider value={host}>{render()}</HostProvider>;
   };

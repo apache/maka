@@ -2570,6 +2570,7 @@ fn linux_generic_pointer_action(tool: LinuxPointerTool, input: Value) -> Result<
 }
 
 impl Target {
+    #[cfg(target_os = "macos")]
     fn invalidate_capture(&mut self) {
         self.capture = None;
         if let Some(snapshot) = &mut self.snapshot {

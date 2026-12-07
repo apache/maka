@@ -605,7 +605,7 @@ export function StageLaunchpad(props: {
                       }}
                       focusStyle={quietFocusStyle()}
                     >
-                      <Icon name="file" size={14} color={C.muted} />
+                      <Icon name="file" size={14} color={C.secondary} />
                       <Text
                         style={[
                           { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },

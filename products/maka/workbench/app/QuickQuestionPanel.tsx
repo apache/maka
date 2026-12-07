@@ -136,7 +136,7 @@ export function QuickQuestionPanel(props: {
                   props.promote();
                 }}
               >
-                <Icon name="expand" size={16} color={C.muted} />
+                <Icon name="expand" size={16} color={C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
                   {tr('Continue as a conversation')}
                 </Text>
@@ -152,7 +152,7 @@ export function QuickQuestionPanel(props: {
                   props.back();
                 }}
               >
-                <Icon name="back" size={16} color={C.muted} />
+                <Icon name="back" size={16} color={C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{tr('Back')}</Text>
               </MenuItem>
             </Menu>

@@ -160,7 +160,7 @@ export function StageFloatingComposer(props: {
           <Icon
             name={running() ? 'statusRecorded' : 'conversation'}
             size={14}
-            color={running() ? C.accentText : C.muted}
+            color={running() ? C.accentText : C.secondary}
           />
           <Text
             style={[

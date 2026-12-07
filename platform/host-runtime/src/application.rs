@@ -1594,8 +1594,11 @@ fn has_js_host_entry(package: &Package) -> bool {
         .manifest()
         .application
         .as_ref()
-        .and_then(|declaration| declaration.host.as_ref())
-        .is_some_and(|host| matches!(host.implementation, Implementation::JavaScript { .. }))
+        .is_some_and(|declaration| {
+            declaration
+                .all_host_entries()
+                .any(|(_, host)| matches!(host.implementation, Implementation::JavaScript { .. }))
+        })
 }
 
 fn prepare_plan(

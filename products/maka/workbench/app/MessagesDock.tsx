@@ -394,7 +394,7 @@ export function createMessagesDock(
                         gap: 8,
                       }}
                     >
-                      <Icon name="queue" color={C.muted} />
+                      <Icon name="queue" color={C.secondary} />
                       <Text
                         style={[
                           { ...captionTextStyle, color: C.secondary, flex: 1 },

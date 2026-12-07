@@ -62,11 +62,12 @@ impl CachedAssets {
             if let Some(ui) = application.ui.as_ref() {
                 skipped.insert(ui.module.as_str());
             }
-            if let Some(host) = application.host.as_ref()
-                && let maka_plugin_core::package::Implementation::JavaScript { module, .. } =
+            for (_, host) in application.all_host_entries() {
+                if let maka_plugin_core::package::Implementation::JavaScript { module, .. } =
                     &host.implementation
-            {
-                skipped.insert(module.as_str());
+                {
+                    skipped.insert(module.as_str());
+                }
             }
         }
         let files = package

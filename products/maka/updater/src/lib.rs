@@ -28,8 +28,6 @@ use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::application::host::Client as HostClient;
 use nsh_updater::install::Staged;
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use std::ffi::OsString;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -245,9 +243,9 @@ fn installation_root_and_rel(exe: &Path) -> Result<(PathBuf, PathBuf), Error> {
             })?;
             return Ok((bundle.to_path_buf(), rel.to_path_buf()));
         }
-        return Err(Error::NotInstallable(
+        Err(Error::NotInstallable(
             "macOS self-updates require a self-contained Maka.app bundle".into(),
-        ));
+        ))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -595,7 +593,7 @@ pub enum RootLeaseAttempt {
     /// The Root directory has not been initialized yet; no Host can own it.
     Absent,
     /// Exclusive writer lease acquired; hold across `finish()`.
-    Acquired(RootLease),
+    Acquired(Box<RootLease>),
     /// Another Host currently holds the Root (starting up or draining).
     Busy,
 }
@@ -604,13 +602,12 @@ pub enum RootLeaseAttempt {
 /// and returns the State Root's `RootOwner` writer lease so durable execution
 /// has finished draining and no new Host can start while files are swapped.
 pub async fn stop_host(root: &Path, endpoint: &Path, epoch: Uuid) -> Result<RootLease, Error> {
-    if let Err(error) = HostClient::retire_with_options(endpoint, epoch, true, true).await {
-        if HostClient::status(endpoint, Some(epoch))
+    if let Err(error) = HostClient::retire_with_options(endpoint, epoch, true, true).await
+        && HostClient::status(endpoint, Some(epoch))
             .await
             .is_ok_and(|status| !status.closed)
-        {
-            return Err(Error::HostStop(error.to_string()));
-        }
+    {
+        return Err(Error::HostStop(error.to_string()));
     }
     wait_for_root_release(root, HOST_STOP_TIMEOUT).await
 }
@@ -654,7 +651,7 @@ pub async fn try_acquire_root_lease(root: &Path) -> Result<RootLeaseAttempt, Err
         let namespaces =
             RootNamespaces::for_current_account().map_err(|e| Error::HostStop(e.to_string()))?;
         match RootOwner::open(&root, &namespaces) {
-            Ok(owner) => Ok(RootLeaseAttempt::Acquired(RootLease(owner))),
+            Ok(owner) => Ok(RootLeaseAttempt::Acquired(Box::new(RootLease(owner)))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(RootLeaseAttempt::Absent),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(RootLeaseAttempt::Busy),
             Err(error) => Err(Error::HostStop(error.to_string())),
@@ -805,10 +802,10 @@ pub fn app_bundle(exe: &Path) -> Option<&Path> {
     let macos = exe.parent()?;
     let contents = macos.parent()?;
     let bundle = contents.parent()?;
-    (macos.file_name()? == OsString::from("MacOS")
-        && contents.file_name()? == OsString::from("Contents")
-        && bundle.extension()? == OsString::from("app"))
-    .then_some(bundle)
+    (macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && bundle.extension()? == "app")
+        .then_some(bundle)
 }
 
 #[cfg(not(target_os = "macos"))]

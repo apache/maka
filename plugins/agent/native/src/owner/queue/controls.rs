@@ -383,7 +383,7 @@ impl Owner {
                     skills::Input::Ready {
                         message,
                         required_tools,
-                    } => (message, required_tools),
+                    } => (*message, required_tools),
                     skills::Input::Rejected { .. } => return rejected(QueueRejection::InvalidEdit),
                 };
                 source.message.content = message;

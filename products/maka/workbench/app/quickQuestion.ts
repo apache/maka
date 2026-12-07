@@ -24,14 +24,21 @@ import type { AgentHistoryChunk, OperationReply } from '../../../../packages/plu
 import type { OriginalMutation } from './host';
 import { tr } from './locale';
 
-function returned(reply: OperationReply) {
+interface SampleResult {
+  modelId: string;
+  text: string;
+  usage: NonNullable<AgentHistoryChunk['replyInfo']>['usage'];
+  durationMs: number;
+}
+
+function returned(reply: OperationReply): SampleResult {
   const receipt = reply.receipt;
   const outcome = receipt.kind === 'recorded' ? receipt.outcome : receipt;
   const failure = outcome.kind === 'returned' ? outcome.result : outcome;
-  if (failure.kind === 'success') return failure.value as AgentHistoryChunk['replyInfo'];
+  if (failure.kind === 'success') return failure.value as SampleResult;
   if ('diagnostic' in failure) {
     throw Error(
-      failure.diagnostic === 'quick_question_model_required'
+      failure.diagnostic === 'agent_sample_model_unavailable'
         ? tr('Select a model for Maka Bot first.')
         : failure.diagnostic,
     );
@@ -95,25 +102,54 @@ export function createQuickQuestion(openBot: () => Promise<string>) {
       scope = 'maka.quick-history.' + sessionId + '.';
       await save(value);
       if (stopped) return;
-      active = (await host.beginMutation('agent', 'askQuickQuestion', {
+      const messages: { role: 'user' | 'assistant'; content: string }[] = [];
+      for (const turn of previous) {
+        messages.push({ role: 'user', content: turn.question });
+        if (turn.answer) messages.push({ role: 'assistant', content: turn.answer });
+      }
+      messages.push({ role: 'user', content: question });
+      active = (await host.beginMutation('agent', 'sample', {
+        system: "Answer the user's question directly and concisely in their language.",
         sessionId,
-        question,
-        requestId: randomUUID(),
-        history: previous.map(({ question, answer }) => ({ question, answer })),
+        messages,
+        thinkingLevel: 'least',
+        maxTokens: 2048,
       })) as OriginalMutation;
       if (stopped) active.cancel();
+      let answer = '';
       for (;;) {
         const event = await active.next();
         if (!event || event.kind === 'not_dispatched') throw Error(tr('Quick question failed.'));
-        if (event.kind === 'progress' && typeof event.value === 'string') {
-          value = { ...value, turns: [...previous, { question, askedAt, answer: event.value }] };
+        if (
+          event.kind === 'progress' &&
+          event.value &&
+          typeof event.value === 'object' &&
+          'text' in event.value &&
+          typeof event.value.text === 'string'
+        ) {
+          answer += event.value.text;
+          value = { ...value, turns: [...previous, { question, askedAt, answer }] };
           thread.set(value);
         }
         if (event.kind === 'finished') {
-          const replyInfo = returned(event.reply);
+          const output = returned(event.reply);
+          const replyInfo: AgentHistoryChunk['replyInfo'] = {
+            modelId: output.modelId,
+            durationMs: output.durationMs,
+            usage: output.usage,
+          };
           value = {
             ...value,
-            turns: [...previous, { ...value.turns.at(-1)!, answeredAt: Date.now(), replyInfo }],
+            turns: [
+              ...previous,
+              {
+                question,
+                askedAt,
+                answer: output.text || answer,
+                answeredAt: Date.now(),
+                replyInfo,
+              },
+            ],
           };
           thread.set(value);
           if (event.cleanupError) throw Error(event.cleanupError);

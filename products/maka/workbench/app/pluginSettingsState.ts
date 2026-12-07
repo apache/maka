@@ -102,16 +102,17 @@ export function createPluginSettings(
   const editor = signal<Editor | null>(restored?.editor ?? null);
   const query = signal(restored?.query ?? '');
   const installingCommunity = signal<string | null>(null);
+  const installedCommunityIds = signal<Record<string, string>>({});
   const communityQuery = signal(restored?.communityQuery ?? '');
   const loading = signal(false);
   const view = signal(0);
+  const enabled = signal(false);
   let alive = true,
-    enabled = false,
     generation = 0;
   // Continuation failures stop automatic reads until navigation or refresh,
   // while the loaded fields and separately owned editor remain usable.
   let paging: 'ready' | 'loading' | 'failed' = 'ready';
-  const visible = () => alive && enabled && active();
+  const visible = () => alive && enabled() && active();
   const rootUi = createRootUiSettings(runtime, context, visible);
   rootUi.query.set(restored?.interfaceQuery ?? '');
   const action = (): PluginAction => ({
@@ -262,7 +263,7 @@ export function createPluginSettings(
   };
   cleanup(() => {
     alive = false;
-    enabled = false;
+    enabled.set(false);
     cancelRead();
   });
   return {
@@ -297,12 +298,9 @@ export function createPluginSettings(
           : tr('Installed plugins'),
     installingCommunity,
     communityInstance(repo: string, packageId?: string | null) {
-      if (packageId) return inventory()?.instances.find((item) => item.package.id === packageId);
-      return inventory()?.instances.find(
-        (item) =>
-          item.path.length === 1 &&
-          item.path[0] === 'community-' + repo.toLowerCase().replace('/', '--'),
-      );
+      const resolvedId = packageId || installedCommunityIds()[repo];
+      if (resolvedId) return inventory()?.instances.find((item) => item.package.id === resolvedId);
+      return undefined;
     },
     installCommunity(repo: string) {
       const current = inventory();
@@ -311,7 +309,8 @@ export function createPluginSettings(
         source: DeploymentRef,
         pkg: PackageRef,
         usePackage: PackageUse,
-        localHostName?: string,
+        localHosts?: Map<string | null, string>,
+        selfHostKey?: string | null,
       ) => {
         const page = await host.query('management', 'packageSettings', {
           source,
@@ -320,6 +319,9 @@ export function createPluginSettings(
           path: [],
           changes: [],
         });
+        const hasPeerLocalHost =
+          localHosts !== undefined &&
+          (selfHostKey === undefined ? localHosts.size > 0 : localHosts.size > 1);
         const bindings: Record<string, Target[]> = {};
         for (const imp of page.imports) {
           const localTargets: Target[] = [];
@@ -330,14 +332,23 @@ export function createPluginSettings(
               source,
               consumer: { kind: 'package', package: pkg, usePackage },
               import: imp.name,
-              includePackages: Boolean(localHostName),
+              includePackages: hasPeerLocalHost,
               ...(after ? { after } : {}),
             });
             for (const candidate of candidates.candidates) {
-              if (localHostName && candidate.kind === 'package' && same(candidate.package, pkg)) {
+              if (
+                hasPeerLocalHost &&
+                localHosts &&
+                candidate.kind === 'package' &&
+                same(candidate.package, pkg)
+              ) {
+                const candidateKey = candidate.hostEntry ?? null;
+                if (selfHostKey !== undefined && candidateKey === selfHostKey) continue;
+                const targetInstance = localHosts.get(candidateKey);
+                if (!targetInstance) continue;
                 const target: Target = {
                   kind: 'instance',
-                  path: [localHostName],
+                  path: [targetInstance],
                   export: candidate.export,
                 };
                 if (!localTargets.some((existing) => same(existing, target))) {
@@ -353,7 +364,7 @@ export function createPluginSettings(
             if (
               !candidates.next ||
               (imp.cardinality.kind !== 'many' &&
-                (localTargets.length > 0 || (!localHostName && boundTargets.length > 0)))
+                (localTargets.length > 0 || (!hasPeerLocalHost && boundTargets.length > 0)))
             ) {
               break;
             }
@@ -387,49 +398,95 @@ export function createPluginSettings(
               throw new Error(
                 downloaded.diagnostic ?? downloaded.reason ?? tr('Refresh and try again.'),
               );
+            installedCommunityIds.set({
+              ...installedCommunityIds(),
+              [repo]: downloaded.value.package.id,
+            });
             if (
               !current.instances.some((item) => item.package.id === downloaded.value.package.id)
             ) {
               const baseName = 'community-' + repo.toLowerCase().replace('/', '--');
+              const taken = new Set(
+                current.instances
+                  .filter((item) => item.path.length === 1)
+                  .map((item) => item.path[0]),
+              );
+              const allocateName = (preferred: string) => {
+                let candidate = preferred;
+                let suffix = 2;
+                while (taken.has(candidate)) {
+                  candidate = preferred + '-' + String(suffix++);
+                }
+                taken.add(candidate);
+                return candidate;
+              };
               const source = downloaded.value.source;
               const pkg = downloaded.value.package;
               const entries = downloaded.value.entries;
               const hasComposition = Boolean(entries?.composition);
               const hasHost = Boolean(entries?.host);
+              const namedHosts = entries?.hosts ?? [];
               const hasUi = entries ? Boolean(entries.ui) : true;
               const edits: CompositionChange[] = [];
-              let hostName: string | null = null;
+              const localHosts = new Map<string | null, string>();
 
               if (hasComposition) {
                 const bindings = await resolveEntryBindings(source, pkg, 'composition');
                 edits.push({
                   kind: 'insert',
-                  name: baseName,
+                  name: allocateName(baseName),
                   package: pkg,
                   usePackage: 'composition',
                   settings: [],
                   bindings,
                 });
               } else {
+                const hostSpecs: {
+                  entryKey: string | null;
+                  instanceName: string;
+                  usePackage: PackageUse;
+                }[] = [];
                 if (hasHost) {
-                  hostName = baseName;
-                  const bindings = await resolveEntryBindings(source, pkg, 'host');
+                  hostSpecs.push({
+                    entryKey: null,
+                    instanceName: allocateName(baseName),
+                    usePackage: 'host',
+                  });
+                }
+                for (const entryName of namedHosts) {
+                  hostSpecs.push({
+                    entryKey: entryName,
+                    instanceName: allocateName(baseName + '-' + entryName),
+                    usePackage: { hostEntry: entryName },
+                  });
+                }
+                for (const spec of hostSpecs) {
+                  localHosts.set(spec.entryKey, spec.instanceName);
+                }
+                for (const spec of hostSpecs) {
+                  const bindings = await resolveEntryBindings(
+                    source,
+                    pkg,
+                    spec.usePackage,
+                    localHosts,
+                    spec.entryKey,
+                  );
                   edits.push({
                     kind: 'insert',
-                    name: hostName,
+                    name: spec.instanceName,
                     package: pkg,
-                    usePackage: 'host',
+                    usePackage: spec.usePackage,
                     settings: [],
                     bindings,
                   });
                 }
                 if (hasUi) {
-                  const uiName = hostName ? baseName + '-ui' : baseName;
+                  const uiName = allocateName(localHosts.size > 0 ? baseName + '-ui' : baseName);
                   const bindings = await resolveEntryBindings(
                     source,
                     pkg,
                     'ui',
-                    hostName ?? undefined,
+                    localHosts.size > 0 ? localHosts : undefined,
                   );
                   edits.push({
                     kind: 'insert',
@@ -448,11 +505,11 @@ export function createPluginSettings(
               const agentInstance = current.instances.find(
                 (item) => item.path.length === 1 && item.path[0] === 'agent',
               );
-              if (hostName && agentInstance) {
+              if (localHosts.size > 0 && agentInstance) {
                 const agentSettings = await host.query('management', 'packageSettings', {
                   source,
                   package: agentInstance.package,
-                  usePackage: 'host',
+                  usePackage: agentInstance.usePackage ?? 'host',
                   path: [],
                   changes: [],
                 });
@@ -472,9 +529,11 @@ export function createPluginSettings(
                     if (currentTargets === null) currentTargets = [...page.current];
                     for (const candidate of page.candidates) {
                       if (candidate.kind === 'package' && same(candidate.package, pkg)) {
+                        const targetInstance = localHosts.get(candidate.hostEntry ?? null);
+                        if (!targetInstance) continue;
                         const target: Target = {
                           kind: 'instance',
-                          path: [hostName],
+                          path: [targetInstance],
                           export: candidate.export,
                         };
                         if (!matchedTargets.some((existing) => same(existing, target))) {
@@ -538,8 +597,8 @@ export function createPluginSettings(
         ) ?? [],
     ),
     activate() {
-      if (!alive || enabled) return;
-      enabled = true;
+      if (!alive || enabled()) return;
+      enabled.set(true);
       rootUi.activate();
       cancelRead();
       if (!inventory()) void load();
@@ -547,7 +606,7 @@ export function createPluginSettings(
         void readFields(selected()!, inventory()!.source, []);
     },
     deactivate() {
-      enabled = false;
+      enabled.set(false);
       cancelRead();
       discarding.clear();
     },
@@ -695,24 +754,49 @@ export function createPluginSettings(
         let related: InstanceId[] | undefined;
         if (instance.path.length === 1) {
           const name = instance.path[0];
-          const paired = !next
-            ? all.find(
-                (item) =>
-                  item.path.length === 1 &&
-                  item.path[0] === name + '-ui' &&
-                  item.package.id === instance.package.id &&
-                  !item.disabled,
-              )
-            : name.endsWith('-ui')
-              ? all.find(
-                  (item) =>
-                    item.path.length === 1 &&
-                    item.path[0] === name.slice(0, -3) &&
-                    item.package.id === instance.package.id &&
-                    item.disabled,
-                )
-              : undefined;
-          if (paired) related = [paired.instance];
+          const isUi = instance.usePackage === 'ui';
+          if (name.startsWith('community-')) {
+            const siblings = all.filter(
+              (item) =>
+                item.path.length === 1 &&
+                item.path[0].startsWith('community-') &&
+                item.package.id === instance.package.id &&
+                !same(item.instance, instance.instance),
+            );
+            const linked = !next
+              ? isUi
+                ? []
+                : siblings.filter((item) => !item.disabled).map((item) => item.instance)
+              : isUi
+                ? siblings
+                    .filter((item) => item.disabled && item.usePackage !== 'ui')
+                    .map((item) => item.instance)
+                : siblings.filter((item) => item.disabled).map((item) => item.instance);
+            if (linked.length > 0) related = linked;
+          } else {
+            const pair = !next
+              ? !isUi
+                ? all.find(
+                    (item) =>
+                      item.path.length === 1 &&
+                      item.path[0] === name + '-ui' &&
+                      item.usePackage === 'ui' &&
+                      item.package.id === instance.package.id &&
+                      !item.disabled,
+                  )
+                : undefined
+              : isUi && name.endsWith('-ui')
+                ? all.find(
+                    (item) =>
+                      item.path.length === 1 &&
+                      item.path[0] === name.slice(0, -3) &&
+                      item.usePackage !== 'ui' &&
+                      item.package.id === instance.package.id &&
+                      item.disabled,
+                  )
+                : undefined;
+            if (pair) related = [pair.instance];
+          }
         }
         await settle(
           await operations.mutate('management', 'setEnabled', {

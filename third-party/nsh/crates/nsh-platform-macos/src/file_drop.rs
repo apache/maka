@@ -223,6 +223,9 @@ pub(crate) fn begin(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> NSDragOperation {
+    if surface.input_paused.get() {
+        return NSDragOperation::None;
+    }
     let offers = offers_on(&sender.draggingPasteboard());
     // Local files win: a screenshot's thumbnail offers both. Promised
     // files come next: an image dragged out of a page carries its picture
@@ -245,6 +248,10 @@ pub(crate) fn update(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> NSDragOperation {
+    if surface.input_paused.get() {
+        set_target(surface, None);
+        return NSDragOperation::None;
+    }
     let next = if offered(surface) {
         target(surface, sender)
     } else {
@@ -260,7 +267,7 @@ pub(crate) fn update(
 }
 
 pub(crate) fn perform(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-    if operation(sender).is_empty() {
+    if surface.input_paused.get() || operation(sender).is_empty() {
         clear(surface);
         return false;
     }
@@ -520,25 +527,42 @@ fn drop_contents(
     if taken.is_empty() {
         return false;
     }
-    let (id, key, at) = (destination.id(), surface.key(), point(Points(x), Points(y)));
+    let (id, key, generation, at) = (
+        destination.id(),
+        surface.key(),
+        surface.generation(),
+        point(Points(x), Points(y)),
+    );
+    surface
+        .pending_drops
+        .set(surface.pending_drops.get().saturating_add(1));
     DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
         DispatchQueueGlobalPriority::Default,
     ))
     .exec_async(move || {
         let files = contents_of(taken, &request);
-        if files.is_empty() {
-            return;
-        }
-        let mime_types = files.iter().map(|file| file.mime.clone()).collect();
-        let contents = FileContents::new(files, mime_types, Some(at));
+        let contents = if files.is_empty() {
+            None
+        } else {
+            let mime_types = files.iter().map(|file| file.mime.clone()).collect();
+            Some(FileContents::new(files, mime_types, Some(at)))
+        };
         DispatchQueue::main().exec_async(move || {
-            if let Some(surface) = Surface::with_key(key) {
+            let Some(surface) = Surface::with_key(key).filter(|s| s.generation() == generation)
+            else {
+                return;
+            };
+            if let Some(contents) = contents {
                 surface.event(
                     id,
                     EventKind::FileDrop,
                     EventPayload::FileContents(Box::new(contents)),
                 );
             }
+            surface
+                .pending_drops
+                .set(surface.pending_drops.get().saturating_sub(1));
+            surface.wake_drop_waiter();
         });
     });
     true
@@ -773,6 +797,9 @@ pub(crate) fn text_entered(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> Option<NSDragOperation> {
+    if surface.input_paused.get() {
+        return Some(NSDragOperation::None);
+    }
     Some(begin(surface, sender)).filter(|operation| !operation.is_empty())
 }
 
@@ -781,6 +808,10 @@ pub(crate) fn text_updated(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> Option<NSDragOperation> {
+    if surface.input_paused.get() {
+        set_target(surface, None);
+        return Some(NSDragOperation::None);
+    }
     if !offered(surface) {
         return None;
     }
@@ -793,6 +824,10 @@ pub(crate) fn text_performed(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> Option<bool> {
+    if surface.input_paused.get() {
+        clear(surface);
+        return Some(false);
+    }
     (offered(surface) && target(surface, sender).is_some()).then(|| perform(surface, sender))
 }
 

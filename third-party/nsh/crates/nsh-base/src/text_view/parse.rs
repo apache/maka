@@ -184,7 +184,18 @@ pub(super) fn document(
             let replacement = work.with(|work| {
                 let previous = work.latest.replace(request.clone());
                 work.pending = false;
-                previous.as_ref().is_none_or(|old| !request.admits(old))
+                previous.as_ref().is_none_or(|old| {
+                    !(request.admits(old)
+                        || (request.options.streaming
+                            && request.source_id == old.source_id
+                            && request.options == old.options
+                            && request.extensions == old.extensions
+                            && request.plugins == old.plugins
+                            && matches!(
+                                (&request.input, &old.input),
+                                (Input::Markdown(_), Input::Markdown(_))
+                            )))
+                })
             });
             let projection = incremental.with(|reader| match &request.input {
                 Input::Markdown(text) => Projection {

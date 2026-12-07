@@ -559,7 +559,7 @@ export function SessionInspector(props: {
                         style={menuRowStyle()}
                         focusStyle={quietFocusStyle()}
                       >
-                        <Icon name="folder" size={14} color={C.muted} />
+                        <Icon name="folder" size={14} color={C.secondary} />
                         <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Files')}</Text>
                       </Button>
                     </If>
@@ -573,7 +573,7 @@ export function SessionInspector(props: {
                         style={menuRowStyle()}
                         focusStyle={quietFocusStyle()}
                       >
-                        <Icon name="globe" size={14} color={C.muted} />
+                        <Icon name="globe" size={14} color={C.secondary} />
                         <Text style={{ ...captionTextStyle, color: C.text }}>{tr('New tab')}</Text>
                       </Button>
                     </If>
@@ -598,7 +598,7 @@ export function SessionInspector(props: {
                 activeStyle={quietActiveStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="diff" size={14} color={C.muted} />
+                <Icon name="diff" size={14} color={C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{tr('Changes')}</Text>
                 <If
                   when={
@@ -780,7 +780,7 @@ export function SessionInspector(props: {
                               : 'file'
                       }
                       size={14}
-                      color={C.muted}
+                      color={C.secondary}
                     />
                     <Text
                       style={[
