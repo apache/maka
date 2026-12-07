@@ -18,12 +18,7 @@
  */
 
 import { formatDuration } from './duration';
-import {
-  ExecutorTokenBreakdown,
-  executorTokenBreakdown,
-  executorUsageSummary,
-  hasReportedTotalTokens,
-} from './TurnUsage';
+import { executorUsageSummary } from './TurnUsage';
 import { FadingText, LoadingIndicator, ThinkingMark, ThinkingPeek } from './Loading';
 import { createText, errorText } from './text';
 import { displayText, tr } from './locale';
@@ -235,11 +230,6 @@ export function TurnSummary(props: {
     const turn = props.turn();
     return !running() && turn.finalOutputIds.length === 0 ? turn.timing?.executorUsage : null;
   };
-  const promptCache = () => (usage() ? (props.turn().timing?.promptCache ?? null) : null);
-  const hasTokenBreakdown = computed(() => {
-    const current = usage();
-    return current != null && executorTokenBreakdown(current).length > 0;
-  });
   // On the desktop the row of a turn at work is where the Maka mark is: one
   // row that stays in its place from the moment the message is sent, whatever
   // the groups under it do.
@@ -285,18 +275,12 @@ export function TurnSummary(props: {
           : activityCounts(props.groups(), props.row)
         : '';
     const currentUsage = usage();
-    const tokens =
-      currentUsage &&
-      (!props.expanded() || !hasTokenBreakdown() || hasReportedTotalTokens(currentUsage))
-        ? executorUsageSummary(currentUsage)
-        : '';
+    const tokens = currentUsage
+      ? executorUsageSummary(currentUsage, props.expanded() || !props.canFold())
+      : '';
     return (
       [status, counts, tokens].filter(Boolean).join(' · ') ||
-      (hasTokenBreakdown()
-        ? tr('Turn usage')
-        : outcome === 'failed'
-          ? tr('Turn work details')
-          : tr('Completed'))
+      (outcome === 'failed' ? tr('Turn work details') : tr('Completed'))
     );
   };
   const choose = (action: { turnKey: string; open: boolean }) => {
@@ -382,9 +366,6 @@ export function TurnSummary(props: {
       </Disclosure>
       <If when={peeked()}>
         <ThinkingPeek text={() => peek() ?? ''} />
-      </If>
-      <If when={props.expanded() && hasTokenBreakdown()}>
-        <ExecutorTokenBreakdown usage={usage()!} promptCache={promptCache()} />
       </If>
     </View>
   );

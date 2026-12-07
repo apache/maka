@@ -20,9 +20,9 @@
 import { UiError, errorText, renderText, type UiText } from './text';
 import { currentLocale, tr } from './locale';
 import { formatDuration } from './duration';
-import { formatCompactCount } from './numberFormat';
+import { formatCompactCount, formatCount } from './numberFormat';
 import { TokenCount } from './TokenCount';
-import { cleanup, computed, inputAction, platform, Scroll, signal, Text, View } from 'nsh';
+import { cleanup, computed, inputAction, Scroll, signal, Text, View } from 'nsh';
 import type {
   ExecutorTurnUsage,
   PromptCacheUsage,
@@ -33,14 +33,7 @@ import type {
   UsageModelAttempt,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
-import {
-  Button,
-  C,
-  captionTextStyle,
-  controlStyle,
-  controlHoverStyle,
-  quietFocusStyle,
-} from './ui';
+import { Button, C, controlStyle, controlHoverStyle, quietFocusStyle } from './ui';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 
@@ -94,115 +87,18 @@ function positiveCount(value: number | null | undefined): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }
 
-export function hasReportedTotalTokens(usage: ExecutorTurnUsage): boolean {
-  return positiveCount(usage.totalTokens) !== null;
-}
-
-export function executorUsageSummary(usage: ExecutorTurnUsage): string {
+export function executorUsageSummary(usage: ExecutorTurnUsage, exact = false): string {
+  const format = exact ? formatCount : formatCompactCount;
   const total = positiveCount(usage.totalTokens);
-  if (total !== null) return tr('{count} tokens', { count: formatCompactCount(total) });
+  if (total !== null) return tr('{count} tokens', { count: format(total) });
   const input = positiveCount(usage.tokens.input_tokens);
   const output = positiveCount(usage.tokens.output_tokens);
   return [
-    input === null ? '' : tr('{count} input tokens', { count: formatCompactCount(input) }),
-    output === null ? '' : tr('{count} output tokens', { count: formatCompactCount(output) }),
+    input === null ? '' : tr('{count} input tokens', { count: format(input) }),
+    output === null ? '' : tr('{count} output tokens', { count: format(output) }),
   ]
     .filter(Boolean)
     .join(' · ');
-}
-
-function tokenBreakdownCounters(): { key: Counter; label: string }[] {
-  return [
-    { key: 'input_tokens', label: tr('Input tokens') },
-    { key: 'cache_read_tokens', label: tr('Cache read tokens') },
-    { key: 'cache_write_tokens', label: tr('Cache write tokens') },
-    { key: 'output_tokens', label: tr('Output tokens') },
-    { key: 'reasoning_tokens', label: tr('Reasoning tokens') },
-  ];
-}
-
-export function executorTokenBreakdown(
-  usage: ExecutorTurnUsage,
-): { key: Counter; label: string; value: number }[] {
-  return tokenBreakdownCounters().flatMap(({ key, label }) => {
-    const value = positiveCount(usage.tokens[key]);
-    return value === null ? [] : [{ key, label, value }];
-  });
-}
-
-export function ExecutorTokenBreakdown(props: {
-  usage: ExecutorTurnUsage;
-  promptCache?: PromptCacheUsage | null;
-}) {
-  const items = computed(() => (props.usage ? executorTokenBreakdown(props.usage) : []));
-  const cacheRate = computed(() => {
-    const cache = props.promptCache;
-    return cache && cache.inputTokens > 0 && cache.readTokens > 0 ? cacheHitRate(cache) : null;
-  });
-  const desktop = platform.idiom !== 'terminal';
-  return (
-    <If when={items().length > 0}>
-      <View
-        style={
-          desktop
-            ? {
-                marginLeft: 7,
-                paddingLeft: 16,
-                paddingTop: 2,
-                paddingBottom: 6,
-                borderLeftWidth: 1,
-                borderColor: C.line,
-                flexDirection: 'row',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                columnGap: 6,
-                rowGap: 4,
-              }
-            : {
-                paddingLeft: controlStyle().paddingHorizontal,
-                paddingTop: 2,
-                paddingBottom: 4,
-                flexDirection: 'row',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                columnGap: 6,
-                rowGap: 4,
-              }
-        }
-      >
-        <Each of={items()} key={(item) => item.key}>
-          {(item, index) => (
-            <>
-              <If when={index() > 0}>
-                <Text accessibilityElementsHidden style={{ ...captionTextStyle, color: C.muted }}>
-                  ·
-                </Text>
-              </If>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{item().label}</Text>
-                <TokenCount
-                  label={item().label}
-                  value={item().value}
-                  style={{ ...captionTextStyle, color: C.secondary }}
-                />
-              </View>
-            </>
-          )}
-        </Each>
-        <If when={cacheRate() !== null}>
-          <Text accessibilityElementsHidden style={{ ...captionTextStyle, color: C.muted }}>
-            ·
-          </Text>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Cache hit rate')}</Text>
-            <Text style={{ ...captionTextStyle, color: C.secondary, userSelect: 'text' }}>
-              {cacheRate()!}
-            </Text>
-          </View>
-        </If>
-      </View>
-    </If>
-  );
 }
 
 export function ExecutorTokenCounts(props: {
