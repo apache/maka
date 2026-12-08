@@ -17,7 +17,10 @@
  * under the License.
  */
 
-use super::{ClipboardEntry, HistoryChange, MAX_CLIPBOARD_TEXT, STANDARD};
+use super::{
+    ClipboardChange, ClipboardEntry, HistoryChange, MAX_CLIPBOARD_INTENT_TEXT, MAX_CLIPBOARD_TEXT,
+    STANDARD,
+};
 use base64::Engine;
 use clipboard_win::{Clipboard, formats, is_format_avail, raw};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, codecs::bmp::BmpDecoder};
@@ -317,6 +320,37 @@ fn entry(copy: Copy) -> Option<ClipboardEntry> {
     })
 }
 
+pub(super) fn read_text(seen: Option<f64>) -> Result<ClipboardChange, String> {
+    let sequence = || raw::seq_num().map_or(0.0, |value| f64::from(value.get()));
+    let change = sequence();
+    if seen == Some(change) {
+        return Ok(ClipboardChange { change, text: None });
+    }
+    let Ok(board) = Clipboard::new() else {
+        return Ok(ClipboardChange {
+            change: seen.unwrap_or(0.0),
+            text: None,
+        });
+    };
+    let text = if private()? || is_format_avail(formats::CF_HDROP) {
+        None
+    } else if is_format_avail(formats::CF_UNICODETEXT)
+        && fits(
+            formats::CF_UNICODETEXT,
+            (MAX_CLIPBOARD_INTENT_TEXT + 1) * 2 + 16,
+        )
+    {
+        let value: String =
+            clipboard_win::get(formats::Unicode).map_err(|error| error.to_string())?;
+        (value.len() <= MAX_CLIPBOARD_INTENT_TEXT && !value.trim().is_empty()).then_some(value)
+    } else {
+        None
+    };
+    let change = sequence();
+    drop(board);
+    Ok(ClipboardChange { change, text })
+}
+
 pub(super) fn read(seen: Option<f64>) -> Result<HistoryChange, String> {
     let sequence = || raw::seq_num().map_or(0.0, |value| f64::from(value.get()));
     let change = sequence();
@@ -613,6 +647,9 @@ mod tests {
         let copied = read(Some(-1.0)).unwrap();
         assert_eq!(copied.entry.unwrap().data, text);
         assert!(read(Some(copied.change)).unwrap().entry.is_none());
+        let quick_text = read_text(None).unwrap();
+        assert_eq!(quick_text.text.as_deref(), Some(text));
+        assert!(read_text(Some(quick_text.change)).unwrap().text.is_none());
         for (name, flag) in [
             ("CanIncludeInClipboardHistory", 0u32),
             ("ExcludeClipboardContentFromMonitorProcessing", 1),
@@ -622,6 +659,7 @@ mod tests {
             raw::set_without_clear(registered(name).unwrap(), &flag.to_le_bytes()).unwrap();
             drop(board);
             assert!(read(Some(-1.0)).unwrap().entry.is_none());
+            assert!(read_text(Some(-1.0)).unwrap().text.is_none());
         }
         let temp = tempfile::tempdir().unwrap();
         let paths: Vec<_> = ["文 件.pdf", "b.png"]
@@ -633,6 +671,10 @@ mod tests {
             .into();
         write(entry(Copy::Files(paths.clone())).unwrap()).unwrap();
         assert_eq!(read(Some(-1.0)).unwrap().entry.unwrap().paths, paths);
+        assert!(read_text(Some(-1.0)).unwrap().text.is_none());
+        let oversized = "x".repeat(MAX_CLIPBOARD_INTENT_TEXT + 1);
+        write(entry(Copy::Text(oversized)).unwrap()).unwrap();
+        assert!(read_text(Some(-1.0)).unwrap().text.is_none());
         let bitmap = encode(&DynamicImage::new_rgb8(8, 5), ImageFormat::Bmp).unwrap();
         clipboard_win::set_clipboard(formats::RawData(formats::CF_DIB), &bitmap[14..]).unwrap();
         let copied = read(Some(-1.0)).unwrap().entry.unwrap();
