@@ -687,6 +687,22 @@ export type Implementation =
       implementation: string;
     };
 export type Realm = 'shared' | 'dedicated';
+export type Cardinality2 =
+  | {
+      kind: 'one';
+    }
+  | {
+      kind: 'optional';
+    }
+  | {
+      kind: 'many';
+      min: number;
+      max: number;
+    }
+  | {
+      kind: 'dynamic';
+      max: number;
+    };
 export type McpTransport =
   | {
       type: 'stdio';
@@ -1735,6 +1751,10 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'decisions';
       value: DecisionPolicy;
+    }
+  | {
+      kind: 'prompt_templates';
+      templates: PromptTemplate[];
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -6089,7 +6109,7 @@ export interface EntryDeclaration {
 }
 export interface Import {
   contract: Contract;
-  cardinality: Cardinality;
+  cardinality: Cardinality2;
 }
 export interface UiEntry {
   module: string;
@@ -7143,6 +7163,7 @@ export interface SettingsAssistantPreferences {
   defaultSandboxMode: Mode;
   shell: ShellPolicy;
   decisions: DecisionPolicy;
+  promptTemplates: PromptTemplate[];
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -7166,6 +7187,13 @@ export interface ShellPolicy {
 export interface DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
+}
+export interface PromptTemplate {
+  id: string;
+  name: string;
+  title: string;
+  content: string;
+  updatedAt: number;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;

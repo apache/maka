@@ -97,6 +97,7 @@ registerHooks({
 
 const { createGeneralSettings } = await import('../app/generalSettingsState.ts');
 const { createDecisionModelSettings } = await import('../app/decisionModelSettingsState.ts');
+const { promptTemplates } = await import('../app/promptTemplates.ts');
 
 function drainCleanups() {
   while (cleanupHandlers.length > 0) {
@@ -110,6 +111,11 @@ function resetLocaleState() {
   if (localeState) {
     localeState.observedRevision = -1;
     localeState.currentLocale.set('en');
+  }
+  const promptTemplatesState = globalThis[Symbol.for('maka.prompt-templates')];
+  if (promptTemplatesState) {
+    promptTemplatesState.revision = null;
+    promptTemplatesState.templates.set([]);
   }
 }
 
@@ -131,6 +137,7 @@ function makePreferences(overrides = {}) {
     compactionPrompt: null,
     shell: { preference: 'auto', executable: '', titles: true },
     decisions: { recommendTools: true, recommendSkills: true },
+    promptTemplates: [],
     ...overrides,
   };
 }
@@ -244,6 +251,20 @@ test('watchAssistantPreferences hot-syncs language, facts, and decisionModel pol
     (observed) => decisionModel.observePreferences(observed),
   );
 
+  const templateV2 = {
+    id: 'tpl-1',
+    name: 'review',
+    title: 'Code review',
+    content: 'Review carefully.',
+    updatedAt: 100,
+  };
+  const templateV3 = {
+    id: 'tpl-2',
+    name: 'summary',
+    title: 'Summary',
+    content: 'Summarize briefly.',
+    updatedAt: 200,
+  };
   const initPromise = general.initializeLanguage();
   stream.push(
     makePreferences({
@@ -251,12 +272,14 @@ test('watchAssistantPreferences hot-syncs language, facts, and decisionModel pol
       language: 'zh-CN',
       resolvedLanguage: 'zh-CN',
       decisions: { recommendTools: false, recommendSkills: true },
+      promptTemplates: [templateV2],
     }),
   );
   await initPromise;
 
   assert.equal(locales.at(-1), 'zh-CN');
   assert.deepEqual(decisionModel.policy(), { recommendTools: false, recommendSkills: true });
+  assert.deepEqual(promptTemplates.templates(), [templateV2]);
 
   // Activate General page and observe a newer revision.
   general.activate();
@@ -268,6 +291,7 @@ test('watchAssistantPreferences hot-syncs language, facts, and decisionModel pol
       resolvedLanguage: 'ja',
       personalization: { displayName: 'Grace', avatar: 'blue' },
       decisions: { recommendTools: false, recommendSkills: false },
+      promptTemplates: [templateV2, templateV3],
     }),
   );
   await flushMicrotasks();
@@ -275,9 +299,11 @@ test('watchAssistantPreferences hot-syncs language, facts, and decisionModel pol
   assert.equal(locales.at(-1), 'ja');
   assert.equal(general.facts()?.revision, 3);
   assert.equal(general.facts()?.personalization.displayName, 'Grace');
+  assert.deepEqual(general.facts()?.promptTemplates, [templateV2, templateV3]);
+  assert.deepEqual(promptTemplates.templates(), [templateV2, templateV3]);
   assert.deepEqual(decisionModel.policy(), { recommendTools: false, recommendSkills: false });
 
-  // Stale revision must be ignored by both general.facts and decisionModel.policy.
+  // Stale revision must be ignored by general.facts, promptTemplates, and decisionModel.policy.
   stream.push(
     makePreferences({
       revision: 1,
@@ -285,12 +311,14 @@ test('watchAssistantPreferences hot-syncs language, facts, and decisionModel pol
       resolvedLanguage: 'en',
       personalization: { displayName: 'Stale', avatar: null },
       decisions: { recommendTools: true, recommendSkills: true },
+      promptTemplates: [],
     }),
   );
   await flushMicrotasks();
 
   assert.equal(general.facts()?.revision, 3);
   assert.equal(general.facts()?.personalization.displayName, 'Grace');
+  assert.deepEqual(promptTemplates.templates(), [templateV2, templateV3]);
   assert.deepEqual(decisionModel.policy(), { recommendTools: false, recommendSkills: false });
 
   drainCleanups();

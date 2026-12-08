@@ -172,7 +172,19 @@ impl CellContext {
     }
 
     pub fn fail(&self, error: ToolError) {
-        self.0.state.lock().unwrap().failure.get_or_insert(error);
+        let mut state = self.0.state.lock().unwrap();
+        let replace = match &state.failure {
+            None => true,
+            Some(ToolError::OutcomeUnknown(_) | ToolError::OperationUnknown { .. }) => !matches!(
+                error,
+                ToolError::OutcomeUnknown(_) | ToolError::OperationUnknown { .. }
+            ),
+            Some(_) => false,
+        };
+        if replace {
+            state.failure = Some(error);
+        }
+        drop(state);
         self.yield_output();
     }
 

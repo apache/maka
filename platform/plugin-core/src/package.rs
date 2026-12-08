@@ -197,7 +197,7 @@ impl UiEntry {
             return Err(Error::Declaration("UI module is missing".into()));
         }
         crate::schema(&self.configuration)?;
-        validate_imports(&self.imports)?;
+        validate_imports(&self.imports, false)?;
         let mut seen_capabilities = std::collections::BTreeSet::new();
         for capability in &self.desktop_capabilities {
             if !seen_capabilities.insert(*capability) {
@@ -320,7 +320,10 @@ impl EntryDeclaration {
             _ => {}
         }
         crate::schema(&self.configuration)?;
-        validate_imports(&self.imports)?;
+        validate_imports(
+            &self.imports,
+            matches!(self.implementation, Implementation::Native { .. }),
+        )?;
         for (name, export) in &self.exports {
             crate::name(name)?;
             export.contract.validate()?;
@@ -354,11 +357,19 @@ impl EntryDeclaration {
     }
 }
 
-pub(crate) fn validate_imports(imports: &BTreeMap<String, Import>) -> Result<(), Error> {
+pub(crate) fn validate_imports(
+    imports: &BTreeMap<String, Import>,
+    allow_dynamic: bool,
+) -> Result<(), Error> {
     for (name, import) in imports {
         crate::name(name)?;
         import.contract.validate()?;
         import.cardinality.validate()?;
+        if !allow_dynamic && import.cardinality.is_dynamic() {
+            return Err(Error::Declaration(format!(
+                "dynamic import cardinality is only supported on native host entries: {name}"
+            )));
+        }
     }
     Ok(())
 }

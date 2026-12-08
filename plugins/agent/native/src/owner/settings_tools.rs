@@ -1304,7 +1304,7 @@ async fn prepare_update(
 mod tests {
     use super::*;
     use maka_agent_facts::{
-        configuration::policy::{ProxyProtocol, ShellPreference},
+        configuration::policy::{PromptTemplate, ProxyProtocol, ShellPreference},
         durable::{
             AgentStepLink, BackendSpec, Budget, ContentRef, ExecutionIdentity, ModelAttemptId,
             RunId, RunOwner, StepId,
@@ -1622,6 +1622,7 @@ mod tests {
             json!({ "remoteAccess": { "enabled": true } }),
             json!({ "workspaceLocations": [] }),
             json!({ "bot": { "enabled": false } }),
+            json!({ "promptTemplates": [] }),
             json!({ "unknownField": 123 }),
             json!({ "personalization": { "displayName": "Ada", "secret": "x" } }),
             json!({ "memory": { "enabled": true, "extra": 1 } }),
@@ -1776,11 +1777,19 @@ mod tests {
         seeded.network_proxy.auth_enabled = true;
         seeded.network_proxy.username = "proxy-user".into();
         seeded.external_agents.antigravity.executable = "/custom/bin/agy".into();
+        seeded.prompt_templates = vec![PromptTemplate {
+            id: "tpl-1".into(),
+            name: "review".into(),
+            title: "Code review".into(),
+            content: "Review the diff carefully.".into(),
+            updated_at: 42,
+        }];
         let expected_shell_pref = seeded.shell.preference;
         let expected_shell_exec = seeded.shell.executable.clone();
         let expected_chat_defaults = seeded.chat_defaults.clone();
         let expected_network_proxy = seeded.network_proxy.clone();
         let expected_external_agents = seeded.external_agents.clone();
+        let expected_prompt_templates = seeded.prompt_templates.clone();
         store.replace_runtime_policy(0, seeded).await.unwrap();
         assert_eq!(store.runtime_policy().await.unwrap().revision, 1);
 
@@ -1827,6 +1836,7 @@ mod tests {
         assert_eq!(persisted.chat_defaults, expected_chat_defaults);
         assert_eq!(persisted.network_proxy, expected_network_proxy);
         assert_eq!(persisted.external_agents, expected_external_agents);
+        assert_eq!(persisted.prompt_templates, expected_prompt_templates);
 
         // 2. No-op update does NOT increment revision and returns status "unchanged".
         let noop: UpdateInput = serde_json::from_value(json!({

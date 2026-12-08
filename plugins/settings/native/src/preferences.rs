@@ -49,6 +49,7 @@ pub struct Preferences {
     pub default_sandbox_mode: SandboxMode,
     pub shell: maka_agent_facts::configuration::policy::ShellPolicy,
     pub decisions: maka_agent_facts::configuration::policy::DecisionPolicy,
+    pub prompt_templates: Vec<maka_agent_facts::configuration::policy::PromptTemplate>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -94,6 +95,9 @@ pub enum Mutation {
     },
     Decisions {
         value: maka_agent_facts::configuration::policy::DecisionPolicy,
+    },
+    PromptTemplates {
+        templates: Vec<maka_agent_facts::configuration::policy::PromptTemplate>,
     },
 }
 #[derive(Serialize, JsonSchema)]
@@ -149,6 +153,7 @@ async fn read_preferences(
         default_sandbox_mode: snapshot.policy.chat_defaults.sandbox_mode,
         shell: snapshot.policy.shell,
         decisions: snapshot.policy.decisions,
+        prompt_templates: snapshot.policy.prompt_templates,
     })
 }
 
@@ -280,6 +285,11 @@ pub(crate) async fn update(
                 .await
         }
         Mutation::Decisions { value } => store.set_decisions(input.expected_revision, value).await,
+        Mutation::PromptTemplates { templates } => {
+            store
+                .set_prompt_templates(input.expected_revision, templates)
+                .await
+        }
     };
     let result = match result {
         Ok(RuntimePolicyMutationResult::Committed { revision }) => Updated::Committed { revision },

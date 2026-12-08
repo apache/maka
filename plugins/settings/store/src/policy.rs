@@ -206,6 +206,29 @@ impl ConfigurationStore {
             .await
     }
 
+    pub async fn set_prompt_templates(
+        &self,
+        expected_revision: u64,
+        value: Vec<maka_agent_facts::configuration::policy::PromptTemplate>,
+    ) -> Result<RuntimePolicyMutationResult> {
+        let input =
+            maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
+                "expectedRevision": expected_revision,
+                "operation": { "kind": "set_prompt_templates", "value": value }
+            }))
+            .map_err(ConfigError::Invalid)?;
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetPromptTemplates {
+            value,
+        } = input.operation
+        else {
+            unreachable!("normalized set_prompt_templates operation")
+        };
+        self.update_policy(expected_revision, move |policy| {
+            policy.prompt_templates = value
+        })
+        .await
+    }
+
     pub async fn set_shell(
         &self,
         expected_revision: u64,
@@ -391,6 +414,31 @@ mod tests {
             .expect("watch should notify after replace_runtime_policy commit")
             .unwrap();
         assert_eq!(*rx.borrow_and_update(), 2);
+
+        // set_prompt_templates routes through update_policy and broadcasts the new revision.
+        let prompt_updated = writer
+            .set_prompt_templates(
+                2,
+                vec![maka_agent_facts::configuration::policy::PromptTemplate {
+                    id: "tpl-1".into(),
+                    name: "review".into(),
+                    title: "Code review".into(),
+                    content: "Review the diff.".into(),
+                    updated_at: 100,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            prompt_updated,
+            RuntimePolicyMutationResult::Committed { revision: 3 }
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("watch should notify after set_prompt_templates commit")
+            .unwrap();
+        assert_eq!(*rx.borrow_and_update(), 3);
 
         observer.shutdown().await.unwrap();
         writer.shutdown().await.unwrap();

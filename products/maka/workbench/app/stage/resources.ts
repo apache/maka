@@ -267,6 +267,78 @@ export function createResources(
     });
   });
 
+  const stageContributionId = (contribution: UiContributionRef) =>
+    JSON.stringify([contribution.instance.instance, contribution.id]);
+
+  effect(() => {
+    const rt = options.runtime;
+    if (!rt || !rt.ready()) return;
+    const available = new Map(
+      rt.stages().map((stage) => [stageContributionId(stage), stage] as const),
+    );
+    untracked(() => {
+      for (const [sessionId, list] of parked) {
+        let changed = false;
+        const kept: ResourceTab[] = [];
+        for (const tab of list) {
+          if (tab.kind !== 'stage') {
+            kept.push(tab);
+            continue;
+          }
+          const latest = available.get(stageContributionId(tab.contribution));
+          if (!latest) {
+            dispose(tab);
+            changed = true;
+          } else if (latest !== tab.contribution) {
+            kept.push({ ...tab, contribution: latest });
+            changed = true;
+          } else {
+            kept.push(tab);
+          }
+        }
+        if (changed) {
+          if (kept.length) parked.set(sessionId, kept);
+          else parked.delete(sessionId);
+        }
+      }
+
+      const currentTabs = tabs();
+      let changed = false;
+      let removedActive = false;
+      const nextTabs: ResourceTab[] = [];
+      for (const tab of currentTabs) {
+        if (tab.kind !== 'stage') {
+          nextTabs.push(tab);
+          continue;
+        }
+        const latest = available.get(stageContributionId(tab.contribution));
+        if (!latest) {
+          if (imageViewer()?.tab === tab) imageViewer.set(null);
+          dispose(tab);
+          if (active() === tab.instance) removedActive = true;
+          changed = true;
+        } else if (latest !== tab.contribution) {
+          nextTabs.push({ ...tab, contribution: latest });
+          changed = true;
+        } else {
+          nextTabs.push(tab);
+        }
+      }
+      if (!changed) return;
+      tabs.set(nextTabs);
+      if (removedActive) {
+        const fallback = pickFallbackActive();
+        if (fallback !== null) {
+          active.set(fallback);
+          focusRequest.set(true);
+        } else {
+          hide();
+          opener?.();
+        }
+      }
+    });
+  });
+
   const admits = (sessionId: string) =>
     alive && !options.blocked() && options.sessions().includes(sessionId);
 
@@ -390,21 +462,31 @@ export function createResources(
       title: resolveUiText(contribution.declaration.title, options.runtime?.locale()),
       ...(contribution.declaration.icon ? { icon: contribution.declaration.icon } : {}),
     };
-    const existing = tabs().find((candidate) => candidate.identity === identity);
-    const tab = open(targetSession, identity, (instance) => ({
-      kind: 'stage',
-      instance,
-      identity,
-      sessionId: targetSession,
-      title: defaultMeta.title,
-      contribution,
-      tabKey,
-      params: signal<unknown>(stageOptions?.params),
-      meta: signal<StageTabMeta>(defaultMeta),
-      activeContext: signal<StageActiveContext | null>(null),
-    }));
-    if (existing?.kind === 'stage' && stageOptions?.params !== undefined) {
-      existing.params.set(stageOptions.params);
+    let created = false;
+    const tab = open(targetSession, identity, (instance) => {
+      created = true;
+      return {
+        kind: 'stage',
+        instance,
+        identity,
+        sessionId: targetSession,
+        title: defaultMeta.title,
+        contribution,
+        tabKey,
+        params: signal<unknown>(stageOptions?.params),
+        meta: signal<StageTabMeta>(defaultMeta),
+        activeContext: signal<StageActiveContext | null>(null),
+      };
+    });
+    if (!created && tab?.kind === 'stage') {
+      if (tab.contribution !== contribution) {
+        tabs.set(
+          tabs().map((candidate) => (candidate === tab ? { ...tab, contribution } : candidate)),
+        );
+      }
+      if (stageOptions?.params !== undefined) {
+        tab.params.set(stageOptions.params);
+      }
     }
     if (!tab) return false;
     recordStep({

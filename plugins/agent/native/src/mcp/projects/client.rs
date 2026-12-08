@@ -117,10 +117,11 @@ impl Projects {
         Ok(())
     }
     pub fn with_client(&self, session: &str, base: Arc<Catalog>) -> Result<Arc<Catalog>, String> {
+        let raw_base = Self::strip_plugin_overlay(&base).clone();
         let (generation, servers) = {
             let snapshots = self.snapshots.read().expect("MCP snapshots");
             let Some(client) = snapshots.clients.get(session) else {
-                return Ok(base);
+                return Ok(self.with_tool_providers(raw_base));
             };
             let State::Ready(servers) = &client.state else {
                 return Err("agent_session_mcp_unavailable".into());
@@ -128,21 +129,21 @@ impl Projects {
             (client.generation, servers.clone())
         };
         let revision = maka_agent_facts::artifact::content_digest(
-            &serde_json::to_vec(&(&generation, &base.revision)).expect("MCP lease identity"),
+            &serde_json::to_vec(&(&generation, &raw_base.revision)).expect("MCP lease identity"),
         );
         // A layer reopened under the same revision needs a new composition.
         let composes = |catalog: &Arc<Catalog>| {
             catalog
                 ._parent
                 .as_ref()
-                .is_some_and(|parent| Arc::ptr_eq(parent, &base))
+                .is_some_and(|parent| Arc::ptr_eq(parent, &raw_base))
         };
-        if let Ok(catalog) = self.catalog(Some(&revision))
+        if let Ok(catalog) = self.raw_catalog(Some(&revision))
             && composes(&catalog)
         {
-            return Ok(catalog);
+            return Ok(self.with_tool_providers(catalog));
         }
-        let catalog = compose(base.clone(), generation, &servers)?;
+        let catalog = compose(raw_base.clone(), generation, &servers)?;
         let scope = format!("client:{session}");
         let mut snapshots = self.snapshots.write().expect("MCP snapshots");
         if !snapshots.clients.get(session).is_some_and(|client| {
@@ -177,7 +178,9 @@ impl Projects {
         };
         snapshots.pending_retirement.remove(&scope);
         snapshots.current.insert(scope, revision);
-        Ok(snapshot.catalog.clone())
+        let result = snapshot.catalog.clone();
+        drop(snapshots);
+        Ok(self.with_tool_providers(result))
     }
     pub fn withdraw_client(&self, session: &str, generation: ClientGeneration) {
         let mut snapshots = self.snapshots.write().expect("MCP snapshots");

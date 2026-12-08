@@ -48,6 +48,11 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['default-sandbox-policy', 'Default sandbox policy', 'sandbox 沙盒 权限'],
     ['workspace-instructions', 'Workspace instructions', '工作区指令'],
     ['global-instructions', 'Global instructions', '全局指令'],
+    [
+      'prompt-templates',
+      'Prompt templates',
+      '快捷提示词 提示词模板 模板 slash template prompt shortcut',
+    ],
     ['message-predictions', 'Message predictions', '消息预测'],
   ],
   connections: [

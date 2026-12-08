@@ -109,6 +109,7 @@ export function SettingsField(
         value={props.value}
         placeholder={props.placeholder}
         onChange={({ value }) => props.change(value)}
+        onCompositionChange={({ composing }) => props.composing?.(composing)}
         masked={props.masked}
         multiline={props.multiline}
         readonly={props.readonly || props.disabled}

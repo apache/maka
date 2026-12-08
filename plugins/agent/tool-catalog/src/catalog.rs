@@ -140,6 +140,23 @@ impl ToolCatalog {
         Ok(self)
     }
 
+    /// Add already-validated entries from `other` whose names are not already
+    /// present in `self`, reusing their pre-inlined schemas and compiled validators.
+    pub fn with_non_colliding_from(mut self, other: &Self) -> Self {
+        if other
+            .entries
+            .keys()
+            .all(|name| self.entries.contains_key(name))
+        {
+            return self;
+        }
+        let entries = Arc::make_mut(&mut self.entries);
+        for (name, entry) in other.entries.iter() {
+            entries.entry(name.clone()).or_insert_with(|| entry.clone());
+        }
+        self
+    }
+
     /// Replace handlers on already-validated entries, reusing their pre-inlined
     /// definitions and compiled JSON Schema validators.
     pub fn with_rebound_handlers(

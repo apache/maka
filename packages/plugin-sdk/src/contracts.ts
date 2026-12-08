@@ -81881,6 +81881,12 @@ export const contracts: {
               decisions: {
                 $ref: '#/$defs/DecisionPolicy',
               },
+              promptTemplates: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/PromptTemplate',
+                },
+              },
             },
             additionalProperties: false,
             required: [
@@ -81898,6 +81904,7 @@ export const contracts: {
               'defaultSandboxMode',
               'shell',
               'decisions',
+              'promptTemplates',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -82003,6 +82010,31 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['recommendTools', 'recommendSkills'],
+              },
+              PromptTemplate: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'name', 'title', 'content', 'updatedAt'],
               },
             },
           },
@@ -87962,6 +87994,23 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'value'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'prompt_templates',
+                      },
+                      templates: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/PromptTemplate',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'templates'],
+                  },
                 ],
               },
               MessagePredictionSettings: {
@@ -88059,6 +88108,31 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['recommendTools', 'recommendSkills'],
+              },
+              PromptTemplate: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'name', 'title', 'content', 'updatedAt'],
               },
             },
           },
@@ -90828,6 +90902,12 @@ export const contracts: {
               decisions: {
                 $ref: '#/$defs/DecisionPolicy',
               },
+              promptTemplates: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/PromptTemplate',
+                },
+              },
             },
             additionalProperties: false,
             required: [
@@ -90845,6 +90925,7 @@ export const contracts: {
               'defaultSandboxMode',
               'shell',
               'decisions',
+              'promptTemplates',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -90950,6 +91031,31 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['recommendTools', 'recommendSkills'],
+              },
+              PromptTemplate: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'name', 'title', 'content', 'updatedAt'],
               },
             },
           },

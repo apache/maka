@@ -165,7 +165,7 @@ impl Owner {
         let external_bridge = matches!(&view.spec.backend, BackendSpec::Executor { selection, .. } if selection.executor == "external");
         let host_tools = !read_only_discovery && (model.is_some() || external_bridge);
         let catalog = if !host_tools {
-            self.mcp_projects.base.clone()
+            self.mcp_projects.base()
         } else {
             let floor = self
                 .capture_sandbox(
@@ -272,7 +272,7 @@ impl Owner {
             .map_err(RunError::InvalidInput)?;
         let live_tools = self
             .tool_providers
-            .for_run(access.clone(), &self.tools, live_tools)
+            .for_run(access.clone(), &mcp.bindings, live_tools)
             .map_err(RunError::InvalidInput)?;
         let owner = access.owner().map_err(RunError::InvalidInput)?;
         let can_mark_memory = access.spec().automatic_memory_epoch.is_some();

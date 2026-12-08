@@ -6507,6 +6507,7 @@ export interface ServiceMethods {
         defaultSandboxMode: SettingsAssistantPreferencesOutput_Mode;
         shell: SettingsAssistantPreferencesOutput_ShellPolicy;
         decisions: SettingsAssistantPreferencesOutput_DecisionPolicy;
+        promptTemplates: SettingsAssistantPreferencesOutput_PromptTemplate[];
       };
     };
     catalogModels: {
@@ -6983,6 +6984,7 @@ export interface ServiceMethods {
         defaultSandboxMode: SettingsWatchAssistantPreferencesOutput_Mode;
         shell: SettingsWatchAssistantPreferencesOutput_ShellPolicy;
         decisions: SettingsWatchAssistantPreferencesOutput_DecisionPolicy;
+        promptTemplates: SettingsWatchAssistantPreferencesOutput_PromptTemplate[];
       };
     };
     workspaceLocations: {
@@ -10040,6 +10042,13 @@ export interface SettingsAssistantPreferencesOutput_DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
 }
+export interface SettingsAssistantPreferencesOutput_PromptTemplate {
+  id: string;
+  name: string;
+  title: string;
+  content: string;
+  updatedAt: number;
+}
 export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
   reference: SettingsCatalogModelsOutput_CatalogModelReference;
   label: string;
@@ -10483,6 +10492,13 @@ export interface SettingsWatchAssistantPreferencesOutput_ShellPolicy {
 export interface SettingsWatchAssistantPreferencesOutput_DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
+}
+export interface SettingsWatchAssistantPreferencesOutput_PromptTemplate {
+  id: string;
+  name: string;
+  title: string;
+  content: string;
+  updatedAt: number;
 }
 export interface SettingsWorkspaceLocationsOutput_SettingsWorkspaceLocations {
   source: SettingsWorkspaceLocationsOutput_DeploymentRef;

@@ -19,6 +19,11 @@
 
 use super::*;
 
+// agy's detached --bg-updater spawns `agy --version` without CREATE_NO_WINDOW
+// on Windows (flashing a terminal window) and races binary replacement when
+// short-lived queries or ACP sessions reap the process tree mid-download.
+pub(super) const DISABLE_AUTO_UPDATE_ENV: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+
 pub(super) async fn models(
     config: &runtime::ResolvedCommand<'_>,
     cwd: &str,
@@ -174,7 +179,7 @@ async fn read_command(
     if cancellation.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let mut command = config.command(cwd);
+    let mut command = config.command_with_defaults(cwd, &[DISABLE_AUTO_UPDATE_ENV]);
     command.args(args);
     let mut process = maka_process::pipe::spawn(command)
         .await
