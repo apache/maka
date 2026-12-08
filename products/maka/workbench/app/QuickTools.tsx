@@ -443,9 +443,18 @@ export function QuickToolsSettings(props: {
   exitTool?: (() => void) | undefined;
 }): JSX.Element {
   const { quick } = props;
+  const toolIdentity = (item: UiContributionRef) =>
+    JSON.stringify([item.instance.instance, item.id]);
   const groups = computed(() => groupQuickTools(quick.tools()));
   const selectedGroup = signal<string | null>(null);
-  const selected = signal<UiContributionRef | null>(props.initialTool ?? null);
+  const selectedId = signal<string | null>(
+    props.initialTool ? toolIdentity(props.initialTool) : null,
+  );
+  const selected = computed((): UiContributionRef | null => {
+    const id = selectedId();
+    if (id === null) return null;
+    return quick.tools().find((item) => toolIdentity(item) === id) ?? null;
+  });
   const activeGroup = computed((): QuickToolGroup<UiContributionRef> | null => {
     const key = selectedGroup();
     if (key === null) return null;
@@ -458,7 +467,7 @@ export function QuickToolsSettings(props: {
   );
   const open = (item: UiContributionRef) => {
     if (!activeGroup()) list.select(item.key);
-    selected.set(item);
+    selectedId.set(toolIdentity(item));
   };
   const openGroup = (group: QuickToolGroup<UiContributionRef>) => {
     list.select(group.key);
@@ -474,7 +483,7 @@ export function QuickToolsSettings(props: {
       : quick.configurable(group.primary);
   const groupTitle = (group: QuickToolGroup<UiContributionRef>) =>
     group.tools.length > 1 ? quickPluginName(group.primary) : quick.title(group.primary);
-  const close = () => tool.leave(props.exitTool ?? (() => selected.set(null)));
+  const close = () => tool.leave(props.exitTool ?? (() => selectedId.set(null)));
   const parent = props.input?.settings;
   if (parent)
     cleanup(
@@ -488,14 +497,14 @@ export function QuickToolsSettings(props: {
         recording: () => tool.recording() !== null,
         returnToRoot: () =>
           batch(() => {
-            selected.set(null);
+            selectedId.set(null);
             selectedGroup.set(null);
           }),
         revealTarget(id) {
           tool.recording.set(null);
           if (id === 'enabled' || id === 'shortcut' || !quick.enabled()) {
             batch(() => {
-              selected.set(null);
+              selectedId.set(null);
               selectedGroup.set(null);
             });
             return !quick.enabled() ? 'enabled' : id;
@@ -507,13 +516,13 @@ export function QuickToolsSettings(props: {
           if (matchedGroup) {
             if (!groupConfigurable(matchedGroup)) {
               batch(() => {
-                selected.set(null);
+                selectedId.set(null);
                 selectedGroup.set(null);
               });
               return matchedGroup.key;
             }
             batch(() => {
-              selected.set(null);
+              selectedId.set(null);
               openGroup(matchedGroup);
             });
             return anchor;
@@ -522,7 +531,7 @@ export function QuickToolsSettings(props: {
           const next = ownerGroup?.tools.find((item) => item.key === key);
           if (!ownerGroup || !next || !quick.configurable(next)) {
             batch(() => {
-              selected.set(null);
+              selectedId.set(null);
               selectedGroup.set(null);
             });
             return ownerGroup?.key ?? key;

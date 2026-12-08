@@ -94,7 +94,7 @@ mod system_permission;
 mod system_prompt;
 mod title;
 mod todo;
-mod tool_providers;
+pub(crate) mod tool_providers;
 mod work;
 pub(crate) mod worker_progress;
 mod workspace_change;
@@ -297,7 +297,7 @@ pub(crate) struct Owner {
     >,
     mcp: crate::mcp::Servers,
     mcp_projects: Arc<crate::mcp::Projects>,
-    tool_providers: tool_providers::Registry,
+    tool_providers: Arc<tool_providers::Registry>,
     tool_basis: Arc<Vec<crate::tools::SelectedTool>>,
     editing_tools: Vec<(String, maka_agent_facts::execution::EditingTools)>,
     skills: Option<skills::Library>,
@@ -630,7 +630,7 @@ impl Owner {
         };
         let mcp_registrations = std::mem::take(&mut mcp.registrations);
         internal_bindings.append(&mut mcp.bindings);
-        let mut internal_tools: Vec<_> = additional
+        let internal_tools: Vec<_> = additional
             .iter()
             .chain(mcp_registrations.iter())
             .map(|tool| tool.definition.clone())
@@ -659,7 +659,7 @@ impl Owner {
             Ok(catalog)
         });
         let crate::tools::Catalog {
-            mut tools,
+            tools,
             prepared: tool_catalog,
             basis: tool_basis,
             editing: editing_tools,
@@ -695,14 +695,18 @@ impl Owner {
                 stop.clone(),
             )),
         };
-        let (tool_providers, plugin_tool_definitions, mut plugin_tool_bindings) =
-            tool_providers::load(&context.services(), &mut tools).await;
-        internal_tools.extend(plugin_tool_definitions);
-        internal_bindings.append(&mut plugin_tool_bindings);
+        let tool_providers = tool_providers::Registry::start(
+            context.services().clone(),
+            &tools,
+            &workers,
+            stop.child_token(),
+        )
+        .await;
         let mcp_projects = Arc::new(crate::mcp::Projects::new(
             crate::mcp::Catalog {
                 revision: None,
                 client_mcp: None,
+                plugin_overlay: false,
                 live_bindings: mcp.live_bindings.clone(),
                 live_servers: Arc::new(
                     mcp.server_connections()
@@ -723,6 +727,7 @@ impl Owner {
                 definitions: Arc::new(internal_tools),
                 bindings: Arc::new(internal_bindings),
             },
+            tool_providers.clone(),
             prefix.clone(),
             instruction_home.clone().zip(
                 settings
@@ -1273,7 +1278,7 @@ impl Owner {
             let grant = execution.grant();
             if tools.as_ref().is_none_or(|names| {
                 names.iter().any(|name| {
-                    !self.tools.contains(name)
+                    (!self.tools.contains(name) && !self.tool_providers.contains(name))
                         || grant
                             .permissions
                             .tools
@@ -1364,17 +1369,20 @@ impl Owner {
         let native_access_before_external =
             (permissions.access != native_effective).then_some(native_effective);
         if let Some(names) = &tools
-            && names.iter().any(|name| !self.tools.contains(name))
+            && names
+                .iter()
+                .any(|name| !self.tools.contains(name) && !self.tool_providers.contains(name))
         {
             // A ceiling containing only baseline tools never starts project servers.
             let floor = self
                 .requested_workspace_sandbox(&selected, permissions.access, scope.sandbox_floor())
                 .await?;
             let catalog = self.mcp_projects.available(&selected, &floor).await?;
-            if names
-                .iter()
-                .any(|name| !self.tools.contains(name) && !catalog.tools.contains(name))
-            {
+            if names.iter().any(|name| {
+                !self.tools.contains(name)
+                    && !self.tool_providers.contains(name)
+                    && !catalog.tools.contains(name)
+            }) {
                 return Ok(creation::PreparedCreation::Rejected(
                     Rejection::ToolsUnavailable,
                 ));

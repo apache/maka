@@ -298,7 +298,6 @@ impl Declarations {
         &self.0
     }
 
-    #[cfg(test)]
     pub(crate) fn from_catalog(catalog: ToolCatalog) -> Self {
         Self(catalog)
     }

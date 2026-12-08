@@ -128,9 +128,12 @@ type ReconcilePhase =
 const targetKey = (target: UiTarget) => JSON.stringify([target.path, target.id]);
 const instanceKey = (identity: InstanceIdentity) =>
   JSON.stringify([identity.instance, identity.packageId]);
+const contributionKey = (instance: UiInstance['instance'], id: string) =>
+  JSON.stringify([instance, id]);
+const MAX_STALE_UI_REVISIONS = 32;
+const HOT_SWAP_PREPARE_TIMEOUT_MS = 2000;
 
-export function createPlugins(application = nativeHost) {
-  const local = application === nativeHost;
+export function createPlugins(application = nativeHost, local = application === nativeHost) {
   const entries = signal<PluginEntry[]>([]);
   const catalog = signal<Catalog | null>(null);
   const ready = signal(false);
@@ -321,7 +324,6 @@ export function createPlugins(application = nativeHost) {
       })),
     ),
   );
-  const byKey = computed(() => new Map(contributions().map((item) => [item.key, item])));
   const byTarget = computed(
     () =>
       new Map(
@@ -331,9 +333,11 @@ export function createPlugins(application = nativeHost) {
   const byInstance = computed(
     () =>
       new Map(
-        contributions().map((item) => [JSON.stringify([item.instance.instance, item.id]), item]),
+        contributions().map((item) => [contributionKey(item.instance.instance, item.id), item]),
       ),
   );
+  const resolveContribution = (reference: UiContributionRef) =>
+    byInstance().get(contributionKey(reference.instance.instance, reference.id));
   const stages = computed(() =>
     contributions()
       .filter((item) => item.declaration.kind === 'stage')
@@ -397,6 +401,7 @@ export function createPlugins(application = nativeHost) {
     disposeDesktopLeases(entry.key);
     const previous = entry.state();
     entry.state.set({ kind: 'failed', reason });
+    if (previous.kind === 'loaded') closeBindings(previous.bindings);
     if (previous.kind === 'loading' || previous.kind === 'loaded') previous.reject(reason);
   };
   const closeBindings = (bindings: Bindings) => {
@@ -405,15 +410,22 @@ export function createPlugins(application = nativeHost) {
       else console.error(reason);
     });
   };
-  const retire = (entry: PluginEntry) => {
+  const retire = (entry: PluginEntry, forceDispose = false) => {
     entry.live = false;
+    const state = entry.state();
+    // Active entries keep status items and desktop leases until PluginActivation's LIFO cleanup
+    // runs the plugin's own cleanups first, unless the whole registry is tearing down.
+    if (state.kind === 'active' && !forceDispose) return;
     disposeStatusItems(entry.key);
     disposeDesktopLeases(entry.key);
-    const state = entry.state();
     if (state.kind === 'loading' || state.kind === 'loaded')
       state.reject(new UiError('Plugin was disabled or replaced.'));
     if (state.kind === 'loaded') closeBindings(state.bindings);
   };
+  const sameRuntimeInstance = (existing: PluginEntry, next: UiInstance) =>
+    existing.instance.definitionBasis === next.definitionBasis &&
+    existing.instance.bindingBasis === next.bindingBasis &&
+    sameCapabilities(existing.instance.desktopCapabilities, next.desktopCapabilities);
   const validate = (value: Catalog) => {
     const presentation = new Set<string>();
     for (const instance of value.instances) {
@@ -433,11 +445,7 @@ export function createPlugins(application = nativeHost) {
       const identity = JSON.stringify(instance.instance);
       const existing = old.get(identity);
       old.delete(identity);
-      if (
-        existing &&
-        existing.instance.definitionBasis === instance.definitionBasis &&
-        sameCapabilities(existing.instance.desktopCapabilities, instance.desktopCapabilities)
-      ) {
+      if (existing && sameRuntimeInstance(existing, instance)) {
         existing.source = value.source;
         existing.instance = instance;
         return existing;
@@ -453,7 +461,10 @@ export function createPlugins(application = nativeHost) {
       };
     });
     batch(() => {
-      old.forEach(retire);
+      old.forEach((entry) => {
+        restoredInstances.delete(instanceKey(identityFor(entry)));
+        retire(entry);
+      });
       entries.set(next);
       catalog.set(value);
       if (local) {
@@ -473,21 +484,40 @@ export function createPlugins(application = nativeHost) {
     const previous = catalog();
     if (!previous) return false;
     if (!sameValue(previous.ui ?? null, value.ui ?? null)) return true;
-    const nextInstances = new Map(
-      value.instances.map((instance) => [JSON.stringify(instance.instance), instance]),
-    );
-    for (const entry of entries()) {
-      if (entry.state().kind !== 'active') continue;
-      const next = nextInstances.get(entry.identity);
-      if (
-        !next ||
-        next.definitionBasis !== entry.instance.definitionBasis ||
-        !sameCapabilities(entry.instance.desktopCapabilities, next.desktopCapabilities)
-      )
-        return true;
+    const rootIdentity = previous.ui ? JSON.stringify(previous.ui.instance) : null;
+    if (rootIdentity) {
+      const rootEntry = entries().find((entry) => entry.identity === rootIdentity);
+      if (rootEntry && rootEntry.state().kind === 'active') {
+        const nextRoot = value.instances.find(
+          (instance) => JSON.stringify(instance.instance) === rootIdentity,
+        );
+        if (!nextRoot || !sameRuntimeInstance(rootEntry, nextRoot)) return true;
+      }
     }
-    const packages = new Set(value.instances.map((instance) => instance.package.revision));
-    return [...importedPackages].some((revision) => !packages.has(revision));
+    const activePackages = new Set(value.instances.map((instance) => instance.package.revision));
+    let stalePackages = 0;
+    for (const revision of importedPackages) {
+      if (!activePackages.has(revision)) stalePackages += 1;
+    }
+    return stalePackages >= MAX_STALE_UI_REVISIONS;
+  };
+  const prepareHotSwapSnapshot = async (
+    prepareReload: NonNullable<UiActivation<JSX.Element>['prepareReload']>,
+  ): Promise<unknown> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(() => prepareReload()),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), HOT_SWAP_PREPARE_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (reason) {
+      console.error(reason);
+      return null;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   };
   const identityFor = (entry: PluginEntry): InstanceIdentity => ({
     instance: entry.instance.instance,
@@ -525,6 +555,45 @@ export function createPlugins(application = nativeHost) {
         }
         application.cancelUiReload();
         phase.set({ kind: 'adopting' });
+      }
+      const pendingHotSwaps: Array<{
+        entry: PluginEntry;
+        prepareReload: NonNullable<UiActivation<JSX.Element>['prepareReload']>;
+      }> = [];
+      const currentTarget = desired!;
+      const nextByIdentity = new Map(
+        currentTarget.instances.map((instance) => [JSON.stringify(instance.instance), instance]),
+      );
+      for (const entry of entries()) {
+        const state = entry.state();
+        if (state.kind !== 'active' || !state.activation.prepareReload) continue;
+        const replacement = nextByIdentity.get(entry.identity);
+        if (replacement && !sameRuntimeInstance(entry, replacement)) {
+          pendingHotSwaps.push({ entry, prepareReload: state.activation.prepareReload });
+        }
+      }
+      if (pendingHotSwaps.length > 0) {
+        const prepared: Array<{ entry: PluginEntry; state: unknown }> = [];
+        for (const item of pendingHotSwaps) {
+          const snapshot = await prepareHotSwapSnapshot(item.prepareReload);
+          if (!alive) return;
+          prepared.push({ entry: item.entry, state: snapshot });
+        }
+        const latest = desired!;
+        validate(latest);
+        if (local && needsReload(latest)) {
+          // A root UI update arrived during prepareReload; let finally re-enter reconcile.
+          return;
+        }
+        const latestByIdentity = new Map(
+          latest.instances.map((instance) => [JSON.stringify(instance.instance), instance]),
+        );
+        for (const item of prepared) {
+          const replacement = latestByIdentity.get(item.entry.identity);
+          if (replacement && !sameRuntimeInstance(item.entry, replacement)) {
+            restoredInstances.set(instanceKey(identityFor(item.entry)), item.state);
+          }
+        }
       }
       const next = desired!;
       desired = null;
@@ -674,6 +743,9 @@ export function createPlugins(application = nativeHost) {
         })),
       ]),
     );
+    const restoredKey = instanceKey(identityFor(entry));
+    const restoredState = restoredInstances.get(restoredKey) ?? null;
+    restoredInstances.delete(restoredKey);
     return {
       source,
       instance: instance.instance,
@@ -767,7 +839,7 @@ export function createPlugins(application = nativeHost) {
             })()
           : {}),
       },
-      restored: restoredInstances.get(instanceKey(identityFor(entry))) ?? null,
+      restored: restoredState,
       asset: (path) => {
         const directory = instance.module.slice(0, instance.module.lastIndexOf('/') + 1);
         const target = path.startsWith('asset:/') ? path.slice('asset:/'.length) : path;
@@ -849,7 +921,7 @@ export function createPlugins(application = nativeHost) {
     context: UiCommandContext,
     isCurrent: () => boolean = () => true,
   ) => {
-    const contribution = byKey().get(reference.key);
+    const contribution = resolveContribution(reference);
     if (!contribution || reloading() || !isCurrent()) return false;
     const exports = await load(contribution.entry);
     if (!current(contribution) || reloading() || !isCurrent()) return false;
@@ -904,7 +976,7 @@ export function createPlugins(application = nativeHost) {
       query: string,
       ctx: StageSearchContext,
     ): Promise<readonly StageSearchItem[]> {
-      const contribution = byKey().get(reference.key);
+      const contribution = resolveContribution(reference);
       if (!contribution || reloading() || contribution.declaration.kind !== 'stage') return [];
       const exports = await load(contribution.entry);
       if (!current(contribution) || reloading()) return [];
@@ -917,13 +989,13 @@ export function createPlugins(application = nativeHost) {
     },
     invoke,
     settingsSearch(reference) {
-      const state = byKey().get(reference.key)?.entry.state();
+      const state = resolveContribution(reference)?.entry.state();
       if (state?.kind !== 'active') return [];
       const impl = state.activation.exports[reference.id];
       return impl?.kind === 'settings' ? (impl.search?.() ?? []) : [];
     },
     commandEnabled(reference, context) {
-      const contribution = byKey().get(reference.key);
+      const contribution = resolveContribution(reference);
       if (!contribution || reloading()) return false;
       const state = contribution.entry.state();
       if (state.kind === 'idle')
@@ -973,7 +1045,7 @@ export function createPlugins(application = nativeHost) {
     runtime,
     entries,
     rootContribution,
-    byKey,
+    resolveContribution,
     resolveView: view,
     load,
     activate,
@@ -984,7 +1056,7 @@ export function createPlugins(application = nativeHost) {
   cleanup(() => {
     alive = false;
     ++watchGeneration;
-    entries().forEach(retire);
+    entries().forEach((entry) => retire(entry, true));
     if (local) setDeployedDesktopCapabilities([]);
     const stream = subscription;
     subscription = undefined;

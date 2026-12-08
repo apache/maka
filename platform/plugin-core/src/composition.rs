@@ -566,7 +566,7 @@ impl Template {
         if let Some(ui) = &self.ui {
             ui.validate()?;
         }
-        crate::package::validate_imports(&self.imports)?;
+        crate::package::validate_imports(&self.imports, false)?;
         for (name, parameter) in &self.parameters {
             crate::name(name)?;
             crate::schema(&parameter.schema)?;

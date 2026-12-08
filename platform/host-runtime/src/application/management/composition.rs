@@ -449,7 +449,7 @@ impl Manager {
             name: name.clone(),
             contract: import.contract.name.clone(),
             version: import.contract.version,
-            cardinality: import.cardinality,
+            cardinality: import.cardinality.into(),
         })
         .collect();
         let exports = match &request.use_package {

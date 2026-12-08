@@ -592,7 +592,7 @@ export type BindingCandidate =
       hostEntry?: string | null;
       export: string;
     };
-export type Cardinality =
+export type ManagedCardinality =
   | {
       kind: 'one';
     }
@@ -687,6 +687,22 @@ export type Implementation =
       implementation: string;
     };
 export type Realm = 'shared' | 'dedicated';
+export type Cardinality =
+  | {
+      kind: 'one';
+    }
+  | {
+      kind: 'optional';
+    }
+  | {
+      kind: 'many';
+      min: number;
+      max: number;
+    }
+  | {
+      kind: 'dynamic';
+      max: number;
+    };
 export type McpTransport =
   | {
       type: 'stdio';
@@ -6051,7 +6067,7 @@ export interface ManagedImport {
   name: string;
   contract: string;
   version: number;
-  cardinality: Cardinality;
+  cardinality: ManagedCardinality;
 }
 export interface ManagedExport {
   name: string;

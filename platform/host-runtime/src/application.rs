@@ -1162,6 +1162,10 @@ impl Client {
                 }
             }
             if snapshot.loading.is_none()
+                && snapshot
+                    .desired
+                    .as_ref()
+                    .is_none_or(|desired| desired.revision >= source.revision)
                 && let Some(error) = snapshot.startup_error
             {
                 return Err(error);

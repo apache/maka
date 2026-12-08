@@ -68,6 +68,7 @@ impl ClientGeneration {
 pub(crate) struct Catalog {
     pub revision: Option<String>,
     pub client_mcp: Option<ClientGeneration>,
+    pub plugin_overlay: bool,
     pub _parent: Option<Arc<Catalog>>,
     // Retains an original published layer's physical owner, not another lookup parent.
     pub _layer_owner: Option<Arc<Catalog>>,
@@ -78,15 +79,54 @@ pub(crate) struct Catalog {
     pub(crate) live_servers: Arc<BTreeMap<String, LiveServer>>,
 }
 impl Catalog {
-    /// A fresh worker shares workspace tools. The outer client layer belongs to its original Session.
-    pub(crate) fn for_new_session(&self) -> &Self {
-        if self.client_mcp.is_some() {
-            self._parent
-                .as_deref()
-                .expect("a client layer overlays a workspace catalog")
-        } else {
-            self
+    fn with_tool_providers(
+        parent: Arc<Self>,
+        snapshot: &crate::owner::tool_providers::Snapshot,
+    ) -> Arc<Self> {
+        if snapshot.is_empty() {
+            return parent;
         }
+        let mut tools = parent.tools.clone();
+        let mut added_definitions = Vec::new();
+        let mut added_bindings = Vec::new();
+        for (registration, definition) in snapshot
+            .registrations
+            .iter()
+            .zip(snapshot.definitions.iter())
+        {
+            if tools.contains(&definition.name) {
+                continue;
+            }
+            if let Ok(next) = tools
+                .clone()
+                .with_additional(std::iter::once(registration.clone()))
+            {
+                tools = next;
+                added_definitions.push(definition.clone());
+                if let Some(binding) = snapshot.internal_bindings.get(&definition.name) {
+                    added_bindings.push((definition.name.clone(), binding.clone()));
+                }
+            }
+        }
+        if added_definitions.is_empty() {
+            return parent;
+        }
+        let mut definitions = (*parent.definitions).clone();
+        definitions.extend(added_definitions);
+        let mut bindings = (*parent.bindings).clone();
+        bindings.extend(added_bindings);
+        Arc::new(Self {
+            revision: parent.revision.clone(),
+            client_mcp: parent.client_mcp,
+            plugin_overlay: true,
+            _parent: Some(parent.clone()),
+            _layer_owner: None,
+            tools,
+            definitions: Arc::new(definitions),
+            bindings: Arc::new(bindings),
+            live_bindings: Vec::new(),
+            live_servers: parent.live_servers.clone(),
+        })
     }
 
     fn with_layer(
@@ -142,6 +182,7 @@ impl Catalog {
         Ok(Arc::new(Self {
             revision: Some(revision),
             client_mcp: None,
+            plugin_overlay: false,
             _parent: Some(parent),
             _layer_owner: layer_owner,
             tools,
@@ -345,7 +386,8 @@ impl CleanupFailure {
     }
 }
 pub(crate) struct Projects {
-    pub base: Arc<Catalog>,
+    base: Arc<Catalog>,
+    tool_providers: Arc<crate::owner::tool_providers::Registry>,
     owner: String,
     home: Option<(Arc<cap_std::fs::Dir>, std::path::PathBuf)>,
     store: maka_agent_state::Store,
@@ -361,6 +403,7 @@ impl Projects {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         base: Catalog,
+        tool_providers: Arc<crate::owner::tool_providers::Registry>,
         owner: String,
         home: Option<(Arc<cap_std::fs::Dir>, std::path::PathBuf)>,
         store: maka_agent_state::Store,
@@ -371,6 +414,7 @@ impl Projects {
     ) -> Self {
         Self {
             base: Arc::new(base),
+            tool_providers,
             owner,
             home,
             store,
@@ -382,6 +426,35 @@ impl Projects {
             workers,
             stop,
         }
+    }
+    pub(super) fn strip_plugin_overlay(catalog: &Arc<Catalog>) -> &Arc<Catalog> {
+        if catalog.plugin_overlay {
+            catalog
+                ._parent
+                .as_ref()
+                .expect("plugin overlay wraps a base MCP catalog")
+        } else {
+            catalog
+        }
+    }
+    pub(super) fn with_tool_providers(&self, catalog: Arc<Catalog>) -> Arc<Catalog> {
+        let snapshot = self.tool_providers.snapshot();
+        Catalog::with_tool_providers(catalog, &snapshot)
+    }
+    pub fn base(&self) -> Arc<Catalog> {
+        self.with_tool_providers(self.base.clone())
+    }
+    pub(crate) fn for_new_session(&self, catalog: &Arc<Catalog>) -> Arc<Catalog> {
+        let raw = Self::strip_plugin_overlay(catalog);
+        let workspace = if raw.client_mcp.is_some() {
+            raw._parent
+                .as_ref()
+                .expect("a client layer overlays a workspace catalog")
+                .clone()
+        } else {
+            raw.clone()
+        };
+        self.with_tool_providers(workspace)
     }
     pub(crate) fn retain_transport_cleanup(&self, error: super::CloseError) {
         self.cleanup_failures
@@ -609,7 +682,7 @@ impl Projects {
             disabled,
         })
     }
-    pub fn catalog(&self, revision: Option<&str>) -> Result<Arc<Catalog>, String> {
+    pub(super) fn raw_catalog(&self, revision: Option<&str>) -> Result<Arc<Catalog>, String> {
         match revision {
             None => Ok(self.base.clone()),
             Some(revision) => self
@@ -624,6 +697,10 @@ impl Projects {
                 })
                 .ok_or_else(|| "agent_tools_changed".into()),
         }
+    }
+    pub fn catalog(&self, revision: Option<&str>) -> Result<Arc<Catalog>, String> {
+        self.raw_catalog(revision)
+            .map(|catalog| self.with_tool_providers(catalog))
     }
     pub async fn available(
         self: &Arc<Self>,
@@ -642,12 +719,15 @@ impl Projects {
         if !self.trusted(&proposal).await? {
             proposal = self.propose(None).await?;
         }
-        let snapshots = self.snapshots.read().expect("MCP snapshots");
-        Ok(snapshots
-            .revisions
-            .get(&proposal.revision)
-            .map(|snapshot| snapshot.catalog.clone())
-            .unwrap_or_else(|| self.base.clone()))
+        let catalog = {
+            let snapshots = self.snapshots.read().expect("MCP snapshots");
+            snapshots
+                .revisions
+                .get(&proposal.revision)
+                .map(|snapshot| snapshot.catalog.clone())
+                .unwrap_or_else(|| self.base.clone())
+        };
+        Ok(self.with_tool_providers(catalog))
     }
     fn workspace_key(workspace: &Workspace) -> String {
         maka_agent_facts::artifact::content_digest(
@@ -665,7 +745,7 @@ impl Projects {
         let key = Self::workspace_key(workspace);
         let client_scope = format!("client:{session}");
         let snapshots = self.snapshots.read().expect("MCP snapshots");
-        let mut layer = activation;
+        let mut layer = Self::strip_plugin_overlay(activation);
         while !Arc::ptr_eq(layer, &self.base) {
             let original = layer
                 .revision
@@ -720,14 +800,16 @@ impl Projects {
             }
             None => global,
         };
-        client::current(&snapshots, session, base)
+        let composed = client::current(&snapshots, session, base)?;
+        drop(snapshots);
+        Ok(self.with_tool_providers(composed))
     }
     /// Every server connection in this file layer and its parent file layers is usable,
     /// and none of those layers has been superseded under its revision.
     /// Installation servers below them change only by reactivation.
     fn layers_available(&self, catalog: &Arc<Catalog>) -> bool {
         let snapshots = self.snapshots.read().expect("MCP snapshots");
-        let mut layer = catalog;
+        let mut layer = Self::strip_plugin_overlay(catalog);
         while !Arc::ptr_eq(layer, &self.base) {
             let Some(snapshot) = layer
                 .revision
@@ -862,7 +944,7 @@ impl Projects {
         floor: &maka_sandbox::Sandbox,
     ) -> Result<Prepared, String> {
         if !super::floor_allows_mcp(floor) {
-            return Ok(Prepared::Ready(self.base.clone()));
+            return Ok(Prepared::Ready(self.base()));
         }
         match self.decision(&proposal).await? {
             Some(maka_config::ProjectMcpDecision::Trusted) => {}
@@ -872,7 +954,7 @@ impl Projects {
             None => return Err("agent_mcp_trust_required".into()),
         }
         if proposal.file.path.is_none() && proposal.global.path.is_none() {
-            let catalog = self.base.clone();
+            let catalog = self.base();
             {
                 let mut snapshots = self.snapshots.write().expect("MCP snapshots");
                 Self::mark_scope_and_dependents_stale(&mut snapshots, "", None);
@@ -887,13 +969,13 @@ impl Projects {
             self.prune().await?;
             return Ok(Prepared::Ready(catalog));
         }
-        if let Ok(catalog) = self.catalog(Some(&proposal.revision))
+        if let Ok(catalog) = self.raw_catalog(Some(&proposal.revision))
             && self.layers_available(&catalog)
         {
             self.publish_cached(&proposal, &catalog, proposal.epoch)
                 .await?;
             self.prune().await?;
-            return Ok(Prepared::Ready(catalog));
+            return Ok(Prepared::Ready(self.with_tool_providers(catalog)));
         }
         Ok(Prepared::Startup(Box::new(proposal)))
     }
@@ -903,7 +985,7 @@ impl Projects {
         floor: &maka_sandbox::Sandbox,
     ) -> Result<Prepared, String> {
         if !super::floor_allows_mcp(floor) {
-            return Ok(Prepared::Ready(self.base.clone()));
+            return Ok(Prepared::Ready(self.base()));
         }
         self.prepared(self.proposal(workspace).await?, floor).await
     }
@@ -912,7 +994,7 @@ impl Projects {
         floor: &maka_sandbox::Sandbox,
     ) -> Result<Arc<Catalog>, String> {
         if !super::floor_allows_mcp(floor) {
-            return Ok(self.base.clone());
+            return Ok(self.base());
         }
         match self.prepared(self.propose(None).await?, floor).await? {
             Prepared::Ready(revision) => Ok(revision),
@@ -1032,7 +1114,7 @@ impl Projects {
                     return Err("agent_closed".into());
                 }
                 if !super::floor_allows_mcp(&floor) {
-                    return Ok(owner.base.clone());
+                    return Ok(owner.base());
                 }
                 let proposal = match owner.decision(&proposal).await? {
                     Some(maka_config::ProjectMcpDecision::Trusted) => proposal,
@@ -1051,14 +1133,14 @@ impl Projects {
                 }
                 // A cached layer with a retired connection is reopened under the same
                 // revision. Its servers that are still connected keep their connection.
-                if let Ok(catalog) = owner.catalog(Some(&proposal.revision))
+                if let Ok(catalog) = owner.raw_catalog(Some(&proposal.revision))
                     && owner.layers_available(&catalog)
                 {
                     owner
                         .publish_cached(&proposal, &catalog, checked_epoch)
                         .await?;
                     owner.prune().await?;
-                    return Ok(catalog);
+                    return Ok(owner.with_tool_providers(catalog));
                 }
                 if let Some(error) = owner
                     .cleanup_failures
@@ -1228,7 +1310,7 @@ impl Projects {
                 }
                 drop((previous_global, previous_project));
                 owner.prune().await?;
-                Ok(catalog)
+                Ok(owner.with_tool_providers(catalog))
             })
             .await
             .map_err(|_| "agent_mcp_startup_unknown".to_owned())?

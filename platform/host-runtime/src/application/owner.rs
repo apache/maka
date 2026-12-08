@@ -76,6 +76,7 @@ struct Observation {
 struct Owned {
     exports: Arc<BTreeMap<String, Binding>>,
     imports: Arc<BTreeMap<String, Vec<Binding>>>,
+    dynamic_imports: Option<watch::Sender<Arc<BTreeMap<String, Vec<Binding>>>>>,
     resource: Resource,
     lifecycle: ActivationLifecycle,
 }
@@ -458,7 +459,7 @@ impl Owner {
                     Some(Retirement { activation, reply }) => {
                         let result = self.runtime.retire(&activation).map(|_| ()).map_err(|e| e.to_string());
                         if result.is_ok() {
-                            self.sync_active_packages();
+                            self.sync_observers();
                         }
                         let _ = reply.send(result);
                     }
@@ -606,7 +607,7 @@ impl Owner {
         self.startup_error = None;
         self.initialization_failures.clear();
         self.starting = true;
-        self.sync_active_packages();
+        self.sync_observers();
         Ok(())
     }
     fn stop(&mut self) {
@@ -620,7 +621,7 @@ impl Owner {
                 .retire(activation)
                 .expect("activation belongs to this owner");
         }
-        self.sync_active_packages();
+        self.sync_observers();
     }
     fn shutdown_if_idle(&mut self) -> Result<bool> {
         if self.closing {
@@ -717,7 +718,7 @@ impl Owner {
                 self.initialization_failures
                     .insert(retired.instance().clone());
             }
-            self.sync_active_packages();
+            self.sync_observers();
         }
     }
     fn drive(&mut self) {
@@ -741,16 +742,13 @@ impl Owner {
                     // A failed provider may already have physically closed. Keep
                     // its dependents out of this source's remaining attempts;
                     // independent initializers retain their own original work.
-                    if instance
-                        .parent
-                        .as_ref()
-                        .is_some_and(|id| self.initialization_failures.contains(id))
-                        || instance.entry.is_some()
-                            && instance.bindings.values().flatten().any(|b| {
-                                matches!(&b.provider, Provider::Local { instance, .. }
-                                if self.initialization_failures.contains(instance))
-                            })
-                    {
+                    if instance.dependencies().any(|dependency| {
+                        matches!(
+                            dependency,
+                            maka_plugin_core::plan::Dependency::Local(id)
+                                if self.initialization_failures.contains(id)
+                        )
+                    }) {
                         self.initialization_failures.insert(instance.identity);
                         progressed = true;
                         continue;
@@ -765,17 +763,10 @@ impl Owner {
                             .and_then(|a| self.runtime.status(a).ok())
                             .is_some_and(|s| s.phase == Phase::Active)
                     };
-                    if instance.parent.as_ref().is_some_and(|id| !active(id))
-                        || instance.entry.is_some()
-                            && instance
-                                .bindings
-                                .values()
-                                .flatten()
-                                .any(|b| match &b.provider {
-                                    Provider::Local { instance, .. } => !active(instance),
-                                    Provider::Remote { .. } => true,
-                                })
-                    {
+                    if instance.dependencies().any(|dependency| match dependency {
+                        maka_plugin_core::plan::Dependency::Local(id) => !active(id),
+                        maka_plugin_core::plan::Dependency::Remote(_) => true,
+                    }) {
                         self.pending.push(instance);
                         continue;
                     }
@@ -973,18 +964,37 @@ impl Owner {
                 .publish(&activation, BTreeMap::new())
                 .map_err(|e| e.error.to_string());
             if result.is_ok() {
-                self.sync_active_packages();
+                self.sync_observers();
             }
             return result;
         };
         let imports = entry
             .imports
-            .keys()
-            .map(|name| {
+            .iter()
+            .filter(|(_, import)| !import.cardinality.is_dynamic())
+            .map(|(name, _)| {
                 self.capture_bindings(&activation, name)
                     .map(|bindings| (name.clone(), bindings))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
+        let has_dynamic = entry
+            .imports
+            .values()
+            .any(|import| import.cardinality.is_dynamic());
+        let dynamic_imports = if has_dynamic {
+            let initial = entry
+                .imports
+                .iter()
+                .filter(|(_, import)| import.cardinality.is_dynamic())
+                .map(|(name, _)| {
+                    self.capture_dynamic_bindings(&activation, name)
+                        .map(|bindings| (name.clone(), bindings))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            Some(watch::channel(Arc::new(initial)).0)
+        } else {
+            None
+        };
         // This fence precedes every asynchronous initialization step, including
         // module readiness. Retire cannot release an initializer's owner early.
         let resource = self
@@ -996,6 +1006,7 @@ impl Owner {
             Owned {
                 exports: Arc::default(),
                 imports: Arc::new(imports),
+                dynamic_imports,
                 resource,
                 lifecycle: ActivationLifecycle::Initializing { vm: None },
             },
@@ -1031,6 +1042,13 @@ impl Owner {
                         selected_method: None,
                         activation: activation.clone(),
                         imports: self.owned[activation.instance()].imports.clone(),
+                        dynamic_imports: self.owned[activation.instance()]
+                            .dynamic_imports
+                            .as_ref()
+                            .map_or_else(
+                                || watch::channel(Arc::default()).1,
+                                watch::Sender::subscribe,
+                            ),
                         exports: self.owned[activation.instance()].exports.clone(),
                         dispatch: self.dispatch.clone(),
                         issuer: self.issuer.clone(),
@@ -1143,6 +1161,7 @@ impl Owner {
                                 selected_method: None,
                                 activation: activation.clone(),
                                 imports: self.owned[activation.instance()].imports.clone(),
+                                dynamic_imports: watch::channel(Arc::default()).1,
                                 exports: self.owned[activation.instance()].exports.clone(),
                                 dispatch: self.dispatch.clone(),
                                 issuer: self.issuer.clone(),
@@ -1240,7 +1259,7 @@ impl Owner {
                 self.runtime
                     .retire(&self.activations[&id])
                     .expect("VM activation belongs to owner");
-                self.sync_active_packages();
+                self.sync_observers();
             }
         }
     }
@@ -1277,10 +1296,31 @@ impl Owner {
         Ok(Some(Arc::new(methods.keys().cloned().collect())))
     }
     fn capture_bindings(&self, consumer: &Activation, import: &str) -> Result<Vec<Binding>> {
-        let consumer_instance = self.runtime.instance(consumer).map_err(|e| e.to_string())?;
-        self.runtime
+        let capabilities = self
+            .runtime
             .bind(consumer, import)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        self.capture_capabilities(consumer, import, capabilities)
+    }
+    fn capture_dynamic_bindings(
+        &self,
+        consumer: &Activation,
+        import: &str,
+    ) -> Result<Vec<Binding>> {
+        let capabilities = self
+            .runtime
+            .bind_dynamic(consumer, import)
+            .map_err(|e| e.to_string())?;
+        self.capture_capabilities(consumer, import, capabilities)
+    }
+    fn capture_capabilities(
+        &self,
+        consumer: &Activation,
+        import: &str,
+        capabilities: Vec<Capability<Service>>,
+    ) -> Result<Vec<Binding>> {
+        let consumer_instance = self.runtime.instance(consumer).map_err(|e| e.to_string())?;
+        capabilities
             .into_iter()
             .map(|capability| {
                 let contract = self
@@ -1342,11 +1382,12 @@ impl Owner {
                 })
                 .transpose()?
         };
+        let static_bindings: BTreeMap<_, _> = instance.static_bindings().collect();
         let mut basis = serde_json::json!({
             "identity": instance.identity, "parent": instance.parent,
             "package": instance.package, "disabled": instance.disabled,
             "configuration": instance.configuration, "entry": instance.entry,
-            "bindings": instance.bindings, "exports": instance.exports,
+            "bindings": static_bindings, "exports": instance.exports,
             "imports": imports, "export": capability.export(), "contract": contract.as_ref(),
             "native": native,
         });
@@ -2428,9 +2469,7 @@ impl Owner {
                     }
                     Ok(())
                 });
-                if result.is_ok() {
-                    self.sync_active_packages();
-                } else if let Err(error) = result {
+                if let Err(error) = result {
                     if self.closing || was_retiring {
                         // A late successful initializer must still close under
                         // its original resource; retirement is not startup failure.
@@ -2678,6 +2717,7 @@ impl Owner {
                 self.shutdown_complete = true;
             }
         }
+        self.sync_observers();
     }
     /// Retiring activations that can never finish cleanup (either directly
     /// stalled or blocked solely by stalled child activations).
@@ -2782,6 +2822,10 @@ impl Owner {
                 .collect(),
         }
     }
+    fn sync_observers(&self) {
+        self.sync_active_packages();
+        self.sync_dynamic_imports();
+    }
     fn sync_active_packages(&self) {
         if !self.has_skill_packages && self.active_packages.borrow().is_empty() {
             return;
@@ -2809,9 +2853,64 @@ impl Owner {
             self.active_packages.send_replace(Arc::new(active));
         }
     }
+    fn sync_dynamic_imports(&self) {
+        for (id, owned) in &self.owned {
+            let Some(sender) = &owned.dynamic_imports else {
+                continue;
+            };
+            let next = self
+                .activations
+                .get(id)
+                .filter(|activation| {
+                    self.runtime
+                        .phase(activation)
+                        .is_ok_and(|phase| phase != Phase::Retiring)
+                })
+                .and_then(|activation| {
+                    let instance = self.runtime.instance(activation).ok()?;
+                    let entry = instance.host_entry()?;
+                    let mut map = BTreeMap::new();
+                    for (name, import) in &entry.imports {
+                        if import.cardinality.is_dynamic() {
+                            let bindings = self
+                                .capture_dynamic_bindings(activation, name)
+                                .unwrap_or_default();
+                            map.insert(name.clone(), bindings);
+                        }
+                    }
+                    Some(map)
+                })
+                .unwrap_or_default();
+            let unchanged = {
+                let current = sender.borrow();
+                same_dynamic_bindings(&current, &next)
+            };
+            if !unchanged {
+                sender.send_replace(Arc::new(next));
+            }
+        }
+    }
     fn publish(&self) {
         self.updates.send_replace(self.snapshot());
     }
+}
+
+fn same_dynamic_bindings(
+    left: &BTreeMap<String, Vec<Binding>>,
+    right: &BTreeMap<String, Vec<Binding>>,
+) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right.iter()).all(|((lk, lv), (rk, rv))| {
+            lk == rk
+                && lv.len() == rv.len()
+                && lv.iter().zip(rv.iter()).all(|(a, b)| {
+                    a.consumer() == b.consumer()
+                        && a.provider() == b.provider()
+                        && a.export() == b.export()
+                        && a.registration_epoch() == b.registration_epoch()
+                        && a.execution_basis() == b.execution_basis()
+                })
+        })
 }
 
 fn operation_failure(

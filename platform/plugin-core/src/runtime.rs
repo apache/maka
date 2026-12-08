@@ -406,8 +406,10 @@ impl<T> Runtime<T> {
                     }
                     crate::plan::InstanceEntry::Ui(_) => {}
                 }
-                for name in entry.imports().keys() {
-                    self.bind(activation, name)?;
+                for (name, import) in entry.imports() {
+                    if !import.cardinality.is_dynamic() {
+                        self.bind(activation, name)?;
+                    }
                 }
             } else if !batch.is_empty() {
                 return Err(Error::Contract(
@@ -476,6 +478,50 @@ impl<T> Runtime<T> {
                     plan.path.join("/")
                 ))
             })?;
+        if declaration.cardinality.is_dynamic() {
+            return Err(Error::Contract(format!(
+                "dynamic import must be bound via bind_dynamic: {import}"
+            )));
+        }
+        self.bind_import(consumer, plan, import, declaration)
+    }
+
+    /// Rebind one dynamic import to currently active providers without retiring the consumer.
+    pub fn bind_dynamic(
+        &self,
+        consumer: &Activation,
+        import: &str,
+    ) -> Result<Vec<Capability<T>>, Error> {
+        let live = self.owner(consumer)?;
+        if live.phase == Phase::Retiring {
+            return Err(Error::Retired);
+        }
+        let plan = self.instance(consumer)?;
+        let declaration = plan
+            .entry
+            .as_ref()
+            .and_then(|entry| entry.imports().get(import))
+            .ok_or_else(|| {
+                Error::Contract(format!(
+                    "undeclared executable import: {import} in {}",
+                    plan.path.join("/")
+                ))
+            })?;
+        if !declaration.cardinality.is_dynamic() {
+            return Err(Error::Contract(format!(
+                "static import cannot be dynamically rebound: {import}"
+            )));
+        }
+        self.bind_import(consumer, plan, import, declaration)
+    }
+
+    fn bind_import(
+        &self,
+        consumer: &Activation,
+        plan: &Instance,
+        import: &str,
+        declaration: &crate::contract::Import,
+    ) -> Result<Vec<Capability<T>>, Error> {
         let mut handles = Vec::new();
         for binding in &plan.bindings[import] {
             if let Some(handle) = self.resolve(consumer, binding)? {
