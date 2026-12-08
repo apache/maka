@@ -33,6 +33,7 @@ maka-event-log.workspace = true
 maka-remote-pairing.workspace = true
 rusqlite.workspace = true
 time = { version = "0.3.55", features = ["formatting"] }
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

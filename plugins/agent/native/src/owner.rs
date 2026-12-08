@@ -55,6 +55,7 @@ mod send;
 pub(crate) mod session_tools;
 use send::NativeMutation;
 mod bot;
+mod channels;
 mod cleanup_driver;
 mod cleanup_source;
 mod driver;

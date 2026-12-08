@@ -3767,6 +3767,26 @@ export type SettingsAssistantPreferencesOutput_Mode =
 export type SettingsAssistantPreferencesOutput_ShellPreference = 'auto' | 'git_bash';
 export type SettingsAssistantPreferencesOutput_PromptTemplatePinAction = 'send' | 'insert';
 export type SettingsCatalogModelsInput_CatalogModelReference = Runtime.CatalogModelReference;
+export type SettingsChannelPairInput_SettingsChannelPairingDecision =
+  | 'pending'
+  | 'approved'
+  | 'denied';
+/**
+ * Hierarchical, stable source keys. Display aliases never become data identities.
+ */
+export type SettingsChannelQueryOutput_InstanceId = string[];
+export type SettingsChannelQueryOutput_SettingsChannelPairingDecision =
+  | 'pending'
+  | 'approved'
+  | 'denied';
+/**
+ * Hierarchical, stable source keys. Display aliases never become data identities.
+ */
+export type SettingsChannelSaveInput_InstanceId = string[];
+export type SettingsChannelSaveInput_SettingsChannelCredentialAction =
+  | 'keep'
+  | 'replace'
+  | 'delete';
 export type SettingsConnectionUsageLimitsOutput_UsageLimit =
   | {
       kind: 'window';
@@ -4067,6 +4087,24 @@ export type SettingsUsageOutput_OperationCleanup =
  * Breakdown selected for a bounded summary page.
  */
 export type SettingsUsageSummaryOutput_UsageGroup = 'byProvider' | 'byModel' | 'byTool';
+export type ChannelRuntimeChannelInboundSubmitOutput_ChannelFeedbackStage =
+  | 'accepted'
+  | 'typing'
+  | 'completed'
+  | 'failed';
+export type ChannelRuntimeChannelOutboxAckInput_ChannelOutboxAckOutcome =
+  | 'delivered'
+  | 'retryable_failure'
+  | 'terminal_failure';
+export type ChannelRuntimeChannelOutboxPullOutput_ChannelFeedbackStage =
+  | 'accepted'
+  | 'typing'
+  | 'completed'
+  | 'failed';
+/**
+ * Hierarchical, stable source keys. Display aliases never become data identities.
+ */
+export type ChannelRuntimeChannelWorkerAccountsOutput_InstanceId = string[];
 export type SettingsAuthenticationProviderOutput_UsageAuthentication =
   | 'provider'
   | 'access_key'
@@ -6729,6 +6767,115 @@ export interface ServiceMethods {
         after: SettingsCatalogModelsOutput_CatalogModelReference | null;
       };
     };
+    channelBumpGeneration: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        expectedRevision: number;
+      };
+      output:
+        | {
+            kind: 'applied';
+            revision: number;
+            generation: number;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'conflict';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'rejected';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelPair: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        expectedRevision: number;
+        conversationId: string;
+        senderId: string;
+        decision: SettingsChannelPairInput_SettingsChannelPairingDecision;
+      };
+      output:
+        | {
+            kind: 'applied';
+            revision: number;
+            generation: number;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'conflict';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'rejected';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelQuery: {
+      mode: 'query';
+      input: {
+        channelKind?: string | null;
+      };
+      output: {
+        channels: SettingsChannelQueryOutput_SettingsChannel[];
+        installations: SettingsChannelQueryOutput_SettingsChannelInstallation[];
+      };
+    };
+    channelRemove: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        expectedRevision: number;
+      };
+      output:
+        | {
+            kind: 'applied';
+            revision: number;
+            generation: number;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'conflict';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'rejected';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelSave: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        expectedRevision: number;
+        installationId: SettingsChannelSaveInput_InstanceId;
+        providerPackage: string;
+        channelKind: string;
+        enabled: boolean;
+        config: unknown;
+        credential: SettingsChannelSaveInput_SettingsChannelCredentialAction;
+        resetGeneration?: boolean;
+        resetPairings?: boolean;
+      };
+      output:
+        | {
+            kind: 'applied';
+            revision: number;
+            generation: number;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'conflict';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'rejected';
+            [k: string]: unknown | undefined;
+          };
+    };
     connection: {
       mode: 'query';
       input: {
@@ -7008,6 +7155,202 @@ export interface ServiceMethods {
       mode: 'query';
       input: {};
       output: SettingsWorkspaceLocationsOutput_SettingsWorkspaceLocations | null;
+    };
+  };
+  channelRuntime: {
+    channelCredentialRead: {
+      mode: 'query';
+      input: {
+        id: string;
+        generation: number;
+      };
+      output:
+        | {
+            kind: 'found';
+            secret?: string | null;
+            generation: number;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelCredentialWrite: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        generation: number;
+        clear?: boolean;
+      };
+      output:
+        | {
+            kind: 'applied';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelFeedbackAck: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        generation: number;
+        throughSequence: number;
+      };
+      output:
+        | {
+            kind: 'applied';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelInboundSubmit: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        generation: number;
+        conversationId: string;
+        senderId: string;
+        externalMessageId: string;
+        text: string;
+        replyTarget: unknown;
+      };
+      output:
+        | {
+            outcome: 'accepted';
+            sequence: number;
+            feedbackStage: ChannelRuntimeChannelInboundSubmitOutput_ChannelFeedbackStage;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            outcome: 'duplicate';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            outcome: 'pairing_required';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            outcome: 'denied';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            outcome: 'backpressure';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            outcome: 'revoked';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            outcome: 'stale_generation';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelOutboxAck: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        generation: number;
+        outboxId: number;
+        outcome: ChannelRuntimeChannelOutboxAckInput_ChannelOutboxAckOutcome;
+        error?: string | null;
+        nextReplyTarget?: {
+          [k: string]: unknown | undefined;
+        };
+      };
+      output:
+        | {
+            kind: 'updated';
+            status: string;
+            attempts: number;
+            nextAttemptAt?: number | null;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'not_found';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelOutboxPull: {
+      mode: 'query';
+      input: {
+        id: string;
+        generation: number;
+        limit?: number | null;
+      };
+      output:
+        | {
+            kind: 'ready';
+            items: ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem[];
+            feedback: ChannelRuntimeChannelOutboxPullOutput_ChannelFeedbackSnapshot[];
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelStatusReport: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        generation: number;
+        status: string;
+        detail?: string | null;
+      };
+      output:
+        | {
+            kind: 'applied';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelWorkerAccounts: {
+      mode: 'query';
+      input: {
+        channelKind?: string | null;
+      };
+      output: {
+        accounts: ChannelRuntimeChannelWorkerAccountsOutput_ChannelWorkerAccount[];
+      };
     };
   };
   settingsAuthentication: {
@@ -10094,6 +10437,33 @@ export interface SettingsCatalogModelsOutput_CatalogModelReference {
   provider: string;
   modelId: string;
 }
+export interface SettingsChannelQueryOutput_SettingsChannel {
+  id: string;
+  revision: number;
+  generation: number;
+  installationId: SettingsChannelQueryOutput_InstanceId;
+  providerPackage: string;
+  channelKind: string;
+  enabled: boolean;
+  config: unknown;
+  credentialConfigured: boolean;
+  status: string;
+  statusDetail?: string | null;
+  updatedAt: number;
+  pairings: SettingsChannelQueryOutput_SettingsChannelPairing[];
+}
+export interface SettingsChannelQueryOutput_SettingsChannelPairing {
+  conversationId: string;
+  senderId: string;
+  decision: SettingsChannelQueryOutput_SettingsChannelPairingDecision;
+  generation: number;
+  replyDelivered: boolean;
+  updatedAt: number;
+}
+export interface SettingsChannelQueryOutput_SettingsChannelInstallation {
+  id: SettingsChannelQueryOutput_InstanceId;
+  name: string;
+}
 export interface SettingsConnectionUsageLimitsOutput_UsageQuantity {
   used: number;
   limit: number;
@@ -10518,6 +10888,42 @@ export interface SettingsWorkspaceLocationsOutput_DeploymentRef {
 export interface SettingsWorkspaceLocationsOutput_DirectoryRootSpec {
   label: string;
   path: string;
+}
+export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
+  id: number;
+  accountId: string;
+  generation: number;
+  inboxSequence: number;
+  botOutboxSequence: number;
+  chunkIndex: number;
+  conversationId: string;
+  senderId: string;
+  replyTarget: unknown;
+  text: string;
+  attempts: number;
+  lastError?: string | null;
+  updatedAt: number;
+}
+export interface ChannelRuntimeChannelOutboxPullOutput_ChannelFeedbackSnapshot {
+  sequence: number;
+  conversationId: string;
+  senderId: string;
+  replyTarget: unknown;
+  stage: ChannelRuntimeChannelOutboxPullOutput_ChannelFeedbackStage;
+  updatedAt: number;
+}
+export interface ChannelRuntimeChannelWorkerAccountsOutput_ChannelWorkerAccount {
+  id: string;
+  revision: number;
+  generation: number;
+  installationId: ChannelRuntimeChannelWorkerAccountsOutput_InstanceId;
+  providerPackage: string;
+  channelKind: string;
+  config: unknown;
+  credentialConfigured: boolean;
+  status: string;
+  statusDetail?: string | null;
+  updatedAt: number;
 }
 /**
  * Durable recipient, not a registration lease. Re-loading the same package can

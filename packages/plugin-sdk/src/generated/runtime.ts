@@ -5355,7 +5355,7 @@ export type HostRequest =
       method: string;
       input: unknown;
       attachments?: {
-        [k: string]: string | undefined;
+        [k: string]: HostAttachment | undefined;
       };
     }
   | {
@@ -5369,7 +5369,7 @@ export type HostRequest =
         [k: string]: unknown | undefined;
       };
       attachments?: {
-        [k: string]: string | undefined;
+        [k: string]: HostAttachment | undefined;
       };
     }
   | {
@@ -5379,7 +5379,7 @@ export type HostRequest =
       method: string;
       input: unknown;
       attachments?: {
-        [k: string]: string | undefined;
+        [k: string]: HostAttachment | undefined;
       };
     }
   | {
@@ -5401,7 +5401,7 @@ export type HostRequest =
         [k: string]: unknown | undefined;
       };
       attachments?: {
-        [k: string]: string | undefined;
+        [k: string]: HostAttachment | undefined;
       };
     }
   | {
@@ -5497,6 +5497,7 @@ export type Data =
   | {
       kind: 'deleted';
     };
+export type HostAttachment = string | InlineTextAttachment;
 export type Identity2 =
   | {
       kind: 'native';
@@ -9675,6 +9676,9 @@ export interface Mutation {
   key: string;
   expectedRevision?: number | null;
   data: Data;
+}
+export interface InlineTextAttachment {
+  text: string;
 }
 export interface HostObservation {
   source: Identity2;

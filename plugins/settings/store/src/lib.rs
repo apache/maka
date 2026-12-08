@@ -22,6 +22,7 @@
 pub mod access;
 mod catalog;
 mod changes;
+pub mod channels;
 pub mod connection_summaries;
 pub mod connection_test;
 mod database;
@@ -108,6 +109,10 @@ impl ConfigurationStore {
 
     pub fn change_revision(&self) -> u64 {
         self.change_revision.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.owner.upgrade().map(|owner| owner.control_changes())
     }
 
     pub(crate) async fn transaction<T: Send + 'static>(

@@ -394,6 +394,9 @@ pub fn catalog() -> Value {
         .expect("Host logs contract");
     contracts["workspaceComputer"] =
         serde_json::to_value(maka_workspace_api::computer::contract()).expect("Computer contract");
+    contracts["channelRuntime"] =
+        serde_json::to_value(maka_settings_native::contract::channel_runtime_contract())
+            .expect("channel runtime contract");
     contracts["settingsSetup"] =
         serde_json::to_value(maka_settings_native::contract::setup_contract())
             .expect("setup contract");

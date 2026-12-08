@@ -21,7 +21,9 @@
 
 mod attachments;
 mod files;
-pub use attachments::{Attachments, ReadResource, ResourceEncoding, immutable_bytes};
+pub use attachments::{
+    Attachments, ReadResource, ResourceEncoding, immutable_bytes, immutable_utf8,
+};
 pub use files::OwnedTempDirectory;
 use maka_plugin_core::work::resources::Resources;
 

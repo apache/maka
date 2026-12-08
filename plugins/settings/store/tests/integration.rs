@@ -20,6 +20,7 @@
 mod access;
 mod catalog_changes;
 mod catalog_projection;
+mod channels;
 #[path = "connection_test/main.rs"]
 mod connection_test;
 mod credentials;

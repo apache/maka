@@ -159,6 +159,7 @@ const services = Object.fromEntries(
     'agent',
     'toolProvider',
     'settings',
+    'channelRuntime',
     'settingsAuthentication',
     'settingsSetup',
     'deploymentManager',

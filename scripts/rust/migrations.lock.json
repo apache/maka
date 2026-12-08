@@ -389,6 +389,10 @@
       "plugins/settings/store/migrations/0009_decisions_policy.sql": {
         "version": 9,
         "sha384": "11ae12452ed85a779902c9a0855fc0bcf1e0a9815237f4dd71f97fdc47b56959505e2ed445fbaf7f2f1237f71e23f0ff"
+      },
+      "plugins/settings/store/migrations/0010_channels.sql": {
+        "version": 10,
+        "sha384": "6269266b68e292c86505acaf3e5fb13a1757c7c27f5020bbfd26ca86dd0bf1315272bd0e363ea282bc2f0eb05e27e01c"
       }
     },
     "deployment": {
