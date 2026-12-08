@@ -32,8 +32,11 @@
 
 use std::{
     cell::RefCell,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     rc::{Rc, Weak},
 };
+
+use sha2::{Digest, Sha256};
 
 use nsh_core::{EventKind, EventPayload, PayloadValue, ROOT_ID, file_type::FileType};
 use nsh_engine::EngineControl;
@@ -94,25 +97,23 @@ thread_local! {
 /// What [`start`] decided.
 pub(crate) enum Start {
     /// This process runs the app.
-    Run,
+    Run(Option<OwnedHandle>),
     /// The URL went to the running instance: this process exits.
     Forwarded,
+    Failed,
 }
 
-/// Registers `schemes` and `file_types` for the app `id` named `name`,
-/// reads the launch's URLs and files and, when an instance of the app
-/// already runs, forwards them to it, or with `single_instance` the whole
-/// launch. On the UI thread, before the window opens. Does nothing without
-/// schemes, file types or `single_instance`.
+/// Prepares UI-thread link handling; a preclaimed window only needs its property.
 pub(crate) fn start(
     id: &str,
     name: &str,
     schemes: &[String],
     file_types: &[FileType],
-    single_instance: bool,
+    instance_key: Option<&[u8]>,
+    preclaimed: Option<&PreclaimedInstance>,
 ) -> Start {
-    if schemes.is_empty() && file_types.is_empty() && !single_instance {
-        return Start::Run;
+    if schemes.is_empty() && file_types.is_empty() && preclaimed.is_none() {
+        return Start::Run(None);
     }
     SCHEMES.with(|s| *s.borrow_mut() = schemes.to_vec());
     FILE_TYPES.with(|t| *t.borrow_mut() = file_types.to_vec());
@@ -131,24 +132,22 @@ pub(crate) fn start(
         .skip(1)
         .filter_map(|arg| launch_url(&arg, cwd.as_deref(), schemes, file_types))
         .collect();
-    let property = property(id);
+    if let Some(property) = preclaimed {
+        LAUNCH.with(|l| *l.borrow_mut() = urls);
+        PROPERTY.with(|p| *p.borrow_mut() = Some(property.0.clone()));
+        return Start::Run(None);
+    }
+    let identity = instance_identity(id, instance_key);
+    let property = property(&identity);
     PROPERTY.with(|p| *p.borrow_mut() = Some(property.clone()));
-    let mutex = HSTRING::from(format!("Local\\nsh-app-{}", sanitize(id)));
-    // SAFETY: default security, not owned, a valid name. The handle is
-    // kept for the process's life (the system closes it at exit), so the
-    // mutex marks the running instance.
-    let first = unsafe {
-        let handle = CreateMutexW(std::ptr::null(), BOOL(0), PCWSTR(mutex.as_ptr()));
-        handle.is_invalid() || GetLastError() != ERROR_ALREADY_EXISTS
-    };
-    if !first && single_instance {
-        let launch = nsh_core::single_instance::SecondInstance::current();
-        let data = launch.to_json().to_string().into_bytes();
-        if forward(&property, COPY_INSTANCE, &data) {
-            return Start::Forwarded;
+    let (handle, first) = match open_instance(&mutex_name(&identity), false) {
+        Ok(open) => open,
+        Err(error) => {
+            report_failure(&format!("cannot open desktop instance mutex: {error}"));
+            return Start::Failed;
         }
-        log::warn!("single instance: the running instance did not answer; opening another");
-    } else if !first && !urls.is_empty() {
+    };
+    if !first && !urls.is_empty() {
         let all = urls.iter().all(|url| {
             let data: Vec<u8> = url.encode_utf16().flat_map(u16::to_le_bytes).collect();
             forward(&property, COPY_LINK, &data)
@@ -159,7 +158,121 @@ pub(crate) fn start(
         log::warn!("links: the running instance did not answer; opening another");
     }
     LAUNCH.with(|l| *l.borrow_mut() = urls);
-    Start::Run
+    Start::Run(Some(handle))
+}
+
+/// Identifies the receiving window without transferring mutex ownership.
+#[derive(Clone, Debug)]
+pub struct PreclaimedInstance(HSTRING);
+
+/// A Win32 mutex must be released on the thread which acquired it.
+pub struct InstanceGuard {
+    handle: OwnedHandle,
+    property: PreclaimedInstance,
+    thread: std::marker::PhantomData<Rc<()>>,
+}
+
+impl InstanceGuard {
+    /// Window property to pass in [`crate::AppOptions::preclaimed_instance`].
+    pub fn property(&self) -> PreclaimedInstance {
+        self.property.clone()
+    }
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard is !Send and owns the mutex on this thread.
+        if let Err(error) = unsafe {
+            windows::Win32::System::Threading::ReleaseMutex(HANDLE(self.handle.as_raw_handle()))
+        } {
+            report_failure(&format!("cannot release desktop instance mutex: {error}"));
+        }
+    }
+}
+
+/// Outcome of claiming an application instance for this launch.
+pub enum Claim {
+    /// Keep the guard on this thread for the lifetime of the application.
+    Owned(InstanceGuard),
+    /// A running window acknowledged this launch.
+    Forwarded,
+    /// Ownership or delivery could not be established; do not start another window.
+    Failed,
+}
+
+fn report_failure(message: &str) {
+    log::error!("{message}");
+    crate::app::debug_output(message);
+}
+
+fn mutex_name(identity: &str) -> HSTRING {
+    HSTRING::from(format!("Local\\nsh-app-{}", sanitize(identity)))
+}
+
+/// Claims the named instance or forwards this launch to its owner before UI startup.
+pub fn claim_single_instance(id: &str, key: Option<&[u8]>) -> Claim {
+    let identity = instance_identity(id, key);
+    let property = property(&identity);
+    let mutex = mutex_name(&identity);
+    let (handle, first) = match open_instance(&mutex, true) {
+        Ok(owner) => owner,
+        Err(error) => {
+            report_failure(&format!(
+                "cannot establish desktop instance ownership: {error}"
+            ));
+            return Claim::Failed;
+        }
+    };
+    if !first {
+        let launch = nsh_core::single_instance::SecondInstance::current();
+        let data = launch.to_json().to_string().into_bytes();
+        if forward(&property, COPY_INSTANCE, &data) {
+            return Claim::Forwarded;
+        }
+        // Only a signalled/abandoned mutex allows takeover after failed IPC.
+        if !take_over(&handle) {
+            report_failure(
+                "desktop instance did not acknowledge activation; refusing a second window",
+            );
+            return Claim::Failed;
+        }
+    }
+    Claim::Owned(InstanceGuard {
+        handle,
+        property: PreclaimedInstance(property),
+        thread: Default::default(),
+    })
+}
+
+fn open_instance(name: &HSTRING, own: bool) -> std::io::Result<(OwnedHandle, bool)> {
+    // SAFETY: NUL-terminated name, default security, non-inheritable handle.
+    let handle = unsafe {
+        CreateMutexW(
+            std::ptr::null(),
+            BOOL(i32::from(own)),
+            PCWSTR(name.as_ptr()),
+        )
+    };
+    let status = unsafe { GetLastError() };
+    if handle.is_invalid() {
+        return Err(std::io::Error::from_raw_os_error(status.0 as i32));
+    }
+    Ok((
+        unsafe { OwnedHandle::from_raw_handle(handle.0) },
+        status != ERROR_ALREADY_EXISTS,
+    ))
+}
+
+fn take_over(handle: &OwnedHandle) -> bool {
+    use windows::Win32::{
+        Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0},
+        System::Threading::WaitForSingleObject,
+    };
+    // SAFETY: the mutex stays open through this nonblocking ownership attempt.
+    matches!(
+        unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) },
+        WAIT_OBJECT_0 | WAIT_ABANDONED
+    )
 }
 
 /// The URL `arg` hands the app: a URL of one of `schemes`, or the
@@ -208,8 +321,11 @@ pub(crate) fn attach(surface: &Rc<Surface>) {
     // itself at `WM_NCDESTROY`.
     unsafe {
         let window = GetAncestor(surface.hwnd(), GA_ROOT);
-        let _ = SetPropW(window, &property, Some(HANDLE(std::ptr::dangling_mut())));
-        let _ = SetWindowSubclass(window, Some(link_proc), SUBCLASS, 0);
+        if SetWindowSubclass(window, Some(link_proc), SUBCLASS, 0).as_bool()
+            && SetPropW(window, &property, Some(HANDLE(std::ptr::dangling_mut()))).is_err()
+        {
+            let _ = RemoveWindowSubclass(window, Some(link_proc), SUBCLASS);
+        }
     }
 }
 
@@ -337,11 +453,11 @@ fn forward(property: &HSTRING, kind: usize, data: &[u8]) -> bool {
             let mut result = 0usize;
             // SAFETY: plain calls; `copy` and `data` outlive the synchronous
             // send.
-            unsafe {
+            let sent = unsafe {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(window, Some(&mut pid as *mut u32));
                 let _ = AllowSetForegroundWindow(pid);
-                let _ = SendMessageTimeoutW(
+                SendMessageTimeoutW(
                     window,
                     WM_COPYDATA,
                     WPARAM(0),
@@ -349,9 +465,9 @@ fn forward(property: &HSTRING, kind: usize, data: &[u8]) -> bool {
                     SMTO_ABORTIFHUNG,
                     5000,
                     Some(&mut result as *mut usize),
-                );
-            }
-            return result == 1;
+                )
+            };
+            return sent.0 != 0 && result == 1;
         }
         if step + 1 < WAIT_STEPS {
             std::thread::sleep(std::time::Duration::from_millis(WAIT_STEP_MS));
@@ -388,6 +504,19 @@ fn find(property: &HSTRING) -> Option<HWND> {
 /// The window property naming the app `id`.
 fn property(id: &str) -> HSTRING {
     HSTRING::from(format!("nsh.app.{}", sanitize(id)))
+}
+
+/// Produces a bounded identity for Win32 object and window-property names.
+/// `Local` already scopes the object to the current interactive user session;
+/// the product id and normalized state-root key scope it to one deployment.
+fn instance_identity(id: &str, key: Option<&[u8]>) -> String {
+    let Some(key) = key else { return id.to_owned() };
+    use std::fmt::Write;
+    let mut identity = format!("{id}-");
+    for byte in Sha256::digest(key) {
+        write!(identity, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    identity
 }
 
 /// `id` with only characters safe in kernel object and property names.
@@ -559,12 +688,121 @@ mod tests {
         assert_eq!(launch_url("notes.txt", Some(&dir), &[], &types), None);
         assert_eq!(launch_url("missing.mp4", Some(&dir), &[], &types), None);
         assert_eq!(launch_url("clip.mp4", Some(&dir), &[], &[]), None);
-        let _ = std::fs::remove_dir_all(dir);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn names_are_sanitized() {
         assert_eq!(sanitize("com.example.app"), "com.example.app");
         assert_eq!(sanitize("a\\b c"), "a_b_c");
+    }
+
+    // Invoked in a fresh process by the test below. No schemes, registration,
+    // visible window, or shared application state.
+    #[test]
+    fn forwarded_process() {
+        let Ok(id) = std::env::var("NSH_TEST_FORWARD_TO") else {
+            return;
+        };
+        if matches!(claim_single_instance(&id, Some(b"A")), Claim::Forwarded) {
+            std::process::exit(42);
+        }
+        panic!("child did not receive the owner's acknowledgement");
+    }
+
+    #[test]
+    fn second_process_reaches_hidden_owner_while_other_root_runs() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+
+        let id = format!("nsh-test-link-{}", std::process::id());
+        let Claim::Owned(_other) = claim_single_instance(&id, Some(b"B")) else {
+            panic!("other root was not independent");
+        };
+        let Claim::Owned(owner) = claim_single_instance(&id, Some(b"A")) else {
+            panic!("could not claim owner");
+        };
+        let property = owner.property();
+        std::thread::spawn(move || {
+            assert!(matches!(
+                start(&id, "Test", &[], &[], None, Some(&property)),
+                Start::Run(None)
+            ));
+            let view = crate::AppView::new(None, Default::default()).unwrap();
+            attach(view.surface());
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "linking::tests::forwarded_process"])
+                .env("NSH_TEST_FORWARD_TO", id)
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let status = loop {
+                let mut msg = MSG::default();
+                // SAFETY: only the hidden test window's thread pumps its messages.
+                unsafe {
+                    while PeekMessageW(&mut msg, Some(view.hwnd()), 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    break child.wait().unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            unsafe { DestroyWindow(view.hwnd()).unwrap() };
+            assert_eq!(status.code(), Some(42));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn dropping_guard_releases_mutex_without_abandonment() {
+        let name = format!("nsh-test-owner-{}", std::process::id());
+        let (ready, started) = std::sync::mpsc::channel();
+        let (finish, done) = std::sync::mpsc::channel::<()>();
+        let other = name.clone();
+        let owner = std::thread::spawn(move || {
+            let Claim::Owned(_guard) = claim_single_instance(&other, None) else {
+                panic!("not first")
+            };
+            ready.send(()).unwrap();
+            let _ = done.recv();
+        });
+        started.recv().unwrap();
+        let (contender, first) = open_instance(&mutex_name(&name), false).unwrap();
+        assert!(!first);
+        assert!(!take_over(&contender));
+        drop(finish);
+        owner.join().unwrap();
+        use windows::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::Threading::{ReleaseMutex, WaitForSingleObject},
+        };
+        let handle = HANDLE(contender.as_raw_handle());
+        unsafe {
+            assert_eq!(WaitForSingleObject(handle, 0), WAIT_OBJECT_0);
+            ReleaseMutex(handle).unwrap();
+        }
+    }
+
+    #[test]
+    fn instance_identity_scopes_same_product_to_root() {
+        let a = instance_identity("org.apache.maka.desktop", Some(b"C:\\state\\release"));
+        let b = instance_identity("org.apache.maka.desktop", Some(b"C:\\state\\nightly"));
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            instance_identity("org.apache.maka.desktop", Some(b"C:\\state\\release"))
+        );
+        assert_ne!(
+            a,
+            instance_identity("org.apache.maka.desktop.dev", Some(b"C:\\state\\release"))
+        );
     }
 }

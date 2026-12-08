@@ -82,6 +82,7 @@ webview2-com = { workspace = true, optional = true }
 # GIF and WebP animations (WIC decodes the first frame of everything else).
 image = { workspace = true, features = ["gif", "webp"] }
 rustc-hash.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 url.workspace = true
 skrifa.workspace = true

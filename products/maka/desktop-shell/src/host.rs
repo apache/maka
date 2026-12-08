@@ -130,14 +130,6 @@ pub async fn runs(endpoint: &Path, epoch: Uuid) -> bool {
     }
 }
 
-#[cfg(windows)]
-pub struct Initial {
-    pub connection: Connection,
-    pub root: PathBuf,
-    pub endpoint: PathBuf,
-    pub epoch: uuid::Uuid,
-}
-
 /// Connects to the initial Host named by `target`, using the finite startup
 /// helper when the caller handed off only a Root and launcher.
 #[cfg(not(windows))]
@@ -145,28 +137,15 @@ pub async fn connect_initial(
     target: crate::Target,
     runtime: Handle,
 ) -> Result<(Connection, Root), String> {
-    let (connection, root, _, _) = connect_resolved(&target, runtime).await?;
+    let (host, root, endpoint, _) = connect_resolved(&target).await?;
+    let connection = Connection::admit(host, endpoint, &root, runtime).await?;
     let root = Root::new(target.root, root.root_id().to_owned(), target.launcher);
     Ok((connection, root))
 }
 
-/// Connects to the initial Host named by `target`, using the finite startup
-/// helper when the caller handed off only a Root and launcher.
-#[cfg(windows)]
-pub async fn connect_initial(target: crate::Target, runtime: Handle) -> Result<Initial, String> {
-    let (connection, root, endpoint, epoch) = connect_resolved(&target, runtime).await?;
-    Ok(Initial {
-        connection,
-        root: root.canonical_path().to_path_buf(),
-        endpoint,
-        epoch,
-    })
-}
-
-async fn connect_resolved(
+pub(crate) async fn connect_resolved(
     target: &crate::Target,
-    runtime: Handle,
-) -> Result<(Connection, RootLocation, PathBuf, uuid::Uuid), String> {
+) -> Result<(HostClient, RootLocation, PathBuf, uuid::Uuid), String> {
     let (host, endpoint, epoch) = match &target.host {
         crate::TargetHost::Connected { endpoint, epoch } => {
             let host = HostClient::connect(endpoint, Some(*epoch)).await?;
@@ -202,15 +181,7 @@ async fn connect_resolved(
             });
         }
     };
-    let connection = Connection::admit(
-        host,
-        #[cfg(not(windows))]
-        endpoint.clone(),
-        &root,
-        runtime,
-    )
-    .await?;
-    Ok((connection, root, endpoint, epoch))
+    Ok((host, root, endpoint, epoch))
 }
 
 /// The explicit desktop quit reaches the exact Host even after a desktop reconnect.

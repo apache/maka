@@ -101,6 +101,7 @@ pub use crate::{
     },
     compose::Placement,
     image::AssetBase,
+    linking::{Claim, InstanceGuard, PreclaimedInstance, claim_single_instance},
     native::{
         ComponentContext, ComponentFactory, Components, NativeComponent, Pointer, PointerKind,
         Wheel,
