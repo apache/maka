@@ -203,7 +203,7 @@ function formatIntervalText(everySeconds: number): string {
   return tr('Every {amount} {unit}', { amount, unit: unitLabel });
 }
 
-function formatScheduleCaption(
+export function formatScheduleCaption(
   schedule: AgentScheduleSummary | Schedule,
   timeZone: string,
   localTz: string,
