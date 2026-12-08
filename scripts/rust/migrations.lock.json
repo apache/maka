@@ -325,6 +325,10 @@
       "plugins/agent/state/migrations/0080_automation_script_codemode.sql": {
         "version": 80,
         "sha384": "b592871dd43ad6f6f9f5e921e953e3d9f0cc969f46773c0ce85aef8565bdedeeb0543b60edef8f6b758110615aeb78fa"
+      },
+      "plugins/agent/state/migrations/0083_session_groups.sql": {
+        "version": 83,
+        "sha384": "69e68440f22abb2ead5ce3c593bb3795bf434873f7ccfdba81535fab9c698e8e7976b56ff97ad145e01e1c41fef4f4ce"
       }
     },
     "checkpoint-repository": {

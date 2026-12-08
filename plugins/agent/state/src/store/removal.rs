@@ -187,6 +187,7 @@ const SESSION_RELEASES: &[Step] = &[
     ),
     Step::OwnerSession("DELETE FROM agent_catalog_sessions WHERE owner=?1 AND session=?2"),
     Step::OwnerSession("DELETE FROM agent_catalog_controls WHERE owner=?1 AND session=?2"),
+    Step::OwnerSession("DELETE FROM agent_session_group_members WHERE owner=?1 AND session=?2"),
     Step::OwnerSession(
         "DELETE FROM agent_namespaces WHERE owner=?1 AND session=?2
          AND NOT EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=agent_namespaces.id)

@@ -140,6 +140,8 @@ function Fixture() {
     waitingForRevision: () => false,
     projects: () => [project],
     error: () => '',
+    groupedSessions: () => [],
+    sessionGroups: () => [],
     projectError: () => '',
     setScope() {},
     setFilter() {},

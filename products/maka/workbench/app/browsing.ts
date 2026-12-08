@@ -20,6 +20,7 @@
 import { createText, errorText, errorMessage, isObservationCancelled, UiError } from './text';
 import { batch, cleanup, platform, signal } from 'nsh';
 import type { Host } from './host';
+import type { SessionGroup, SessionGroupsView } from './sessionGroups';
 import type {
   AgentSessionListScope,
   AgentSessionFilter,
@@ -37,14 +38,17 @@ import type {
 export type BrowserScope = AgentSessionListScope;
 export type BrowserSession = AgentSession;
 export type BrowserProject = AgentProject;
+export type BrowserSessionGroup = SessionGroup;
 export type BrowserWorkspace = AgentWorkspaceSelection;
 
 export type Browsing = {
   scope(): BrowserScope;
   filter(): AgentSessionFilter;
   sessions(): BrowserSession[];
+  groupedSessions(): BrowserSession[];
   needsYouCount(): number;
   projects(): BrowserProject[];
+  sessionGroups(): BrowserSessionGroup[];
   hasMore(): boolean;
   loading(): boolean;
   waitingForRevision(): boolean;
@@ -61,6 +65,10 @@ type ProjectCursor = AgentProjectCursor;
 type ProjectsPage = AgentProjectsPage;
 type Subscription = {
   next(): Promise<SessionPage | null>;
+  close(): Promise<void>;
+};
+type GroupSubscription = {
+  next(): Promise<SessionGroupsView | null>;
   close(): Promise<void>;
 };
 type CatalogRead = {
@@ -83,8 +91,10 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
   const scope = signal<BrowserScope>({ kind: 'all' });
   const filter = signal<AgentSessionFilter>('all');
   const sessions = signal<BrowserSession[]>([]);
+  const groupedSessions = signal<BrowserSession[]>([]);
   const needsYouCount = signal(0);
   const projects = signal<BrowserProject[]>([]);
+  const sessionGroups = signal<BrowserSessionGroup[]>([]);
   const hasMore = signal(false);
   const loading = signal(true);
   const waitingForRevision = signal(false);
@@ -95,6 +105,9 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
   let page: SessionPage | null = null;
   let continuation: SessionPage | null = null;
   let projectRead: object | null = null;
+  let groupWatchToken: object | null = null;
+  let groupStream: GroupSubscription | null = null;
+  let groupedRead: object | null = null;
   const checkedMissingProjects = new Set<string>();
   let pendingProjectSync = false;
   const owns = (read: CatalogRead) => alive && current === read;
@@ -147,12 +160,119 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     read.stream = null;
     if (stream) void stream.close().catch(() => {});
   };
+  const closeGroupWatch = () => {
+    groupWatchToken = null;
+    const stream = groupStream;
+    groupStream = null;
+    if (stream) void stream.close().catch(() => {});
+  };
   cleanup(() => {
     alive = false;
     close(current);
     current = null;
     projectRead = null;
+    groupedRead = null;
+    closeGroupWatch();
   });
+
+  const loadGroupedSessions = async () => {
+    if (!alive || kind !== 'agent') return;
+    if (sessionGroups().length === 0) {
+      groupedRead = null;
+      groupedSessions.set([]);
+      return;
+    }
+    const reading = {};
+    groupedRead = reading;
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const items: BrowserSession[] = [];
+        let cursor: { revision: string; after: string } | null = null;
+        let changed = false;
+        for (;;) {
+          const next: SessionPage = await host.query('agent', 'list', {
+            kind: 'agent',
+            filter: 'all',
+            rootsOnly: true,
+            scope: { kind: 'grouped' },
+            position: cursor
+              ? { kind: 'after', revision: cursor.revision, cursor: cursor.after }
+              : { kind: 'start' },
+          });
+          if (!alive || groupedRead !== reading) return;
+          if (cursor && next.revision !== cursor.revision) {
+            changed = true;
+            break;
+          }
+          items.push(...next.sessions);
+          if (!next.after || (cursor && next.after === cursor.after)) {
+            groupedSessions.set(uniqueSessions(items));
+            return;
+          }
+          cursor = { revision: next.revision, after: next.after };
+        }
+        if (!changed) break;
+      }
+    } catch (reason) {
+      if (errorMessage(reason) === 'agent_catalog_changed' && alive && groupedRead === reading) {
+        void loadGroupedSessions();
+      }
+    } finally {
+      if (groupedRead === reading) groupedRead = null;
+    }
+  };
+
+  const watchSessionGroups = () => {
+    if (!alive || kind !== 'agent') return;
+    closeGroupWatch();
+    const token = {};
+    groupWatchToken = token;
+    void (async () => {
+      for (let reconnects = 0; alive && groupWatchToken === token; ) {
+        let opened: GroupSubscription | null = null;
+        try {
+          opened = await host.subscribe('agent', 'watchSessionGroups', {});
+          if (!alive || groupWatchToken !== token) {
+            await opened.close();
+            return;
+          }
+          groupStream = opened;
+          let lastRevision: string | null = null;
+          for (;;) {
+            const next = await opened.next();
+            if (!alive || groupWatchToken !== token) return;
+            if (next === null) {
+              if (reconnects < 5) {
+                reconnects += 1;
+                if (reconnects > 1)
+                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                break;
+              }
+              return;
+            }
+            reconnects = 0;
+            if (lastRevision === next.revision) continue;
+            lastRevision = next.revision;
+            sessionGroups.set(next.groups);
+            void loadGroupedSessions();
+          }
+        } catch (reason) {
+          if (!alive || groupWatchToken !== token) return;
+          if (isObservationCancelled(reason) && reconnects < 5) {
+            reconnects += 1;
+            continue;
+          }
+          console.error('Session group subscription failed:', reason);
+          return;
+        } finally {
+          if (opened) {
+            if (groupStream === opened) groupStream = null;
+            void opened.close().catch(() => {});
+          }
+        }
+      }
+    })();
+  };
 
   const restart = (clear: boolean): Promise<void> => {
     const extent = clear ? null : (current?.extent ?? null);
@@ -267,6 +387,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
               error.set('');
             });
             syncMissingProjects(snapshot);
+            if (sessionGroups().length > 0) void loadGroupedSessions();
             read.ready();
           }
         } catch (reason) {
@@ -410,6 +531,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
 
   const refresh = async () => {
     if (!alive) return;
+    watchSessionGroups();
     await Promise.all([restart(false), loadProjects(true)]);
   };
   const setScope = (next: BrowserScope) => {
@@ -443,8 +565,10 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     scope,
     filter,
     sessions,
+    groupedSessions,
     needsYouCount,
     projects,
+    sessionGroups,
     hasMore,
     loading,
     waitingForRevision,

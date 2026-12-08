@@ -52,6 +52,9 @@ export function SessionMenuItems(props: {
   besideAvailable?: boolean;
   onMarkRead?: (() => void) | undefined;
   markReadDisabled?: boolean;
+  onMoveToGroup?: (() => void) | undefined;
+  onRemoveFromGroup?: (() => void) | undefined;
+  groupActionDisabled?: boolean;
   select(action: SessionMenuAction): void;
 }) {
   const session = props.session;
@@ -135,6 +138,38 @@ export function SessionMenuItems(props: {
         icon="pin"
         disabled={session.archived}
       />
+      <If when={Boolean(props.onMoveToGroup) && !session.archived}>
+        <MenuItem
+          accessibilityLabel={tr('Move to group')}
+          disabled={Boolean(props.groupActionDisabled)}
+          onSelect={() => props.onMoveToGroup?.()}
+          style={{ ...menuRowStyle(), minWidth: 220 }}
+          hoverStyle={menuRowHoverStyle()}
+          focusStyle={menuRowHoverStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="folder" color={C.secondary} />
+          <Text accessibilityElementsHidden style={{ ...captionTextStyle, color: C.text }}>
+            {tr('Move to group…')}
+          </Text>
+        </MenuItem>
+      </If>
+      <If when={Boolean(props.onRemoveFromGroup) && !session.archived}>
+        <MenuItem
+          accessibilityLabel={tr('Remove from group')}
+          disabled={Boolean(props.groupActionDisabled)}
+          onSelect={() => props.onRemoveFromGroup?.()}
+          style={{ ...menuRowStyle(), minWidth: 220 }}
+          hoverStyle={menuRowHoverStyle()}
+          focusStyle={menuRowHoverStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="close" color={C.secondary} />
+          <Text accessibilityElementsHidden style={{ ...captionTextStyle, color: C.text }}>
+            {tr('Remove from group')}
+          </Text>
+        </MenuItem>
+      </If>
       <Item
         action="rename"
         label={tr('Rename conversation')}

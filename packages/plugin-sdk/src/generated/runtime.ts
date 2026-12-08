@@ -2473,6 +2473,9 @@ export type AgentSessionListScope =
   | {
       kind: 'side_questions';
       sessionId: string;
+    }
+  | {
+      kind: 'grouped';
     };
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
@@ -8161,6 +8164,7 @@ export interface AgentSession {
   updatedAt: number;
   archived: boolean;
   pinned: boolean;
+  groupId?: string | null;
   hasUnread: boolean;
   /**
    * Whether at least one direct unarchived child conversation is currently working.

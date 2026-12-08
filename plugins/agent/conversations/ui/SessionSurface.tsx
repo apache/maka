@@ -1875,7 +1875,10 @@ export function createConversationUi(
     const loaded = browsing.sessions();
     const merged =
       browsing.filter() === 'all' && browsing.scope().kind === 'all'
-        ? mergeUnreadSessions(loaded, rootUnreadSessions())
+        ? mergeUnreadSessions(
+            mergeUnreadSessions(loaded, browsing.groupedSessions()),
+            rootUnreadSessions(),
+          )
         : loaded;
     return workspaceSessions(
       merged,
@@ -2630,12 +2633,13 @@ export function createConversationUi(
     const current = overlay();
     if (switching() || busy() || (current && current.kind !== 'sessions')) return;
     const visible = visibleWorkspaceSessions();
-    const byTime =
-      platform.idiom !== 'terminal' &&
-      browsing.filter() === 'all' &&
-      sidebarPreferences.sortMode() === 'time';
+    const mode =
+      platform.idiom !== 'terminal' && browsing.filter() === 'all'
+        ? sidebarPreferences.sortMode()
+        : 'project';
     const groups = desktopSidebarGroups(visible, browsing.projects(), bubbledChildren(), {
-      byTime,
+      mode,
+      customGroups: browsing.sessionGroups(),
       withEmpty: false,
       attachBubbles: platform.idiom !== 'terminal' && browsing.filter() === 'all',
     });

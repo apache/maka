@@ -90,7 +90,7 @@ test('withinLimit keeps unread sessions past the project fold visible along with
     },
   ];
   const [group] = desktopSidebarGroups(sessions, projects, bubbles, {
-    byTime: false,
+    mode: 'project',
     withEmpty: false,
     attachBubbles: true,
   });
@@ -107,7 +107,7 @@ test('withinLimit leaves zero hidden rows when all overflow rows are unread', ()
     makeSession(`s-${index + 1}`, { hasUnread: index >= 6 }),
   );
   const [group] = desktopSidebarGroups(sessions, projects, [], {
-    byTime: false,
+    mode: 'project',
     withEmpty: false,
     attachBubbles: false,
   });
@@ -128,7 +128,7 @@ test('browserOrder steps through unread rows above the fold but still skips coll
     makeSession('b-1', { workspace: { projectId: 'proj-2', path: '/work/proj-2' } }),
   ];
   const groups = desktopSidebarGroups(sessions, projects, [], {
-    byTime: false,
+    mode: 'project',
     withEmpty: false,
     attachBubbles: false,
   });
@@ -176,7 +176,7 @@ test('withinLimit surfaces an older parent when its nested waiting child is unre
     },
   ];
   const [group] = desktopSidebarGroups(sessions, projects, bubbles, {
-    byTime: false,
+    mode: 'project',
     withEmpty: false,
     attachBubbles: true,
   });
@@ -228,7 +228,7 @@ test('projectUnreadSessions includes pinned unread sessions owned by the project
     workspace: { projectId: 'proj-2', path: '/work/proj-2' },
   });
   const groups = desktopSidebarGroups(sessions, projects, [crossProjectChild], {
-    byTime: false,
+    mode: 'project',
     withEmpty: false,
     attachBubbles: true,
   });

@@ -65,6 +65,8 @@ pub use imports::*;
 pub use recall::*;
 mod projects;
 pub use projects::*;
+mod session_groups;
+pub use session_groups::*;
 mod execution;
 pub use execution::*;
 mod compaction;
@@ -292,6 +294,8 @@ pub enum SessionListScope {
         #[schemars(length(min = 1))]
         session_id: String,
     },
+    /// Active conversations assigned to any custom session group.
+    Grouped,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -952,6 +956,8 @@ pub struct Session {
     pub updated_at: u64,
     pub archived: bool,
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     pub has_unread: bool,
     /// Whether at least one direct unarchived child conversation is currently working.
     #[serde(default)]
@@ -2561,6 +2567,18 @@ pub fn contract() -> Contract {
                 (
                     "project".into(),
                     method::<ProjectChange, ProjectResult>(MethodMode::Mutation),
+                ),
+                (
+                    "sessionGroups".into(),
+                    method::<SessionGroupsRead, SessionGroupsView>(MethodMode::Query),
+                ),
+                (
+                    "watchSessionGroups".into(),
+                    method::<SessionGroupsRead, SessionGroupsView>(MethodMode::Subscription),
+                ),
+                (
+                    "changeSessionGroup".into(),
+                    method::<SessionGroupChange, SessionGroupResult>(MethodMode::Mutation),
                 ),
                 ("mcpConfigurations".into(), method::<McpConfigurations, McpConfigurationList>(MethodMode::Query)),
                 ("manageMcpServer".into(), method::<McpConfigurationChange, McpConfigurationResult>(MethodMode::Mutation)),

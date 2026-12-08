@@ -90,7 +90,8 @@ const CANDIDATE_FILTERS: &str = "AND (?4 IS NULL OR s.id=?4)
  AND (?14 IN(0,1)
   OR (?14=2 AND COALESCE(json_extract(k.lineage,'$.origin.side'),json_extract(k.lineage,'$.branch.side'))=1
    AND COALESCE(json_extract(k.lineage,'$.origin.parent_session_id'),json_extract(k.lineage,'$.branch.parent_session_id'))=?15))
- AND (?16=0 OR COALESCE(json_extract(s.configuration,'$.incognito'),0)=0)";
+ AND (?16=0 OR COALESCE(json_extract(s.configuration,'$.incognito'),0)=0)
+ AND (?17=0 OR EXISTS(SELECT 1 FROM agent_session_group_members gm WHERE gm.owner=?1 AND gm.session=s.id))";
 // Admit roots, explicitly pinned children, and children whose parent is gone or
 // archived so surviving conversations never disappear when a parent is deleted or archived.
 fn roots_only_sql(config_expr: &str, unpinned_expr: &str) -> String {
@@ -119,7 +120,7 @@ const ACTIVE_PARENTS_CTE: &str = ", active_parents AS MATERIALIZED (
    AND NOT EXISTS(SELECT 1 FROM agent_interaction_pending p JOIN agent_interaction_requests q ON q.request=p.request WHERE p.session=cs.id AND q.run=w.run)
 )";
 const COLUMNS: &str = "id,revision,created_at,updated_at,archived,configuration,binding_id,workspace_json,permission_epoch,metadata_epoch,control_revision,read_message,lineage,has_unread,tail,message_at,preview,pending_since,run,terminal,stopped,run_blocked,run_unknown,run_cleanup,late_sequence,working,blocked,unknown_effects,cleanup_pending,late_evidence,index_gap,latest_schema,control_schema,source_run,source_unread,is_room,EXISTS(SELECT 1 FROM active_parents ap WHERE ap.parent_id=selected.id) AS has_active_children";
-const SELECTION_PARAMS: usize = 16;
+const SELECTION_PARAMS: usize = 17;
 const RECORD_BUCKETS: [usize; 4] = [8, 32, 128, 256];
 
 static BASE_SQL: LazyLock<String> =
@@ -128,7 +129,7 @@ static RECORD_BASE_SQL: LazyLock<String> =
     LazyLock::new(|| format!("{}{ACTIVE_PARENTS_CTE}", *BASE_SQL));
 static KEY_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "{} SELECT unpinned,recency,id FROM selected WHERE {} AND id=?17",
+        "{} SELECT unpinned,recency,id FROM selected WHERE {} AND id=?18",
         *BASE_SQL, *FILTER_SQL
     )
 });
@@ -159,7 +160,7 @@ LEFT JOIN agent_rooms room ON room.owner=?1 AND room.session=s.id
 WHERE NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
   AND (source_summary.snapshot IS NULL
        OR (typeof(json_extract(source_summary.summary_json,'$.version'))='integer'
-           AND json_extract(source_summary.summary_json,'$.version')!=?17))
+           AND json_extract(source_summary.summary_json,'$.version')!=?18))
   {CANDIDATE_FILTERS}
   AND {}
   AND (?12=0 OR EXISTS(
@@ -181,7 +182,7 @@ static PENDING_COUNT_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 static SINGLE_RECORD_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "{} SELECT {COLUMNS} FROM selected WHERE {} AND id=?17",
+        "{} SELECT {COLUMNS} FROM selected WHERE {} AND id=?18",
         *RECORD_BASE_SQL, *FILTER_SQL
     )
 });
@@ -295,6 +296,7 @@ impl Selection {
                     SideQuestions::Any | SideQuestions::Hidden => SqlValue::Null,
                 },
                 i64::from(filter.exclude_incognito).into(),
+                i64::from(filter.grouped_only).into(),
             ],
         })
     }
@@ -367,7 +369,7 @@ impl Selection {
                 key.recency.into(),
                 key.id.clone().into(),
             ]);
-            format!("AND (unpinned,recency,id){operator}(?17,?18,?19)")
+            format!("AND (unpinned,recency,id){operator}(?18,?19,?20)")
         } else {
             String::new()
         };
@@ -451,6 +453,7 @@ impl Selection {
             return Err(IndexedReadError::NeedsRebuild(stale));
         }
         populate_ancestors(c, &mut records)?;
+        populate_group_ids(c, &self.catalog, &mut records)?;
         Ok(records)
     }
     fn pending_count(&self, c: &Connection) -> Result<u64, StoreError> {
@@ -459,6 +462,32 @@ impl Selection {
             .query_row(params_from_iter(self.values.iter()), |r| r.get(0))?;
         unsigned_integer(count)
     }
+}
+
+fn populate_group_ids(
+    c: &Connection,
+    catalog: &SessionCatalog,
+    records: &mut [Record],
+) -> Result<(), StoreError> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let owner = catalog.owner_key()?;
+    let has_any: bool = c
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_session_group_members WHERE owner=?1)")?
+        .query_row([&owner], |r| r.get(0))?;
+    if !has_any {
+        return Ok(());
+    }
+    let mut stmt = c.prepare_cached(
+        "SELECT group_id FROM agent_session_group_members WHERE owner=?1 AND session=?2",
+    )?;
+    for record in records {
+        record.group_id = stmt
+            .query_row(rusqlite::params![&owner, &record.metadata.id], |r| r.get(0))
+            .optional()?;
+    }
+    Ok(())
 }
 
 // Resolve ordered live ancestors and immediate parent title for non-root rows only.
@@ -699,6 +728,7 @@ impl Raw {
             has_active_children: self.has_active_children,
             ancestor_ids: Vec::new(),
             parent_title: None,
+            group_id: None,
             metadata: SessionRecord {
                 id: self.id,
                 revision,
@@ -832,6 +862,7 @@ pub(crate) fn records_in_snapshot(
             room: None,
             side: SideQuestions::Any,
             exclude_incognito: false,
+            grouped_only: false,
         },
         limit: 128,
     };

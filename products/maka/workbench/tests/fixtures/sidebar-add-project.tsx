@@ -105,6 +105,8 @@ function Fixture() {
     loading: () => false,
     waitingForRevision: () => false,
     error: () => '',
+    groupedSessions: () => [],
+    sessionGroups: () => [],
     projectError: () => '',
     setScope: (next) => scope.set(next),
     setFilter: (next) => filter.set(next),

@@ -418,6 +418,8 @@ function WorkspacePages(props: { busy: boolean }) {
           }))
         : [],
     error: () => '',
+    groupedSessions: () => [],
+    sessionGroups: () => [],
     projectError: () => '',
     setScope() {},
     setFilter() {},
