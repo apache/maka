@@ -456,3 +456,42 @@ test('planLegacyDisabledMigration and migrateLegacyDisabledPlugins migrate once 
   assert.equal((await migrateLegacyDisabledPlugins(damaged, deployment)).migrated, true);
   assert.equal(damaged.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
 });
+
+test('planLegacyDisabledMigration expands raw whole-group quick-library-ui to quick-notes-ui without expanding partial sub-keys', () => {
+  const instances = [
+    makeManaged({
+      instance: ['id-lib'],
+      path: ['quick-library-ui'],
+      packageId: 'maka.quick-library',
+      contributions: {
+        links: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+        snippets: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+      },
+    }),
+    makeManaged({
+      instance: ['id-notes'],
+      path: ['quick-notes-ui'],
+      packageId: 'maka.quick-notes',
+      contributions: {
+        tool: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+      },
+    }),
+  ];
+
+  // Whole-group disable written before quick-notes-ui split out disables both quick-library-ui and quick-notes-ui.
+  assert.deepEqual(planLegacyDisabledMigration([JSON.stringify(['quick-library-ui'])], instances), {
+    targetsToDisable: [['id-lib'], ['id-notes']],
+  });
+
+  // Disabling only links + snippets leaves quick-notes-ui enabled.
+  assert.deepEqual(
+    planLegacyDisabledMigration(
+      [
+        JSON.stringify(['quick-library-ui', 'links']),
+        JSON.stringify(['quick-library-ui', 'snippets']),
+      ],
+      instances,
+    ),
+    { targetsToDisable: [['id-lib']] },
+  );
+});

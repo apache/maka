@@ -341,19 +341,32 @@ function App(
     pending?.resolve(false);
   };
   cleanup(cancelStageOpen);
+  const stageTargetState = (
+    targetRuntime: UiRuntime<JSX.Element>,
+  ): 'loading' | 'ready' | 'unavailable' => {
+    if (settingsOpened() || workspaceMode() !== 'conversations' || viewRuntime() !== targetRuntime)
+      return 'loading';
+    if (
+      targetRuntime.viewState?.(configuration.preview, conversationPreviewView) === 'unavailable'
+    ) {
+      return 'unavailable';
+    }
+    const currentPreview = preview();
+    if (!currentPreview) return 'loading';
+    const wsState = currentPreview.workspaceState?.();
+    if (wsState) return wsState;
+    return targetRuntime.ready() && targetRuntime.hasStageHandler() ? 'ready' : 'loading';
+  };
   effect(() => {
     const pending = pendingStageUri();
     if (!pending) return;
-    if (
-      settingsOpened() ||
-      workspaceMode() !== 'conversations' ||
-      viewRuntime() !== pending.targetRuntime ||
-      !pending.targetRuntime.ready() ||
-      !pending.targetRuntime.hasStageHandler() ||
-      preview() === null
-    )
-      return;
+    const state = stageTargetState(pending.targetRuntime);
+    if (state === 'loading') return;
     pendingStageUri.set(null);
+    if (state === 'unavailable') {
+      pending.resolve(false);
+      return;
+    }
     let opened = false;
     try {
       opened = pending.targetRuntime.openStageUri(pending.uri);
@@ -1132,24 +1145,25 @@ function App(
       const switched = await switchWorkspace('conversations', { preserveStageOpen: true });
       if (!switched || !stillCurrent()) return false;
     }
-    if (preview()?.leaveAutomations) {
-      const left = await preview()!.leaveAutomations!();
-      if (!left || !stillCurrent()) return false;
+    const targetRuntime = options?.scope === 'local' ? runtime : viewRuntime();
+    if (!targetRuntime || !stillCurrent()) return false;
+    if (
+      targetRuntime.viewState?.(configuration.preview, conversationPreviewView) === 'unavailable' ||
+      preview()?.workspaceState?.() === 'unavailable'
+    ) {
+      return false;
     }
     if (settingsOpened()) {
       navigationGeneration++;
       settingsOpened.set(false);
     }
-    const targetRuntime = options?.scope === 'local' ? runtime : viewRuntime();
-    if (!targetRuntime || !stillCurrent()) return false;
-    if (
-      !settingsOpened() &&
-      workspaceMode() === 'conversations' &&
-      viewRuntime() === targetRuntime &&
-      targetRuntime.ready() &&
-      targetRuntime.hasStageHandler() &&
-      preview() !== null
-    ) {
+    if (preview()?.leaveAutomations) {
+      const left = await preview()!.leaveAutomations!(() => mainWindow?.focus());
+      if (!left || !stillCurrent()) return false;
+    }
+    const state = stageTargetState(targetRuntime);
+    if (state === 'unavailable') return false;
+    if (state === 'ready') {
       let opened = false;
       try {
         opened = targetRuntime.openStageUri(trimmed);

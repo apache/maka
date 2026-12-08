@@ -211,9 +211,14 @@ export function planLegacyDisabledMigration(
   rawKeys: readonly string[],
   instances: readonly ManagedInstance[],
 ): { targetsToDisable: InstanceId[] } {
+  const hadLegacyWholeLibrary = rawKeys.includes(LEGACY_LIBRARY_INSTANCE_KEY);
   const { value: normalized } = migrateDisabledPlugins(rawKeys);
+  const effective =
+    hadLegacyWholeLibrary && !normalized.includes(CURRENT_QUICK_NOTES_PLUGIN_KEY)
+      ? [...normalized, CURRENT_QUICK_NOTES_PLUGIN_KEY]
+      : normalized;
   const paths: string[][] = [];
-  for (const entry of normalized) {
+  for (const entry of effective) {
     try {
       const parsed: unknown = JSON.parse(entry);
       if (

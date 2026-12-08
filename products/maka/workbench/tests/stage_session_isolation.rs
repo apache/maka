@@ -175,17 +175,29 @@ fn root_scoped_stage_opens_without_session_while_workspace_stage_remains_blocked
     )
     .unwrap();
 
-    // Going Back in history stays in root scope and keeps both root tabs instead of switching to session-a.
+    // Opening another card from inside the root pane stays in root scope and preserves existing root tabs.
+    app.press("role:button[Open Third Root Stage]").unwrap();
+    app.wait_for(
+        "text:state:opened=true:shown=true:full=false:tabs=3:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+    )
+    .unwrap();
+
+    // Going Back in history stays in root scope and keeps all root tabs instead of switching to session-a.
     app.press("role:button[Go Back]").unwrap();
     app.wait_for(
-        "text:state:opened=back:shown=true:full=false:tabs=2:owner=none:ctxA=null:ctxB=null:ctxAny=secret-from-a",
+        "text:state:opened=back:shown=true:full=false:tabs=3:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+    )
+    .unwrap();
+    app.press("role:button[Go Back]").unwrap();
+    app.wait_for(
+        "text:state:opened=back:shown=true:full=false:tabs=3:owner=none:ctxA=null:ctxB=null:ctxAny=secret-from-a",
     )
     .unwrap();
 
     // Toggling Stage from session-a hides the shown root Stage cleanly instead of wiping its tabs.
     app.press("role:button[Toggle Session A Stage]").unwrap();
     app.wait_for(
-        "text:state:opened=toggled:shown=false:full=false:tabs=2:owner=none:ctxA=null:ctxB=null:ctxAny=null",
+        "text:state:opened=toggled:shown=false:full=false:tabs=3:owner=none:ctxA=null:ctxB=null:ctxAny=null",
     )
     .unwrap();
 }

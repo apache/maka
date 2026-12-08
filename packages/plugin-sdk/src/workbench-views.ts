@@ -285,7 +285,8 @@ export interface ConversationPreviewHandle {
   shown(): boolean;
   fullscreen?(): boolean;
   setFullscreen?(value: boolean): void;
-  leaveAutomations?(): Promise<boolean>;
+  leaveAutomations?(beforeConfirm?: () => void): Promise<boolean>;
+  workspaceState?(): 'loading' | 'ready' | 'unavailable';
   modalSuppressed(): boolean;
   close(): void;
   focused(): boolean;

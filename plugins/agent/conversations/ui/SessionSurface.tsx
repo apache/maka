@@ -3433,11 +3433,23 @@ export function createConversationUi(
     shown: () => !automationsOpen() && resources.shown(),
     fullscreen: resources.fullscreen,
     setFullscreen: resources.setFullscreen,
-    async leaveAutomations() {
+    async leaveAutomations(beforeConfirm?: () => void) {
       if (!automationsOpen()) return true;
+      beforeConfirm?.();
       if (!(await confirmAutomationsLeave())) return false;
       closeAutomations();
       return true;
+    },
+    workspaceState(): 'loading' | 'ready' | 'unavailable' {
+      const view = runtime.viewState?.(
+        context.configuration.workspace as UiTarget,
+        workspaceViewContract,
+      );
+      if (view === 'unavailable') return 'unavailable';
+      if (workspace() !== null) {
+        return runtime.hasStageHandler() ? 'ready' : 'unavailable';
+      }
+      return 'loading';
     },
     close: () => workspace()?.close(),
     focused: resources.focused,

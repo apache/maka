@@ -669,6 +669,10 @@ export interface UiRuntime<Element = unknown> {
   settingsSearch?(page: UiContributionRef): readonly SettingsSearchItem[];
   renderer(presentation: string | null | undefined): UiContributionRef | undefined;
   view<Input>(target: UiTarget, contract: UiViewContract<Input>): UiContributionRef;
+  viewState?<Input>(
+    target: UiTarget,
+    contract: UiViewContract<Input>,
+  ): 'loading' | 'active' | 'unavailable';
   renderView<Input>(
     target: UiTarget,
     contract: UiViewContract<Input>,

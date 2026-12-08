@@ -115,21 +115,21 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
     }
   };
 
-  const runContentSearch = (term: string) => {
+  const runContentSearch = async (term: string): Promise<void> => {
     const seq = ++searchSeq;
     if (!term) {
       contentHits.set({ query: '', hits: [] });
       return;
     }
-    void host
-      .query('notes', 'search', { query: term, limit: 12 })
-      .then((res) => {
-        if (!alive || seq !== searchSeq) return;
-        contentHits.set({ query: term, hits: res?.notes ?? [] });
-      })
-      .catch(() => {
-        if (alive && seq === searchSeq) contentHits.set({ query: term, hits: [] });
-      });
+    try {
+      const res = (await host.query('notes', 'search', { query: term, limit: 12 })) as {
+        notes?: NoteSearchHit[];
+      } | null;
+      if (!alive || seq !== searchSeq) return;
+      contentHits.set({ query: term, hits: res?.notes ?? [] });
+    } catch {
+      if (alive && seq === searchSeq) contentHits.set({ query: term, hits: [] });
+    }
   };
 
   const dropIdsFromHits = (ids: readonly string[]) => {
@@ -261,6 +261,32 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
     void sub?.close().catch(() => undefined);
   });
 
+  let watchRefreshRunning = false;
+  let watchRefreshDirty = false;
+  const scheduleWatchRefresh = () => {
+    if (!alive || !untracked(input.visible)) return;
+    if (watchRefreshRunning) {
+      watchRefreshDirty = true;
+      return;
+    }
+    watchRefreshRunning = true;
+    void (async () => {
+      try {
+        do {
+          watchRefreshDirty = false;
+          if (!alive || !untracked(input.visible)) break;
+          const activeTerm = untracked(currentSearchTerm);
+          await Promise.all([
+            refreshList(),
+            activeTerm && searchTimer === null ? runContentSearch(activeTerm) : Promise.resolve(),
+          ]);
+        } while (watchRefreshDirty && alive && untracked(input.visible));
+      } finally {
+        watchRefreshRunning = false;
+      }
+    })();
+  };
+
   void (async () => {
     try {
       const sub = await host.subscribe('notes', 'watch', {});
@@ -288,9 +314,7 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
         // Only scan summaries or re-run search while the launcher is visible;
         // hidden launchers refresh on the next open.
         if (untracked(input.visible)) {
-          void refreshList();
-          const activeTerm = untracked(currentSearchTerm);
-          if (activeTerm) runContentSearch(activeTerm);
+          scheduleWatchRefresh();
         }
       }
     } catch {
@@ -318,7 +342,7 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
     }
     searchTimer = setTimeout(() => {
       searchTimer = null;
-      runContentSearch(term);
+      void runContentSearch(term);
     }, SEARCH_DEBOUNCE_MS);
   });
 

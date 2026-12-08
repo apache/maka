@@ -962,6 +962,21 @@ export function createPlugins(application = nativeHost, local = application === 
     settings,
     renderer: (presentation) => (presentation == null ? undefined : renderers().get(presentation)),
     view,
+    viewState(target, contract) {
+      if (!ready() || reloading()) return 'loading';
+      const contribution = byTarget().get(targetKey(target));
+      if (
+        !contribution ||
+        contribution.declaration.kind !== 'view' ||
+        contribution.declaration.contract !== contract.id
+      ) {
+        return 'unavailable';
+      }
+      const kind = contribution.entry.state().kind;
+      if (kind === 'active') return 'active';
+      if (kind === 'failed') return 'unavailable';
+      return 'loading';
+    },
     renderView(target, contract, input, options) {
       return renderEmbeddedView(manager, target, contract.id, input, options);
     },

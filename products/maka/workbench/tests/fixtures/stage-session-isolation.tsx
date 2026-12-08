@@ -188,6 +188,18 @@ function App() {
       </Button>
       <Button
         onPress={() => {
+          const ok = resources.openPluginStageInScope(
+            stageContribution,
+            { kind: 'root' },
+            { tabKey: 'third-root-stage' },
+          );
+          lastOpened.set(String(ok));
+        }}
+      >
+        Open Third Root Stage
+      </Button>
+      <Button
+        onPress={() => {
           resources.goBack();
           lastOpened.set('back');
         }}

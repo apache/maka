@@ -597,6 +597,21 @@ export function createResources(
     return openPluginStage(match, { tabKey: route.tabKey, params: route.params, sessionId });
   };
 
+  const openStageUriInScope = (uri: string, targetScope: StageScope): boolean => {
+    const rt = options.runtime;
+    if (!rt) return false;
+    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
+    if (!match) return false;
+    const contribution = rt.stageForScheme(match[1].toLowerCase());
+    if (!contribution || contribution.declaration.kind !== 'stage') return false;
+    const tabKey = contribution.declaration.singleton ? contribution.id : uri;
+    return openPluginStageInScope(contribution, targetScope, {
+      tabKey,
+      params: { uri },
+      sessionId: targetScope.kind === 'session' ? targetScope.sessionId : null,
+    });
+  };
+
   const openStageUri = (uri: string, sessionId?: string | null): boolean => {
     const rt = options.runtime;
     if (!rt) return false;
@@ -1473,8 +1488,11 @@ export function createResources(
     runtime: options.runtime ?? null,
     stageContributions: () => options.runtime?.stages() ?? [],
     openPluginStage,
+    openPluginStageInScope,
     openStageRoute,
+    openStageRouteInScope,
     openStageUri,
+    openStageUriInScope,
     openOverlay,
     overlays,
     activeStageContext,

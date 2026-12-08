@@ -102,6 +102,8 @@ export function bindStageShortcuts(
 export function ResourcePane(props: { resources: Resources; docked: boolean }) {
   const resources = props.resources;
   const sessionId = resources.sessionId();
+  const paneScope =
+    sessionId !== null ? ({ kind: 'session', sessionId } as const) : ({ kind: 'root' } as const);
   const agent = () => resources.terminalSection() === 'agent-terminals';
   const personal = () => resources.terminalSection() === 'terminals';
   const terminal = () => resources.activeTerminal();
@@ -768,7 +770,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
           runtime={resources.runtime}
           directory={resources.directory}
           openPluginStage={(contribution, stageOpts) =>
-            resources.openPluginStage(contribution, {
+            resources.openPluginStageInScope(contribution, paneScope, {
               ...(sessionId !== null ? { sessionId } : {}),
               ...(stageOpts?.freshTab
                 ? {
@@ -777,7 +779,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                 : {}),
             })
           }
-          openStageRoute={(route) => resources.openStageRoute(route, sessionId)}
+          openStageRoute={(route) => resources.openStageRouteInScope(route, paneScope)}
         />
       </If>
 
@@ -925,13 +927,17 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                       current.meta.set(meta);
                     },
                     open(target) {
+                      const tabScope =
+                        tabSessionId !== null
+                          ? ({ kind: 'session', sessionId: tabSessionId } as const)
+                          : ({ kind: 'root' } as const);
                       if (typeof target === 'string') {
-                        if (resources.openStageUri(target, tabSessionId)) return true;
+                        if (resources.openStageUriInScope(target, tabScope)) return true;
                         if (tabSessionId === null) return false;
                         void resources.openLink(tabSessionId, target, () => false);
                         return true;
                       }
-                      return resources.openStageRoute(target, tabSessionId);
+                      return resources.openStageRouteInScope(target, tabScope);
                     },
                     openRawFile(fileTarget) {
                       if (tabSessionId === null || !fileTarget || typeof fileTarget !== 'object')
