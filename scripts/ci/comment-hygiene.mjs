@@ -18,8 +18,8 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const defaultRoot = resolve(import.meta.dirname, '../..');
@@ -209,34 +209,7 @@ export function scanFileComments(filePath, contents, pathExists) {
   return issues;
 }
 
-function listArchiveSourceFiles(root) {
-  const files = [];
-  const walk = (directory) => {
-    const entries = readdirSync(directory, { withFileTypes: true }).sort((left, right) =>
-      left.name < right.name ? -1 : 1,
-    );
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        if (entry.name === 'node_modules' || entry.name === 'target') continue;
-        walk(join(directory, entry.name));
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      const relPath = relative(root, join(directory, entry.name)).split(sep).join('/');
-      if (isSourceFile(relPath)) files.push(relPath);
-    }
-  };
-  for (const dir of trackedRoots) {
-    const full = join(root, dir);
-    if (existsSync(full)) walk(full);
-  }
-  return files;
-}
-
 function listTrackedSourceFiles(root) {
-  if (!existsSync(join(root, '.git'))) {
-    return listArchiveSourceFiles(root);
-  }
   const output = execFileSync('git', ['ls-files', '-z', '--', ...trackedRoots], {
     cwd: root,
     encoding: 'utf8',

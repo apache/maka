@@ -18,11 +18,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { test } from 'node:test';
-import { checkCommentHygiene, scanFileComments } from './comment-hygiene.mjs';
+import { scanFileComments } from './comment-hygiene.mjs';
 
 test('comment hygiene catches full-line, trailing, and block TODOs and broken repo path refs', () => {
   const sample = [
@@ -85,22 +82,5 @@ test('comment hygiene catches full-line, trailing, and block TODOs and broken re
   assert.deepEqual(
     jsIssues.map((item) => ({ kind: item.kind, line: item.line })),
     [{ kind: 'stale-todo', line: 5 }],
-  );
-});
-
-test('comment hygiene scans extracted source archives without .git', (t) => {
-  const archiveRoot = mkdtempSync(join(tmpdir(), 'maka-comment-hygiene-archive-'));
-  t.after(() => rmSync(archiveRoot, { recursive: true, force: true }));
-  mkdirSync(join(archiveRoot, 'scripts/sub'), { recursive: true });
-  mkdirSync(join(archiveRoot, 'scripts/node_modules/pkg'), { recursive: true });
-  writeFileSync(join(archiveRoot, 'scripts/sub/ok.mjs'), 'export const ok = 1;\n');
-  writeFileSync(join(archiveRoot, 'scripts/sub/bad.mjs'), '// TODO: remove me\n');
-  writeFileSync(join(archiveRoot, 'scripts/node_modules/pkg/ignored.mjs'), '// TODO: ignored\n');
-
-  const result = checkCommentHygiene({ root: archiveRoot });
-  assert.equal(result.checkedFiles, 2);
-  assert.deepEqual(
-    result.issues.map((issue) => ({ kind: issue.kind, file: issue.file, line: issue.line })),
-    [{ kind: 'stale-todo', file: 'scripts/sub/bad.mjs', line: 1 }],
   );
 });

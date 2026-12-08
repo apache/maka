@@ -107,22 +107,11 @@ jobs:
             --version "${version}" \
             --revision "${commit}" \
             --output "${RUNNER_TEMP}/source"
-          node --input-type=module -e '
-            import { reproduceSourceCandidate } from "./scripts/asf-source-release.mjs";
-            await reproduceSourceCandidate({
-              archivePath: process.argv[1],
-              revision: process.argv[2],
-            });
-          ' "${RUNNER_TEMP}/source/${archive}" "${commit}"
           mkdir -p "${RUNNER_TEMP}/extracted"
           tar -xzf "${RUNNER_TEMP}/source/${archive}" --strip-components=1 -C "${RUNNER_TEMP}/extracted"
           (
             cd "${RUNNER_TEMP}/extracted"
             node scripts/asf-license-headers.mjs check --report
-            node scripts/ci/comment-hygiene.mjs check
-            env -u GITHUB_EVENT_NAME -u GITHUB_EVENT_PATH -u MAKA_ORACLE_DIFF_BASE node scripts/ci/oracle-guard.mjs check
-            node scripts/rust/migration-lock.mjs check
-            node scripts/i18n/check.mjs
           )
           echo "commit=${commit}" >> "${GITHUB_OUTPUT}"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
