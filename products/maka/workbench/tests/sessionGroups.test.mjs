@@ -22,6 +22,7 @@ import test from 'node:test';
 import {
   browserOrder,
   desktopSidebarGroups,
+  mergeGroupedSessions,
   projectSessionLimit,
   projectUnreadSessions,
   withinLimit,
@@ -154,4 +155,31 @@ test('explicitly grouped unpinned child session appears in its custom group with
       { key: 'ungrouped', sessions: ['s-parent'], nested: [] },
     ],
   );
+});
+
+test('mergeGroupedSessions preserves recency order so newer grouped child stays above the 6-row fold', () => {
+  const customGroups = [{ id: 'g-1', name: 'Work' }];
+  const loadedRoots = Array.from({ length: 6 }, (_, index) =>
+    makeSession(`root-${index + 1}`, {
+      groupId: 'g-1',
+      updatedAt: 600 - index * 100,
+    }),
+  );
+  const newestChild = makeSession('child-new', {
+    parentSessionId: 'root-1',
+    pinned: false,
+    groupId: 'g-1',
+    updatedAt: 900,
+  });
+
+  const merged = mergeGroupedSessions(loadedRoots, [newestChild, ...loadedRoots]);
+  const [group] = desktopSidebarGroups(merged, [], [], {
+    mode: 'group',
+    customGroups,
+    withEmpty: false,
+    attachBubbles: false,
+  });
+  const visible = withinLimit(group, group.sessions, projectSessionLimit(group));
+  assert.equal(visible[0], 'child-new');
+  assert.equal(visible.length, 6);
 });

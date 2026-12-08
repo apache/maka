@@ -512,10 +512,8 @@ impl Statement for DeleteGroupStatement {
 
     fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
         let owner = owner_key(&self.owner)?;
-        // SQLite PRAGMA recursive_triggers defaults to OFF, so ON DELETE CASCADE
-        // will not fire AFTER DELETE triggers on agent_session_group_members.
-        // Delete members explicitly via the (group_id, owner) index first so
-        // agent_catalog_revision advances when and only when members are cleared.
+        // Delete members explicitly via the (group_id, owner) index to know whether
+        // catalog subscribers need Notification::METADATA (empty-group deletes skip it).
         let removed_members = c.execute(
             "DELETE FROM agent_session_group_members WHERE group_id=?1 AND owner=?2",
             params![&self.id, &owner],

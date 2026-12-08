@@ -99,6 +99,7 @@ import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 import {
   desktopSidebarGroups,
   groupWorkspace,
+  mergeGroupedSessions,
   mergeUnreadSessions,
   projectSessionLimit,
   projectUnreadSessions,
@@ -383,7 +384,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const merged =
       browser.filter() === 'all' && browser.scope().kind === 'all'
         ? mergeUnreadSessions(
-            sortByGroup() ? mergeUnreadSessions(loaded, browser.groupedSessions()) : loaded,
+            sortByGroup() ? mergeGroupedSessions(loaded, browser.groupedSessions()) : loaded,
             rootUnread,
           )
         : loaded;
@@ -3021,6 +3022,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               sessionId={dialog.sessionId}
               currentGroupId={dialog.currentGroupId}
               groups={() => browser.sessionGroups()}
+              groupsLoaded={() => browser.sessionGroupsLoaded()}
+              groupsError={() => browser.sessionGroupsError()}
               blocked={() => props.connectionLost() || groupBusy()}
               close={closeDialog}
             />

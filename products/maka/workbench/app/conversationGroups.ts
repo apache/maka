@@ -243,6 +243,34 @@ export function mergeUnreadSessions<T extends { id: string }>(
   return missing.length ? [...loaded, ...missing] : loaded;
 }
 
+export function mergeGroupedSessions<T extends { id: string; pinned: boolean; updatedAt?: number }>(
+  loaded: readonly T[],
+  grouped: readonly T[],
+): readonly T[] {
+  if (!grouped.length) return loaded;
+  const seen = new Set(loaded.map((session) => session.id));
+  const missing = grouped.filter((session) => !seen.has(session.id));
+  if (!missing.length) return loaded;
+  const merged: T[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < loaded.length && j < missing.length) {
+    const a = loaded[i];
+    const b = missing[j];
+    const takeLoaded = a.pinned !== b.pinned ? a.pinned : (a.updatedAt ?? 0) >= (b.updatedAt ?? 0);
+    if (takeLoaded) {
+      merged.push(a);
+      i += 1;
+    } else {
+      merged.push(b);
+      j += 1;
+    }
+  }
+  while (i < loaded.length) merged.push(loaded[i++]);
+  while (j < missing.length) merged.push(missing[j++]);
+  return merged;
+}
+
 /**
  * The first `limit` top-level conversations plus any top-level conversation (or parent
  * of a nested child) in `keep`, each with those nested under it.

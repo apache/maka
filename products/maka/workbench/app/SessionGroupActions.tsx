@@ -347,6 +347,8 @@ export function SessionMoveToGroupDialog(props: {
   sessionId: string;
   currentGroupId: string | null;
   groups(): readonly SessionGroup[];
+  groupsLoaded?(): boolean;
+  groupsError?(): string;
   blocked?(): boolean;
   close(): void;
 }) {
@@ -470,7 +472,11 @@ export function SessionMoveToGroupDialog(props: {
       </View>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
         <Input
-          autoFocus={props.groups().length === 0}
+          autoFocus={
+            props.groups().length === 0 &&
+            (props.groupsLoaded?.() ?? true) &&
+            !(props.groupsError?.() ?? '')
+          }
           accessibilityLabel={tr('New group')}
           value={newName()}
           readonly={saving()}
@@ -501,8 +507,10 @@ export function SessionMoveToGroupDialog(props: {
           onPress={() => void createAndAssign()}
         />
       </View>
-      <If when={renderText(error())}>
-        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{renderText(error())}</Text>
+      <If when={renderText(error()) || (props.groupsError?.() ?? '')}>
+        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>
+          {renderText(error()) || (props.groupsError?.() ?? '')}
+        </Text>
       </If>
       <DialogFooter>
         <SettingsButton label={tr('Close')} tone="quiet" disabled={saving()} onPress={cancel} />

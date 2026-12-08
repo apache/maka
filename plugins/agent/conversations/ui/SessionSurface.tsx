@@ -196,6 +196,7 @@ import {
 import {
   browserOrder,
   desktopSidebarGroups,
+  mergeGroupedSessions,
   mergeUnreadSessions,
   selectBubbledChildren,
 } from '../../../../products/maka/workbench/app/conversationGroups';
@@ -1892,7 +1893,7 @@ export function createConversationUi(
     const merged =
       browsing.filter() === 'all' && browsing.scope().kind === 'all'
         ? mergeUnreadSessions(
-            sortByGroup ? mergeUnreadSessions(loaded, browsing.groupedSessions()) : loaded,
+            sortByGroup ? mergeGroupedSessions(loaded, browsing.groupedSessions()) : loaded,
             rootUnreadSessions(),
           )
         : loaded;
