@@ -26,6 +26,7 @@
   "pkg.maka.applications.description": "在 Windows 和 macOS 的快速啟動器中尋找、開啟和管理已安裝的應用程式。",
   "pkg.maka.calculator.description": "在快速啟動器中計算和換算單位，並複製結果。",
   "pkg.maka.calculator.displayName": "計數機",
+  "pkg.maka.channel.wechat.description": "透過 WeChat iLink 掃碼登入連接微信帳戶，支援訊息收發與發送者配對審批。",
   "pkg.maka.composer.description": "透過技能、檔案、圖片和工作階段控制項撰寫訊息。",
   "pkg.maka.conversations.description": "瀏覽對話、閱讀歷史記錄並協調工作階段任務。",
   "pkg.maka.file-search.description": "在 macOS 和 Windows 的快速啟動器輸入「檔案」或 f 加名稱，尋找所選檔案夾中的檔案。",

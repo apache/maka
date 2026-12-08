@@ -43,6 +43,8 @@
   "pkg.maka.applications.displayName": "Aplicativos",
   "pkg.maka.calculator.description": "Calcule e converta unidades no iniciador rápido e copie o resultado.",
   "pkg.maka.calculator.displayName": "Calculadora",
+  "pkg.maka.channel.wechat.description": "Conecte contas do WeChat via login QR do iLink para mensagens e pareamento de remetentes.",
+  "pkg.maka.channel.wechat.displayName": "WeChat iLink",
   "pkg.maka.clipboard-history.description": "Digite \"cb\" no iniciador rápido no macOS ou Windows para copiar novamente textos, imagens, PDFs e arquivos recentes. O histórico fica na memória e ignora cópias marcadas como privadas.",
   "pkg.maka.clipboard-history.displayName": "Histórico da área de transferência",
   "pkg.maka.composer.description": "Escreva mensagens com habilidades, arquivos, imagens e controles de sessão.",
@@ -92,8 +94,8 @@
   "title.Interface scale": "Escala da interface",
   "title.Jump to latest": "Ir para a mais recente",
   "title.List notes": "Listar notas",
-  "title.MCP servers": "Servidores MCP",
   "title.Manage a Goal, or start one with /goal followed by an objective": "Gerencie uma Meta ou inicie uma com /goal seguido de um objetivo",
+  "title.MCP servers": "Servidores MCP",
   "title.Models": "Modelos",
   "title.Network": "Rede",
   "title.New conversation": "Nova conversa",
@@ -126,6 +128,7 @@
   "title.System permissions": "Permissões do sistema",
   "title.Text Snippets": "Trechos de texto",
   "title.Web search": "Pesquisa na web",
+  "title.WeChat iLink": "WeChat iLink",
   "title.Write note": "Escrever nota",
   "title.Your persistent Bot conversation, created on first use": "Sua conversa persistente com o Bot, criada no primeiro uso"
 }

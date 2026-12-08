@@ -43,6 +43,8 @@
   "pkg.maka.applications.displayName": "Programme",
   "pkg.maka.calculator.description": "Im Schnellstarter rechnen, Einheiten umrechnen und das Ergebnis kopieren.",
   "pkg.maka.calculator.displayName": "Rechner",
+  "pkg.maka.channel.wechat.description": "WeChat-Konten per iLink-QR-Anmeldung für Nachrichten und Absender-Kopplung verbinden.",
+  "pkg.maka.channel.wechat.displayName": "WeChat iLink",
   "pkg.maka.clipboard-history.description": "Geben Sie im Schnellstarter unter macOS oder Windows „cb“ oder „Zwischenablage“ ein, um kürzliche Texte, Bilder, PDFs und Dateien erneut zu kopieren. Der Verlauf bleibt im Arbeitsspeicher und überspringt als privat markierte Inhalte.",
   "pkg.maka.clipboard-history.displayName": "Zwischenablageverlauf",
   "pkg.maka.composer.description": "Nachrichten mit Fähigkeiten, Dateien, Bildern und Sitzungssteuerungen verfassen.",
@@ -92,8 +94,8 @@
   "title.Interface scale": "Oberflächenskalierung",
   "title.Jump to latest": "Zum Neuesten springen",
   "title.List notes": "Notizen auflisten",
-  "title.MCP servers": "MCP-Server",
   "title.Manage a Goal, or start one with /goal followed by an objective": "Ein Ziel verwalten oder mit /goal gefolgt von einem Ziel starten",
+  "title.MCP servers": "MCP-Server",
   "title.Models": "Modelle",
   "title.Network": "Netzwerk",
   "title.New conversation": "Neue Unterhaltung",
@@ -126,6 +128,7 @@
   "title.System permissions": "Systemberechtigungen",
   "title.Text Snippets": "Textbausteine",
   "title.Web search": "Websuche",
+  "title.WeChat iLink": "WeChat iLink",
   "title.Write note": "Notiz schreiben",
   "title.Your persistent Bot conversation, created on first use": "Ihre dauerhafte Bot-Unterhaltung, wird bei erster Nutzung erstellt"
 }

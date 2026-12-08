@@ -43,6 +43,8 @@
   "pkg.maka.applications.displayName": "Applications",
   "pkg.maka.calculator.description": "Calculer et convertir des unités dans le lanceur rapide, puis copier le résultat.",
   "pkg.maka.calculator.displayName": "Calculatrice",
+  "pkg.maka.channel.wechat.description": "Connecter des comptes WeChat via la connexion QR iLink pour la messagerie et l’appairage des expéditeurs.",
+  "pkg.maka.channel.wechat.displayName": "WeChat iLink",
   "pkg.maka.clipboard-history.description": "Saisissez « cb » ou « presse-papiers » dans le lanceur rapide sur macOS ou Windows pour recopier des textes, images, PDF et fichiers récents. L’historique reste en mémoire et ignore les copies marquées comme privées.",
   "pkg.maka.clipboard-history.displayName": "Historique du presse-papiers",
   "pkg.maka.composer.description": "Rédiger des messages avec des compétences, des fichiers, des images et des contrôles de session.",
@@ -92,8 +94,8 @@
   "title.Interface scale": "Échelle de l’interface",
   "title.Jump to latest": "Aller au plus récent",
   "title.List notes": "Lister les notes",
-  "title.MCP servers": "Serveurs MCP",
   "title.Manage a Goal, or start one with /goal followed by an objective": "Gérer un objectif, ou en démarrer un avec /goal suivi d’un objectif",
+  "title.MCP servers": "Serveurs MCP",
   "title.Models": "Modèles",
   "title.Network": "Réseau",
   "title.New conversation": "Nouvelle conversation",
@@ -126,6 +128,7 @@
   "title.System permissions": "Autorisations système",
   "title.Text Snippets": "Extraits de texte",
   "title.Web search": "Recherche Web",
+  "title.WeChat iLink": "WeChat iLink",
   "title.Write note": "Écrire la note",
   "title.Your persistent Bot conversation, created on first use": "Votre conversation Bot persistante, créée lors de la première utilisation"
 }

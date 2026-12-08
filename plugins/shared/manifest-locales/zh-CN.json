@@ -43,6 +43,8 @@
   "pkg.maka.applications.displayName": "应用",
   "pkg.maka.calculator.description": "在快捷启动器里计算和换算单位，并复制结果。",
   "pkg.maka.calculator.displayName": "计算器",
+  "pkg.maka.channel.wechat.description": "通过 WeChat iLink 扫码登录连接微信账号，支持消息收发与发送者配对审批。",
+  "pkg.maka.channel.wechat.displayName": "微信 iLink",
   "pkg.maka.clipboard-history.description": "在 macOS 或 Windows 的快捷启动器输入“剪贴板”或 cb，再次复制最近的文本、图片、PDF 和文件。历史仅保存在内存中，跳过标记为私密的内容。",
   "pkg.maka.clipboard-history.displayName": "剪贴板历史",
   "pkg.maka.composer.description": "通过技能、文件、图片和会话控件编写消息。",
@@ -92,8 +94,8 @@
   "title.Interface scale": "界面缩放",
   "title.Jump to latest": "跳到最新消息",
   "title.List notes": "列出笔记",
-  "title.MCP servers": "MCP 服务器",
   "title.Manage a Goal, or start one with /goal followed by an objective": "管理目标，或输入 /goal 加目标内容直接开始",
+  "title.MCP servers": "MCP 服务器",
   "title.Models": "模型",
   "title.Network": "网络",
   "title.New conversation": "新建对话",
@@ -126,6 +128,7 @@
   "title.System permissions": "系统权限",
   "title.Text Snippets": "文本片段",
   "title.Web search": "网页搜索",
+  "title.WeChat iLink": "微信 iLink",
   "title.Write note": "写入笔记",
   "title.Your persistent Bot conversation, created on first use": "常驻的 Bot 对话，首次使用时创建"
 }

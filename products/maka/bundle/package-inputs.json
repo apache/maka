@@ -6,6 +6,7 @@
   "quick-chat": "plugins/application/quick-chat",
   "quick-qa": "plugins/application/quick-qa",
   "notes": "plugins/application/notes",
+  "channel-wechat": "plugins/application/channel-wechat",
   "screenshot": "plugins/application/screenshot",
   "symbols": "plugins/application/symbols",
   "dictation": "plugins/application/dictation",
