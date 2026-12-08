@@ -215,6 +215,7 @@
   "No compatible plugins on this page": "這一頁沒有兼容的插件",
   "No files in this package": "軟件包中沒有檔案",
   "No interface plugins": "沒有介面插件",
+  "No matching commands, prompts, or skills.": "找不到相符的命令、提示詞或技能。",
   "No matching folders.": "沒有符合的檔案夾。",
   "No matching plugins.": "沒有符合的插件。",
   "No matching prompt templates.": "找不到相符的快捷提示詞。",

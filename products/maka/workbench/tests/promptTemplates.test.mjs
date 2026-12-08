@@ -24,9 +24,13 @@ import {
   deletePromptTemplate,
   isValidPromptTemplateName,
   matchPromptTemplates,
+  matchSlashCommands,
+  mergeLeadingSlashMatches,
   normalizePromptTemplateName,
   parsePromptTemplates,
   PROMPT_TEMPLATE_NAME_MAX_LENGTH,
+  PROMPT_TEMPLATE_PREVIEW_MAX_LENGTH,
+  PROMPT_TEMPLATES_STORAGE_KEY,
   promptTemplateDetail,
   promptTemplateDisplayTitle,
   promptTemplateEdit,
@@ -35,6 +39,10 @@ import {
   upsertPromptTemplate,
   validatePromptTemplateDraft,
 } from '../app/promptTemplatesCore.ts';
+import {
+  createPromptTemplatesOwner,
+  sharedPromptTemplatesOwner,
+} from '../app/promptTemplatesStore.ts';
 import { completionToken } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
 
 function makeTemplate(overrides = {}) {
@@ -317,4 +325,364 @@ test('upsertPromptTemplate, deletePromptTemplate, and display helpers maintain i
   const afterDelete = deletePromptTemplate(edited.templates, 'id-1');
   assert.deepEqual(afterDelete, []);
   assert.equal(edited.templates.length, 1);
+});
+
+test('promptTemplatePreview bounds long content safely without splitting UTF-16 surrogates', () => {
+  const longText = `First line\n\n${'word '.repeat(200)}deep-keyword-at-end`;
+  const preview = promptTemplatePreview(longText);
+  assert.ok(preview.length <= PROMPT_TEMPLATE_PREVIEW_MAX_LENGTH);
+  assert.ok(preview.endsWith('…'));
+  assert.equal(/\s{2,}/.test(preview), false);
+
+  // Trailing whitespace past the maxLength window must not trigger a false ellipsis.
+  assert.equal(promptTemplatePreview(`short${' '.repeat(300)}`, 10), 'short');
+  assert.equal(promptTemplatePreview('   \n\t  '), '');
+
+  // Surrogate pair right on the truncation boundary must never leave a dangling high surrogate.
+  const emojiPreview = promptTemplatePreview('hi 🔥🔥 extra', 5);
+  assert.equal(emojiPreview, 'hi…');
+  for (let i = 0; i < emojiPreview.length; i += 1) {
+    const code = emojiPreview.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = emojiPreview.charCodeAt(i + 1);
+      assert.ok(next >= 0xdc00 && next <= 0xdfff, 'unpaired high surrogate');
+    }
+  }
+
+  // Search still matches text beyond the truncated preview.
+  const longTemplate = makeTemplate({
+    id: 'long',
+    name: 'checklist',
+    title: '',
+    content: longText,
+  });
+  assert.equal(matchPromptTemplates([longTemplate], 'deep-keyword-at-end').length, 1);
+});
+
+test('mergeLeadingSlashMatches prioritizes exact/prefix templates over fuzzy command descriptions', () => {
+  const commands = [
+    { trigger: 'compact', title: 'Compact', detail: 'Summarize context for the next request' },
+    { trigger: 'stop', title: 'Stop', detail: 'Cancel the current run' },
+    { trigger: 'find', title: 'Search conversations', detail: 'Find a conversation' },
+    { trigger: 'settings', title: 'Settings', detail: 'Configure API keys and preferences' },
+    { trigger: 'new', title: 'New conversation', detail: 'Start a fresh thread' },
+    { trigger: 'workspace', title: 'Workspace', detail: 'Change working folder' },
+  ];
+  const templates = [
+    makeTemplate({
+      id: 't-sum',
+      name: 'summarize',
+      title: 'Summarize',
+      content: 'Summarize this.',
+    }),
+    makeTemplate({
+      id: 't-can',
+      name: 'cancel',
+      title: 'Cancel note',
+      content: 'Draft cancellation.',
+    }),
+    makeTemplate({ id: 't-sea', name: 'search', title: 'Search query', content: 'Search logs.' }),
+    makeTemplate({ id: 't-api', name: 'api', title: 'API review', content: 'Review API surface.' }),
+    makeTemplate({ id: 't-ctx', name: 'context', title: 'Context', content: 'Gather context.' }),
+    makeTemplate({ id: 't-fre', name: 'fresh', title: 'Fresh start', content: 'Start over.' }),
+    makeTemplate({
+      id: 't-fol',
+      name: 'folder',
+      title: 'Folder audit',
+      content: 'Inspect folder.',
+    }),
+    makeTemplate({
+      id: 't-cmp',
+      name: 'compact',
+      title: 'Custom compact',
+      content: 'Short bullets.',
+    }),
+    makeTemplate({
+      id: 't-cpr',
+      name: 'compare',
+      title: 'Compare branch',
+      content: 'Compare diff.',
+    }),
+  ];
+
+  // Exact template slugs beat fuzzy command title/detail matches.
+  for (const slug of ['summarize', 'cancel', 'search', 'api', 'context', 'fresh', 'folder']) {
+    const merged = mergeLeadingSlashMatches(commands, templates, slug);
+    assert.equal(merged[0]?.kind, 'template', `expected template first for /${slug}`);
+    assert.equal(merged[0]?.template.name, slug);
+  }
+
+  // Template slug prefix (/sum -> /summarize) beats built-in detail match (/compact).
+  const sumMerged = mergeLeadingSlashMatches(commands, templates, 'sum');
+  assert.equal(sumMerged[0]?.kind, 'template');
+  assert.equal(sumMerged[0]?.template.name, 'summarize');
+  assert.equal(
+    sumMerged.some((item) => item.kind === 'command' && item.command.trigger === 'compact'),
+    true,
+  );
+
+  // Built-in command still wins exact conflict (/compact) and equal prefix tier (/comp).
+  const exactConflict = mergeLeadingSlashMatches(commands, templates, 'compact');
+  assert.equal(exactConflict[0]?.kind, 'command');
+  assert.equal(exactConflict[0]?.command.trigger, 'compact');
+  assert.equal(exactConflict[1]?.kind, 'template');
+  assert.equal(exactConflict[1]?.template.name, 'compact');
+
+  const prefixTie = mergeLeadingSlashMatches(commands, templates, 'comp');
+  assert.equal(prefixTie[0]?.kind, 'command');
+  assert.equal(prefixTie[0]?.command.trigger, 'compact');
+  assert.equal(prefixTie[1]?.kind, 'template');
+  assert.equal(prefixTie[1]?.template.name, 'compact');
+  assert.equal(prefixTie[2]?.kind, 'template');
+  assert.equal(prefixTie[2]?.template.name, 'compare');
+
+  // Empty query keeps built-in commands first, followed by templates.
+  const emptyMerged = mergeLeadingSlashMatches(commands, templates, '');
+  assert.equal(emptyMerged[0]?.kind, 'command');
+  assert.equal(emptyMerged[0]?.command.trigger, 'compact');
+  assert.equal(emptyMerged[commands.length]?.kind, 'template');
+
+  // matchSlashCommands also orders trigger matches ahead of detail matches.
+  const cmdMatches = matchSlashCommands(commands, 'find');
+  assert.equal(cmdMatches[0]?.trigger, 'find');
+});
+
+test('completionToken ignores URLs, inline slashes, and filesystem paths', () => {
+  for (const [text, caret] of [
+    ['http://example.com', 18],
+    ['http://example.com', 10],
+    ['https://example.com/review', 26],
+    ['a/b', 3],
+    ['Check a/review here', 14],
+    ['/usr/local/bin', 14],
+    ['/usr/local/bin', 4],
+    ['Inspect /usr/local/bin', 22],
+  ]) {
+    assert.equal(
+      completionToken(text, { start: caret, end: caret }),
+      null,
+      `expected null token for ${JSON.stringify(text)} at ${caret}`,
+    );
+  }
+
+  const validMid = completionToken('Check /review now', { start: 10, end: 10 });
+  assert.deepEqual(validMid, {
+    kind: 'slash',
+    start: 6,
+    end: 13,
+    query: 'rev',
+    leading: false,
+  });
+});
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test('createPromptTemplatesOwner merges concurrent mutations during hydration and waits in whenIdle', async () => {
+  const existing = [
+    makeTemplate({ id: 'old-keep', name: 'keep', content: 'Keep me.' }),
+    makeTemplate({ id: 'old-drop', name: 'drop', content: 'Drop me.' }),
+  ];
+  const getGate = deferred();
+  const writes = [];
+  const storage = {
+    getItem: () => getGate.promise,
+    setItem: async (_key, value) => {
+      writes.push(parsePromptTemplates(value));
+    },
+  };
+
+  const owner = createPromptTemplatesOwner({ storage });
+  assert.equal(owner.status(), 'idle');
+  const initPromise = owner.initialize();
+  assert.equal(owner.status(), 'loading');
+
+  let idleSettled = false;
+  const idlePromise = owner.whenIdle().then(() => {
+    idleSettled = true;
+  });
+  await Promise.resolve();
+  assert.equal(idleSettled, false);
+
+  const savePromise = owner.save({ name: 'added', title: 'Added', content: 'New body.' });
+  const removePromise = owner.remove('old-drop');
+
+  getGate.resolve(serializePromptTemplates(existing));
+  assert.equal(await initPromise, true);
+  const saveResult = await savePromise;
+  const removeResult = await removePromise;
+  await idlePromise;
+
+  assert.equal(idleSettled, true);
+  assert.equal(saveResult.ok, true);
+  assert.equal(removeResult.ok, true);
+  assert.equal(owner.status(), 'ready');
+  assert.deepEqual(
+    owner.templates().map((item) => item.name),
+    ['added', 'keep'],
+  );
+  assert.equal(writes.length, 1);
+  assert.deepEqual(
+    writes[0].map((item) => item.name),
+    ['added', 'keep'],
+  );
+});
+
+test('createPromptTemplatesOwner hydrates before persisting when save is called prior to initialize', async () => {
+  const existing = [makeTemplate({ id: 'disk-1', name: 'disk', content: 'From disk.' })];
+  const writes = [];
+  let reads = 0;
+  const storage = {
+    getItem: async () => {
+      reads += 1;
+      return serializePromptTemplates(existing);
+    },
+    setItem: async (_key, value) => {
+      writes.push(parsePromptTemplates(value));
+    },
+  };
+
+  const owner = createPromptTemplatesOwner({ storage });
+  const result = await owner.save({ name: 'added', content: 'Added before init.' });
+  assert.equal(result.ok, true);
+  assert.equal(reads, 1);
+  assert.equal(owner.status(), 'ready');
+  assert.deepEqual(
+    owner.templates().map((item) => item.name),
+    ['added', 'disk'],
+  );
+  assert.deepEqual(
+    writes.at(-1).map((item) => item.name),
+    ['added', 'disk'],
+  );
+});
+
+test('createPromptTemplatesOwner recovers from transient load failure without overwriting stored data', async () => {
+  const stored = [makeTemplate({ id: 'disk-1', name: 'existing', content: 'Do not wipe me.' })];
+  let failReads = 2;
+  const writes = [];
+  const storage = {
+    getItem: async () => {
+      if (failReads > 0) {
+        failReads -= 1;
+        throw new Error('transient read error');
+      }
+      return serializePromptTemplates(stored);
+    },
+    setItem: async (_key, value) => {
+      writes.push(parsePromptTemplates(value));
+    },
+  };
+
+  const owner = createPromptTemplatesOwner({ storage });
+  assert.equal(await owner.initialize(), false);
+  assert.equal(owner.status(), 'failed');
+  assert.equal(owner.failure()?.operation, 'load');
+
+  // While storage still fails to read, save must NOT overwrite the storage key.
+  const blockedSave = await owner.save({ name: 'new-one', content: 'Should not clobber.' });
+  assert.equal(blockedSave.ok, false);
+  assert.equal(writes.length, 0);
+  assert.deepEqual(owner.templates(), []);
+  assert.equal(owner.status(), 'failed');
+
+  // Once storage recovers, retrying initialize restores existing templates, and save merges cleanly.
+  assert.equal(await owner.initialize(), true);
+  assert.equal(owner.status(), 'ready');
+  assert.equal(owner.failure(), null);
+  assert.deepEqual(
+    owner.templates().map((item) => item.name),
+    ['existing'],
+  );
+
+  const okSave = await owner.save({ name: 'second', content: 'Preserves existing.' });
+  assert.equal(okSave.ok, true);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(
+    writes[0].map((item) => item.name),
+    ['existing', 'second'],
+  );
+});
+
+test('createPromptTemplatesOwner surfaces save failure, rolls back memory, and coalesces serial writes', async () => {
+  let failNextWrite = true;
+  let activeWrites = 0;
+  let maxConcurrentWrites = 0;
+  const gates = [];
+  const writtenSnapshots = [];
+  const storage = {
+    getItem: async () =>
+      serializePromptTemplates([makeTemplate({ id: 'base', name: 'base', content: 'Base.' })]),
+    setItem: async (_key, value) => {
+      activeWrites += 1;
+      maxConcurrentWrites = Math.max(maxConcurrentWrites, activeWrites);
+      try {
+        if (failNextWrite) {
+          failNextWrite = false;
+          throw new Error('QuotaExceededError');
+        }
+        const gate = deferred();
+        gates.push(gate);
+        await gate.promise;
+        writtenSnapshots.push(parsePromptTemplates(value));
+      } finally {
+        activeWrites -= 1;
+      }
+    },
+  };
+
+  const owner = createPromptTemplatesOwner({ storage });
+  assert.equal(await owner.initialize(), true);
+
+  // Failed save rolls back optimistic update and exposes failure.
+  const failed = await owner.save({ name: 'huge', content: 'Too big.' });
+  assert.equal(failed.ok, false);
+  assert.equal(owner.failure()?.operation, 'save');
+  assert.deepEqual(
+    owner.templates().map((item) => item.name),
+    ['base'],
+  );
+
+  // First write enters setItem; two additional writes while in flight coalesce into one follow-up write.
+  const p1 = owner.save({ name: 'one', content: '1' });
+  await Promise.resolve();
+  assert.equal(gates.length, 1);
+
+  const p2 = owner.save({ name: 'two', content: '2' });
+  const p3 = owner.save({ name: 'three', content: '3' });
+
+  gates[0].resolve();
+  await p1;
+  assert.equal(gates.length, 2);
+  gates[1].resolve();
+  const [r2, r3] = await Promise.all([p2, p3]);
+
+  assert.equal(r2.ok, true);
+  assert.equal(r3.ok, true);
+  assert.equal(owner.failure(), null);
+  assert.equal(maxConcurrentWrites, 1);
+  assert.equal(writtenSnapshots.length, 2);
+  assert.deepEqual(
+    writtenSnapshots[1].map((item) => item.name),
+    ['base', 'one', 'three', 'two'],
+  );
+});
+
+test('sharedPromptTemplatesOwner reuses a single owner per global host via Symbol.for', () => {
+  const host = {};
+  const storage = {
+    getItem: async () => null,
+    setItem: async () => {},
+  };
+  const first = sharedPromptTemplatesOwner(host, { storage });
+  const second = sharedPromptTemplatesOwner(host, { storage });
+  assert.equal(first, second);
+  assert.equal(host[Symbol.for(PROMPT_TEMPLATES_STORAGE_KEY)], first);
 });

@@ -527,7 +527,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 </If>
               ),
               action: () =>
-                !adding() && general.editor()?.kind === 'promptTemplates'
+                !adding() &&
+                general.editor()?.kind === 'promptTemplates' &&
+                promptTemplates.status() !== 'failed'
                   ? {
                       label: tr('New template'),
                       run: () => createPromptTemplate.set(createPromptTemplate() + 1),
@@ -536,7 +538,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               nested: () => adding() || general.editor() !== null,
               navigation: () => (adding() ? form.navigation() : general.navigation()),
               back,
-              leave: (next) => (adding() ? form.leave(next) : general.leave(next)),
+              leave: (next) => {
+                openPromptTemplates.set(false);
+                return adding() ? form.leave(next) : general.leave(next);
+              },
               revealTarget(id) {
                 openDictation.set(id === 'enable-dictation' || id === 'microphone');
                 openPromptTemplates.set(

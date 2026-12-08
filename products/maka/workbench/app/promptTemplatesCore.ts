@@ -19,6 +19,7 @@
 
 export const PROMPT_TEMPLATES_STORAGE_KEY = 'maka.composer.prompt-templates';
 export const PROMPT_TEMPLATE_NAME_MAX_LENGTH = 48;
+export const PROMPT_TEMPLATE_PREVIEW_MAX_LENGTH = 140;
 
 export const BUILTIN_SLASH_TRIGGERS: ReadonlySet<string> = new Set([
   'resume',
@@ -108,8 +109,68 @@ export function promptTemplateDisplayTitle(
   return trimmed || template.name;
 }
 
-export function promptTemplatePreview(content: string): string {
-  return content.replace(/\s+/gu, ' ').trim();
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function isWhitespaceAt(text: string, index: number, end: number): boolean {
+  if (end - index === 1) {
+    const code = text.charCodeAt(index);
+    if (code === 0x20 || (code >= 0x09 && code <= 0x0d)) return true;
+    if (code < 0x80) return false;
+  }
+  return /\s/u.test(text.slice(index, end));
+}
+
+function sliceUtf16Safe(text: string, maxLength: number): string {
+  if (maxLength <= 0) return '';
+  if (text.length <= maxLength) return text;
+  let end = maxLength;
+  if (end > 0 && isHighSurrogate(text.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+export function promptTemplatePreview(
+  content: string,
+  maxLength = PROMPT_TEMPLATE_PREVIEW_MAX_LENGTH,
+): string {
+  if (maxLength <= 0) return '';
+  let out = '';
+  let pendingSpace = false;
+  let truncated = false;
+  for (let i = 0; i < content.length; ) {
+    const code = content.charCodeAt(i);
+    const step =
+      isHighSurrogate(code) && i + 1 < content.length && isLowSurrogate(content.charCodeAt(i + 1))
+        ? 2
+        : 1;
+    const next = i + step;
+    if (isWhitespaceAt(content, i, next)) {
+      if (out.length > 0) pendingSpace = true;
+      i = next;
+      continue;
+    }
+    const added = (pendingSpace ? 1 : 0) + step;
+    if (out.length + added > maxLength) {
+      truncated = true;
+      break;
+    }
+    if (pendingSpace) {
+      out += ' ';
+      pendingSpace = false;
+    }
+    out += content.slice(i, next);
+    i = next;
+  }
+  if (!truncated) return out;
+  const body = sliceUtf16Safe(out, maxLength - 1).trimEnd();
+  return body ? `${body}…` : '…';
 }
 
 export function promptTemplateDetail(
@@ -205,6 +266,44 @@ function matchRank(template: PromptTemplate, query: string): number {
   return -1;
 }
 
+export interface SlashCommandCandidate {
+  readonly trigger: string;
+  readonly title: string;
+  readonly detail?: string;
+}
+
+export type SlashMatchItem<TCommand extends SlashCommandCandidate> =
+  | { readonly kind: 'command'; readonly command: TCommand }
+  | { readonly kind: 'template'; readonly template: PromptTemplate };
+
+function commandMatchRank(command: SlashCommandCandidate, query: string): number {
+  const trigger = command.trigger.toLowerCase();
+  if (trigger === query) return 0;
+  if (trigger.startsWith(query)) return 1;
+  const title = command.title.trim().toLowerCase();
+  if (title && title.startsWith(query)) return 2;
+  if (trigger.includes(query)) return 3;
+  const detail = (command.detail ?? '').toLowerCase();
+  if (`${trigger} ${title} ${detail}`.includes(query)) return 4;
+  return -1;
+}
+
+export function matchSlashCommands<TCommand extends SlashCommandCandidate>(
+  commands: readonly TCommand[],
+  rawQuery: string,
+): TCommand[] {
+  const query = rawQuery.trim().replace(/^\/+/, '').toLowerCase();
+  if (!query) return [...commands];
+  const scored: { command: TCommand; rank: number; index: number }[] = [];
+  for (let index = 0; index < commands.length; index += 1) {
+    const command = commands[index]!;
+    const rank = commandMatchRank(command, query);
+    if (rank >= 0) scored.push({ command, rank, index });
+  }
+  scored.sort((a, b) => a.rank - b.rank || a.index - b.index);
+  return scored.map((entry) => entry.command);
+}
+
 export function matchPromptTemplates(
   templates: readonly PromptTemplate[],
   rawQuery: string,
@@ -223,6 +322,55 @@ export function matchPromptTemplates(
       a.template.name.localeCompare(b.template.name),
   );
   return scored.map((entry) => entry.template);
+}
+
+export function mergeLeadingSlashMatches<TCommand extends SlashCommandCandidate>(
+  commands: readonly TCommand[],
+  templates: readonly PromptTemplate[],
+  rawQuery: string,
+): SlashMatchItem<TCommand>[] {
+  const query = rawQuery.trim().replace(/^\/+/, '').toLowerCase();
+  if (!query) {
+    return [
+      ...commands.map((command) => ({ kind: 'command' as const, command })),
+      ...sortByName(templates).map((template) => ({ kind: 'template' as const, template })),
+    ];
+  }
+  const scoredCommands: { command: TCommand; rank: number; index: number }[] = [];
+  for (let index = 0; index < commands.length; index += 1) {
+    const command = commands[index]!;
+    const rank = commandMatchRank(command, query);
+    if (rank >= 0) scoredCommands.push({ command, rank, index });
+  }
+  scoredCommands.sort((a, b) => a.rank - b.rank || a.index - b.index);
+
+  const scoredTemplates: { template: PromptTemplate; rank: number }[] = [];
+  for (const template of templates) {
+    const rank = matchRank(template, query);
+    if (rank >= 0) scoredTemplates.push({ template, rank });
+  }
+  scoredTemplates.sort(
+    (a, b) =>
+      a.rank - b.rank ||
+      b.template.updatedAt - a.template.updatedAt ||
+      a.template.name.localeCompare(b.template.name),
+  );
+
+  const commandItems: SlashMatchItem<TCommand>[] = scoredCommands.map(({ command }) => ({
+    kind: 'command',
+    command,
+  }));
+  const templateItems: SlashMatchItem<TCommand>[] = scoredTemplates.map(({ template }) => ({
+    kind: 'template',
+    template,
+  }));
+
+  if (commandItems.length === 0) return templateItems;
+  if (templateItems.length === 0) return commandItems;
+
+  return scoredTemplates[0]!.rank < scoredCommands[0]!.rank
+    ? [...templateItems, ...commandItems]
+    : [...commandItems, ...templateItems];
 }
 
 function defaultTemplateId(now: number, existing: readonly PromptTemplate[]): string {
