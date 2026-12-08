@@ -881,62 +881,84 @@ fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
     if texts.is_empty() {
         return String::new();
     }
-    let mut caps = vec![0usize; texts.len()];
-    if texts.len().saturating_mul(64) <= TOTAL_CAP {
-        let mut order: Vec<usize> = (0..texts.len()).collect();
-        order.sort_by_key(|&index| texts[index].len());
-        let mut remaining = TOTAL_CAP;
-        for (pos, &index) in order.iter().enumerate() {
-            let count = order.len() - pos;
-            let share = remaining / count;
-            let full_cost = texts[index].len() + 1;
-            if full_cost <= share {
-                caps[index] = texts[index].len();
-                remaining -= full_cost;
-            } else {
-                caps[index] = share.saturating_sub(ELLIPSIS_LINE.len());
-                remaining = remaining.saturating_sub(share);
-            }
+    let total_bytes: usize = texts.iter().map(|t| t.len() + 1).sum();
+    if total_bytes <= TOTAL_CAP {
+        let mut observations = String::with_capacity(total_bytes);
+        for text in texts {
+            observations.push_str(&text);
+            observations.push('\n');
         }
-    } else {
-        caps.fill(TOTAL_CAP / 4);
+        return observations;
     }
-    let mut observations = String::new();
-    let mut omitted = false;
-    for (text, cap) in texts.into_iter().zip(caps) {
-        let remaining = TOTAL_CAP.saturating_sub(observations.len());
-        if remaining == 0 {
-            omitted = true;
+
+    let mut caps = vec![0usize; texts.len()];
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    order.sort_by_key(|&index| texts[index].len());
+    let mut remaining = TOTAL_CAP;
+    let mut fair_share_fits = true;
+    for (pos, &index) in order.iter().enumerate() {
+        let count = order.len() - pos;
+        let share = remaining / count;
+        let full_cost = texts[index].len() + 1;
+        if full_cost <= share {
+            caps[index] = texts[index].len();
+            remaining -= full_cost;
+        } else if share > ELLIPSIS_LINE.len() {
+            caps[index] = share - ELLIPSIS_LINE.len();
+            remaining -= share;
+        } else {
+            fair_share_fits = false;
             break;
         }
-        if text.len() <= cap && text.len() < remaining {
+    }
+
+    if fair_share_fits {
+        let mut observations = String::with_capacity(TOTAL_CAP);
+        for (text, cap) in texts.into_iter().zip(caps) {
+            if text.len() <= cap {
+                observations.push_str(&text);
+                observations.push('\n');
+                continue;
+            }
+            let mut written = 0;
+            for c in text.chars() {
+                let len = c.len_utf8();
+                if written + len > cap {
+                    break;
+                }
+                observations.push(c);
+                written += len;
+            }
+            observations.push_str(ELLIPSIS_LINE);
+        }
+        return observations;
+    }
+
+    // Too many items to fit per-item markers: pack complete prefixes and reserve
+    // a single trailing ellipsis line so omitted items are always signaled.
+    let content_budget = TOTAL_CAP - ELLIPSIS_LINE.len();
+    let mut observations = String::with_capacity(TOTAL_CAP);
+    for text in texts {
+        let remaining = content_budget.saturating_sub(observations.len());
+        if text.len() < remaining {
             observations.push_str(&text);
             observations.push('\n');
             continue;
         }
-        let content_limit = cap.min(remaining.saturating_sub(ELLIPSIS_LINE.len()));
-        if content_limit == 0 {
-            omitted = true;
-            break;
-        }
-        let mut written = 0;
-        for c in text.chars() {
-            let len = c.len_utf8();
-            if written + len > content_limit {
-                break;
+        if remaining > 0 {
+            let mut written = 0;
+            for c in text.chars() {
+                let len = c.len_utf8();
+                if written + len > remaining {
+                    break;
+                }
+                observations.push(c);
+                written += len;
             }
-            observations.push(c);
-            written += len;
         }
-        if written == 0 {
-            omitted = true;
-            break;
-        }
-        observations.push_str(ELLIPSIS_LINE);
+        break;
     }
-    if omitted && observations.len() + ELLIPSIS_LINE.len() <= TOTAL_CAP {
-        observations.push_str(ELLIPSIS_LINE);
-    }
+    observations.push_str(ELLIPSIS_LINE);
     observations
 }
 
