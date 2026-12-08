@@ -126,10 +126,10 @@ impl Computer {
                 .await;
         }
         access::resource_boundary(call.scope.sandbox_floor())?;
-        if kernels
-            .as_ref()
-            .is_some_and(|kernel| kernel.repl.as_ref().is_some_and(Repl::is_closed))
-        {
+        if kernels.as_ref().is_some_and(|kernel| {
+            kernel.admission.check_open().is_err()
+                || kernel.repl.as_ref().is_some_and(Repl::is_closed)
+        }) {
             self.retire_kernel(&interaction, &mut kernels).await?;
         }
         if kernels.is_none() {
@@ -225,12 +225,17 @@ impl Computer {
                 },
             }
         };
-        let closed = runtime.is_closed();
+        let closed = runtime.is_closed() || kernel.admission.check_open().is_err();
         if closed {
             // The old worker already confirmed durable admission before its
             // observer returned. Retain that exact worker in the task owner.
             self.retire_kernel(&interaction, &mut kernels).await?;
         }
+        let state = if closed {
+            ReplState::Fresh
+        } else {
+            ReplState::Ready
+        };
         if let Some(reason) = denied {
             let error = match result {
                 Err(maka_code_runtime::CellAbort::Tool(error))
@@ -240,7 +245,7 @@ impl Computer {
                 }
                 _ => reason,
             };
-            return Err(partial(error, &context, language));
+            return Err(partial(error, &context, language, state));
         }
         match result {
             Ok(CellResult::Failure { error, .. }) => {
@@ -251,27 +256,19 @@ impl Computer {
                     )),
                     &context,
                     language,
+                    state,
                 ));
             }
             Err(maka_code_runtime::CellAbort::Tool(error)) => {
-                return Err(partial(error, &context, language));
+                return Err(partial(error, &context, language, state));
             }
             Err(error) => {
-                return Err(partial(failed(error), &context, language));
+                return Err(partial(failed(error), &context, language, state));
             }
             Ok(_) => {}
         }
-        self.output(
-            &invocation,
-            &call,
-            context.take_output(),
-            if closed {
-                ReplState::Fresh
-            } else {
-                ReplState::Ready
-            },
-        )
-        .await
+        self.output(&invocation, &call, context.take_output(), state)
+            .await
     }
     async fn retire_kernel(
         self: &Arc<Self>,
@@ -863,7 +860,6 @@ impl ToolExecutor for Bridge {
 }
 fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
     const TOTAL_CAP: usize = 16 * 1024;
-    const ITEM_CAP: usize = 3 * 1024;
     let texts: Vec<String> = outputs
         .into_iter()
         .filter_map(|output| match output {
@@ -871,14 +867,27 @@ fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
             _ => None,
         })
         .collect();
-    let total_bytes: usize = texts.iter().map(|t| t.len() + 1).sum();
-    let per_item_cap = if total_bytes > TOTAL_CAP {
-        ITEM_CAP
-    } else {
-        TOTAL_CAP
-    };
+    if texts.is_empty() {
+        return String::new();
+    }
+    let mut caps = vec![0usize; texts.len()];
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    order.sort_by_key(|&index| texts[index].len());
+    let mut remaining = TOTAL_CAP;
+    for (pos, &index) in order.iter().enumerate() {
+        let count = order.len() - pos;
+        let share = remaining / count;
+        let full_cost = texts[index].len() + 1;
+        if full_cost <= share {
+            caps[index] = texts[index].len();
+            remaining -= full_cost;
+        } else {
+            caps[index] = share.saturating_sub("…\n".len());
+            remaining = remaining.saturating_sub(share);
+        }
+    }
     let mut observations = String::new();
-    for text in texts {
+    for (text, cap) in texts.into_iter().zip(caps) {
         if observations.len() >= TOTAL_CAP {
             break;
         }
@@ -886,7 +895,7 @@ fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
         let mut truncated = false;
         for c in text.chars() {
             let len = c.len_utf8();
-            if written + len > per_item_cap || observations.len() + len > TOTAL_CAP {
+            if written + len > cap || observations.len() + len > TOTAL_CAP {
                 truncated = true;
                 break;
             }
@@ -903,20 +912,52 @@ fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
     observations
 }
 
-fn partial(error: ToolError, context: &CellContext, language: Language) -> ToolError {
+fn partial(
+    error: ToolError,
+    context: &CellContext,
+    language: Language,
+    state: ReplState,
+) -> ToolError {
     let observations = format_partial_observations(context.take_output());
     let mut suffix = String::new();
     if !observations.is_empty() {
         suffix += maka_computer_use::language::partial_observations(language);
         suffix += &observations;
     }
+    let state_line = || {
+        let label = maka_agent_facts::i18n::driver::computer_repl_state_label(language);
+        let state = serde_json::to_string(&state).expect("state");
+        if suffix.ends_with('\n') {
+            format!("{label}: {state}")
+        } else {
+            format!("\n{label}: {state}")
+        }
+    };
     match error {
         ToolError::Failed(value) => ToolError::Failed(value + suffix.as_str()),
-        ToolError::Persistence(value) => ToolError::Persistence(value + suffix.as_str()),
-        ToolError::CleanupUnconfirmed(value) => {
-            ToolError::CleanupUnconfirmed(value + suffix.as_str())
+        ToolError::Persistence(value) => {
+            ToolError::Persistence(value + suffix.as_str() + state_line().as_str())
         }
-        ToolError::OutcomeUnknown(value) => ToolError::OutcomeUnknown(value + suffix.as_str()),
+        ToolError::CleanupUnconfirmed(value) => {
+            ToolError::CleanupUnconfirmed(value + suffix.as_str() + state_line().as_str())
+        }
+        ToolError::OutcomeUnknown(value) => {
+            ToolError::OutcomeUnknown(value + suffix.as_str() + state_line().as_str())
+        }
+        ToolError::OperationUnknown {
+            message,
+            observation,
+        } => ToolError::OperationUnknown {
+            message: message + suffix.as_str() + state_line().as_str(),
+            observation,
+        },
+        ToolError::OperationCleanupUnconfirmed {
+            message,
+            observation,
+        } => ToolError::OperationCleanupUnconfirmed {
+            message: message + suffix.as_str() + state_line().as_str(),
+            observation,
+        },
         ToolError::Io { kind, message } => ToolError::Io {
             kind,
             message: message + suffix.as_str(),
