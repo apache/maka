@@ -175,15 +175,20 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
           <Each of={filtered()} key={(r: CommunityPluginRepo) => r.name}>
             {(r) => {
               const installing = () => props.owner.installingCommunity() === r().name;
-              const updating = () => props.owner.updatingCommunity() === r().name;
-              const installedGroup = () =>
+              const updating = () =>
+                props.owner.updatingCommunity()?.toLowerCase() === r().name.toLowerCase();
+              const updatableGroup = () =>
                 r().installable ? props.owner.communityGroup(r().name, r().id) : undefined;
+              const installedGroup = () =>
+                r().installable
+                  ? props.owner.marketplaceInstalledGroup(r().name, r().id)
+                  : undefined;
               const updateAvailable = () => {
-                const group = installedGroup();
+                const group = updatableGroup();
                 return !!group && hasAvailableUpdate(group, r());
               };
               const versionTransition = () => {
-                const group = installedGroup();
+                const group = updatableGroup();
                 return group
                   ? formatVersionTransition(groupInstalledVersion(group), r().version)
                   : null;
@@ -281,7 +286,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                                 tone="primary"
                                 disabled={props.owner.disabled()}
                                 onPress={() => {
-                                  const group = installedGroup();
+                                  const group = updatableGroup();
                                   if (group) void props.owner.updateCommunity(r().name, group);
                                 }}
                               />
@@ -290,7 +295,7 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                                 tone="quiet"
                                 disabled={props.owner.disabled()}
                                 onPress={() => {
-                                  const group = installedGroup();
+                                  const group = updatableGroup() ?? installedGroup();
                                   if (group)
                                     props.owner.open({
                                       request: props.owner.action(),

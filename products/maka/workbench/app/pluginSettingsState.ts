@@ -45,12 +45,13 @@ import {
   buildRemovePluginEdits,
   buildUpgradeCompositionEdits,
   findCommunityGroup,
+  findInstalledGroupForCommunityRepo,
   formatVersionLabel,
   formatVersionTransition,
   groupInstalledVersion,
   hasAvailableUpdate,
-  inferCommunityRepoFromBaseName,
   isGroupAtRevision,
+  isGroupFromCommunityRepo,
   isRemovablePluginGroup,
   matchCommunityRepo,
   planInPlaceUpgrade,
@@ -747,6 +748,14 @@ export function createPluginSettings(
     communityGroup(repo: string, packageId?: string | null) {
       return findCommunityGroup(allGroups(), repo, packageId, installedCommunityIds());
     },
+    marketplaceInstalledGroup(repo: string, packageId?: string | null) {
+      return findInstalledGroupForCommunityRepo(
+        allGroups(),
+        repo,
+        packageId,
+        installedCommunityIds(),
+      );
+    },
     communityInstance(repo: string, packageId?: string | null) {
       return this.communityGroup(repo, packageId)?.primary;
     },
@@ -859,13 +868,12 @@ export function createPluginSettings(
         !current ||
         !group ||
         !isRemovablePluginGroup(group) ||
+        !isGroupFromCommunityRepo(group, repo, installedCommunityIds()) ||
         disabled() ||
         !/^[\w.-]+\/[\w.-]+$/.test(repo)
       ) {
         return;
       }
-      const knownRepo = inferCommunityRepoFromBaseName(group.baseName);
-      if (knownRepo && knownRepo.toLowerCase() !== repo.toLowerCase()) return;
       return operations.run(
         async () => {
           updateCheckGeneration += 1;
@@ -892,10 +900,12 @@ export function createPluginSettings(
             // detailFields immediately so subsequent actions never send a stale revision on
             // same-revision returns or editComposition failures.
             syncSourceRevision(source);
-            installedCommunityIds.set({
-              ...installedCommunityIds(),
-              [repo]: pkg.id,
-            });
+            if (pkg.id === group.primary.package.id) {
+              installedCommunityIds.set({
+                ...installedCommunityIds(),
+                [repo]: pkg.id,
+              });
+            }
 
             if (isGroupAtRevision(group, pkg, entries)) {
               const name = pluginTitle(group.primary);
@@ -1213,10 +1223,6 @@ export function createPluginSettings(
               throw new Error(
                 downloaded.diagnostic ?? downloaded.reason ?? tr('Refresh and try again.'),
               );
-            installedCommunityIds.set({
-              ...installedCommunityIds(),
-              [repo]: downloaded.value.package.id,
-            });
             if (
               !current.instances.some((item) => item.package.id === downloaded.value.package.id)
             ) {
@@ -1387,6 +1393,10 @@ export function createPluginSettings(
                 throw new Error(
                   inserted.diagnostic ?? inserted.reason ?? tr('Refresh and try again.'),
                 );
+              installedCommunityIds.set({
+                ...installedCommunityIds(),
+                [repo]: downloaded.value.package.id,
+              });
             }
             await host.refresh();
           } finally {

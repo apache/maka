@@ -25,11 +25,13 @@ import {
   buildUpgradeCompositionEdits,
   compareVersions,
   findCommunityGroup,
+  findInstalledGroupForCommunityRepo,
   formatVersionLabel,
   formatVersionTransition,
   hasAvailableUpdate,
   inferCommunityRepoFromBaseName,
   isGroupAtRevision,
+  isGroupFromCommunityRepo,
   isNewerVersion,
   isRemovablePluginGroup,
   matchCommunityRepo,
@@ -447,6 +449,14 @@ test('inferCommunityRepoFromBaseName and matchCommunityRepo handle community slu
   assert.equal(matchCommunityRepo(builtin, [spoofedBuiltin]), null);
   assert.equal(resolveCommunityRepoSlug(builtin, [spoofedBuiltin]), null);
   assert.equal(findCommunityGroup([builtin], 'evil/fake-notes', 'maka.notes'), undefined);
+  assert.equal(
+    findInstalledGroupForCommunityRepo([builtin], 'evil/fake-notes', 'maka.notes'),
+    undefined,
+  );
+  assert.equal(
+    isGroupFromCommunityRepo(builtin, 'evil/fake-notes', { 'evil/fake-notes': 'maka.notes' }),
+    false,
+  );
   assert.throws(
     () =>
       planInPlaceUpgrade({
@@ -485,6 +495,21 @@ test('inferCommunityRepoFromBaseName and matchCommunityRepo handle community slu
     undefined,
   );
   assert.equal(findCommunityGroup([acmeGroup], 'ACME/demo', 'community.demo'), acmeGroup);
+  assert.equal(
+    findInstalledGroupForCommunityRepo([acmeGroup], 'evil/demo', 'community.demo', {
+      'evil/demo': 'community.demo',
+    }),
+    undefined,
+  );
+  assert.equal(
+    findInstalledGroupForCommunityRepo([acmeGroup], 'ACME/demo', 'community.demo'),
+    acmeGroup,
+  );
+  assert.equal(isGroupFromCommunityRepo(acmeGroup, 'ACME/demo'), true);
+  assert.equal(
+    isGroupFromCommunityRepo(acmeGroup, 'evil/demo', { 'evil/demo': 'community.demo' }),
+    false,
+  );
 
   const [customGroup] = groupManagedInstances([
     makeInstance({
@@ -513,6 +538,32 @@ test('inferCommunityRepoFromBaseName and matchCommunityRepo handle community slu
     customGroup,
   );
   assert.equal(findCommunityGroup([customGroup], 'ACME/demo', undefined, recorded), customGroup);
+  assert.equal(
+    findInstalledGroupForCommunityRepo([customGroup], 'evil/demo', 'community.demo', recorded),
+    undefined,
+  );
+  assert.equal(
+    findInstalledGroupForCommunityRepo([customGroup], 'ACME/demo', 'community.demo', recorded),
+    customGroup,
+  );
+  assert.equal(isGroupFromCommunityRepo(customGroup, 'ACME/demo', recorded), true);
+  assert.equal(isGroupFromCommunityRepo(customGroup, 'evil/demo', recorded), false);
+
+  assert.equal(matchCommunityRepo(customGroup, [evilClone, acmeRepo]), null);
+  assert.equal(resolveCommunityRepoSlug(customGroup, [evilClone, acmeRepo]), null);
+  assert.equal(findCommunityGroup([customGroup], 'evil/demo', 'community.demo'), undefined);
+  assert.equal(findCommunityGroup([customGroup], 'ACME/demo', 'community.demo'), undefined);
+  assert.equal(isGroupFromCommunityRepo(customGroup, 'ACME/demo'), false);
+  assert.equal(isGroupFromCommunityRepo(customGroup, 'evil/demo'), false);
+  assert.equal(
+    findInstalledGroupForCommunityRepo([customGroup], 'ACME/demo', 'community.demo'),
+    customGroup,
+  );
+  assert.equal(
+    findInstalledGroupForCommunityRepo([customGroup], 'evil/demo', 'community.demo'),
+    customGroup,
+  );
+  assert.equal(findInstalledGroupForCommunityRepo([customGroup], 'ACME/demo'), undefined);
 });
 
 test('buildUpgradeCompositionEdits removes replaced entries before same-name insertions on shape switches', () => {

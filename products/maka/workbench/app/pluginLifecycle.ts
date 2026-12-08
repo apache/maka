@@ -185,6 +185,27 @@ function recordedCommunityReposForPackage(
   return repos;
 }
 
+function knownCommunityReposForGroup(
+  group: Pick<PluginEntryGroup, 'baseName' | 'primary' | 'members'>,
+  installedCommunityIds: Readonly<Record<string, string>>,
+): string[] {
+  if (!isRemovablePluginGroup(group)) return [];
+  const inferred = inferCommunityRepoFromBaseName(group.baseName);
+  if (inferred) return [inferred];
+  return recordedCommunityReposForPackage(group.primary.package.id, installedCommunityIds);
+}
+
+export function isGroupFromCommunityRepo(
+  group: Pick<PluginEntryGroup, 'baseName' | 'primary' | 'members'>,
+  repo: string,
+  installedCommunityIds: Readonly<Record<string, string>> = {},
+): boolean {
+  const lower = repo.toLowerCase();
+  return knownCommunityReposForGroup(group, installedCommunityIds).some(
+    (origin) => origin.toLowerCase() === lower,
+  );
+}
+
 export function findCommunityGroup<
   G extends Pick<PluginEntryGroup, 'baseName' | 'primary' | 'members'>,
 >(
@@ -206,19 +227,30 @@ export function findCommunityGroup<
   )?.[1];
   const resolvedId = packageId || recordedIdForRepo;
   if (!resolvedId) return undefined;
-  return removableGroups.find((group) => {
-    if (group.primary.package.id !== resolvedId) return false;
-    const inferred = inferCommunityRepoFromBaseName(group.baseName);
-    if (inferred) return inferred.toLowerCase() === lower;
-    const recordedRepos = recordedCommunityReposForPackage(
-      group.primary.package.id,
-      installedCommunityIds,
-    );
-    if (recordedRepos.length > 0) {
-      return recordedRepos.some((repoName) => repoName.toLowerCase() === lower);
-    }
-    return true;
-  });
+  return removableGroups.find(
+    (group) =>
+      group.primary.package.id === resolvedId &&
+      isGroupFromCommunityRepo(group, repo, installedCommunityIds),
+  );
+}
+
+export function findInstalledGroupForCommunityRepo<
+  G extends Pick<PluginEntryGroup, 'baseName' | 'primary' | 'members'>,
+>(
+  groups: readonly G[],
+  repo: string,
+  packageId?: string | null,
+  installedCommunityIds: Readonly<Record<string, string>> = {},
+): G | undefined {
+  const knownOrigin = findCommunityGroup(groups, repo, packageId, installedCommunityIds);
+  if (knownOrigin) return knownOrigin;
+  if (!packageId) return undefined;
+  return groups.find(
+    (group) =>
+      isRemovablePluginGroup(group) &&
+      group.primary.package.id === packageId &&
+      knownCommunityReposForGroup(group, installedCommunityIds).length === 0,
+  );
 }
 
 export function matchCommunityRepo<T extends CommunityRepoMetadata>(
@@ -226,27 +258,15 @@ export function matchCommunityRepo<T extends CommunityRepoMetadata>(
   repos: readonly T[],
   installedCommunityIds: Readonly<Record<string, string>> = {},
 ): T | null {
-  if (!isRemovablePluginGroup(group)) return null;
+  const origins = knownCommunityReposForGroup(group, installedCommunityIds);
+  if (origins.length === 0) return null;
   const packageId = group.primary.package.id;
-  const inferred = inferCommunityRepoFromBaseName(group.baseName);
-  if (inferred) {
-    const needle = inferred.toLowerCase();
-    return (
-      repos.find(
-        (repo) => repo.name.toLowerCase() === needle && (!repo.id || repo.id === packageId),
-      ) ?? null
-    );
-  }
-  const recordedRepos = recordedCommunityReposForPackage(packageId, installedCommunityIds);
-  if (recordedRepos.length > 0) {
-    const needles = new Set(recordedRepos.map((repoName) => repoName.toLowerCase()));
-    return (
-      repos.find(
-        (repo) => needles.has(repo.name.toLowerCase()) && (!repo.id || repo.id === packageId),
-      ) ?? null
-    );
-  }
-  return repos.find((repo) => repo.id === packageId) ?? null;
+  const needles = new Set(origins.map((origin) => origin.toLowerCase()));
+  return (
+    repos.find(
+      (repo) => needles.has(repo.name.toLowerCase()) && (!repo.id || repo.id === packageId),
+    ) ?? null
+  );
 }
 
 export function resolveCommunityRepoSlug(
@@ -254,23 +274,10 @@ export function resolveCommunityRepoSlug(
   repos: readonly CommunityRepoMetadata[],
   installedCommunityIds: Readonly<Record<string, string>> = {},
 ): string | null {
-  if (!isRemovablePluginGroup(group)) return null;
-  const inferred = inferCommunityRepoFromBaseName(group.baseName);
-  if (inferred) {
-    const needle = inferred.toLowerCase();
-    const matched = repos.find(
-      (repo) =>
-        repo.name.toLowerCase() === needle && (!repo.id || repo.id === group.primary.package.id),
-    );
-    return matched ? matched.name : inferred;
-  }
+  const origins = knownCommunityReposForGroup(group, installedCommunityIds);
+  if (origins.length === 0) return null;
   const matched = matchCommunityRepo(group, repos, installedCommunityIds);
-  if (matched) return matched.name;
-  const recordedRepos = recordedCommunityReposForPackage(
-    group.primary.package.id,
-    installedCommunityIds,
-  );
-  return recordedRepos[0] ?? null;
+  return matched ? matched.name : origins[0];
 }
 
 export function isRemovablePluginGroup(
