@@ -136,7 +136,9 @@ export function RoomMessageRow(props: {
 
   const isHuman = () => props.message().author.kind === 'human';
   const isDeleted = () => Boolean(props.message().deletedAt);
-  const inlineSegments = computed(() => roomInlineSegments(props.message().content.text));
+  const inlineSegments = computed(() =>
+    isHuman() ? roomInlineSegments(props.message().content.text) : null,
+  );
   const authorId = () => roomAuthorSession(props.message());
 
   effect(() => {
@@ -226,7 +228,7 @@ export function RoomMessageRow(props: {
               onSelectionChange={(event) => selection.set(event.text, 'body')}
             >
               <If
-                when={isHuman() && inlineSegments() !== null}
+                when={inlineSegments() !== null}
                 else={
                   <MarkdownBody
                     selectable={false}
@@ -248,19 +250,25 @@ export function RoomMessageRow(props: {
               >
                 <Text style={{ ...readingTextStyle(), color: C.text }}>
                   <Each
-                    of={(inlineSegments() ?? []).map((segment, index) => ({ segment, index }))}
-                    key={({ segment, index }) =>
-                      `${index}:${segment.kind === 'text' ? segment.text : segment.target + segment.label}`
+                    of={inlineSegments() ?? []}
+                    key={(segment, index) =>
+                      segment.kind === 'text'
+                        ? `${index}:t\0${segment.text}`
+                        : `${index}:m\0${segment.target}\0${segment.label}`
                     }
                   >
                     {(item) => {
-                      const segment = item().segment;
+                      const segment = item();
                       return segment.kind === 'text' ? (
                         <Text>{segment.text}</Text>
                       ) : (
                         <Text
                           role="link"
-                          style={{ color: C.accentText }}
+                          style={{
+                            color: C.accentText,
+                            textDecorationLine: 'underline',
+                            textDecorationColor: C.accentText + '66',
+                          }}
                           onPress={() => void props.onOpenLink(segment.target, () => false)}
                         >
                           {segment.label}

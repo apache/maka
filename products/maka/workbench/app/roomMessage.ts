@@ -311,11 +311,20 @@ export function buildRoomMentionChoices(options: {
   return rows;
 }
 
-const INLINE_MENTION_RE =
-  /\[@(?:\\[^\r\n]|[^\]\\\r\n])+\]\((?:maka:\/\/session\/([A-Za-z0-9_-]+)|(maka:\/\/root\/[a-f0-9]{64}\/session\/[A-Za-z0-9_-]+))\)/g;
+const INLINE_LABEL_BODY = String.raw`(?:\\[^\r\n]|[^\]\\\r\n])+`;
+const LOCAL_SESSION_ID = String.raw`[A-Za-z0-9_-]+`;
+const QUALIFIED_SESSION_URI = String.raw`maka:\/\/root\/[a-f0-9]{64}\/session\/${LOCAL_SESSION_ID}`;
+const ROLE_SLUG = String.raw`[a-z0-9][a-z0-9_-]*`;
 
-const INLINE_ROLE_MENTION_RE =
-  /\[@(?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka:\/\/role\/([a-z0-9][a-z0-9_-]*)\)/g;
+const INLINE_MENTION_RE = new RegExp(
+  String.raw`\[@${INLINE_LABEL_BODY}\]\((?:maka:\/\/session\/(${LOCAL_SESSION_ID})|(${QUALIFIED_SESSION_URI}))\)`,
+  'g',
+);
+
+const INLINE_ROLE_MENTION_RE = new RegExp(
+  String.raw`\[@${INLINE_LABEL_BODY}\]\(maka:\/\/role\/(${ROLE_SLUG})\)`,
+  'g',
+);
 
 function isBlockquoteLine(line: string): boolean {
   return line.trimStart().startsWith('>');
@@ -398,40 +407,35 @@ export type RoomInlineSegment =
   | { kind: 'text'; text: string }
   | { kind: 'mention'; label: string; target: string };
 
-const INLINE_TOKEN_RE =
-  /\[([@#](?:\\[^\r\n]|[^\]\\\r\n])+)\]\((maka:\/\/(?:session|role)\/[A-Za-z0-9_-]+|maka:\/\/root\/[a-f0-9]{64}\/session\/[A-Za-z0-9_-]+)\)/g;
+const INLINE_TOKEN_RE = new RegExp(
+  String.raw`\[([@#]${INLINE_LABEL_BODY})\]\((maka:\/\/session\/${LOCAL_SESSION_ID}|${QUALIFIED_SESSION_URI})\)|\[(@${INLINE_LABEL_BODY})\]\((maka:\/\/role\/${ROLE_SLUG})\)`,
+  'g',
+);
 
-/**
- * A one-line human message whose only Markdown is inline `@` / `#` tokens, split into
- * text and tokens so its bubble keeps its natural width; `null` when it needs the
- * Markdown renderer, which takes the bubble's full width.
- */
+const LINE_START_MARKDOWN_RE = /^(?: {4}|\t)|^\s*(?:[-+=]|\d+[.)])/;
+const INLINE_MARKDOWN_RE = /[#*_~`\[\]<>!\\&@$]|https?:|www\./i;
+
 export function roomInlineSegments(text: string): RoomInlineSegment[] | null {
-  if (/[\r\n]/.test(text)) return null;
+  if (/[\r\n]/.test(text) || LINE_START_MARKDOWN_RE.test(text)) return null;
   const segments: RoomInlineSegment[] = [];
   const plain = (value: string) => {
-    if (roomTextNeedsMarkdown(value)) return false;
+    if (INLINE_MARKDOWN_RE.test(value)) return false;
     if (value) segments.push({ kind: 'text', text: value });
     return true;
   };
   let at = 0;
   for (const match of text.matchAll(INLINE_TOKEN_RE)) {
     if (!plain(text.slice(at, match.index))) return null;
+    const rawLabel = match[1] ?? match[3]!;
+    const target = match[2] ?? match[4]!;
     segments.push({
       kind: 'mention',
-      label: match[1]!.replace(/\\([\[\]\\])/g, '$1'),
-      target: match[2]!,
+      label: rawLabel.replace(/\\([\[\]\\])/g, '$1'),
+      target,
     });
     at = match.index + match[0].length;
   }
   return plain(text.slice(at)) ? segments : null;
-}
-
-/** Match SkillMessage's plain-vs-markdown heuristic so plain human prose keeps its natural bubble width. */
-function roomTextNeedsMarkdown(text: string): boolean {
-  if (!text) return false;
-  if (/[\r\n]|!\[/.test(text)) return true;
-  return /[#*_~`\[\]<>!\\&@$]|^(?: {4}|\t)|^\s*(?:[-+=]|\d+[.)])|https?:|www\./i.test(text);
 }
 
 // One lightness and a moderate chroma (OKLCH L 0.54, C 0.08) around the hue wheel, so no
