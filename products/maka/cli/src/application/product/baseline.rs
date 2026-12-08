@@ -211,8 +211,9 @@ mod tests {
         package_id: &str,
         child_slot: &str,
         identity_slots: &[&str],
+        expected_binding: &str,
         expected_contributions: &[&str],
-    ) -> PreparedApplication {
+    ) -> (Input, Vec<Package>, PreparedApplication) {
         let (bundled, authoring) = super::super::load_product().unwrap();
         let release = super::super::bundle_fingerprint().unwrap();
         let workspace = tempfile::tempdir().unwrap();
@@ -313,7 +314,8 @@ mod tests {
             .chain([rebased_baseline])
             .collect();
         let upgraded =
-            PreparedApplication::new(rebased_input, Vec::new(), upgraded_packages).unwrap();
+            PreparedApplication::new(rebased_input.clone(), Vec::new(), upgraded_packages.clone())
+                .unwrap();
         let instance = upgraded
             .plan()
             .instances()
@@ -323,8 +325,11 @@ mod tests {
         assert_eq!(instance.package.id, package_id);
         assert_eq!(instance.use_package, PackageUse::Ui);
         assert!(
-            !instance.bindings.get("agent").map_or(true, Vec::is_empty),
-            "{child_slot} must bind the agent service"
+            !instance
+                .bindings
+                .get(expected_binding)
+                .map_or(true, Vec::is_empty),
+            "{child_slot} must bind the {expected_binding} service"
         );
         let ui = instance
             .ui_entry()
@@ -335,16 +340,17 @@ mod tests {
                 "{child_slot} must contribute {contribution}"
             );
         }
-        upgraded
+        (rebased_input, upgraded_packages, upgraded)
     }
 
     #[tokio::test]
     async fn rebase_adds_quick_qa_ui_in_place_while_preserving_existing_identities() {
-        assert_rebase_adds_ui_child(
+        let _ = assert_rebase_adds_ui_child(
             "pre-quick-qa-baseline",
             "maka.quick-qa",
             "quick-qa-ui",
             &["quick-qa", "quick-qa-ui"],
+            "agent",
             &["tool", "question", "preferences"],
         )
         .await;
@@ -352,11 +358,12 @@ mod tests {
 
     #[tokio::test]
     async fn rebase_adds_quick_chat_ui_in_place_while_preserving_existing_identities() {
-        let upgraded = assert_rebase_adds_ui_child(
+        let (_, _, upgraded) = assert_rebase_adds_ui_child(
             "pre-quick-chat-baseline",
             "maka.quick-chat",
             "quick-chat-ui",
             &["quick-chat", "quick-chat-ui"],
+            "agent",
             &["tool"],
         )
         .await;
@@ -375,6 +382,87 @@ mod tests {
                 .contributions
                 .contains_key("quickConversations"),
             "conversations-ui must no longer contribute quickConversations"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebase_adds_quick_notes_ui_in_place_and_allows_disabling_core_notes() {
+        let (mut disabled_input, upgraded_packages, upgraded) = assert_rebase_adds_ui_child(
+            "pre-quick-notes-baseline",
+            "maka.quick-notes",
+            "quick-notes-ui",
+            &["quick-notes", "quick-notes-ui"],
+            "notes",
+            &["tool"],
+        )
+        .await;
+
+        let quick_library = upgraded
+            .plan()
+            .instances()
+            .values()
+            .find(|inst| inst.path == ["quick-library-ui"])
+            .expect("rebased deployment must keep quick-library-ui");
+        let quick_library_ui = quick_library
+            .ui_entry()
+            .expect("quick-library-ui must expose a UI entry");
+        assert!(
+            !quick_library_ui.contributions.contains_key("notes"),
+            "quick-library-ui must no longer contribute notes"
+        );
+        assert!(
+            !quick_library_ui.contributions.contains_key("notesSettings"),
+            "quick-library-ui must no longer contribute notesSettings"
+        );
+
+        for path in [&["notes"][..], &["notes-ui"][..]] {
+            let segments: Vec<String> = path.iter().map(|s| (*s).to_owned()).collect();
+            disabled_input
+                .override_mut(&segments)
+                .expect("override slot for core notes")
+                .disabled = Some(true);
+        }
+        let with_notes_disabled = PreparedApplication::new(
+            disabled_input.clone(),
+            Vec::new(),
+            upgraded_packages.clone(),
+        )
+        .expect("disabling core notes must not be blocked by quick-notes-ui");
+        let quick_notes = with_notes_disabled
+            .plan()
+            .instances()
+            .values()
+            .find(|inst| inst.path == ["quick-notes-ui"])
+            .expect("quick-notes-ui must remain active when core notes is disabled");
+        assert!(
+            quick_notes
+                .bindings
+                .get("notes")
+                .map_or(true, Vec::is_empty),
+            "quick-notes-ui must drop its optional notes binding while core notes is disabled"
+        );
+
+        for path in [&["notes"][..], &["notes-ui"][..]] {
+            let segments: Vec<String> = path.iter().map(|s| (*s).to_owned()).collect();
+            disabled_input
+                .override_mut(&segments)
+                .expect("override slot for core notes")
+                .disabled = Some(false);
+        }
+        let reenabled = PreparedApplication::new(disabled_input, Vec::new(), upgraded_packages)
+            .expect("re-enabling core notes must restore quick-notes-ui binding");
+        let quick_notes_restored = reenabled
+            .plan()
+            .instances()
+            .values()
+            .find(|inst| inst.path == ["quick-notes-ui"])
+            .expect("quick-notes-ui must remain active after re-enabling notes");
+        assert!(
+            !quick_notes_restored
+                .bindings
+                .get("notes")
+                .map_or(true, Vec::is_empty),
+            "quick-notes-ui must restore its notes binding when core notes is re-enabled"
         );
     }
 }

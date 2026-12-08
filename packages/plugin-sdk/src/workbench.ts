@@ -694,7 +694,7 @@ export interface UiRuntime<Element = unknown> {
     current?: () => boolean,
   ): Promise<boolean>;
   handleStages(
-    handler: (contribution: UiContributionRef, options?: StageOpenOptions) => void,
+    handler: (contribution: UiContributionRef, options?: StageOpenOptions) => boolean | void,
   ): () => void;
   locale(): string;
   setLocale(locale: string): void;

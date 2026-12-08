@@ -159,7 +159,7 @@ export function createPlugins(application = nativeHost, local = application === 
   let subscription: UiSubscription | undefined;
   let desired: Catalog | null = null;
   let stageHandler:
-    | ((contribution: UiContributionRef, options?: StageOpenOptions) => void)
+    | ((contribution: UiContributionRef, options?: StageOpenOptions) => boolean | void)
     | undefined;
   const statusHandles = new Map<string, { api: UiStatusItems; dispose(): void }>();
   const leaseHandles = new Map<
@@ -706,10 +706,11 @@ export function createPlugins(application = nativeHost, local = application === 
       .catch((reason) => fail(entry, reason));
     return promise;
   };
-  const openStage = (contribution: Contribution, options?: StageOpenOptions) => {
-    if (reloading() || !current(contribution) || contribution.declaration.kind !== 'stage') return;
+  const openStage = (contribution: Contribution, options?: StageOpenOptions): boolean => {
+    if (reloading() || !current(contribution) || contribution.declaration.kind !== 'stage')
+      return false;
     if (!stageHandler) throw new Error('The selected root UI does not handle stage tabs.');
-    stageHandler(contribution, options);
+    return stageHandler(contribution, options) !== false;
   };
   const contextFor = (entry: PluginEntry): Context => {
     const state = entry.state();
@@ -1012,7 +1013,7 @@ export function createPlugins(application = nativeHost, local = application === 
       if (!match) return false;
       const contribution = stageByScheme().get(match[1].toLowerCase());
       if (!contribution) return false;
-      openStage(contribution, {
+      return openStage(contribution, {
         tabKey:
           contribution.declaration.kind === 'stage' && contribution.declaration.singleton
             ? contribution.id
@@ -1020,7 +1021,6 @@ export function createPlugins(application = nativeHost, local = application === 
         params: { uri },
         sessionId,
       });
-      return true;
     },
     handleStages(handler) {
       stageHandler = handler;

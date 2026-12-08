@@ -85,23 +85,28 @@ export type ResourceSection = 'launchpad' | 'files' | 'changes' | 'terminals' | 
 
 export type StageSectionTab = 'launchpad' | 'files' | 'changes' | 'terminals';
 
+export type StageScope =
+  | { readonly kind: 'session'; readonly sessionId: string }
+  | { readonly kind: 'root' };
+
 export type ResourceTab = {
   instance: number;
   identity: string;
-  sessionId: string;
   title: string;
 } & (
-  | { kind: 'file'; model: CurrentFileModel }
-  | { kind: 'diff'; model: CurrentDiffModel }
-  | { kind: 'image'; image: Pick<ImagePreview, 'uri'> }
-  | { kind: 'terminal'; model: TerminalModel }
+  | { kind: 'file'; sessionId: string; model: CurrentFileModel }
+  | { kind: 'diff'; sessionId: string; model: CurrentDiffModel }
+  | { kind: 'image'; sessionId: string; image: Pick<ImagePreview, 'uri'> }
+  | { kind: 'terminal'; sessionId: string; model: TerminalModel }
   | {
       kind: 'pr';
+      sessionId: string;
       repo?: { host: string; owner: string; repo: string };
       number: number;
     }
   | {
       kind: 'stage';
+      sessionId: string | null;
       contribution: UiContributionRef;
       tabKey: string;
       params: Signal<unknown>;
@@ -168,7 +173,11 @@ export function createResources(
   let navigatingHistory = false;
   let anchorNonce = 0;
   let nextInstance = 0;
-  const session = signal<string | null>(null);
+  const scope = signal<StageScope | null>(null);
+  const session = computed(() => {
+    const current = scope();
+    return current?.kind === 'session' ? current.sessionId : null;
+  });
   let pendingPreview: { sessionId: string } | null = null;
   let alive = true;
   let root: ViewRef | undefined;
@@ -223,9 +232,19 @@ export function createResources(
     navIndex.set(next.length - 1);
   };
 
-  const adopt = (selected: string | null) => {
+  const sameScope = (a: StageScope | null, b: StageScope | null): boolean => {
+    if (a === b) return true;
+    if (!a || !b || a.kind !== b.kind) return false;
+    return a.kind === 'root' || (b.kind === 'session' && a.sessionId === b.sessionId);
+  };
+
+  const scopeForSession = (sessionId: string | null): StageScope =>
+    sessionId !== null ? { kind: 'session', sessionId } : { kind: 'root' };
+
+  const adoptScope = (next: StageScope | null) => {
     pendingPreview = null;
-    if (selected !== session()) {
+    const prev = scope();
+    if (!sameScope(next, prev)) {
       imageViewer.set(null);
       overlays.set([]);
       fullscreen.set(false);
@@ -238,23 +257,30 @@ export function createResources(
           tab.model.suspend();
         } else dispose(tab);
       }
-      if (session() && drafts.length) parked.set(session()!, drafts);
-      tabs.set(selected ? (parked.get(selected) ?? []) : []);
-      if (selected) parked.delete(selected);
+      const prevSession = prev?.kind === 'session' ? prev.sessionId : null;
+      const nextSession = next?.kind === 'session' ? next.sessionId : null;
+      if (prevSession && drafts.length) parked.set(prevSession, drafts);
+      tabs.set(nextSession ? (parked.get(nextSession) ?? []) : []);
+      if (nextSession) parked.delete(nextSession);
       resetHistory();
       shown.set(false);
       active.set('launchpad');
       focusRequest.set(false);
       instance.set(instance() + 1);
-      session.set(selected);
+      scope.set(next);
       opener = undefined;
     }
   };
 
+  const adopt = (selected: string | null) =>
+    adoptScope(selected !== null ? { kind: 'session', sessionId: selected } : null);
+
   effect(() => {
     const sessions = options.sessions();
     untracked(() => {
-      if (session() !== null && !sessions.includes(session()!)) adopt(null);
+      const current = scope();
+      if (current?.kind === 'session' && !sessions.includes(current.sessionId)) adoptScope(null);
+      if (current?.kind === 'root' && sessions.length > 0 && fullscreen()) fullscreen.set(false);
       if (pendingPreview && !sessions.includes(pendingPreview.sessionId)) pendingPreview = null;
       for (const id of headers.keys()) if (!sessions.includes(id)) headers.delete(id);
       for (const id of lastTerminal.keys()) if (!sessions.includes(id)) lastTerminal.delete(id);
@@ -342,6 +368,11 @@ export function createResources(
   const admits = (sessionId: string) =>
     alive && !options.blocked() && options.sessions().includes(sessionId);
 
+  const admitsRoot = () => alive && !options.blocked();
+
+  const admitsScope = (target: StageScope) =>
+    target.kind === 'session' ? admits(target.sessionId) : admitsRoot();
+
   const reveal = () => {
     if (!shown()) {
       instance.set(instance() + 1);
@@ -350,9 +381,11 @@ export function createResources(
     shown.set(true);
   };
 
-  const select = (target: { sessionId: string; instance: number }) => {
+  const select = (target: { sessionId: string | null; instance: number }) => {
+    const targetScope = scopeForSession(target.sessionId);
     if (
-      !admits(target.sessionId) ||
+      !admitsScope(targetScope) ||
+      !sameScope(scope(), targetScope) ||
       !tabs().some((tab) => tab.instance === target.instance && tab.sessionId === target.sessionId)
     )
       return;
@@ -407,9 +440,14 @@ export function createResources(
     tabs.set(current.map((t) => (t.instance === instanceId ? { ...t, title: nextTitle } : t)));
   };
 
-  const open = (sessionId: string, identity: string, build: (instance: number) => ResourceTab) => {
-    if (!admits(sessionId)) return undefined;
-    adopt(sessionId);
+  const openInScope = (
+    targetScope: StageScope,
+    identity: string,
+    build: (instance: number) => ResourceTab,
+  ) => {
+    if (!admitsScope(targetScope)) return undefined;
+    const wasShown = shown();
+    adoptScope(targetScope);
     imageViewer.set(null);
     let tab = tabs().find((candidate) => candidate.identity === identity);
     if (!tab) {
@@ -418,18 +456,26 @@ export function createResources(
     }
     active.set(tab.instance);
     reveal();
+    if (targetScope.kind === 'root' && !wasShown) fullscreen.set(true);
     focusRequest.set(true);
     return tab;
   };
 
-  const resolveSessionForStage = (requested?: string | null): string | null => {
+  const open = (sessionId: string, identity: string, build: (instance: number) => ResourceTab) =>
+    openInScope({ kind: 'session', sessionId }, identity, build);
+
+  const resolveScopeForStage = (
+    requested: string | null | undefined,
+    allowRoot: boolean,
+  ): StageScope | null => {
     if (requested !== undefined && requested !== null && requested !== '') {
-      return admits(requested) ? requested : null;
+      return admits(requested) ? { kind: 'session', sessionId: requested } : null;
     }
-    const current = session();
-    if (current && admits(current)) return current;
+    const current = scope();
+    if (current?.kind === 'session' && admits(current.sessionId)) return current;
     const available = options.sessions()[0] ?? null;
-    return available && admits(available) ? available : null;
+    if (available && admits(available)) return { kind: 'session', sessionId: available };
+    return allowRoot && admitsRoot() ? { kind: 'root' } : null;
   };
 
   const openPluginStage = (
@@ -437,9 +483,12 @@ export function createResources(
     stageOptions?: StageOpenOptions,
   ): boolean => {
     if (contribution.declaration.kind !== 'stage') return false;
-    const targetSession = resolveSessionForStage(stageOptions?.sessionId);
-    if (!targetSession) return false;
-    if (contribution.instance.package?.id === 'maka.agent.workspace-files') {
+    const workspaceOwned = contribution.instance.package?.id === 'maka.agent.workspace-files';
+    const targetScope = resolveScopeForStage(stageOptions?.sessionId, !workspaceOwned);
+    if (!targetScope) return false;
+    if (workspaceOwned) {
+      if (targetScope.kind !== 'session') return false;
+      const targetSession = targetScope.sessionId;
       if (contribution.id === 'terminals') {
         inventory({ sessionId: targetSession, kind: 'terminals' });
         return true;
@@ -464,14 +513,15 @@ export function createResources(
       title: resolveUiText(contribution.declaration.title, options.runtime?.locale()),
       ...(contribution.declaration.icon ? { icon: contribution.declaration.icon } : {}),
     };
+    const tabSessionId = targetScope.kind === 'session' ? targetScope.sessionId : null;
     let created = false;
-    const tab = open(targetSession, identity, (instance) => {
+    const tab = openInScope(targetScope, identity, (instance) => {
       created = true;
       return {
         kind: 'stage',
         instance,
         identity,
-        sessionId: targetSession,
+        sessionId: tabSessionId,
         title: defaultMeta.title,
         contribution,
         tabKey,
@@ -701,9 +751,11 @@ export function createResources(
     }
   };
 
-  const inventory = (target: { sessionId: string; kind: ResourceSection }) => {
-    if (!admits(target.sessionId)) return;
-    adopt(target.sessionId);
+  const inventory = (target: { sessionId: string | null; kind: ResourceSection }) => {
+    if (target.sessionId === null && target.kind !== 'launchpad') return;
+    const targetScope = scopeForSession(target.sessionId);
+    if (!admitsScope(targetScope)) return;
+    adoptScope(targetScope);
     imageViewer.set(null);
     const stageSection: StageSectionTab =
       target.kind === 'agent-terminals' ? 'terminals' : target.kind;
@@ -715,20 +767,24 @@ export function createResources(
     reveal();
   };
 
-  const applyNavStep = (sessionId: string, step: NavStep) => {
+  const applyNavStep = (targetScope: StageScope, step: NavStep) => {
     navigatingHistory = true;
     try {
+      const sid = targetScope.kind === 'session' ? targetScope.sessionId : null;
       if (step.kind === 'section') {
-        inventory({ sessionId, kind: step.section });
+        inventory({ sessionId: sid, kind: step.section });
       } else if (step.kind === 'file') {
-        if (step.rawSource) openFileRaw(step.target, undefined, sessionId);
-        else openFile(step.target, undefined, sessionId);
+        if (!sid) return;
+        if (step.rawSource) openFileRaw(step.target, undefined, sid);
+        else openFile(step.target, undefined, sid);
       } else if (step.kind === 'diff') {
+        if (!sid) return;
         openDiff(step.target);
       } else if (step.kind === 'pr') {
+        if (!sid) return;
         openPullRequest(step.target);
       } else if (step.kind === 'stage') {
-        openStageRoute(step.route, sessionId);
+        openStageRoute(step.route, sid);
       }
     } finally {
       navigatingHistory = false;
@@ -739,23 +795,23 @@ export function createResources(
   const canGoForward = computed(() => navIndex() >= 0 && navIndex() + 1 < navStack().length);
 
   const goBack = () => {
-    const sid = session();
-    if (!sid || !canGoBack()) return;
+    const current = scope();
+    if (!current || !canGoBack()) return;
     const nextIdx = navIndex() - 1;
     const step = navStack()[nextIdx];
     if (!step) return;
     navIndex.set(nextIdx);
-    applyNavStep(sid, step);
+    applyNavStep(current, step);
   };
 
   const goForward = () => {
-    const sid = session();
-    if (!sid || !canGoForward()) return;
+    const current = scope();
+    if (!current || !canGoForward()) return;
     const nextIdx = navIndex() + 1;
     const step = navStack()[nextIdx];
     if (!step) return;
     navIndex.set(nextIdx);
-    applyNavStep(sid, step);
+    applyNavStep(current, step);
   };
 
   const hide = () => {
@@ -788,9 +844,7 @@ export function createResources(
     const rt = options.runtime;
     if (!rt) return;
     cleanup(
-      rt.handleStages((contribution, stageOptions) => {
-        openPluginStage(contribution, stageOptions);
-      }),
+      rt.handleStages((contribution, stageOptions) => openPluginStage(contribution, stageOptions)),
     );
   });
 
@@ -802,8 +856,9 @@ export function createResources(
     return null;
   };
 
-  const closeTab = async (target: { sessionId: string; instance: number }) => {
-    if (!admits(target.sessionId)) return;
+  const closeTab = async (target: { sessionId: string | null; instance: number }) => {
+    const targetScope = scopeForSession(target.sessionId);
+    if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
     const tab = tabs().find((tab) => tab.instance === target.instance);
     if (!tab) return;
     if (tab.kind === 'file' && (tab.model.dirty() || tab.model.saving())) {
@@ -835,8 +890,9 @@ export function createResources(
     }
   };
 
-  const closeSection = (target: { sessionId: string; section: StageSectionTab }) => {
-    if (!admits(target.sessionId)) return;
+  const closeSection = (target: { sessionId: string | null; section: StageSectionTab }) => {
+    const targetScope = scopeForSession(target.sessionId);
+    if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
     const nextSecs = openSections().filter((s) => s !== target.section);
     openSections.set(nextSecs);
     if (target.section === 'terminals') {
@@ -861,19 +917,25 @@ export function createResources(
   };
 
   const reorderSection = (target: {
-    sessionId: string;
+    sessionId: string | null;
     section: StageSectionTab;
     targetIndex: number;
   }) => {
-    if (!admits(target.sessionId)) return;
+    const targetScope = scopeForSession(target.sessionId);
+    if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
     const current = openSections();
     const from = current.indexOf(target.section);
     if (from < 0) return;
     openSections.set(moveArrayItem(current, from, target.targetIndex));
   };
 
-  const reorderTab = (target: { sessionId: string; instance: number; targetIndex: number }) => {
-    if (!admits(target.sessionId)) return;
+  const reorderTab = (target: {
+    sessionId: string | null;
+    instance: number;
+    targetIndex: number;
+  }) => {
+    const targetScope = scopeForSession(target.sessionId);
+    if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
     const all = tabs();
     const terminalTabs = all.filter((t) => t.kind === 'terminal');
     const nonTerm = all.filter((t) => t.kind !== 'terminal');
@@ -882,16 +944,23 @@ export function createResources(
     tabs.set([...terminalTabs, ...moveArrayItem(nonTerm, from, target.targetIndex)]);
   };
 
-  const close = (target: { sessionId: string; instance: number }) => {
-    if (!admits(target.sessionId) || target.instance !== instance()) return;
+  const close = (target: { sessionId: string | null; instance: number }) => {
+    const targetScope = scopeForSession(target.sessionId);
+    if (
+      !admitsScope(targetScope) ||
+      !sameScope(scope(), targetScope) ||
+      target.instance !== instance()
+    )
+      return;
     hide();
     opener?.();
   };
 
-  const openLaunchpad = (target: { sessionId: string }) => {
-    if (admits(target.sessionId)) {
+  const openLaunchpad = (target: { sessionId: string | null }) => {
+    const targetScope = scopeForSession(target.sessionId);
+    if (admitsScope(targetScope)) {
       inventory({ sessionId: target.sessionId, kind: 'launchpad' });
-      opener = headerOpener(target.sessionId);
+      opener = target.sessionId !== null ? headerOpener(target.sessionId) : undefined;
       focusRequest.set(true);
     }
   };
@@ -1396,6 +1465,7 @@ export function createResources(
     hide,
     close,
     instance,
+    scope,
     sessionId: session,
     activeTab,
     canGoBack,

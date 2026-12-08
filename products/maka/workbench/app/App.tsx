@@ -42,7 +42,11 @@ import type {
   QuoteRef,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { SideAskCard, SideCardFrame } from './SideQuestionCard';
-import type { UiModule, UiRootProps } from '../../../../packages/plugin-sdk/src/workbench.js';
+import type {
+  UiModule,
+  UiRootProps,
+  UiRuntime,
+} from '../../../../packages/plugin-sdk/src/workbench.js';
 import type {
   ModelSelection,
   UiTarget,
@@ -64,6 +68,8 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
+import { createLegacyQuickNotesMigrator } from './quick-notes-migration';
+import { settingsValue } from './settingsOperations';
 import { appIcons } from './appIcons';
 import { appUpdater } from './appUpdater';
 import {
@@ -197,6 +203,16 @@ function App(
   const serverSearch = signal(false);
   const roots = signal<RootInfo[]>([]);
   const appHost = createHost(uiHost);
+  const ensureLegacyNotesMigrated = createLegacyQuickNotesMigrator(
+    Storage,
+    async (input) => {
+      settingsValue((await appHost.settingsMutation('notes', 'create', input)).reply);
+    },
+    () => (platform.os === 'web' ? false : appHost.hasService('notes')),
+  );
+  if (platform.os !== 'web') {
+    void ensureLegacyNotesMigrated();
+  }
   const localRoot = () => roots().find(({ kind }) => kind === 'local');
   const currentRoot = () => roots().find((root) => root.rootId === rootId());
   const scopedSelection = (): ScopedSessionRef | null => {
@@ -305,6 +321,33 @@ function App(
     if (!rooms || !pending) return;
     pendingRoom.set(null);
     void rooms.open(pending.id).then(pending.resolve, () => pending.resolve(false));
+  });
+  const pendingStageUri = signal<{
+    uri: string;
+    targetRuntime: UiRuntime<JSX.Element>;
+    resolve(opened: boolean): void;
+  } | null>(null);
+  const cancelStageOpen = () => {
+    const pending = pendingStageUri();
+    pendingStageUri.set(null);
+    pending?.resolve(false);
+  };
+  cleanup(cancelStageOpen);
+  effect(() => {
+    const pending = pendingStageUri();
+    if (!pending) return;
+    if (
+      settingsOpened() ||
+      workspaceMode() !== 'conversations' ||
+      viewRuntime() !== pending.targetRuntime ||
+      !pending.targetRuntime.ready() ||
+      preview() === null
+    )
+      return;
+    pendingStageUri.set(null);
+    const opened = pending.targetRuntime.openStageUri(pending.uri);
+    if (opened) mainWindow?.focus();
+    pending.resolve(opened);
   });
   const lastAgent = signal<Selection | null>(selection().kind === 'agent' ? selection() : null);
   const settingsOpened = signal(saved?.settings !== null && saved?.settings !== undefined);
@@ -1050,6 +1093,42 @@ function App(
     mainWindow?.focus();
     return true;
   };
+  const openMainStageUri = async (
+    uri: string,
+    options?: { scope?: 'local' | 'current' },
+  ): Promise<boolean> => {
+    const trimmed = uri.trim();
+    if (!trimmed || !alive || blocked()) return false;
+    cancelStageOpen();
+    if (options?.scope === 'local' && !isLocal()) {
+      await showLocal();
+      if (!alive || blocked() || !isLocal()) return false;
+    }
+    if (workspaceMode() !== 'conversations') {
+      const switched = await switchWorkspace('conversations');
+      if (!switched || !alive || blocked()) return false;
+    }
+    if (settingsOpened()) {
+      navigationGeneration++;
+      settingsOpened.set(false);
+    }
+    const targetRuntime = options?.scope === 'local' ? runtime : viewRuntime();
+    if (!targetRuntime) return false;
+    if (
+      !settingsOpened() &&
+      workspaceMode() === 'conversations' &&
+      viewRuntime() === targetRuntime &&
+      targetRuntime.ready() &&
+      preview() !== null
+    ) {
+      const opened = targetRuntime.openStageUri(trimmed);
+      if (opened) mainWindow?.focus();
+      return opened;
+    }
+    return new Promise<boolean>((resolve) => {
+      pendingStageUri.set({ uri: trimmed, targetRuntime, resolve });
+    });
+  };
   const connectionDetails = signal(false);
   const connectionDiagnostic = () => {
     const reason = runtime.updateError();
@@ -1553,6 +1632,11 @@ function App(
             if (!(await closeLauncher())) return false;
             return showSession(id);
           }}
+          openMainStageUri={async (uri) => {
+            if (!(await closeLauncher())) return false;
+            return openMainStageUri(uri, { scope: 'local' });
+          }}
+          prepareUsage={ensureLegacyNotesMigrated}
           vacate={vacate}
           open={openAssistant}
           opened={launcherOpened}
@@ -1753,6 +1837,14 @@ function App(
                 navigationGeneration++;
                 settingsOpened.set(false);
                 void discover();
+              },
+              openStageUri: (uri) => {
+                const target = viewRuntime();
+                if (!target || !uri.trim() || !alive || blocked()) return false;
+                const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri.trim());
+                if (!match || !target.stageForScheme(match[1].toLowerCase())) return false;
+                void openMainStageUri(uri, { scope: 'current' });
+                return true;
               },
               get model() {
                 return settingsModel();

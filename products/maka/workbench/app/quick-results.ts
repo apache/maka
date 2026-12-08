@@ -159,6 +159,7 @@ export type LegacyLibraryToolId = 'links' | 'snippets' | 'notes';
 
 export const LEGACY_LIBRARY_ITEMS_KEY = 'maka.quick-library.items';
 const LEGACY_LIBRARY_USAGE_PREFIX = 'quick-library-ui/tool/';
+const LEGACY_LIBRARY_NOTES_USAGE_PREFIX = 'quick-library-ui/notes/';
 
 const LEGACY_USAGE_KEYS: readonly (readonly [legacy: string, current: string])[] = [
   ['conversations-ui/quickConversations/history', 'quick-qa-ui/tool/history'],
@@ -166,7 +167,8 @@ const LEGACY_USAGE_KEYS: readonly (readonly [legacy: string, current: string])[]
   ['conversations-ui/quickConversations/sessions', 'quick-chat-ui/tool/sessions'],
   ['quick-library-ui/tool/links', 'quick-library-ui/links/links'],
   ['quick-library-ui/tool/snippets', 'quick-library-ui/snippets/snippets'],
-  ['quick-library-ui/tool/notes', 'quick-library-ui/notes/notes'],
+  ['quick-library-ui/tool/notes', 'quick-notes-ui/tool/notes'],
+  ['quick-library-ui/notes/notes', 'quick-notes-ui/tool/notes'],
 ];
 
 const STATIC_LEGACY_LIBRARY_IDS = new Set(['links', 'snippets', 'notes']);
@@ -238,6 +240,20 @@ export function migrateUsage(
     }
     migrated = true;
   }
+  const noteSource = next ?? usage;
+  for (const key of Object.keys(noteSource)) {
+    if (!key.startsWith(LEGACY_LIBRARY_NOTES_USAGE_PREFIX)) continue;
+    const itemId = key.slice(LEGACY_LIBRARY_NOTES_USAGE_PREFIX.length);
+    if (!itemId || itemId === 'notes') continue;
+    if (next === null) next = { ...usage };
+    const legacy = next[key];
+    delete next[key];
+    if (legacy !== undefined) {
+      const currentKey = `quick-notes-ui/tool/${itemId}`;
+      next[currentKey] = mergeUsed(next[currentKey], legacy);
+    }
+    migrated = true;
+  }
   if (libraryKinds !== undefined && libraryKinds !== null) {
     const source = next ?? usage;
     for (const key of Object.keys(source)) {
@@ -248,7 +264,10 @@ export function migrateUsage(
       const itemId = key.slice(LEGACY_LIBRARY_USAGE_PREFIX.length);
       const toolId = libraryKinds.get(itemId);
       if (legacy !== undefined && toolId) {
-        const currentKey = `quick-library-ui/${toolId}/${itemId}`;
+        const currentKey =
+          toolId === 'notes'
+            ? `quick-notes-ui/tool/${itemId}`
+            : `quick-library-ui/${toolId}/${itemId}`;
         next[currentKey] = mergeUsed(next[currentKey], legacy);
       }
       migrated = true;

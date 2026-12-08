@@ -62,7 +62,7 @@ import { orderWorktrees } from './WorktreePicker';
 import type { WorkspaceFileTarget } from './workspaceFileState';
 
 export function StageLaunchpad(props: {
-  sessionId: string;
+  sessionId: string | null;
   reviewStore: ReviewStore;
   openTerminals(): void;
   openAgentTerminals(): void;
@@ -95,6 +95,12 @@ export function StageLaunchpad(props: {
 
   effect(() => {
     const sid = props.sessionId;
+    if (!sid) {
+      revisions.set(null);
+      githubRepo.set(null);
+      pulls.set([]);
+      return;
+    }
     const wt = props.reviewStore.activeWorktree(sid);
     const seq = ++loadSeq;
     void (async () => {
@@ -159,6 +165,10 @@ export function StageLaunchpad(props: {
     } else {
       stageResults.set([]);
     }
+    if (!sid) {
+      fileResults.set([]);
+      return;
+    }
     void (async () => {
       let sub: Awaited<ReturnType<typeof host.subscribe>> | null = null;
       try {
@@ -182,6 +192,7 @@ export function StageLaunchpad(props: {
   });
 
   const parsedPrNumber = computed(() => {
+    if (!props.sessionId) return null;
     const m = /^#?(\d+)$/.exec(query().trim());
     return m ? Number(m[1]) : null;
   });
@@ -250,6 +261,7 @@ export function StageLaunchpad(props: {
   };
 
   const openFileEntry = (path: WorkspacePath) => {
+    if (!props.sessionId) return;
     const title = host.pathLabel(path);
     props.openFile({
       sessionId: props.sessionId,
@@ -285,7 +297,12 @@ export function StageLaunchpad(props: {
 
   const newCards = () => {
     const declared = (props.runtime?.stages() ?? [])
-      .filter((item) => item.declaration.kind === 'stage' && item.declaration.launchpad)
+      .filter(
+        (item) =>
+          item.declaration.kind === 'stage' &&
+          item.declaration.launchpad &&
+          (props.sessionId !== null || item.instance.package?.id !== 'maka.agent.workspace-files'),
+      )
       .slice()
       .sort((a, b) => {
         const ao = a.declaration.kind === 'stage' ? (a.declaration.order ?? 100) : 100;
@@ -316,6 +333,7 @@ export function StageLaunchpad(props: {
         };
       });
     }
+    if (props.sessionId === null) return [];
     return [
       {
         id: 'terminal',
@@ -372,7 +390,11 @@ export function StageLaunchpad(props: {
           >
             <View
               role="button"
-              accessibilityLabel={tr('Search files, PR #number, or branch…')}
+              accessibilityLabel={
+                props.sessionId !== null
+                  ? tr('Search files, PR #number, or branch…')
+                  : tr('Search…')
+              }
               onPress={() => searchInput?.focus()}
               style={{
                 position: 'absolute',
@@ -391,8 +413,16 @@ export function StageLaunchpad(props: {
               value={query()}
               onChange={({ value }) => query.set(value)}
               onSubmit={submitSearch}
-              placeholder={tr('Search files, PR #number, or branch…')}
-              accessibilityLabel={tr('Search files, PR #number, or branch…')}
+              placeholder={
+                props.sessionId !== null
+                  ? tr('Search files, PR #number, or branch…')
+                  : tr('Search…')
+              }
+              accessibilityLabel={
+                props.sessionId !== null
+                  ? tr('Search files, PR #number, or branch…')
+                  : tr('Search…')
+              }
               style={{
                 ...bodyTextStyle,
                 flex: 1,

@@ -49,7 +49,6 @@ export type Library = {
 
 const sections: readonly { kind: LibraryKind; title(): string; value(): string }[] = [
   { kind: 'snippet', title: () => tr('Snippets'), value: () => tr('Content') },
-  { kind: 'note', title: () => tr('Notes'), value: () => tr('Content') },
   { kind: 'link', title: () => tr('Links'), value: () => tr('URL') },
 ];
 

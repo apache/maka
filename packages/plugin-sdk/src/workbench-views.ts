@@ -227,14 +227,6 @@ export interface QuickToolHandle {
   entries(): readonly QuickEntry[];
 }
 
-/** A tool living in the quick launcher, which draws what it attaches. */
-export interface QuickTextEditor {
-  title: string;
-  value(): string;
-  change(value: string): void;
-  error(): string | undefined;
-}
-
 export interface QuickPanelOptions {
   readonly params?: unknown;
 }
@@ -272,6 +264,8 @@ export interface QuickToolInput {
   openPanel(viewId: string, options?: QuickPanelOptions): void;
   /** Open a conversation session in the launcher or the main window. */
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
+  /** Dismiss the launcher and open a Stage URI (for example `note://...`) in the main window. */
+  openStageUri(uri: string): Promise<boolean>;
   /** The conversation session currently active in the main window, if any. */
   currentSession(): string | null;
   /** Whether the quick launcher window is currently open. */
@@ -279,7 +273,6 @@ export interface QuickToolInput {
   /** The entry id currently entered within this tool, or null when not entered. */
   activeEntry(): string | null;
   openSystemPermissions(): void;
-  editText(editor: QuickTextEditor): void;
   enter(entryId: string, query: string): void;
   query(): string;
   /** Dismisses the launcher once a result has done its work. */
@@ -404,6 +397,8 @@ export interface SettingsViewInput {
   /** Increments on explicit openSettings() requests so an already-open Settings dialog can navigate. */
   navigation?(): number;
   close(): void;
+  /** Close Settings if needed and open a Stage URI (for example `note://...`) in the main window. */
+  openStageUri?(uri: string): boolean;
   readonly model?: ModelSelection;
 }
 

@@ -101,7 +101,7 @@ export function bindStageShortcuts(
 
 export function ResourcePane(props: { resources: Resources; docked: boolean }) {
   const resources = props.resources;
-  const sessionId = resources.sessionId()!;
+  const sessionId = resources.sessionId();
   const agent = () => resources.terminalSection() === 'agent-terminals';
   const personal = () => resources.terminalSection() === 'terminals';
   const terminal = () => resources.activeTerminal();
@@ -118,7 +118,8 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
     sessionId,
     instance: resources.instance(),
   };
-  const symbolBatch = () => resources.reviewStore.symbolBatch(sessionId);
+  const symbolBatch = () =>
+    sessionId !== null ? resources.reviewStore.symbolBatch(sessionId) : null;
 
   let firstControl: ViewRef | undefined;
   const focused = signal(false);
@@ -131,7 +132,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       keymap.bind(
         'escape',
         () => {
-          if (resources.reviewStore.symbolBatch(sessionId) !== null) {
+          if (sessionId !== null && resources.reviewStore.symbolBatch(sessionId) !== null) {
             resources.reviewStore.setSymbolBatch(sessionId, null);
             return;
           }
@@ -754,15 +755,21 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
           reviewStore={resources.reviewStore}
           openTerminals={showTerminals('terminals')}
           openAgentTerminals={showTerminals('agent-terminals')}
-          openChanges={(wt) => resources.openChanges({ sessionId, worktreePath: wt })}
-          openFiles={() => resources.openFiles({ sessionId })}
+          openChanges={(wt) => {
+            if (sessionId !== null) resources.openChanges({ sessionId, worktreePath: wt });
+          }}
+          openFiles={() => {
+            if (sessionId !== null) resources.openFiles({ sessionId });
+          }}
           openFile={(target) => resources.openFile(target)}
-          openPullRequest={(target) => resources.openPullRequest({ sessionId, ...target })}
+          openPullRequest={(target) => {
+            if (sessionId !== null) resources.openPullRequest({ sessionId, ...target });
+          }}
           runtime={resources.runtime}
           directory={resources.directory}
           openPluginStage={(contribution, stageOpts) =>
             resources.openPluginStage(contribution, {
-              sessionId,
+              ...(sessionId !== null ? { sessionId } : {}),
               ...(stageOpts?.freshTab
                 ? {
                     tabKey: `${contribution.id}:${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -775,12 +782,12 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       </If>
 
       {/* Unified Multi-File Changes Studio */}
-      <If when={resources.active() === 'changes'}>
+      <If when={sessionId !== null && resources.active() === 'changes'}>
         <ChangesStudio
-          sessionId={sessionId}
+          sessionId={sessionId!}
           reviewStore={resources.reviewStore}
           canPrompt={resources.canPrompt}
-          deliverPrompt={(text, mode) => resources.deliverPrompt(sessionId, text, mode)}
+          deliverPrompt={(text, mode) => resources.deliverPrompt(sessionId!, text, mode)}
           openFile={(target) => resources.openFile(target)}
         />
       </If>
@@ -899,15 +906,6 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       <Each of={resources.activeTab() ? [resources.activeTab()!] : []} key={(tab) => tab.instance}>
         {(tab) => {
           const current = tab();
-          const openImageViewer: OpenImageViewer = (image, restoreFocus) =>
-            resources.openImageViewer(
-              {
-                sessionId: current.sessionId,
-                instance: current.instance,
-                image,
-              },
-              restoreFocus,
-            );
           if (current.kind === 'stage') {
             const rt = resources.runtime;
             if (!rt) return null;
@@ -929,13 +927,15 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                     open(target) {
                       if (typeof target === 'string') {
                         if (resources.openStageUri(target, tabSessionId)) return true;
+                        if (tabSessionId === null) return false;
                         void resources.openLink(tabSessionId, target, () => false);
                         return true;
                       }
                       return resources.openStageRoute(target, tabSessionId);
                     },
                     openRawFile(fileTarget) {
-                      if (!fileTarget || typeof fileTarget !== 'object') return false;
+                      if (tabSessionId === null || !fileTarget || typeof fileTarget !== 'object')
+                        return false;
                       resources.openFileRaw(
                         fileTarget as WorkspaceFileTarget,
                         undefined,
@@ -950,6 +950,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                       });
                     },
                     prompt(payload) {
+                      if (tabSessionId === null) return false;
                       return resources.deliverPrompt(tabSessionId, payload, payload.mode);
                     },
                     openOverlay(render) {
@@ -963,6 +964,15 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               </View>
             );
           }
+          const openImageViewer: OpenImageViewer = (image, restoreFocus) =>
+            resources.openImageViewer(
+              {
+                sessionId: current.sessionId,
+                instance: current.instance,
+                image,
+              },
+              restoreFocus,
+            );
           if (current.kind === 'pr')
             return (
               <PullRequestTab
@@ -1044,25 +1054,25 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
         }}
       </Each>
 
-      <If when={symbolBatch() !== null}>
+      <If when={sessionId !== null && symbolBatch() !== null}>
         <SymbolLocationsDrawer
           batch={symbolBatch()!}
           pathLabel={(loc) => resources.pathLabel(loc.path)}
           onSelect={(loc, idx) => {
-            resources.reviewStore.selectSymbolLocation(sessionId, idx);
-            resources.navigateToLocation(sessionId, loc);
+            resources.reviewStore.selectSymbolLocation(sessionId!, idx);
+            resources.navigateToLocation(sessionId!, loc);
           }}
-          onClose={() => resources.reviewStore.setSymbolBatch(sessionId, null)}
+          onClose={() => resources.reviewStore.setSymbolBatch(sessionId!, null)}
         />
       </If>
 
-      <If when={!inChangesOrPr()}>
+      <If when={sessionId !== null && !inChangesOrPr()}>
         <ReviewBatchBar
-          sessionId={sessionId}
+          sessionId={sessionId!}
           store={resources.reviewStore}
           canPrompt={resources.canPrompt()}
           onJumpToNote={resources.jumpToNote}
-          onDeliver={(text, mode) => resources.deliverPrompt(sessionId, text, mode)}
+          onDeliver={(text, mode) => resources.deliverPrompt(sessionId!, text, mode)}
         />
       </If>
     </View>
