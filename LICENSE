@@ -352,6 +352,11 @@ https://github.com/huacnlee/nsmetry at revision 35f6d75 retains its MIT
 license in third-party/nsh/website/src/lib/nsmetry/LICENSE.
 The IBM Plex Sans test font in products/maka/workbench/tests/fonts retains
 its SIL Open Font License in the adjacent OFL.txt.
+The subsetted Adwaita Sans test font in
+third-party/nsh/crates/nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf
+is derived from GNOME Adwaita Sans / Inter and distributed under the SIL Open
+Font License 1.1; its original copyright notices and full license text are
+preserved in scripts/rust/licenses/adwaita-sans-ofl.txt.
 
 Maka for iOS also includes Longbridge's nsh-system-controls 0.2.0
 (Apache License 2.0) from https://crates.io/crates/nsh-system-controls/0.2.0.

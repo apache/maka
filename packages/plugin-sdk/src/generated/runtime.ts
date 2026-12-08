@@ -687,6 +687,22 @@ export type Implementation =
       implementation: string;
     };
 export type Realm = 'shared' | 'dedicated';
+export type Cardinality2 =
+  | {
+      kind: 'one';
+    }
+  | {
+      kind: 'optional';
+    }
+  | {
+      kind: 'many';
+      min: number;
+      max: number;
+    }
+  | {
+      kind: 'dynamic';
+      max: number;
+    };
 export type McpTransport =
   | {
       type: 'stdio';
@@ -6092,7 +6108,7 @@ export interface EntryDeclaration {
 }
 export interface Import {
   contract: Contract;
-  cardinality: Cardinality;
+  cardinality: Cardinality2;
 }
 export interface UiEntry {
   module: string;

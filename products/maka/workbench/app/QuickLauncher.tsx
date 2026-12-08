@@ -1658,8 +1658,10 @@ export function QuickLauncher(
 
   // Tools live as long as the app, not the popup, so their commands run from shortcuts too.
   const tools = computed(() => quick.tools().filter(quick.toolEnabled));
+  const toolIdentity = (item: UiContributionRef) =>
+    JSON.stringify([item.instance.instance, item.id]);
   const hasActiveTool = (target: UiContributionRef) =>
-    tools().some((item) => item.key === target.key);
+    tools().some((item) => toolIdentity(item) === toolIdentity(target));
   const hasPanelContribution = (target: UiContributionRef, id: string) =>
     hasQuickPanelContribution(
       quick.runtime.contributions(),
@@ -1668,7 +1670,37 @@ export function QuickLauncher(
       quickPanelView.id,
     );
   const tool = signal<ToolScope | null>(null);
-  const scope = () => tool()?.entry ?? null;
+  const scope = computed<ToolEntry | null>(() => {
+    const current = tool();
+    if (!current) return null;
+    const targetId = toolIdentity(current.entry.tool);
+    const live = quick
+      .entries()
+      .find(
+        (candidate) =>
+          toolIdentity(candidate.tool) === targetId &&
+          candidate.entry.id === current.entry.entry.id,
+      );
+    if (live) return live;
+    const liveTool = tools().find((item) => toolIdentity(item) === targetId);
+    if (liveTool && !quick.handles().has(liveTool.key)) {
+      return { ...current.entry, tool: liveTool };
+    }
+    return null;
+  });
+  effect(() => {
+    const current = tool();
+    if (!current) return;
+    const targetId = toolIdentity(current.entry.tool);
+    const liveTool = tools().find((item) => toolIdentity(item) === targetId);
+    if (!quick.enabled() || !liveTool) {
+      untracked(() => leave());
+      return;
+    }
+    if (quick.handles().has(liveTool.key) && scope() === null) {
+      untracked(() => leave());
+    }
+  });
   type Panel =
     | { editor: QuickTextEditor }
     | { tool: UiContributionRef; viewId: string; params?: unknown };
@@ -1735,7 +1767,9 @@ export function QuickLauncher(
     batch,
   };
   const enterToolEntry = (target: UiContributionRef, id: string, text = '') => {
-    const entry = quick.entries().find((row) => row.tool.key === target.key && row.entry.id === id);
+    const entry = quick
+      .entries()
+      .find((row) => toolIdentity(row.tool) === toolIdentity(target) && row.entry.id === id);
     if (entry) enter(entry, text);
   };
   const openTool = (target: UiContributionRef) => {
@@ -1850,7 +1884,9 @@ export function QuickLauncher(
       query: () => {
         const entered = scope();
         if (!entered) return query();
-        return entered.tool.key === tool.key ? `${entered.entry.keywords[0]} ${query()}` : '';
+        return toolIdentity(entered.tool) === toolIdentity(tool)
+          ? `${entered.entry.keywords[0]} ${query()}`
+          : '';
       },
       startDictation: async () => {
         if (!supportsDictation()) return;
@@ -1872,7 +1908,9 @@ export function QuickLauncher(
       visible: props.opened,
       activeEntry: () => {
         const entered = scope();
-        return entered?.tool.key === tool.key ? entered.entry.id : null;
+        return entered && toolIdentity(entered.tool) === toolIdentity(tool)
+          ? entered.entry.id
+          : null;
       },
       openSystemPermissions: props.openSystemPermissions,
       editText: (editor) => panel.set({ editor }),

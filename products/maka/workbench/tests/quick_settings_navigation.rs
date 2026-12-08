@@ -224,34 +224,34 @@ fn pure_quick_tool_disable_and_reenable_retires_in_place_without_reload() {
         .unwrap();
     app.wait_for("text:calc-tool-mounted").unwrap();
 
-    // Disabling v1 then re-enabling at a new package revision v2 still triggers reloadUi.
+    // Disabling v1 then enabling a new package revision v2 hot-activates in place without reloadUi.
     app.press("role:button[Disable quick tool]").unwrap();
     app.wait_for("text:reloads:0 quick:2/2/2 stage:1/0 tools:0")
         .unwrap();
     app.press("role:button[Upgrade quick tool]").unwrap();
-    app.wait_for("text:reloads:1 quick:2/2/2 stage:1/0 tools:0")
+    app.wait_for("text:reloads:0 quick:3/2/2 stage:1/0 tools:1")
         .unwrap();
 }
 
 #[test]
-fn upgrading_active_quick_tool_revision_still_triggers_reload() {
+fn upgrading_active_quick_tool_revision_hot_swaps_in_place() {
     let mut app = quick_tool_registry_app();
     app.wait_for("text:reloads:0 quick:1/0/0 stage:1/0 tools:1")
         .unwrap();
 
     app.press("role:button[Upgrade quick tool]").unwrap();
-    app.wait_for("text:reloads:1 quick:1/0/0 stage:1/0 tools:1")
+    app.wait_for("text:reloads:0 quick:2/1/1 stage:1/0 tools:1")
         .unwrap();
 }
 
 #[test]
-fn disabling_non_quick_tool_plugin_still_triggers_reload() {
+fn disabling_non_root_stage_plugin_hot_retires_in_place() {
     let mut app = quick_tool_registry_app();
     app.wait_for("text:reloads:0 quick:1/0/0 stage:1/0 tools:1")
         .unwrap();
 
     app.press("role:button[Disable stage plugin]").unwrap();
-    app.wait_for("text:reloads:1 quick:1/0/0 stage:1/0 tools:1")
+    app.wait_for("text:reloads:0 quick:1/0/0 stage:1/1 tools:1")
         .unwrap();
 }
 

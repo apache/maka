@@ -93,6 +93,7 @@ pub struct Capability<T> {
     provider: Activation,
     export: String,
     epoch: Uuid,
+    dynamic_import: Option<String>,
     _type: std::marker::PhantomData<fn() -> T>,
 }
 
@@ -103,6 +104,7 @@ impl<T> Clone for Capability<T> {
             provider: self.provider.clone(),
             export: self.export.clone(),
             epoch: self.epoch,
+            dynamic_import: self.dynamic_import.clone(),
             _type: std::marker::PhantomData,
         }
     }
@@ -406,8 +408,10 @@ impl<T> Runtime<T> {
                     }
                     crate::plan::InstanceEntry::Ui(_) => {}
                 }
-                for name in entry.imports().keys() {
-                    self.bind(activation, name)?;
+                for (name, import) in entry.imports() {
+                    if !import.cardinality.is_dynamic() {
+                        self.bind(activation, name)?;
+                    }
                 }
             } else if !batch.is_empty() {
                 return Err(Error::Contract(
@@ -454,6 +458,7 @@ impl<T> Runtime<T> {
             provider: owner.clone(),
             export: export.into(),
             epoch,
+            dynamic_import: None,
             _type: std::marker::PhantomData,
         })
     }
@@ -476,9 +481,57 @@ impl<T> Runtime<T> {
                     plan.path.join("/")
                 ))
             })?;
+        if declaration.cardinality.is_dynamic() {
+            return Err(Error::Contract(format!(
+                "dynamic import must be bound via bind_dynamic: {import}"
+            )));
+        }
+        self.bind_import(consumer, plan, import, declaration)
+    }
+
+    /// Rebind one dynamic import to currently active providers without retiring the consumer.
+    pub fn bind_dynamic(
+        &self,
+        consumer: &Activation,
+        import: &str,
+    ) -> Result<Vec<Capability<T>>, Error> {
+        let live = self.owner(consumer)?;
+        if live.phase == Phase::Retiring {
+            return Err(Error::Retired);
+        }
+        let plan = self.instance(consumer)?;
+        let declaration = plan
+            .entry
+            .as_ref()
+            .and_then(|entry| entry.imports().get(import))
+            .ok_or_else(|| {
+                Error::Contract(format!(
+                    "undeclared executable import: {import} in {}",
+                    plan.path.join("/")
+                ))
+            })?;
+        if !declaration.cardinality.is_dynamic() {
+            return Err(Error::Contract(format!(
+                "static import cannot be dynamically rebound: {import}"
+            )));
+        }
+        self.bind_import(consumer, plan, import, declaration)
+    }
+
+    fn bind_import(
+        &self,
+        consumer: &Activation,
+        plan: &Instance,
+        import: &str,
+        declaration: &crate::contract::Import,
+    ) -> Result<Vec<Capability<T>>, Error> {
+        let dynamic_import = declaration
+            .cardinality
+            .is_dynamic()
+            .then(|| import.to_owned());
         let mut handles = Vec::new();
         for binding in &plan.bindings[import] {
-            if let Some(handle) = self.resolve(consumer, binding)? {
+            if let Some(handle) = self.resolve(consumer, binding, dynamic_import.clone())? {
                 handles.push(handle);
             }
         }
@@ -495,6 +548,7 @@ impl<T> Runtime<T> {
         &self,
         consumer: &Activation,
         binding: &Binding,
+        dynamic_import: Option<String>,
     ) -> Result<Option<Capability<T>>, Error> {
         let (origin, export) = match &binding.provider {
             Provider::Local { instance, export } => (Origin::Local(instance.clone()), export),
@@ -522,6 +576,7 @@ impl<T> Runtime<T> {
             provider: live.activation.clone(),
             export: export.clone(),
             epoch: registration.epoch,
+            dynamic_import,
             _type: std::marker::PhantomData,
         }))
     }
@@ -530,8 +585,31 @@ impl<T> Runtime<T> {
     /// borrowed value cannot outlive this runtime borrow; final admission is
     /// still required after authorization and any asynchronous preparation.
     pub fn inspect(&self, capability: &Capability<T>) -> Result<&T, Error> {
-        if self.owner(&capability.consumer)?.phase == Phase::Retiring {
+        let consumer = self.owner(&capability.consumer)?;
+        if consumer.phase == Phase::Retiring {
             return Err(Error::Retired);
+        }
+        if let Some(import) = &capability.dynamic_import {
+            let still_bound = consumer
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.bindings.get(import))
+                .is_some_and(|bindings| {
+                    bindings.iter().any(|binding| {
+                        match (&binding.provider, &capability.provider.origin) {
+                            (Provider::Local { instance, export }, Origin::Local(origin)) => {
+                                instance == origin && export == &capability.export
+                            }
+                            (Provider::Remote { capability: remote }, Origin::Remote(origin)) => {
+                                remote == origin && remote.export == capability.export
+                            }
+                            _ => false,
+                        }
+                    })
+                });
+            if !still_bound {
+                return Err(Error::Retired);
+            }
         }
         let provider = self.owner(&capability.provider)?;
         if provider.phase != Phase::Active {

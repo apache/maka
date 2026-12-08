@@ -104,16 +104,30 @@ pub(crate) struct ActivationBasis<'a> {
     disabled: bool,
     configuration: &'a Value,
     entry: Option<&'a InstanceEntry>,
-    bindings: &'a BTreeMap<String, Vec<Binding>>,
+    bindings: BTreeMap<&'a str, &'a [Binding]>,
     exports: &'a BTreeMap<String, Binding>,
 }
 
-pub(crate) enum Dependency<'a> {
+pub enum Dependency<'a> {
     Local(&'a InstanceId),
     Remote(&'a RemoteCapability),
 }
 
 impl Instance {
+    pub fn is_dynamic_import(&self, name: &str) -> bool {
+        self.entry
+            .as_ref()
+            .and_then(|entry| entry.imports().get(name))
+            .is_some_and(|import| import.cardinality.is_dynamic())
+    }
+
+    pub fn static_bindings(&self) -> impl Iterator<Item = (&str, &[Binding])> {
+        self.bindings
+            .iter()
+            .filter(|(name, _)| !self.is_dynamic_import(name))
+            .map(|(name, bindings)| (name.as_str(), bindings.as_slice()))
+    }
+
     pub(crate) fn activation_basis(&self) -> ActivationBasis<'_> {
         ActivationBasis {
             identity: &self.identity,
@@ -122,16 +136,16 @@ impl Instance {
             disabled: self.disabled,
             configuration: &self.configuration,
             entry: self.entry.as_ref(),
-            bindings: &self.bindings,
+            bindings: self.static_bindings().collect(),
             exports: &self.exports,
         }
     }
 
-    pub(crate) fn dependencies(&self) -> impl Iterator<Item = Dependency<'_>> {
+    pub fn dependencies(&self) -> impl Iterator<Item = Dependency<'_>> {
         self.parent.iter().map(Dependency::Local).chain(
             self.entry
                 .iter()
-                .flat_map(|_| self.bindings.values().flatten())
+                .flat_map(|_| self.static_bindings().flat_map(|(_, bindings)| bindings))
                 .map(|binding| match &binding.provider {
                     Provider::Local { instance, .. } => Dependency::Local(instance),
                     Provider::Remote { capability } => Dependency::Remote(capability),

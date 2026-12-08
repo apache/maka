@@ -202,9 +202,10 @@ function Fixture() {
     cancelUiReload: () => {},
   };
 
-  const plugins = createPlugins(fakeApplication as unknown as Parameters<typeof createPlugins>[0], {
-    local: true,
-  });
+  const plugins = createPlugins(
+    fakeApplication as unknown as Parameters<typeof createPlugins>[0],
+    true,
+  );
 
   const quickTools = () =>
     plugins.runtime

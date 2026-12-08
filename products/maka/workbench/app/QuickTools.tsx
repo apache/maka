@@ -828,22 +828,33 @@ export function QuickToolsSettings(props: {
 }): JSX.Element {
   const { quick } = props;
   void quick.refresh();
+  const toolIdentity = (item: UiContributionRef) =>
+    JSON.stringify([item.instance.instance, item.id]);
   const plugins = quick.plugins;
   const selectedGroup = signal<string | null>(null);
-  const selected = signal<UiContributionRef | null>(props.initialTool ?? null);
+  const selectedId = signal<string | null>(
+    props.initialTool ? toolIdentity(props.initialTool) : null,
+  );
+  const selected = computed((): UiContributionRef | null => {
+    const id = selectedId();
+    if (id === null) return null;
+    return quick.tools().find((item) => toolIdentity(item) === id) ?? null;
+  });
   const activeGroup = computed((): QuickToolPlugin | null => {
     const key = selectedGroup();
     if (key === null) return null;
-    return plugins().find((plugin) => plugin.key === key && plugin.tools.length > 1) ?? null;
+    return (
+      plugins().find((plugin) => plugin.key === key && plugin.enabled && plugin.tools.length > 1) ??
+      null
+    );
   });
   // Drop open sub-pages if their plugin was disabled from Settings › Plugins or reloaded away.
   effect(() => {
-    const current = selected();
-    if (
-      current !== null &&
-      !quick.tools().some((item) => item.key === current.key && quick.toolEnabled(item))
-    ) {
-      selected.set(null);
+    if (selectedId() !== null) {
+      const current = selected();
+      if (current === null || !quick.toolEnabled(current)) {
+        selectedId.set(null);
+      }
     }
     if (selectedGroup() !== null && activeGroup() === null) {
       selectedGroup.set(null);
@@ -856,10 +867,12 @@ export function QuickToolsSettings(props: {
   );
   const open = (item: UiContributionRef) => {
     if (!activeGroup()) {
-      const owner = plugins().find((plugin) => plugin.tools.some((t) => t.key === item.key));
+      const owner = plugins().find((plugin) =>
+        plugin.tools.some((t) => toolIdentity(t) === toolIdentity(item)),
+      );
       if (owner) list.select(owner.key);
     }
-    selected.set(item);
+    selectedId.set(toolIdentity(item));
   };
   const openGroup = (plugin: QuickToolPlugin) => {
     list.select(plugin.key);
@@ -874,7 +887,7 @@ export function QuickToolsSettings(props: {
     (plugin.tools.length > 1
       ? plugin.tools.some((item) => quick.configurable(item))
       : plugin.tools.length === 1 && quick.configurable(plugin.tools[0]!));
-  const close = () => tool.leave(props.exitTool ?? (() => selected.set(null)));
+  const close = () => tool.leave(props.exitTool ?? (() => selectedId.set(null)));
   const parent = props.input?.settings;
   if (parent)
     cleanup(
@@ -888,14 +901,14 @@ export function QuickToolsSettings(props: {
         recording: () => tool.recording() !== null,
         returnToRoot: () =>
           batch(() => {
-            selected.set(null);
+            selectedId.set(null);
             selectedGroup.set(null);
           }),
         revealTarget(id) {
           tool.recording.set(null);
           if (id === 'enabled' || id === 'shortcut' || !quick.enabled()) {
             batch(() => {
-              selected.set(null);
+              selectedId.set(null);
               selectedGroup.set(null);
             });
             return !quick.enabled() ? 'enabled' : id;
@@ -905,14 +918,14 @@ export function QuickToolsSettings(props: {
           if (matchedPlugin) {
             if (!pluginConfigurable(matchedPlugin)) {
               batch(() => {
-                selected.set(null);
+                selectedId.set(null);
                 selectedGroup.set(null);
               });
               return matchedPlugin.key;
             }
             if (matchedPlugin.tools.length > 1) {
               batch(() => {
-                selected.set(null);
+                selectedId.set(null);
                 openGroup(matchedPlugin);
               });
               return anchor;
@@ -929,7 +942,7 @@ export function QuickToolsSettings(props: {
           const next = ownerPlugin?.tools.find((item) => item.key === key);
           if (!ownerPlugin || !next || !ownerPlugin.enabled || !quick.configurable(next)) {
             batch(() => {
-              selected.set(null);
+              selectedId.set(null);
               selectedGroup.set(null);
             });
             return ownerPlugin?.key ?? key;

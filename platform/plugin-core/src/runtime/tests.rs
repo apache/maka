@@ -909,3 +909,229 @@ fn optional_remote_metadata_is_empty_and_actual_mismatch_does_not_become_ready()
     let capability = runtime.bind(&consumer, "action").unwrap().remove(0);
     assert_eq!(*runtime.inspect(&capability).unwrap(), 9);
 }
+
+#[test]
+fn dynamic_import_rebinds_without_retiring_consumer_and_preserves_provider_cleanup_and_cycle_checks()
+ {
+    let mut fixture = Fixture::new();
+    let mut consumer_entry = entry(false);
+    consumer_entry.implementation = Implementation::Native {
+        implementation: "native-consumer".into(),
+    };
+    consumer_entry
+        .imports
+        .get_mut("action")
+        .unwrap()
+        .cardinality = Cardinality::Dynamic { max: 4 };
+    fixture
+        .packages
+        .insert(
+            reference("dynamic-consumer"),
+            Declaration {
+                host: Some(consumer_entry.clone()),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        )
+        .unwrap();
+
+    // Validation boundaries: Dynamic rejected on max == 0, JS host, UI, and Template.
+    let mut invalid_zero = consumer_entry.clone();
+    invalid_zero.imports.get_mut("action").unwrap().cardinality = Cardinality::Dynamic { max: 0 };
+    assert!(invalid_zero.validate().is_err());
+    let mut invalid_js = consumer_entry.clone();
+    invalid_js.implementation = Implementation::JavaScript {
+        module: "index.js".into(),
+        realm: crate::package::Realm::Dedicated,
+    };
+    assert!(invalid_js.validate().is_err());
+
+    // ManagedCardinality projection preserves wire shape as Many { min: 0, max }.
+    assert_eq!(
+        crate::deployment::management::ManagedCardinality::from(Cardinality::Dynamic { max: 4 }),
+        crate::deployment::management::ManagedCardinality::Many { min: 0, max: 4 }
+    );
+
+    // Build initial plan with consumer + provider v1.
+    let mut consumer_node = node("dynamic-consumer", 10, false);
+    consumer_node.bindings.insert(
+        "action".into(),
+        vec![Target::Instance {
+            path: vec!["p".into()],
+            export: "action".into(),
+        }],
+    );
+    fixture
+        .input
+        .instances
+        .insert("consumer".into(), consumer_node);
+
+    let plan1 = fixture.plan();
+    let consumer_id = InstanceId(vec![Uuid::from_u128(10)]);
+    let provider_id = InstanceId(vec![Uuid::from_u128(1)]);
+    let mut runtime = Runtime::<usize>::new(plan1);
+
+    // Consumer can activate even before any dynamic provider is active.
+    let consumer = runtime.begin(&consumer_id).unwrap();
+    runtime.publish(&consumer, BTreeMap::new()).unwrap();
+    assert!(matches!(
+        runtime.bind(&consumer, "action"),
+        Err(Error::Contract(_))
+    ));
+    assert!(
+        runtime
+            .bind_dynamic(&consumer, "action")
+            .unwrap()
+            .is_empty()
+    );
+
+    // Provider v1 activates -> consumer dynamically binds v1 without restarting.
+    let provider_v1 = runtime.begin(&provider_id).unwrap();
+    runtime
+        .publish(
+            &provider_v1,
+            BTreeMap::from([(
+                "action".into(),
+                Published {
+                    contract: contract(),
+                    value: 11,
+                },
+            )]),
+        )
+        .unwrap();
+    let cap_v1 = runtime.bind_dynamic(&consumer, "action").unwrap().remove(0);
+    assert_eq!(*runtime.inspect(&cap_v1).unwrap(), 11);
+    let in_flight = runtime.admit(&cap_v1).unwrap();
+
+    // Upgrade provider v1 -> v2 (configuration change): only provider retires, NOT consumer!
+    fixture.input.instances.get_mut("p").unwrap().configuration =
+        serde_json::from_value(json!({"values": {"version": 2}})).unwrap();
+    let plan2 = fixture.plan();
+    let retired = runtime.install(plan2);
+    assert_eq!(retired, vec![provider_v1.clone()]);
+    assert_eq!(runtime.phase(&consumer).unwrap(), Phase::Active);
+
+    // Old capability is rejected while provider v1 waits for in-flight call cleanup.
+    assert!(matches!(runtime.inspect(&cap_v1), Err(Error::Retired)));
+    assert!(
+        runtime
+            .bind_dynamic(&consumer, "action")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        runtime.finish_cleanup(&provider_v1),
+        Err(Error::CleanupPending)
+    ));
+    runtime.settle(&in_flight, Ok(())).unwrap();
+    runtime.finish_cleanup(&provider_v1).unwrap();
+
+    // Provider v2 activates -> consumer keeps same Activation epoch and rebinds to v2.
+    let provider_v2 = runtime.begin(&provider_id).unwrap();
+    runtime
+        .publish(
+            &provider_v2,
+            BTreeMap::from([(
+                "action".into(),
+                Published {
+                    contract: contract(),
+                    value: 22,
+                },
+            )]),
+        )
+        .unwrap();
+    let cap_v2 = runtime.bind_dynamic(&consumer, "action").unwrap().remove(0);
+    assert_eq!(cap_v2.consumer(), &consumer);
+    assert_eq!(*runtime.inspect(&cap_v2).unwrap(), 22);
+    let in_flight_v2 = runtime.admit(&cap_v2).unwrap();
+
+    // Unbinding a dynamic target while provider stays active must NOT retire either
+    // instance, must immediately revoke new inspect/admit on the old handle, and
+    // must still allow already-admitted in-flight calls to settle.
+    fixture
+        .input
+        .instances
+        .get_mut("consumer")
+        .unwrap()
+        .bindings
+        .insert("action".into(), Vec::new());
+    let plan3 = fixture.plan();
+    let retired = runtime.install(plan3);
+    assert!(retired.is_empty());
+    assert_eq!(runtime.phase(&consumer).unwrap(), Phase::Active);
+    assert_eq!(runtime.phase(&provider_v2).unwrap(), Phase::Active);
+    assert!(
+        runtime
+            .bind_dynamic(&consumer, "action")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(runtime.inspect(&cap_v2), Err(Error::Retired)));
+    assert!(matches!(runtime.admit(&cap_v2), Err(Error::Retired)));
+    runtime.settle(&in_flight_v2, Ok(())).unwrap();
+
+    // Cycles through a dynamic import must still be rejected by Plan::prepare.
+    let mut cyclic_provider = entry(true);
+    cyclic_provider.imports.insert(
+        "back".into(),
+        Import {
+            contract: contract(),
+            cardinality: Cardinality::One,
+        },
+    );
+    let mut cyclic_consumer = consumer_entry;
+    cyclic_consumer.exports.insert(
+        "back".into(),
+        Export {
+            contract: contract(),
+            availability: Availability::Required,
+        },
+    );
+    fixture
+        .packages
+        .insert(
+            reference("cyclic-provider"),
+            Declaration {
+                host: Some(cyclic_provider),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        )
+        .unwrap();
+    fixture
+        .packages
+        .insert(
+            reference("cyclic-consumer"),
+            Declaration {
+                host: Some(cyclic_consumer),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        )
+        .unwrap();
+    let mut c_node = node("cyclic-consumer", 20, false);
+    c_node.bindings.insert(
+        "action".into(),
+        vec![Target::Instance {
+            path: vec!["cp".into()],
+            export: "action".into(),
+        }],
+    );
+    let mut p_node = node("cyclic-provider", 21, false);
+    p_node.bindings.insert(
+        "back".into(),
+        vec![Target::Instance {
+            path: vec!["cc".into()],
+            export: "back".into(),
+        }],
+    );
+    fixture.input.instances.insert("cc".into(), c_node);
+    fixture.input.instances.insert("cp".into(), p_node);
+    assert!(matches!(
+        Plan::prepare(&fixture.input, &fixture.packages, &BTreeMap::new()),
+        Err(Error::Composition(_))
+    ));
+}
