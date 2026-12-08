@@ -86,15 +86,12 @@ impl Owner {
                 .cmp(&a.last_used_at)
                 .then_with(|| a.path.cmp(&b.path))
         });
+        let excluded = self.private_exclusions()?;
         let mut paths = Vec::new();
         for location in locations {
-            if workspace::observed(
-                &location.path,
-                self.home.as_deref(),
-                self.managed_worktrees.clone(),
-            )
-            .await?
-            .is_none()
+            if workspace::observed(&location.path, self.home.as_deref(), &excluded)
+                .await?
+                .is_none()
             {
                 continue;
             }
@@ -123,8 +120,8 @@ impl Owner {
         })
     }
     async fn project_directory(&self, path: &str) -> Result<Option<ProjectRegistration>, String> {
-        let Some(directory) =
-            workspace::selected(path, self.home.as_deref(), self.managed_worktrees.clone()).await?
+        let excluded = self.private_exclusions()?;
+        let Some(directory) = workspace::selected(path, self.home.as_deref(), &excluded).await?
         else {
             return Ok(None);
         };
@@ -133,7 +130,7 @@ impl Owner {
         else {
             return Ok(None);
         };
-        if workspace::selected(path, self.home.as_deref(), self.managed_worktrees.clone())
+        if workspace::selected(path, self.home.as_deref(), &excluded)
             .await?
             .is_none_or(|current| current.identity != physical.observation)
         {
@@ -586,6 +583,7 @@ impl Owner {
                 if other.as_ref().map(reference) != destination {
                     return Ok(NativeMutation::Returned(ProjectResult::Changed));
                 }
+                let excluded = self.private_exclusions()?;
                 let mut workspaces = Vec::new();
                 for path in std::iter::once(path.as_str()).chain(
                     current
@@ -594,17 +592,12 @@ impl Owner {
                         .chain(other.iter().flat_map(|project| &project.locations))
                         .map(|location| location.path.as_str()),
                 ) {
-                    let Some(directory) = workspace::selected(
-                        path,
-                        self.home.as_deref(),
-                        self.managed_worktrees.clone(),
-                    )
-                    .await?
+                    let Some(directory) =
+                        workspace::selected(path, self.home.as_deref(), &excluded).await?
                     else {
                         return Ok(NativeMutation::Returned(ProjectResult::Unavailable));
                     };
-                    let directory =
-                        workspace::open_directory(&directory, &self.managed_worktrees).await?;
+                    let directory = workspace::open_directory(&directory, &excluded).await?;
                     workspaces.push(
                         self.store
                             .workspace(directory)

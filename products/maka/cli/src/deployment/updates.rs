@@ -921,4 +921,126 @@ mod tests {
         .unwrap();
         assert_eq!(version, 1);
     }
+
+    #[tokio::test]
+    async fn v2_deployment_with_project_directory_roots_and_roots_only_pending_reads_and_migrates_to_v3()
+     {
+        let v2: &'static [Migration] = &store::MIGRATIONS[..2];
+
+        let temporary = tempfile::tempdir().unwrap();
+        let namespaces = RootNamespaces {
+            ownership: temporary.path().join("ownership"),
+            control: temporary.path().join("control"),
+        };
+        let root_path = temporary.path().join("root");
+        let owner = RootOwner::create(&root_path, &namespaces).unwrap();
+        let directory = temporary.path().join("deployment");
+        root::private_directory(&directory).unwrap();
+        let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock")).unwrap());
+        let current = Deployment {
+            deployment_id: uuid::Uuid::new_v4(),
+            config_revision: 1,
+            root_id: owner.root_id().into(),
+            root_path: owner.canonical_path().into(),
+            executable: package::path(&directory, &"a".repeat(64)),
+            sha256: "a".repeat(64),
+            mode: Mode::OnDemand,
+            websocket: "127.0.0.1:0".parse().unwrap(),
+            admission: super::super::Admission::Active,
+        };
+        store::install_with(
+            &directory,
+            lease.clone(),
+            Arc::new(owner),
+            current.clone(),
+            v2,
+        )
+        .await
+        .unwrap();
+
+        let mut pending_deployment = serde_json::to_value(&current).unwrap();
+        pending_deployment["configRevision"] = serde_json::json!(2);
+        pending_deployment["projectDirectoryRoots"] = serde_json::json!(["/tmp", "/var"]);
+        let pending_json = serde_json::json!({
+            "deployment": pending_deployment,
+            "roots": ["/tmp", "/var"],
+        })
+        .to_string();
+
+        let writer = store::open_writer_with(&directory, lease.clone(), None, v2)
+            .await
+            .unwrap();
+        writer
+            .run(move |connection| {
+                connection.execute(
+                    r#"UPDATE deployment SET configuration = json_set(configuration, '$.projectDirectoryRoots', json('["/tmp"]')) WHERE singleton = 1"#,
+                    [],
+                )?;
+                connection.execute(
+                    "INSERT INTO deployment_update(singleton, target) VALUES (1, ?)",
+                    [pending_json],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+
+        // Pre-migration compatible reads accept v2 JSON without mutating schema version,
+        // and filter out retired roots-only pending updates.
+        assert!(store::read(&directory).await.is_err());
+        let store::Installation::Installed(observed) =
+            store::read_compatible(&directory).await.unwrap()
+        else {
+            panic!("expected v2 deployment via read_compatible");
+        };
+        assert_eq!(observed, current);
+        assert_eq!(
+            super::super::query::pending(&directory, &current)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            read(&directory, lease.clone()).await.unwrap(),
+            (current.clone(), None)
+        );
+        let version_before: i64 = store::read_database(directory.join("deployment.sqlite"), |c| {
+            Ok(c.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+        })
+        .await
+        .unwrap();
+        assert_eq!(version_before, 2);
+
+        // Opening a migrating writer upgrades v2 -> v3, strips projectDirectoryRoots,
+        // and drops retired roots-only pending rows.
+        let writer = store::open_writer(&directory, lease.clone(), None)
+            .await
+            .unwrap();
+        writer
+            .run(|connection| {
+                let pending_count: i64 =
+                    connection
+                        .query_row("SELECT COUNT(*) FROM deployment_update", [], |r| r.get(0))?;
+                assert_eq!(pending_count, 0);
+                let raw: String = connection.query_row(
+                    "SELECT configuration FROM deployment WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert!(parsed.get("projectDirectoryRoots").is_none());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+
+        let store::Installation::Installed(migrated) = store::read(&directory).await.unwrap()
+        else {
+            panic!("expected strict v3 store::read to succeed after migration");
+        };
+        assert_eq!(migrated, current);
+        assert_eq!(read(&directory, lease).await.unwrap(), (current, None));
+    }
 }

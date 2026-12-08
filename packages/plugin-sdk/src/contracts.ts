@@ -10522,7 +10522,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -11527,7 +11527,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -15586,7 +15586,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -39352,7 +39352,7 @@ export const contracts: {
             properties: {
               workspace: {
                 description:
-                  "Where the Bot Session is created on first use. Absent: the Host's first\nconfigured workspace root, so opening the Bot never needs another conversation.",
+                  "Where the Bot Session is created on first use. Absent: the Host's default\nfilesystem root (home directory when available), so opening the Bot never needs another conversation.",
                 anyOf: [
                   {
                     $ref: '#/$defs/AgentWorkspaceSelection',
@@ -39411,7 +39411,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -39496,8 +39496,7 @@ export const contracts: {
                     const: 'creation_rejected',
                   },
                   {
-                    description:
-                      'No workspace was given and the Host has no configured workspace root.',
+                    description: 'No workspace was given and no Host filesystem root is available.',
                     type: 'string',
                     const: 'no_workspace',
                   },
@@ -46332,7 +46331,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -46812,7 +46811,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -49609,7 +49608,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -53918,7 +53917,7 @@ export const contracts: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'AgentDirectoryPath',
             description:
-              'A directory on the Host: an absolute path, `~` standing for the home\ndirectory, within the configured workspace locations.',
+              "A directory on the Host: an absolute path, `~` standing for the home\ndirectory, outside Maka's private state.",
             type: 'object',
             properties: {
               path: {
@@ -64624,7 +64623,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {
@@ -69154,7 +69153,7 @@ export const contracts: {
                   },
                   {
                     description:
-                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                      "The directory at `path`: absolute, `~` standing for the home directory,\noutside Maka's private state.",
                     type: 'object',
                     properties: {
                       kind: {

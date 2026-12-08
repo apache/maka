@@ -75,6 +75,7 @@ type Location = {
   entries: Signal<AgentDirectory[]>;
   reading: boolean;
 };
+type BrowseAction = { location: number; name: string };
 type FolderAction = { location: number; path: string };
 
 export function WorkspacePicker(props: {
@@ -82,7 +83,6 @@ export function WorkspacePicker(props: {
   current(): boolean;
   close(instance: number): boolean;
   create(workspace: AgentWorkspaceSelection, label?: string): Promise<void> | void;
-  changed(): void;
   purpose?: 'workspace' | 'project';
   target?: {
     name: string;
@@ -122,7 +122,7 @@ export function WorkspacePicker(props: {
   const index = () => Math.min(selected(), Math.max(0, matches().length - 1));
   const isSelected = (directory: AgentDirectory) => {
     const row = matches()[index()];
-    return !!row && row.path === directory.path;
+    return !!row && row.name === directory.name;
   };
   const currentDirectory = (read = location()) => {
     const page = read.page();
@@ -153,9 +153,9 @@ export function WorkspacePicker(props: {
         throw new UiError('The Host returned a different directory view. Reopen the folder.');
       if (page.kind === 'children' && page.after !== null && page.after === after)
         throw new UiError('Folder paging did not advance. Reopen the folder.');
-      const rows = new Map(read.entries().map((entry) => [entry.path, entry]));
+      const rows = new Map(read.entries().map((entry) => [entry.name, entry]));
       for (const entry of page.kind === 'children' ? page.children : page.roots)
-        rows.set(entry.path, entry);
+        rows.set(entry.name, entry);
       batch(() => {
         read.page.set(page);
         read.entries.set([...rows.values()]);
@@ -190,10 +190,10 @@ export function WorkspacePicker(props: {
     list = undefined;
     void load(read);
   };
-  const browse = (action: FolderAction) => {
+  const browse = (action: BrowseAction) => {
     const read = location();
     if (!owns(read) || action.location !== read.id || error()) return;
-    const directory = read.entries().find((entry) => entry.path === action.path);
+    const directory = read.entries().find((entry) => entry.name === action.name);
     if (directory) navigate([...read.trail, directory]);
   };
   const back = ({ location: original, roots = false }: { location: number; roots?: boolean }) => {
@@ -257,7 +257,7 @@ export function WorkspacePicker(props: {
   const activate = (read: Location) => {
     if (!owns(read)) return;
     const directory = matches()[index()];
-    if (directory) browse({ location: read.id, path: directory.path });
+    if (directory) browse({ location: read.id, name: directory.name });
   };
   effect(() => {
     if (!loading() && !error() && matches().length < count()) void load();
@@ -463,7 +463,7 @@ export function WorkspacePicker(props: {
               </View>
               <List
                 each={matches()}
-                keyExtractor={(entry) => entry.path}
+                keyExtractor={(entry) => entry.name}
                 ref={(node) => {
                   list = node;
                 }}
@@ -518,7 +518,7 @@ export function WorkspacePicker(props: {
                     selected={isSelected(entry())}
                     onPress={inputAction(browse, {
                       location: read.id,
-                      path: entry().path,
+                      name: entry().name,
                     })}
                     style={{
                       height: 32,

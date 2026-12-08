@@ -977,14 +977,11 @@ impl Owner {
             match sel {
                 WorkspaceSelection::Directory { path }
                 | WorkspaceSelection::IsolatedGit { path } => {
-                    match workspace::observed(
-                        path,
-                        self.home.as_deref(),
-                        self.managed_worktrees.clone(),
-                    )
-                    .await
-                    .ok()
-                    .flatten()
+                    let excluded = self.private_exclusions()?;
+                    match workspace::observed(path, self.home.as_deref(), &excluded)
+                        .await
+                        .ok()
+                        .flatten()
                     {
                         Some(observed) => Some(Workspace {
                             path: observed.path,

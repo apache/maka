@@ -1905,7 +1905,6 @@ function App(
                   return true;
                 }}
                 create={(workspace) => createScoped(root, workspace)}
-                changed={rootCatalog.refresh}
               />
             );
           }}

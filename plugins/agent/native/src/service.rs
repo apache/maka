@@ -1314,11 +1314,7 @@ impl Handler for Agent {
                 )
             }),
             "directories" => json_rpc(&mut args, |owner, input, _context| async move {
-                let mut excluded = vec![owner.managed_worktrees.clone()];
-                if let Ok(root) = owner.store.owned_root() {
-                    excluded.push(root.canonical_path().to_owned());
-                    excluded.push(root.control_directory().to_owned());
-                }
+                let excluded = owner.private_exclusions()?;
                 encode(
                     maka_workspace_support::browse(decode(input)?, owner.home.as_deref(), excluded)
                         .await?,

@@ -410,7 +410,7 @@
       },
       "products/maka/cli/migrations/deployment/0003_remove_project_directory_roots.sql": {
         "version": 3,
-        "sha384": "710eb7367119e9d6ac00f8c6bbc436912f0d66e087e3edd81040bd5214fc97c292eea39799c6e0136e1840db1dc65003"
+        "sha384": "2d80e78276573bab03401275503338873b5836f702fd19fac927fb3afd3dbfc4ebefafb26ec8fee43082e36a544c1784"
       }
     },
     "maka-server": {

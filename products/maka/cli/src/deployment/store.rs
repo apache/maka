@@ -130,13 +130,12 @@ fn read_connection(
     if version == 0 {
         return Ok(Installation::Incomplete);
     }
-    let value: Option<String> = connection
-        .query_row(
-            "SELECT CASE WHEN length(CAST(configuration AS BLOB)) <= 65536 THEN configuration END FROM deployment WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let sql = if allow_pending_migrations && version < 3 {
+        "SELECT CASE WHEN length(CAST(configuration AS BLOB)) <= 65536 THEN json_remove(configuration, '$.projectDirectoryRoots') END FROM deployment WHERE singleton = 1"
+    } else {
+        "SELECT CASE WHEN length(CAST(configuration AS BLOB)) <= 65536 THEN configuration END FROM deployment WHERE singleton = 1"
+    };
+    let value: Option<String> = connection.query_row(sql, [], |row| row.get(0)).optional()?;
     let Some(value) = value else {
         return Ok(Installation::Incomplete);
     };

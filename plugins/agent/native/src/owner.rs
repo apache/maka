@@ -814,6 +814,17 @@ impl Owner {
         }
         Ok(owner)
     }
+    pub(crate) fn private_exclusions(&self) -> Result<Vec<std::path::PathBuf>, String> {
+        let root = self
+            .store
+            .owned_root()
+            .map_err(|_| "agent_directory_unavailable")?;
+        Ok(vec![
+            self.managed_worktrees.clone(),
+            root.canonical_path().to_owned(),
+            root.control_directory().to_owned(),
+        ])
+    }
     pub(crate) fn physical_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.physical_changes.subscribe()
     }
@@ -1160,12 +1171,9 @@ impl Owner {
         let mut isolated_role_source: Option<Workspace> = None;
         let (selected, project, worktree_pin) = match input.workspace {
             WorkspaceSelection::IsolatedGit { path } => {
-                let Some(located) = workspace::selected(
-                    &path,
-                    self.home.as_deref(),
-                    self.managed_worktrees.clone(),
-                )
-                .await?
+                let excluded = self.private_exclusions()?;
+                let Some(located) =
+                    workspace::selected(&path, self.home.as_deref(), &excluded).await?
                 else {
                     return Ok(creation::PreparedCreation::Rejected(
                         Rejection::WorkspaceUnavailable,

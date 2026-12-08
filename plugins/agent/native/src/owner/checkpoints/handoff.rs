@@ -73,16 +73,12 @@ impl Owner {
         ),
         String,
     > {
-        let root = self.store.owned_root().map_err(diagnostic)?;
-        let parent =
-            workspace::observed(path, self.home.as_deref(), root.canonical_path().to_owned())
-                .await?
-                .ok_or("agent_directory_unavailable")?;
+        let excluded = self.private_exclusions()?;
+        let parent = workspace::observed(path, self.home.as_deref(), &excluded)
+            .await?
+            .ok_or("agent_directory_unavailable")?;
         let path = std::path::PathBuf::from(&parent.path);
-        if path.starts_with(root.control_directory()) || path.starts_with(&self.managed_worktrees) {
-            return Err("agent_directory_unavailable".into());
-        }
-        let directory = workspace::open_directory(&parent, root.canonical_path()).await?;
+        let directory = workspace::open_directory(&parent, &excluded).await?;
         let observed = directory.try_clone().map_err(diagnostic)?;
         let parent_identity = tokio::task::spawn_blocking(move || {
             maka_sandbox::workspace::DirectoryIdentity::capture(&observed)

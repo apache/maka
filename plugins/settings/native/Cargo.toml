@@ -52,5 +52,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 maka-host-js.workspace = true
+maka-packages.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true

@@ -281,7 +281,7 @@ export function installation(
     toolDiscovery: true,
     isolatedWorkspaces: true,
     assistant: options.home ? { home: options.home } : {},
-    importRoots: [{ label: 'Conversation sources', path: options.home ?? options.workspace }],
+    importRoots: options.home ? [{ label: 'Conversation sources', path: options.home }] : [],
     permissions: { access: 'workspace_write', requestPermissions: true },
     recall: true,
     scheduledTasks: true,

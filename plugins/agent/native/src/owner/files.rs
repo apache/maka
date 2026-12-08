@@ -114,10 +114,10 @@ impl Owner {
             }
             WorkspaceSelection::Session { .. } => unreachable!("session workspace handled above"),
         };
-        let observed =
-            workspace::observed(&path, self.home.as_deref(), self.managed_worktrees.clone())
-                .await?
-                .ok_or("agent_workspace_unavailable")?;
+        let excluded = self.private_exclusions()?;
+        let observed = workspace::observed(&path, self.home.as_deref(), &excluded)
+            .await?
+            .ok_or("agent_workspace_unavailable")?;
         Ok(Some(DraftWorkspace::Directory {
             path: observed.path,
             identity: observed.identity,

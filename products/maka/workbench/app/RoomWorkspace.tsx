@@ -959,7 +959,6 @@ export function createRoomWorkspace(options: {
             choosingWorkspace.set(false);
             if (createTitle().trim()) await create(workspace);
           }}
-          changed={() => {}}
         />
       </If>
 

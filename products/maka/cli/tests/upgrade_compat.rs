@@ -1074,6 +1074,70 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     }
                 }
             }
+            if versions.contains(&85) {
+                let mut stmt = conn
+                    .prepare("SELECT configuration FROM application_launch")
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let raw: String = row.get(0).unwrap();
+                    assert!(
+                        !raw.contains("workspaceLocations")
+                            && !raw.contains("updateWorkspaceLocations"),
+                        "migration 85 left retired workspaceLocations references in application_launch.configuration on {rel}"
+                    );
+                }
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT f.revision, maka_content_bytes(c.payload, c.encoding)
+                         FROM application_package_files f
+                         JOIN contents c ON c.id = f.content_id
+                         WHERE f.id = 'maka.product.installation' AND f.path = 'installation.json'",
+                    )
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let pkg_rev: String = row.get(0).unwrap();
+                    let bytes: Vec<u8> = row.get(1).unwrap();
+                    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert!(
+                        parsed
+                            .get("environment")
+                            .and_then(|e| e.get("roots"))
+                            .is_none(),
+                        "migration 85 left retired environment.roots in installation.json@{pkg_rev} on {rel}"
+                    );
+                }
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT f.id, f.revision, maka_content_bytes(c.payload, c.encoding)
+                         FROM application_package_files f
+                         JOIN contents c ON c.id = f.content_id
+                         WHERE f.path = 'package.json'
+                           AND f.id IN ('maka.agent.api', 'maka.skills.library', 'maka.settings')",
+                    )
+                    .unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let pkg_id: String = row.get(0).unwrap();
+                    let pkg_rev: String = row.get(1).unwrap();
+                    let bytes: Vec<u8> = row.get(2).unwrap();
+                    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let props = parsed
+                        .pointer("/configuration/properties")
+                        .and_then(|v| v.as_object());
+                    let retired = match pkg_id.as_str() {
+                        "maka.agent.api" => "workspaceRoots",
+                        "maka.skills.library" => "projectRoots",
+                        "maka.settings" => "workspaceLocations",
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        props.is_none_or(|p| !p.contains_key(retired)),
+                        "migration 85 left retired {retired} in {pkg_id}@{pkg_rev} package.json on {rel}"
+                    );
+                }
+            }
             if has_runs > 0 && versions.contains(&57) {
                 let body_text = if has_encoding {
                     "maka_content_text(b.payload, b.encoding)"

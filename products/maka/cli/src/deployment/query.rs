@@ -164,12 +164,22 @@ pub(super) async fn pending(
     let directory = directory.to_path_buf();
     let current = current.clone();
     store::read_database(directory.join("deployment.sqlite"), move |connection| {
-        let value: Option<String> = connection.query_row(
-            "SELECT CASE WHEN length(CAST(target AS BLOB)) <= 65536 THEN target ELSE '' END FROM deployment_update WHERE singleton = 1",
-            [], |row| row.get(0),
-        ).optional()?;
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let sql = if version < 3 {
+            "SELECT CASE WHEN length(CAST(target AS BLOB)) <= 65536 THEN json_remove(target, '$.roots', '$.deployment.projectDirectoryRoots') ELSE '' END FROM deployment_update WHERE singleton = 1"
+        } else {
+            "SELECT CASE WHEN length(CAST(target AS BLOB)) <= 65536 THEN target ELSE '' END FROM deployment_update WHERE singleton = 1"
+        };
+        let value: Option<String> = connection.query_row(sql, [], |row| row.get(0)).optional()?;
         let target = value.map(|value| serde_json::from_str::<updates::Pending>(&value)).transpose()?;
         if let Some(target) = &target {
+            if version < 3
+                && target.deployment.sha256 == current.sha256
+                && target.deployment.mode == current.mode
+                && target.deployment.websocket == current.websocket
+            {
+                return Ok(None);
+            }
             target.deployment.validate_record(&directory)?;
             updates::validate_target(&current, target)?;
         }

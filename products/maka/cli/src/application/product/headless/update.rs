@@ -221,11 +221,16 @@ async fn live_document(
     )
 }
 
+#[derive(serde::Deserialize)]
+struct LiveBaselineRelease {
+    release: String,
+}
+
 async fn live_baseline(
     client: &maka_host_runtime::application::host::Client,
     reference: &maka_plugin_core::deployment::DeploymentRef,
     package: &PackageRef,
-) -> Result<baseline::Metadata, HostError> {
+) -> Result<LiveBaselineRelease, HostError> {
     let mut offset = 0;
     let mut bytes = String::new();
     loop {

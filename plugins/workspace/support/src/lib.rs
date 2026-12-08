@@ -234,7 +234,10 @@ fn capture_in_root(root: &Root, path: &Path) -> Option<Located> {
     })
 }
 
-fn capture_directory_entry(path: &Path, label: Option<&str>) -> Option<Located> {
+fn capture_directory_handle(
+    path: &Path,
+    label: Option<&str>,
+) -> Option<(Located, cap_std::fs::Dir)> {
     if path.components().any(|part| {
         matches!(part, Component::Normal(_))
             && part
@@ -244,10 +247,9 @@ fn capture_directory_entry(path: &Path, label: Option<&str>) -> Option<Located> 
     }) {
         return None;
     }
-    let (canonical, identity) = directory::capture(path).ok()?;
     // Hazard: avoid eager readdir() on listed children; macOS autofs entries (e.g. /home)
     // block for ~15s on readdir and TCC-protected folders trigger unwanted permission prompts.
-    directory::open(&canonical, &identity).ok()?;
+    let (canonical, directory, identity) = directory::capture_directory(path).ok()?;
     let display = host_path(&canonical).ok()?;
     let name = match label {
         Some(label) => label.to_owned(),
@@ -257,11 +259,18 @@ fn capture_directory_entry(path: &Path, label: Option<&str>) -> Option<Located> 
             .map(str::to_owned)
             .unwrap_or_else(|| display.clone()),
     };
-    Some(Located {
-        name,
-        path: display,
-        identity,
-    })
+    Some((
+        Located {
+            name,
+            path: display,
+            identity,
+        },
+        directory,
+    ))
+}
+
+fn capture_directory_entry(path: &Path, label: Option<&str>) -> Option<Located> {
+    capture_directory_handle(path, label).map(|(located, _)| located)
 }
 
 fn host_path(path: &Path) -> Result<String, String> {
@@ -351,10 +360,9 @@ pub async fn browse(
         }) {
             return Err("agent_directory_invalid".into());
         }
-        let selected = capture_directory_entry(&path, None).ok_or("agent_directory_unavailable")?;
-        let dir = directory::open(&path, &selected.identity)
-            .map_err(|_| "agent_directory_unavailable")?;
-        let mut names = Vec::new();
+        let (selected, dir) =
+            capture_directory_handle(&path, None).ok_or("agent_directory_unavailable")?;
+        let mut entries = Vec::new();
         for item in dir.entries().map_err(|_| "agent_directory_unavailable")? {
             let Ok(item) = item else {
                 continue;
@@ -377,30 +385,31 @@ pub async fn browse(
             {
                 continue;
             }
-            let Ok(canonical_child) = path.join(&name).canonicalize() else {
-                continue;
+            let child = if kind.is_dir() {
+                path.join(&name)
+            } else {
+                let Ok(target) = path.join(&name).canonicalize() else {
+                    continue;
+                };
+                if !target.is_dir() {
+                    continue;
+                }
+                target
             };
-            if !canonical_child.is_dir()
-                || excluded
-                    .iter()
-                    .any(|prefix| canonical_child.starts_with(prefix))
-            {
+            if excluded.iter().any(|prefix| child.starts_with(prefix)) {
                 continue;
             }
-            names.push(name);
+            entries.push((name, child));
         }
-        names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+        entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
         let mut children = Vec::new();
-        let mut remaining = names.iter();
-        for name in remaining.by_ref() {
-            let Ok(canonical_child) = path.join(name).canonicalize() else {
-                continue;
-            };
-            let Ok(display) = host_path(&canonical_child) else {
+        let mut remaining = entries.into_iter();
+        for (name, child) in remaining.by_ref() {
+            let Ok(display) = host_path(&child) else {
                 continue;
             };
             children.push(Directory {
-                name: name.clone(),
+                name,
                 path: display,
             });
             if children.len() == 32 {
@@ -570,12 +579,9 @@ pub async fn initialize_observed(
         {
             return Ok(None);
         }
-        let Some(located) = capture_directory_entry(&path, None) else {
+        let Some((located, _)) = capture_directory_handle(&path, None) else {
             return Ok(None);
         };
-        if directory::open(&path, &located.identity).is_err() {
-            return Ok(None);
-        }
         Ok(Some((
             Workspace {
                 worktree: None,
@@ -645,20 +651,20 @@ pub async fn open_workspace_observation(
         .map_err(|_| "agent_workspace_unavailable")?
 }
 
-/// Re-observe a directory without modifying the filesystem; `managed` and below is excluded.
+/// Re-observe a directory without modifying the filesystem; any path under `excluded` is rejected.
 pub async fn selected(
     path: &str,
     home: Option<&Path>,
-    managed: PathBuf,
+    excluded: &[PathBuf],
 ) -> Result<Option<Located>, String> {
-    observed(path, home, managed).await
+    observed(path, home, excluded).await
 }
 
-/// Observe a directory as it is; `excluded` and below is excluded.
+/// Observe a directory as it is; any path under `excluded` is rejected.
 pub async fn observed(
     path: &str,
     home: Option<&Path>,
-    excluded: PathBuf,
+    excluded: &[PathBuf],
 ) -> Result<Option<Located>, String> {
     resolve_unscoped(path, home, excluded)
         .await
@@ -679,9 +685,9 @@ pub async fn observed_in_roots(
 
 pub async fn open_directory(
     selected: &Located,
-    excluded: &Path,
+    excluded: &[PathBuf],
 ) -> Result<cap_std::fs::Dir, String> {
-    let (current, directory) = resolve_unscoped(&selected.path, None, excluded.to_owned())
+    let (current, directory) = resolve_unscoped(&selected.path, None, excluded)
         .await?
         .ok_or("agent_directory_unavailable")?;
     if current.path != selected.path || current.identity != selected.identity {
@@ -693,19 +699,21 @@ pub async fn open_directory(
 async fn resolve_unscoped(
     path: &str,
     home: Option<&Path>,
-    excluded: PathBuf,
+    excluded: &[PathBuf],
 ) -> Result<Option<(Located, cap_std::fs::Dir)>, String> {
     let path = path.to_owned();
     let home = home.map(Path::to_owned);
+    let excluded = excluded.to_vec();
     tokio::task::spawn_blocking(move || {
-        let excluded = canonicalize_prefix(&excluded);
+        let excluded: Vec<PathBuf> = excluded
+            .into_iter()
+            .map(|p| canonicalize_prefix(&p))
+            .collect();
         let path = resolve_path(&path, home.as_deref())?;
-        if path.starts_with(&excluded) {
+        if excluded.iter().any(|prefix| path.starts_with(prefix)) {
             return None;
         }
-        let located = capture_directory_entry(&path, None)?;
-        let directory = directory::open(&path, &located.identity).ok()?;
-        Some((located, directory))
+        capture_directory_handle(&path, None)
     })
     .await
     .map_err(|_| "agent_directory_unavailable".into())

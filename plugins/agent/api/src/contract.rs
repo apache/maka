@@ -389,7 +389,7 @@ pub enum WorkspaceSelection {
         path: String,
     },
     /// The directory at `path`: absolute, `~` standing for the home directory,
-    /// within the configured workspace locations.
+    /// outside Maka's private state.
     Directory {
         #[schemars(length(min = 1))]
         path: String,
@@ -420,7 +420,7 @@ pub enum CompletionTarget {
     },
 }
 /// A directory on the Host: an absolute path, `~` standing for the home
-/// directory, within the configured workspace locations.
+/// directory, outside Maka's private state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentDirectoryPath")]

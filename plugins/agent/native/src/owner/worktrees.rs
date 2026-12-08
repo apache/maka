@@ -101,9 +101,9 @@ impl Owner {
             }
             Some(Data::Deleted) => return Ok(None),
             None => {
+                let excluded = self.private_exclusions()?;
                 let Some(source) =
-                    workspace::selected(path, self.home.as_deref(), self.managed_worktrees.clone())
-                        .await?
+                    workspace::selected(path, self.home.as_deref(), &excluded).await?
                 else {
                     return Ok(None);
                 };
@@ -124,8 +124,7 @@ impl Owner {
                     return Ok(None);
                 };
                 let Some(observed) =
-                    workspace::selected(path, self.home.as_deref(), self.managed_worktrees.clone())
-                        .await?
+                    workspace::selected(path, self.home.as_deref(), &excluded).await?
                 else {
                     return Ok(None);
                 };
@@ -172,9 +171,8 @@ impl Owner {
                 }
             }
         };
-        let Some(source) =
-            workspace::selected(path, self.home.as_deref(), self.managed_worktrees.clone()).await?
-        else {
+        let excluded = self.private_exclusions()?;
+        let Some(source) = workspace::selected(path, self.home.as_deref(), &excluded).await? else {
             return Ok(None);
         };
         if allocation.session != session

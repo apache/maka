@@ -29,4 +29,15 @@ WHERE singleton = 1
     OR json_type(target, '$.deployment.projectDirectoryRoots') IS NOT NULL
   );
 
+-- Drop retired roots-only pending updates that no longer change executable, mode, or listener.
+DELETE FROM deployment_update
+WHERE singleton = 1
+  AND EXISTS (
+    SELECT 1 FROM deployment d
+    WHERE d.singleton = 1
+      AND json_extract(deployment_update.target, '$.deployment.sha256') = json_extract(d.configuration, '$.sha256')
+      AND json_extract(deployment_update.target, '$.deployment.mode') = json_extract(d.configuration, '$.mode')
+      AND json_extract(deployment_update.target, '$.deployment.websocket') = json_extract(d.configuration, '$.websocket')
+  );
+
 PRAGMA user_version = 3;

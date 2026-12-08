@@ -124,7 +124,7 @@ pub(super) struct Deployment {
     root_id: String,
     root_path: PathBuf,
     pub executable: PathBuf,
-    sha256: String,
+    pub(super) sha256: String,
     pub mode: Mode,
     pub websocket: SocketAddr,
     admission: Admission,
