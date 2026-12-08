@@ -20,13 +20,17 @@
 export const MAX_PREVIEW_CACHE_ENTRIES = 24;
 export const MAX_NOTE_TITLE_LENGTH = 160;
 
-export function stripFrontmatter(markdown: string): string {
+export function stripFrontmatterForCopy(markdown: string): string {
   const normalized = markdown.replace(/\r\n/g, '\n');
-  if (!normalized.startsWith('---\n')) return normalized.trim();
+  if (!normalized.startsWith('---\n')) return normalized;
   const end = normalized.indexOf('\n---\n', 4);
-  if (end >= 0) return normalized.slice(end + 5).trim();
+  if (end >= 0) return normalized.slice(end + 5).replace(/^\n+/, '');
   if (normalized.endsWith('\n---')) return '';
-  return normalized.trim();
+  return normalized;
+}
+
+export function stripFrontmatter(markdown: string): string {
+  return stripFrontmatterForCopy(markdown).trim();
 }
 
 export function noteFolder(id: string): string | null {

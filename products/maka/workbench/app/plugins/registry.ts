@@ -24,6 +24,7 @@ import {
   host as shell,
   importModule,
   signal,
+  untracked,
   type JSX,
   type Signal,
 } from 'nsh';
@@ -158,9 +159,11 @@ export function createPlugins(application = nativeHost, local = application === 
   let watchGeneration = 0;
   let subscription: UiSubscription | undefined;
   let desired: Catalog | null = null;
-  let stageHandler:
-    | ((contribution: UiContributionRef, options?: StageOpenOptions) => boolean | void)
-    | undefined;
+  type StageHandler = (
+    contribution: UiContributionRef,
+    options?: StageOpenOptions,
+  ) => boolean | void;
+  const stageHandlers = signal<readonly StageHandler[]>([]);
   const statusHandles = new Map<string, { api: UiStatusItems; dispose(): void }>();
   const leaseHandles = new Map<
     string,
@@ -709,8 +712,9 @@ export function createPlugins(application = nativeHost, local = application === 
   const openStage = (contribution: Contribution, options?: StageOpenOptions): boolean => {
     if (reloading() || !current(contribution) || contribution.declaration.kind !== 'stage')
       return false;
-    if (!stageHandler) throw new Error('The selected root UI does not handle stage tabs.');
-    return stageHandler(contribution, options) !== false;
+    const activeHandler = untracked(stageHandlers).at(-1);
+    if (!activeHandler) throw new Error('The selected root UI does not handle stage tabs.');
+    return activeHandler(contribution, options) !== false;
   };
   const contextFor = (entry: PluginEntry): Context => {
     const state = entry.state();
@@ -1009,6 +1013,7 @@ export function createPlugins(application = nativeHost, local = application === 
       openStage(contribution, options);
     },
     openStageUri(uri, sessionId) {
+      if (untracked(stageHandlers).length === 0) return false;
       const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
       if (!match) return false;
       const contribution = stageByScheme().get(match[1].toLowerCase());
@@ -1022,10 +1027,13 @@ export function createPlugins(application = nativeHost, local = application === 
         sessionId,
       });
     },
+    hasStageHandler() {
+      return stageHandlers().length > 0;
+    },
     handleStages(handler) {
-      stageHandler = handler;
+      stageHandlers.set([...untracked(stageHandlers).filter((h) => h !== handler), handler]);
       return () => {
-        if (stageHandler === handler) stageHandler = undefined;
+        stageHandlers.set(untracked(stageHandlers).filter((h) => h !== handler));
       };
     },
     locale: currentLocale,

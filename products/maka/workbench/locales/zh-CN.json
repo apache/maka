@@ -793,6 +793,7 @@
   "Could not continue the response.": "无法继续回答。",
   "Could not control the terminal.": "无法控制终端。",
   "Could not copy to the clipboard.": "无法复制到剪贴板。",
+  "Could not create note": "无法创建笔记",
   "Could not create the group.": "无法创建分组。",
   "Could not delete attachment.": "无法删除该附件。",
   "Could not delete the group.": "无法删除分组。",

@@ -37,7 +37,9 @@ export function parseLibrary(stored: string | null): LibraryItem[] {
   if (stored === null) return [];
   const value: unknown = JSON.parse(stored);
   if (!Array.isArray(value)) throw new Error('The saved quick library is damaged.');
-  return value as LibraryItem[];
+  return (value as Array<{ kind?: unknown }>).filter(
+    (entry): entry is LibraryItem => entry?.kind === 'link' || entry?.kind === 'snippet',
+  );
 }
 
 export type DraftProblem =

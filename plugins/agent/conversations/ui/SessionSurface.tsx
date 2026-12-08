@@ -3433,6 +3433,12 @@ export function createConversationUi(
     shown: () => !automationsOpen() && resources.shown(),
     fullscreen: resources.fullscreen,
     setFullscreen: resources.setFullscreen,
+    async leaveAutomations() {
+      if (!automationsOpen()) return true;
+      if (!(await confirmAutomationsLeave())) return false;
+      closeAutomations();
+      return true;
+    },
     close: () => workspace()?.close(),
     focused: resources.focused,
     modalSuppressed: () => workspace()?.modalSuppressed() ?? false,

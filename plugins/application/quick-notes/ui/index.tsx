@@ -42,6 +42,7 @@ import {
   noteSearchTerms,
   noteSummaryDetail,
   stripFrontmatter,
+  stripFrontmatterForCopy,
   upsertPreviewCache,
 } from '../notes';
 
@@ -52,7 +53,14 @@ type NotesWatchEvent = Output<'notes', 'watch'>;
 
 interface CachedPreview {
   readonly revision: string;
-  readonly body: string;
+  readonly satisfiedRevision: string;
+  readonly previewBody: string;
+  readonly copyBody: string;
+}
+
+interface SearchHitState {
+  readonly query: string;
+  readonly hits: readonly NoteSearchHit[];
 }
 
 const SEARCH_DEBOUNCE_MS = 120;
@@ -78,21 +86,59 @@ function UnavailableNotesTool(props: { input: QuickToolInput }) {
 function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
   const { input, host } = props;
   const summaries = signal<readonly NoteSummary[]>([]);
-  const contentHits = signal<readonly NoteSearchHit[]>([]);
+  const contentHits = signal<SearchHitState>({ query: '', hits: [] });
   const previewCache = signal<ReadonlyMap<string, CachedPreview>>(new Map());
   const inFlightReads = new Set<string>();
   let alive = true;
+  let creatingNote = false;
+  let listSeq = 0;
   let searchSeq = 0;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let watchSub: Awaited<ReturnType<Host['subscribe']>> | null = null;
 
+  const currentSearchTerm = (): string => {
+    const rawQuery = input.query();
+    const command = noteEntry();
+    const scoped = afterKeyword(rawQuery, command.keywords);
+    const term = (scoped ?? rawQuery).trim();
+    return term.length >= (scoped !== null ? 1 : 2) ? term : '';
+  };
+
   const refreshList = async () => {
+    const seq = ++listSeq;
     try {
       const res = await host.query('notes', 'list', {});
-      if (!alive) return;
+      if (!alive || seq !== listSeq) return;
       summaries.set(res?.notes ?? []);
     } catch (reason) {
-      if (alive) input.report(reason);
+      if (alive && seq === listSeq) input.report(reason);
+    }
+  };
+
+  const runContentSearch = (term: string) => {
+    const seq = ++searchSeq;
+    if (!term) {
+      contentHits.set({ query: '', hits: [] });
+      return;
+    }
+    void host
+      .query('notes', 'search', { query: term, limit: 12 })
+      .then((res) => {
+        if (!alive || seq !== searchSeq) return;
+        contentHits.set({ query: term, hits: res?.notes ?? [] });
+      })
+      .catch(() => {
+        if (alive && seq === searchSeq) contentHits.set({ query: term, hits: [] });
+      });
+  };
+
+  const dropIdsFromHits = (ids: readonly string[]) => {
+    const idSet = new Set(ids);
+    const current = untracked(contentHits);
+    if (current.hits.length === 0) return;
+    const filtered = current.hits.filter((hit) => !idSet.has(hit.id));
+    if (filtered.length !== current.hits.length) {
+      contentHits.set({ query: current.query, hits: filtered });
     }
   };
 
@@ -101,7 +147,7 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
     if (next) previewCache.set(next);
   };
 
-  const loadPreview = async (id: string) => {
+  const loadPreview = async (id: string, requestedRevision: string) => {
     if (!alive || inFlightReads.has(id)) return;
     inFlightReads.add(id);
     try {
@@ -112,12 +158,35 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
         dropPreviewIds([id]);
         return;
       }
-      previewCache.set(
-        upsertPreviewCache(untracked(previewCache), id, {
-          revision: doc.revision,
-          body: stripFrontmatter(doc.content),
-        }),
-      );
+      const previewBody = stripFrontmatter(doc.content);
+      const copyBody = stripFrontmatterForCopy(doc.content);
+      const existing = untracked(previewCache).get(id);
+      if (
+        !existing ||
+        existing.revision !== doc.revision ||
+        existing.satisfiedRevision !== requestedRevision ||
+        existing.previewBody !== previewBody ||
+        existing.copyBody !== copyBody
+      ) {
+        previewCache.set(
+          upsertPreviewCache(untracked(previewCache), id, {
+            revision: doc.revision,
+            satisfiedRevision: requestedRevision,
+            previewBody,
+            copyBody,
+          }),
+        );
+      }
+      const list = untracked(summaries);
+      if (list.some((note) => note.id === id && note.revision !== doc.revision)) {
+        summaries.set(
+          list.map((note) =>
+            note.id === id
+              ? { ...note, title: doc.title, revision: doc.revision, updatedAt: doc.updatedAt }
+              : note,
+          ),
+        );
+      }
     } catch {
       // Preview stays metadata-only when a transient read fails.
     } finally {
@@ -125,23 +194,33 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
     }
   };
 
-  const readNoteBody = async (note: NoteSummary): Promise<string> => {
+  const readNoteForCopy = async (note: NoteSummary): Promise<string> => {
     const cached = untracked(previewCache).get(note.id);
-    if (cached && cached.revision === note.revision) return cached.body;
+    if (
+      cached &&
+      (cached.revision === note.revision || cached.satisfiedRevision === note.revision)
+    ) {
+      return cached.copyBody;
+    }
     const res = await host.query('notes', 'read', { id: note.id });
     const doc = res?.note;
     if (!doc) throw new Error(tr('Note not found'));
-    const body = stripFrontmatter(doc.content);
+    const previewBody = stripFrontmatter(doc.content);
+    const copyBody = stripFrontmatterForCopy(doc.content);
     previewCache.set(
       upsertPreviewCache(untracked(previewCache), note.id, {
         revision: doc.revision,
-        body,
+        satisfiedRevision: note.revision,
+        previewBody,
+        copyBody,
       }),
     );
-    return body;
+    return copyBody;
   };
 
-  const createNote = async (title: string, openInStage: boolean) => {
+  const createNote = async (title: string, openAfter: boolean) => {
+    if (creatingNote) return;
+    creatingNote = true;
     try {
       const attempt = await host.settingsMutation('notes', 'create', {
         title,
@@ -149,15 +228,17 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
       });
       const out = settingsValue(attempt.reply) as { note?: NoteDocument } | undefined;
       const created = out?.note;
-      if (!created) throw new Error('Unable to create note on Host.');
-      void refreshList();
-      if (openInStage) {
+      if (!created) throw new Error(tr('Could not create note'));
+      if (untracked(input.visible)) void refreshList();
+      if (openAfter) {
         await input.openStageUri(created.uri);
       } else {
         input.close();
       }
     } catch (reason) {
       input.report(reason);
+    } finally {
+      creatingNote = false;
     }
   };
 
@@ -165,6 +246,7 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
     try {
       settingsValue((await host.settingsMutation('notes', 'delete', { id })).reply);
       dropPreviewIds([id]);
+      dropIdsFromHits([id]);
       summaries.set(untracked(summaries).filter((note) => note.id !== id));
     } catch (reason) {
       input.report(reason);
@@ -190,14 +272,26 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
       while (alive && watchSub === sub) {
         const event = (await sub.next()) as NotesWatchEvent | null;
         if (!event || !alive) break;
-        if (event.kind === 'changed' || event.kind === 'deleted') {
+        if (event.kind === 'changed') {
           dropPreviewIds([event.id]);
+        } else if (event.kind === 'deleted') {
+          dropPreviewIds([event.id]);
+          dropIdsFromHits([event.id]);
         } else if (event.kind === 'moved') {
           dropPreviewIds([event.fromId, event.toId]);
+          dropIdsFromHits([event.fromId]);
         } else if (event.kind === 'folder_moved') {
-          dropPreviewIds(event.movedNotes.flatMap((m) => [m.fromId, m.toId]));
+          const affected = event.movedNotes.flatMap((m) => [m.fromId, m.toId]);
+          dropPreviewIds(affected);
+          dropIdsFromHits(event.movedNotes.map((m) => m.fromId));
         }
-        void refreshList();
+        // Only scan summaries or re-run search while the launcher is visible;
+        // hidden launchers refresh on the next open.
+        if (untracked(input.visible)) {
+          void refreshList();
+          const activeTerm = untracked(currentSearchTerm);
+          if (activeTerm) runContentSearch(activeTerm);
+        }
       }
     } catch {
       // Refresh on launcher open remains active if the watch stream closes.
@@ -212,30 +306,19 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
 
   effect(() => {
     const visible = input.visible();
-    const rawQuery = input.query();
-    const command = noteEntry();
-    const scoped = afterKeyword(rawQuery, command.keywords);
-    const term = (scoped ?? rawQuery).trim();
+    const term = currentSearchTerm();
     if (searchTimer !== null) {
       clearTimeout(searchTimer);
       searchTimer = null;
     }
-    const seq = ++searchSeq;
-    if (!visible || term.length < (scoped !== null ? 1 : 2)) {
-      contentHits.set([]);
+    if (!visible || !term) {
+      searchSeq += 1;
+      contentHits.set({ query: '', hits: [] });
       return;
     }
     searchTimer = setTimeout(() => {
       searchTimer = null;
-      void host
-        .query('notes', 'search', { query: term, limit: 12 })
-        .then((res) => {
-          if (!alive || seq !== searchSeq) return;
-          contentHits.set(res?.notes ?? []);
-        })
-        .catch(() => {
-          if (alive && seq === searchSeq) contentHits.set([]);
-        });
+      runContentSearch(term);
     }, SEARCH_DEBOUNCE_MS);
   });
 
@@ -244,6 +327,7 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
     const query = input.query();
     const command = noteEntry();
     const scoped = afterKeyword(query, command.keywords);
+    const activeTerm = currentSearchTerm();
     const localMatches = search(
       list,
       query,
@@ -252,10 +336,12 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
       true,
     );
 
+    const hitsState = contentHits();
+    const freshHits = activeTerm && hitsState.query === activeTerm ? hitsState.hits : [];
     const snippetsById = new Map<string, string>();
     const remoteOnly: NoteSearchHit[] = [];
     const seenIds = new Set(localMatches.map(({ item }) => item.id));
-    for (const hit of contentHits()) {
+    for (const hit of freshHits) {
       const firstSnippet = hit.matches?.[0]?.snippet;
       if (firstSnippet) snippetsById.set(hit.id, firstSnippet);
       if (!seenIds.has(hit.id)) {
@@ -276,15 +362,10 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
       run: () => void input.openStageUri(note.uri).catch(input.report),
       actions: async (): Promise<readonly QuickAction[]> => [
         {
-          icon: 'note',
-          title: tr('Open'),
-          run: () => void input.openStageUri(note.uri).catch(input.report),
-        },
-        {
           icon: 'copy',
           title: tr('Copy content'),
           run: () =>
-            void readNoteBody(note)
+            void readNoteForCopy(note)
               .then((body) => Clipboard.writeText(body))
               .then(input.close, input.report),
         },
@@ -318,15 +399,10 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
         title: tr('Create note') + ' · ' + createTitle,
         icon: 'note',
         source: command.title,
-        action: tr('Create note'),
+        action: tr('Create and open'),
         match: rows.length === 0 ? 0 : 10,
         run: () => void createNote(createTitle, true),
         actions: async (): Promise<readonly QuickAction[]> => [
-          {
-            icon: 'note',
-            title: tr('Create and open'),
-            run: () => void createNote(createTitle, true),
-          },
           {
             icon: 'note',
             title: tr('Create without switching'),
@@ -344,15 +420,19 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
     items,
     preview: (id: string): QuickPreview | undefined => {
       if (id.startsWith('create:')) return undefined;
+      const hitsState = contentHits();
       const note =
         summaries().find((candidate) => candidate.id === id) ??
-        contentHits().find((hit) => hit.id === id);
+        hitsState.hits.find((hit) => hit.id === id);
       if (!note) return undefined;
       const cache = previewCache();
       const cached = cache.get(id);
-      if (!cached || cached.revision !== note.revision) {
+      if (
+        !cached ||
+        (cached.revision !== note.revision && cached.satisfiedRevision !== note.revision)
+      ) {
         // Schedule lazy read outside the reactive computed read.
-        queueMicrotask(() => void loadPreview(id));
+        queueMicrotask(() => void loadPreview(id, note.revision));
       }
       const fields: { label: string; value: string }[] = [];
       const folder = noteFolder(note.id);
@@ -362,7 +442,7 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
       if (note.updatedAt > 0)
         fields.push({ label: tr('Updated'), value: messageTime(note.updatedAt) });
       return {
-        text: cached?.body ?? '',
+        text: cached?.previewBody ?? '',
         fields,
       };
     },

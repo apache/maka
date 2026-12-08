@@ -793,6 +793,7 @@
   "Could not continue the response.": "Antwort konnte nicht fortgesetzt werden.",
   "Could not control the terminal.": "Terminal konnte nicht gesteuert werden.",
   "Could not copy to the clipboard.": "Kopieren in die Zwischenablage fehlgeschlagen.",
+  "Could not create note": "Notiz konnte nicht erstellt werden",
   "Could not create the group.": "Gruppe konnte nicht erstellt werden.",
   "Could not delete attachment.": "Anhang konnte nicht gelöscht werden.",
   "Could not delete the group.": "Gruppe konnte nicht gelöscht werden.",

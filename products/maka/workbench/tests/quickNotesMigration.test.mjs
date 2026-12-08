@@ -23,12 +23,15 @@ import {
   createLegacyQuickNotesMigrator,
   formatLegacyQuickNoteMarkdown,
   migrateLegacyQuickNotes,
+  runQuickLibraryStorageOp,
 } from '../app/quick-notes-migration.ts';
+import { parseLibrary } from '../../../../plugins/application/quick-library/library.ts';
 import {
   invalidatePreviewCache,
   noteFolder,
   noteSummaryDetail,
   stripFrontmatter,
+  stripFrontmatterForCopy,
   upsertPreviewCache,
 } from '../../../../plugins/application/quick-notes/notes.ts';
 
@@ -176,4 +179,86 @@ test('quick-notes helpers strip frontmatter, format details, and enforce bounded
   assert.equal(invalidatePreviewCache(cache, ['missing']), null);
   const invalidated = invalidatePreviewCache(cache, ['a']);
   assert.deepEqual([...invalidated.keys()], ['c']);
+
+  // Copy helper removes YAML frontmatter but preserves leading indented code blocks.
+  assert.equal(
+    stripFrontmatterForCopy('    const indented = true;\n'),
+    '    const indented = true;\n',
+  );
+  assert.equal(
+    stripFrontmatterForCopy('---\ntitle: Code\n---\n\n    const indented = true;\n'),
+    '    const indented = true;\n',
+  );
+});
+
+test('concurrent quick-library save during migration preserves edited snippets and never resurrects migrated notes', async () => {
+  const storage = memoryStorage({
+    'maka.quick-library.items': JSON.stringify([
+      { id: 'snip-1', kind: 'snippet', name: 'Sig', value: 'v1' },
+      { id: 'note-1', kind: 'note', name: 'Old Note', value: 'Hello' },
+    ]),
+  });
+
+  // Quick Library loads only its own links/snippets even before migration completes.
+  const loadedByQuickLibrary = parseLibrary(await storage.getItem('maka.quick-library.items'));
+  assert.deepEqual(loadedByQuickLibrary, [
+    { id: 'snip-1', kind: 'snippet', name: 'Sig', value: 'v1' },
+  ]);
+
+  let releaseCreate;
+  const createStarted = new Promise((resolve) => {
+    releaseCreate = resolve;
+  });
+  let finishCreate;
+  const createGate = new Promise((resolve) => {
+    finishCreate = resolve;
+  });
+
+  const migration = migrateLegacyQuickNotes({
+    storage,
+    async createNote() {
+      releaseCreate();
+      await createGate;
+    },
+  });
+
+  await createStarted;
+
+  // While createNote is in flight, Quick Library saves snippet v2 through the shared serial queue.
+  await runQuickLibraryStorageOp(async () => {
+    const raw = await storage.getItem('maka.quick-library.items');
+    const existing = JSON.parse(raw);
+    const unmigratedNotes = existing.filter((entry) => entry.kind === 'note');
+    await storage.setItem(
+      'maka.quick-library.items',
+      JSON.stringify([
+        { id: 'snip-1', kind: 'snippet', name: 'Sig', value: 'v2' },
+        ...unmigratedNotes,
+      ]),
+    );
+  });
+
+  finishCreate();
+  await migration;
+
+  // Migration must preserve snippet v2 and drop the migrated note.
+  const afterMigration = JSON.parse(storage.map.get('maka.quick-library.items'));
+  assert.deepEqual(afterMigration, [{ id: 'snip-1', kind: 'snippet', name: 'Sig', value: 'v2' }]);
+
+  // Subsequent Quick Library save never resurrects note-1.
+  await runQuickLibraryStorageOp(async () => {
+    const raw = await storage.getItem('maka.quick-library.items');
+    const existing = JSON.parse(raw);
+    const unmigratedNotes = existing.filter((entry) => entry.kind === 'note');
+    await storage.setItem(
+      'maka.quick-library.items',
+      JSON.stringify([
+        { id: 'snip-1', kind: 'snippet', name: 'Sig', value: 'v3' },
+        ...unmigratedNotes,
+      ]),
+    );
+  });
+  assert.deepEqual(JSON.parse(storage.map.get('maka.quick-library.items')), [
+    { id: 'snip-1', kind: 'snippet', name: 'Sig', value: 'v3' },
+  ]);
 });

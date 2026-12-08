@@ -687,6 +687,7 @@ export interface UiRuntime<Element = unknown> {
   render(contribution: UiContributionRef, props: UiContributionProps<Element>): Element;
   openStage(target: UiTarget, options?: StageOpenOptions): void;
   openStageUri(uri: string, sessionId?: string | null): boolean;
+  hasStageHandler(): boolean;
   commandEnabled(contribution: UiContributionRef, context: UiCommandContext): boolean;
   invoke(
     contribution: UiContributionRef,

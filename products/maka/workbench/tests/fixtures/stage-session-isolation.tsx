@@ -94,7 +94,14 @@ const host = {
 function App() {
   const admitted = signal<string[]>(['session-a', 'session-b']);
   const lastOpened = signal<string>('none');
+  const fakeRuntime = {
+    ready: () => true,
+    stages: () => [stageContribution, workspaceStageContribution],
+    locale: () => 'en',
+    handleStages: () => () => {},
+  } as unknown as NonNullable<Parameters<typeof createResources>[1]['runtime']>;
   const resources = createResources(host, {
+    runtime: fakeRuntime,
     sessions: () => admitted(),
     blocked: () => false,
     directory: () => '/tmp',
@@ -170,6 +177,30 @@ function App() {
         }}
       >
         Open Workspace Stage
+      </Button>
+      <Button
+        onPress={() => {
+          const ok = resources.openPluginStage(stageContribution, { tabKey: 'second-stage' });
+          lastOpened.set(String(ok));
+        }}
+      >
+        Open Second Stage
+      </Button>
+      <Button
+        onPress={() => {
+          resources.goBack();
+          lastOpened.set('back');
+        }}
+      >
+        Go Back
+      </Button>
+      <Button
+        onPress={() => {
+          resources.toggleStage({ sessionId: 'session-a' });
+          lastOpened.set('toggled');
+        }}
+      >
+        Toggle Session A Stage
       </Button>
       <Button
         onPress={() => {

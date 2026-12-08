@@ -136,7 +136,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             resources.reviewStore.setSymbolBatch(sessionId, null);
             return;
           }
-          if (resources.fullscreen()) {
+          if (props.docked && resources.fullscreen()) {
             resources.setFullscreen(false);
             return;
           }

@@ -478,14 +478,14 @@ export function createResources(
     return allowRoot && admitsRoot() ? { kind: 'root' } : null;
   };
 
-  const openPluginStage = (
+  const openPluginStageInScope = (
     contribution: UiContributionRef,
+    targetScope: StageScope,
     stageOptions?: StageOpenOptions,
   ): boolean => {
     if (contribution.declaration.kind !== 'stage') return false;
+    if (!admitsScope(targetScope)) return false;
     const workspaceOwned = contribution.instance.package?.id === 'maka.agent.workspace-files';
-    const targetScope = resolveScopeForStage(stageOptions?.sessionId, !workspaceOwned);
-    if (!targetScope) return false;
     if (workspaceOwned) {
       if (targetScope.kind !== 'session') return false;
       const targetSession = targetScope.sessionId;
@@ -550,6 +550,36 @@ export function createResources(
       },
     });
     return true;
+  };
+
+  const openPluginStage = (
+    contribution: UiContributionRef,
+    stageOptions?: StageOpenOptions,
+  ): boolean => {
+    if (contribution.declaration.kind !== 'stage') return false;
+    const workspaceOwned = contribution.instance.package?.id === 'maka.agent.workspace-files';
+    const targetScope = resolveScopeForStage(stageOptions?.sessionId, !workspaceOwned);
+    if (!targetScope) return false;
+    return openPluginStageInScope(contribution, targetScope, stageOptions);
+  };
+
+  const openStageRouteInScope = (route: StageRoute, targetScope: StageScope): boolean => {
+    const rt = options.runtime;
+    if (!rt) return false;
+    const match = rt
+      .stages()
+      .find(
+        (item) =>
+          item.id === route.target.id &&
+          item.instance.path.length === route.target.path.length &&
+          item.instance.path.every((seg, idx) => seg === route.target.path[idx]),
+      );
+    if (!match) return false;
+    return openPluginStageInScope(match, targetScope, {
+      tabKey: route.tabKey,
+      params: route.params,
+      sessionId: targetScope.kind === 'session' ? targetScope.sessionId : null,
+    });
   };
 
   const openStageRoute = (route: StageRoute, sessionId?: string | null): boolean => {
@@ -784,7 +814,7 @@ export function createResources(
         if (!sid) return;
         openPullRequest(step.target);
       } else if (step.kind === 'stage') {
-        openStageRoute(step.route, sid);
+        openStageRouteInScope(step.route, targetScope);
       }
     } finally {
       navigatingHistory = false;
@@ -967,7 +997,7 @@ export function createResources(
 
   const toggleStage = (target: { sessionId: string }) => {
     if (!admits(target.sessionId)) return;
-    if (shown() && session() === target.sessionId) {
+    if (shown() && (session() === target.sessionId || scope()?.kind === 'root')) {
       hide();
       opener?.();
       return;

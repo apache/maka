@@ -184,6 +184,7 @@ pub(super) async fn rebase(
     if metadata.release == release && metadata.environment.helper == helper()? {
         return Ok(None);
     }
+    let adding_quick_notes = !metadata.identities.contains_key("quick-notes-ui");
     let mut environment = metadata.environment;
     environment.helper = helper()?;
     let (_, package) = generate(
@@ -197,6 +198,24 @@ pub(super) async fn rebase(
     .await?;
     let mut next = input.clone();
     next.base.as_mut().unwrap().package = package.application_ref();
+    if adding_quick_notes {
+        let library_disabled = next.base.as_ref().is_some_and(|base| {
+            base.overrides
+                .iter()
+                .any(|entry| entry.path == ["quick-library-ui"] && entry.disabled == Some(true))
+        });
+        let notes_has_override = next.base.as_ref().is_some_and(|base| {
+            base.overrides
+                .iter()
+                .any(|entry| entry.path == ["quick-notes-ui"] && entry.disabled.is_some())
+        });
+        if library_disabled && !notes_has_override {
+            let path = vec!["quick-notes-ui".to_owned()];
+            next.override_mut(&path)
+                .map_err(|error| error.to_string())?
+                .disabled = Some(true);
+        }
+    }
     Ok(Some((next, package)))
 }
 
@@ -464,5 +483,116 @@ mod tests {
                 .map_or(true, Vec::is_empty),
             "quick-notes-ui must restore its notes binding when core notes is re-enabled"
         );
+    }
+
+    #[tokio::test]
+    async fn rebase_inherits_disabled_quick_library_for_newly_split_quick_notes() {
+        let (bundled, authoring) = super::super::load_product().unwrap();
+        let release = super::super::bundle_fingerprint().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let root_path = dunce::canonicalize(workspace.path()).unwrap();
+        let environment = Environment {
+            workspace: root_path.clone(),
+            roots: vec![DirectoryRootSpec {
+                label: "workspace".into(),
+                path: root_path,
+            }],
+            home: None,
+            helper: helper().unwrap(),
+            locale: "en".into(),
+        };
+        let deployment = Uuid::new_v4();
+        let (_, current_baseline) = generate(
+            environment,
+            deployment,
+            BTreeMap::new(),
+            &bundled,
+            &authoring,
+            &release,
+        )
+        .await
+        .unwrap();
+
+        let mut legacy_files = current_baseline.files().clone();
+        let mut legacy_meta: Metadata =
+            serde_json::from_slice(legacy_files.get(METADATA).unwrap()).unwrap();
+        legacy_meta.release = "pre-quick-notes-disabled-library".into();
+        legacy_meta.identities.remove("quick-notes");
+        legacy_meta.identities.remove("quick-notes-ui");
+        legacy_files.insert(METADATA.into(), serde_json::to_vec(&legacy_meta).unwrap());
+        let mut legacy_manifest: Value =
+            serde_json::from_slice(legacy_files.get("maka.extension.json").unwrap()).unwrap();
+        legacy_manifest["application"]["composition"]["children"]
+            .as_object_mut()
+            .unwrap()
+            .remove("quick-notes-ui");
+        legacy_files.insert(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&legacy_manifest).unwrap(),
+        );
+
+        let legacy_baseline = Package::new(legacy_files).unwrap();
+        let mut legacy_input = wrapped(&legacy_baseline);
+        legacy_input
+            .override_mut(&["quick-library-ui".to_owned()])
+            .unwrap()
+            .disabled = Some(true);
+        let legacy_installed: Vec<Package> = bundled
+            .values()
+            .filter(|pkg| pkg.application_ref().id != "maka.quick-notes")
+            .cloned()
+            .chain([legacy_baseline])
+            .collect();
+
+        let (mut rebased_input, rebased_baseline) = rebase(
+            &legacy_input,
+            &legacy_installed,
+            &bundled,
+            deployment,
+            &authoring,
+            &release,
+        )
+        .await
+        .unwrap()
+        .expect("outdated baseline must rebase");
+
+        let packages: Vec<Package> = bundled
+            .values()
+            .cloned()
+            .chain([rebased_baseline])
+            .collect();
+        let upgraded =
+            PreparedApplication::new(rebased_input.clone(), Vec::new(), packages.clone()).unwrap();
+        let quick_notes_disabled = upgraded
+            .plan()
+            .instances()
+            .values()
+            .find(|inst| inst.path == ["quick-notes-ui"])
+            .expect("quick-notes-ui must exist after rebase");
+        assert!(
+            quick_notes_disabled.disabled,
+            "quick-notes-ui must inherit explicit quick-library-ui disabled state on split"
+        );
+
+        // User can re-enable quick-notes-ui independently while keeping quick-library-ui disabled.
+        rebased_input
+            .override_mut(&["quick-notes-ui".to_owned()])
+            .unwrap()
+            .disabled = Some(false);
+        let reenabled = PreparedApplication::new(rebased_input, Vec::new(), packages).unwrap();
+        let quick_notes = reenabled
+            .plan()
+            .instances()
+            .values()
+            .find(|inst| inst.path == ["quick-notes-ui"])
+            .unwrap();
+        let quick_library = reenabled
+            .plan()
+            .instances()
+            .values()
+            .find(|inst| inst.path == ["quick-library-ui"])
+            .unwrap();
+        assert!(!quick_notes.disabled);
+        assert!(quick_library.disabled);
     }
 }

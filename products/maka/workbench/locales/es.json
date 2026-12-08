@@ -793,6 +793,7 @@
   "Could not continue the response.": "No se pudo continuar la respuesta.",
   "Could not control the terminal.": "No se pudo controlar el terminal.",
   "Could not copy to the clipboard.": "No se pudo copiar al portapapeles.",
+  "Could not create note": "No se pudo crear la nota",
   "Could not create the group.": "No se pudo crear el grupo.",
   "Could not delete attachment.": "No se pudo eliminar el adjunto.",
   "Could not delete the group.": "No se pudo eliminar el grupo.",

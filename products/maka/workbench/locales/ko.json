@@ -793,6 +793,7 @@
   "Could not continue the response.": "응답을 계속할 수 없습니다.",
   "Could not control the terminal.": "터미널을 제어할 수 없습니다.",
   "Could not copy to the clipboard.": "클립보드에 복사할 수 없습니다.",
+  "Could not create note": "메모를 만들 수 없습니다",
   "Could not create the group.": "그룹을 만들 수 없습니다.",
   "Could not delete attachment.": "첨부 파일을 삭제할 수 없습니다.",
   "Could not delete the group.": "그룹을 삭제할 수 없습니다.",

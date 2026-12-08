@@ -793,6 +793,7 @@
   "Could not continue the response.": "Не удалось продолжить ответ.",
   "Could not control the terminal.": "Не удалось управлять терминалом.",
   "Could not copy to the clipboard.": "Не удалось скопировать в буфер обмена.",
+  "Could not create note": "Не удалось создать заметку",
   "Could not create the group.": "Не удалось создать группу.",
   "Could not delete attachment.": "Не удалось удалить вложение.",
   "Could not delete the group.": "Не удалось удалить группу.",

@@ -793,6 +793,7 @@
   "Could not continue the response.": "回答を続行できませんでした。",
   "Could not control the terminal.": "ターミナルを操作できませんでした。",
   "Could not copy to the clipboard.": "クリップボードにコピーできませんでした。",
+  "Could not create note": "ノートを作成できませんでした",
   "Could not create the group.": "グループを作成できませんでした。",
   "Could not delete attachment.": "添付ファイルを削除できませんでした。",
   "Could not delete the group.": "グループを削除できませんでした。",

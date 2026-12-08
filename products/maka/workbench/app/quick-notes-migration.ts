@@ -25,6 +25,7 @@ import {
 } from './quick-results.ts';
 
 const USAGE_KEY = 'maka.quick-launcher.usage';
+const QUEUE_SYMBOL = Symbol.for('maka.quick-library.storage-queue');
 
 interface LegacyLibraryEntry {
   readonly id: string;
@@ -41,6 +42,19 @@ export interface LegacyNotesMigrationStorage {
 export interface LegacyNotesMigrationDeps {
   readonly storage: LegacyNotesMigrationStorage;
   createNote(input: { id: string; title: string; content: string }): Promise<void>;
+}
+
+// Workbench and the quick-library plugin bundle separately inside one JS isolate,
+// so Symbol.for shares one serial queue across both bundles without extra locks.
+export function runQuickLibraryStorageOp<T>(op: () => Promise<T>): Promise<T> {
+  const host = globalThis as Record<symbol, Promise<unknown> | undefined>;
+  const tail = host[QUEUE_SYMBOL] ?? Promise.resolve();
+  const next = tail.catch(() => undefined).then(op);
+  host[QUEUE_SYMBOL] = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
 }
 
 export function formatLegacyQuickNoteMarkdown(name: string, value: string): string {
@@ -74,7 +88,9 @@ function parseLegacyEntries(stored: string | null): LegacyLibraryEntry[] | null 
 export async function migrateLegacyQuickNotes(
   deps: LegacyNotesMigrationDeps,
 ): Promise<{ migratedCount: number; cleanedLibrary: boolean }> {
-  const rawLibrary = await deps.storage.getItem(LEGACY_LIBRARY_ITEMS_KEY);
+  const rawLibrary = await runQuickLibraryStorageOp(() =>
+    deps.storage.getItem(LEGACY_LIBRARY_ITEMS_KEY),
+  );
   let entries: LegacyLibraryEntry[] | null;
   try {
     entries = parseLegacyEntries(rawLibrary);
@@ -110,7 +126,7 @@ export async function migrateLegacyQuickNotes(
     // Damaged usage JSON must not block migrating the user's note content.
   }
 
-  let migratedCount = 0;
+  const migratedIds = new Set<string>();
   for (const item of legacyNotes) {
     const title = item.name.trim() || 'Untitled';
     try {
@@ -119,19 +135,25 @@ export async function migrateLegacyQuickNotes(
         title,
         content: formatLegacyQuickNoteMarkdown(title, item.value),
       });
-      migratedCount += 1;
+      migratedIds.add(item.id);
     } catch (reason) {
       if (isNoteAlreadyExistsError(reason)) {
-        migratedCount += 1;
+        migratedIds.add(item.id);
       } else {
         throw reason;
       }
     }
   }
 
-  const remaining = entries.filter((entry) => entry?.kind !== 'note');
-  await deps.storage.setItem(LEGACY_LIBRARY_ITEMS_KEY, JSON.stringify(remaining));
-  return { migratedCount, cleanedLibrary: true };
+  await runQuickLibraryStorageOp(async () => {
+    const latestRaw = await deps.storage.getItem(LEGACY_LIBRARY_ITEMS_KEY);
+    const latest = parseLegacyEntries(latestRaw) ?? [];
+    const remaining = latest.filter(
+      (entry) => !(entry?.kind === 'note' && migratedIds.has(entry.id)),
+    );
+    await deps.storage.setItem(LEGACY_LIBRARY_ITEMS_KEY, JSON.stringify(remaining));
+  });
+  return { migratedCount: migratedIds.size, cleanedLibrary: true };
 }
 
 export function createLegacyQuickNotesMigrator(
@@ -151,8 +173,8 @@ export function createLegacyQuickNotesMigrator(
         await migrateLegacyQuickNotes({ storage, createNote });
         done = true;
       })
-      .catch(() => {
-        // Keep legacy items intact and retry on a subsequent activation.
+      .catch((reason) => {
+        console.warn('Could not migrate legacy quick notes:', reason);
       })
       .finally(() => {
         if (inFlight === run) inFlight = null;

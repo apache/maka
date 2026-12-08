@@ -40,6 +40,7 @@ import {
   type LibraryItem,
   type LibraryKind,
 } from './library';
+import { runQuickLibraryStorageOp } from '../../../products/maka/workbench/app/quick-notes-migration';
 import { LibrarySettings, type Library } from './settings';
 
 const KEY = 'maka.quick-library.items';
@@ -50,7 +51,7 @@ const linkKeywords = () => localizedKeywords(['link', 'links'], 'launcher.keywor
 function createLibrary(): Library {
   const items = signal<readonly LibraryItem[] | null>(null);
   const failure = signal<unknown>(null);
-  Storage.getItem(KEY).then(
+  runQuickLibraryStorageOp(() => Storage.getItem(KEY)).then(
     (stored) => {
       try {
         items.set(parseLibrary(stored));
@@ -60,16 +61,28 @@ function createLibrary(): Library {
     },
     (reason) => failure.set(reason),
   );
-  let saving: Promise<void> = Promise.resolve();
   return {
     items,
     failure,
     save(next) {
-      items.set(next);
-      const value = JSON.stringify(next);
-      saving = saving
-        .then(() => Storage.setItem(KEY, value))
-        .catch((reason) => failure.set(reason));
+      const owned = next.filter((entry) => entry.kind === 'link' || entry.kind === 'snippet');
+      items.set(owned);
+      void runQuickLibraryStorageOp(async () => {
+        const stored = await Storage.getItem(KEY);
+        let unmigratedNotes: unknown[] = [];
+        if (stored !== null) {
+          const parsed: unknown = JSON.parse(stored);
+          if (Array.isArray(parsed)) {
+            unmigratedNotes = parsed.filter(
+              (entry) =>
+                typeof entry === 'object' &&
+                entry !== null &&
+                (entry as { kind?: unknown }).kind === 'note',
+            );
+          }
+        }
+        await Storage.setItem(KEY, JSON.stringify([...owned, ...unmigratedNotes]));
+      }).catch((reason) => failure.set(reason));
     },
   };
 }

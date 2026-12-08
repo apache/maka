@@ -181,8 +181,9 @@ function createUsageStore(prepare?: () => Promise<void>): UsageStore {
   const report = (reason: unknown) =>
     failure.set(errorText(reason, 'Could not load or save launcher history.'));
   let saving: Promise<void> = Promise.resolve();
-  let recorded = false;
-  Promise.resolve(prepare ? prepare() : undefined)
+  let initialized = false;
+  const pendingRecords: Array<{ key: string; at: number; context?: UsageContext }> = [];
+  const initPromise = Promise.resolve(prepare ? prepare() : undefined)
     .catch(() => undefined)
     .then(() => Storage.getItem(USAGE_KEY))
     .then(async (stored) => {
@@ -196,26 +197,42 @@ function createUsageStore(prepare?: () => Promise<void>): UsageStore {
         }
       }
       const { value, migrated } = migrateUsage(parsed, libraryKinds);
+      let merged = value;
+      for (const entry of pendingRecords) {
+        merged = recordUse(merged, entry.key, entry.at, entry.context);
+      }
+      const hadPending = pendingRecords.length > 0;
+      pendingRecords.length = 0;
+      initialized = true;
       batch(() => {
-        if (!recorded) usage.set(value);
+        usage.set(merged);
         loaded.set(true);
       });
-      if (migrated && !recorded) {
-        const serialized = JSON.stringify(value);
+      if (migrated || hadPending) {
+        const serialized = JSON.stringify(merged);
         saving = saving
           .then(() => Storage.setItem(USAGE_KEY, serialized))
           .then(() => failure.set(null), report);
       }
     })
-    .catch(report);
+    .catch((reason) => {
+      initialized = true;
+      pendingRecords.length = 0;
+      report(reason);
+    });
+  saving = initPromise;
   return {
     current: usage,
     loaded,
     failure,
     record(key, context) {
-      recorded = true;
-      const next = recordUse(usage(), key, Date.now(), context);
+      const at = Date.now();
+      const next = recordUse(usage(), key, at, context);
       usage.set(next);
+      if (!initialized) {
+        pendingRecords.push({ key, at, context });
+        return;
+      }
       const value = JSON.stringify(next);
       saving = saving
         .then(() => Storage.setItem(USAGE_KEY, value))
