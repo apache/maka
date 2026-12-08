@@ -3741,6 +3741,11 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
         .await?;
         let ready = phase("original turn ready", rig.controller.event("C", "ready")).await?;
         let pid = ready["pid"].as_u64().ok_or("original PID missing")?;
+        let before = phase(
+            "canonical bound-task output prefix",
+            checkpoint(&sdk, &session, &run, &ready["checkpoint"]),
+        )
+        .await?;
         sdk.close().await?;
         rig.clients.pop();
         phase("SIGKILL original Host", rig.hosts[0].sigkill()).await?;
@@ -3805,6 +3810,13 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
             terminal_state(&recovery, &session, &run, "cancelled"),
         )
         .await?;
+        let after = phase(
+            "same canonical output prefix after unrelated config change",
+            checkpoint(&recovery, &session, &run, &ready["checkpoint"]),
+        )
+        .await?;
+        assert_eq!(after["prefix"], before["prefix"]);
+        rig.controller.assert_submissions(1, 0);
         recovery.close().await?;
         rig.clients.pop();
         phase("quit reopened Host", rig.hosts[1].quit(&mut reopened)).await?;
