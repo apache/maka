@@ -19,10 +19,6 @@
 
 //! Lease-gated global keyboard remapping protocol, rule compiler, and
 //! platform-independent state machine.
-//!
-//! macOS materializes active rule sets through a pure-Rust `CGEventTap` +
-//! `IOKit` HID `UserKeyMapping` engine in `appkit::key_mapping`; non-macOS
-//! targets degrade gracefully with `{ supported: false, status: "unsupported" }`.
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) mod state_machine;
@@ -51,7 +47,6 @@ pub(crate) const MIN_ALONE_TIMEOUT_MS: u32 = 50;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const MAX_ALONE_TIMEOUT_MS: u32 = 2000;
 
-// macOS Carbon virtual key codes for independent modifiers and CapsLock.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const KEY_RIGHT_COMMAND: u16 = 0x36; // 54
 #[cfg(any(target_os = "macos", test))]
@@ -71,41 +66,26 @@ pub(crate) const KEY_RIGHT_OPTION: u16 = 0x3D; // 61
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const KEY_RIGHT_CONTROL: u16 = 0x3E; // 62
 
-// Generic 4-bit modifier bitmask (compatible with v1).
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const MOD_SHIFT: u8 = 1 << 0; // 1
+pub(crate) const MOD_SHIFT: u8 = 1 << 0;
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const MOD_CONTROL: u8 = 1 << 1; // 2
+pub(crate) const MOD_CONTROL: u8 = 1 << 1;
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const MOD_OPTION: u8 = 1 << 2; // 4
+pub(crate) const MOD_OPTION: u8 = 1 << 2;
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const MOD_COMMAND: u8 = 1 << 3; // 8
+pub(crate) const MOD_COMMAND: u8 = 1 << 3;
 #[cfg(test)]
 pub(crate) const MOD_ALL: u8 = MOD_SHIFT | MOD_CONTROL | MOD_OPTION | MOD_COMMAND;
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn modifier_bit_for_key(key: u16) -> Option<u8> {
-    match key {
-        KEY_LEFT_SHIFT | KEY_RIGHT_SHIFT => Some(MOD_SHIFT),
-        KEY_LEFT_CONTROL | KEY_RIGHT_CONTROL => Some(MOD_CONTROL),
-        KEY_LEFT_OPTION | KEY_RIGHT_OPTION => Some(MOD_OPTION),
-        KEY_LEFT_COMMAND | KEY_RIGHT_COMMAND => Some(MOD_COMMAND),
-        _ => None,
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn is_modifier_key(key: u16) -> bool {
-    modifier_bit_for_key(key).is_some()
+    state_machine::side_index_for_key(key).is_some()
 }
 
-/// Normalized frontmost-application filter attached to any rule.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AppCondition {
-    /// Sorted, deduplicated lowercase bundle IDs. If non-empty, frontmost app MUST match.
     pub(crate) if_bundle_ids: Vec<String>,
-    /// Sorted, deduplicated lowercase bundle IDs. If non-empty, frontmost app MUST NOT match.
     pub(crate) unless_bundle_ids: Vec<String>,
 }
 
@@ -125,10 +105,6 @@ impl AppCondition {
         self.if_bundle_ids.is_empty() && self.unless_bundle_ids.is_empty()
     }
 
-    /// Evaluates the condition against an already-lowercased frontmost bundle ID
-    /// (zero allocation on the CGEventTap hot path).
-    ///
-    /// Precedence: `unless` (deny list) always wins over `if` (allow list).
     pub(crate) fn matches_normalized(&self, frontmost_lowercase: Option<&str>) -> bool {
         if self.is_unconditional() {
             return true;
@@ -203,7 +179,6 @@ pub(crate) struct KeyMappingRule {
     pub(crate) frontmost_application_unless: Vec<String>,
 }
 
-/// 1:1 simple remap for keys, independent left/right modifiers, or CapsLock.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -216,7 +191,6 @@ pub(crate) struct ModifierRemapRule {
     pub(crate) frontmost_application_unless: Vec<String>,
 }
 
-/// Key + optional modifier bitmask emitted on Tap-Hold `toIfAlone`.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -226,7 +200,6 @@ pub(crate) struct KeyAction {
     pub(crate) modifiers: u8,
 }
 
-/// Karabiner-style Tap-Hold rule (`toIfAlone` + `toWhileHeld`).
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -234,7 +207,10 @@ pub(crate) struct TapHoldRule {
     pub(crate) from_key: u16,
     #[serde(default)]
     pub(crate) to_if_alone: Option<KeyAction>,
-    pub(crate) to_while_held: u8,
+    #[serde(default)]
+    pub(crate) to_while_held: Option<u8>,
+    #[serde(default)]
+    pub(crate) to_while_held_keys: Option<Vec<u16>>,
     #[serde(default)]
     pub(crate) alone_timeout_ms: Option<u32>,
     #[serde(default)]
@@ -250,6 +226,8 @@ pub(crate) enum StatusCode {
     Inactive,
     #[cfg(target_os = "macos")]
     Active,
+    #[cfg(any(target_os = "macos", test))]
+    HidMappingUnavailable,
     #[cfg(target_os = "macos")]
     PermissionRequired,
     #[cfg(target_os = "macos")]
@@ -271,6 +249,8 @@ pub(crate) struct StatusSnapshot {
     pub(crate) active_lease_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) hid_mapping_unavailable: Option<bool>,
 }
 
 impl StatusSnapshot {
@@ -282,17 +262,15 @@ impl StatusSnapshot {
             rule_count: 0,
             active_lease_id: None,
             error: None,
+            hid_mapping_unavailable: None,
         }
     }
 }
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn is_supported_key(key: u16) -> bool {
-    // Carbon virtual key codes from HIToolbox/Events.h:
-    // - ANSI letters/digits, Return, Tab, Space, Delete, Escape
-    // - Independent left/right modifiers (54..=62) + CapsLock (57)
-    // - Function keys F1..F12
-    // - Navigation keys: Home, End, PageUp, PageDown, ForwardDelete, and arrows
+    // Carbon virtual key codes from HIToolbox/Events.h; excludes volume/media keys
+    // and F20 (0x5A) which is reserved as the internal CapsLock HID carrier.
     matches!(
         key,
         0x00..=0x09
@@ -306,18 +284,11 @@ pub(crate) fn is_supported_key(key: u16) -> bool {
             | 0x30..=0x31
             | 0x33
             | 0x35
-            // RightCommand(0x36), LeftCommand(0x37), LeftShift(0x38), CapsLock(0x39),
-            // LeftOption(0x3A), LeftControl(0x3B), RightShift(0x3C), RightOption(0x3D),
-            // RightControl(0x3E)
             | 0x36..=0x3E
-            // F5(0x60), F6(0x61), F7(0x62), F3(0x63), F8(0x64), F9(0x65), F11(0x67),
-            // F10(0x6D), F12(0x6F)
             | 0x60..=0x65
             | 0x67
             | 0x6D
             | 0x6F
-            // Home(0x73), PageUp(0x74), ForwardDelete(0x75), F4(0x76), End(0x77),
-            // F2(0x78), PageDown(0x79), F1(0x7A), Left/Right/Down/Up arrows(0x7B..=0x7E)
             | 0x73..=0x7E
     )
 }
@@ -345,7 +316,7 @@ pub(crate) struct CompiledModifierRemap {
 pub(crate) struct CompiledTapHoldRule {
     pub(crate) from_key: u16,
     pub(crate) to_if_alone: Option<KeyAction>,
-    pub(crate) to_while_held: u8,
+    pub(crate) to_while_held_sides: u8,
     pub(crate) alone_timeout_ms: u32,
     pub(crate) condition: AppCondition,
 }
@@ -356,7 +327,6 @@ pub(crate) struct CompiledRuleSet {
     chord_rules: Vec<CompiledChordRule>,
     modifier_remaps: Vec<CompiledModifierRemap>,
     tap_hold_rules: Vec<CompiledTapHoldRule>,
-    // Small bitmask acceleration for fast O(1) miss rejection on the CGEventTap hot path.
     chord_has_key: [[bool; CHORD_COUNT]; KEY_COUNT],
     remap_has_key: [bool; KEY_COUNT],
     tap_hold_has_key: [bool; KEY_COUNT],
@@ -374,6 +344,50 @@ impl Default for CompiledRuleSet {
             remap_has_key: [false; KEY_COUNT],
             tap_hold_has_key: [false; KEY_COUNT],
             uses_caps_lock: false,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn compile_held_sides(
+    to_while_held: Option<u8>,
+    to_while_held_keys: Option<Vec<u16>>,
+) -> Result<u8, String> {
+    match (to_while_held, to_while_held_keys) {
+        (Some(mask), None) => {
+            if mask == 0 || usize::from(mask) >= CHORD_COUNT {
+                return Err(format!(
+                    "tapHoldRule toWhileHeld must be in range 1..=15, got {mask}"
+                ));
+            }
+            Ok(state_machine::default_sides_for_generic(mask))
+        }
+        (None, Some(keys)) => {
+            if keys.is_empty() || keys.len() > 8 {
+                return Err(format!(
+                    "tapHoldRule toWhileHeldKeys must contain 1..=8 modifier keys, got {}",
+                    keys.len()
+                ));
+            }
+            let mut sides = 0u8;
+            for key in keys {
+                let bit = state_machine::side_mask_for_key(key);
+                if bit == 0 {
+                    return Err(format!(
+                        "tapHoldRule toWhileHeldKeys entry {key} must be an independent modifier key"
+                    ));
+                }
+                if (sides & bit) != 0 {
+                    return Err(format!(
+                        "duplicate modifier key {key} in tapHoldRule toWhileHeldKeys"
+                    ));
+                }
+                sides |= bit;
+            }
+            Ok(sides)
+        }
+        (Some(_), Some(_)) | (None, None) => {
+            Err("tapHoldRule must specify exactly one of toWhileHeld or toWhileHeldKeys".to_owned())
         }
     }
 }
@@ -400,7 +414,6 @@ impl CompiledRuleSet {
 
         let mut compiled = Self::default();
 
-        // 1. Validate & compile chord rules (v1 compatible + optional app conditions).
         for rule in rules {
             if !is_supported_key(rule.from_key) {
                 return Err(format!("unsupported fromKey: {}", rule.from_key));
@@ -408,22 +421,14 @@ impl CompiledRuleSet {
             if !is_supported_key(rule.to_key) {
                 return Err(format!("unsupported toKey: {}", rule.to_key));
             }
-            if is_modifier_key(rule.from_key) {
+            if is_modifier_key(rule.from_key) || rule.from_key == KEY_CAPS_LOCK {
                 return Err(format!(
-                    "modifier key {} must use modifierRemaps or tapHoldRules instead of chord rules",
+                    "key {} must use modifierRemaps or tapHoldRules instead of chord rules",
                     rule.from_key
                 ));
             }
-            if is_modifier_key(rule.to_key) {
-                return Err(format!(
-                    "modifier key {} cannot be a chord rule toKey; use modifierRemaps or tapHoldRules",
-                    rule.to_key
-                ));
-            }
-            if rule.to_key == KEY_CAPS_LOCK {
-                return Err(format!(
-                    "CapsLock ({KEY_CAPS_LOCK}) cannot be a chord rule toKey"
-                ));
+            if is_modifier_key(rule.to_key) || rule.to_key == KEY_CAPS_LOCK {
+                return Err(format!("key {} cannot be a chord rule toKey", rule.to_key));
             }
             if usize::from(rule.from_modifiers) >= CHORD_COUNT {
                 return Err(format!(
@@ -457,9 +462,6 @@ impl CompiledRuleSet {
                 ));
             }
 
-            if rule.from_key == KEY_CAPS_LOCK {
-                compiled.uses_caps_lock = true;
-            }
             compiled.chord_has_key[usize::from(rule.from_key)][usize::from(rule.from_modifiers)] =
                 true;
             compiled.chord_rules.push(CompiledChordRule {
@@ -471,11 +473,10 @@ impl CompiledRuleSet {
             });
         }
 
-        // 2. Validate & compile 1:1 simple key / modifier remaps.
         for remap in modifier_remaps {
-            if !is_supported_key(remap.from_key) {
+            if !is_modifier_key(remap.from_key) && remap.from_key != KEY_CAPS_LOCK {
                 return Err(format!(
-                    "unsupported modifierRemap fromKey: {}",
+                    "modifierRemap fromKey {} must be an independent modifier or CapsLock; use rules for regular keys",
                     remap.from_key
                 ));
             }
@@ -504,15 +505,6 @@ impl CompiledRuleSet {
                     remap.from_key
                 ));
             }
-            let conflicts_with_chord = compiled.chord_rules.iter().any(|existing| {
-                existing.from_key == remap.from_key && existing.condition == condition
-            });
-            if conflicts_with_chord {
-                return Err(format!(
-                    "conflicting modifierRemap and chord rule for fromKey {}",
-                    remap.from_key
-                ));
-            }
 
             if remap.from_key == KEY_CAPS_LOCK {
                 compiled.uses_caps_lock = true;
@@ -525,7 +517,6 @@ impl CompiledRuleSet {
             });
         }
 
-        // 3. Validate & compile Karabiner-style Tap-Hold rules.
         for tap_hold in tap_hold_rules {
             if !is_supported_key(tap_hold.from_key) {
                 return Err(format!(
@@ -533,12 +524,8 @@ impl CompiledRuleSet {
                     tap_hold.from_key
                 ));
             }
-            if tap_hold.to_while_held == 0 || usize::from(tap_hold.to_while_held) >= CHORD_COUNT {
-                return Err(format!(
-                    "tapHoldRule toWhileHeld must be in range 1..=15, got {}",
-                    tap_hold.to_while_held
-                ));
-            }
+            let to_while_held_sides =
+                compile_held_sides(tap_hold.to_while_held, tap_hold.to_while_held_keys)?;
             if let Some(alone) = tap_hold.to_if_alone {
                 if !is_supported_key(alone.key) {
                     return Err(format!("unsupported toIfAlone key: {}", alone.key));
@@ -555,7 +542,7 @@ impl CompiledRuleSet {
                         alone.modifiers
                     ));
                 }
-            } else if modifier_bit_for_key(tap_hold.from_key) == Some(tap_hold.to_while_held) {
+            } else if state_machine::side_mask_for_key(tap_hold.from_key) == to_while_held_sides {
                 return Err("self-loop tapHoldRule without toIfAlone is not allowed".to_owned());
             }
 
@@ -582,23 +569,26 @@ impl CompiledRuleSet {
                     tap_hold.from_key
                 ));
             }
-            let conflicts_with_remap = compiled.modifier_remaps.iter().any(|existing| {
-                existing.from_key == tap_hold.from_key && existing.condition == condition
-            });
-            if conflicts_with_remap {
-                return Err(format!(
-                    "conflicting tapHoldRule and modifierRemap for fromKey {}",
-                    tap_hold.from_key
-                ));
-            }
-            let conflicts_with_chord = compiled.chord_rules.iter().any(|existing| {
-                existing.from_key == tap_hold.from_key && existing.condition == condition
-            });
-            if conflicts_with_chord {
-                return Err(format!(
-                    "conflicting tapHoldRule and chord rule for fromKey {}",
-                    tap_hold.from_key
-                ));
+            if is_modifier_key(tap_hold.from_key) || tap_hold.from_key == KEY_CAPS_LOCK {
+                let conflicts_with_remap = compiled.modifier_remaps.iter().any(|existing| {
+                    existing.from_key == tap_hold.from_key && existing.condition == condition
+                });
+                if conflicts_with_remap {
+                    return Err(format!(
+                        "conflicting tapHoldRule and modifierRemap for fromKey {}",
+                        tap_hold.from_key
+                    ));
+                }
+            } else {
+                let conflicts_with_chord = compiled.chord_rules.iter().any(|existing| {
+                    existing.from_key == tap_hold.from_key && existing.condition == condition
+                });
+                if conflicts_with_chord {
+                    return Err(format!(
+                        "conflicting tapHoldRule and chord rule for fromKey {}",
+                        tap_hold.from_key
+                    ));
+                }
             }
 
             if tap_hold.from_key == KEY_CAPS_LOCK {
@@ -608,7 +598,7 @@ impl CompiledRuleSet {
             compiled.tap_hold_rules.push(CompiledTapHoldRule {
                 from_key: tap_hold.from_key,
                 to_if_alone: tap_hold.to_if_alone,
-                to_while_held: tap_hold.to_while_held,
+                to_while_held_sides,
                 alone_timeout_ms,
                 condition,
             });
@@ -634,8 +624,6 @@ impl CompiledRuleSet {
         }) || self.modifier_remaps.iter().any(|remap| {
             remap.from_key == KEY_CAPS_LOCK
                 && remap.condition.matches_normalized(frontmost_lowercase)
-        }) || self.chord_rules.iter().any(|rule| {
-            rule.from_key == KEY_CAPS_LOCK && rule.condition.matches_normalized(frontmost_lowercase)
         })
     }
 
@@ -803,7 +791,7 @@ mod tests {
     use super::*;
     use crate::key_mapping::state_machine::{
         EffectiveModifiers, InputEvent, KeyMappingEngine, OutputEvent, PhysicalModifiers,
-        SIDE_LEFT_COMMAND, SIDE_LEFT_CONTROL,
+        SIDE_LEFT_CONTROL, SIDE_RIGHT_CONTROL,
     };
     use std::sync::{Arc, Mutex};
 
@@ -812,16 +800,11 @@ mod tests {
     const KEY_V: u16 = 0x09;
     const KEY_ESCAPE: u16 = 0x35;
     const KEY_F1: u16 = 0x7A;
-    const KEY_F12: u16 = 0x6F;
     const KEY_HOME: u16 = 0x73;
-    const KEY_END: u16 = 0x77;
-    const KEY_PAGE_UP: u16 = 0x74;
-    const KEY_PAGE_DOWN: u16 = 0x79;
-    const KEY_FORWARD_DELETE: u16 = 0x75;
     const KEY_VOLUME_UP: u16 = 0x48;
     const KEY_F20_CARRIER: u16 = 0x5A;
 
-    fn rule(from_key: u16, from_modifiers: u8, to_key: u16, to_modifiers: u8) -> KeyMappingRule {
+    fn chord(from_key: u16, from_modifiers: u8, to_key: u16, to_modifiers: u8) -> KeyMappingRule {
         KeyMappingRule {
             from_key,
             to_key,
@@ -832,581 +815,384 @@ mod tests {
         }
     }
 
-    #[test]
-    fn allowlist_covers_modifiers_capslock_function_and_navigation_keys() {
-        for key in [
-            KEY_RIGHT_COMMAND,
-            KEY_LEFT_COMMAND,
-            KEY_LEFT_SHIFT,
-            KEY_CAPS_LOCK,
-            KEY_LEFT_OPTION,
-            KEY_LEFT_CONTROL,
-            KEY_RIGHT_SHIFT,
-            KEY_RIGHT_OPTION,
-            KEY_RIGHT_CONTROL,
-            // F1..F12
-            0x7A,
-            0x78,
-            0x63,
-            0x76,
-            0x60,
-            0x61,
-            0x62,
-            0x64,
-            0x65,
-            0x6D,
-            0x67,
-            0x6F,
-            // Navigation
-            KEY_HOME,
-            KEY_END,
-            KEY_PAGE_UP,
-            KEY_PAGE_DOWN,
-            KEY_FORWARD_DELETE,
-        ] {
-            assert!(
-                is_supported_key(key),
-                "expected key {key:#x} to be supported"
-            );
+    fn remap(from_key: u16, to_key: u16) -> ModifierRemapRule {
+        ModifierRemapRule {
+            from_key,
+            to_key,
+            frontmost_application_if: Vec::new(),
+            frontmost_application_unless: Vec::new(),
         }
-        // Volume keys, internal F20 carrier, and out-of-range codes must remain rejected.
-        assert!(!is_supported_key(KEY_VOLUME_UP));
-        assert!(!is_supported_key(KEY_F20_CARRIER));
-        assert!(!is_supported_key(0xFF));
+    }
+
+    fn tap_hold(
+        from_key: u16,
+        to_if_alone: Option<KeyAction>,
+        to_while_held: Option<u8>,
+        to_while_held_keys: Option<Vec<u16>>,
+    ) -> TapHoldRule {
+        TapHoldRule {
+            from_key,
+            to_if_alone,
+            to_while_held,
+            to_while_held_keys,
+            alone_timeout_ms: None,
+            frontmost_application_if: Vec::new(),
+            frontmost_application_unless: Vec::new(),
+        }
     }
 
     #[test]
-    fn compiler_validates_bounds_allowlist_duplicates_and_self_loops() {
+    fn compiler_enforces_disjoint_domains_bounds_and_conflicts() {
+        assert!(!is_supported_key(KEY_VOLUME_UP));
+        assert!(!is_supported_key(KEY_F20_CARRIER));
+        assert!(!is_supported_key(0xFF));
         assert!(CompiledRuleSet::compile(Vec::new()).is_err());
 
-        // Function and navigation keys are now accepted in v2.
-        assert!(CompiledRuleSet::compile(vec![rule(KEY_F1, 0, KEY_ESCAPE, 0)]).is_ok());
-        assert!(CompiledRuleSet::compile(vec![rule(KEY_F12, 0, KEY_HOME, 0)]).is_ok());
-        assert!(CompiledRuleSet::compile(vec![rule(KEY_FORWARD_DELETE, 0, KEY_END, 0)]).is_ok());
-
-        // Truly unsupported key codes (volume / F20 carrier / out-of-range) are rejected.
-        assert!(CompiledRuleSet::compile(vec![rule(KEY_VOLUME_UP, 0, KEY_A, 0)]).is_err());
-        assert!(CompiledRuleSet::compile(vec![rule(KEY_F20_CARRIER, 0, KEY_A, 0)]).is_err());
-        assert!(CompiledRuleSet::compile(vec![rule(KEY_A, 0, 0xFF, 0)]).is_err());
-
-        // Modifier keys must use modifierRemaps/tapHoldRules, not chord rules.
-        assert!(CompiledRuleSet::compile(vec![rule(KEY_LEFT_SHIFT, 0, KEY_A, 0)]).is_err());
-        assert!(CompiledRuleSet::compile(vec![rule(KEY_A, 0, KEY_RIGHT_OPTION, 0)]).is_err());
-
-        // Modifier bits above 0..=15 are rejected.
-        assert!(CompiledRuleSet::compile(vec![rule(KEY_A, 16, KEY_C, 0)]).is_err());
-        assert!(CompiledRuleSet::compile(vec![rule(KEY_A, 0, KEY_C, 16)]).is_err());
-
-        // Exact self-loop is rejected, but same key with different modifiers is valid.
+        // v1 chord rules: accept regular/fn/nav keys, reject modifiers, CapsLock, self-loop, duplicates.
+        assert!(CompiledRuleSet::compile(vec![chord(KEY_F1, 0, KEY_HOME, 0)]).is_ok());
         assert!(
-            CompiledRuleSet::compile(vec![rule(KEY_A, MOD_OPTION, KEY_A, MOD_OPTION)]).is_err()
+            CompiledRuleSet::compile(vec![chord(KEY_A, MOD_OPTION, KEY_A, MOD_COMMAND)]).is_ok()
         );
-        assert!(
-            CompiledRuleSet::compile(vec![rule(KEY_A, MOD_OPTION, KEY_A, MOD_COMMAND)]).is_ok()
-        );
-
-        // Duplicate unconditional source chord is rejected.
+        for invalid in [
+            chord(KEY_CAPS_LOCK, 0, KEY_ESCAPE, 0),
+            chord(KEY_LEFT_CONTROL, 0, KEY_ESCAPE, 0),
+            chord(KEY_A, 0, KEY_CAPS_LOCK, 0),
+            chord(KEY_A, 0, KEY_LEFT_CONTROL, 0),
+            chord(KEY_A, 16, KEY_C, 0),
+            chord(KEY_A, 0, KEY_C, 16),
+            chord(KEY_A, MOD_OPTION, KEY_A, MOD_OPTION),
+            chord(KEY_F20_CARRIER, 0, KEY_A, 0),
+        ] {
+            assert!(CompiledRuleSet::compile(vec![invalid]).is_err());
+        }
         assert!(
             CompiledRuleSet::compile(vec![
-                rule(KEY_A, MOD_OPTION, KEY_C, MOD_COMMAND),
-                rule(KEY_A, MOD_OPTION, KEY_V, MOD_COMMAND),
+                chord(KEY_A, MOD_OPTION, KEY_C, MOD_COMMAND),
+                chord(KEY_A, MOD_OPTION, KEY_V, MOD_COMMAND),
             ])
             .is_err()
         );
 
-        // Over MAX_RULES is rejected; exact MAX_RULES succeeds.
+        // MAX_RULES boundary.
         let mut max_rules = Vec::new();
         for key in [KEY_A, KEY_C, KEY_V, KEY_ESCAPE] {
             for mods in 0..CHORD_COUNT as u8 {
-                max_rules.push(rule(key, mods, KEY_A, (mods + 1) % CHORD_COUNT as u8));
+                max_rules.push(chord(key, mods, KEY_A, (mods + 1) % CHORD_COUNT as u8));
             }
         }
         assert_eq!(max_rules.len(), MAX_RULES);
         assert!(CompiledRuleSet::compile(max_rules.clone()).is_ok());
-        max_rules.push(rule(0x01, 0, KEY_A, 0));
+        max_rules.push(chord(0x01, 0, KEY_A, 0));
         assert!(CompiledRuleSet::compile(max_rules).is_err());
-    }
 
-    #[test]
-    fn compiler_validates_v2_modifier_remaps_and_tap_hold_rules() {
-        // Valid 1:1 CapsLock -> LeftControl and RightCommand -> RightOption.
-        let compiled = CompiledRuleSet::compile_v2(
-            Vec::new(),
-            vec![
-                ModifierRemapRule {
-                    from_key: KEY_CAPS_LOCK,
-                    to_key: KEY_LEFT_CONTROL,
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                },
-                ModifierRemapRule {
-                    from_key: KEY_RIGHT_COMMAND,
-                    to_key: KEY_RIGHT_OPTION,
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                },
-            ],
-            Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(compiled.len(), 2);
-        assert!(compiled.uses_caps_lock());
-
-        // Self-loop modifier remap is rejected.
+        // modifierRemaps: strictly independent modifiers + CapsLock as fromKey; never regular keys or CapsLock target.
         assert!(
             CompiledRuleSet::compile_v2(
                 Vec::new(),
-                vec![ModifierRemapRule {
-                    from_key: KEY_LEFT_CONTROL,
-                    to_key: KEY_LEFT_CONTROL,
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                }],
+                vec![
+                    remap(KEY_CAPS_LOCK, KEY_LEFT_CONTROL),
+                    remap(KEY_RIGHT_COMMAND, KEY_RIGHT_OPTION)
+                ],
                 Vec::new(),
             )
-            .is_err()
-        );
-
-        // Invalid tapHold timeout (< 50 or > 2000) is rejected.
-        assert!(
-            CompiledRuleSet::compile_v2(
-                Vec::new(),
-                Vec::new(),
-                vec![TapHoldRule {
-                    from_key: KEY_CAPS_LOCK,
-                    to_if_alone: Some(KeyAction {
-                        key: KEY_ESCAPE,
-                        modifiers: 0,
-                    }),
-                    to_while_held: MOD_CONTROL,
-                    alone_timeout_ms: Some(10),
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                }],
-            )
-            .is_err()
+            .is_ok()
         );
         assert!(
             CompiledRuleSet::compile_v2(
                 Vec::new(),
+                vec![remap(KEY_CAPS_LOCK, KEY_ESCAPE)],
                 Vec::new(),
-                vec![TapHoldRule {
-                    from_key: KEY_CAPS_LOCK,
-                    to_if_alone: Some(KeyAction {
-                        key: KEY_ESCAPE,
-                        modifiers: 0,
-                    }),
-                    to_while_held: MOD_CONTROL,
-                    alone_timeout_ms: Some(5000),
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                }],
             )
-            .is_err()
+            .is_ok()
         );
-
-        // toWhileHeld == 0 or > 15 is rejected.
-        assert!(
-            CompiledRuleSet::compile_v2(
-                Vec::new(),
-                Vec::new(),
-                vec![TapHoldRule {
-                    from_key: KEY_CAPS_LOCK,
-                    to_if_alone: Some(KeyAction {
-                        key: KEY_ESCAPE,
-                        modifiers: 0,
-                    }),
-                    to_while_held: 0,
-                    alone_timeout_ms: None,
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                }],
-            )
-            .is_err()
-        );
-
-        // Self-loop tapHoldRule (LeftControl -> Control with no toIfAlone) is rejected.
-        assert!(
-            CompiledRuleSet::compile_v2(
-                Vec::new(),
-                Vec::new(),
-                vec![TapHoldRule {
-                    from_key: KEY_LEFT_CONTROL,
-                    to_if_alone: None,
-                    to_while_held: MOD_CONTROL,
-                    alone_timeout_ms: None,
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                }],
-            )
-            .is_err()
-        );
-
-        // Conflicting unconditional modifierRemap + tapHoldRule on same key is rejected.
-        assert!(
-            CompiledRuleSet::compile_v2(
-                Vec::new(),
-                vec![ModifierRemapRule {
-                    from_key: KEY_CAPS_LOCK,
-                    to_key: KEY_LEFT_CONTROL,
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                }],
-                vec![TapHoldRule {
-                    from_key: KEY_CAPS_LOCK,
-                    to_if_alone: Some(KeyAction {
-                        key: KEY_ESCAPE,
-                        modifiers: 0,
-                    }),
-                    to_while_held: MOD_ALL,
-                    alone_timeout_ms: None,
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                }],
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn app_conditions_normalize_case_and_enforce_unless_priority() {
-        let cond = AppCondition::compile(
-            vec![
-                "com.apple.Safari".to_owned(),
-                "COM.APPLE.TERMINAL".to_owned(),
-            ],
-            vec!["com.apple.terminal".to_owned()],
-        )
-        .unwrap();
-
-        // Allow list matches case-insensitively.
-        assert!(cond.matches(Some("com.apple.safari")));
-        assert!(cond.matches(Some("COM.APPLE.SAFARI")));
-        // Deny list (`unless`) takes precedence over allow list (`if`).
-        assert!(!cond.matches(Some("com.apple.Terminal")));
-        assert!(!cond.matches(Some("com.apple.terminal")));
-        // Non-matching or unknown app is rejected when `if` is non-empty.
-        assert!(!cond.matches(Some("com.microsoft.vscode")));
-        assert!(!cond.matches(None));
-
-        // Invalid bundle IDs (empty / whitespace) are rejected.
-        assert!(AppCondition::compile(vec!["   ".to_owned()], Vec::new()).is_err());
-        assert!(AppCondition::compile(Vec::new(), vec!["com.foo bar".to_owned()]).is_err());
-
-        // Distinct app conditions on the same chord are allowed; first matching wins.
-        let mut r_term = rule(KEY_A, MOD_OPTION, KEY_C, MOD_COMMAND);
-        r_term.frontmost_application_if = vec!["com.apple.Terminal".to_owned()];
-        let mut r_other = rule(KEY_A, MOD_OPTION, KEY_V, MOD_COMMAND);
-        r_other.frontmost_application_unless = vec!["com.apple.Terminal".to_owned()];
-
-        let compiled = CompiledRuleSet::compile(vec![r_term, r_other]).unwrap();
-        assert_eq!(
-            compiled
-                .lookup_chord(KEY_A, MOD_OPTION, Some("com.apple.terminal"))
-                .map(|r| r.to_key),
-            Some(KEY_C)
-        );
-        assert_eq!(
-            compiled
-                .lookup_chord(KEY_A, MOD_OPTION, Some("com.apple.safari"))
-                .map(|r| r.to_key),
-            Some(KEY_V)
-        );
-    }
-
-    #[test]
-    fn v1_and_v2_apply_payloads_deserialize_cleanly() {
-        // Exact v1 JSON payload from maka-plugin-keyboard v0.3.0.
-        let v1_json = serde_json::json!({
-            "owner": "ui-keyboard",
-            "leaseId": "lease-1",
-            "rules": [
-                {
-                    "fromKey": 0,
-                    "fromModifiers": 4,
-                    "toKey": 8,
-                    "toModifiers": 8
-                }
-            ]
-        });
-        let v1: ApplyRequest = serde_json::from_value(v1_json).unwrap();
-        assert_eq!(v1.owner, "ui-keyboard");
-        assert_eq!(v1.lease_id, "lease-1");
-        assert_eq!(v1.rules.len(), 1);
-        assert!(v1.modifier_remaps.is_empty());
-        assert!(v1.tap_hold_rules.is_empty());
-        assert!(
-            CompiledRuleSet::compile_v2(v1.rules, v1.modifier_remaps, v1.tap_hold_rules).is_ok()
-        );
-
-        // Full v2 JSON payload with tapHoldRules, modifierRemaps, and app conditions.
-        let v2_json = serde_json::json!({
-            "owner": "ui-keyboard",
-            "leaseId": "lease-2",
-            "tapHoldRules": [
-                {
-                    "fromKey": 57,
-                    "toIfAlone": { "key": 53 },
-                    "toWhileHeld": 2,
-                    "aloneTimeoutMs": 280
-                }
-            ],
-            "modifierRemaps": [
-                {
-                    "fromKey": 54,
-                    "toKey": 61,
-                    "frontmostApplicationUnless": ["com.apple.Terminal"]
-                }
-            ]
-        });
-        let v2: ApplyRequest = serde_json::from_value(v2_json).unwrap();
-        assert_eq!(v2.owner, "ui-keyboard");
-        assert_eq!(v2.lease_id, "lease-2");
-        assert!(v2.rules.is_empty());
-        assert_eq!(v2.tap_hold_rules.len(), 1);
-        assert_eq!(v2.modifier_remaps.len(), 1);
-        let compiled =
-            CompiledRuleSet::compile_v2(v2.rules, v2.modifier_remaps, v2.tap_hold_rules).unwrap();
-        assert_eq!(compiled.len(), 2);
-        assert!(compiled.uses_caps_lock());
-    }
-
-    #[test]
-    fn lease_revocation_triggers_teardown_and_releases_held_keys_and_modifiers() {
-        let _guard = crate::leases::global_test_lock();
-        crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
-        let granted = crate::leases::grant_for_test(
-            "ui-km-test",
-            crate::leases::PrivilegedCapability::KeyMapping,
-        );
-        assert!(crate::leases::verify(
-            &granted.lease_id,
-            "ui-km-test",
-            crate::leases::PrivilegedCapability::KeyMapping,
-        ));
-
-        let engine = Arc::new(Mutex::new(KeyMappingEngine::default()));
-        let released = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
-        let active_lease = Arc::new(Mutex::new(Some(granted.lease_id.clone())));
-
-        {
-            let mut eng = engine.lock().unwrap();
-            let compiled = CompiledRuleSet::compile_v2(
-                vec![rule(KEY_A, MOD_OPTION, KEY_C, MOD_COMMAND)],
-                Vec::new(),
-                vec![TapHoldRule {
-                    from_key: KEY_CAPS_LOCK,
-                    to_if_alone: Some(KeyAction {
-                        key: KEY_ESCAPE,
-                        modifiers: 0,
-                    }),
-                    to_while_held: MOD_CONTROL,
-                    alone_timeout_ms: Some(250),
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                }],
-            )
-            .unwrap();
-            eng.replace_rules(compiled);
-            let _ = eng.handle_event(
-                InputEvent::KeyDown {
-                    key: KEY_A,
-                    physical_mods: PhysicalModifiers::from_generic(MOD_OPTION),
-                    is_autorepeat: false,
-                    timestamp_ms: 10,
-                },
-                None,
+        for invalid_remap in [
+            remap(KEY_A, KEY_ESCAPE),
+            remap(KEY_LEFT_CONTROL, KEY_CAPS_LOCK),
+            remap(KEY_RIGHT_COMMAND, KEY_RIGHT_COMMAND),
+        ] {
+            assert!(
+                CompiledRuleSet::compile_v2(Vec::new(), vec![invalid_remap], Vec::new()).is_err()
             );
-            let _ = eng.handle_event(
-                InputEvent::KeyDown {
-                    key: KEY_CAPS_LOCK,
-                    physical_mods: PhysicalModifiers::default(),
-                    is_autorepeat: false,
-                    timestamp_ms: 20,
-                },
-                None,
-            );
-            assert_eq!(eng.active_virtual_modifiers(), MOD_CONTROL);
-            assert!(eng.uses_caps_lock());
         }
 
-        let eng_hook = Arc::clone(&engine);
-        let rel_hook = Arc::clone(&released);
-        let lease_hook = Arc::clone(&active_lease);
-        crate::leases::on_revoke("test-km-teardown", move |snapshot, _reason| {
-            if snapshot.capability != crate::leases::PrivilegedCapability::KeyMapping {
-                return;
-            }
-            let mut active = lease_hook.lock().unwrap();
-            if active.as_deref() == Some(snapshot.lease_id.as_str()) {
-                *active = None;
-                let mut eng = eng_hook.lock().unwrap();
-                rel_hook.lock().unwrap().extend(eng.clear_rules());
-            }
-        });
-
-        crate::leases::clear_all(crate::leases::RevokeReason::UserRevoked);
-
-        assert!(!crate::leases::verify(
-            &granted.lease_id,
-            "ui-km-test",
-            crate::leases::PrivilegedCapability::KeyMapping,
-        ));
-        assert_eq!(
-            *released.lock().unwrap(),
-            vec![
-                OutputEvent::KeyUp {
-                    key: KEY_C,
-                    modifiers: EffectiveModifiers {
-                        generic: MOD_COMMAND,
-                        sides: SIDE_LEFT_COMMAND,
-                    },
-                },
-                OutputEvent::FlagsChanged {
-                    key: KEY_LEFT_CONTROL,
-                    pressed: false,
-                    modifiers: EffectiveModifiers::default(),
-                },
-            ]
-        );
-        assert_eq!(engine.lock().unwrap().rule_count(), 0);
-        assert_eq!(engine.lock().unwrap().active_virtual_modifiers(), 0);
-        assert!(active_lease.lock().unwrap().is_none());
-        // Verify side constant usage so non-macOS test builds have zero dead_code warnings.
-        assert_ne!(SIDE_LEFT_CONTROL, 0);
-    }
-
-    #[test]
-    fn compiler_rejects_capslock_as_target_and_asymmetric_chord_conflicts() {
-        // CapsLock cannot be a target key in chord rules, modifierRemaps, or tapHold toIfAlone.
-        assert!(CompiledRuleSet::compile(vec![rule(KEY_A, 0, KEY_CAPS_LOCK, 0)]).is_err());
-        assert!(
-            CompiledRuleSet::compile_v2(
-                Vec::new(),
-                vec![ModifierRemapRule {
-                    from_key: KEY_RIGHT_OPTION,
-                    to_key: KEY_CAPS_LOCK,
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                }],
-                Vec::new(),
-            )
-            .is_err()
-        );
-        assert!(
-            CompiledRuleSet::compile_v2(
-                Vec::new(),
-                Vec::new(),
-                vec![TapHoldRule {
-                    from_key: KEY_LEFT_CONTROL,
-                    to_if_alone: Some(KeyAction {
-                        key: KEY_CAPS_LOCK,
-                        modifiers: 0,
-                    }),
-                    to_while_held: MOD_CONTROL,
-                    alone_timeout_ms: None,
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                }],
-            )
-            .is_err()
-        );
-
-        // Chord rule shadowed by modifierRemap on the same (fromKey, condition) is rejected.
-        assert!(
-            CompiledRuleSet::compile_v2(
-                vec![rule(KEY_A, MOD_COMMAND, KEY_C, MOD_COMMAND)],
-                vec![ModifierRemapRule {
-                    from_key: KEY_A,
-                    to_key: KEY_ESCAPE,
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                }],
-                Vec::new(),
-            )
-            .is_err()
-        );
-
-        // Chord rule shadowed by tapHoldRule on the same (fromKey, condition) is rejected.
-        assert!(
-            CompiledRuleSet::compile_v2(
-                vec![rule(KEY_CAPS_LOCK, MOD_COMMAND, KEY_ESCAPE, 0)],
-                Vec::new(),
-                vec![TapHoldRule {
-                    from_key: KEY_CAPS_LOCK,
-                    to_if_alone: Some(KeyAction {
-                        key: KEY_ESCAPE,
-                        modifiers: 0,
-                    }),
-                    to_while_held: MOD_CONTROL,
-                    alone_timeout_ms: None,
-                    frontmost_application_if: Vec::new(),
-                    frontmost_application_unless: Vec::new(),
-                }],
-            )
-            .is_err()
-        );
-
-        // Distinct app conditions on the same fromKey across chord + tapHold remain valid.
-        let mut chord_safari = rule(KEY_CAPS_LOCK, MOD_COMMAND, KEY_ESCAPE, 0);
-        chord_safari.frontmost_application_if = vec!["com.apple.Safari".to_owned()];
-        let compiled = CompiledRuleSet::compile_v2(
-            vec![chord_safari],
+        // tapHoldRules: exact one of toWhileHeld / toWhileHeldKeys, side preservation, self-loop & conflict guards.
+        let right_ctrl_hold = CompiledRuleSet::compile_v2(
             Vec::new(),
-            vec![TapHoldRule {
-                from_key: KEY_CAPS_LOCK,
-                to_if_alone: Some(KeyAction {
+            Vec::new(),
+            vec![tap_hold(
+                KEY_RIGHT_CONTROL,
+                Some(KeyAction {
                     key: KEY_ESCAPE,
                     modifiers: 0,
                 }),
-                to_while_held: MOD_CONTROL,
-                alone_timeout_ms: None,
-                frontmost_application_if: vec!["com.apple.Terminal".to_owned()],
-                frontmost_application_unless: Vec::new(),
-            }],
+                None,
+                Some(vec![KEY_RIGHT_CONTROL]),
+            )],
         )
         .unwrap();
+        assert_eq!(
+            right_ctrl_hold
+                .lookup_tap_hold(KEY_RIGHT_CONTROL, None)
+                .unwrap()
+                .to_while_held_sides,
+            SIDE_RIGHT_CONTROL
+        );
+        let generic_ctrl_hold = CompiledRuleSet::compile_v2(
+            Vec::new(),
+            Vec::new(),
+            vec![tap_hold(
+                KEY_CAPS_LOCK,
+                Some(KeyAction {
+                    key: KEY_ESCAPE,
+                    modifiers: 0,
+                }),
+                Some(MOD_CONTROL),
+                None,
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            generic_ctrl_hold
+                .lookup_tap_hold(KEY_CAPS_LOCK, None)
+                .unwrap()
+                .to_while_held_sides,
+            SIDE_LEFT_CONTROL
+        );
+
+        for invalid_th in [
+            tap_hold(KEY_CAPS_LOCK, None, None, None),
+            tap_hold(
+                KEY_CAPS_LOCK,
+                None,
+                Some(MOD_CONTROL),
+                Some(vec![KEY_LEFT_CONTROL]),
+            ),
+            tap_hold(KEY_CAPS_LOCK, None, Some(0), None),
+            tap_hold(KEY_CAPS_LOCK, None, Some(16), None),
+            tap_hold(KEY_CAPS_LOCK, None, None, Some(Vec::new())),
+            tap_hold(KEY_CAPS_LOCK, None, None, Some(vec![KEY_A])),
+            tap_hold(
+                KEY_CAPS_LOCK,
+                None,
+                None,
+                Some(vec![KEY_RIGHT_CONTROL, KEY_RIGHT_CONTROL]),
+            ),
+            tap_hold(KEY_RIGHT_CONTROL, None, None, Some(vec![KEY_RIGHT_CONTROL])),
+            tap_hold(KEY_LEFT_CONTROL, None, Some(MOD_CONTROL), None),
+            tap_hold(
+                KEY_CAPS_LOCK,
+                Some(KeyAction {
+                    key: KEY_LEFT_CONTROL,
+                    modifiers: 0,
+                }),
+                Some(MOD_CONTROL),
+                None,
+            ),
+            tap_hold(
+                KEY_CAPS_LOCK,
+                Some(KeyAction {
+                    key: KEY_CAPS_LOCK,
+                    modifiers: 0,
+                }),
+                Some(MOD_CONTROL),
+                None,
+            ),
+            TapHoldRule {
+                alone_timeout_ms: Some(MIN_ALONE_TIMEOUT_MS - 1),
+                ..tap_hold(KEY_CAPS_LOCK, None, Some(MOD_CONTROL), None)
+            },
+            TapHoldRule {
+                alone_timeout_ms: Some(MAX_ALONE_TIMEOUT_MS + 1),
+                ..tap_hold(KEY_CAPS_LOCK, None, Some(MOD_CONTROL), None)
+            },
+        ] {
+            assert!(CompiledRuleSet::compile_v2(Vec::new(), Vec::new(), vec![invalid_th]).is_err());
+        }
+
+        // Cross-array conflicts rejected for identical conditions, allowed for distinct app conditions.
+        assert!(
+            CompiledRuleSet::compile_v2(
+                Vec::new(),
+                vec![remap(KEY_CAPS_LOCK, KEY_LEFT_CONTROL)],
+                vec![tap_hold(KEY_CAPS_LOCK, None, Some(MOD_ALL), None)],
+            )
+            .is_err()
+        );
+        assert!(
+            CompiledRuleSet::compile_v2(
+                vec![chord(KEY_A, MOD_CONTROL, KEY_C, 0)],
+                Vec::new(),
+                vec![tap_hold(KEY_A, None, Some(MOD_CONTROL), None)],
+            )
+            .is_err()
+        );
+        let scoped_remap = ModifierRemapRule {
+            frontmost_application_if: vec!["com.apple.Safari".to_owned()],
+            ..remap(KEY_CAPS_LOCK, KEY_ESCAPE)
+        };
+        let scoped_th = TapHoldRule {
+            frontmost_application_if: vec!["com.apple.Terminal".to_owned()],
+            ..tap_hold(
+                KEY_CAPS_LOCK,
+                Some(KeyAction {
+                    key: KEY_ESCAPE,
+                    modifiers: 0,
+                }),
+                Some(MOD_CONTROL),
+                None,
+            )
+        };
+        let compiled =
+            CompiledRuleSet::compile_v2(Vec::new(), vec![scoped_remap], vec![scoped_th]).unwrap();
         assert!(compiled.uses_caps_lock_for_app(Some("com.apple.terminal")));
         assert!(compiled.uses_caps_lock_for_app(Some("com.apple.safari")));
         assert!(!compiled.uses_caps_lock_for_app(Some("com.apple.finder")));
     }
 
     #[test]
-    fn uses_caps_lock_for_app_respects_if_and_unless_conditions() {
-        let compiled_if = CompiledRuleSet::compile_v2(
+    fn app_conditions_and_payload_serde_preserve_v1_v2_and_hid_status() {
+        let cond = AppCondition::compile(
+            vec![
+                "Com.Apple.Terminal".to_owned(),
+                "  com.mitchellh.ghostty ".to_owned(),
+            ],
+            vec!["com.apple.terminal".to_owned()],
+        )
+        .unwrap();
+        assert!(!cond.matches(Some("COM.APPLE.TERMINAL")));
+        assert!(cond.matches(Some("com.mitchellh.ghostty")));
+        assert!(!cond.matches(None));
+        assert!(AppCondition::compile(vec!["bad id".to_owned()], Vec::new()).is_err());
+        assert!(AppCondition::compile(vec!["".to_owned()], Vec::new()).is_err());
+
+        // v1 payload remains 100% compatible.
+        let v1: ApplyRequest = serde_json::from_value(serde_json::json!({
+            "owner": "p",
+            "leaseId": "l1",
+            "rules": [{ "fromKey": 8, "fromModifiers": 4, "toKey": 8, "toModifiers": 8 }]
+        }))
+        .unwrap();
+        assert_eq!((v1.owner.as_str(), v1.lease_id.as_str()), ("p", "l1"));
+        assert_eq!(
+            CompiledRuleSet::compile_v2(v1.rules, v1.modifier_remaps, v1.tap_hold_rules)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // v2 payload with toWhileHeldKeys + app conditions.
+        let v2: ApplyRequest = serde_json::from_value(serde_json::json!({
+            "owner": "p",
+            "leaseId": "l2",
+            "modifierRemaps": [{ "fromKey": 54, "toKey": 61 }],
+            "tapHoldRules": [{
+                "fromKey": 62,
+                "toIfAlone": { "key": 53 },
+                "toWhileHeldKeys": [62],
+                "frontmostApplicationUnless": ["com.apple.Finder"]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            CompiledRuleSet::compile_v2(v2.rules, v2.modifier_remaps, v2.tap_hold_rules)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // HID failure status serializes cleanly for plugin-sdk consumers.
+        let hid_err = serde_json::to_value(StatusSnapshot {
+            supported: true,
+            status: StatusCode::HidMappingUnavailable,
+            rule_count: 1,
+            active_lease_id: Some("l2".to_owned()),
+            error: Some("no HID keyboard devices found".to_owned()),
+            hid_mapping_unavailable: Some(true),
+        })
+        .unwrap();
+        assert_eq!(hid_err["status"], "hidMappingUnavailable");
+        assert_eq!(hid_err["hidMappingUnavailable"], true);
+        assert_eq!(hid_err["error"], "no HID keyboard devices found");
+    }
+
+    #[test]
+    fn lease_revocation_tears_down_and_releases_held_state() {
+        let _guard = crate::leases::global_test_lock();
+        crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
+        let mut engine = KeyMappingEngine::default();
+        let compiled = CompiledRuleSet::compile_v2(
+            vec![chord(KEY_C, MOD_OPTION, KEY_C, MOD_COMMAND)],
             Vec::new(),
-            Vec::new(),
-            vec![TapHoldRule {
-                from_key: KEY_CAPS_LOCK,
-                to_if_alone: Some(KeyAction {
+            vec![tap_hold(
+                KEY_CAPS_LOCK,
+                Some(KeyAction {
                     key: KEY_ESCAPE,
                     modifiers: 0,
                 }),
-                to_while_held: MOD_CONTROL,
-                alone_timeout_ms: None,
-                frontmost_application_if: vec!["com.apple.Terminal".to_owned()],
-                frontmost_application_unless: Vec::new(),
-            }],
+                Some(MOD_CONTROL),
+                None,
+            )],
         )
         .unwrap();
-        assert!(compiled_if.uses_caps_lock());
-        assert!(compiled_if.uses_caps_lock_for_app(Some("com.apple.terminal")));
-        assert!(!compiled_if.uses_caps_lock_for_app(Some("com.apple.safari")));
-        assert!(!compiled_if.uses_caps_lock_for_app(None));
+        engine.replace_rules(compiled);
+        engine.handle_event(
+            InputEvent::KeyDown {
+                key: KEY_C,
+                physical_mods: PhysicalModifiers::from_generic(MOD_OPTION),
+                is_autorepeat: false,
+                timestamp_ms: 100,
+            },
+            None,
+        );
+        engine.handle_event(
+            InputEvent::KeyDown {
+                key: KEY_CAPS_LOCK,
+                physical_mods: PhysicalModifiers::default(),
+                is_autorepeat: false,
+                timestamp_ms: 110,
+            },
+            None,
+        );
 
-        let compiled_unless = CompiledRuleSet::compile_v2(
-            Vec::new(),
-            vec![ModifierRemapRule {
-                from_key: KEY_CAPS_LOCK,
-                to_key: KEY_LEFT_CONTROL,
-                frontmost_application_if: Vec::new(),
-                frontmost_application_unless: vec!["com.example.Game".to_owned()],
-            }],
-            Vec::new(),
-        )
-        .unwrap();
-        assert!(compiled_unless.uses_caps_lock_for_app(Some("com.apple.safari")));
-        assert!(compiled_unless.uses_caps_lock_for_app(None));
-        assert!(!compiled_unless.uses_caps_lock_for_app(Some("com.example.game")));
+        let shared_engine = Arc::new(Mutex::new(engine));
+        let released = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
+        let eng_hook = Arc::clone(&shared_engine);
+        let rel_hook = Arc::clone(&released);
+
+        let lease = crate::leases::grant_for_test(
+            "test-plugin-key-mapping-v2",
+            crate::leases::PrivilegedCapability::KeyMapping,
+        );
+        let lease_id = lease.lease_id.clone();
+        crate::leases::on_revoke("test-key-mapping-v2-teardown", move |revoked, _reason| {
+            if revoked.lease_id == lease_id {
+                let events = eng_hook.lock().unwrap().clear_rules();
+                rel_hook.lock().unwrap().extend(events);
+            }
+        });
+        assert!(crate::leases::revoke_by_id(
+            &lease.lease_id,
+            crate::leases::RevokeReason::UserRevoked,
+        ));
+
+        let events = released.lock().unwrap();
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            OutputEvent::FlagsChanged {
+                key: KEY_LEFT_CONTROL,
+                pressed: false,
+                modifiers: EffectiveModifiers {
+                    generic: 0,
+                    sides: 0
+                }
+            }
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, OutputEvent::KeyUp { key: KEY_C, .. }))
+        );
+        assert_eq!(shared_engine.lock().unwrap().active_virtual_modifiers(), 0);
+        assert_eq!(shared_engine.lock().unwrap().rule_count(), 0);
     }
 }

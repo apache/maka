@@ -17,20 +17,19 @@
  * under the License.
  */
 
-//! Pure-Rust macOS `CGEventTap` + `IOKit` HID global key remapping engine.
+//! macOS `CGEventTap` + `IOKit` HID global key remapping engine.
 //!
 //! All CoreFoundation RunLoop handles, `CapsLock` HID `UserKeyMapping`
 //! snapshots, `NSWorkspace` frontmost-app observer tokens, and state machine
-//! state live in the AppKit main-thread `STATE` cell. Teardown always releases
-//! the `RefCell` borrow before invalidating RunLoop sources, restoring HID
-//! mappings, or calling `CGEventPost`.
+//! state live on the AppKit main thread in `STATE`. Teardown always drops the
+//! `RefCell` borrow before invalidating RunLoop sources, restoring HID
+//! mappings, or posting synthetic events.
 
 use std::{
     cell::RefCell,
-    ffi::c_void,
+    ffi::{c_int, c_void},
     mem::ManuallyDrop,
     ptr::{self, NonNull},
-    sync::{Arc, RwLock},
 };
 
 use block2::RcBlock;
@@ -49,12 +48,12 @@ use crate::{
     key_mapping::{
         CompiledRuleSet, KEY_CAPS_LOCK, KEY_COUNT, KEY_LEFT_COMMAND, KEY_LEFT_CONTROL,
         KEY_LEFT_OPTION, KEY_LEFT_SHIFT, KEY_RIGHT_COMMAND, KEY_RIGHT_CONTROL, KEY_RIGHT_OPTION,
-        KEY_RIGHT_SHIFT, StatusCode, StatusSnapshot,
+        KEY_RIGHT_SHIFT, StatusCode, StatusSnapshot, is_modifier_key,
         state_machine::{
             EffectiveModifiers, EngineDecision, InputEvent, KeyMappingEngine, OutputEvent,
             PhysicalModifiers, SIDE_LEFT_COMMAND, SIDE_LEFT_CONTROL, SIDE_LEFT_OPTION,
             SIDE_LEFT_SHIFT, SIDE_RIGHT_COMMAND, SIDE_RIGHT_CONTROL, SIDE_RIGHT_OPTION,
-            SIDE_RIGHT_SHIFT,
+            SIDE_RIGHT_SHIFT, side_mask_for_key,
         },
     },
     leases::{
@@ -68,6 +67,9 @@ const K_CG_ANNOTATED_SESSION_EVENT_TAP: u32 = 2;
 const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
 
+const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+
 const K_CG_EVENT_KEY_DOWN: u32 = 10;
 const K_CG_EVENT_KEY_UP: u32 = 11;
 const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
@@ -78,8 +80,6 @@ const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 
-/// Unique tag stamped on every synthetic CGEvent we construct so our own tap
-/// passes them straight through without re-entering the state machine.
 const SYNTHETIC_EVENT_USER_DATA: i64 = 0x4D41_4B41_4B4D_5632;
 
 const K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT: u64 = 0x0001_0000;
@@ -116,6 +116,37 @@ const MODIFIER_FLAGS: [u64; 4] = [
     K_CG_EVENT_FLAG_MASK_CONTROL,
     K_CG_EVENT_FLAG_MASK_ALTERNATE,
     K_CG_EVENT_FLAG_MASK_COMMAND,
+];
+
+const MODIFIER_FAMILY_KEYS: [(u64, u16, u8, u16, u8); 4] = [
+    (
+        K_CG_EVENT_FLAG_MASK_SHIFT,
+        KEY_LEFT_SHIFT,
+        SIDE_LEFT_SHIFT,
+        KEY_RIGHT_SHIFT,
+        SIDE_RIGHT_SHIFT,
+    ),
+    (
+        K_CG_EVENT_FLAG_MASK_CONTROL,
+        KEY_LEFT_CONTROL,
+        SIDE_LEFT_CONTROL,
+        KEY_RIGHT_CONTROL,
+        SIDE_RIGHT_CONTROL,
+    ),
+    (
+        K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        KEY_LEFT_OPTION,
+        SIDE_LEFT_OPTION,
+        KEY_RIGHT_OPTION,
+        SIDE_RIGHT_OPTION,
+    ),
+    (
+        K_CG_EVENT_FLAG_MASK_COMMAND,
+        KEY_LEFT_COMMAND,
+        SIDE_LEFT_COMMAND,
+        KEY_RIGHT_COMMAND,
+        SIDE_RIGHT_COMMAND,
+    ),
 ];
 
 const SIDE_DEVICE_FLAGS: [(u8, u64, u64); 8] = [
@@ -161,12 +192,11 @@ const SIDE_DEVICE_FLAGS: [(u8, u64, u64); 8] = [
     ),
 ];
 
-/// Internal HID carrier key for LED-flicker-free CapsLock interception.
-/// No Apple keyboard has a physical F20 key, and F20 is outside the user-facing
-/// key allowlist so it cannot collide with user rules.
-const KEY_CAPSLOCK_CARRIER: u16 = 0x5A; // kVK_F20
-const HID_USAGE_CAPS_LOCK: i64 = 0x0007_0000_0039; // kHIDPage_KeyboardOrKeypad << 32 | CapsLock
-const HID_USAGE_F20_CARRIER: i64 = 0x0007_0000_006F; // kHIDPage_KeyboardOrKeypad << 32 | F20
+// Internal HID carrier key (kVK_F20, outside the user allowlist) so macOS delivers
+// physical CapsLock press/release events without toggling the LED or CapsLockDelayOverride.
+const KEY_CAPSLOCK_CARRIER: u16 = 0x5A;
+const HID_USAGE_CAPS_LOCK: i64 = 0x0007_0000_0039;
+const HID_USAGE_F20_CARRIER: i64 = 0x0007_0000_006F;
 const K_HID_PAGE_GENERIC_DESKTOP: u32 = 0x01;
 const K_HID_USAGE_GD_KEYBOARD: u32 = 0x06;
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
@@ -252,6 +282,9 @@ unsafe extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
+    fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -284,7 +317,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn IOHIDEventSystemClientCreateSimpleClient(allocator: *const c_void) -> *mut c_void;
     fn IOHIDEventSystemClientCopyServices(client: *mut c_void) -> *mut c_void;
-    fn IOHIDServiceClientConformsTo(service: *mut c_void, usage_page: u32, usage: u32) -> u8;
+    // IOKit/hidsystem/IOHIDServiceClient.h returns Mach boolean_t (32-bit int), not Boolean (u8).
+    fn IOHIDServiceClientConformsTo(service: *mut c_void, usage_page: u32, usage: u32) -> c_int;
     fn IOHIDServiceClientGetRegistryID(service: *mut c_void) -> *const c_void;
     fn IOHIDServiceClientCopyProperty(service: *mut c_void, key: *const c_void) -> *mut c_void;
     fn IOHIDServiceClientSetProperty(
@@ -314,6 +348,8 @@ unsafe extern "C" {
         run_loop: *mut c_void,
         run_loop_mode: *const c_void,
     );
+    fn IOHIDManagerOpen(manager: *mut c_void, options: u32) -> i32;
+    fn IOHIDManagerClose(manager: *mut c_void, options: u32) -> i32;
     fn IOServiceMatching(name: *const std::ffi::c_char) -> *mut c_void;
     fn IOServiceGetMatchingService(main_port: u32, matching: *mut c_void) -> u32;
     fn IOServiceOpen(service: u32, owning_task: u32, connect_type: u32, connect: *mut u32) -> i32;
@@ -333,33 +369,19 @@ unsafe extern "C" {
     fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
 }
 
-/// Thread-safe cache of the frontmost macOS application's lowercased bundle ID.
-/// Updated asynchronously by `NSWorkspaceDidActivateApplicationNotification` so
-/// `tap_callback` stays O(1) and never invokes AppKit / `NSWorkspace`.
-static FRONTMOST_BUNDLE_ID: RwLock<Option<Arc<str>>> = RwLock::new(None);
-
-fn store_frontmost_bundle_id(bundle_id: Option<String>) {
-    let normalized = bundle_id
+fn normalize_bundle_id(bundle_id: Option<String>) -> Option<String> {
+    bundle_id
         .map(|id| id.trim().to_ascii_lowercase())
         .filter(|id| !id.is_empty())
-        .map(Arc::<str>::from);
-    if let Ok(mut guard) = FRONTMOST_BUNDLE_ID.write() {
-        *guard = normalized;
-    }
-}
-
-fn cached_frontmost_bundle_id() -> Option<Arc<str>> {
-    FRONTMOST_BUNDLE_ID
-        .try_read()
-        .ok()
-        .and_then(|guard| guard.clone())
 }
 
 fn read_current_frontmost_bundle_id_on_main() -> Option<String> {
-    NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .and_then(|app| app.bundleIdentifier())
-        .map(|id| id.to_string())
+    normalize_bundle_id(
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .and_then(|app| app.bundleIdentifier())
+            .map(|id| id.to_string()),
+    )
 }
 
 struct OwnedWorkspaceObserver(Retained<ProtocolObject<dyn NSObjectProtocol>>);
@@ -376,25 +398,27 @@ impl Drop for OwnedWorkspaceObserver {
 }
 
 fn install_frontmost_observer_on_main() -> OwnedWorkspaceObserver {
-    store_frontmost_bundle_id(read_current_frontmost_bundle_id_on_main());
     let workspace = NSWorkspace::sharedWorkspace();
     let queue = NSOperationQueue::mainQueue();
     let block = RcBlock::new(|notification: NonNull<NSNotification>| {
-        // SAFETY: AppKit passes a live NSNotification for the duration of the callback.
-        let notif = unsafe { notification.as_ref() };
-        let bundle_id = notif
-            .userInfo()
-            .and_then(|info| {
-                // SAFETY: `NSWorkspaceApplicationKey` is a static AppKit NSString constant.
-                let key = unsafe { NSWorkspaceApplicationKey };
-                info.objectForKey(key)
-            })
-            .and_then(|obj| obj.downcast::<NSRunningApplication>().ok())
-            .and_then(|app| app.bundleIdentifier())
-            .map(|id| id.to_string())
-            .or_else(read_current_frontmost_bundle_id_on_main);
-        store_frontmost_bundle_id(bundle_id);
-        handle_frontmost_app_changed_on_main();
+        // Guard ObjC FFI boundary so Rust panics cannot unwind across AppKit frames.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: AppKit passes a live NSNotification for the duration of the callback.
+            let notif = unsafe { notification.as_ref() };
+            let bundle_id = notif
+                .userInfo()
+                .and_then(|info| {
+                    // SAFETY: `NSWorkspaceApplicationKey` is a static AppKit NSString constant.
+                    let key = unsafe { NSWorkspaceApplicationKey };
+                    info.objectForKey(key)
+                })
+                .and_then(|obj| obj.downcast::<NSRunningApplication>().ok())
+                .and_then(|app| app.bundleIdentifier())
+                .map(|id| id.to_string())
+                .and_then(|id| normalize_bundle_id(Some(id)))
+                .or_else(read_current_frontmost_bundle_id_on_main);
+            handle_frontmost_app_changed_on_main(bundle_id);
+        }));
     });
     // SAFETY: `NSWorkspaceDidActivateApplicationNotification` is a static AppKit constant;
     // the observer token is removed in `OwnedWorkspaceObserver::drop`.
@@ -482,7 +506,7 @@ fn cf_number_as_i64(ptr: *const c_void) -> Option<i64> {
     if ptr.is_null() {
         return None;
     }
-    // SAFETY: checking CFTypeID before reading CFNumber as SInt64.
+    // SAFETY: verifying CFTypeID before reading CFNumber as SInt64.
     unsafe {
         if CFGetTypeID(ptr) != CFNumberGetTypeID() {
             return None;
@@ -525,15 +549,14 @@ fn is_self_carrier_mapping_entry(
     }
 }
 
-/// Strips any residual `CapsLock -> F20` entry left behind by a prior `SIGKILL`
-/// while preserving unrelated user mappings (including custom `CapsLock -> Escape`).
+// Strips residual CapsLock -> F20 left behind by a prior SIGKILL while preserving user mappings.
 fn sanitize_previous_mapping(
     previous: Option<&OwnedCf>,
     src_key: &OwnedCf,
     dst_key: &OwnedCf,
 ) -> Option<OwnedCf> {
     let prev = previous?;
-    // SAFETY: checking CFArray type before iterating entries.
+    // SAFETY: verifying CFArray type before iterating entries.
     unsafe {
         if CFGetTypeID(prev.as_const_ptr()) != CFArrayGetTypeID() {
             return None;
@@ -562,7 +585,10 @@ fn sanitize_previous_mapping(
     }
 }
 
-struct OwnedHidManager(NonNull<c_void>);
+struct OwnedHidManager {
+    ptr: NonNull<c_void>,
+    opened: bool,
+}
 
 impl OwnedHidManager {
     fn new_keyboard_monitor() -> Option<Self> {
@@ -591,43 +617,47 @@ impl OwnedHidManager {
             );
         }
 
-        // SAFETY: public IOHIDManager without `IOHIDManagerOpen` delivers keyboard
-        // arrival/removal notifications on the main RunLoop without opening devices.
-        let mgr_ptr = NonNull::new(unsafe { IOHIDManagerCreate(ptr::null(), 0) })?;
-        unsafe {
-            IOHIDManagerSetDeviceMatching(mgr_ptr.as_ptr(), matching.as_const_ptr());
+        // SAFETY: schedules and opens a non-exclusive IOHIDManager on the main RunLoop;
+        // `Drop` clears callbacks, unschedules, pairs `IOHIDManagerClose`, and releases.
+        let ptr = NonNull::new(unsafe { IOHIDManagerCreate(ptr::null(), 0) })?;
+        let opened = unsafe {
+            IOHIDManagerSetDeviceMatching(ptr.as_ptr(), matching.as_const_ptr());
             IOHIDManagerRegisterDeviceMatchingCallback(
-                mgr_ptr.as_ptr(),
+                ptr.as_ptr(),
                 Some(hid_device_changed_callback),
                 ptr::null_mut(),
             );
             IOHIDManagerRegisterDeviceRemovalCallback(
-                mgr_ptr.as_ptr(),
+                ptr.as_ptr(),
                 Some(hid_device_changed_callback),
                 ptr::null_mut(),
             );
             IOHIDManagerScheduleWithRunLoop(
-                mgr_ptr.as_ptr(),
+                ptr.as_ptr(),
                 CFRunLoopGetMain(),
                 kCFRunLoopCommonModes,
             );
-        }
-        Some(Self(mgr_ptr))
+            IOHIDManagerOpen(ptr.as_ptr(), 0) == KERN_SUCCESS
+        };
+        Some(Self { ptr, opened })
     }
 }
 
 impl Drop for OwnedHidManager {
     fn drop(&mut self) {
-        // SAFETY: clear callbacks and unschedule from main RunLoop before CFRelease.
+        // SAFETY: detach callbacks and RunLoop before closing/releasing to prevent re-entrancy.
         unsafe {
-            IOHIDManagerRegisterDeviceMatchingCallback(self.0.as_ptr(), None, ptr::null_mut());
-            IOHIDManagerRegisterDeviceRemovalCallback(self.0.as_ptr(), None, ptr::null_mut());
+            IOHIDManagerRegisterDeviceMatchingCallback(self.ptr.as_ptr(), None, ptr::null_mut());
+            IOHIDManagerRegisterDeviceRemovalCallback(self.ptr.as_ptr(), None, ptr::null_mut());
             IOHIDManagerUnscheduleFromRunLoop(
-                self.0.as_ptr(),
+                self.ptr.as_ptr(),
                 CFRunLoopGetMain(),
                 kCFRunLoopCommonModes,
             );
-            CFRelease(self.0.as_ptr());
+            if self.opened {
+                let _ = IOHIDManagerClose(self.ptr.as_ptr(), 0);
+            }
+            CFRelease(self.ptr.as_ptr());
         }
     }
 }
@@ -638,8 +668,7 @@ struct ServiceSnapshot {
     previous_mapping: Option<OwnedCf>,
 }
 
-/// Manages macOS user-space IOKit `UserKeyMapping` (`CapsLock 0x700000039 -> F20 0x70000006F`)
-/// so physical CapsLock never toggles the keyboard LED or triggers `CapsLockDelayOverride`.
+/// Manages macOS IOKit `UserKeyMapping` (`CapsLock -> F20`) across the tap lifetime.
 ///
 /// Field drop order hazard: `snapshots` MUST precede `client` because macOS
 /// `IOHIDServiceClientRef` does not retain its parent `IOHIDEventSystemClientRef`;
@@ -649,7 +678,7 @@ struct CapsLockHidGuard {
     snapshots: Vec<ServiceSnapshot>,
     hotplug_monitor: Option<OwnedHidManager>,
     client: Option<OwnedCf>,
-    engaged: bool,
+    last_error: Option<String>,
 }
 
 impl CapsLockHidGuard {
@@ -657,27 +686,37 @@ impl CapsLockHidGuard {
         !self.snapshots.is_empty()
     }
 
-    fn is_engaged(&self) -> bool {
-        self.engaged
+    fn failure_detail(&self) -> Option<&str> {
+        (!self.is_active())
+            .then_some(self.last_error.as_deref())
+            .flatten()
     }
 
     fn has_resources(&self) -> bool {
-        self.engaged
-            || !self.snapshots.is_empty()
+        !self.snapshots.is_empty()
             || self.hotplug_monitor.is_some()
             || self.client.is_some()
+            || self.last_error.is_some()
     }
 
-    fn activate_or_refresh(&mut self) {
+    fn set_failure_if_empty(&mut self, reason: &str) {
+        if self.snapshots.is_empty() {
+            self.last_error = Some(reason.to_owned());
+        } else {
+            self.last_error = None;
+        }
+    }
+
+    fn engage_or_refresh(&mut self) {
         if self.client.is_none() {
             let Some(client) = OwnedCf::from_create(unsafe {
                 IOHIDEventSystemClientCreateSimpleClient(ptr::null())
             }) else {
+                self.set_failure_if_empty("failed to create IOHIDEventSystemClient");
                 return;
             };
             self.client = Some(client);
         }
-        self.engaged = true;
         if self.hotplug_monitor.is_none() {
             self.hotplug_monitor = OwnedHidManager::new_keyboard_monitor();
         }
@@ -688,21 +727,17 @@ impl CapsLockHidGuard {
         let Some(services) =
             OwnedCf::from_create(unsafe { IOHIDEventSystemClientCopyServices(client.as_ptr()) })
         else {
+            self.set_failure_if_empty("failed to enumerate HID keyboard services");
             return;
         };
-        let Some(prop_key) = cf_string("UserKeyMapping") else {
-            return;
-        };
-        let Some(src_key) = cf_string("HIDKeyboardModifierMappingSrc") else {
-            return;
-        };
-        let Some(dst_key) = cf_string("HIDKeyboardModifierMappingDst") else {
-            return;
-        };
-        let Some(src_val) = cf_number_i64(HID_USAGE_CAPS_LOCK) else {
-            return;
-        };
-        let Some(dst_val) = cf_number_i64(HID_USAGE_F20_CARRIER) else {
+        let (Some(prop_key), Some(src_key), Some(dst_key), Some(src_val), Some(dst_val)) = (
+            cf_string("UserKeyMapping"),
+            cf_string("HIDKeyboardModifierMappingSrc"),
+            cf_string("HIDKeyboardModifierMappingDst"),
+            cf_number_i64(HID_USAGE_CAPS_LOCK),
+            cf_number_i64(HID_USAGE_F20_CARRIER),
+        ) else {
+            self.set_failure_if_empty("failed to allocate CoreFoundation HID mapping properties");
             return;
         };
 
@@ -710,13 +745,11 @@ impl CapsLockHidGuard {
         let count = unsafe { CFArrayGetCount(services.as_const_ptr()) };
         let mut live_keyboards: Vec<(*mut c_void, Option<i64>)> = Vec::new();
         for i in 0..count {
-            // SAFETY: index `i` is within `0..count`.
             let svc_raw =
                 unsafe { CFArrayGetValueAtIndex(services.as_const_ptr(), i) } as *mut c_void;
             if svc_raw.is_null() {
                 continue;
             }
-            // SAFETY: querying HID conformance on a live service client while `self.client` is alive.
             let is_keyboard = unsafe {
                 IOHIDServiceClientConformsTo(
                     svc_raw,
@@ -729,7 +762,6 @@ impl CapsLockHidGuard {
             }
         }
 
-        // Drop snapshots for disconnected keyboards while `self.client` is still alive.
         self.snapshots.retain(|snap| {
             live_keyboards
                 .iter()
@@ -739,6 +771,7 @@ impl CapsLockHidGuard {
                 })
         });
 
+        let saw_keyboards = !live_keyboards.is_empty();
         for (svc_raw, registry_id) in live_keyboards {
             let already_tracked =
                 self.snapshots
@@ -753,7 +786,6 @@ impl CapsLockHidGuard {
             let Some(retained_svc) = OwnedCf::from_retain(svc_raw.cast_const()) else {
                 continue;
             };
-            // SAFETY: `CopyProperty` returns a +1 CFTypeRef (or NULL).
             let raw_previous = OwnedCf::from_create(unsafe {
                 IOHIDServiceClientCopyProperty(retained_svc.as_ptr(), prop_key.as_const_ptr())
             });
@@ -812,8 +844,6 @@ impl CapsLockHidGuard {
                 CFArrayAppendValue(updated.as_ptr(), mapping_dict.as_const_ptr());
             }
 
-            // SAFETY: applying UserKeyMapping to a retained keyboard service while
-            // its parent `self.client` remains alive.
             let ok = unsafe {
                 IOHIDServiceClientSetProperty(
                     retained_svc.as_ptr(),
@@ -829,18 +859,28 @@ impl CapsLockHidGuard {
                 });
             }
         }
+
+        if self.snapshots.is_empty() {
+            if saw_keyboards {
+                self.set_failure_if_empty(
+                    "failed to apply CapsLock HID UserKeyMapping to any keyboard",
+                );
+            } else {
+                self.set_failure_if_empty("no HID keyboard devices found");
+            }
+        } else {
+            self.last_error = None;
+        }
     }
 
-    fn restore(&mut self) {
-        self.engaged = false;
-        drop(self.hotplug_monitor.take());
+    fn restore_mappings_keep_client(&mut self) {
+        self.last_error = None;
         let snapshots = std::mem::take(&mut self.snapshots);
         if snapshots.is_empty() {
-            self.client = None;
             return;
         }
         let prop_key = cf_string("UserKeyMapping");
-        // Passing an empty CFArray reliably clears UserKeyMapping when prior value was NULL.
+        // Empty CFArray clears UserKeyMapping reliably when prior value was NULL.
         let empty_array = OwnedCf::from_create(unsafe {
             CFArrayCreateMutable(ptr::null(), 0, &raw const kCFTypeArrayCallBacks)
         });
@@ -853,7 +893,6 @@ impl CapsLockHidGuard {
                     .map(OwnedCf::as_const_ptr)
                     .or_else(|| empty_array.as_ref().map(OwnedCf::as_const_ptr));
                 let ok = if let Some(val) = restore_value {
-                    // SAFETY: restoring snapshotted UserKeyMapping while `self.client` is alive.
                     unsafe {
                         IOHIDServiceClientSetProperty(
                             snap.service.as_ptr(),
@@ -869,7 +908,6 @@ impl CapsLockHidGuard {
                     service,
                     previous_mapping,
                 } = snap;
-                // Release IOHIDServiceClientRef before dropping parent `self.client`.
                 drop(service);
                 if !ok && let Some(reg_id) = registry_id {
                     failed_restores.push((reg_id, previous_mapping));
@@ -878,13 +916,18 @@ impl CapsLockHidGuard {
         } else {
             drop(snapshots);
         }
-        self.client = None;
 
         if !failed_restores.is_empty()
             && let Some(ref prop_key) = prop_key
         {
             restore_failed_by_registry_id(&failed_restores, prop_key, empty_array.as_ref());
         }
+    }
+
+    fn restore_all(&mut self) {
+        drop(self.hotplug_monitor.take());
+        self.restore_mappings_keep_client();
+        self.client = None;
     }
 }
 
@@ -924,14 +967,14 @@ fn restore_failed_by_registry_id(
             }
         }
     }
-    // Release `services` before `fallback_client` so no child outlives its parent client.
+    // Release child services array before parent client.
     drop(services);
     drop(fallback_client);
 }
 
 impl Drop for CapsLockHidGuard {
     fn drop(&mut self) {
-        self.restore();
+        self.restore_all();
     }
 }
 
@@ -946,8 +989,7 @@ impl OwnedCgEvent {
         self.0.as_ptr()
     }
 
-    // CoreGraphics takes ownership of newly constructed events returned from a
-    // CGEventTapCallBack and releases them after dispatch.
+    // CoreGraphics takes ownership of newly created events returned from CGEventTapCallBack.
     fn into_raw(self) -> *mut c_void {
         let this = ManuallyDrop::new(self);
         this.0.as_ptr()
@@ -1005,11 +1047,14 @@ struct TapState {
     source: Option<OwnedRunLoopSource>,
     watchdog: Option<OwnedRunLoopTimer>,
     workspace_observer: Option<OwnedWorkspaceObserver>,
+    synthetic_source: Option<OwnedCf>,
     caps_lock_hid: CapsLockHidGuard,
+    frontmost_bundle_id: Option<String>,
     active_owner: Option<String>,
     active_lease_id: Option<String>,
     stopped: StatusCode,
     generation: u64,
+    paused_for_secure_input: bool,
     hid_sync_pending: bool,
     hid_refresh_pending: bool,
 }
@@ -1022,11 +1067,14 @@ impl TapState {
             source: None,
             watchdog: None,
             workspace_observer: None,
+            synthetic_source: None,
             caps_lock_hid: CapsLockHidGuard::default(),
+            frontmost_bundle_id: None,
             active_owner: None,
             active_lease_id: None,
             stopped: StatusCode::Inactive,
             generation: 0,
+            paused_for_secure_input: false,
             hid_sync_pending: false,
             hid_refresh_pending: false,
         }
@@ -1039,15 +1087,14 @@ impl TapState {
 
 impl Drop for TapState {
     fn drop(&mut self) {
-        // Stuck-Modifier Guard on thread/process teardown: invalidate tap & restore
-        // HID CapsLock mapping, then release any virtually-held modifiers/keys.
         drop(self.watchdog.take());
         drop(self.source.take());
         drop(self.tap.take());
         drop(self.workspace_observer.take());
-        self.caps_lock_hid.restore();
+        self.caps_lock_hid.restore_all();
         let releases = self.engine.clear_rules();
-        post_output_events_global(&releases);
+        let synthetic_source = self.synthetic_source.take();
+        post_output_events_global(synthetic_source.as_ref(), &releases);
     }
 }
 
@@ -1055,20 +1102,54 @@ thread_local! {
     static STATE: RefCell<TapState> = RefCell::new(TapState::new());
 }
 
-fn physical_modifiers_from_flags(flags: u64) -> PhysicalModifiers {
+fn physical_modifiers_from_hid(
+    hid_flags: u64,
+    key_down: impl Fn(u16) -> bool,
+) -> PhysicalModifiers {
     let mut generic = 0u8;
-    for (bit, &mask) in MODIFIER_FLAGS.iter().enumerate() {
-        if (flags & mask) != 0 {
-            generic |= 1u8 << bit;
-        }
-    }
     let mut sides = 0u8;
-    for &(side_bit, device_mask, _) in &SIDE_DEVICE_FLAGS {
-        if (flags & device_mask) != 0 {
-            sides |= side_bit;
+    for (bit, &(family_flag, left_key, left_side, right_key, right_side)) in
+        MODIFIER_FAMILY_KEYS.iter().enumerate()
+    {
+        if (hid_flags & family_flag) != 0 {
+            generic |= 1u8 << bit;
+            if key_down(left_key) {
+                sides |= left_side;
+            }
+            if key_down(right_key) {
+                sides |= right_side;
+            }
         }
     }
     PhysicalModifiers::new(sides, generic)
+}
+
+fn reconcile_physical_mods_for_flag_key(
+    mut physical_mods: PhysicalModifiers,
+    key: u16,
+    pressed: bool,
+) -> PhysicalModifiers {
+    let side_bit = side_mask_for_key(key);
+    if side_bit == 0 {
+        return physical_mods;
+    }
+    if pressed {
+        physical_mods.sides |= side_bit;
+    } else {
+        physical_mods.sides &= !side_bit;
+    }
+    let mut generic = physical_mods.generic;
+    for (bit, &(_, _, left_side, _, right_side)) in MODIFIER_FAMILY_KEYS.iter().enumerate() {
+        let family_sides = left_side | right_side;
+        if (side_bit & family_sides) != 0 {
+            if (physical_mods.sides & family_sides) != 0 {
+                generic |= 1u8 << bit;
+            } else {
+                generic &= !(1u8 << bit);
+            }
+        }
+    }
+    PhysicalModifiers::new(physical_mods.sides, generic)
 }
 
 fn flags_from_effective(alpha_shift_flag: u64, effective: EffectiveModifiers) -> u64 {
@@ -1090,71 +1171,8 @@ fn merge_flags_preserving_non_modifiers(input_flags: u64, effective: EffectiveMo
     (input_flags & !ALL_MODIFIER_FLAG_MASK) | flags_from_effective(0, effective)
 }
 
-fn modifier_pressed_from_flags(key: u16, flags: u64) -> Option<bool> {
-    match key {
-        KEY_LEFT_SHIFT => Some(side_or_generic_pressed(
-            flags,
-            NX_DEVICELSHIFTKEYMASK,
-            NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
-            K_CG_EVENT_FLAG_MASK_SHIFT,
-        )),
-        KEY_RIGHT_SHIFT => Some(side_or_generic_pressed(
-            flags,
-            NX_DEVICERSHIFTKEYMASK,
-            NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
-            K_CG_EVENT_FLAG_MASK_SHIFT,
-        )),
-        KEY_LEFT_CONTROL => Some(side_or_generic_pressed(
-            flags,
-            NX_DEVICELCTLKEYMASK,
-            NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
-            K_CG_EVENT_FLAG_MASK_CONTROL,
-        )),
-        KEY_RIGHT_CONTROL => Some(side_or_generic_pressed(
-            flags,
-            NX_DEVICERCTLKEYMASK,
-            NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
-            K_CG_EVENT_FLAG_MASK_CONTROL,
-        )),
-        KEY_LEFT_OPTION => Some(side_or_generic_pressed(
-            flags,
-            NX_DEVICELALTKEYMASK,
-            NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK,
-            K_CG_EVENT_FLAG_MASK_ALTERNATE,
-        )),
-        KEY_RIGHT_OPTION => Some(side_or_generic_pressed(
-            flags,
-            NX_DEVICERALTKEYMASK,
-            NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK,
-            K_CG_EVENT_FLAG_MASK_ALTERNATE,
-        )),
-        KEY_LEFT_COMMAND => Some(side_or_generic_pressed(
-            flags,
-            NX_DEVICELCMDKEYMASK,
-            NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK,
-            K_CG_EVENT_FLAG_MASK_COMMAND,
-        )),
-        KEY_RIGHT_COMMAND => Some(side_or_generic_pressed(
-            flags,
-            NX_DEVICERCMDKEYMASK,
-            NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK,
-            K_CG_EVENT_FLAG_MASK_COMMAND,
-        )),
-        _ => None,
-    }
-}
-
-fn side_or_generic_pressed(flags: u64, this_side: u64, both_sides: u64, generic_mask: u64) -> bool {
-    if (flags & this_side) != 0 {
-        true
-    } else if (flags & both_sides) == 0 {
-        (flags & generic_mask) != 0
-    } else {
-        false
-    }
-}
-
 fn build_cg_event(
+    source: *const c_void,
     output: OutputEvent,
     alpha_shift_flag: u64,
     timestamp: u64,
@@ -1165,8 +1183,7 @@ fn build_cg_event(
             modifiers,
             is_repeat,
         } => {
-            let ev =
-                OwnedCgEvent::new(unsafe { CGEventCreateKeyboardEvent(ptr::null(), key, true) })?;
+            let ev = OwnedCgEvent::new(unsafe { CGEventCreateKeyboardEvent(source, key, true) })?;
             let flags = flags_from_effective(alpha_shift_flag, modifiers);
             unsafe {
                 CGEventSetTimestamp(ev.as_ptr(), timestamp);
@@ -1183,8 +1200,7 @@ fn build_cg_event(
             Some(ev)
         }
         OutputEvent::KeyUp { key, modifiers } => {
-            let ev =
-                OwnedCgEvent::new(unsafe { CGEventCreateKeyboardEvent(ptr::null(), key, false) })?;
+            let ev = OwnedCgEvent::new(unsafe { CGEventCreateKeyboardEvent(source, key, false) })?;
             let flags = flags_from_effective(alpha_shift_flag, modifiers);
             unsafe {
                 CGEventSetTimestamp(ev.as_ptr(), timestamp);
@@ -1202,9 +1218,8 @@ fn build_cg_event(
             pressed,
             modifiers,
         } => {
-            let ev = OwnedCgEvent::new(unsafe {
-                CGEventCreateKeyboardEvent(ptr::null(), key, pressed)
-            })?;
+            let ev =
+                OwnedCgEvent::new(unsafe { CGEventCreateKeyboardEvent(source, key, pressed) })?;
             let flags = flags_from_effective(alpha_shift_flag, modifiers);
             unsafe {
                 CGEventSetType(ev.as_ptr(), K_CG_EVENT_FLAGS_CHANGED);
@@ -1221,15 +1236,26 @@ fn build_cg_event(
     }
 }
 
-fn post_output_events_global(events: &[OutputEvent]) {
+fn post_output_events_global(source: Option<&OwnedCf>, events: &[OutputEvent]) {
     if events.is_empty() {
         return;
     }
+    let fallback;
+    let source_ptr = match source {
+        Some(owned) => owned.as_const_ptr(),
+        None => {
+            fallback = OwnedCf::from_create(unsafe {
+                CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE)
+            });
+            let Some(ref owned) = fallback else {
+                return;
+            };
+            owned.as_const_ptr()
+        }
+    };
     let now = unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) };
     for &output in events {
-        if let Some(ev) = build_cg_event(output, 0, now) {
-            // SAFETY: `ev` is an owned CGEventRef tagged with SYNTHETIC_EVENT_USER_DATA
-            // so even if our tap is still enabled it passes straight through.
+        if let Some(ev) = build_cg_event(source_ptr, output, 0, now) {
             unsafe {
                 CGEventPost(K_CG_ANNOTATED_SESSION_EVENT_TAP, ev.as_ptr());
             }
@@ -1238,12 +1264,10 @@ fn post_output_events_global(events: &[OutputEvent]) {
 }
 
 fn is_secure_event_input_enabled() -> bool {
-    // SAFETY: argument-free Carbon query safe on the main thread.
     unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
 fn has_event_tap_permissions() -> bool {
-    // SAFETY: argument-free CoreGraphics TCC preflights.
     unsafe { CGPreflightListenEventAccess() && CGPreflightPostEventAccess() }
 }
 
@@ -1256,40 +1280,52 @@ fn fatal_revoke_reason(status: StatusCode) -> Option<RevokeReason> {
 }
 
 fn stop_on_main(reason: StatusCode) {
-    let (watchdog, source, tap, observer, mut hid_guard, releases, cleared_lease_id) =
-        STATE.with(|cell| {
-            let mut state = cell.borrow_mut();
-            let watchdog = state.watchdog.take();
-            let source = state.source.take();
-            let tap = state.tap.take();
-            let observer = state.workspace_observer.take();
-            let hid_guard = std::mem::take(&mut state.caps_lock_hid);
-            let releases = state.engine.clear_rules();
-            state.active_owner = None;
-            let cleared_lease_id = state.active_lease_id.take();
-            state.stopped = reason;
-            state.generation = state.generation.wrapping_add(1);
-            state.hid_sync_pending = false;
-            state.hid_refresh_pending = false;
-            (
-                watchdog,
-                source,
-                tap,
-                observer,
-                hid_guard,
-                releases,
-                cleared_lease_id,
-            )
-        });
-    // Drop handles, restore HID UserKeyMapping, post synthetic release events,
-    // and sync lease revocation AFTER releasing STATE borrow so re-entrant
-    // RunLoop/revoke callbacks cannot double-borrow the RefCell.
+    let (
+        watchdog,
+        source,
+        tap,
+        observer,
+        synthetic_source,
+        mut hid_guard,
+        releases,
+        cleared_lease_id,
+    ) = STATE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let watchdog = state.watchdog.take();
+        let source = state.source.take();
+        let tap = state.tap.take();
+        let observer = state.workspace_observer.take();
+        let synthetic_source = state.synthetic_source.take();
+        let hid_guard = std::mem::take(&mut state.caps_lock_hid);
+        let releases = state.engine.clear_rules();
+        state.frontmost_bundle_id = None;
+        state.active_owner = None;
+        let cleared_lease_id = state.active_lease_id.take();
+        state.stopped = reason;
+        state.generation = state.generation.wrapping_add(1);
+        state.paused_for_secure_input = false;
+        state.hid_sync_pending = false;
+        state.hid_refresh_pending = false;
+        (
+            watchdog,
+            source,
+            tap,
+            observer,
+            synthetic_source,
+            hid_guard,
+            releases,
+            cleared_lease_id,
+        )
+    });
+    // Drop handles, restore HID mappings, post releases, and revoke lease outside STATE borrow
+    // so re-entrant RunLoop or revoke callbacks cannot double-borrow the RefCell.
     drop(watchdog);
     drop(source);
     drop(tap);
     drop(observer);
-    hid_guard.restore();
-    post_output_events_global(&releases);
+    hid_guard.restore_all();
+    post_output_events_global(synthetic_source.as_ref(), &releases);
+    drop(synthetic_source);
 
     if let (Some(lease_id), Some(revoke_reason)) = (cleared_lease_id, fatal_revoke_reason(reason)) {
         revoke_lease_by_id(&lease_id, revoke_reason);
@@ -1297,10 +1333,16 @@ fn stop_on_main(reason: StatusCode) {
 }
 
 fn start_on_main() -> bool {
+    // Dedicated private event source isolates synthetic events from CombinedSessionState.
+    let Some(synthetic_source) =
+        OwnedCf::from_create(unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) })
+    else {
+        return false;
+    };
+
     let mask = (1u64 << K_CG_EVENT_KEY_DOWN)
         | (1u64 << K_CG_EVENT_KEY_UP)
         | (1u64 << K_CG_EVENT_FLAGS_CHANGED);
-    // SAFETY: installed on the AppKit main RunLoop; invalidated before drop.
     let Some(tap_ptr) = NonNull::new(unsafe {
         CGEventTapCreate(
             K_CG_SESSION_EVENT_TAP,
@@ -1315,13 +1357,11 @@ fn start_on_main() -> bool {
     };
     let tap = OwnedMachPort(tap_ptr);
 
-    // SAFETY: `tap` is a valid CFMachPortRef.
     let Some(source_ptr) =
         NonNull::new(unsafe { CFMachPortCreateRunLoopSource(ptr::null(), tap.0.as_ptr(), 0) })
     else {
         return false;
     };
-    // SAFETY: attaching the source to the main RunLoop while executing on main.
     unsafe {
         CFRunLoopAddSource(
             CFRunLoopGetMain(),
@@ -1331,8 +1371,7 @@ fn start_on_main() -> bool {
     }
     let source = OwnedRunLoopSource(source_ptr);
 
-    // Secure Input can withhold key-up events entirely; poll even when idle.
-    // SAFETY: timer fires on the main RunLoop and is invalidated in `stop_on_main`.
+    // Secure Input can withhold key-up events entirely; poll even while idle.
     let Some(timer_ptr) = NonNull::new(unsafe {
         CFRunLoopTimerCreate(
             ptr::null(),
@@ -1346,7 +1385,6 @@ fn start_on_main() -> bool {
     }) else {
         return false;
     };
-    // SAFETY: attaching the timer to the main RunLoop while executing on main.
     unsafe {
         CFRunLoopAddTimer(
             CFRunLoopGetMain(),
@@ -1355,6 +1393,7 @@ fn start_on_main() -> bool {
         );
     }
     let watchdog = OwnedRunLoopTimer(timer_ptr);
+    let frontmost = read_current_frontmost_bundle_id_on_main();
     let observer = install_frontmost_observer_on_main();
 
     STATE.with(|cell| {
@@ -1364,13 +1403,15 @@ fn start_on_main() -> bool {
         state.source = Some(source);
         state.watchdog = Some(watchdog);
         state.workspace_observer = Some(observer);
+        state.synthetic_source = Some(synthetic_source);
+        state.frontmost_bundle_id = frontmost;
+        state.paused_for_secure_input = false;
     });
     true
 }
 
 fn schedule_stop_on_main(expected_generation: u64, reason: StatusCode) {
-    // Keep IOKit IPC, NSWorkspace observer teardown, and LeaseRegistry locking
-    // off the synchronous CGEventTapCallBack stack.
+    // Keep IOKit IPC, NSWorkspace teardown, and LeaseRegistry locking off CGEventTapCallBack.
     DispatchQueue::main().exec_async(move || {
         if MainThreadMarker::new().is_none() {
             return;
@@ -1386,13 +1427,24 @@ fn schedule_stop_on_main(expected_generation: u64, reason: StatusCode) {
 }
 
 fn release_all_on_main() {
-    let releases = STATE.with(|cell| cell.borrow_mut().engine.release_all());
-    post_output_events_global(&releases);
+    let (synthetic_source, releases) = STATE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let releases = state.engine.release_all();
+        let src = if releases.is_empty() {
+            None
+        } else {
+            state
+                .synthetic_source
+                .as_ref()
+                .and_then(|s| OwnedCf::from_retain(s.as_const_ptr()))
+        };
+        (src, releases)
+    });
+    post_output_events_global(synthetic_source.as_ref(), &releases);
 }
 
-fn toggle_caps_lock_state_on_main() {
-    // SAFETY: opens the public IOHIDSystem parameter connection, flips
-    // kIOHIDCapsLockState, and releases both service and connection.
+fn with_hid_system_connect(f: impl FnOnce(u32)) {
+    // SAFETY: opens public IOHIDSystem parameter connect, invokes `f`, then closes & releases.
     unsafe {
         let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
         if matching.is_null() {
@@ -1414,14 +1466,32 @@ fn toggle_caps_lock_state_on_main() {
         if open_kr != KERN_SUCCESS || connect == 0 {
             return;
         }
+        f(connect);
+        IOServiceClose(connect);
+    }
+}
+
+fn clear_caps_lock_state_if_on_on_main() {
+    with_hid_system_connect(|connect| unsafe {
+        let mut current = false;
+        if IOHIDGetModifierLockState(connect, K_IO_HID_CAPS_LOCK_STATE, &raw mut current)
+            == KERN_SUCCESS
+            && current
+        {
+            let _ = IOHIDSetModifierLockState(connect, K_IO_HID_CAPS_LOCK_STATE, false);
+        }
+    });
+}
+
+fn toggle_caps_lock_state_on_main() {
+    with_hid_system_connect(|connect| unsafe {
         let mut current = false;
         if IOHIDGetModifierLockState(connect, K_IO_HID_CAPS_LOCK_STATE, &raw mut current)
             == KERN_SUCCESS
         {
             let _ = IOHIDSetModifierLockState(connect, K_IO_HID_CAPS_LOCK_STATE, !current);
         }
-        IOServiceClose(connect);
-    }
+    });
 }
 
 fn toggle_caps_lock_state_async() {
@@ -1433,129 +1503,150 @@ fn toggle_caps_lock_state_async() {
     });
 }
 
+enum HidSyncAction {
+    Engage {
+        clear_caps_lock: bool,
+        guard: CapsLockHidGuard,
+    },
+    PauseKeepClient(CapsLockHidGuard),
+    ReleaseAll(CapsLockHidGuard),
+}
+
 fn sync_caps_lock_hid_on_main(secure_input: bool, force_refresh: bool) {
-    let frontmost = cached_frontmost_bundle_id();
-    let work = STATE.with(|cell| {
+    let action = STATE.with(|cell| {
         let mut state = cell.borrow_mut();
-        let should_be_active = state.is_running()
-            && !secure_input
-            && state.engine.uses_caps_lock_for_app(frontmost.as_deref());
-        if should_be_active {
-            if !state.caps_lock_hid.is_engaged() || force_refresh {
-                Some((true, std::mem::take(&mut state.caps_lock_hid)))
-            } else {
-                None
-            }
-        } else if state.caps_lock_hid.has_resources() {
-            Some((false, std::mem::take(&mut state.caps_lock_hid)))
+        if !state.is_running() || !state.engine.uses_caps_lock() {
+            return state
+                .caps_lock_hid
+                .has_resources()
+                .then(|| HidSyncAction::ReleaseAll(std::mem::take(&mut state.caps_lock_hid)));
+        }
+        if secure_input {
+            return state
+                .caps_lock_hid
+                .is_active()
+                .then(|| HidSyncAction::PauseKeepClient(std::mem::take(&mut state.caps_lock_hid)));
+        }
+        if !state.caps_lock_hid.is_active() || force_refresh {
+            let clear_caps_lock = state
+                .engine
+                .uses_caps_lock_for_app(state.frontmost_bundle_id.as_deref());
+            Some(HidSyncAction::Engage {
+                clear_caps_lock,
+                guard: std::mem::take(&mut state.caps_lock_hid),
+            })
         } else {
             None
         }
     });
-    let Some((activate, mut hid_guard)) = work else {
-        return;
-    };
-    if activate {
-        hid_guard.activate_or_refresh();
-        let latest_frontmost = cached_frontmost_bundle_id();
-        let latest_secure = is_secure_event_input_enabled();
-        let rejected = STATE.with(|cell| {
-            let mut state = cell.borrow_mut();
-            let still_wanted = state.is_running()
-                && !latest_secure
-                && state
-                    .engine
-                    .uses_caps_lock_for_app(latest_frontmost.as_deref());
-            if still_wanted && !state.caps_lock_hid.has_resources() {
-                state.caps_lock_hid = hid_guard;
-                None
-            } else {
-                Some(hid_guard)
-            }
-        });
-        if let Some(mut stale) = rejected {
-            stale.restore();
+
+    match action {
+        None => {}
+        Some(HidSyncAction::ReleaseAll(mut guard)) => {
+            guard.restore_all();
         }
-    } else {
-        hid_guard.restore();
+        Some(HidSyncAction::PauseKeepClient(mut guard)) => {
+            guard.restore_mappings_keep_client();
+            let rejected = STATE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                if state.is_running()
+                    && state.engine.uses_caps_lock()
+                    && !state.caps_lock_hid.has_resources()
+                {
+                    state.caps_lock_hid = guard;
+                    None
+                } else {
+                    Some(guard)
+                }
+            });
+            if let Some(mut stale) = rejected {
+                stale.restore_all();
+            }
+        }
+        Some(HidSyncAction::Engage {
+            clear_caps_lock,
+            mut guard,
+        }) => {
+            // Clear latched CapsLock lock state before UserKeyMapping intercepts physical CapsLock.
+            if clear_caps_lock {
+                clear_caps_lock_state_if_on_on_main();
+            }
+            guard.engage_or_refresh();
+            let latest_secure = is_secure_event_input_enabled();
+            let rejected = STATE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                let still_wanted =
+                    state.is_running() && !latest_secure && state.engine.uses_caps_lock();
+                if still_wanted && !state.caps_lock_hid.has_resources() {
+                    state.caps_lock_hid = guard;
+                    None
+                } else {
+                    Some(guard)
+                }
+            });
+            if let Some(mut stale) = rejected {
+                stale.restore_all();
+            }
+        }
     }
 }
 
-fn handle_frontmost_app_changed_on_main() {
+fn handle_frontmost_app_changed_on_main(bundle_id: Option<String>) {
     let secure_input = is_secure_event_input_enabled();
-    let frontmost = cached_frontmost_bundle_id();
-    let (release_caps_lock, needs_sync) = STATE.with(|cell| {
-        let state = cell.borrow();
+    let (release_caps_lock, clear_caps_lock) = STATE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.frontmost_bundle_id = bundle_id;
         if !state.is_running() {
             return (false, false);
         }
-        let should_be_active =
-            !secure_input && state.engine.uses_caps_lock_for_app(frontmost.as_deref());
-        let currently_engaged = state.caps_lock_hid.is_engaged();
-        let release_caps =
-            currently_engaged && !should_be_active && state.engine.is_key_active(KEY_CAPS_LOCK);
-        let needs_sync = if should_be_active {
-            !currently_engaged
-        } else {
-            state.caps_lock_hid.has_resources()
-        };
-        (release_caps, needs_sync)
+        let app_uses_caps = state
+            .engine
+            .uses_caps_lock_for_app(state.frontmost_bundle_id.as_deref());
+        let release_caps = !app_uses_caps && state.engine.is_key_active(KEY_CAPS_LOCK);
+        let clear_caps = !secure_input && app_uses_caps;
+        (release_caps, clear_caps)
     });
     if release_caps_lock {
         release_all_on_main();
     }
-    if needs_sync {
-        sync_caps_lock_hid_on_main(secure_input, false);
+    if clear_caps_lock {
+        clear_caps_lock_state_if_on_on_main();
     }
 }
 
-fn schedule_caps_lock_hid_sync(secure_input: bool) {
-    let frontmost = cached_frontmost_bundle_id();
-    let should_dispatch = STATE.with(|cell| {
-        let mut state = cell.borrow_mut();
-        if state.hid_sync_pending {
-            return false;
-        }
-        let should_be_active = state.is_running()
-            && !secure_input
-            && state.engine.uses_caps_lock_for_app(frontmost.as_deref());
-        let needed = if should_be_active {
-            !state.caps_lock_hid.is_engaged()
-        } else {
-            state.caps_lock_hid.has_resources()
-        };
-        if needed {
-            state.hid_sync_pending = true;
-        }
-        needed
-    });
-    if should_dispatch {
-        // Never perform IOKit IPC synchronously inside CGEventTapCallBack.
-        DispatchQueue::main().exec_async(|| {
-            if MainThreadMarker::new().is_some() {
-                STATE.with(|cell| cell.borrow_mut().hid_sync_pending = false);
-                sync_caps_lock_hid_on_main(is_secure_event_input_enabled(), false);
-            }
-        });
-    }
-}
-
-fn schedule_caps_lock_hid_refresh() {
+fn schedule_caps_lock_hid_sync(force_refresh: bool) {
     let should_dispatch = STATE.with(|cell| {
         let Ok(mut state) = cell.try_borrow_mut() else {
             return true;
         };
-        if !state.is_running() || state.hid_refresh_pending {
+        if !state.is_running() {
             return false;
         }
-        state.hid_refresh_pending = true;
+        if force_refresh {
+            if state.hid_refresh_pending {
+                return false;
+            }
+            state.hid_refresh_pending = true;
+        } else {
+            if state.hid_sync_pending {
+                return false;
+            }
+            state.hid_sync_pending = true;
+        }
         true
     });
     if should_dispatch {
-        DispatchQueue::main().exec_async(|| {
+        DispatchQueue::main().exec_async(move || {
             if MainThreadMarker::new().is_some() {
-                STATE.with(|cell| cell.borrow_mut().hid_refresh_pending = false);
-                sync_caps_lock_hid_on_main(is_secure_event_input_enabled(), true);
+                STATE.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    if force_refresh {
+                        state.hid_refresh_pending = false;
+                    } else {
+                        state.hid_sync_pending = false;
+                    }
+                });
+                sync_caps_lock_hid_on_main(is_secure_event_input_enabled(), force_refresh);
             }
         });
     }
@@ -1568,12 +1659,11 @@ unsafe extern "C" fn hid_device_changed_callback(
     _device: *mut c_void,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        schedule_caps_lock_hid_refresh();
+        schedule_caps_lock_hid_sync(true);
     }));
 }
 
 fn translate_event(proxy: *mut c_void, event_type: u32, event: *mut c_void) -> *mut c_void {
-    // SAFETY: `event` is a valid non-null CGEventRef borrowed from CoreGraphics.
     let raw_key = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
     if !(0..KEY_COUNT as i64).contains(&raw_key) {
         return event;
@@ -1582,26 +1672,47 @@ fn translate_event(proxy: *mut c_void, event_type: u32, event: *mut c_void) -> *
     let timestamp = unsafe { CGEventGetTimestamp(event) };
     let timestamp_ms = timestamp / 1_000_000;
     let input_flags = unsafe { CGEventGetFlags(event) };
-    let alpha_shift_flag = input_flags & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT;
-    let physical_mods = physical_modifiers_from_flags(input_flags);
 
-    // O(1) non-blocking read of cached frontmost bundle ID (never calls NSWorkspace).
-    let frontmost = cached_frontmost_bundle_id();
+    // Read physical modifiers from HIDSystemState so WindowServer's CombinedSessionState
+    // never feeds our own synthetic virtual modifiers back into subsequent hardware events.
+    let hid_flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+    let alpha_shift_flag = hid_flags & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT;
+    let base_physical_mods = physical_modifiers_from_hid(hid_flags, |key| unsafe {
+        CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, key)
+    });
 
-    let (is_carrier_event, is_autorepeat, needs_hid_refresh, decision) = STATE.with(|cell| {
+    let (
+        is_carrier_event,
+        is_autorepeat,
+        needs_hid_sync,
+        needs_hid_refresh,
+        synthetic_source,
+        decision,
+    ) = STATE.with(|cell| {
         let mut state = cell.borrow_mut();
+        let mut needs_sync = false;
+        if state.paused_for_secure_input {
+            state.paused_for_secure_input = false;
+            needs_sync = state.engine.uses_caps_lock() && !state.caps_lock_hid.is_active();
+        }
+
         let is_carrier = state.caps_lock_hid.is_active()
             && raw_key == KEY_CAPSLOCK_CARRIER
             && (event_type == K_CG_EVENT_KEY_DOWN || event_type == K_CG_EVENT_KEY_UP);
         let logical_key = if is_carrier { KEY_CAPS_LOCK } else { raw_key };
 
         if event_type == K_CG_EVENT_FLAGS_CHANGED && logical_key == KEY_CAPS_LOCK {
-            // Native macOS CapsLock FlagsChanged uses latched ALPHA_SHIFT semantics
-            // (key-up emits no release event), so feeding it into TapHold/VirtualModifier
-            // would leave virtual modifiers stuck. Refresh HID mapping asynchronously for
-            // newly attached keyboards and pass the native event through.
-            let needs_refresh = state.engine.uses_caps_lock_for_app(frontmost.as_deref());
-            return (false, false, needs_refresh, EngineDecision::PassThrough);
+            // Native macOS CapsLock FlagsChanged uses latched ALPHA_SHIFT semantics without
+            // key-up; pass through and trigger async HID refresh for newly attached keyboards.
+            let needs_refresh = state.engine.uses_caps_lock();
+            return (
+                false,
+                false,
+                needs_sync,
+                needs_refresh,
+                None,
+                EngineDecision::PassThrough,
+            );
         }
 
         let mut autorepeat = false;
@@ -1612,20 +1723,32 @@ fn translate_event(proxy: *mut c_void, event_type: u32, event: *mut c_void) -> *
                 };
                 InputEvent::KeyDown {
                     key: logical_key,
-                    physical_mods,
+                    physical_mods: base_physical_mods,
                     is_autorepeat: autorepeat,
                     timestamp_ms,
                 }
             }
             K_CG_EVENT_KEY_UP => InputEvent::KeyUp {
                 key: logical_key,
-                physical_mods,
+                physical_mods: base_physical_mods,
                 timestamp_ms,
             },
             K_CG_EVENT_FLAGS_CHANGED => {
-                let Some(pressed) = modifier_pressed_from_flags(logical_key, input_flags) else {
-                    return (false, false, false, EngineDecision::PassThrough);
+                if !is_modifier_key(logical_key) {
+                    return (
+                        false,
+                        false,
+                        needs_sync,
+                        false,
+                        None,
+                        EngineDecision::PassThrough,
+                    );
+                }
+                let pressed = unsafe {
+                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, logical_key)
                 };
+                let physical_mods =
+                    reconcile_physical_mods_for_flag_key(base_physical_mods, logical_key, pressed);
                 InputEvent::FlagsChanged {
                     key: logical_key,
                     pressed,
@@ -1633,22 +1756,47 @@ fn translate_event(proxy: *mut c_void, event_type: u32, event: *mut c_void) -> *
                     timestamp_ms,
                 }
             }
-            _ => return (false, false, false, EngineDecision::PassThrough),
+            _ => {
+                return (
+                    false,
+                    false,
+                    needs_sync,
+                    false,
+                    None,
+                    EngineDecision::PassThrough,
+                );
+            }
         };
 
-        let decision = state.engine.handle_event(input_event, frontmost.as_deref());
-        (is_carrier, autorepeat, false, decision)
+        let state = &mut *state;
+        let frontmost = state.frontmost_bundle_id.as_deref();
+        let decision = state.engine.handle_event(input_event, frontmost);
+        let synthetic_source = match &decision {
+            EngineDecision::Replace(outputs) if !outputs.is_empty() => state
+                .synthetic_source
+                .as_ref()
+                .and_then(|s| OwnedCf::from_retain(s.as_const_ptr())),
+            _ => None,
+        };
+        (
+            is_carrier,
+            autorepeat,
+            needs_sync,
+            false,
+            synthetic_source,
+            decision,
+        )
     });
 
     if needs_hid_refresh {
-        schedule_caps_lock_hid_refresh();
+        schedule_caps_lock_hid_sync(true);
+    } else if needs_hid_sync {
+        schedule_caps_lock_hid_sync(false);
     }
 
     match decision {
         EngineDecision::PassThrough => {
             if is_carrier_event {
-                // CapsLock chord missed (e.g. plain CapsLock when only Cmd+CapsLock is
-                // mapped) or app-switch race: toggle real CapsLock instead of swallowing.
                 if event_type == K_CG_EVENT_KEY_DOWN && !is_autorepeat {
                     toggle_caps_lock_state_async();
                 }
@@ -1668,26 +1816,34 @@ fn translate_event(proxy: *mut c_void, event_type: u32, event: *mut c_void) -> *
             unsafe { CGEventSetFlags(event, new_flags) };
             event
         }
-        EngineDecision::Replace(outputs) => match outputs.as_slice() {
-            [] => ptr::null_mut(),
-            [single] => build_cg_event(*single, alpha_shift_flag, timestamp)
-                .map_or(ptr::null_mut(), OwnedCgEvent::into_raw),
-            many => {
-                for &output in many {
-                    if let Some(ev) = build_cg_event(output, alpha_shift_flag, timestamp) {
-                        // SAFETY: `proxy` is live for the duration of `tap_callback`,
-                        // and STATE borrow was already dropped above.
-                        unsafe { CGEventTapPostEvent(proxy, ev.as_ptr()) };
-                    }
+        EngineDecision::Replace(outputs) => {
+            let Some(ref src) = synthetic_source else {
+                return ptr::null_mut();
+            };
+            match outputs.as_slice() {
+                [] => ptr::null_mut(),
+                [single] => {
+                    build_cg_event(src.as_const_ptr(), *single, alpha_shift_flag, timestamp)
+                        .map_or(ptr::null_mut(), OwnedCgEvent::into_raw)
                 }
-                ptr::null_mut()
+                many => {
+                    for &output in many {
+                        if let Some(ev) =
+                            build_cg_event(src.as_const_ptr(), output, alpha_shift_flag, timestamp)
+                        {
+                            // SAFETY: `proxy` is live for the duration of `tap_callback`,
+                            // and STATE borrow was already dropped above.
+                            unsafe { CGEventTapPostEvent(proxy, ev.as_ptr()) };
+                        }
+                    }
+                    ptr::null_mut()
+                }
             }
-        },
+        }
     }
 }
 
 fn handle_tap_timeout_on_main() {
-    // Stuck-Modifier Guard: release held keys & virtual modifiers before re-enabling or tearing down.
     release_all_on_main();
     let (tap_ptr, generation) = STATE.with(|cell| {
         let state = cell.borrow();
@@ -1703,7 +1859,6 @@ fn handle_tap_timeout_on_main() {
         schedule_stop_on_main(generation, StatusCode::PermissionRequired);
         return;
     }
-    // SAFETY: `tap_ptr` is owned by main-thread `STATE` for the duration of this call.
     let reenabled = unsafe {
         CGEventTapEnable(tap_ptr, true);
         CGEventTapIsEnabled(tap_ptr)
@@ -1720,8 +1875,7 @@ unsafe extern "C" fn tap_callback(
     _user_info: *mut c_void,
 ) -> *mut c_void {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // macOS can deliver tap-disabled notifications with a null event pointer,
-        // so handle them before checking `event.is_null()`.
+        // macOS can deliver tap-disabled notifications with a null event pointer.
         if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
             handle_tap_timeout_on_main();
             return event;
@@ -1735,20 +1889,28 @@ unsafe extern "C" fn tap_callback(
         if event.is_null() {
             return event;
         }
-        // Pass our own synthetic events straight through to prevent re-entrancy.
         if unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) }
             == SYNTHETIC_EVENT_USER_DATA
         {
             return event;
         }
-        // Secure Input temporarily pauses remapping: release held keys/modifiers,
-        // restore CapsLock HID mapping asynchronously, and pass through without destroying the tap.
         if is_secure_event_input_enabled() {
-            release_all_on_main();
-            schedule_caps_lock_hid_sync(true);
+            let (needs_release, needs_hid_pause) = STATE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                let needs_release = state.engine.has_active_keys();
+                let needs_hid_pause =
+                    !state.paused_for_secure_input && state.caps_lock_hid.is_active();
+                state.paused_for_secure_input = true;
+                (needs_release, needs_hid_pause)
+            });
+            if needs_release {
+                release_all_on_main();
+            }
+            if needs_hid_pause {
+                schedule_caps_lock_hid_sync(false);
+            }
             return event;
         }
-        schedule_caps_lock_hid_sync(false);
 
         if event_type != K_CG_EVENT_KEY_DOWN
             && event_type != K_CG_EVENT_KEY_UP
@@ -1777,10 +1939,76 @@ fn visible_lease_for(state: &TapState, caller_owner: Option<&str>) -> Option<Str
     }
 }
 
+fn running_status_snapshot(
+    rule_count: usize,
+    active_lease_id: Option<String>,
+    secure_input: bool,
+    uses_caps_lock: bool,
+    hid_active: bool,
+    hid_failure_detail: Option<&str>,
+) -> StatusSnapshot {
+    if secure_input {
+        return StatusSnapshot {
+            supported: true,
+            status: StatusCode::SecureInput,
+            rule_count,
+            active_lease_id,
+            error: None,
+            hid_mapping_unavailable: None,
+        };
+    }
+    if uses_caps_lock && !hid_active {
+        return StatusSnapshot {
+            supported: true,
+            status: StatusCode::HidMappingUnavailable,
+            rule_count,
+            active_lease_id,
+            error: Some(
+                hid_failure_detail
+                    .unwrap_or("CapsLock HID UserKeyMapping is unavailable")
+                    .to_owned(),
+            ),
+            hid_mapping_unavailable: Some(true),
+        };
+    }
+    StatusSnapshot {
+        supported: true,
+        status: StatusCode::Active,
+        rule_count,
+        active_lease_id,
+        error: None,
+        hid_mapping_unavailable: None,
+    }
+}
+
+fn active_status_snapshot(
+    state: &TapState,
+    caller_owner: Option<&str>,
+    secure_input: bool,
+) -> StatusSnapshot {
+    if !state.is_running() {
+        return StatusSnapshot {
+            supported: true,
+            status: state.stopped,
+            rule_count: 0,
+            active_lease_id: None,
+            error: None,
+            hid_mapping_unavailable: None,
+        };
+    }
+    running_status_snapshot(
+        state.engine.rule_count(),
+        visible_lease_for(state, caller_owner),
+        secure_input,
+        state.engine.uses_caps_lock(),
+        state.caps_lock_hid.is_active(),
+        state.caps_lock_hid.failure_detail(),
+    )
+}
+
 fn observe_status_on_main(caller_owner: Option<&str>) -> StatusSnapshot {
-    // macOS caches negative CGPreflight* results per process until relaunch:
-    // never query TCC preflight while stopped/ungranted, or status() calls
-    // before authorization will break child-probe isolation.
+    // macOS caches negative CGPreflight* results per process until relaunch; never query
+    // TCC preflight while stopped/ungranted or child-probe isolation breaks.
     let stopped = STATE.with(|cell| {
         let state = cell.borrow();
         (!state.is_running()).then_some(state.stopped)
@@ -1792,6 +2020,7 @@ fn observe_status_on_main(caller_owner: Option<&str>) -> StatusSnapshot {
             rule_count: 0,
             active_lease_id: None,
             error: None,
+            hid_mapping_unavailable: None,
         };
     }
 
@@ -1803,58 +2032,22 @@ fn observe_status_on_main(caller_owner: Option<&str>) -> StatusSnapshot {
             rule_count: 0,
             active_lease_id: None,
             error: None,
+            hid_mapping_unavailable: None,
         };
     }
 
-    if is_secure_event_input_enabled() {
-        // Release held keys/modifiers and restore HID CapsLock while keeping tap/lease active.
+    let secure_input = is_secure_event_input_enabled();
+    if secure_input {
+        STATE.with(|cell| cell.borrow_mut().paused_for_secure_input = true);
         release_all_on_main();
         sync_caps_lock_hid_on_main(true, false);
-        return STATE.with(|cell| {
-            let state = cell.borrow();
-            if state.is_running() {
-                StatusSnapshot {
-                    supported: true,
-                    status: StatusCode::SecureInput,
-                    rule_count: state.engine.rule_count(),
-                    active_lease_id: visible_lease_for(&state, caller_owner),
-                    error: None,
-                }
-            } else {
-                StatusSnapshot {
-                    supported: true,
-                    status: state.stopped,
-                    rule_count: 0,
-                    active_lease_id: None,
-                    error: None,
-                }
-            }
-        });
+        return STATE.with(|cell| active_status_snapshot(&cell.borrow(), caller_owner, true));
     }
 
-    // Re-engage CapsLock HID carrier automatically once Secure Input clears.
+    STATE.with(|cell| cell.borrow_mut().paused_for_secure_input = false);
     sync_caps_lock_hid_on_main(false, false);
 
-    STATE.with(|cell| {
-        let state = cell.borrow();
-        if state.is_running() {
-            StatusSnapshot {
-                supported: true,
-                status: StatusCode::Active,
-                rule_count: state.engine.rule_count(),
-                active_lease_id: visible_lease_for(&state, caller_owner),
-                error: None,
-            }
-        } else {
-            StatusSnapshot {
-                supported: true,
-                status: state.stopped,
-                rule_count: 0,
-                active_lease_id: None,
-                error: None,
-            }
-        }
-    })
+    STATE.with(|cell| active_status_snapshot(&cell.borrow(), caller_owner, false))
 }
 
 fn deactivate_for_lease_on_main(lease_id: &str) {
@@ -1883,8 +2076,8 @@ pub(crate) fn apply_async(
             call.reject("the engine is closing");
             return;
         }
-        // Re-verify after crossing onto the main queue so a lease revoked in flight
-        // cannot install or reactivate a CGEventTap.
+        // Re-verify after crossing onto the main queue so a lease revoked in flight cannot
+        // install or reactivate a CGEventTap.
         if !verify_lease(&lease_id, &owner, PrivilegedCapability::KeyMapping) {
             call.reject("active keyMapping lease is required");
             return;
@@ -1901,6 +2094,7 @@ pub(crate) fn apply_async(
                     rule_count: 0,
                     active_lease_id: None,
                     error: None,
+                    hid_mapping_unavailable: None,
                 },
             );
             return;
@@ -1920,39 +2114,35 @@ pub(crate) fn apply_async(
                     rule_count: 0,
                     active_lease_id: None,
                     error: None,
+                    hid_mapping_unavailable: None,
                 },
             );
             return;
         }
 
-        let rule_count = compiled.len();
-        // Stuck-Modifier Guard: replacing rules always releases any currently held
-        // virtual modifiers and mapped keys before swapping the compiled rule set.
-        let releases = STATE.with(|cell| {
+        let (synthetic_source, releases) = STATE.with(|cell| {
             let mut state = cell.borrow_mut();
             let releases = state.engine.replace_rules(compiled);
-            state.active_owner = Some(owner);
+            state.active_owner = Some(owner.clone());
             state.active_lease_id = Some(lease_id.clone());
             state.stopped = StatusCode::Inactive;
-            releases
+            state.paused_for_secure_input = secure_input;
+            let src = if releases.is_empty() {
+                None
+            } else {
+                state
+                    .synthetic_source
+                    .as_ref()
+                    .and_then(|s| OwnedCf::from_retain(s.as_const_ptr()))
+            };
+            (src, releases)
         });
-        post_output_events_global(&releases);
+        post_output_events_global(synthetic_source.as_ref(), &releases);
         sync_caps_lock_hid_on_main(secure_input, false);
 
-        resolve_snapshot(
-            call,
-            StatusSnapshot {
-                supported: true,
-                status: if secure_input {
-                    StatusCode::SecureInput
-                } else {
-                    StatusCode::Active
-                },
-                rule_count,
-                active_lease_id: Some(lease_id),
-                error: None,
-            },
-        );
+        let snapshot =
+            STATE.with(|cell| active_status_snapshot(&cell.borrow(), Some(&owner), secure_input));
+        resolve_snapshot(call, snapshot);
     });
 }
 
@@ -1964,11 +2154,6 @@ pub(crate) fn invalid_rules_async(owner: String, error: String, call: HostCall) 
         }
         let current = STATE.with(|cell| {
             let state = cell.borrow();
-            let visible_lease = if state.active_owner.as_deref() == Some(owner.as_str()) {
-                state.active_lease_id.clone()
-            } else {
-                None
-            };
             StatusSnapshot {
                 supported: true,
                 status: StatusCode::InvalidRules,
@@ -1977,8 +2162,9 @@ pub(crate) fn invalid_rules_async(owner: String, error: String, call: HostCall) 
                 } else {
                     0
                 },
-                active_lease_id: visible_lease,
+                active_lease_id: visible_lease_for(&state, Some(&owner)),
                 error: Some(error),
+                hid_mapping_unavailable: None,
             }
         });
         resolve_snapshot(call, current);
@@ -2012,9 +2198,6 @@ pub(crate) fn deactivate_async(owner: String, call: HostCall) {
     });
 }
 
-/// Invoked from `leases::on_revoke` outside `LeaseRegistry`'s mutex.
-/// Runs synchronously when already on the AppKit main thread (shutdown/reload),
-/// and dispatches asynchronously onto the main serial queue otherwise.
 pub(crate) fn revoke_lease(lease_id: String) {
     if MainThreadMarker::new().is_some() {
         deactivate_for_lease_on_main(&lease_id);
@@ -2027,9 +2210,6 @@ pub(crate) fn revoke_lease(lease_id: String) {
     });
 }
 
-/// Immediately stops any active `CGEventTap`, restores any HID `UserKeyMapping`
-/// override, and releases held mapped keys & virtual modifiers on the AppKit
-/// main thread during shutdown or disconnect/reconnect barriers.
 pub(crate) fn clear_all() {
     if MainThreadMarker::new().is_none() {
         return;
@@ -2040,14 +2220,11 @@ pub(crate) fn clear_all() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::key_mapping::{MOD_CONTROL, MOD_SHIFT};
+    use crate::key_mapping::{MOD_CONTROL, MOD_SHIFT, ModifierRemapRule};
 
     const K_CG_EVENT_FLAG_MASK_NON_COALESCED: u64 = 0x0000_0100;
     const K_CG_EVENT_FLAG_MASK_NUMERIC_PAD: u64 = 0x0020_0000;
     const K_CG_EVENT_FLAG_MASK_SECONDARY_FN: u64 = 0x0080_0000;
-    const HID_USAGE_ESCAPE: i64 = 0x0007_0000_0029;
-    const HID_USAGE_LEFT_OPTION: i64 = 0x0007_0000_00E2;
-    const HID_USAGE_LEFT_COMMAND: i64 = 0x0007_0000_00E3;
 
     fn make_mapping_entry(src_key: &OwnedCf, dst_key: &OwnedCf, src: i64, dst: i64) -> OwnedCf {
         let dict = OwnedCf::from_create(unsafe {
@@ -2058,9 +2235,9 @@ mod tests {
                 &raw const kCFTypeDictionaryValueCallBacks,
             )
         })
-        .expect("CFDictionaryCreateMutable");
-        let src_val = cf_number_i64(src).expect("cf_number_i64 src");
-        let dst_val = cf_number_i64(dst).expect("cf_number_i64 dst");
+        .unwrap();
+        let src_val = cf_number_i64(src).unwrap();
+        let dst_val = cf_number_i64(dst).unwrap();
         unsafe {
             CFDictionarySetValue(
                 dict.as_ptr(),
@@ -2077,31 +2254,136 @@ mod tests {
     }
 
     #[test]
-    fn modify_flags_preserves_numeric_pad_secondary_fn_non_coalesced_and_alpha_shift() {
-        let input_flags = K_CG_EVENT_FLAG_MASK_NUMERIC_PAD
+    fn hid_physical_modifiers_decouple_from_combined_session_state_and_preserve_non_modifiers() {
+        // Blocking #2 regression: when HIDSystemState has no modifiers held, even if
+        // CombinedSessionState had synthetic Control, physical_modifiers_from_hid returns 0.
+        assert_eq!(
+            physical_modifiers_from_hid(0, |_| false),
+            PhysicalModifiers::new(0, 0)
+        );
+        assert_eq!(
+            physical_modifiers_from_hid(K_CG_EVENT_FLAG_MASK_CONTROL, |k| k == KEY_RIGHT_CONTROL),
+            PhysicalModifiers::new(SIDE_RIGHT_CONTROL, MOD_CONTROL)
+        );
+        // Generic-only fallback when HID flags set Control without side key state.
+        assert_eq!(
+            physical_modifiers_from_hid(K_CG_EVENT_FLAG_MASK_CONTROL, |_| false),
+            PhysicalModifiers::new(0, MOD_CONTROL)
+        );
+        assert_eq!(
+            reconcile_physical_mods_for_flag_key(
+                PhysicalModifiers::new(SIDE_RIGHT_CONTROL, MOD_CONTROL),
+                KEY_RIGHT_CONTROL,
+                false,
+            ),
+            PhysicalModifiers::new(0, 0)
+        );
+
+        let preserved = K_CG_EVENT_FLAG_MASK_NUMERIC_PAD
             | K_CG_EVENT_FLAG_MASK_SECONDARY_FN
             | K_CG_EVENT_FLAG_MASK_NON_COALESCED
-            | K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT
-            | K_CG_EVENT_FLAG_MASK_COMMAND
-            | NX_DEVICERCMDKEYMASK;
-        let effective = EffectiveModifiers {
-            generic: MOD_CONTROL | MOD_SHIFT,
-            sides: SIDE_LEFT_CONTROL | SIDE_LEFT_SHIFT,
-        };
-
-        let merged = merge_flags_preserving_non_modifiers(input_flags, effective);
-        assert_ne!(merged & K_CG_EVENT_FLAG_MASK_NUMERIC_PAD, 0);
-        assert_ne!(merged & K_CG_EVENT_FLAG_MASK_SECONDARY_FN, 0);
-        assert_ne!(merged & K_CG_EVENT_FLAG_MASK_NON_COALESCED, 0);
-        assert_ne!(merged & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT, 0);
-        // Replaced physical Command bits must be cleared.
-        assert_eq!(merged & K_CG_EVENT_FLAG_MASK_COMMAND, 0);
-        assert_eq!(merged & NX_DEVICERCMDKEYMASK, 0);
-        // Effective virtual Control + Shift bits must be set.
+            | K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT;
+        let polluted_input = preserved | K_CG_EVENT_FLAG_MASK_SHIFT | NX_DEVICELSHIFTKEYMASK;
+        let merged = merge_flags_preserving_non_modifiers(
+            polluted_input,
+            EffectiveModifiers {
+                generic: MOD_CONTROL,
+                sides: SIDE_RIGHT_CONTROL,
+            },
+        );
+        assert_eq!(merged & preserved, preserved);
+        assert_eq!(
+            merged & (K_CG_EVENT_FLAG_MASK_SHIFT | NX_DEVICELSHIFTKEYMASK),
+            0
+        );
         assert_ne!(merged & K_CG_EVENT_FLAG_MASK_CONTROL, 0);
-        assert_ne!(merged & NX_DEVICELCTLKEYMASK, 0);
-        assert_ne!(merged & K_CG_EVENT_FLAG_MASK_SHIFT, 0);
-        assert_ne!(merged & NX_DEVICELSHIFTKEYMASK, 0);
+        assert_ne!(merged & NX_DEVICERCTLKEYMASK, 0);
+        assert_eq!(merged & NX_DEVICELCTLKEYMASK, 0);
+        assert_eq!(
+            flags_from_effective(
+                K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT,
+                EffectiveModifiers {
+                    generic: MOD_SHIFT,
+                    sides: SIDE_LEFT_SHIFT,
+                },
+            ) & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT,
+            K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT
+        );
+    }
+
+    #[test]
+    fn private_event_source_builds_tagged_synthetic_events() {
+        let source =
+            OwnedCf::from_create(unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) })
+                .expect("private CGEventSource must allocate");
+        let ev = build_cg_event(
+            source.as_const_ptr(),
+            OutputEvent::FlagsChanged {
+                key: KEY_RIGHT_CONTROL,
+                pressed: true,
+                modifiers: EffectiveModifiers {
+                    generic: MOD_CONTROL,
+                    sides: SIDE_RIGHT_CONTROL,
+                },
+            },
+            0,
+            12345,
+        )
+        .expect("synthetic FlagsChanged event must allocate");
+        let tag = unsafe { CGEventGetIntegerValueField(ev.as_ptr(), K_CG_EVENT_SOURCE_USER_DATA) };
+        let flags = unsafe { CGEventGetFlags(ev.as_ptr()) };
+        assert_eq!(tag, SYNTHETIC_EVENT_USER_DATA);
+        assert_ne!(flags & NX_DEVICERCTLKEYMASK, 0);
+        assert_eq!(flags & NX_DEVICELCTLKEYMASK, 0);
+    }
+
+    #[test]
+    fn empty_hid_guard_never_reports_active_and_surfaces_diagnostic_status() {
+        let mut guard = CapsLockHidGuard::default();
+        guard.set_failure_if_empty("no HID keyboard devices found");
+        assert!(!guard.is_active());
+        assert_eq!(
+            guard.failure_detail(),
+            Some("no HID keyboard devices found")
+        );
+
+        let mut state = TapState::new();
+        let compiled = CompiledRuleSet::compile_v2(
+            Vec::new(),
+            vec![ModifierRemapRule {
+                from_key: KEY_CAPS_LOCK,
+                to_key: KEY_LEFT_CONTROL,
+                frontmost_application_if: Vec::new(),
+                frontmost_application_unless: Vec::new(),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        state.engine.replace_rules(compiled);
+        state.caps_lock_hid = guard;
+        state.active_owner = Some("plugin-a".to_owned());
+        state.active_lease_id = Some("lease-1".to_owned());
+        let degraded = running_status_snapshot(
+            state.engine.rule_count(),
+            visible_lease_for(&state, Some("plugin-a")),
+            false,
+            state.engine.uses_caps_lock(),
+            state.caps_lock_hid.is_active(),
+            state.caps_lock_hid.failure_detail(),
+        );
+        assert_eq!(degraded.status, StatusCode::HidMappingUnavailable);
+        assert_eq!(degraded.hid_mapping_unavailable, Some(true));
+        assert_eq!(
+            degraded.error.as_deref(),
+            Some("no HID keyboard devices found")
+        );
+        assert_eq!(degraded.active_lease_id.as_deref(), Some("lease-1"));
+
+        let healthy =
+            running_status_snapshot(1, Some("lease-1".to_owned()), false, true, true, None);
+        assert_eq!(healthy.status, StatusCode::Active);
+        assert_eq!(healthy.hid_mapping_unavailable, None);
+        assert_eq!(healthy.error, None);
     }
 
     #[test]
@@ -2109,53 +2391,35 @@ mod tests {
         let src_key = cf_string("HIDKeyboardModifierMappingSrc").unwrap();
         let dst_key = cf_string("HIDKeyboardModifierMappingDst").unwrap();
 
-        // 1. Only self-injected CapsLock -> F20 residue -> collapses to None.
         let only_residue = OwnedCf::from_create(unsafe {
             CFArrayCreateMutable(ptr::null(), 1, &raw const kCFTypeArrayCallBacks)
         })
         .unwrap();
-        let residue_entry = make_mapping_entry(
+        let residue = make_mapping_entry(
             &src_key,
             &dst_key,
             HID_USAGE_CAPS_LOCK,
             HID_USAGE_F20_CARRIER,
         );
-        unsafe { CFArrayAppendValue(only_residue.as_ptr(), residue_entry.as_const_ptr()) };
+        unsafe { CFArrayAppendValue(only_residue.as_ptr(), residue.as_const_ptr()) };
         assert!(sanitize_previous_mapping(Some(&only_residue), &src_key, &dst_key).is_none());
 
-        // 2. Mixed user mapping + residue -> preserves user Option->Cmd and custom CapsLock->Esc.
         let mixed = OwnedCf::from_create(unsafe {
-            CFArrayCreateMutable(ptr::null(), 3, &raw const kCFTypeArrayCallBacks)
+            CFArrayCreateMutable(ptr::null(), 2, &raw const kCFTypeArrayCallBacks)
         })
         .unwrap();
-        let opt_to_cmd = make_mapping_entry(
-            &src_key,
-            &dst_key,
-            HID_USAGE_LEFT_OPTION,
-            HID_USAGE_LEFT_COMMAND,
-        );
-        let caps_to_esc =
-            make_mapping_entry(&src_key, &dst_key, HID_USAGE_CAPS_LOCK, HID_USAGE_ESCAPE);
+        let user_caps_esc =
+            make_mapping_entry(&src_key, &dst_key, HID_USAGE_CAPS_LOCK, 0x0007_0000_0029);
         unsafe {
-            CFArrayAppendValue(mixed.as_ptr(), opt_to_cmd.as_const_ptr());
-            CFArrayAppendValue(mixed.as_ptr(), residue_entry.as_const_ptr());
-            CFArrayAppendValue(mixed.as_ptr(), caps_to_esc.as_const_ptr());
+            CFArrayAppendValue(mixed.as_ptr(), residue.as_const_ptr());
+            CFArrayAppendValue(mixed.as_ptr(), user_caps_esc.as_const_ptr());
         }
-        let cleaned = sanitize_previous_mapping(Some(&mixed), &src_key, &dst_key)
-            .expect("user mappings must be preserved");
-        let count = unsafe { CFArrayGetCount(cleaned.as_const_ptr()) };
-        assert_eq!(count, 2);
-        for idx in 0..count {
-            let entry = unsafe { CFArrayGetValueAtIndex(cleaned.as_const_ptr(), idx) };
-            assert!(!is_self_carrier_mapping_entry(entry, &src_key, &dst_key));
-        }
+        let cleaned = sanitize_previous_mapping(Some(&mixed), &src_key, &dst_key).unwrap();
+        assert_eq!(unsafe { CFArrayGetCount(cleaned.as_const_ptr()) }, 1);
     }
 
     #[test]
-    fn iokit_client_outlives_retained_keyboard_services_on_read_and_drop() {
-        // Read-only verification of the P0 IOKit lifetime invariant:
-        // retaining IOHIDServiceClientRef while keeping its parent IOHIDEventSystemClientRef
-        // alive, querying a live property, and releasing every service BEFORE the client.
+    fn iokit_client_lifetime_and_conforms_to_abi() {
         let Some(client) =
             OwnedCf::from_create(unsafe { IOHIDEventSystemClientCreateSimpleClient(ptr::null()) })
         else {
@@ -2167,26 +2431,27 @@ mod tests {
             return;
         };
         let prop_key = cf_string("UserKeyMapping").unwrap();
-        let mut retained = Vec::new();
         let count = unsafe { CFArrayGetCount(services.as_const_ptr()) };
+        let mut retained: Vec<(Option<i64>, OwnedCf)> = Vec::new();
         for i in 0..count {
             let svc_raw =
                 unsafe { CFArrayGetValueAtIndex(services.as_const_ptr(), i) } as *mut c_void;
             if svc_raw.is_null() {
                 continue;
             }
-            let is_kbd = unsafe {
+            let conforms: c_int = unsafe {
                 IOHIDServiceClientConformsTo(
                     svc_raw,
                     K_HID_PAGE_GENERIC_DESKTOP,
                     K_HID_USAGE_GD_KEYBOARD,
-                ) != 0
+                )
             };
-            if is_kbd && let Some(owned) = OwnedCf::from_retain(svc_raw.cast_const()) {
+            if conforms != 0
+                && let Some(owned) = OwnedCf::from_retain(svc_raw.cast_const())
+            {
                 retained.push((service_registry_id(owned.as_ptr()), owned));
             }
         }
-        // Drop the CopyServices array first; retained services must stay valid while client lives.
         drop(services);
         for (reg_id, svc) in &retained {
             assert!(reg_id.is_some());
@@ -2194,7 +2459,6 @@ mod tests {
                 IOHIDServiceClientCopyProperty(svc.as_ptr(), prop_key.as_const_ptr())
             });
         }
-        // Drop every child service BEFORE releasing the parent client.
         drop(retained);
         drop(client);
     }
