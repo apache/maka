@@ -17,6 +17,7 @@
  * under the License.
  */
 
+mod chat_prefix_media;
 mod provider_compatible;
 
 async fn http_request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {

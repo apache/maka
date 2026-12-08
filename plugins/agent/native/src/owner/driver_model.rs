@@ -60,6 +60,8 @@ mod replay_cache;
 pub(super) use replay_admission::{ReplayTarget, append_observed, current_context};
 pub(super) use replay_cache::PromptHandoffs;
 mod summary_repair;
+#[cfg(test)]
+mod tests;
 mod tool_projection;
 mod wire_prefix;
 pub(super) use compacted::CoveredPrefix;
