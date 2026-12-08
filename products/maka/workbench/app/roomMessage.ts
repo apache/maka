@@ -394,8 +394,41 @@ export function formatRoomPreviewText(text: string): string {
     .trim();
 }
 
+export type RoomInlineSegment =
+  | { kind: 'text'; text: string }
+  | { kind: 'mention'; label: string; target: string };
+
+const INLINE_TOKEN_RE =
+  /\[([@#](?:\\[^\r\n]|[^\]\\\r\n])+)\]\((maka:\/\/(?:session|role)\/[A-Za-z0-9_-]+|maka:\/\/root\/[a-f0-9]{64}\/session\/[A-Za-z0-9_-]+)\)/g;
+
+/**
+ * A one-line human message whose only Markdown is inline `@` / `#` tokens, split into
+ * text and tokens so its bubble keeps its natural width; `null` when it needs the
+ * Markdown renderer, which takes the bubble's full width.
+ */
+export function roomInlineSegments(text: string): RoomInlineSegment[] | null {
+  if (/[\r\n]/.test(text)) return null;
+  const segments: RoomInlineSegment[] = [];
+  const plain = (value: string) => {
+    if (roomTextNeedsMarkdown(value)) return false;
+    if (value) segments.push({ kind: 'text', text: value });
+    return true;
+  };
+  let at = 0;
+  for (const match of text.matchAll(INLINE_TOKEN_RE)) {
+    if (!plain(text.slice(at, match.index))) return null;
+    segments.push({
+      kind: 'mention',
+      label: match[1]!.replace(/\\([\[\]\\])/g, '$1'),
+      target: match[2]!,
+    });
+    at = match.index + match[0].length;
+  }
+  return plain(text.slice(at)) ? segments : null;
+}
+
 /** Match SkillMessage's plain-vs-markdown heuristic so plain human prose keeps its natural bubble width. */
-export function roomTextNeedsMarkdown(text: string): boolean {
+function roomTextNeedsMarkdown(text: string): boolean {
   if (!text) return false;
   if (/[\r\n]|!\[/.test(text)) return true;
   return /[#*_~`\[\]<>!\\&@$]|^(?: {4}|\t)|^\s*(?:[-+=]|\d+[.)])|https?:|www\./i.test(text);

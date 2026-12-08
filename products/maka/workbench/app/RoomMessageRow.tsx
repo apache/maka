@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, platform, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, platform, signal, Text, View } from 'nsh';
 import { ContextMenu, Input, Menu, MenuItem } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
 import { HistoryAttachments } from './Attachments';
@@ -41,7 +41,7 @@ import {
   roomAuthorSession,
   roomAvatarColor,
   roomAvatarInitial,
-  roomTextNeedsMarkdown,
+  roomInlineSegments,
 } from './roomMessage';
 import { createJumpHighlightValue, runJumpHighlight, useLiveMessageStyle } from './roomMotion';
 import {
@@ -136,6 +136,7 @@ export function RoomMessageRow(props: {
 
   const isHuman = () => props.message().author.kind === 'human';
   const isDeleted = () => Boolean(props.message().deletedAt);
+  const inlineSegments = computed(() => roomInlineSegments(props.message().content.text));
   const authorId = () => roomAuthorSession(props.message());
 
   effect(() => {
@@ -225,7 +226,7 @@ export function RoomMessageRow(props: {
               onSelectionChange={(event) => selection.set(event.text, 'body')}
             >
               <If
-                when={isHuman() && !roomTextNeedsMarkdown(props.message().content.text)}
+                when={isHuman() && inlineSegments() !== null}
                 else={
                   <MarkdownBody
                     selectable={false}
@@ -246,7 +247,27 @@ export function RoomMessageRow(props: {
                 }
               >
                 <Text style={{ ...readingTextStyle(), color: C.text }}>
-                  {props.message().content.text}
+                  <Each
+                    of={(inlineSegments() ?? []).map((segment, index) => ({ segment, index }))}
+                    key={({ segment, index }) =>
+                      `${index}:${segment.kind === 'text' ? segment.text : segment.target + segment.label}`
+                    }
+                  >
+                    {(item) => {
+                      const segment = item().segment;
+                      return segment.kind === 'text' ? (
+                        <Text>{segment.text}</Text>
+                      ) : (
+                        <Text
+                          role="link"
+                          style={{ color: C.accentText }}
+                          onPress={() => void props.onOpenLink(segment.target, () => false)}
+                        >
+                          {segment.label}
+                        </Text>
+                      );
+                    }}
+                  </Each>
                 </Text>
               </If>
             </View>
@@ -383,7 +404,7 @@ export function RoomMessageRow(props: {
   );
 
   const humanCardNeedsFixedWidth = () =>
-    !isDeleted() && (props.isEditing() || roomTextNeedsMarkdown(props.message().content.text));
+    !isDeleted() && (props.isEditing() || inlineSegments() === null);
 
   return (
     <View
