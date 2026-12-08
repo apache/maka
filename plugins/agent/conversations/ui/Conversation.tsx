@@ -4228,6 +4228,10 @@ export function Conversation(props: ConversationProps) {
   };
   const retryOriginal = async (id: string) => {
     if (workspaceUnavailable()) return;
+    if (pendingStop) {
+      const stopped = await pendingStop;
+      if (!alive || !stopped || workspaceUnavailable()) return;
+    }
     const freezing = freezeState();
     if (freezing.kind !== 'idle' && freezing.frozen.id === id) {
       await freezeSend(freezing.frozen);
@@ -4244,10 +4248,6 @@ export function Conversation(props: ConversationProps) {
     )
       return;
     try {
-      if (pendingStop) {
-        const stopped = await pendingStop;
-        if (!alive || !stopped) return;
-      }
       const snapshot = original.correlation;
       const baseSelected = sendSelection(snapshot.selection.delivery);
       const prevStageContext = (snapshot.selection as { stageContext?: unknown }).stageContext;
