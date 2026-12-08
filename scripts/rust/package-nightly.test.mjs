@@ -114,6 +114,10 @@ test('packageNightly packages self-contained Maka.app tar.gz on macOS', {
   assert.match(listing, /Maka\.app\/Contents\/MacOS\/maka$/m);
   assert.match(listing, /Maka\.app\/Contents\/MacOS\/maka-python-worker/);
   assert.match(listing, /Maka\.app\/Contents\/Helpers\/Maka Host\.app\//);
+  assert.match(
+    listing,
+    /Maka\.app\/Contents\/Helpers\/Maka Host\.app\/Contents\/Resources\/Maka\.icns/,
+  );
   assert.match(listing, /Maka\.app\/Contents\/Resources\/THIRD_PARTY_NOTICES\.txt/);
 });
 
