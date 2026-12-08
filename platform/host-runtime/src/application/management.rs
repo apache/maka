@@ -63,6 +63,8 @@ pub(super) struct ReadSnapshot {
     pub(super) source: DeploymentRef,
     pub(super) plan: maka_plugin_core::plan::Plan,
     presentations: BTreeMap<PackageRef, maka_plugin_core::package::PackagePresentation>,
+    versions: BTreeMap<PackageRef, String>,
+    removable_roots: std::collections::BTreeSet<String>,
 }
 impl ReadSnapshot {
     pub(super) fn presentation(
@@ -70,6 +72,12 @@ impl ReadSnapshot {
         package: &PackageRef,
     ) -> maka_plugin_core::package::PackagePresentation {
         self.presentations.get(package).cloned().unwrap_or_default()
+    }
+    pub(super) fn version(&self, package: &PackageRef) -> Option<String> {
+        self.versions.get(package).cloned()
+    }
+    pub(super) fn is_removable(&self, path: &[String]) -> bool {
+        path.len() == 1 && self.removable_roots.contains(&path[0])
     }
 }
 
@@ -152,11 +160,29 @@ impl Manager {
             .iter()
             .map(|package| (package.application_ref(), package.manifest().presentation()))
             .collect();
-        let (_, _, plan, _) = loaded.into_parts();
+        let versions = loaded
+            .packages()
+            .iter()
+            .filter_map(|package| {
+                package
+                    .manifest()
+                    .version
+                    .clone()
+                    .map(|version| (package.application_ref(), version))
+            })
+            .collect();
+        let (loaded_source, _, plan, _) = loaded.into_parts();
+        let removable_roots = if loaded_source.input.base.is_some() {
+            loaded_source.input.instances.keys().cloned().collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
         let entry = Arc::new(ReadSnapshot {
             source: source.clone(),
             plan,
             presentations,
+            versions,
+            removable_roots,
         });
         self.read_cache.store(Arc::clone(&entry));
         Ok(entry)
@@ -188,6 +214,7 @@ impl Manager {
                 instance: instance.identity.clone(),
                 path: instance.path.clone(),
                 package: instance.package.clone(),
+                version: snapshot.version(&instance.package),
                 presentation: snapshot.presentation(&instance.package),
                 use_package: instance.use_package.clone(),
                 structural: instance.entry.is_none(),
@@ -196,6 +223,7 @@ impl Manager {
                     .parent
                     .as_ref()
                     .is_some_and(|parent| plan.instances()[parent].disabled),
+                removable: snapshot.is_removable(&instance.path),
                 desktop_capabilities: instance
                     .ui_entry()
                     .map(|entry| entry.desktop_capabilities.clone())
