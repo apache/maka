@@ -64,6 +64,14 @@ pub(super) struct ReadSnapshot {
     pub(super) plan: maka_plugin_core::plan::Plan,
     presentations: BTreeMap<PackageRef, maka_plugin_core::package::PackagePresentation>,
 }
+impl ReadSnapshot {
+    pub(super) fn presentation(
+        &self,
+        package: &PackageRef,
+    ) -> maka_plugin_core::package::PackagePresentation {
+        self.presentations.get(package).cloned().unwrap_or_default()
+    }
+}
 
 #[derive(Clone)]
 struct Manager {
@@ -89,23 +97,30 @@ impl Manager {
             return Err("foreign managed deployment source".into());
         }
         // Committed revisions are immutable while retained, but superseded
-        // revisions can be deleted from SQLite; verify retention before reuse.
-        if self
-            .store
-            .read_application_metadata_at(source)
-            .await
-            .map_err(|e| e.to_string())?
-            .is_none()
-        {
+        // revisions can be deleted from SQLite; verify retention on cache hits
+        // without holding the lock across SQLite I/O.
+        let cached = {
+            let cache = self.read_cache.lock().await;
+            cache
+                .as_ref()
+                .filter(|entry| &entry.source == source)
+                .cloned()
+        };
+        if let Some(entry) = cached {
+            if self
+                .store
+                .read_application_metadata_at(source)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Ok(entry);
+            }
             let mut cache = self.read_cache.lock().await;
-            if cache.as_ref().is_some_and(|entry| &entry.source == source) {
+            if cache.as_ref().is_some_and(|slot| &slot.source == source) {
                 *cache = None;
             }
             return Err("managed source not found".into());
-        }
-        let mut cache = self.read_cache.lock().await;
-        if let Some(entry) = cache.as_ref().filter(|entry| &entry.source == source) {
-            return Ok(Arc::clone(entry));
         }
         let loaded = self
             .store
@@ -124,6 +139,7 @@ impl Manager {
             plan,
             presentations,
         });
+        let mut cache = self.read_cache.lock().await;
         *cache = Some(Arc::clone(&entry));
         Ok(entry)
     }
@@ -154,11 +170,7 @@ impl Manager {
                 instance: instance.identity.clone(),
                 path: instance.path.clone(),
                 package: instance.package.clone(),
-                presentation: snapshot
-                    .presentations
-                    .get(&instance.package)
-                    .cloned()
-                    .unwrap_or_default(),
+                presentation: snapshot.presentation(&instance.package),
                 use_package: instance.use_package.clone(),
                 structural: instance.entry.is_none(),
                 disabled: instance.disabled,
@@ -837,7 +849,7 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn read_snapshot_reuses_cached_revision_and_evicts_released_revision() {
+    async fn released_revision_is_rejected_after_prior_reads() {
         let temp = tempfile::tempdir().unwrap();
         let root_path = temp.path().join("root");
         let ownership = temp.path().join("ownership");
@@ -889,17 +901,26 @@ mod tests {
             .commit_application(deployment, 0, input, Vec::new(), vec![package.clone()])
             .await
             .unwrap();
-        let target = ManagementTarget::from_source(store.clone(), rev1.clone())
+        let manager = ManagementTarget::from_source(store.clone(), rev1.clone())
+            .await
+            .unwrap()
+            .0;
+
+        let page = manager.instances(json!({ "kind": "start" })).await.unwrap();
+        let instance_id = page["instances"][0]["instance"].clone();
+        assert!(!instance_id.is_null());
+        let ui = manager.read_ui(json!({ "source": rev1 })).await.unwrap();
+        assert_eq!(ui["source"], json!(rev1));
+        let settings = manager
+            .read_settings(json!({
+                "source": rev1,
+                "instance": instance_id,
+                "path": [],
+                "after": null,
+            }))
             .await
             .unwrap();
-        let manager = target.0;
-
-        let first = manager.read_snapshot(&rev1).await.unwrap();
-        let second = manager.read_snapshot(&rev1).await.unwrap();
-        assert!(
-            Arc::ptr_eq(&first, &second),
-            "repeated reads of the same committed revision should reuse the cached snapshot"
-        );
+        assert_eq!(settings["source"], json!(rev1));
 
         let input_v2 = serde_json::from_value(json!({
             "instances": {
@@ -927,21 +948,44 @@ mod tests {
             .await
             .unwrap();
 
-        let err = manager
-            .read_snapshot(&rev1)
-            .await
-            .err()
-            .expect("released revision must not be served from cache");
-        assert!(
-            err.to_string().contains("managed source not found"),
-            "unexpected error for released revision: {err}"
-        );
-        assert!(manager.read_cache.lock().await.is_none());
+        for (label, result) in [
+            (
+                "instances",
+                manager
+                    .instances(json!({
+                        "kind": "continue",
+                        "source": rev1,
+                        "after": instance_id,
+                    }))
+                    .await,
+            ),
+            ("readUi", manager.read_ui(json!({ "source": rev1 })).await),
+            (
+                "readSettings",
+                manager
+                    .read_settings(json!({
+                        "source": rev1,
+                        "instance": instance_id,
+                        "path": [],
+                        "after": null,
+                    }))
+                    .await,
+            ),
+        ] {
+            let err = result
+                .err()
+                .unwrap_or_else(|| panic!("{label} must reject released revision"));
+            assert!(
+                err.to_string().contains("managed source not found"),
+                "{label} returned unexpected error: {err}"
+            );
+        }
 
-        let rev2_first = manager.read_snapshot(&rev2).await.unwrap();
-        let rev2_second = manager.read_snapshot(&rev2).await.unwrap();
-        assert!(Arc::ptr_eq(&rev2_first, &rev2_second));
-        assert_eq!(rev2_first.source, rev2);
+        let rev2_page = manager.instances(json!({ "kind": "start" })).await.unwrap();
+        assert_eq!(rev2_page["source"], json!(rev2));
+        assert_eq!(rev2_page["instances"][0]["disabled"], json!(true));
+        let rev2_ui = manager.read_ui(json!({})).await.unwrap();
+        assert_eq!(rev2_ui["source"], json!(rev2));
 
         store.drain().await;
     }

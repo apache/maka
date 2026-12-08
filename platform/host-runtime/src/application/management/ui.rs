@@ -23,13 +23,12 @@ use maka_plugin_core::deployment::management::{UiCatalog, UiInstance, UiRead, Ui
 impl Manager {
     pub(super) async fn read_ui(&self, input: Value) -> Result<Value> {
         let request: UiRead = serde_json::from_value(input).map_err(|error| error.to_string())?;
-        let loaded = self.source_at(request.source).await?;
-        let plan = loaded.plan();
-        let packages: std::collections::BTreeMap<_, _> = loaded
-            .packages()
-            .iter()
-            .map(|package| (package.application_ref(), package))
-            .collect();
+        let source = match request.source {
+            Some(source) => source,
+            None => self.metadata().await?.source.reference,
+        };
+        let snapshot = self.read_snapshot(&source).await?;
+        let plan = &snapshot.plan;
         let instances = plan
             .instances()
             .values()
@@ -46,10 +45,7 @@ impl Manager {
                         .map_err(|error| error.to_string())?,
                     path: instance.path.clone(),
                     package: instance.package.clone(),
-                    presentation: packages
-                        .get(&instance.package)
-                        .map(|package| package.manifest().presentation())
-                        .unwrap_or_default(),
+                    presentation: snapshot.presentation(&instance.package),
                     configuration: instance.configuration.clone(),
                     module: entry.module.clone(),
                     contributions: entry.contributions.clone(),
@@ -63,7 +59,7 @@ impl Manager {
             })
             .collect::<Result<Vec<_>>>()?;
         serde_json::to_value(UiCatalog {
-            source: loaded.source().reference.clone(),
+            source: snapshot.source.clone(),
             ui: plan.ui().cloned(),
             instances,
         })
