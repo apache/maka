@@ -101,6 +101,10 @@ pub(crate) struct Session {
 }
 
 impl Target {
+    pub(crate) fn instance_namespace(&self) -> String {
+        format!("wsl:{}", self.distro.to_string_lossy().to_lowercase())
+    }
+
     pub(crate) fn from_env(distro: OsString) -> Result<Self, String> {
         let get = |key: &str| {
             std::env::var_os(key)

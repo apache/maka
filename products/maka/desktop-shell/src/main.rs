@@ -196,6 +196,8 @@ fn main() -> ExitCode {
         }
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            #[cfg(windows)]
+            nsh_platform_windows::debug_output(&format!("maka-desktop-shell: {error}"));
             eprintln!("maka-desktop-shell: {error}");
             ExitCode::FAILURE
         }
@@ -204,7 +206,8 @@ fn main() -> ExitCode {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn run() -> Result<(), String> {
-    wait_for_restarting_pid();
+    #[cfg(windows)]
+    wait_for_restarting_pid()?;
     #[cfg(windows)]
     if let Some(distro) = std::env::var_os("MAKA_DESKTOP_WSL_DISTRO") {
         return wsl_stdio::Target::from_env(distro)?.run();
@@ -229,34 +232,70 @@ fn run() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn wait_for_restarting_pid() {
-    use std::ffi::c_void;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const WAIT_MS: u32 = 15_000;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
+fn wait_for_restarting_pid() -> Result<(), String> {
     let Some(raw) = std::env::var_os(maka_updater::RESTART_WAIT_PID_ENV) else {
-        return;
+        return Ok(());
     };
-    if let Ok(pid) = raw.to_string_lossy().trim().parse::<u32>() {
-        // SAFETY: OpenProcess/WaitForSingleObject/CloseHandle operate on an OS
-        // handle checked for null before waiting and closed immediately after.
-        unsafe {
-            let handle = OpenProcess(SYNCHRONIZE, 0, pid);
-            if !handle.is_null() {
-                WaitForSingleObject(handle, WAIT_MS);
-                CloseHandle(handle);
-            }
+    let pid = raw
+        .to_str()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+        .ok_or_else(|| format!("invalid restart PID {raw:?}"))?;
+    wait_for_process(pid, 60_000)
+}
+
+#[cfg(windows)]
+fn wait_for_process(pid: u32, timeout: u32) -> Result<(), String> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    // SAFETY: synchronize-only, non-inheritable handle. Only process exit signals it.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                Ok(()) // The process has already gone.
+            } else {
+                Err(format!("cannot open restart PID {pid}: {error}"))
+            };
         }
+        let result = match WaitForSingleObject(handle, timeout) {
+            WAIT_OBJECT_0 => Ok(()),
+            WAIT_TIMEOUT => Err(format!(
+                "restart PID {pid} still running after {timeout} ms"
+            )),
+            _ => Err(format!(
+                "waiting for restart PID {pid}: {}",
+                std::io::Error::last_os_error()
+            )),
+        };
+        CloseHandle(handle);
+        result
     }
 }
 
-#[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
-fn wait_for_restarting_pid() {}
+#[cfg(all(test, windows))]
+#[test]
+fn restart_wait_distinguishes_running_and_exited_processes() {
+    let mut child = std::process::Command::new("cmd.exe")
+        .args(["/d", "/q"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let live = wait_for_process(pid, 0);
+    drop(child.stdin.take()); // EOF ends cmd without killing any process.
+    let exited = wait_for_process(pid, 5000);
+    if exited.is_err() {
+        let _ = child.kill();
+    }
+    child.wait().unwrap();
+    assert!(live.unwrap_err().contains("still running"));
+    assert!(exited.is_ok(), "{exited:?}");
+}
 
 /// Resolves `maka` beside `shell`.
 /// On macOS, a self-contained `Maka.app` places `maka` right beside

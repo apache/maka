@@ -171,6 +171,15 @@ fn run(
     let (shell, requests) = Shell::new(foreground);
     let (_active_host_tx, active_host_rx) = watch::channel((endpoint, epoch));
     let (updating_tx, updating_rx) = watch::channel(false);
+    // Use the canonical Windows path without lossy Unicode conversion or
+    // Rust-version-dependent OsStr encodings: the key spans binary updates.
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u8> = root
+        .as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let key = desktop_key("native", &path);
     let updater = crate::updater::Controller::new(
         root,
         active_host_rx,
@@ -191,7 +200,7 @@ fn run(
     let (quit_tx, quit_rx) = watch::channel(false);
     carry_out(requests, &runtime);
     let reload_task = runtime.spawn(serve_reloads(reloading, reload_config, quit_rx));
-    let result = run_app_with_config(attached, window_options(&shell), move |is_active| {
+    let result = run_app_with_config(attached, window_options(&shell, key), move |is_active| {
         active.send_replace(is_active);
     });
     crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
@@ -222,7 +231,10 @@ pub(crate) fn run_wsl(
     } = first;
     let (active, foreground) = watch::channel(false);
     let (shell, requests) = Shell::new(foreground);
-    let options = window_options(&shell);
+    let options = window_options(
+        &shell,
+        desktop_key(&target.instance_namespace(), root.as_bytes()),
+    );
     let Requests {
         exits,
         mut folders,
@@ -290,7 +302,20 @@ fn launcher_ctrl_transition(
     (held.swap(next, std::sync::atomic::Ordering::AcqRel) != next).then_some(next)
 }
 
-fn window_options(shell: &Shell) -> AppOptions {
+fn desktop_key(namespace: &str, root: &[u8]) -> Vec<u8> {
+    // Dev, nightly, and release can share the default root but must not activate each other's windows.
+    [
+        maka_updater::BuildInfo::current()
+            .channel
+            .as_str()
+            .as_bytes(),
+        namespace.as_bytes(),
+        root,
+    ]
+    .join(&0)
+}
+
+fn window_options(shell: &Shell, key: Vec<u8>) -> AppOptions {
     let held = shell.launcher_ctrl.clone();
     let events = shell.events.clone();
     let components = nsh_platform_windows::Components::default();
@@ -308,6 +333,8 @@ fn window_options(shell: &Shell) -> AppOptions {
         }),
         components,
         app_id: APP_ID.into(),
+        instance_key: Some(key),
+        single_instance: true,
         title: TITLE.into(),
         size: SIZE,
         min_size: Some((MIN_SIZE.0 as i32, MIN_SIZE.1 as i32)),
