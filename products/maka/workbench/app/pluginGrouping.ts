@@ -157,6 +157,10 @@ export function groupManagedInstances(instances: readonly ManagedInstance[]): Pl
   });
 }
 
+const COMMUNITY_BASE_RE = /^community(?:([2-9]|[1-9]\d+))?-(.+--.+)$/;
+
+// Place collision numbers on the community prefix rather than after the repo slug so
+// repositories legitimately ending in "-2" round-trip without ambiguity.
 export function allocateGroupBase(
   preferredBase: string,
   suffixes: readonly string[],
@@ -164,9 +168,12 @@ export function allocateGroupBase(
 ): string {
   const effective = suffixes.length > 0 ? suffixes : [''];
   let candidate = preferredBase;
-  let suffix = 2;
+  const communityMatch = COMMUNITY_BASE_RE.exec(preferredBase);
+  let suffix = communityMatch?.[1] ? Number(communityMatch[1]) + 1 : 2;
   while (effective.some((part) => taken.has(`${candidate}${part}`))) {
-    candidate = `${preferredBase}-${String(suffix++)}`;
+    candidate = communityMatch
+      ? `community${String(suffix++)}-${communityMatch[2]}`
+      : `${preferredBase}-${String(suffix++)}`;
   }
   return candidate;
 }

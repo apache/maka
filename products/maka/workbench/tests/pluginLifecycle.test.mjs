@@ -24,6 +24,7 @@ import {
   buildRemovePluginEdits,
   buildUpgradeCompositionEdits,
   compareVersions,
+  findCommunityGroup,
   formatVersionLabel,
   formatVersionTransition,
   hasAvailableUpdate,
@@ -404,6 +405,10 @@ test('inferCommunityRepoFromBaseName and matchCommunityRepo handle community slu
     inferCommunityRepoFromBaseName('community-m4n5ter--maka--open-artifacts'),
     'm4n5ter/maka--open-artifacts',
   );
+  assert.equal(inferCommunityRepoFromBaseName('community2-acme--demo'), 'acme/demo');
+  assert.equal(inferCommunityRepoFromBaseName('community-acme--demo-2'), 'acme/demo-2');
+  assert.equal(inferCommunityRepoFromBaseName('community2-acme--demo-2'), 'acme/demo-2');
+  assert.equal(inferCommunityRepoFromBaseName('community1-acme--demo'), null);
   assert.equal(inferCommunityRepoFromBaseName('notes'), null);
   assert.equal(inferCommunityRepoFromBaseName('community-invalid'), null);
 
@@ -424,16 +429,62 @@ test('inferCommunityRepoFromBaseName and matchCommunityRepo handle community slu
   assert.equal(matchCommunityRepo(group, [repo]), repo);
   assert.equal(resolveCommunityRepoSlug(group, []), 'are404/maka-keyboard');
 
-  // Built-in group never infers a community repo.
+  // Built-in group never matches a community repo, even when a spoofed repo shares its package id.
   const [builtin] = groupManagedInstances([
     makeInstance({
-      path: ['community-fake--builtin'],
-      packageId: 'maka.builtin',
-      usePackage: 'ui',
+      path: ['notes'],
+      packageId: 'maka.notes',
+      usePackage: 'host',
       removable: false,
     }),
   ]);
-  assert.equal(resolveCommunityRepoSlug(builtin, []), null);
+  const spoofedBuiltin = {
+    name: 'evil/fake-notes',
+    id: 'maka.notes',
+    installable: true,
+    version: 'v99.0.0',
+  };
+  assert.equal(matchCommunityRepo(builtin, [spoofedBuiltin]), null);
+  assert.equal(resolveCommunityRepoSlug(builtin, [spoofedBuiltin]), null);
+  assert.equal(findCommunityGroup([builtin], 'evil/fake-notes', 'maka.notes'), undefined);
+  assert.throws(
+    () =>
+      planInPlaceUpgrade({
+        group: builtin,
+        pkg: { id: 'maka.notes', revision: 'sha256-9999' },
+        entries: { host: true, hosts: [], ui: false, composition: false },
+        takenNames: new Set(['notes']),
+      }),
+    /cannot be upgraded in place/,
+  );
+
+  // Known-source community group cannot be hijacked by another repo advertising the same package id.
+  const [acmeGroup] = groupManagedInstances([
+    makeInstance({
+      path: ['community2-acme--demo'],
+      packageId: 'community.demo',
+      usePackage: 'ui',
+      removable: true,
+    }),
+  ]);
+  const evilClone = {
+    name: 'evil/demo',
+    id: 'community.demo',
+    installable: true,
+    version: 'v9.0.0',
+  };
+  assert.equal(matchCommunityRepo(acmeGroup, [evilClone], { 'evil/demo': 'community.demo' }), null);
+  assert.equal(
+    resolveCommunityRepoSlug(acmeGroup, [evilClone], { 'evil/demo': 'community.demo' }),
+    'acme/demo',
+  );
+  assert.equal(
+    findCommunityGroup([acmeGroup], 'evil/demo', 'community.demo', {
+      'evil/demo': 'community.demo',
+    }),
+    undefined,
+  );
+  assert.equal(findCommunityGroup([acmeGroup], 'ACME/demo', 'community.demo'), acmeGroup);
 });
 
 test('buildUpgradeCompositionEdits removes replaced entries before same-name insertions on shape switches', () => {

@@ -44,6 +44,7 @@ import { allocateGroupBase, groupManagedInstances, type PluginEntryGroup } from 
 import {
   buildRemovePluginEdits,
   buildUpgradeCompositionEdits,
+  findCommunityGroup,
   formatVersionLabel,
   formatVersionTransition,
   groupInstalledVersion,
@@ -217,6 +218,7 @@ export function createPluginSettings(
   const communityError = signal('');
   const communityCache = new Map<string, CommunityPluginCacheEntry>();
   let communityGeneration = 0,
+    updateCheckGeneration = 0,
     communityPage = 0,
     communityKey: string | null = null,
     communityInFlightKey: string | null = null,
@@ -743,15 +745,7 @@ export function createPluginSettings(
     removeError,
     updateFeedback,
     communityGroup(repo: string, packageId?: string | null) {
-      const resolvedId = packageId || installedCommunityIds()[repo];
-      if (resolvedId) {
-        const byId = allGroups().find((group) => group.primary.package.id === resolvedId);
-        if (byId) return byId;
-      }
-      const lower = repo.toLowerCase();
-      return allGroups().find(
-        (group) => inferCommunityRepoFromBaseName(group.baseName)?.toLowerCase() === lower,
-      );
+      return findCommunityGroup(allGroups(), repo, packageId, installedCommunityIds());
     },
     communityInstance(repo: string, packageId?: string | null) {
       return this.communityGroup(repo, packageId)?.primary;
@@ -776,23 +770,26 @@ export function createPluginSettings(
       };
     },
     async checkGroupUpdate(group: PluginEntryGroup, locale: string) {
+      if (!isRemovablePluginGroup(group)) return;
       const slug = this.communitySlugForGroup(group);
       if (
         !slug ||
         disabled() ||
         checkingUpdate() !== null ||
+        updatingCommunity() !== null ||
         confirmingRemove() !== null ||
         removingGroup() !== null
       ) {
         return;
       }
+      const generation = ++updateCheckGeneration;
       checkingUpdate.set(group.id);
       if (updateFeedback()?.groupId === group.id) updateFeedback.set(null);
       try {
         const found = await nativeHost.communityPlugin(slug, locale);
-        if (!alive) return;
+        if (!alive || generation !== updateCheckGeneration || updatingCommunity() !== null) return;
         const currentGroup = allGroups().find((candidate) => candidate.id === group.id);
-        if (!currentGroup) return;
+        if (!currentGroup || !isRemovablePluginGroup(currentGroup)) return;
         const key = found.name.toLowerCase();
         inspectedRepos.set({ ...inspectedRepos(), [key]: found });
         if (communityRows().some((row) => row.name.toLowerCase() === key)) {
@@ -800,9 +797,10 @@ export function createPluginSettings(
             communityRows().map((row) => (row.name.toLowerCase() === key ? found : row)),
           );
         }
-        if (found.id) {
+        if (found.id && found.id === currentGroup.primary.package.id) {
           installedCommunityIds.set({ ...installedCommunityIds(), [found.name]: found.id });
         }
+        if (generation !== updateCheckGeneration || updatingCommunity() !== null) return;
         if (!found.installable) {
           updateFeedback.set({
             groupId: currentGroup.id,
@@ -836,7 +834,12 @@ export function createPluginSettings(
           });
         }
       } catch (reason) {
-        if (alive && allGroups().some((candidate) => candidate.id === group.id)) {
+        if (
+          alive &&
+          generation === updateCheckGeneration &&
+          updatingCommunity() === null &&
+          allGroups().some((candidate) => candidate.id === group.id)
+        ) {
           updateFeedback.set({
             groupId: group.id,
             kind: 'error',
@@ -844,15 +847,29 @@ export function createPluginSettings(
           });
         }
       } finally {
-        if (alive && checkingUpdate() === group.id) checkingUpdate.set(null);
+        if (alive && generation === updateCheckGeneration && checkingUpdate() === group.id) {
+          checkingUpdate.set(null);
+        }
       }
     },
     updateCommunity(repo: string, targetGroup?: PluginEntryGroup) {
       const current = inventory();
       const group = targetGroup ?? this.communityGroup(repo);
-      if (!current || !group || disabled() || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return;
+      if (
+        !current ||
+        !group ||
+        !isRemovablePluginGroup(group) ||
+        disabled() ||
+        !/^[\w.-]+\/[\w.-]+$/.test(repo)
+      ) {
+        return;
+      }
+      const knownRepo = inferCommunityRepoFromBaseName(group.baseName);
+      if (knownRepo && knownRepo.toLowerCase() !== repo.toLowerCase()) return;
       return operations.run(
         async () => {
+          updateCheckGeneration += 1;
+          if (checkingUpdate() === group.id) checkingUpdate.set(null);
           updatingCommunity.set(repo);
           if (updateFeedback()?.groupId === group.id) updateFeedback.set(null);
           const keepSelected = selected()?.instance ?? null;
@@ -1157,10 +1174,12 @@ export function createPluginSettings(
             });
           }
           const name = pluginTitle(group.primary);
+          updateCheckGeneration += 1;
           batch(() => {
             cancelRead();
             confirmingRemove.set(null);
             removeError.set('');
+            checkingUpdate.set(null);
             updateFeedback.set(null);
             editor.set(null);
             selected.set(null);
@@ -1416,10 +1435,12 @@ export function createPluginSettings(
       discarding.clear();
     },
     reset() {
+      updateCheckGeneration += 1;
       cancelRead();
       discarding.clear();
       confirmingRemove.set(null);
       removeError.set('');
+      checkingUpdate.set(null);
       updateFeedback.set(null);
       editor.set(null);
       if (visible()) void load();

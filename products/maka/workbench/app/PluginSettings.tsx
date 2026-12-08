@@ -392,21 +392,17 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
         <SettingsRow label={tr('Package')} description={packageText()} />
       </SettingsSection>
       <If when={communitySlug()}>
-        <SettingsSection title={tr('Updates')}>
+        <SettingsSection>
           <SettingsRow
             label={updateInfo() ? tr('Update available') : tr('Updates')}
             description={
-              updating()
-                ? tr('Updating…')
-                : checking()
-                  ? tr('Checking…')
-                  : updateInfo()
-                    ? (updateInfo()!.transition ?? tr('Update available'))
-                    : feedback()
-                      ? feedback()!.text
-                      : installedVersion()
-                        ? formatVersionLabel(installedVersion())!
-                        : communitySlug()!
+              updating() || checking()
+                ? communitySlug()!
+                : updateInfo()
+                  ? (updateInfo()!.transition ?? communitySlug()!)
+                  : feedback()
+                    ? feedback()!.text
+                    : communitySlug()!
             }
             tone={feedback()?.kind === 'error' ? 'danger' : undefined}
             trailing={
@@ -587,9 +583,6 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
         <SettingsSection>
           <SettingsRow
             label={tr('Remove plugin')}
-            description={tr(
-              'This removes the plugin and all of its instances from this Host. Your other settings stay intact.',
-            )}
             trailing={
               <SettingsButton
                 label={tr('Remove')}

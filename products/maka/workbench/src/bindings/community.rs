@@ -19,6 +19,7 @@
 
 use nsh_core::prelude::*;
 use serde::Deserialize;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 #[derive(Clone, JsObject)]
@@ -56,6 +57,11 @@ struct ReleaseProbe {
     release_tag: Option<String>,
 }
 
+struct HttpClients {
+    follow: reqwest::Client,
+    no_redirect: reqwest::Client,
+}
+
 fn build_client(follow_redirects: bool) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -64,6 +70,19 @@ fn build_client(follow_redirects: bool) -> Result<reqwest::Client, String> {
         builder = builder.redirect(reqwest::redirect::Policy::none());
     }
     builder.build().map_err(|e| e.to_string())
+}
+
+fn shared_clients() -> Result<&'static HttpClients, String> {
+    static CLIENTS: OnceLock<Result<HttpClients, String>> = OnceLock::new();
+    match CLIENTS.get_or_init(|| {
+        Ok(HttpClients {
+            follow: build_client(true)?,
+            no_redirect: build_client(false)?,
+        })
+    }) {
+        Ok(clients) => Ok(clients),
+        Err(error) => Err(error.clone()),
+    }
 }
 
 fn valid_repo_slug(repo: &str) -> bool {
@@ -92,11 +111,7 @@ async fn fetch_repository(
 ) -> Result<Repository, String> {
     let bundle_url =
         format!("https://github.com/{full_name}/releases/latest/download/plugin.maka-plugin");
-    let (head_manifest, probe_result) = tokio::join!(
-        manifest_at(client, &full_name, "HEAD"),
-        inspect_release_bundle(no_redirect_client, &bundle_url),
-    );
-    let probe = match probe_result {
+    let probe = match inspect_release_bundle(no_redirect_client, &bundle_url).await {
         Ok(probe) => probe,
         Err(error) if strict_probe => return Err(error),
         Err(_) => ReleaseProbe::default(),
@@ -107,6 +122,11 @@ async fn fetch_repository(
         } else {
             None
         }
+    } else {
+        None
+    };
+    let head_manifest = if release_manifest.is_none() {
+        manifest_at(client, &full_name, "HEAD").await
     } else {
         None
     };
@@ -153,8 +173,7 @@ pub async fn search(text: String, page: u32, locale: String) -> Result<Page, Str
         })
         .collect();
     let query = format!("topic:maka-plugin archived:false fork:true {keywords}");
-    let client = build_client(true)?;
-    let no_redirect_client = build_client(false)?;
+    let clients = shared_clients()?;
     let mut url =
         url::Url::parse("https://api.github.com/search/repositories").expect("GitHub API URL");
     url.query_pairs_mut()
@@ -163,7 +182,12 @@ pub async fn search(text: String, page: u32, locale: String) -> Result<Page, Str
         .append_pair("per_page", &SIZE.to_string())
         .append_pair("sort", "stars")
         .append_pair("order", "desc");
-    let response = client.get(url).send().await.map_err(|e| e.to_string())?;
+    let response = clients
+        .follow
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
     if matches!(response.status().as_u16(), 403 | 429) {
         return Err("GitHub rate limit reached. Try again later.".into());
     }
@@ -181,13 +205,11 @@ pub async fn search(text: String, page: u32, locale: String) -> Result<Page, Str
         if !item.topics.iter().any(|t| t == "maka-plugin") {
             continue;
         }
-        let client = client.clone();
-        let no_redirect_client = no_redirect_client.clone();
         let locale = locale.clone();
         tasks.spawn(async move {
             let repo = fetch_repository(
-                &client,
-                &no_redirect_client,
+                &clients.follow,
+                &clients.no_redirect,
                 item.full_name,
                 item.description,
                 &locale,
@@ -209,14 +231,20 @@ pub async fn search(text: String, page: u32, locale: String) -> Result<Page, Str
     })
 }
 
-/// Inspect a single GitHub plugin repository without consuming GitHub API quota.
 pub async fn inspect(repo: String, locale: String) -> Result<Repository, String> {
     if !valid_repo_slug(&repo) {
         return Err("Invalid GitHub repository name".into());
     }
-    let client = build_client(true)?;
-    let no_redirect_client = build_client(false)?;
-    fetch_repository(&client, &no_redirect_client, repo, None, &locale, true).await
+    let clients = shared_clients()?;
+    fetch_repository(
+        &clients.follow,
+        &clients.no_redirect,
+        repo,
+        None,
+        &locale,
+        true,
+    )
+    .await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -245,8 +273,6 @@ fn classify_probe_status(status: reqwest::StatusCode) -> Result<ProbeStatus, Str
     ))
 }
 
-// Follow GitHub's latest-release and asset redirects without downloading the package,
-// capturing the resolved release tag from /releases/download/<tag>/... along the way.
 async fn inspect_release_bundle(
     client: &reqwest::Client,
     url: &str,
@@ -322,8 +348,13 @@ fn extract_release_tag(url: &url::Url) -> Option<String> {
         return None;
     }
     let segments: Vec<_> = url.path_segments()?.collect();
-    if segments.len() >= 6 && segments[2] == "releases" && segments[3] == "download" {
-        let tag = percent_decode(segments[4]);
+    if segments.len() >= 6
+        && segments[2] == "releases"
+        && segments[3] == "download"
+        && !segments[segments.len() - 1].is_empty()
+    {
+        let raw_tag = segments[4..segments.len() - 1].join("/");
+        let tag = percent_decode(&raw_tag);
         let trimmed = tag.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_owned());
@@ -356,12 +387,10 @@ fn resolve_remote_version(
     release_manifest: Option<&serde_json::Value>,
     probe: &ReleaseProbe,
 ) -> Option<String> {
-    // Never advertise an update version when the latest release asset is unavailable.
     if !probe.installable {
         return None;
     }
-    // Prefer the manifest committed at the published release tag so version reporting
-    // stays aligned with the bundle's own maka.extension.json and never reads HEAD bumps.
+    // Read version from the published release tag only; HEAD may be bumped ahead of the release asset.
     if let Some(version) = release_manifest
         .and_then(|manifest| manifest["version"].as_str())
         .map(str::trim)
@@ -483,6 +512,29 @@ mod tests {
             extract_release_tag(&prerelease).as_deref(),
             Some("1.2.0-beta.1+build.4")
         );
+
+        let encoded_nested = url::Url::parse(
+            "https://github.com/acme/maka-plugin-demo/releases/download/releases%2Fv0.3.0/plugin.maka-plugin",
+        )
+        .unwrap();
+        assert_eq!(
+            extract_release_tag(&encoded_nested).as_deref(),
+            Some("releases/v0.3.0")
+        );
+
+        let unencoded_nested = url::Url::parse(
+            "https://github.com/acme/maka-plugin-demo/releases/download/releases/v0.3.0/plugin.maka-plugin",
+        )
+        .unwrap();
+        assert_eq!(
+            extract_release_tag(&unencoded_nested).as_deref(),
+            Some("releases/v0.3.0")
+        );
+
+        let trailing_slash =
+            url::Url::parse("https://github.com/acme/maka-plugin-demo/releases/download/v0.3.0/")
+                .unwrap();
+        assert_eq!(extract_release_tag(&trailing_slash), None);
 
         let latest = url::Url::parse(
             "https://github.com/acme/maka-plugin-demo/releases/latest/download/plugin.maka-plugin",

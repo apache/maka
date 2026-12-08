@@ -66,7 +66,6 @@ function parseSemver(raw: string | null | undefined): ParsedSemver | null {
   return { major, minor, patch, prerelease };
 }
 
-/** Strips a single leading v/V prefix when followed by a digit. */
 export function normalizeVersion(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -77,17 +76,12 @@ export function normalizeVersion(raw: string | null | undefined): string | null 
   return trimmed;
 }
 
-/** Formats a version string consistently with a leading "v" for numeric versions. */
 export function formatVersionLabel(raw: string | null | undefined): string | null {
   const normalized = normalizeVersion(raw);
   if (!normalized) return null;
   return /^\d/.test(normalized) ? `v${normalized}` : normalized;
 }
 
-/**
- * Compares two SemVer-compatible version strings.
- * Returns -1 when a < b, 0 when a == b, 1 when a > b, or null when either cannot be parsed.
- */
 export function compareVersions(
   a: string | null | undefined,
   b: string | null | undefined,
@@ -127,7 +121,6 @@ export function compareVersions(
   return 0;
 }
 
-/** Returns true strictly when both versions parse and remote is newer than installed. */
 export function isNewerVersion(
   installed: string | null | undefined,
   remote: string | null | undefined,
@@ -165,14 +158,13 @@ export function hasAvailableUpdate(
   return isNewerVersion(groupInstalledVersion(group), repo.version);
 }
 
-/**
- * Infers the originating GitHub "owner/repo" slug from a community-installed group's baseName
- * ("community-{owner}--{repo}").
- * GitHub usernames cannot contain "--", so splitting on the first "--" is unambiguous.
- */
+const COMMUNITY_BASE_PREFIX_RE = /^community(?:[2-9]|[1-9]\d+)?-(.+)$/;
+
+// GitHub usernames cannot contain "--", so splitting on the first "--" isolates owner from repo.
 export function inferCommunityRepoFromBaseName(baseName: string): string | null {
-  if (!baseName.startsWith('community-')) return null;
-  const rest = baseName.slice('community-'.length);
+  const match = COMMUNITY_BASE_PREFIX_RE.exec(baseName);
+  if (!match) return null;
+  const rest = match[1];
   const sep = rest.indexOf('--');
   if (sep <= 0) return null;
   const owner = rest.slice(0, sep);
@@ -182,23 +174,50 @@ export function inferCommunityRepoFromBaseName(baseName: string): string | null 
   return `${owner}/${repo}`;
 }
 
+export function findCommunityGroup<
+  G extends Pick<PluginEntryGroup, 'baseName' | 'primary' | 'members'>,
+>(
+  groups: readonly G[],
+  repo: string,
+  packageId?: string | null,
+  installedCommunityIds: Readonly<Record<string, string>> = {},
+): G | undefined {
+  const removableGroups = groups.filter((group) => isRemovablePluginGroup(group));
+  const lower = repo.toLowerCase();
+  const byRepo = removableGroups.find(
+    (group) =>
+      inferCommunityRepoFromBaseName(group.baseName)?.toLowerCase() === lower &&
+      (!packageId || group.primary.package.id === packageId),
+  );
+  if (byRepo) return byRepo;
+  const resolvedId = packageId || installedCommunityIds[repo];
+  if (!resolvedId) return undefined;
+  return removableGroups.find((group) => {
+    const inferred = inferCommunityRepoFromBaseName(group.baseName);
+    if (inferred && inferred.toLowerCase() !== lower) return false;
+    return group.primary.package.id === resolvedId;
+  });
+}
+
 export function matchCommunityRepo<T extends CommunityRepoMetadata>(
-  group: Pick<PluginEntryGroup, 'baseName' | 'primary'>,
+  group: Pick<PluginEntryGroup, 'baseName' | 'primary' | 'members'>,
   repos: readonly T[],
   installedCommunityIds: Readonly<Record<string, string>> = {},
 ): T | null {
+  if (!isRemovablePluginGroup(group)) return null;
   const packageId = group.primary.package.id;
-  const byId = repos.find((repo) => repo.id === packageId);
-  if (byId) return byId;
-  const byRecorded = repos.find((repo) => installedCommunityIds[repo.name] === packageId);
-  if (byRecorded) return byRecorded;
   const inferred = inferCommunityRepoFromBaseName(group.baseName);
   if (inferred) {
     const needle = inferred.toLowerCase();
-    const byName = repos.find((repo) => repo.name.toLowerCase() === needle);
-    if (byName) return byName;
+    return (
+      repos.find(
+        (repo) => repo.name.toLowerCase() === needle && (!repo.id || repo.id === packageId),
+      ) ?? null
+    );
   }
-  return null;
+  const byRecorded = repos.find((repo) => installedCommunityIds[repo.name] === packageId);
+  if (byRecorded) return byRecorded;
+  return repos.find((repo) => repo.id === packageId) ?? null;
 }
 
 export function resolveCommunityRepoSlug(
@@ -206,20 +225,25 @@ export function resolveCommunityRepoSlug(
   repos: readonly CommunityRepoMetadata[],
   installedCommunityIds: Readonly<Record<string, string>> = {},
 ): string | null {
+  if (!isRemovablePluginGroup(group)) return null;
+  const inferred = inferCommunityRepoFromBaseName(group.baseName);
+  if (inferred) {
+    const needle = inferred.toLowerCase();
+    const matched = repos.find(
+      (repo) =>
+        repo.name.toLowerCase() === needle && (!repo.id || repo.id === group.primary.package.id),
+    );
+    return matched ? matched.name : inferred;
+  }
   const matched = matchCommunityRepo(group, repos, installedCommunityIds);
   if (matched) return matched.name;
   const packageId = group.primary.package.id;
   for (const [repoName, recordedId] of Object.entries(installedCommunityIds)) {
     if (recordedId === packageId) return repoName;
   }
-  if (!isRemovablePluginGroup(group)) return null;
-  return inferCommunityRepoFromBaseName(group.baseName);
+  return null;
 }
 
-/**
- * Only user-installed top-level root plugin groups outside the product baseline may be removed.
- * Built-in/default product plugins and nested child instances always return false.
- */
 export function isRemovablePluginGroup(
   group: Pick<PluginEntryGroup, 'members'> | null | undefined,
 ): boolean {
@@ -235,10 +259,6 @@ export function targetReferencesAnyRoot(target: Target, names: ReadonlySet<strin
   return target.kind === 'instance' && target.path.length === 1 && names.has(target.path[0]);
 }
 
-/**
- * Builds the single atomic editComposition change list to remove every instance in a removable
- * plugin group, pruning any agent.toolProviders targets that reference removed instances.
- */
 export function buildRemovePluginEdits(
   group: Pick<PluginEntryGroup, 'members'>,
   agentToolProviders?: readonly Target[] | null,
@@ -290,10 +310,6 @@ export function desiredEntriesFromPackage(entries?: PackageEntries | null): Pack
   return result;
 }
 
-/**
- * Returns true when every member in the group already runs the exact target package revision
- * and no companion component needs to be added or removed.
- */
 export function isGroupAtRevision(
   group: Pick<PluginEntryGroup, 'members'>,
   pkg: PackageRef,
@@ -357,13 +373,6 @@ function preferredSuffixForUse(
   return hasAnyHost ? '-ui' : '';
 }
 
-/**
- * Plans an atomic in-place upgrade for a single- or multi-instance plugin group.
- * - Existing members whose entry still exists are upgraded in-place via CompositionChange::Update
- *   (preserving instance key, enabled state, configuration, and existing bindings).
- * - Companion entries removed in the new package are scheduled for Removal.
- * - Companion entries newly added in the new package are allocated collision-free names and Inserted.
- */
 export function planInPlaceUpgrade(params: {
   group: Pick<PluginEntryGroup, 'baseName' | 'primary' | 'members'>;
   pkg: PackageRef;
@@ -376,6 +385,9 @@ export function planInPlaceUpgrade(params: {
   }
   if (group.members.some((member) => member.path.length !== 1)) {
     throw new Error('Only top-level plugin instances can be upgraded in place.');
+  }
+  if (!isRemovablePluginGroup(group)) {
+    throw new Error('Built-in or non-removable plugins cannot be upgraded in place.');
   }
   const currentPackageId = group.primary.package.id;
   if (pkg.id !== currentPackageId) {
@@ -460,10 +472,6 @@ export function planInPlaceUpgrade(params: {
   };
 }
 
-/**
- * Reconciles agent.toolProviders targets during an upgrade: drops targets referencing removed or
- * superseded plugin host instances and adds the new package's valid toolProvider targets.
- */
 export function reconcileAgentToolProviders(params: {
   currentTargets: readonly Target[];
   managedHostNames: ReadonlySet<string>;
@@ -500,10 +508,6 @@ export function reconcileAgentToolProviders(params: {
   return next;
 }
 
-/**
- * Reconciles an existing import's bound targets on a kept instance when one or more companion
- * instances are being removed during an upgrade. Returns null when no current target is affected.
- */
 export function reconcileExistingImportTargets(params: {
   currentTargets: readonly Target[];
   removedNames: ReadonlySet<string>;
@@ -535,11 +539,7 @@ export function reconcileExistingImportTargets(params: {
   return next;
 }
 
-/**
- * Assembles the final single atomic editComposition change list for an in-place upgrade.
- * Removals run before insertions so shape transitions that reuse an instance name succeed
- * in editComposition's per-step materialization checks.
- */
+// Emit removals before insertions so editComposition's per-step materialization accepts reused names.
 export function buildUpgradeCompositionEdits(params: {
   plan: InPlaceUpgradePlan;
   updateBindings?: ReadonlyMap<string, Record<string, Target[]>>;

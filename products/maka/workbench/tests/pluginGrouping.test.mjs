@@ -139,10 +139,10 @@ test('never merges nested composition children even with same package id', () =>
   assert.equal(groups.length, 2);
 });
 
-test('allocateGroupBase avoids partial suffix collision so new multi-entry installs stay grouped', () => {
+test('allocateGroupBase avoids partial suffix collision while preserving community repo slugs', () => {
   const taken = new Set(['community-org--tool-ui']);
   const base = allocateGroupBase('community-org--tool', ['', '-ui'], taken);
-  assert.equal(base, 'community-org--tool-2');
+  assert.equal(base, 'community2-org--tool');
 
   const existing = makeInstance({
     path: ['community-org--tool-ui'],
@@ -164,7 +164,20 @@ test('allocateGroupBase avoids partial suffix collision so new multi-entry insta
   assert.equal(groups.length, 2);
   const toolGroup = groups.find((g) => g.primary.package.id === 'community.tool');
   assert.equal(toolGroup.members.length, 2);
-  assert.equal(toolGroup.baseName, 'community-org--tool-2');
+  assert.equal(toolGroup.baseName, 'community2-org--tool');
+
+  assert.equal(
+    allocateGroupBase('community-org--tool-2', [''], new Set(['community-org--tool-2'])),
+    'community2-org--tool-2',
+  );
+  assert.equal(
+    allocateGroupBase('community2-org--tool', [''], new Set(['community2-org--tool'])),
+    'community3-org--tool',
+  );
+  assert.equal(
+    allocateGroupBase('custom-plugin', [''], new Set(['custom-plugin'])),
+    'custom-plugin-2',
+  );
 });
 
 test('reports partial enabled state accurately', () => {
