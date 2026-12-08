@@ -108,12 +108,17 @@ export const assistantLanguages = (): { value: LanguagePreference; label: string
   })),
 ];
 
+const WATCH_INITIAL_DELAY_MS = 250;
+const WATCH_MAX_DELAY_MS = 10_000;
+const WATCH_STABLE_MS = 5_000;
+
 export function createGeneralSettings(
   host: Host,
   operations: SettingsOperations,
   active: () => boolean,
   restored?: GeneralSettingsSnapshot,
   languageChanged?: (locale: string) => void,
+  preferencesObserved?: (preferences: SettingsAssistantPreferences) => void,
 ) {
   const facts = signal<SettingsAssistantPreferences | null>(restored?.facts ?? null);
   const editor = signal<Editor | null>(restored?.editor ?? null);
@@ -127,7 +132,7 @@ export function createGeneralSettings(
     | { next(): Promise<SettingsAssistantPreferences | null>; close(): Promise<void> }
     | undefined;
   let watchTimer: ReturnType<typeof setTimeout> | undefined;
-  let watchDelay = 250;
+  let watchDelay = WATCH_INITIAL_DELAY_MS;
   const visible = () => alive && enabled && active();
   const action = (): GeneralAction => {
     const form = editor();
@@ -475,6 +480,7 @@ export function createGeneralSettings(
     observePredictionPreferences(result);
     applyLanguagePreference(result.language ?? 'auto', result.revision, result.resolvedLanguage);
     languageChanged?.(currentLocale());
+    preferencesObserved?.(result);
     const previous = facts();
     if (
       !editor() &&
@@ -519,14 +525,26 @@ export function createGeneralSettings(
         resolveInitial();
       };
       const connect = async () => {
+        let openedAt: number | null = null;
+        let receivedFrames = 0;
         try {
           const opened = await host.subscribe('settings', 'watchAssistantPreferences', {});
           if (!alive) return void (await opened.close().catch(() => {}));
+          openedAt = Date.now();
           watchStream = opened;
           for (;;) {
             const next = await opened.next();
-            if (!alive || !next) break;
-            watchDelay = 250;
+            if (!alive) break;
+            if (!next) {
+              if (!initialSettled) {
+                throw new Error('Assistant preferences stream ended before initial snapshot');
+              }
+              break;
+            }
+            receivedFrames += 1;
+            if (receivedFrames > 1 || Date.now() - openedAt >= WATCH_STABLE_MS) {
+              watchDelay = WATCH_INITIAL_DELAY_MS;
+            }
             applyObservedPreferences(next);
             settleInitial();
           }
@@ -547,15 +565,22 @@ export function createGeneralSettings(
           const opened = watchStream;
           watchStream = undefined;
           if (opened) await opened.close().catch(() => {});
+          if (
+            openedAt !== null &&
+            (receivedFrames > 1 || Date.now() - openedAt >= WATCH_STABLE_MS)
+          ) {
+            watchDelay = WATCH_INITIAL_DELAY_MS;
+          }
           if (!initialSettled) {
             settleInitial();
           }
           if (alive) {
+            const delay = watchDelay;
+            watchDelay = Math.min(watchDelay * 2, WATCH_MAX_DELAY_MS);
             watchTimer = setTimeout(() => {
               watchTimer = undefined;
               void connect();
-            }, watchDelay);
-            watchDelay = Math.min(watchDelay * 2, 10_000);
+            }, delay);
           }
         }
       };

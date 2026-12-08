@@ -110,6 +110,13 @@ export function createDecisionModelSettings(
     timeoutText.set(String(value.settings.timeoutMs));
   };
 
+  const observePreferences = (value: SettingsAssistantPreferences) => {
+    const currentRevision = preferencesRevision();
+    if (currentRevision !== null && value.revision < currentRevision) return;
+    preferencesRevision.set(value.revision);
+    policy.set(value.decisions ?? DEFAULT_DECISION_POLICY);
+  };
+
   const loadPreferences = async (throwOnError = false) => {
     if (!active()) return;
     const request = ++prefGeneration;
@@ -120,8 +127,7 @@ export function createDecisionModelSettings(
         {},
       );
       if (prefGeneration !== request) return;
-      preferencesRevision.set(value.revision);
-      policy.set(value.decisions ?? DEFAULT_DECISION_POLICY);
+      observePreferences(value);
     } catch (error) {
       if (throwOnError) throw error;
     }
@@ -366,6 +372,7 @@ export function createDecisionModelSettings(
     discarding,
     load,
     loadPreferences,
+    observePreferences,
     edit,
     selectProtocol,
     save,

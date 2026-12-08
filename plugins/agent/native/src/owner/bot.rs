@@ -64,9 +64,10 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "SessionSend",
     "SessionRespond",
     "SessionStop",
-    // Non-sensitive Host application settings (deferred tools; SettingsUpdate still
-    // enforces ReadOnly denial and native human approval outside DangerFullAccess
-    // and on scheduled triggers).
+    // Non-sensitive Host application settings (deferred tools; SettingsUpdate
+    // denies ReadOnly, child, and non-human/background/external runs, and
+    // enforces human approval for memory privacy toggles, incognito, or outside
+    // DangerFullAccess).
     settings_tools::GET,
     settings_tools::UPDATE,
 ];
