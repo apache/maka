@@ -275,9 +275,10 @@ fn migrate_launch_configuration(c: &Connection) -> Result<(), StoreError> {
             endpoints.remove(ep_name);
         }
         if !emptied_endpoints.is_empty() && endpoints.is_empty() {
-            return Err(invalid(
-                "v85 migration left no valid endpoints in application_launch",
-            ));
+            // Do not block upgrading the State Root or invent new grants; clear the
+            // retired publication so the operator can select a fresh publication.
+            c.execute("DELETE FROM application_launch WHERE singleton = 1", [])?;
+            return Ok(());
         }
     }
     if !emptied_endpoints.is_empty()
@@ -584,14 +585,41 @@ fn rewrite_composition_manifest(
         }
         if let Some(key) = target_key {
             child_targets.push((child_name.clone(), key));
-            if let Some(values) = node_obj
+            if let Some(cfg) = node_obj
                 .get_mut("configuration")
                 .and_then(Value::as_object_mut)
-                .and_then(|cfg| cfg.get_mut("values"))
-                .and_then(Value::as_object_mut)
-                && values.remove(key).is_some()
             {
-                changed = true;
+                if let Some(values) = cfg.get_mut("values").and_then(Value::as_object_mut)
+                    && values.remove(key).is_some()
+                {
+                    changed = true;
+                }
+                if let Some(parameters) = cfg.get_mut("parameters").and_then(Value::as_object_mut)
+                    && parameters.remove(key).is_some()
+                {
+                    changed = true;
+                }
+            }
+        }
+        if let Some(overrides) = node_obj.get_mut("overrides").and_then(Value::as_array_mut) {
+            for patch in overrides {
+                if let Some(pkg_ref) = patch
+                    .as_object_mut()
+                    .and_then(|p| p.get_mut("package"))
+                    .and_then(Value::as_object_mut)
+                    && let (Some(id), Some(rev)) = (
+                        pkg_ref.get("id").and_then(Value::as_str).map(str::to_owned),
+                        pkg_ref
+                            .get("revision")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    )
+                    && let Some(new_rev) = rewritten.get(&(id, rev.clone()))
+                    && *new_rev != rev
+                {
+                    pkg_ref.insert("revision".to_owned(), Value::String(new_rev.clone()));
+                    changed = true;
+                }
             }
         }
     }
@@ -937,10 +965,13 @@ fn rewrite_input(
         if let PackageSelection::Pinned { package } = &mut node.package {
             changed |= rewrite_package_ref(package, rewritten);
         }
-        if let Some(retired_key) = node_retired_key(node, pkg_targets)
-            && node.configuration.values.remove(retired_key).is_some()
-        {
-            changed = true;
+        if let Some(retired_key) = node_retired_key(node, pkg_targets) {
+            if node.configuration.values.remove(retired_key).is_some() {
+                changed = true;
+            }
+            if node.configuration.parameters.remove(retired_key).is_some() {
+                changed = true;
+            }
         }
         let node_comp = match &node.package {
             PackageSelection::Pinned { package }
@@ -1915,6 +1946,216 @@ mod tests {
         assert_eq!(
             launch.configuration["endpoints"]["settings"]["grant"]["methods"],
             json!(["workspaceLocations"])
+        );
+        upgraded.drain().await;
+    }
+
+    #[tokio::test]
+    async fn v85_clears_publication_when_sole_native_settings_endpoint_is_emptied_and_strips_param_bindings()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("state"),
+                &RootNamespaces {
+                    ownership: dir.path().join("owners"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let pre_v85: Vec<_> = ROOT_MIGRATIONS
+            .iter()
+            .filter(|m| m.version < 85)
+            .cloned()
+            .collect();
+        let store = RootStore::open(root.clone(), &pre_v85).await.unwrap();
+        store.drain().await;
+
+        let native_contract = settings_service_contract("maka.settings.Settings");
+        let settings_pkg = make_native_pkg_io(
+            "maka.settings",
+            IMPL_SETTINGS,
+            json!({
+                "type": "object",
+                "properties": { "locale": { "type": "string" }, "workspaceLocations": { "type": "object" } },
+                "required": [],
+                "additionalProperties": false
+            }),
+            json!({}),
+            json!({ "settings": { "contract": native_contract, "availability": "required" } }),
+        );
+        let skills_pkg = make_native_pkg(
+            "maka.agent.skills",
+            IMPL_SKILLS,
+            json!({
+                "type": "object",
+                "properties": { "projectRoots": { "type": "array" }, "bundled": { "type": "boolean" } },
+                "required": [],
+                "additionalProperties": false
+            }),
+        );
+        let consumer_pkg = make_native_pkg_io(
+            "test.consumer",
+            "test.consumer.impl",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            json!({ "settings": { "contract": native_contract, "cardinality": { "kind": "one" } } }),
+            json!({}),
+        );
+        // Custom composition using configuration.parameters for retired projectRoots.
+        let param_comp_pkg = Package::new(BTreeMap::from([(
+            maka_packages::MANIFEST_FILE.to_owned(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "community.param.comp",
+                "displayName": "Parameterized Composition",
+                "application": {
+                    "composition": {
+                        "parameters": {
+                            "locations": { "schema": { "type": "array" } }
+                        },
+                        "imports": {},
+                        "exports": {},
+                        "children": {
+                            "skills": {
+                                "key": uuid::Uuid::new_v4(),
+                                "package": {"source": "pinned", "package": skills_pkg.application_ref()},
+                                "usePackage": "host",
+                                "configuration": {
+                                    "values": { "bundled": true },
+                                    "parameters": { "projectRoots": "locations" }
+                                },
+                                "parameters": {"values": {}, "parameters": {}},
+                                "bindings": {},
+                                "disabled": false,
+                                "overrides": []
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+
+        let deployment = uuid::Uuid::new_v4();
+        let consumer_key = uuid::Uuid::new_v4();
+        let input: Input = serde_json::from_value(json!({
+            "instances": {
+                "settings": {
+                    "key": uuid::Uuid::new_v4(),
+                    "package": {"source": "pinned", "package": settings_pkg.application_ref()},
+                    "usePackage": "host",
+                    "configuration": {"values": {"locale": "auto"}, "parameters": {}},
+                    "parameters": {"values": {}, "parameters": {}},
+                    "bindings": {},
+                    "disabled": false,
+                    "overrides": []
+                },
+                "consumer": {
+                    "key": consumer_key,
+                    "package": {"source": "pinned", "package": consumer_pkg.application_ref()},
+                    "usePackage": "host",
+                    "configuration": {"values": {}, "parameters": {}},
+                    "parameters": {"values": {}, "parameters": {}},
+                    "bindings": {
+                        "settings": [{ "kind": "instance", "path": ["settings"], "export": "settings" }]
+                    },
+                    "disabled": false,
+                    "overrides": []
+                },
+                "param_comp": {
+                    "key": uuid::Uuid::new_v4(),
+                    "package": {"source": "pinned", "package": param_comp_pkg.application_ref()},
+                    "usePackage": "composition",
+                    "configuration": {"values": {}, "parameters": {}},
+                    "parameters": {"values": { "locations": ["/tmp/ws"] }, "parameters": {}},
+                    "bindings": {},
+                    "disabled": false,
+                    "overrides": []
+                }
+            }
+        }))
+        .unwrap();
+        let launch_cfg = LaunchConfiguration::PublicHost {
+            endpoints: BTreeMap::from([(
+                "settings".into(),
+                HostEndpointSpec {
+                    consumer: InstanceId(vec![consumer_key]),
+                    import: "settings".into(),
+                    grant: HostGrant {
+                        methods: BTreeSet::from(["workspaceLocations".into()]),
+                        recovery: false,
+                    },
+                },
+            )]),
+            product_methods: BTreeSet::from(["settings".into()]),
+        };
+        let deployment_str = deployment.to_string();
+        {
+            let conn =
+                rusqlite::Connection::open(root.canonical_path().join(crate::root::ROOT_DATABASE))
+                    .unwrap();
+            crate::content::register_sql_functions(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO application_sources(deployment, revision, input_json, remote_exports_json) VALUES (?1, 1, ?2, '[]')",
+                params![&deployment_str, serde_json::to_string(&input).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO application_deployments(id, revision) VALUES (?1, 1)",
+                params![&deployment_str],
+            )
+            .unwrap();
+            for pkg in [&settings_pkg, &skills_pkg, &consumer_pkg, &param_comp_pkg] {
+                let pkg_id = &pkg.manifest().id;
+                let rev = pkg.digest();
+                conn.execute(
+                    "INSERT INTO application_packages(id, revision) VALUES (?1, ?2)",
+                    params![pkg_id, rev],
+                )
+                .unwrap();
+                for (path, bytes) in pkg.files() {
+                    let digest = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+                    let cid = crate::content::put(&conn, &digest, bytes).unwrap();
+                    conn.execute(
+                        "INSERT INTO application_package_files(id, revision, path, content_id) VALUES (?1, ?2, ?3, ?4)",
+                        params![pkg_id, rev, path, cid],
+                    )
+                    .unwrap();
+                }
+                conn.execute(
+                    "INSERT INTO application_source_packages(deployment, source_revision, id, revision) VALUES (?1, 1, ?2, ?3)",
+                    params![&deployment_str, pkg_id, rev],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO application_launch(singleton, deployment, configuration, pending) VALUES (1, ?1, ?2, NULL)",
+                params![&deployment_str, serde_json::to_string(&launch_cfg).unwrap()],
+            )
+            .unwrap();
+        }
+
+        let upgraded = RootStore::open(root.clone(), ROOT_MIGRATIONS)
+            .await
+            .unwrap();
+        let loaded = upgraded
+            .load_application(deployment)
+            .await
+            .unwrap()
+            .expect("parameterized custom composition must compile after v85");
+        let skills_inst = loaded
+            .plan()
+            .instances()
+            .values()
+            .find(|i| i.path == ["param_comp", "skills"])
+            .unwrap();
+        assert!(skills_inst.configuration.get("projectRoots").is_none());
+        assert_eq!(skills_inst.configuration.get("bundled"), Some(&json!(true)));
+        assert!(
+            upgraded.application_launch().await.unwrap().is_none(),
+            "sole retired settings endpoint should clear publication rather than failing migration"
         );
         upgraded.drain().await;
     }
