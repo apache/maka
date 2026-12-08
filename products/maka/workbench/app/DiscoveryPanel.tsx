@@ -60,7 +60,14 @@ import {
 } from './DiscoveryToolPicker';
 import { Icon } from './Icon';
 import { SettingsEditor } from './SettingsField';
-import { SettingsButton, SettingsInlineInput, SettingsSelect } from './SettingsPage';
+import {
+  SettingsButton,
+  SettingsInlineInput,
+  SettingsSelect,
+  SettingsSwitchControl,
+} from './SettingsPage';
+import { formatScheduleCaption } from './Automations';
+import { localTimeZone } from './automationsCore';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { LoadingIndicator } from './Loading';
 import { readSettingsModels, settingsModelKey } from './settings';
@@ -74,6 +81,7 @@ import {
   PILL,
   quietFocusStyle,
   radius,
+  selectedRowStyle,
   stateLayer,
   textTooltip,
   toolbarControlStyle,
@@ -81,11 +89,11 @@ import {
   fontSizes,
 } from './ui';
 import { sameValue } from '../../../../plugins/shared/value';
+import { settingsValue } from './settingsOperations';
 
 type Props = {
   host: Host;
   sessionId: string;
-  control(method: string, input: unknown): Promise<any>;
   selection(): Promise<{ model: ModelSelection; thinkingLevel: ThinkingLevel | null } | null>;
   openWorker(id: string): void;
   chooseModel(): void;
@@ -215,14 +223,11 @@ export function DiscoveryPanel(props: Props) {
 
 export function DiscoveryDialog(props: Props & { close(): void }) {
   const timeFormat = new Intl.DateTimeFormat(currentLocale(), {
-    year: 'numeric',
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
-    second: '2-digit',
     hourCycle: 'h23',
-    timeZoneName: 'short',
   });
   const tasks = signal<AgentScheduledSummary[]>([]),
     selected = signal<string | null>(null);
@@ -261,6 +266,29 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   const wasApproved = (plan: AgentScheduledDetail | null) =>
     !!plan?.approved || needsRenewedApproval(plan);
   const resolvedWorkerTools = () => discoveryWorkerTools(detail()?.task.effect);
+  const awaitingApproval = (plan: AgentScheduledSummary) =>
+    !plan.approved && (plan.status === 'active' || plan.status === 'paused');
+  const zone = localTimeZone();
+  const planStatus = (plan: AgentScheduledSummary) => {
+    const state = plan.pendingFire
+      ? tr('Discovery investigating')
+      : awaitingApproval(plan)
+        ? tr(
+            plan.lastError === 'scheduler_authorization_changed'
+              ? 'Discovery needs renewed approval'
+              : 'Discovery needs approval',
+          )
+        : plan.status === 'completed'
+          ? tr('Discovery plan completed')
+          : plan.status === 'expired'
+            ? tr('Discovery plan expired')
+            : plan.status === 'paused'
+              ? tr('Discovery paused')
+              : plan.nextFireAt != null
+                ? `${tr('Discovery next check')} ${time(plan.nextFireAt)}`
+                : tr('Discovery active');
+    return `${formatScheduleCaption(plan.schedule, plan.timezone, zone)} · ${state}`;
+  };
   const error = createText();
   const watchError = createText();
   const planSelection = (plan = detail()) => {
@@ -293,6 +321,10 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     generation++;
     void stream?.close().catch(() => {});
   });
+  // Plans are not conversation controls: going through the session's control would mark
+  // the whole session busy and disable the sidebar and conversation while the Host replies.
+  const schedule = async (input: unknown) =>
+    settingsValue((await props.host.control('schedule', input)).reply) as any;
   const capture = async (ticket = formGeneration): Promise<DiscoveryApproval> => {
     const { session } = await props.host.query('agent', 'observe', { sessionId: props.sessionId });
     const target = {
@@ -429,7 +461,8 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     deleting.set(false);
     const effect = plan?.task.effect;
     const renewing = wasApproved(plan);
-    const profile = renewing ? discoveryWorkerTools(effect) : 'read_only';
+    // A Bot-created plan opens with the profile it requested; approving still takes the user's click.
+    const profile = plan ? discoveryWorkerTools(effect) : 'read_only';
     // Only a first approval starts from preset defaults. A lost grant starts with no optional tools.
     initialToolSelection = planSelection(plan) ?? (renewing ? {} : undefined);
     workerTools.set(profile);
@@ -451,7 +484,10 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   };
   const selectDefault = async () => {
     const visible = visibleTasks();
-    const first = visible.find((plan) => plan.approved && plan.status === 'active') ?? visible[0];
+    const first =
+      visible.find((plan) => awaitingApproval(plan)) ??
+      visible.find((plan) => plan.approved && plan.status === 'active') ??
+      visible[0];
     if (first) return select(first.id);
     generation++;
     formGeneration++;
@@ -462,6 +498,10 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     deleting.set(false);
     error.set('');
     if (!tasks().length) await edit(true);
+  };
+  const review = async (id: string) => {
+    if (selected() !== id || !detail()) await select(id);
+    if (alive && selected() === id && detail()) await edit(false, true);
   };
   const watch = async () => {
     if (watching()) return;
@@ -520,38 +560,22 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     }
   };
   void watch();
-  const change = async (action: 'pause' | 'resume' | 'trigger_now' | 'delete') => {
+  const change = async (action: 'trigger_now' | 'delete') => {
     const current = detail();
     if (!current || busy()) return;
+    const row = tasks().find((task) => task.id === current.task.id);
+    if (row && pressedSwitch(row)) return;
     busy.set(true);
     error.set('');
     let deleted = false;
     try {
-      const result = await props.control('schedule', {
+      const result = await schedule({
         kind: action,
         taskId: current.task.id,
         revision: current.revision,
       });
       if (result.kind === 'conflict') throw new UiError('Discovery plan changed');
-      if (result.kind === 'rejected') {
-        if (
-          alive &&
-          action === 'resume' &&
-          [
-            'scheduler_authorization_changed',
-            'background_model_route_changed',
-            'scheduler_user_approval_required',
-            'agent_model_unavailable',
-            'agent_authentication_required',
-            'agent_workspace_unavailable',
-          ].includes(result.reason)
-        ) {
-          busy.set(false);
-          await edit(false, true);
-          return;
-        }
-        throw new Error(result.reason);
-      }
+      if (result.kind === 'rejected') throw new Error(result.reason);
       if (alive && action === 'delete') {
         tasks.set(tasks().filter((task) => task.id !== current.task.id));
         selected.set(null);
@@ -567,6 +591,55 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
       if (alive) busy.set(false);
     }
     if (deleted && alive) await selectDefault();
+  };
+  // A switch flips as soon as it is pressed. The pressed state holds until the watched
+  // row moves past the revision it was pressed on, so the list never flips back first.
+  const switching = signal<ReadonlyMap<string, { revision: number; active: boolean }>>(new Map());
+  const pressedSwitch = (plan: AgentScheduledSummary) => {
+    const pressed = switching().get(plan.id);
+    return pressed?.revision === plan.revision ? pressed : null;
+  };
+  const releaseSwitch = (id: string) => {
+    const next = new Map(switching());
+    next.delete(id);
+    switching.set(next);
+  };
+  const toggle = async (plan: AgentScheduledSummary) => {
+    if (busy() || pressedSwitch(plan)) return;
+    const active = plan.status !== 'active';
+    switching.set(new Map(switching()).set(plan.id, { revision: plan.revision, active }));
+    error.set('');
+    try {
+      const result = await schedule({
+        kind: active ? 'resume' : 'pause',
+        taskId: plan.id,
+        revision: plan.revision,
+      });
+      if (result.kind === 'conflict') throw new UiError('Discovery plan changed');
+      if (result.kind === 'rejected') {
+        if (
+          active &&
+          [
+            'scheduler_authorization_changed',
+            'background_model_route_changed',
+            'scheduler_user_approval_required',
+            'agent_model_unavailable',
+            'agent_authentication_required',
+            'agent_workspace_unavailable',
+          ].includes(result.reason)
+        ) {
+          if (!alive) return;
+          releaseSwitch(plan.id);
+          await review(plan.id);
+          return;
+        }
+        throw new Error(result.reason);
+      }
+    } catch (reason) {
+      if (!alive) return;
+      releaseSwitch(plan.id);
+      error.set(errorText(reason, 'Could not update the discovery plan.'));
+    }
   };
   const save = async () => {
     const captured = basis(),
@@ -612,8 +685,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
           throw new UiError('Discovery settings changed');
         return;
       }
-      const result = await props.control(
-        'schedule',
+      const result = await schedule(
         id && current
           ? {
               kind: reapproving() ? 'approve' : 'update',
@@ -763,14 +835,87 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
         <If when={loading()}>
           <LoadingIndicator label={tr('Loading…')} color={C.muted} />
         </If>
-        <If when={!editing() && visibleTasks().length > 1}>
-          <SettingsSelect
-            label={tr('Discovery plan')}
-            value={selected()}
-            choices={visibleTasks().map((task) => ({ value: task.id, title: task.title }))}
-            disabled={busy()}
-            change={(id) => void select(id)}
-          />
+        <If when={!editing() && visibleTasks().length > 0}>
+          <View style={{ gap: 2 }}>
+            <Each of={visibleTasks()} key={(plan) => plan.id}>
+              {(plan) => {
+                const current = () => selected() === plan().id;
+                const switchable = () =>
+                  plan().approved && (plan().status === 'active' || plan().status === 'paused');
+                return (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 8,
+                      paddingRight: 8,
+                      borderRadius: radius(8),
+                      ...(current() ? selectedRowStyle() : {}),
+                    }}
+                  >
+                    <Button
+                      accessibilityLabel={plan().title}
+                      selected={current()}
+                      disabled={busy()}
+                      onPress={() => void select(plan().id)}
+                      surface={current() ? 'bare' : 'subtle'}
+                      focusStyle={quietFocusStyle()}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        borderRadius: radius(8),
+                        gap: 2,
+                      }}
+                    >
+                      <Text
+                        style={[
+                          {
+                            ...bodyTextStyle,
+                            color: C.text,
+                            fontWeight: current() ? fontWeights.medium : undefined,
+                          },
+                          { numberOfLines: 1, textOverflow: 'ellipsis' },
+                        ]}
+                      >
+                        {plan().title}
+                      </Text>
+                      <Text
+                        style={[
+                          {
+                            ...captionTextStyle,
+                            color: awaitingApproval(plan()) ? C.accentText : C.secondary,
+                          },
+                          { numberOfLines: 1, textOverflow: 'ellipsis' },
+                        ]}
+                      >
+                        {planStatus(plan())}
+                      </Text>
+                    </Button>
+                    <If when={awaitingApproval(plan())}>
+                      <SettingsButton
+                        label={tr('Review and enable discovery')}
+                        tone="primary"
+                        disabled={busy() || !!plan().pendingFire}
+                        onPress={() => void review(plan().id)}
+                      />
+                    </If>
+                    <If when={switchable()}>
+                      <SettingsSwitchControl
+                        accessibilityLabel={tr(
+                          plan().status === 'active' ? 'Pause discovery' : 'Resume discovery',
+                        )}
+                        checked={pressedSwitch(plan())?.active ?? plan().status === 'active'}
+                        disabled={busy() || (plan().status === 'paused' && !!plan().pendingFire)}
+                        onChange={() => void toggle(plan())}
+                      />
+                    </If>
+                  </View>
+                );
+              }}
+            </Each>
+          </View>
         </If>
         <If when={!editing() && tasks().some((task) => task.backgroundFollowup)}>
           {action(
@@ -816,9 +961,6 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                 )}
               </If>
               {action('Delete', () => deleting.set(true), !!detail()!.pendingFire)}
-              <If when={detail()!.task.status === 'active'}>
-                {action('Pause discovery', () => void change('pause'))}
-              </If>
             </View>
           </View>
         </If>
@@ -1068,14 +1210,6 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                 (!!editingPlan() && !!detail()?.pendingFire) ||
                 unavailableEditTarget()
               }
-            />
-          </If>
-          <If when={!editing() && detail()?.task.status === 'paused'}>
-            <SettingsButton
-              label={tr(detail()!.approved ? 'Resume discovery' : 'Review discovery permissions')}
-              tone="primary"
-              onPress={() => (detail()!.approved ? void change('resume') : void edit(false, true))}
-              disabled={busy() || !!detail()!.pendingFire}
             />
           </If>
           <If when={!editing() && detail()?.task.status === 'active'}>

@@ -6265,7 +6265,6 @@ export function Conversation(props: ConversationProps) {
               <DiscoveryPanel
                 host={host}
                 sessionId={sessionId}
-                control={props.control}
                 selection={() => selection()}
                 openWorker={openWorker}
                 chooseModel={() => props.chooseModel?.()}

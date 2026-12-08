@@ -124,6 +124,17 @@ mount(() => {
       }
       return page();
     },
+    async control(method: string, input: any) {
+      const value = await control(method, input);
+      return {
+        reply: {
+          receipt: {
+            kind: 'recorded',
+            outcome: { kind: 'returned', result: { kind: 'success', value } },
+          },
+        },
+      };
+    },
     async subscribe() {
       let first = true,
         closed = false;
@@ -356,7 +367,6 @@ mount(() => {
       <DiscoveryPanel
         host={host}
         sessionId="bot"
-        control={control}
         selection={async () => (disabledModel ? null : { model, thinkingLevel: null })}
         openWorker={opened.set}
         chooseModel={() => {
