@@ -149,14 +149,61 @@ fn wsl_reconnect_config(
 }
 
 pub(crate) fn start(target: crate::Target) -> Result<(), String> {
+    let early = match target.root.canonicalize() {
+        Ok(root) => {
+            let Some(guard) = claim("native", &native_root_bytes(&root))? else {
+                return Ok(());
+            };
+            Some((root, guard))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("{}: {error}", target.root.display())),
+    };
     let runtime = Runtime::new().map_err(|error| error.to_string())?;
-    let host::Initial {
+    let (host, location, endpoint, epoch) = runtime.block_on(host::connect_resolved(&target))?;
+    let root = location.canonical_path();
+    let guard = match early {
+        Some((canonical, guard)) if canonical.as_os_str() == root.as_os_str() => guard,
+        Some(_) => return Err("desktop root changed during startup".into()),
+        None => {
+            let Some(guard) = claim("native", &native_root_bytes(root))? else {
+                return Ok(());
+            };
+            guard
+        }
+    };
+    let connection =
+        runtime.block_on(Connection::admit(host, &location, runtime.handle().clone()))?;
+    run(
         connection,
-        root,
+        root.to_owned(),
         endpoint,
         epoch,
-    } = runtime.block_on(host::connect_initial(target, runtime.handle().clone()))?;
-    run(connection, root, endpoint, epoch, runtime)
+        runtime,
+        guard.property(),
+    )
+}
+
+fn native_root_bytes(root: &std::path::Path) -> Vec<u8> {
+    // Use the canonical Windows path without lossy Unicode conversion or
+    // Rust-version-dependent OsStr encodings: the key spans binary updates.
+    use std::os::windows::ffi::OsStrExt;
+    root.as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+pub(crate) fn claim(
+    namespace: &str,
+    root: &[u8],
+) -> Result<Option<nsh_platform_windows::InstanceGuard>, String> {
+    use nsh_platform_windows::{Claim, claim_single_instance};
+    match claim_single_instance(APP_ID, Some(&desktop_key(namespace, root))) {
+        Claim::Owned(guard) => Ok(Some(guard)),
+        Claim::Forwarded => Ok(None),
+        Claim::Failed => Err("desktop instance activation failed".into()),
+    }
 }
 
 fn run(
@@ -165,21 +212,13 @@ fn run(
     endpoint: std::path::PathBuf,
     epoch: uuid::Uuid,
     runtime: Runtime,
+    property: nsh_platform_windows::PreclaimedInstance,
 ) -> Result<(), String> {
     let Connection { bindings, config } = first;
     let (active, foreground) = watch::channel(false);
     let (shell, requests) = Shell::new(foreground);
     let (_active_host_tx, active_host_rx) = watch::channel((endpoint, epoch));
     let (updating_tx, updating_rx) = watch::channel(false);
-    // Use the canonical Windows path without lossy Unicode conversion or
-    // Rust-version-dependent OsStr encodings: the key spans binary updates.
-    use std::os::windows::ffi::OsStrExt;
-    let path: Vec<u8> = root
-        .as_os_str()
-        .encode_wide()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    let key = desktop_key("native", &path);
     let updater = crate::updater::Controller::new(
         root,
         active_host_rx,
@@ -200,9 +239,13 @@ fn run(
     let (quit_tx, quit_rx) = watch::channel(false);
     carry_out(requests, &runtime);
     let reload_task = runtime.spawn(serve_reloads(reloading, reload_config, quit_rx));
-    let result = run_app_with_config(attached, window_options(&shell, key), move |is_active| {
-        active.send_replace(is_active);
-    });
+    let result = run_app_with_config(
+        attached,
+        window_options(&shell, property),
+        move |is_active| {
+            active.send_replace(is_active);
+        },
+    );
     crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     let _ = quit_tx.send(true);
     let _ = runtime.block_on(reload_task);
@@ -222,6 +265,7 @@ pub(crate) fn run_wsl(
     first: wsl_stdio::Session,
     target: wsl_stdio::Target,
     runtime: Runtime,
+    property: nsh_platform_windows::PreclaimedInstance,
 ) -> Result<(), String> {
     let wsl_stdio::Session {
         connection: Connection { bindings, config },
@@ -231,10 +275,7 @@ pub(crate) fn run_wsl(
     } = first;
     let (active, foreground) = watch::channel(false);
     let (shell, requests) = Shell::new(foreground);
-    let options = window_options(
-        &shell,
-        desktop_key(&target.instance_namespace(), root.as_bytes()),
-    );
+    let options = window_options(&shell, property);
     let Requests {
         exits,
         mut folders,
@@ -315,7 +356,7 @@ fn desktop_key(namespace: &str, root: &[u8]) -> Vec<u8> {
     .join(&0)
 }
 
-fn window_options(shell: &Shell, key: Vec<u8>) -> AppOptions {
+fn window_options(shell: &Shell, property: nsh_platform_windows::PreclaimedInstance) -> AppOptions {
     let held = shell.launcher_ctrl.clone();
     let events = shell.events.clone();
     let components = nsh_platform_windows::Components::default();
@@ -333,7 +374,7 @@ fn window_options(shell: &Shell, key: Vec<u8>) -> AppOptions {
         }),
         components,
         app_id: APP_ID.into(),
-        instance_key: Some(key),
+        preclaimed_instance: Some(property),
         single_instance: true,
         title: TITLE.into(),
         size: SIZE,
@@ -476,7 +517,7 @@ async fn follow_wsl(
             let attempt = tokio::select! {
                 biased;
                 _ = wait_for_exit(&mut exits, &mut window_closed) => break 'connected,
-                result = target.connect(Some(&expected_root)) => result,
+                result = target.connect(&expected_root) => result,
             };
             match attempt {
                 Ok(session) => break session,

@@ -228,6 +228,8 @@ pub struct AppOptions {
     /// When set, the Windows mutex is scoped to this identity as well as the
     /// app id. Callers should provide a normalized state root, not a cwd.
     pub instance_key: Option<Vec<u8>>,
+    /// Window identity from a guard the caller keeps alive throughout the run.
+    pub preclaimed_instance: Option<crate::PreclaimedInstance>,
     /// The app runs once (nsh.json `singleInstance`, from the package's
     /// `nsh\app.json`): [`run_app`] hands a later launch's arguments and
     /// working directory to the running instance, which brings its window
@@ -271,6 +273,7 @@ impl Default for AppOptions {
             storage: None,
             schemes: Vec::new(),
             instance_key: None,
+            preclaimed_instance: None,
             single_instance: false,
             file_types: Vec::new(),
             notifications: false,
@@ -777,7 +780,7 @@ pub fn quit_app() {
 
 fn run(
     start: Start,
-    options: AppOptions,
+    mut options: AppOptions,
     on_active: Option<ActivationHandler>,
 ) -> std::process::ExitCode {
     /// The app, moved to the UI thread.
@@ -788,6 +791,18 @@ fn run(
     // so clones the caller kept are never used again and the reference
     // counts are never changed from two threads at once.
     unsafe impl Send for Job {}
+    let _instance = if options.single_instance && options.preclaimed_instance.is_none() {
+        match crate::claim_single_instance(&options.app_id, options.instance_key.as_deref()) {
+            crate::Claim::Owned(guard) => {
+                options.preclaimed_instance = Some(guard.property());
+                Some(guard)
+            }
+            crate::Claim::Forwarded => return std::process::ExitCode::SUCCESS,
+            crate::Claim::Failed => return std::process::ExitCode::FAILURE,
+        }
+    } else {
+        None
+    };
     let job = Job(start, options, on_active);
     let (done, ended) = std::sync::mpsc::channel();
     let ui = std::thread::Builder::new()
@@ -890,7 +905,7 @@ fn run_on_this_thread(
         &options.schemes,
         &options.file_types,
         options.instance_key.as_deref(),
-        options.single_instance,
+        options.preclaimed_instance.as_ref(),
     ) {
         crate::linking::Start::Run(owner) => owner,
         crate::linking::Start::Forwarded => return std::process::ExitCode::SUCCESS,

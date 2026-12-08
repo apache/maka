@@ -103,8 +103,10 @@ impl Icon {
 
 impl Drop for Item {
     fn drop(&mut self) {
-        if self.added.replace(false) {
-            notify(NIM_DELETE, &self.data());
+        if self.added.get() && !notify(NIM_DELETE, &self.data()) {
+            let message = format!("tray: NIM_DELETE failed for hwnd {:?}", self.hwnd);
+            log::warn!("{message}");
+            crate::app::debug_output(&message);
         }
         self.icon.release();
     }
@@ -117,13 +119,7 @@ thread_local! {
 /// Removes the icon synchronously on the owning UI thread. This is required
 /// before the shell's `std::process::exit` path, which bypasses `Drop`.
 pub(crate) fn remove() {
-    let item = ITEM.with(|slot| slot.borrow_mut().take());
-    if let Some(item) = item
-        && item.added.replace(false)
-        && !notify(NIM_DELETE, &item.data())
-    {
-        log::warn!("tray: NIM_DELETE failed for hwnd {:?}", item.hwnd);
-    }
+    drop(ITEM.with(|slot| slot.borrow_mut().take()));
 }
 
 /// Shows, changes or removes (`None`) the app's icon.

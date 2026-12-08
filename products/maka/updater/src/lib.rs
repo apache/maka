@@ -57,8 +57,7 @@ pub const HOST_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const HOST_STOP_POLL: Duration = Duration::from_millis(100);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
-#[cfg(unix)]
-const WAIT_LIMIT_SECS: u64 = 15;
+pub const WAIT_LIMIT_SECS: u64 = 15;
 
 /// Update channel stamped at build time. Channels are strictly isolated:
 /// nightly builds only track nightly prereleases, release builds only track

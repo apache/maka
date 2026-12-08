@@ -103,20 +103,16 @@ pub(crate) enum Start {
     Failed,
 }
 
-/// Registers `schemes` and `file_types` for the app `id` named `name`,
-/// reads the launch's URLs and files and, when an instance of the app
-/// already runs, forwards them to it, or with `single_instance` the whole
-/// launch. On the UI thread, before the window opens. Does nothing without
-/// schemes, file types or `single_instance`.
+/// Prepares UI-thread link handling; a preclaimed window only needs its property.
 pub(crate) fn start(
     id: &str,
     name: &str,
     schemes: &[String],
     file_types: &[FileType],
     instance_key: Option<&[u8]>,
-    single_instance: bool,
+    preclaimed: Option<&PreclaimedInstance>,
 ) -> Start {
-    if schemes.is_empty() && file_types.is_empty() && !single_instance {
+    if schemes.is_empty() && file_types.is_empty() && preclaimed.is_none() {
         return Start::Run(None);
     }
     SCHEMES.with(|s| *s.borrow_mut() = schemes.to_vec());
@@ -136,31 +132,22 @@ pub(crate) fn start(
         .skip(1)
         .filter_map(|arg| launch_url(&arg, cwd.as_deref(), schemes, file_types))
         .collect();
+    if let Some(property) = preclaimed {
+        LAUNCH.with(|l| *l.borrow_mut() = urls);
+        PROPERTY.with(|p| *p.borrow_mut() = Some(property.0.clone()));
+        return Start::Run(None);
+    }
     let identity = instance_identity(id, instance_key);
     let property = property(&identity);
     PROPERTY.with(|p| *p.borrow_mut() = Some(property.clone()));
-    let mutex = HSTRING::from(format!("Local\\nsh-app-{}", sanitize(&identity)));
-    let (handle, first) = match open_instance(&mutex, single_instance) {
-        Ok(owner) => owner,
+    let (handle, first) = match open_instance(&mutex_name(&identity), false) {
+        Ok(open) => open,
         Err(error) => {
-            log::error!("cannot establish desktop instance ownership: {error}");
+            report_failure(&format!("cannot open desktop instance mutex: {error}"));
             return Start::Failed;
         }
     };
-    if !first && single_instance {
-        let launch = nsh_core::single_instance::SecondInstance::current();
-        let data = launch.to_json().to_string().into_bytes();
-        if forward(&property, COPY_INSTANCE, &data) {
-            return Start::Forwarded;
-        }
-        // Only a signalled/abandoned mutex allows takeover after failed IPC.
-        if !take_over(&handle) {
-            log::error!(
-                "desktop instance did not acknowledge activation; refusing a second window"
-            );
-            return Start::Failed;
-        }
-    } else if !first && !urls.is_empty() {
+    if !first && !urls.is_empty() {
         let all = urls.iter().all(|url| {
             let data: Vec<u8> = url.encode_utf16().flat_map(u16::to_le_bytes).collect();
             forward(&property, COPY_LINK, &data)
@@ -172,6 +159,89 @@ pub(crate) fn start(
     }
     LAUNCH.with(|l| *l.borrow_mut() = urls);
     Start::Run(Some(handle))
+}
+
+/// Identifies the receiving window without transferring mutex ownership.
+#[derive(Clone, Debug)]
+pub struct PreclaimedInstance(HSTRING);
+
+/// A Win32 mutex must be released on the thread which acquired it.
+pub struct InstanceGuard {
+    handle: OwnedHandle,
+    property: PreclaimedInstance,
+    thread: std::marker::PhantomData<Rc<()>>,
+}
+
+impl InstanceGuard {
+    /// Window property to pass in [`crate::AppOptions::preclaimed_instance`].
+    pub fn property(&self) -> PreclaimedInstance {
+        self.property.clone()
+    }
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard is !Send and owns the mutex on this thread.
+        if let Err(error) = unsafe {
+            windows::Win32::System::Threading::ReleaseMutex(HANDLE(self.handle.as_raw_handle()))
+        } {
+            report_failure(&format!("cannot release desktop instance mutex: {error}"));
+        }
+    }
+}
+
+/// Outcome of claiming an application instance for this launch.
+pub enum Claim {
+    /// Keep the guard on this thread for the lifetime of the application.
+    Owned(InstanceGuard),
+    /// A running window acknowledged this launch.
+    Forwarded,
+    /// Ownership or delivery could not be established; do not start another window.
+    Failed,
+}
+
+fn report_failure(message: &str) {
+    log::error!("{message}");
+    crate::app::debug_output(message);
+}
+
+fn mutex_name(identity: &str) -> HSTRING {
+    HSTRING::from(format!("Local\\nsh-app-{}", sanitize(identity)))
+}
+
+/// Claims the named instance or forwards this launch to its owner before UI startup.
+pub fn claim_single_instance(id: &str, key: Option<&[u8]>) -> Claim {
+    let identity = instance_identity(id, key);
+    let property = property(&identity);
+    let mutex = mutex_name(&identity);
+    let (handle, first) = match open_instance(&mutex, true) {
+        Ok(owner) => owner,
+        Err(error) => {
+            report_failure(&format!(
+                "cannot establish desktop instance ownership: {error}"
+            ));
+            return Claim::Failed;
+        }
+    };
+    if !first {
+        let launch = nsh_core::single_instance::SecondInstance::current();
+        let data = launch.to_json().to_string().into_bytes();
+        if forward(&property, COPY_INSTANCE, &data) {
+            return Claim::Forwarded;
+        }
+        // Only a signalled/abandoned mutex allows takeover after failed IPC.
+        if !take_over(&handle) {
+            report_failure(
+                "desktop instance did not acknowledge activation; refusing a second window",
+            );
+            return Claim::Failed;
+        }
+    }
+    Claim::Owned(InstanceGuard {
+        handle,
+        property: PreclaimedInstance(property),
+        thread: Default::default(),
+    })
 }
 
 fn open_instance(name: &HSTRING, own: bool) -> std::io::Result<(OwnedHandle, bool)> {
@@ -618,7 +688,7 @@ mod tests {
         assert_eq!(launch_url("notes.txt", Some(&dir), &[], &types), None);
         assert_eq!(launch_url("missing.mp4", Some(&dir), &[], &types), None);
         assert_eq!(launch_url("clip.mp4", Some(&dir), &[], &[]), None);
-        let _ = std::fs::remove_dir_all(dir);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -634,10 +704,7 @@ mod tests {
         let Ok(id) = std::env::var("NSH_TEST_FORWARD_TO") else {
             return;
         };
-        if matches!(
-            start(&id, "Test", &[], &[], Some(b"A"), true),
-            Start::Forwarded
-        ) {
+        if matches!(claim_single_instance(&id, Some(b"A")), Claim::Forwarded) {
             std::process::exit(42);
         }
         panic!("child did not receive the owner's acknowledgement");
@@ -650,60 +717,78 @@ mod tests {
         };
 
         let id = format!("nsh-test-link-{}", std::process::id());
-        let Start::Run(Some(_other)) = start(&id, "Test", &[], &[], Some(b"B"), true) else {
+        let Claim::Owned(_other) = claim_single_instance(&id, Some(b"B")) else {
             panic!("other root was not independent");
         };
-        let Start::Run(Some(_owner)) = start(&id, "Test", &[], &[], Some(b"A"), true) else {
+        let Claim::Owned(owner) = claim_single_instance(&id, Some(b"A")) else {
             panic!("could not claim owner");
         };
-        let view = crate::AppView::new(None, Default::default()).unwrap();
-        attach(view.surface());
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "linking::tests::forwarded_process"])
-            .env("NSH_TEST_FORWARD_TO", id)
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        let status = loop {
-            let mut msg = MSG::default();
-            // SAFETY: only the hidden test window's thread pumps its messages.
-            unsafe {
-                while PeekMessageW(&mut msg, Some(view.hwnd()), 0, 0, PM_REMOVE).as_bool() {
-                    DispatchMessageW(&msg);
+        let property = owner.property();
+        std::thread::spawn(move || {
+            assert!(matches!(
+                start(&id, "Test", &[], &[], None, Some(&property)),
+                Start::Run(None)
+            ));
+            let view = crate::AppView::new(None, Default::default()).unwrap();
+            attach(view.surface());
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "linking::tests::forwarded_process"])
+                .env("NSH_TEST_FORWARD_TO", id)
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let status = loop {
+                let mut msg = MSG::default();
+                // SAFETY: only the hidden test window's thread pumps its messages.
+                unsafe {
+                    while PeekMessageW(&mut msg, Some(view.hwnd()), 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
                 }
-            }
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                break child.wait().unwrap();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
-        unsafe { DestroyWindow(view.hwnd()).unwrap() };
-        assert_eq!(status.code(), Some(42));
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    break child.wait().unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            unsafe { DestroyWindow(view.hwnd()).unwrap() };
+            assert_eq!(status.code(), Some(42));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
-    fn failed_delivery_only_allows_takeover_after_owner_exits() {
-        let name = HSTRING::from(format!("Local\\nsh-test-owner-{}", std::process::id()));
+    fn dropping_guard_releases_mutex_without_abandonment() {
+        let name = format!("nsh-test-owner-{}", std::process::id());
         let (ready, started) = std::sync::mpsc::channel();
         let (finish, done) = std::sync::mpsc::channel::<()>();
         let other = name.clone();
         let owner = std::thread::spawn(move || {
-            let (_guard, first) = open_instance(&other, true).unwrap();
-            assert!(first);
+            let Claim::Owned(_guard) = claim_single_instance(&other, None) else {
+                panic!("not first")
+            };
             ready.send(()).unwrap();
             let _ = done.recv();
         });
         started.recv().unwrap();
-        let (contender, first) = open_instance(&name, true).unwrap();
+        let (contender, first) = open_instance(&mutex_name(&name), false).unwrap();
         assert!(!first);
         assert!(!take_over(&contender));
         drop(finish);
         owner.join().unwrap();
-        assert!(take_over(&contender));
+        use windows::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::Threading::{ReleaseMutex, WaitForSingleObject},
+        };
+        let handle = HANDLE(contender.as_raw_handle());
+        unsafe {
+            assert_eq!(WaitForSingleObject(handle, 0), WAIT_OBJECT_0);
+            ReleaseMutex(handle).unwrap();
+        }
     }
 
     #[test]
