@@ -594,7 +594,11 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
               <SettingsButton
                 label={tr('Remove')}
                 tone="danger"
-                disabled={owner.disabled() || owner.removingGroup() !== null}
+                disabled={
+                  owner.disabled() ||
+                  owner.removingGroup() !== null ||
+                  owner.checkingUpdate() !== null
+                }
                 onPress={() => owner.requestRemove(group())}
               />
             }

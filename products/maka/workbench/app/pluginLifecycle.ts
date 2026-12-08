@@ -167,7 +167,7 @@ export function hasAvailableUpdate(
 
 /**
  * Infers the originating GitHub "owner/repo" slug from a community-installed group's baseName
- * ("community-{owner}--{repo}", with optional numeric collision suffix "-2").
+ * ("community-{owner}--{repo}").
  * GitHub usernames cannot contain "--", so splitting on the first "--" is unambiguous.
  */
 export function inferCommunityRepoFromBaseName(baseName: string): string | null {
@@ -231,7 +231,7 @@ function sameTarget(a: Target, b: Target): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function targetReferencesAnyRoot(target: Target, names: ReadonlySet<string>): boolean {
+export function targetReferencesAnyRoot(target: Target, names: ReadonlySet<string>): boolean {
   return target.kind === 'instance' && target.path.length === 1 && names.has(target.path[0]);
 }
 
@@ -344,9 +344,13 @@ export type InPlaceUpgradePlan = {
   localHosts: Map<string | null, string>;
 };
 
-function preferredSuffixForUse(usePackage: PackageUse, hasAnyHost: boolean): string {
+function preferredSuffixForUse(
+  usePackage: PackageUse,
+  hasAnyHost: boolean,
+  baseOccupied: boolean,
+): string {
   if (usePackage === 'composition') return '';
-  if (usePackage === 'host') return '';
+  if (usePackage === 'host') return baseOccupied ? '-host' : '';
   if (typeof usePackage === 'object' && 'hostEntry' in usePackage) {
     return `-${usePackage.hostEntry}`;
   }
@@ -430,7 +434,7 @@ export function planInPlaceUpgrade(params: {
       ...missingUses.filter((usePackage) => hostEntryKey(usePackage) === undefined),
     ];
     for (const usePackage of orderedMissing) {
-      const suffix = preferredSuffixForUse(usePackage, hasAnyHost);
+      const suffix = preferredSuffixForUse(usePackage, hasAnyHost, activeTaken.has(group.baseName));
       const base = allocateGroupBase(group.baseName, [suffix], activeTaken);
       const instanceName = `${base}${suffix}`;
       activeTaken.add(instanceName);
@@ -497,7 +501,44 @@ export function reconcileAgentToolProviders(params: {
 }
 
 /**
+ * Reconciles an existing import's bound targets on a kept instance when one or more companion
+ * instances are being removed during an upgrade. Returns null when no current target is affected.
+ */
+export function reconcileExistingImportTargets(params: {
+  currentTargets: readonly Target[];
+  removedNames: ReadonlySet<string>;
+  replacementTargets: readonly Target[];
+  cardinality: { kind: 'one' } | { kind: 'optional' } | { kind: 'many'; max?: number | null };
+}): Target[] | null {
+  const { currentTargets, removedNames, replacementTargets, cardinality } = params;
+  if (
+    removedNames.size === 0 ||
+    !currentTargets.some((target) => targetReferencesAnyRoot(target, removedNames))
+  ) {
+    return null;
+  }
+  const next: Target[] = [];
+  for (const target of currentTargets) {
+    if (targetReferencesAnyRoot(target, removedNames)) continue;
+    if (!next.some((existing) => sameTarget(existing, target))) {
+      next.push(target);
+    }
+  }
+  const maxTargets = cardinality.kind === 'many' ? (cardinality.max ?? null) : 1;
+  for (const target of replacementTargets) {
+    if (maxTargets !== null && next.length >= maxTargets) break;
+    if (targetReferencesAnyRoot(target, removedNames)) continue;
+    if (!next.some((existing) => sameTarget(existing, target))) {
+      next.push(target);
+    }
+  }
+  return next;
+}
+
+/**
  * Assembles the final single atomic editComposition change list for an in-place upgrade.
+ * Removals run before insertions so shape transitions that reuse an instance name succeed
+ * in editComposition's per-step materialization checks.
  */
 export function buildUpgradeCompositionEdits(params: {
   plan: InPlaceUpgradePlan;
@@ -507,6 +548,10 @@ export function buildUpgradeCompositionEdits(params: {
 }): CompositionChange[] {
   const { plan, updateBindings, insertBindings, nextAgentToolProviders } = params;
   const edits: CompositionChange[] = [];
+
+  for (const removal of plan.removals) {
+    edits.push({ kind: 'remove', name: removal.name });
+  }
 
   for (const insert of plan.insertions) {
     edits.push({
@@ -536,10 +581,6 @@ export function buildUpgradeCompositionEdits(params: {
       configuration: {},
       bindings: { toolProviders: nextAgentToolProviders },
     });
-  }
-
-  for (const removal of plan.removals) {
-    edits.push({ kind: 'remove', name: removal.name });
   }
 
   return edits;

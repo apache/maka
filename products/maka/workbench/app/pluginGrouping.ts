@@ -78,6 +78,21 @@ function compareMembers(a: ManagedInstance, b: ManagedInstance): number {
 }
 
 export function groupManagedInstances(instances: readonly ManagedInstance[]): PluginEntryGroup[] {
+  // Collect exact base names per package so a companion default host named "<base>-host"
+  // (allocated when "<base>" was already occupied by an existing UI instance) groups with
+  // its siblings without splitting standalone repositories literally ending in "-host".
+  const basesByPackage = new Map<string, Set<string>>();
+  for (const instance of instances) {
+    const baseName = baseInstanceName(instance);
+    if (baseName === null) continue;
+    let bases = basesByPackage.get(instance.package.id);
+    if (!bases) {
+      bases = new Set();
+      basesByPackage.set(instance.package.id, bases);
+    }
+    bases.add(baseName);
+  }
+
   const buckets = new Map<
     string,
     { baseName: string; members: ManagedInstance[]; uses: Set<string> }[]
@@ -85,7 +100,25 @@ export function groupManagedInstances(instances: readonly ManagedInstance[]): Pl
   const ordered: { baseName: string; members: ManagedInstance[]; uses: Set<string> }[] = [];
 
   for (const instance of instances) {
-    const baseName = baseInstanceName(instance);
+    let baseName = baseInstanceName(instance);
+    if (
+      baseName !== null &&
+      (instance.usePackage === 'host' || !instance.usePackage) &&
+      baseName.endsWith('-host') &&
+      baseName.length > 5
+    ) {
+      const stripped = baseName.slice(0, -5);
+      const pkgBases = basesByPackage.get(instance.package.id);
+      const hasCompanionAtExact = instances.some(
+        (other) =>
+          other !== instance &&
+          other.package.id === instance.package.id &&
+          baseInstanceName(other) === baseName,
+      );
+      if (!hasCompanionAtExact && pkgBases?.has(stripped)) {
+        baseName = stripped;
+      }
+    }
     const useKey = entryUseKey(instance.usePackage);
     if (baseName === null) {
       ordered.push({

@@ -88,32 +88,51 @@ async fn fetch_repository(
     full_name: String,
     fallback_description: Option<String>,
     locale: &str,
-) -> Repository {
+    strict_probe: bool,
+) -> Result<Repository, String> {
     let bundle_url =
         format!("https://github.com/{full_name}/releases/latest/download/plugin.maka-plugin");
-    let (manifest, probe) = tokio::join!(
-        manifest(client, &full_name),
+    let (head_manifest, probe_result) = tokio::join!(
+        manifest_at(client, &full_name, "HEAD"),
         inspect_release_bundle(no_redirect_client, &bundle_url),
     );
+    let probe = match probe_result {
+        Ok(probe) => probe,
+        Err(error) if strict_probe => return Err(error),
+        Err(_) => ReleaseProbe::default(),
+    };
+    let release_manifest = if probe.installable {
+        if let Some(tag) = probe.release_tag.as_deref() {
+            manifest_at(client, &full_name, tag).await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let metadata = release_manifest
+        .as_ref()
+        .or(head_manifest.as_ref())
+        .unwrap_or(&serde_json::Value::Null);
     let field = |key: &str| {
-        manifest["localizations"][locale][key]
+        metadata["localizations"][locale][key]
             .as_str()
-            .or_else(|| manifest[key].as_str())
+            .or_else(|| metadata[key].as_str())
             .filter(|text| !text.trim().is_empty())
     };
-    let version = resolve_remote_version(&manifest, &probe);
-    Repository {
-        category: category(&manifest).into(),
+    let version = resolve_remote_version(release_manifest.as_ref(), &probe);
+    Ok(Repository {
+        category: category(metadata).into(),
         title: field("displayName").unwrap_or_default().into(),
         installable: probe.installable,
         name: full_name,
-        id: manifest["id"].as_str().map(str::to_owned),
+        id: metadata["id"].as_str().map(str::to_owned),
         description: field("description")
             .map(str::to_owned)
             .or(fallback_description)
             .unwrap_or_default(),
         version,
-    }
+    })
 }
 
 pub async fn search(text: String, page: u32, locale: String) -> Result<Page, String> {
@@ -172,8 +191,10 @@ pub async fn search(text: String, page: u32, locale: String) -> Result<Page, Str
                 item.full_name,
                 item.description,
                 &locale,
+                false,
             )
-            .await;
+            .await
+            .expect("non-strict search probe never fails");
             (index, repo)
         });
     }
@@ -195,50 +216,77 @@ pub async fn inspect(repo: String, locale: String) -> Result<Repository, String>
     }
     let client = build_client(true)?;
     let no_redirect_client = build_client(false)?;
-    Ok(fetch_repository(&client, &no_redirect_client, repo, None, &locale).await)
+    fetch_repository(&client, &no_redirect_client, repo, None, &locale, true).await
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeStatus {
+    Available,
+    Redirect,
+    Unavailable,
+}
+
+fn classify_probe_status(status: reqwest::StatusCode) -> Result<ProbeStatus, String> {
+    if status.is_success() {
+        return Ok(ProbeStatus::Available);
+    }
+    if status.is_redirection() {
+        return Ok(ProbeStatus::Redirect);
+    }
+    if matches!(
+        status,
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+    ) {
+        return Ok(ProbeStatus::Unavailable);
+    }
+    Err(format!(
+        "Could not check plugin release (HTTP {}).",
+        status.as_u16()
+    ))
 }
 
 // Follow GitHub's latest-release and asset redirects without downloading the package,
 // capturing the resolved release tag from /releases/download/<tag>/... along the way.
-async fn inspect_release_bundle(client: &reqwest::Client, url: &str) -> ReleaseProbe {
+async fn inspect_release_bundle(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<ReleaseProbe, String> {
     const MAX_REDIRECTS: usize = 10;
-    let Ok(mut current) = url::Url::parse(url) else {
-        return ReleaseProbe::default();
-    };
+    let mut current = url::Url::parse(url).map_err(|e| e.to_string())?;
     let mut release_tag = None;
     for _ in 0..=MAX_REDIRECTS {
-        let Ok(response) = client.head(current.clone()).send().await else {
-            return ReleaseProbe::default();
-        };
-        let status = response.status();
-        if status.is_success() {
-            return ReleaseProbe {
-                installable: true,
-                release_tag,
-            };
+        let response = client
+            .head(current.clone())
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        match classify_probe_status(response.status())? {
+            ProbeStatus::Available => {
+                return Ok(ReleaseProbe {
+                    installable: true,
+                    release_tag,
+                });
+            }
+            ProbeStatus::Unavailable => {
+                return Ok(ReleaseProbe::default());
+            }
+            ProbeStatus::Redirect => {}
         }
-        if !status.is_redirection() {
-            return ReleaseProbe::default();
-        }
-        let Some(location) = response
+        let location = response
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|value| value.to_str().ok())
-        else {
-            return ReleaseProbe::default();
-        };
-        let Ok(next) = current.join(location) else {
-            return ReleaseProbe::default();
-        };
+            .ok_or_else(|| "Unexpected redirect while checking plugin release.".to_owned())?;
+        let next = current.join(location).map_err(|e| e.to_string())?;
         if next.scheme() != "https" {
-            return ReleaseProbe::default();
+            return Err("Unexpected non-HTTPS redirect while checking plugin release.".into());
         }
         if release_tag.is_none() {
             release_tag = extract_release_tag(&next);
         }
         current = next;
     }
-    ReleaseProbe::default()
+    Err("Too many redirects while checking plugin release.".into())
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -304,23 +352,28 @@ fn looks_like_version(raw: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn resolve_remote_version(manifest: &serde_json::Value, probe: &ReleaseProbe) -> Option<String> {
+fn resolve_remote_version(
+    release_manifest: Option<&serde_json::Value>,
+    probe: &ReleaseProbe,
+) -> Option<String> {
     // Never advertise an update version when the latest release asset is unavailable.
     if !probe.installable {
         return None;
     }
-    if let Some(tag) = probe
+    // Prefer the manifest committed at the published release tag so version reporting
+    // stays aligned with the bundle's own maka.extension.json and never reads HEAD bumps.
+    if let Some(version) = release_manifest
+        .and_then(|manifest| manifest["version"].as_str())
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+    {
+        return Some(version.to_owned());
+    }
+    probe
         .release_tag
         .as_deref()
         .map(str::trim)
         .filter(|tag| !tag.is_empty() && looks_like_version(tag))
-    {
-        return Some(tag.to_owned());
-    }
-    manifest["version"]
-        .as_str()
-        .map(str::trim)
-        .filter(|version| !version.is_empty())
         .map(str::to_owned)
 }
 
@@ -353,24 +406,60 @@ fn category(manifest: &serde_json::Value) -> &'static str {
     "unknown"
 }
 
-async fn manifest(client: &reqwest::Client, repo: &str) -> serde_json::Value {
-    let url = format!("https://raw.githubusercontent.com/{repo}/HEAD/maka.extension.json");
-    let Ok(mut response) = client.get(url).send().await else {
-        return serde_json::Value::Null;
+fn raw_manifest_url(repo: &str, git_ref: &str) -> Option<url::Url> {
+    if !valid_repo_slug(repo) {
+        return None;
+    }
+    let mut parts = repo.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
     };
-    let mut bytes = Vec::new();
-    if response.status().is_success() {
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if bytes.len() + chunk.len() <= 1024 * 1024 => {
-                    bytes.extend_from_slice(&chunk)
-                }
-                Ok(None) => break,
-                _ => return serde_json::Value::Null,
+    let mut url = url::Url::parse("https://raw.githubusercontent.com").ok()?;
+    {
+        let mut segments = url.path_segments_mut().ok()?;
+        segments.push(owner);
+        segments.push(name);
+        let mut pushed_ref = false;
+        for part in git_ref.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return None;
             }
+            segments.push(part);
+            pushed_ref = true;
+        }
+        if !pushed_ref {
+            return None;
+        }
+        segments.push("maka.extension.json");
+    }
+    Some(url)
+}
+
+async fn manifest_at(
+    client: &reqwest::Client,
+    repo: &str,
+    git_ref: &str,
+) -> Option<serde_json::Value> {
+    let url = raw_manifest_url(repo, git_ref)?;
+    let Ok(mut response) = client.get(url).send().await else {
+        return None;
+    };
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if bytes.len() + chunk.len() <= 1024 * 1024 => {
+                bytes.extend_from_slice(&chunk)
+            }
+            Ok(None) => break,
+            _ => return None,
         }
     }
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .filter(serde_json::Value::is_object)
 }
 
 #[cfg(test)]
@@ -409,13 +498,13 @@ mod tests {
     }
 
     #[test]
-    fn resolves_remote_version_only_for_installable_releases() {
-        let head_manifest = json!({ "version": "0.4.0" });
+    fn resolves_remote_version_from_release_tag_manifest_without_head_fallback() {
+        let tag_manifest = json!({ "version": "0.2.0" });
 
-        // Unreleased bump on HEAD must never report an update if release asset is missing.
+        // Never report an update version when the release asset is unavailable.
         assert_eq!(
             resolve_remote_version(
-                &head_manifest,
+                Some(&tag_manifest),
                 &ReleaseProbe {
                     installable: false,
                     release_tag: Some("v0.3.0".into()),
@@ -424,36 +513,37 @@ mod tests {
             None
         );
 
-        // Published versioned release tag takes precedence over unreleased HEAD manifest bump.
+        // Tag manifest version takes precedence over the git tag label so a tag whose
+        // packaged maka.extension.json stayed at 0.2.0 never triggers an infinite update loop.
         assert_eq!(
             resolve_remote_version(
-                &head_manifest,
+                Some(&tag_manifest),
                 &ReleaseProbe {
                     installable: true,
                     release_tag: Some("v0.3.0".into()),
                 }
             )
             .as_deref(),
-            Some("v0.3.0")
+            Some("0.2.0")
         );
 
-        // Non-version rolling release tags fall back to manifest version.
+        // Non-SemVer rolling tags use the manifest at that release tag (not HEAD).
         assert_eq!(
             resolve_remote_version(
-                &head_manifest,
+                Some(&tag_manifest),
                 &ReleaseProbe {
                     installable: true,
                     release_tag: Some("latest".into()),
                 }
             )
             .as_deref(),
-            Some("0.4.0")
+            Some("0.2.0")
         );
 
-        // Missing manifest version still surfaces versioned release tag.
+        // When the release tag manifest is missing or lacks version, SemVer tags still work.
         assert_eq!(
             resolve_remote_version(
-                &json!({}),
+                Some(&json!({})),
                 &ReleaseProbe {
                     installable: true,
                     release_tag: Some("v0.2.1".into()),
@@ -461,6 +551,74 @@ mod tests {
             )
             .as_deref(),
             Some("v0.2.1")
+        );
+
+        // Non-SemVer tag without a tag manifest version returns None rather than falling back to HEAD.
+        assert_eq!(
+            resolve_remote_version(
+                None,
+                &ReleaseProbe {
+                    installable: true,
+                    release_tag: Some("latest".into()),
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn builds_raw_manifest_urls_safely_for_release_tags() {
+        assert_eq!(
+            raw_manifest_url("acme/demo", "v0.3.0").map(|u| u.to_string()),
+            Some("https://raw.githubusercontent.com/acme/demo/v0.3.0/maka.extension.json".into())
+        );
+        assert_eq!(
+            raw_manifest_url("acme/demo", "releases/v0.3.0").map(|u| u.to_string()),
+            Some(
+                "https://raw.githubusercontent.com/acme/demo/releases/v0.3.0/maka.extension.json"
+                    .into()
+            )
+        );
+        assert_eq!(raw_manifest_url("acme/demo", "../main"), None);
+        assert_eq!(raw_manifest_url("acme/demo", ""), None);
+    }
+
+    #[test]
+    fn classifies_probe_http_status_between_missing_release_and_errors() {
+        assert_eq!(
+            classify_probe_status(reqwest::StatusCode::OK),
+            Ok(ProbeStatus::Available)
+        );
+        assert_eq!(
+            classify_probe_status(reqwest::StatusCode::FOUND),
+            Ok(ProbeStatus::Redirect)
+        );
+        assert_eq!(
+            classify_probe_status(reqwest::StatusCode::NOT_FOUND),
+            Ok(ProbeStatus::Unavailable)
+        );
+        assert_eq!(
+            classify_probe_status(reqwest::StatusCode::GONE),
+            Ok(ProbeStatus::Unavailable)
+        );
+        assert!(classify_probe_status(reqwest::StatusCode::TOO_MANY_REQUESTS).is_err());
+        assert!(classify_probe_status(reqwest::StatusCode::SERVICE_UNAVAILABLE).is_err());
+        assert!(classify_probe_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR).is_err());
+    }
+
+    #[tokio::test]
+    async fn inspect_release_bundle_surfaces_transport_errors_instead_of_unavailable() {
+        // Bind and immediately close a local port so HEAD fails deterministically with connection refused.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = build_client(false).unwrap();
+        let url = format!("http://{addr}/releases/latest/download/plugin.maka-plugin");
+        let result = inspect_release_bundle(&client, &url).await;
+        assert!(
+            result.is_err(),
+            "transport failure must return Err instead of Ok(installable: false): {result:?}"
         );
     }
 

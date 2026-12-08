@@ -34,6 +34,7 @@ import {
   matchCommunityRepo,
   planInPlaceUpgrade,
   reconcileAgentToolProviders,
+  reconcileExistingImportTargets,
   resolveCommunityRepoSlug,
 } from '../app/pluginLifecycle.ts';
 
@@ -290,12 +291,43 @@ test('planInPlaceUpgrade handles companion entry addition (UI-only -> Host + UI)
     addHostPlan.updates.map((u) => u.name),
     ['community-acme--demo'],
   );
-  // Since 'community-acme--demo' is already held by the existing UI instance, the new host gets a non-colliding name.
+  // Since 'community-acme--demo' is already held by the existing UI instance, the new host gets '-host'
+  // so both instances remain in a single PluginEntryGroup after reload.
   assert.deepEqual(
     addHostPlan.insertions.map((i) => ({ name: i.name, usePackage: i.usePackage })),
-    [{ name: 'community-acme--demo-2', usePackage: 'host' }],
+    [{ name: 'community-acme--demo-host', usePackage: 'host' }],
   );
-  assert.equal(addHostPlan.localHosts.get(null), 'community-acme--demo-2');
+  assert.equal(addHostPlan.localHosts.get(null), 'community-acme--demo-host');
+
+  // Replay post-upgrade instances through groupManagedInstances: must stay a single group.
+  const postAddHostGroups = groupManagedInstances([
+    makeInstance({
+      path: ['community-acme--demo'],
+      packageId: newPkg.id,
+      revision: newPkg.revision,
+      usePackage: 'ui',
+      removable: true,
+    }),
+    makeInstance({
+      path: ['community-acme--demo-host'],
+      packageId: newPkg.id,
+      revision: newPkg.revision,
+      usePackage: 'host',
+      removable: true,
+    }),
+  ]);
+  assert.equal(postAddHostGroups.length, 1);
+  assert.equal(postAddHostGroups[0].baseName, 'community-acme--demo');
+  assert.equal(inferCommunityRepoFromBaseName(postAddHostGroups[0].baseName), 'acme/demo');
+  assert.equal(
+    isGroupAtRevision(postAddHostGroups[0], newPkg, {
+      host: true,
+      hosts: [],
+      ui: true,
+      composition: false,
+    }),
+    true,
+  );
 
   // 2. v1 Host + UI -> v2 drops companion Host
   const [hostAndUiGroup] = groupManagedInstances([
@@ -402,4 +434,126 @@ test('inferCommunityRepoFromBaseName and matchCommunityRepo handle community slu
     }),
   ]);
   assert.equal(resolveCommunityRepoSlug(builtin, []), null);
+});
+
+test('buildUpgradeCompositionEdits removes replaced entries before same-name insertions on shape switches', () => {
+  const newPkg = { id: 'community.demo', revision: 'sha256-4444' };
+  const [hostOnlyGroup] = groupManagedInstances([
+    makeInstance({
+      path: ['community-acme--demo'],
+      packageId: newPkg.id,
+      revision: 'sha256-1111',
+      usePackage: 'host',
+      removable: true,
+    }),
+  ]);
+
+  const plan = planInPlaceUpgrade({
+    group: hostOnlyGroup,
+    pkg: newPkg,
+    entries: { host: false, hosts: [], ui: true, composition: false },
+    takenNames: new Set(['community-acme--demo']),
+  });
+  assert.deepEqual(
+    plan.removals.map((r) => r.name),
+    ['community-acme--demo'],
+  );
+  assert.deepEqual(
+    plan.insertions.map((i) => ({ name: i.name, usePackage: i.usePackage })),
+    [{ name: 'community-acme--demo', usePackage: 'ui' }],
+  );
+
+  const edits = buildUpgradeCompositionEdits({
+    plan,
+    nextAgentToolProviders: [{ kind: 'instance', path: ['builtin'], export: 'tools' }],
+  });
+  assert.deepEqual(
+    edits.map((edit) => ({ kind: edit.kind, name: edit.name })),
+    [
+      { kind: 'remove', name: 'community-acme--demo' },
+      { kind: 'insert', name: 'community-acme--demo' },
+      { kind: 'update', name: 'agent' },
+    ],
+  );
+
+  // Composition -> Host + UI also removes the old root before inserting the new host with the same name.
+  const [compGroup] = groupManagedInstances([
+    makeInstance({
+      path: ['community-acme--demo'],
+      packageId: newPkg.id,
+      revision: 'sha256-1111',
+      usePackage: 'composition',
+      removable: true,
+    }),
+  ]);
+  const compPlan = planInPlaceUpgrade({
+    group: compGroup,
+    pkg: newPkg,
+    entries: { host: true, hosts: [], ui: true, composition: false },
+    takenNames: new Set(['community-acme--demo']),
+  });
+  const compEdits = buildUpgradeCompositionEdits({ plan: compPlan });
+  assert.deepEqual(
+    compEdits.map((edit) => ({ kind: edit.kind, name: edit.name })),
+    [
+      { kind: 'remove', name: 'community-acme--demo' },
+      { kind: 'insert', name: 'community-acme--demo' },
+      { kind: 'insert', name: 'community-acme--demo-ui' },
+    ],
+  );
+});
+
+test('reconcileExistingImportTargets rebinds kept imports whose target was removed during upgrade', () => {
+  const removedNames = new Set(['community-acme--demo']);
+  const oldHostTarget = { kind: 'instance', path: ['community-acme--demo'], export: 'service' };
+  const newWorkerTarget = {
+    kind: 'instance',
+    path: ['community-acme--demo-worker'],
+    export: 'service',
+  };
+  const builtinTarget = { kind: 'instance', path: ['builtin'], export: 'service' };
+
+  // Companion host renamed from default host to named host "worker".
+  assert.deepEqual(
+    reconcileExistingImportTargets({
+      currentTargets: [oldHostTarget],
+      removedNames,
+      replacementTargets: [newWorkerTarget],
+      cardinality: { kind: 'one' },
+    }),
+    [newWorkerTarget],
+  );
+
+  // Optional import whose companion host was removed without replacement clears the dangling target.
+  assert.deepEqual(
+    reconcileExistingImportTargets({
+      currentTargets: [oldHostTarget],
+      removedNames,
+      replacementTargets: [],
+      cardinality: { kind: 'optional' },
+    }),
+    [],
+  );
+
+  // Many-cardinality import preserves unrelated bindings, drops removed host, and appends replacement.
+  assert.deepEqual(
+    reconcileExistingImportTargets({
+      currentTargets: [builtinTarget, oldHostTarget],
+      removedNames,
+      replacementTargets: [oldHostTarget, newWorkerTarget],
+      cardinality: { kind: 'many', max: 2 },
+    }),
+    [builtinTarget, newWorkerTarget],
+  );
+
+  // Unaffected import returns null so its existing binding stays untouched.
+  assert.equal(
+    reconcileExistingImportTargets({
+      currentTargets: [builtinTarget],
+      removedNames,
+      replacementTargets: [newWorkerTarget],
+      cardinality: { kind: 'one' },
+    }),
+    null,
+  );
 });

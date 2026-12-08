@@ -54,7 +54,9 @@ import {
   matchCommunityRepo,
   planInPlaceUpgrade,
   reconcileAgentToolProviders,
+  reconcileExistingImportTargets,
   resolveCommunityRepoSlug,
+  targetReferencesAnyRoot,
 } from './pluginLifecycle';
 import type { UiContext, UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js';
 
@@ -554,6 +556,40 @@ export function createPluginSettings(
     }
     return false;
   };
+  const syncSourceRevision = (nextSource: DeploymentRef) => {
+    batch(() => {
+      const inv = inventory();
+      if (
+        inv &&
+        inv.source.stateDomain === nextSource.stateDomain &&
+        inv.source.deployment === nextSource.deployment
+      ) {
+        inventory.set({ ...inv, source: nextSource });
+      }
+      const detail = detailFields();
+      if (detail?.kind === 'nested') {
+        if (
+          detail.page.source.stateDomain === nextSource.stateDomain &&
+          detail.page.source.deployment === nextSource.deployment
+        ) {
+          detailFields.set({
+            ...detail,
+            page: { ...detail.page, source: nextSource },
+          });
+        }
+      } else if (detail?.kind === 'group') {
+        detailFields.set({
+          kind: 'group',
+          pages: detail.pages.map((entry) =>
+            entry.page.source.stateDomain === nextSource.stateDomain &&
+            entry.page.source.deployment === nextSource.deployment
+              ? { ...entry, page: { ...entry.page, source: nextSource } }
+              : entry,
+          ),
+        });
+      }
+    });
+  };
   const resolveEntryBindings = async (
     source: DeploymentRef,
     pkg: PackageRef,
@@ -561,6 +597,7 @@ export function createPluginSettings(
     localHosts?: Map<string | null, string>,
     selfHostKey?: string | null,
     onlyImports?: ReadonlySet<string>,
+    excludeRoots?: ReadonlySet<string>,
   ) => {
     const page = await host.query('management', 'packageSettings', {
       source,
@@ -607,6 +644,7 @@ export function createPluginSettings(
             }
           } else if (
             candidate.kind === 'bound' &&
+            !(excludeRoots && targetReferencesAnyRoot(candidate.target, excludeRoots)) &&
             !boundTargets.some((existing) => same(existing, candidate.target))
           ) {
             boundTargets.push(candidate.target);
@@ -739,12 +777,22 @@ export function createPluginSettings(
     },
     async checkGroupUpdate(group: PluginEntryGroup, locale: string) {
       const slug = this.communitySlugForGroup(group);
-      if (!slug || disabled() || checkingUpdate() !== null) return;
+      if (
+        !slug ||
+        disabled() ||
+        checkingUpdate() !== null ||
+        confirmingRemove() !== null ||
+        removingGroup() !== null
+      ) {
+        return;
+      }
       checkingUpdate.set(group.id);
       if (updateFeedback()?.groupId === group.id) updateFeedback.set(null);
       try {
         const found = await nativeHost.communityPlugin(slug, locale);
         if (!alive) return;
+        const currentGroup = allGroups().find((candidate) => candidate.id === group.id);
+        if (!currentGroup) return;
         const key = found.name.toLowerCase();
         inspectedRepos.set({ ...inspectedRepos(), [key]: found });
         if (communityRows().some((row) => row.name.toLowerCase() === key)) {
@@ -757,27 +805,30 @@ export function createPluginSettings(
         }
         if (!found.installable) {
           updateFeedback.set({
-            groupId: group.id,
+            groupId: currentGroup.id,
             kind: 'unavailable',
             text: tr('No published release found for this plugin.'),
           });
-        } else if (hasAvailableUpdate(group, found)) {
-          const transition = formatVersionTransition(groupInstalledVersion(group), found.version);
+        } else if (hasAvailableUpdate(currentGroup, found)) {
+          const transition = formatVersionTransition(
+            groupInstalledVersion(currentGroup),
+            found.version,
+          );
           updateFeedback.set({
-            groupId: group.id,
+            groupId: currentGroup.id,
             kind: 'available',
             text: transition ?? tr('Update available'),
           });
-        } else if (groupInstalledVersion(group) && found.version) {
+        } else if (groupInstalledVersion(currentGroup) && found.version) {
           updateFeedback.set({
-            groupId: group.id,
+            groupId: currentGroup.id,
             kind: 'up_to_date',
             text: tr('Already up to date.'),
           });
         } else {
           const remoteLabel = formatVersionLabel(found.version);
           updateFeedback.set({
-            groupId: group.id,
+            groupId: currentGroup.id,
             kind: 'verify',
             text: remoteLabel
               ? tr('Latest release: {version}', { version: remoteLabel })
@@ -785,7 +836,7 @@ export function createPluginSettings(
           });
         }
       } catch (reason) {
-        if (alive) {
+        if (alive && allGroups().some((candidate) => candidate.id === group.id)) {
           updateFeedback.set({
             groupId: group.id,
             kind: 'error',
@@ -811,21 +862,25 @@ export function createPluginSettings(
               expectedRevision: current.source.revision,
               url: 'https://github.com/' + repo + '/releases/latest/download/plugin.maka-plugin',
             });
-            if (downloaded.status !== 'committed')
+            if (downloaded.status !== 'committed') {
+              if (downloaded.status === 'conflict') reloadAfter = true;
               throw new Error(
                 downloaded.diagnostic ?? downloaded.reason ?? tr('Refresh and try again.'),
               );
+            }
             const source = downloaded.value.source;
             const pkg = downloaded.value.package;
             const entries = downloaded.value.entries;
+            // installUrl commits a new deployment revision; synchronize cached inventory and
+            // detailFields immediately so subsequent actions never send a stale revision on
+            // same-revision returns or editComposition failures.
+            syncSourceRevision(source);
             installedCommunityIds.set({
               ...installedCommunityIds(),
               [repo]: pkg.id,
             });
 
             if (isGroupAtRevision(group, pkg, entries)) {
-              // Keep cached deployment revision aligned after installUrl without reloading UI.
-              if (inventory()) inventory.set({ ...current, source });
               const name = pluginTitle(group.primary);
               operations.notice.set(tr('{name} is already up to date.', { name }));
               updateFeedback.set({
@@ -856,6 +911,8 @@ export function createPluginSettings(
                 insert.usePackage,
                 plan.localHosts.size > 0 ? plan.localHosts : undefined,
                 insert.hostKey,
+                undefined,
+                plan.removedNames.size > 0 ? plan.removedNames : undefined,
               );
               insertBindings.set(insert.name, bindings);
             }
@@ -884,17 +941,63 @@ export function createPluginSettings(
                   .map((imp) => imp.name)
                   .filter((name) => !oldImportNames.has(name)),
               );
-              if (addedImports.size > 0) {
-                const bindings = await resolveEntryBindings(
+              const staleImports = new Map<
+                string,
+                {
+                  current: Target[];
+                  cardinality:
+                    | { kind: 'one' }
+                    | { kind: 'optional' }
+                    | { kind: 'many'; max?: number | null };
+                }
+              >();
+              if (plan.removedNames.size > 0) {
+                for (const imp of newSettings.imports) {
+                  if (!oldImportNames.has(imp.name)) continue;
+                  const existingPage = await host.query('management', 'bindingCandidates', {
+                    source,
+                    consumer: { kind: 'root', name: update.name },
+                    import: imp.name,
+                    includePackages: false,
+                  });
+                  if (
+                    existingPage.current.some((target) =>
+                      targetReferencesAnyRoot(target, plan.removedNames),
+                    )
+                  ) {
+                    staleImports.set(imp.name, {
+                      current: [...existingPage.current],
+                      cardinality: imp.cardinality,
+                    });
+                  }
+                }
+              }
+              const importsToResolve = new Set([...addedImports, ...staleImports.keys()]);
+              if (importsToResolve.size > 0) {
+                const resolved = await resolveEntryBindings(
                   source,
                   pkg,
                   update.usePackage,
                   plan.localHosts.size > 0 ? plan.localHosts : undefined,
                   update.hostKey,
-                  addedImports,
+                  importsToResolve,
+                  plan.removedNames.size > 0 ? plan.removedNames : undefined,
                 );
-                if (Object.keys(bindings).length > 0) {
-                  updateBindings.set(update.name, bindings);
+                const memberBindings: Record<string, Target[]> = {};
+                for (const name of addedImports) {
+                  if (resolved[name]) memberBindings[name] = resolved[name];
+                }
+                for (const [name, stale] of staleImports) {
+                  const reconciled = reconcileExistingImportTargets({
+                    currentTargets: stale.current,
+                    removedNames: plan.removedNames,
+                    replacementTargets: resolved[name] ?? [],
+                    cardinality: stale.cardinality,
+                  });
+                  if (reconciled !== null) memberBindings[name] = reconciled;
+                }
+                if (Object.keys(memberBindings).length > 0) {
+                  updateBindings.set(update.name, memberBindings);
                 }
               }
             }
@@ -969,19 +1072,23 @@ export function createPluginSettings(
               expectedRevision: source.revision,
               edits,
             });
-            if (edited.status !== 'committed')
+            if (edited.status !== 'committed') {
+              if (edited.status === 'conflict') reloadAfter = true;
               throw new Error(edited.diagnostic ?? edited.reason ?? tr('Refresh and try again.'));
+            }
             reloadAfter = true;
             await host.refresh();
             operations.notice.set(tr('{name} updated.', { name: pluginTitle(group.primary) }));
           } catch (reason) {
-            if (alive) {
+            if (alive && selectedGroup()?.id === group.id) {
               updateFeedback.set({
                 groupId: group.id,
                 kind: 'error',
                 text: renderText(errorText(reason, 'Could not update the plugin.')),
               });
+              return;
             }
+            if (alive && updateFeedback()?.groupId === group.id) updateFeedback.set(null);
             throw reason;
           } finally {
             try {
@@ -998,7 +1105,9 @@ export function createPluginSettings(
       );
     },
     requestRemove(group: PluginEntryGroup) {
-      if (disabled() || editor() || !isRemovablePluginGroup(group)) return;
+      if (disabled() || editor() || checkingUpdate() !== null || !isRemovablePluginGroup(group)) {
+        return;
+      }
       removeError.set('');
       confirmingRemove.set(group);
     },
