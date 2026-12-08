@@ -41,7 +41,6 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { sameValue } from '../../../../plugins/shared/value';
 import type { Host } from './host';
-import { createPendingRecovery } from './pendingRecovery';
 import { createSettingsOperations, readManagedInstances } from './settingsOperations';
 import type {
   UiContributionRef,
@@ -102,14 +101,16 @@ export function createHostQuickToolsDeployment(host: Host): QuickToolsDeployment
   if (!host.hasService('management')) return undefined;
   const operations = createSettingsOperations(host);
   const recoveredListeners = new Set<() => void>();
-  operations.onRecovered(() => {
+  const recoveryErrorListeners = new Set<(reason: unknown) => void>();
+  operations.onRecovered((original) => {
+    if (original.endpoint !== 'management') return;
     for (const listener of [...recoveredListeners]) listener();
   });
-  createPendingRecovery({
-    pending: () => !operations.pendingKnown() || operations.pending().length > 0,
-    blocked: operations.busy,
-    recover: () => operations.recover(),
+  operations.onRecoveryError((reason, original) => {
+    if (original && original.endpoint !== 'management') return;
+    for (const listener of [...recoveryErrorListeners]) listener(reason);
   });
+  operations.startPendingRecovery();
   return {
     instances: () => readManagedInstances(host),
     async setEnabled(input) {
@@ -143,6 +144,10 @@ export function createHostQuickToolsDeployment(host: Host): QuickToolsDeployment
     onRecovered(listener) {
       recoveredListeners.add(listener);
       return () => recoveredListeners.delete(listener);
+    },
+    onRecoveryError(listener) {
+      recoveryErrorListeners.add(listener);
+      return () => recoveryErrorListeners.delete(listener);
     },
   };
 }
@@ -210,6 +215,11 @@ export function createQuickTools(
   let alive = true;
   const enabled = signal(false);
   const failure = signal<unknown>(null);
+  let failureRevision = 0;
+  const setFailure = (reason: unknown) => {
+    failureRevision += 1;
+    failure.set(reason);
+  };
   const inventory = signal<QuickToolsInventory | null>(null);
   const ready = signal(deployment === undefined);
   const mutating = signal(false);
@@ -221,7 +231,7 @@ export function createQuickTools(
       if (alive && !chosen) enabled.set(stored === 'true');
     },
     (reason) => {
-      if (alive) failure.set(reason);
+      if (alive) setFailure(reason);
     },
   );
 
@@ -331,8 +341,9 @@ export function createQuickTools(
     })();
   };
 
-  const loadOrMigrate = async () => {
+  const loadOrMigrate = async (preserveFailure = false) => {
     if (!deployment || !alive) return;
+    const seenFailure = failureRevision;
     try {
       if (!migrationDone) {
         const result = await migrateLegacyDisabledPlugins(Storage, deployment);
@@ -340,7 +351,7 @@ export function createQuickTools(
         migrationDone = true;
         batch(() => {
           applyInventory(result.inventory);
-          failure.set(null);
+          if (!preserveFailure && failureRevision === seenFailure) setFailure(null);
           ready.set(true);
         });
         if (!watchRunning) startWatch(result.inventory.source);
@@ -350,7 +361,7 @@ export function createQuickTools(
       if (!alive) return;
       batch(() => {
         applyInventory(latest);
-        failure.set(null);
+        if (!preserveFailure && failureRevision === seenFailure) setFailure(null);
         ready.set(true);
       });
       if (!watchRunning) startWatch(latest.source);
@@ -360,7 +371,7 @@ export function createQuickTools(
       if (!alive) return;
       batch(() => {
         if (fallback) applyInventory(fallback);
-        failure.set(reason);
+        setFailure(reason);
         ready.set(fallback !== null);
       });
       if (fallback && !watchRunning) startWatch(fallback.source);
@@ -371,7 +382,7 @@ export function createQuickTools(
   const refresh = () => {
     if (!deployment || !alive) return Promise.resolve();
     if (refreshing) return refreshing;
-    const next = track(loadOrMigrate).finally(() => {
+    const next = track(() => loadOrMigrate(false)).finally(() => {
       if (refreshing === next) refreshing = null;
     });
     refreshing = next;
@@ -392,6 +403,12 @@ export function createQuickTools(
       void refresh();
     });
     if (stopRecovered) cleanup(stopRecovered);
+    const stopRecoveryError = deployment.onRecoveryError?.((reason) => {
+      if (!alive) return;
+      setFailure(reason);
+      void track(() => loadOrMigrate(true));
+    });
+    if (stopRecoveryError) cleanup(stopRecoveryError);
   }
 
   cleanup(() => {
@@ -493,7 +510,7 @@ export function createQuickTools(
     void track(async () => {
       try {
         if (!alive) return;
-        failure.set(null);
+        setFailure(null);
         let current = inventory() ?? (await deployment.instances());
         for (let attempt = 0; attempt < MAX_TOGGLE_ATTEMPTS; attempt += 1) {
           const group = quickToolGroups(current.instances).find((item) => item.id === groupId);
@@ -529,7 +546,7 @@ export function createQuickTools(
           'Plugin configuration changed elsewhere. Discard this edit and refresh before trying again.',
         );
       } catch (reason) {
-        if (alive) failure.set(reason);
+        if (alive) setFailure(reason);
       } finally {
         if (alive) mutating.set(false);
       }
@@ -561,7 +578,7 @@ export function createQuickTools(
         try {
           await Storage.setItem(ENABLED_KEY, value);
         } catch (reason) {
-          if (alive) failure.set(reason);
+          if (alive) setFailure(reason);
         }
       });
     },

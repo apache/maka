@@ -254,6 +254,7 @@ export interface QuickToolsDeployment {
   busy?(): boolean;
   whenIdle?(): Promise<void>;
   onRecovered?(listener: () => void): () => void;
+  onRecoveryError?(listener: (reason: unknown) => void): () => void;
 }
 
 export interface LegacyDisabledStorage {

@@ -17,9 +17,10 @@
  * under the License.
  */
 
-import { cleanup, signal, type Signal } from 'nsh';
+import { cleanup, signal, untracked, type Signal } from 'nsh';
 import type { Host, Method, Input, Output } from './host';
 import { sameValue } from '../../../../plugins/shared/value';
+import { createPendingRecovery } from './pendingRecovery';
 import { createTransientText, createText, errorText, message, UiError } from './text';
 import type {
   ClientOperation,
@@ -102,6 +103,8 @@ export async function readManagedInstances(
 }
 
 type RecoveryListener = (original: ClientOperation, value: unknown) => void | Promise<void>;
+type RecoveryErrorListener = (reason: unknown, original?: ClientOperation) => void;
+type RecoveryOwner = Record<string, never>;
 
 type SharedJournal = {
   task: Signal<Promise<void> | null>;
@@ -109,6 +112,9 @@ type SharedJournal = {
   pending: Signal<ClientOperation[]>;
   pendingKnown: Signal<boolean>;
   afterRecovered: Set<RecoveryListener>;
+  errorListeners: Set<RecoveryErrorListener>;
+  recoveryOwners: RecoveryOwner[];
+  recoveryLeader: Signal<RecoveryOwner | null>;
   initialPending: Promise<void> | null;
 };
 
@@ -136,6 +142,9 @@ function sharedJournalFor(host: Host): SharedJournal {
       pending: signal<ClientOperation[]>([]),
       pendingKnown: signal(false),
       afterRecovered: new Set(),
+      errorListeners: new Set(),
+      recoveryOwners: [],
+      recoveryLeader: signal<RecoveryOwner | null>(null),
       initialPending: null,
     };
     if (rootId) registry.byRoot.set(rootId, journal);
@@ -155,12 +164,17 @@ export function createSettingsOperations(host: Host) {
   const error = createText();
   const notice = createTransientText();
   let alive = true;
-  cleanup(() => {
-    alive = false;
-  });
   const report = (reason: unknown) => {
     if (alive) error.set(errorText(reason, 'Could not read or update settings.'));
   };
+  const onOwnerRecoveryError: RecoveryErrorListener = (reason) => {
+    report(reason);
+  };
+  journal.errorListeners.add(onOwnerRecoveryError);
+  cleanup(() => {
+    alive = false;
+    journal.errorListeners.delete(onOwnerRecoveryError);
+  });
   const refreshPending = async () => {
     try {
       const rows = await host.pendingSettings();
@@ -178,6 +192,27 @@ export function createSettingsOperations(host: Host) {
     };
     cleanup(remove);
     return remove;
+  };
+  const onRecoveryError = (listener: RecoveryErrorListener) => {
+    journal.errorListeners.add(listener);
+    const remove = () => {
+      journal.errorListeners.delete(listener);
+    };
+    cleanup(remove);
+    return remove;
+  };
+  const reportRecoveryError = (reason: unknown, original?: ClientOperation) => {
+    if (journal.errorListeners.size === 0) {
+      report(reason);
+      return;
+    }
+    for (const listener of [...journal.errorListeners]) {
+      try {
+        listener(reason, original);
+      } catch (err) {
+        console.warn('Maka settings recovery error listener failed:', err);
+      }
+    }
   };
   const notifyRecovered = async (
     original: ClientOperation,
@@ -259,7 +294,7 @@ export function createSettingsOperations(host: Host) {
               )
                 continue;
               const value = settingsValue(reply);
-              if (!alive) return;
+              if (!alive && journal.errorListeners.size === 0) return;
               if (
                 original.endpoint === 'skills' ||
                 (original.endpoint === 'agent' &&
@@ -314,13 +349,13 @@ export function createSettingsOperations(host: Host) {
               }
               await notifyRecovered(original, value, afterKnown);
             } catch (reason) {
-              report(reason);
+              reportRecoveryError(reason, original);
             }
           }
         } catch (reason) {
-          report(reason);
+          reportRecoveryError(reason);
         } finally {
-          await refreshPending().catch(report);
+          await refreshPending().catch((reason) => reportRecoveryError(reason));
         }
       })
       .finally(() => {
@@ -329,10 +364,42 @@ export function createSettingsOperations(host: Host) {
     task.set(completion);
     return completion;
   };
-  const initialCheck = refreshPending().catch(report);
-  journal.initialPending = initialCheck;
+  const startPendingRecovery = (options?: {
+    blocked?: () => boolean;
+    recover?: () => Promise<unknown> | void;
+  }) => {
+    if (!alive) return;
+    const owner: RecoveryOwner = {};
+    journal.recoveryOwners.push(owner);
+    if (untracked(journal.recoveryLeader) === null) journal.recoveryLeader.set(owner);
+    createPendingRecovery({
+      pending: () =>
+        journal.recoveryLeader() === owner && (!pendingKnown() || pending().length > 0),
+      blocked: () => busy() || (options?.blocked?.() ?? false),
+      recover: () => (options?.recover ? options.recover() : recover()),
+    });
+    cleanup(() => {
+      const index = journal.recoveryOwners.indexOf(owner);
+      if (index !== -1) journal.recoveryOwners.splice(index, 1);
+      if (untracked(journal.recoveryLeader) === owner) {
+        journal.recoveryLeader.set(journal.recoveryOwners[0] ?? null);
+      }
+    });
+  };
+  const probePending = () => {
+    if (!journal.initialPending) {
+      const check = refreshPending().finally(() => {
+        if (journal.initialPending === check) journal.initialPending = null;
+      });
+      journal.initialPending = check;
+    }
+    return journal.initialPending.catch(report);
+  };
+  if (!untracked(pendingKnown) && !journal.initialPending) {
+    void probePending();
+  }
   const ready = async () => {
-    if (!pendingKnown()) await (journal.initialPending ?? refreshPending().catch(report));
+    if (!untracked(pendingKnown)) await probePending();
   };
   return {
     busy,
@@ -344,6 +411,8 @@ export function createSettingsOperations(host: Host) {
     pendingKnown,
     ready,
     onRecovered,
+    onRecoveryError,
+    startPendingRecovery,
     report,
     mutate,
     run,

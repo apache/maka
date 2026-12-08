@@ -88,8 +88,6 @@ import {
 import { sameValue } from '../../shared/value';
 import { createHost, HostProvider } from '../../../products/maka/workbench/app/host';
 
-import { createPendingRecovery } from '../../../products/maka/workbench/app/pendingRecovery';
-
 import { RoleSettings } from '../../../products/maka/workbench/app/RoleSettings';
 import {
   createRoleSettings,
@@ -317,11 +315,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       connections.reset();
     }
   });
-  createPendingRecovery({
-    pending: () => !operations.pendingKnown() || operations.pending().length > 0,
-    blocked: operations.busy,
-    recover: () => operations.recover(),
-  });
+  operations.startPendingRecovery();
   const invokeOwn = (id: string, argument?: string) => {
     const command = runtime
       .contributions()
