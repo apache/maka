@@ -86,6 +86,7 @@ mod recall;
 mod runs;
 pub(crate) mod sample;
 mod scheduler;
+mod session_groups;
 pub(crate) mod setup;
 mod skills;
 mod steering;

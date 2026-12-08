@@ -4346,6 +4346,48 @@ export interface ServiceMethods {
       input: Runtime.AgentChangeSession;
       output: Runtime.AgentSessionChanged;
     };
+    changeSessionGroup: {
+      mode: 'mutation';
+      input:
+        | {
+            kind: 'create';
+            name: string;
+          }
+        | {
+            kind: 'rename';
+            groupId: string;
+            name: string;
+          }
+        | {
+            kind: 'delete';
+            groupId: string;
+          }
+        | {
+            kind: 'assign_session';
+            sessionId: string;
+            groupId: string | null;
+          };
+      output:
+        | {
+            kind: 'group';
+            group: AgentChangeSessionGroupOutput_AgentSessionGroup;
+          }
+        | {
+            kind: 'deleted';
+            groupId: string;
+          }
+        | {
+            kind: 'session_updated';
+            sessionId: string;
+            groupId: string | null;
+          }
+        | {
+            kind: 'not_found';
+          }
+        | {
+            kind: 'invalid';
+          };
+    };
     changeSessionWorkspace: {
       mode: 'mutation';
       input: {
@@ -5935,6 +5977,14 @@ export interface ServiceMethods {
             reason: Runtime.AgentRejection;
           };
     };
+    sessionGroups: {
+      mode: 'query';
+      input: {};
+      output: {
+        revision: string;
+        groups: AgentSessionGroupsOutput_AgentSessionGroup[];
+      };
+    };
     sessionList: {
       mode: 'query';
       input: {
@@ -6400,6 +6450,14 @@ export interface ServiceMethods {
       mode: 'subscription';
       input: Runtime.AgentScheduleRead;
       output: Runtime.AgentSchedules;
+    };
+    watchSessionGroups: {
+      mode: 'subscription';
+      input: {};
+      output: {
+        revision: string;
+        groups: AgentWatchSessionGroupsOutput_AgentSessionGroup[];
+      };
     };
     watchWorkerProgress: {
       mode: 'subscription';
@@ -7901,6 +7959,12 @@ export interface AgentChangeMemoryInput_ModelSelection {
   connectionId: string;
   modelId: string;
   [k: string]: unknown | undefined;
+}
+export interface AgentChangeSessionGroupOutput_AgentSessionGroup {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
 }
 export interface AgentCheckpointReceiptInput_RecoveryRef {
   source: AgentCheckpointReceiptInput_DeploymentRef;
@@ -9410,6 +9474,12 @@ export interface AgentSessionCreateInput_AgentSessionForkFrom {
   turnId?: string | null;
   expectedRevision?: number | null;
 }
+export interface AgentSessionGroupsOutput_AgentSessionGroup {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+}
 export interface AgentSessionListOutput_AgentSessionSummary {
   id: string;
   kind: AgentSessionListOutput_AgentSessionKind;
@@ -9963,6 +10033,12 @@ export interface AgentWatchRolesOutput_RoleBackendDisplay {
   thinkingLevel?: string | null;
   serviceTier?: string | null;
   backend?: AgentWatchRolesOutput_AgentBackendPreference | null;
+}
+export interface AgentWatchSessionGroupsOutput_AgentSessionGroup {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
 }
 export interface ToolProviderCallToolOutput_AgentToolProviderImage {
   data: string;

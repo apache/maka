@@ -34,6 +34,7 @@ pub enum CommitTopic {
     RunFinished,
     MessageCompletions,
     BotWatches,
+    SessionGroups,
 }
 
 #[derive(Clone)]
@@ -48,6 +49,7 @@ struct Hub {
     run_finished: watch::Sender<()>,
     message_completions: watch::Sender<()>,
     bot_watches: watch::Sender<()>,
+    session_groups: watch::Sender<()>,
     sessions: Mutex<HashMap<String, Weak<Registration>>>,
 }
 struct Registration {
@@ -112,6 +114,7 @@ impl CommitHub {
             run_finished: watch::channel(()).0,
             message_completions: watch::channel(()).0,
             bot_watches: watch::channel(()).0,
+            session_groups: watch::channel(()).0,
             sessions: Mutex::new(HashMap::new()),
         }))
     }
@@ -135,6 +138,7 @@ impl CommitHub {
             CommitTopic::RunFinished => &self.0.run_finished,
             CommitTopic::MessageCompletions => &self.0.message_completions,
             CommitTopic::BotWatches => &self.0.bot_watches,
+            CommitTopic::SessionGroups => &self.0.session_groups,
         }
     }
     pub(crate) fn subscribe_session(&self, session: &str) -> SessionSubscription {

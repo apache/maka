@@ -22,7 +22,7 @@ use maka_agent_state::session_catalog::{Filter, Position, Record, SideQuestions}
 
 pub(super) async fn catalog_scope(owner: &Owner, input: &List) -> Result<CatalogScope, String> {
     let selection = match &input.scope {
-        SessionListScope::All => CatalogSelection::All,
+        SessionListScope::All | SessionListScope::Grouped => CatalogSelection::All,
         SessionListScope::SideQuestions { session_id } => {
             owner.require_session(session_id).await?;
             CatalogSelection::All
@@ -64,6 +64,7 @@ pub(super) fn catalog_filter(input: &List, exclude_incognito: bool) -> Filter {
             _ => SideQuestions::Hidden,
         },
         exclude_incognito,
+        grouped_only: matches!(input.scope, SessionListScope::Grouped),
     }
 }
 
@@ -221,6 +222,7 @@ pub(crate) fn summary_for(data_source: &DataSource, record: Record) -> Result<Se
         updated_at: session.updated_at,
         archived: session.archived,
         pinned: session.configuration.pinned,
+        group_id: record.group_id,
         has_unread: record.read_state.has_unread,
         has_active_children: record.has_active_children,
         tail_message_id: record.last_message.map(|message| message.tail_message_id),

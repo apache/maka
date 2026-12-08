@@ -20,6 +20,7 @@
 import { createText, errorText, errorMessage, isObservationCancelled, UiError } from './text';
 import { batch, cleanup, platform, signal } from 'nsh';
 import type { Host } from './host';
+import type { SessionGroup, SessionGroupsView } from './sessionGroups';
 import type {
   AgentSessionListScope,
   AgentSessionFilter,
@@ -37,14 +38,19 @@ import type {
 export type BrowserScope = AgentSessionListScope;
 export type BrowserSession = AgentSession;
 export type BrowserProject = AgentProject;
+export type BrowserSessionGroup = SessionGroup;
 export type BrowserWorkspace = AgentWorkspaceSelection;
 
 export type Browsing = {
   scope(): BrowserScope;
   filter(): AgentSessionFilter;
   sessions(): BrowserSession[];
+  groupedSessions(): BrowserSession[];
   needsYouCount(): number;
   projects(): BrowserProject[];
+  sessionGroups(): BrowserSessionGroup[];
+  sessionGroupsLoaded(): boolean;
+  sessionGroupsError(): string;
   hasMore(): boolean;
   loading(): boolean;
   waitingForRevision(): boolean;
@@ -52,6 +58,7 @@ export type Browsing = {
   projectError(): string;
   setScope(scope: BrowserScope): void;
   setFilter(filter: AgentSessionFilter): void;
+  setGroupedSessionsActive(active: boolean): void;
   loadMore(): Promise<'advanced' | 'waiting' | 'complete'>;
   refresh(): Promise<void>;
 };
@@ -61,6 +68,10 @@ type ProjectCursor = AgentProjectCursor;
 type ProjectsPage = AgentProjectsPage;
 type Subscription = {
   next(): Promise<SessionPage | null>;
+  close(): Promise<void>;
+};
+type GroupSubscription = {
+  next(): Promise<SessionGroupsView | null>;
   close(): Promise<void>;
 };
 type CatalogRead = {
@@ -79,22 +90,38 @@ const uniqueSessions = (items: BrowserSession[]) => [
 
 // One mounted read projection serves the workspace browser and session picker.
 // Host revisions own paging; these snapshots grant no mutation authority.
-export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Browsing {
+export function createBrowsing(
+  host: Host,
+  kind: AgentSessionKind = 'agent',
+  options?: { sessionGroups?: boolean },
+): Browsing {
+  const enableSessionGroups = kind === 'agent' && Boolean(options?.sessionGroups);
   const scope = signal<BrowserScope>({ kind: 'all' });
   const filter = signal<AgentSessionFilter>('all');
   const sessions = signal<BrowserSession[]>([]);
+  const groupedSessions = signal<BrowserSession[]>([]);
   const needsYouCount = signal(0);
   const projects = signal<BrowserProject[]>([]);
+  const sessionGroups = signal<BrowserSessionGroup[]>([]);
+  const sessionGroupsLoaded = signal(!enableSessionGroups);
   const hasMore = signal(false);
   const loading = signal(true);
   const waitingForRevision = signal(false);
   const error = createText();
   const projectError = createText();
+  const groupWatchError = createText();
+  const groupedSessionsError = createText();
+  const sessionGroupsError = () => groupWatchError() || groupedSessionsError();
   let alive = true;
   let current: CatalogRead | null = null;
   let page: SessionPage | null = null;
   let continuation: SessionPage | null = null;
   let projectRead: object | null = null;
+  let groupWatchToken: object | null = null;
+  let groupStream: GroupSubscription | null = null;
+  let groupedSessionsActive = false;
+  let groupedStreamToken: object | null = null;
+  let groupedStream: Subscription | null = null;
   const checkedMissingProjects = new Set<string>();
   let pendingProjectSync = false;
   const owns = (read: CatalogRead) => alive && current === read;
@@ -147,12 +174,185 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     read.stream = null;
     if (stream) void stream.close().catch(() => {});
   };
+  const closeGroupWatch = () => {
+    groupWatchToken = null;
+    const stream = groupStream;
+    groupStream = null;
+    if (stream) void stream.close().catch(() => {});
+  };
+  const closeGroupedStream = () => {
+    groupedStreamToken = null;
+    const stream = groupedStream;
+    groupedStream = null;
+    if (stream) void stream.close().catch(() => {});
+  };
   cleanup(() => {
     alive = false;
     close(current);
     current = null;
     projectRead = null;
+    closeGroupWatch();
+    closeGroupedStream();
   });
+
+  const syncGroupedSessionsStream = (forceRestart = false) => {
+    if (!alive || !enableSessionGroups || !groupedSessionsActive || sessionGroups().length === 0) {
+      closeGroupedStream();
+      groupedSessions.set([]);
+      groupedSessionsError.set('');
+      return;
+    }
+    if (!forceRestart && groupedStreamToken !== null) return;
+    closeGroupedStream();
+    const token = {};
+    groupedStreamToken = token;
+    const ownsGrouped = () => alive && groupedStreamToken === token;
+    groupedSessionsError.set('');
+    void (async () => {
+      for (let reconnects = 0; ownsGrouped(); ) {
+        let opened: Subscription | null = null;
+        try {
+          // rootsOnly=false ensures explicitly grouped child conversations remain
+          // visible in Group mode without relaxing ordinary Project/Time root rules.
+          opened = await host.subscribe('agent', 'catalog', {
+            kind: 'agent',
+            filter: 'all',
+            rootsOnly: false,
+            scope: { kind: 'grouped' },
+            position: { kind: 'start' },
+          });
+          if (!ownsGrouped()) {
+            await opened.close();
+            return;
+          }
+          groupedStream = opened;
+          let lastRevision: string | null = null;
+          for (;;) {
+            const next = await opened.next();
+            if (!ownsGrouped()) return;
+            if (next === null) {
+              if (reconnects < 5) {
+                reconnects += 1;
+                if (reconnects > 1)
+                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                break;
+              }
+              throw new UiError('Conversation updates ended. Refresh to reconnect.');
+            }
+            reconnects = 0;
+            if (lastRevision === next.revision) continue;
+            let tail = next;
+            const rows = new Map(next.sessions.map((session) => [session.id, session]));
+            try {
+              while (tail.after) {
+                const pageNext: SessionPage = await host.query('agent', 'list', {
+                  kind: 'agent',
+                  filter: 'all',
+                  rootsOnly: false,
+                  scope: { kind: 'grouped' },
+                  position: { kind: 'after', revision: next.revision, cursor: tail.after },
+                });
+                if (!ownsGrouped()) return;
+                sameRevision(pageNext, next.revision);
+                if (pageNext.after === tail.after)
+                  throw new UiError('Conversation paging did not advance. Refresh to continue.');
+                for (const session of pageNext.sessions) rows.set(session.id, session);
+                tail = pageNext;
+              }
+            } catch (reason) {
+              if (!ownsGrouped()) return;
+              // Subscription-before-read guarantees a newer window for this conflict.
+              if (errorMessage(reason) === 'agent_catalog_changed') continue;
+              throw reason;
+            }
+            lastRevision = next.revision;
+            batch(() => {
+              groupedSessions.set([...rows.values()]);
+              groupedSessionsError.set('');
+            });
+          }
+        } catch (reason) {
+          if (!ownsGrouped()) return;
+          if (isObservationCancelled(reason) && reconnects < 5) {
+            reconnects += 1;
+            if (reconnects > 1)
+              await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+            continue;
+          }
+          groupedSessionsError.set(
+            errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
+          );
+          return;
+        } finally {
+          if (opened) {
+            if (groupedStream === opened) groupedStream = null;
+            void opened.close().catch(() => {});
+          }
+        }
+      }
+    })();
+  };
+
+  const watchSessionGroups = () => {
+    if (!alive || !enableSessionGroups) return;
+    closeGroupWatch();
+    const token = {};
+    groupWatchToken = token;
+    groupWatchError.set('');
+    void (async () => {
+      for (let reconnects = 0; alive && groupWatchToken === token; ) {
+        let opened: GroupSubscription | null = null;
+        try {
+          opened = await host.subscribe('agent', 'watchSessionGroups', {});
+          if (!alive || groupWatchToken !== token) {
+            await opened.close();
+            return;
+          }
+          groupStream = opened;
+          let lastRevision: string | null = null;
+          for (;;) {
+            const next = await opened.next();
+            if (!alive || groupWatchToken !== token) return;
+            if (next === null) {
+              if (reconnects < 5) {
+                reconnects += 1;
+                if (reconnects > 1)
+                  await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                break;
+              }
+              throw new UiError('Conversation updates ended. Refresh to reconnect.');
+            }
+            reconnects = 0;
+            if (lastRevision === next.revision) continue;
+            lastRevision = next.revision;
+            batch(() => {
+              sessionGroups.set(next.groups);
+              sessionGroupsLoaded.set(true);
+              groupWatchError.set('');
+            });
+            syncGroupedSessionsStream();
+          }
+        } catch (reason) {
+          if (!alive || groupWatchToken !== token) return;
+          if (isObservationCancelled(reason) && reconnects < 5) {
+            reconnects += 1;
+            if (reconnects > 1)
+              await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+            continue;
+          }
+          groupWatchError.set(
+            errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
+          );
+          return;
+        } finally {
+          if (opened) {
+            if (groupStream === opened) groupStream = null;
+            void opened.close().catch(() => {});
+          }
+        }
+      }
+    })();
+  };
 
   const restart = (clear: boolean): Promise<void> => {
     const extent = clear ? null : (current?.extent ?? null);
@@ -408,8 +608,15 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     }
   };
 
+  const setGroupedSessionsActive = (active: boolean) => {
+    if (!alive || !enableSessionGroups || groupedSessionsActive === active) return;
+    groupedSessionsActive = active;
+    syncGroupedSessionsStream();
+  };
   const refresh = async () => {
     if (!alive) return;
+    watchSessionGroups();
+    syncGroupedSessionsStream(true);
     await Promise.all([restart(false), loadProjects(true)]);
   };
   const setScope = (next: BrowserScope) => {
@@ -443,8 +650,12 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     scope,
     filter,
     sessions,
+    groupedSessions,
     needsYouCount,
     projects,
+    sessionGroups,
+    sessionGroupsLoaded,
+    sessionGroupsError,
     hasMore,
     loading,
     waitingForRevision,
@@ -452,6 +663,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     projectError,
     setScope,
     setFilter,
+    setGroupedSessionsActive,
     loadMore,
     refresh,
   };

@@ -87,6 +87,7 @@ const CONTROL_METHODS: &[&str] = &[
     "schedule",
     "testScheduleScript",
     "project",
+    "changeSessionGroup",
     "githubSubmitReview",
     "githubReplyComment",
     "githubCommentPullRequest",
@@ -995,7 +996,10 @@ impl Client {
         let owner = self.service_owner("agent").await?;
         let correlation = control_correlation(method, &input, &owner)?;
         // Some controls are scoped to the Host, rather than a Session.
-        let session_id = if matches!(method, "create" | "openBot" | "schedule" | "project") {
+        let session_id = if matches!(
+            method,
+            "create" | "openBot" | "schedule" | "project" | "changeSessionGroup"
+        ) {
             None
         } else {
             Some(
