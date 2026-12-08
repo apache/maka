@@ -116,9 +116,18 @@ impl Target {
                 "bin/Maka.app/Contents/Resources/NOTICE",
                 "bin/Maka.app/Contents/Resources/THIRD_PARTY_NOTICES.txt",
                 "bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/Info.plist",
-                "bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/Resources/Maka.icns",
                 "bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/_CodeSignature/CodeResources",
             ],
+            _ => &[],
+        }
+    }
+
+    /// Optional bundle members introduced after older macOS packages shipped.
+    pub fn optional_desktop_members(self) -> &'static [&'static str] {
+        match self {
+            Self::DarwinArm64 | Self::DarwinX64 => {
+                &["bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/Resources/Maka.icns"]
+            }
             _ => &[],
         }
     }

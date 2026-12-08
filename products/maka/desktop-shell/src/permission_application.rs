@@ -68,15 +68,11 @@ fn bundle_icon(application: &Path) -> Option<Retained<NSImage>> {
         return None;
     }
     let resources = application.join("Contents/Resources");
-    let icon_path = if Path::new(name).extension().is_some() {
-        resources.join(name)
+    let direct = resources.join(name);
+    let icon_path = if direct.is_file() {
+        direct
     } else {
-        let icns = resources.join(format!("{}.icns", name.to_string_lossy()));
-        if icns.is_file() {
-            icns
-        } else {
-            resources.join(name)
-        }
+        resources.join(format!("{}.icns", name.to_string_lossy()))
     };
     let icon_path = NSString::from_str(icon_path.to_str()?);
     let image = NSImage::initWithContentsOfFile(NSImage::alloc(), &icon_path)?;

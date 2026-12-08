@@ -109,7 +109,6 @@ fn verified(bundle: &Path) -> std::io::Result<PathBuf> {
             format!("{} has no valid Host bundle version", bundle.display()),
         ));
     }
-    verify_declared_icon(bundle)?;
     let signature = std::process::Command::new("/usr/bin/codesign")
         .args([
             "--verify",
@@ -132,59 +131,13 @@ fn verified(bundle: &Path) -> std::io::Result<PathBuf> {
     Ok(bundle.join(EXECUTABLE))
 }
 
-fn plist_string(bundle: &Path, key: &str) -> Option<String> {
-    let plist = std::fs::read_to_string(bundle.join("Contents/Info.plist")).ok()?;
-    let (_, after) = plist.split_once(&format!("<key>{key}</key>"))?;
-    let entry = after
-        .split_once("<key>")
-        .map_or(after, |(before, _)| before);
-    let (_, value) = entry.split_once("<string>")?;
-    let (value, _) = value.split_once("</string>")?;
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_owned())
-}
-
 /// The bundle's `CFBundleVersion`, an integer the build sets.
 fn version(bundle: &Path) -> Option<u64> {
-    plist_string(bundle, "CFBundleVersion")?.parse().ok()
-}
-
-fn verify_declared_icon(bundle: &Path) -> std::io::Result<()> {
-    let Some(icon) = plist_string(bundle, "CFBundleIconFile") else {
-        return Ok(());
-    };
-    let mut components = Path::new(&icon).components();
-    let Some(std::path::Component::Normal(name)) = components.next() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{} has invalid CFBundleIconFile `{icon}`", bundle.display()),
-        ));
-    };
-    if components.next().is_some() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{} has invalid CFBundleIconFile `{icon}`", bundle.display()),
-        ));
-    }
-    let resources = bundle.join("Contents/Resources");
-    let direct = resources.join(name);
-    let has_file =
-        |path: &Path| std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
-    let present = if Path::new(name).extension().is_some() {
-        has_file(&direct)
-    } else {
-        has_file(&resources.join(format!("{}.icns", name.to_string_lossy()))) || has_file(&direct)
-    };
-    if !present {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "{} declares CFBundleIconFile `{icon}` without a matching icon resource",
-                bundle.display()
-            ),
-        ));
-    }
-    Ok(())
+    let plist = std::fs::read_to_string(bundle.join("Contents/Info.plist")).ok()?;
+    let (_, after) = plist.split_once("<key>CFBundleVersion</key>")?;
+    let (_, value) = after.split_once("<string>")?;
+    let (value, _) = value.split_once("</string>")?;
+    value.trim().parse().ok()
 }
 
 /// Copies the bundle byte for byte next to `destination`, then swaps it
@@ -376,59 +329,6 @@ mod tests {
         prepare(&source, &installed).unwrap();
         assert_eq!(std::fs::read(installed.join(MARKER)).unwrap(), b"original");
         assert!(verified(&installed).is_ok());
-    }
-
-    #[test]
-    fn rejects_and_repairs_a_bundle_missing_its_declared_icon() {
-        let root = tempfile::tempdir().unwrap();
-        let make = |name: &str, version: &str, with_icon: bool| {
-            let dir = root.path().join(name);
-            std::fs::create_dir_all(dir.join("Contents/MacOS")).unwrap();
-            std::fs::create_dir_all(dir.join("Contents/Resources")).unwrap();
-            std::fs::write(
-                dir.join("Contents/Info.plist"),
-                format!(
-                    "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\n\
-                 <key>CFBundleIdentifier</key><string>org.apache.maka.host</string>\n\
-                 <key>CFBundleExecutable</key><string>maka-host-shell</string>\n\
-                 <key>CFBundleIconFile</key><string>Maka</string>\n\
-                 <key>CFBundlePackageType</key><string>APPL</string>\n\
-                 <key>CFBundleVersion</key><string>{version}</string>\n</dict></plist>\n"
-                ),
-            )
-            .unwrap();
-            std::fs::copy("/usr/bin/true", dir.join(EXECUTABLE)).unwrap();
-            if with_icon {
-                std::fs::write(dir.join("Contents/Resources/Maka.icns"), b"icns").unwrap();
-            }
-            let signed = std::process::Command::new("/usr/bin/codesign")
-                .args([
-                    "--force",
-                    "--sign",
-                    "-",
-                    "--identifier",
-                    "org.apache.maka.host",
-                    "--timestamp=none",
-                ])
-                .arg(&dir)
-                .output()
-                .unwrap();
-            assert!(signed.status.success());
-            dir
-        };
-        let broken = make("broken.app", "2", false);
-        let fixed = make("fixed.app", "2", true);
-        let installed = root.path().join(BUNDLE);
-        assert!(verified(&broken).is_err());
-        assert!(verified(&fixed).is_ok());
-        install(&broken, &installed).unwrap();
-        assert!(verified(&installed).is_err());
-        prepare(&fixed, &installed).unwrap();
-        assert!(verified(&installed).is_ok());
-        assert_eq!(
-            std::fs::read(installed.join("Contents/Resources/Maka.icns")).unwrap(),
-            b"icns"
-        );
     }
 
     #[test]

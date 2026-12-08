@@ -58,7 +58,12 @@ struct Member {
 }
 
 fn allowed(target: Target, name: &str) -> bool {
-    required(target).any(|member| member == name) || matches!(name, "README.md" | "README.zh-CN.md")
+    allowed_members(target).any(|member| member == name)
+        || matches!(name, "README.md" | "README.zh-CN.md")
+}
+
+fn allowed_members(target: Target) -> impl Iterator<Item = &'static str> {
+    required(target).chain(target.optional_desktop_members().iter().copied())
 }
 
 fn required(target: Target) -> impl Iterator<Item = &'static str> {
@@ -78,10 +83,10 @@ fn required(target: Target) -> impl Iterator<Item = &'static str> {
     .chain(target.host_shell())
 }
 
-/// The package root or a parent of a required member.
+/// The package root or a parent of an allowed member.
 fn directory(target: Target, name: &str) -> bool {
     name.is_empty()
-        || required(target).any(|member| {
+        || allowed_members(target).any(|member| {
             member
                 .strip_prefix(name)
                 .is_some_and(|rest| rest.starts_with('/'))
