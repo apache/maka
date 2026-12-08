@@ -4570,7 +4570,7 @@ export function Conversation(props: ConversationProps) {
     blocked: () => !draftReady() || sending() || recovering(),
     recover,
   });
-  const stop = (targetRunId: RunId | null) => {
+  const stop = async (targetRunId: RunId | null): Promise<void> => {
     if (!alive || !targetRunId || runId() !== targetRunId || stopping()) return;
     stoppingRun.set(targetRunId);
     const token = ++stopSequence;
@@ -4590,7 +4590,7 @@ export function Conversation(props: ConversationProps) {
       }
     })();
     pendingStop = request;
-    return request;
+    await request;
   };
   const chooseReading = ({ owner, mode }: { owner: string; mode: 'chat' | 'trajectory' }) => {
     if (!alive || owner !== sessionId || reading() === mode) return;
