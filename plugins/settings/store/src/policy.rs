@@ -75,13 +75,18 @@ impl ConfigurationStore {
             .configuration_policy_gate()
             .write_owned()
             .await;
-        self.transaction(TransactionMode::Immediate, move |connection| {
-            let result = update(connection, expected_revision, change)?;
-            // The accepted job keeps the guard across COMMIT even if its caller disconnects.
-            Ok((result, guard))
-        })
-        .await
-        .map(|(result, _guard)| result)
+        let result = self
+            .transaction(TransactionMode::Immediate, move |connection| {
+                let result = update(connection, expected_revision, change)?;
+                // The accepted job keeps the guard across COMMIT even if its caller disconnects.
+                Ok((result, guard))
+            })
+            .await
+            .map(|(result, _guard)| result)?;
+        if let RuntimePolicyMutationResult::Committed { revision } = result {
+            self.notify_runtime_policy_revision(revision);
+        }
+        Ok(result)
     }
 
     pub async fn set_memory(
@@ -225,10 +230,15 @@ impl ConfigurationStore {
         expected_revision: u64,
         change: impl FnOnce(&mut RuntimePolicy) + Send + 'static,
     ) -> Result<RuntimePolicyMutationResult> {
-        self.transaction(TransactionMode::Immediate, move |connection| {
-            update(connection, expected_revision, change)
-        })
-        .await
+        let result = self
+            .transaction(TransactionMode::Immediate, move |connection| {
+                update(connection, expected_revision, change)
+            })
+            .await?;
+        if let RuntimePolicyMutationResult::Committed { revision } = result {
+            self.notify_runtime_policy_revision(revision);
+        }
+        Ok(result)
     }
 }
 
@@ -301,4 +311,88 @@ fn read_with_epoch(connection: &Connection) -> Result<(RuntimePolicySnapshot, u6
     let snapshot = decode_canonical_snapshot(serde_json::from_str(&document)?)
         .map_err(|_| ConfigError::UnsupportedDatabase)?;
     Ok((snapshot, crate::database::unsigned(epoch)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::language::LanguagePreference;
+    use maka_event_log::root::{RootNamespaces, RootOwner};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    async fn test_root() -> (tempfile::TempDir, Arc<RootOwner>) {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = Arc::new(
+            RootOwner::create(
+                &temp.path().join("root"),
+                &RootNamespaces {
+                    ownership: temp.path().join("owners"),
+                    control: temp.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        (temp, owner)
+    }
+
+    #[tokio::test]
+    async fn runtime_policy_watch_broadcasts_on_commit_across_store_handles_and_skips_conflicts() {
+        let (_temp, owner) = test_root().await;
+        let writer = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+        let observer = ConfigurationStore::for_root(owner).await.unwrap();
+        let mut rx = observer.subscribe_runtime_policy();
+
+        let committed = writer
+            .set_language(0, LanguagePreference::from_locale("zh-CN"))
+            .await
+            .unwrap();
+        assert_eq!(
+            committed,
+            RuntimePolicyMutationResult::Committed { revision: 1 }
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("watch should notify after set_language commit")
+            .unwrap();
+        assert_eq!(*rx.borrow_and_update(), 1);
+
+        // Stale revision conflict must not trigger a watch notification.
+        let conflict = writer
+            .set_language(0, LanguagePreference::from_locale("en"))
+            .await
+            .unwrap();
+        assert_eq!(
+            conflict,
+            RuntimePolicyMutationResult::RevisionConflict {
+                expected_revision: 0,
+                actual_revision: 1,
+            }
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.changed())
+                .await
+                .is_err(),
+            "revision conflict must not broadcast"
+        );
+
+        // replace_runtime_policy (update_memory_gated path) also broadcasts the new revision.
+        let mut next = writer.runtime_policy().await.unwrap().policy;
+        next.memory.enabled = false;
+        let replaced = writer.replace_runtime_policy(1, next).await.unwrap();
+        assert_eq!(
+            replaced,
+            RuntimePolicyMutationResult::Committed { revision: 2 }
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("watch should notify after replace_runtime_policy commit")
+            .unwrap();
+        assert_eq!(*rx.borrow_and_update(), 2);
+
+        observer.shutdown().await.unwrap();
+        writer.shutdown().await.unwrap();
+    }
 }

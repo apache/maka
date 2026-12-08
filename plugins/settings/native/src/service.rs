@@ -335,6 +335,16 @@ impl Handler for Settings {
                     super::preferences::read(&store, configured_locale, native_language, input)
                         .await
                 }
+                "watchAssistantPreferences" => {
+                    super::preferences::watch(
+                        &store,
+                        configured_locale,
+                        native_language,
+                        input,
+                        context,
+                    )
+                    .await
+                }
                 "updateAssistantPreferences" => {
                     context.operation().ok_or("settings_mutation_required")?;
                     super::preferences::update(&store, input).await

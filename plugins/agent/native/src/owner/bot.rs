@@ -64,6 +64,11 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "SessionSend",
     "SessionRespond",
     "SessionStop",
+    // Non-sensitive Host application settings (deferred tools; SettingsUpdate still
+    // enforces ReadOnly denial and native human approval outside DangerFullAccess
+    // and on scheduled triggers).
+    settings_tools::GET,
+    settings_tools::UPDATE,
 ];
 const PAGE: usize = 100;
 const RECORD_KEY: &str = "bot";
@@ -1169,5 +1174,22 @@ fn storage(error: StoreError) -> ToolError {
     match error {
         StoreError::OutcomeUnknown(message) => ToolError::OutcomeUnknown(message),
         other => ToolError::Failed(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordination_tools_admit_non_sensitive_settings_tools() {
+        assert!(
+            COORDINATION_TOOLS.contains(&settings_tools::GET),
+            "Bot COORDINATION_TOOLS must include SettingsGet"
+        );
+        assert!(
+            COORDINATION_TOOLS.contains(&settings_tools::UPDATE),
+            "Bot COORDINATION_TOOLS must include SettingsUpdate"
+        );
     }
 }

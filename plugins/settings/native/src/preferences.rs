@@ -115,13 +115,11 @@ pub enum Updated {
     Rejected,
 }
 
-pub(crate) async fn read(
+async fn read_preferences(
     store: &maka_config::ConfigurationStore,
-    configured_locale: LanguagePreference,
+    configured_locale: &LanguagePreference,
     native_language: Language,
-    input: Value,
-) -> Result<Value, String> {
-    let _: Read = serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
+) -> Result<Preferences, String> {
     let snapshot = store
         .runtime_policy()
         .await
@@ -130,9 +128,9 @@ pub(crate) async fn read(
         .policy
         .language
         .as_ref()
-        .unwrap_or(&configured_locale)
+        .unwrap_or(configured_locale)
         .resolve(native_language);
-    super::connections::encode(Preferences {
+    Ok(Preferences {
         default_prediction_prompt:
             maka_agent_facts::configuration::policy::default_prediction_prompt(language).into(),
         predictions: snapshot.policy.predictions,
@@ -152,6 +150,69 @@ pub(crate) async fn read(
         shell: snapshot.policy.shell,
         decisions: snapshot.policy.decisions,
     })
+}
+
+pub(crate) async fn read(
+    store: &maka_config::ConfigurationStore,
+    configured_locale: LanguagePreference,
+    native_language: Language,
+    input: Value,
+) -> Result<Value, String> {
+    let _: Read = serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
+    let preferences = read_preferences(store, &configured_locale, native_language).await?;
+    super::connections::encode(preferences)
+}
+
+async fn watch_with<F, Fut>(
+    store: &maka_config::ConfigurationStore,
+    configured_locale: LanguagePreference,
+    native_language: Language,
+    cancellation: &tokio_util::sync::CancellationToken,
+    mut emit: F,
+) -> Result<(), String>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut changes = store.subscribe_runtime_policy();
+    let mut last_revision = None;
+    loop {
+        changes.borrow_and_update();
+        let preferences = read_preferences(store, &configured_locale, native_language).await?;
+        if last_revision != Some(preferences.revision) {
+            last_revision = Some(preferences.revision);
+            emit(super::connections::encode(preferences)?).await?;
+        }
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                return Err("settings_observation_cancelled".into());
+            }
+            result = changes.changed() => {
+                result.map_err(|_| "settings_observation_closed".to_owned())?;
+            }
+        }
+    }
+}
+
+pub(crate) async fn watch(
+    store: &maka_config::ConfigurationStore,
+    configured_locale: LanguagePreference,
+    native_language: Language,
+    input: Value,
+    context: maka_host_runtime::application::Context,
+) -> Result<Value, String> {
+    let _: Read = serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
+    let cancellation = context.scope().cancellation.clone();
+    watch_with(
+        store,
+        configured_locale,
+        native_language,
+        &cancellation,
+        |value| context.emit(value),
+    )
+    .await?;
+    Ok(Value::Null)
 }
 pub(crate) async fn update(
     store: &maka_config::ConfigurationStore,
@@ -259,6 +320,92 @@ async fn validate_shell(value: &maka_agent_facts::configuration::policy::ShellPo
                     .is_ok_and(|metadata| metadata.is_file())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+    use maka_event_log::root::{RootNamespaces, RootOwner};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn watch_emits_initial_and_cross_store_updates_until_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = Arc::new(
+            RootOwner::create(
+                &temp.path().join("root"),
+                &RootNamespaces {
+                    ownership: temp.path().join("owners"),
+                    control: temp.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let observer = Arc::new(
+            maka_config::ConfigurationStore::for_root(owner.clone())
+                .await
+                .unwrap(),
+        );
+        let writer = maka_config::ConfigurationStore::for_root(owner)
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(4);
+        let task = {
+            let observer = observer.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                watch_with(
+                    &observer,
+                    LanguagePreference::Auto,
+                    Language::EN,
+                    &cancel,
+                    move |value| {
+                        let tx = tx.clone();
+                        async move { tx.send(value).await.map_err(|_| "closed".to_owned()) }
+                    },
+                )
+                .await
+            })
+        };
+
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first["revision"], 0);
+        assert_eq!(first["resolvedLanguage"], "en");
+
+        let mut next = writer.runtime_policy().await.unwrap().policy;
+        next.language = Some(LanguagePreference::from_locale("zh-CN"));
+        next.personalization.display_name = "Maka".into();
+        let committed = writer.replace_runtime_policy(0, next).await.unwrap();
+        assert_eq!(
+            committed,
+            RuntimePolicyMutationResult::Committed { revision: 1 }
+        );
+
+        let updated = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated["revision"], 1);
+        assert_eq!(updated["language"], "zh-CN");
+        assert_eq!(updated["resolvedLanguage"], "zh-CN");
+        assert_eq!(updated["displayName"], "Maka");
+
+        cancel.cancel();
+        let exit = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit.unwrap_err(), "settings_observation_cancelled");
+
+        writer.shutdown().await.unwrap();
+        observer.shutdown().await.unwrap();
     }
 }
 

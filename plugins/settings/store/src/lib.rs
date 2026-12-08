@@ -92,22 +92,34 @@ pub struct ConfigurationStore {
     connection: OwnedConnection,
     owner: Weak<RootOwner>,
     change_revision: Arc<AtomicU64>,
+    runtime_policy_revision: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl ConfigurationStore {
     pub async fn for_root(owner: Arc<RootOwner>) -> Result<Self> {
         owner.validate_current()?;
         let signal_owner = Arc::downgrade(&owner);
+        let runtime_policy_revision = owner.runtime_policy_revision();
         let connection = database::open(owner).await?;
         Ok(Self {
             connection,
             owner: signal_owner,
             change_revision: Arc::new(AtomicU64::new(0)),
+            runtime_policy_revision,
         })
     }
 
     pub fn change_revision(&self) -> u64 {
         self.change_revision.load(Ordering::Acquire)
+    }
+
+    /// Subscribe to in-memory notifications published whenever runtime_policy commits a new revision.
+    pub fn subscribe_runtime_policy(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.runtime_policy_revision.subscribe()
+    }
+
+    pub(crate) fn notify_runtime_policy_revision(&self, revision: u64) {
+        self.runtime_policy_revision.send_replace(revision);
     }
 
     pub(crate) async fn transaction<T: Send + 'static>(

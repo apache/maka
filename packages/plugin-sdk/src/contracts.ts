@@ -90757,6 +90757,204 @@ export const contracts: {
           },
           resources: {},
         },
+        watchAssistantPreferences: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsPreferencesRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsAssistantPreferences',
+            type: 'object',
+            properties: {
+              predictions: {
+                $ref: '#/$defs/MessagePredictionSettings',
+              },
+              defaultPredictionPrompt: {
+                type: 'string',
+              },
+              language: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/LanguagePreference',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              resolvedLanguage: {
+                $ref: '#/$defs/Language',
+              },
+              compactionPrompt: {
+                type: 'string',
+              },
+              defaultCompactionPrompt: {
+                type: 'string',
+              },
+              revision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              displayName: {
+                type: 'string',
+              },
+              avatar: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ProfileAvatar',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              workspaceInstructions: {
+                type: 'boolean',
+              },
+              memory: {
+                $ref: '#/$defs/MemoryPolicy',
+              },
+              defaultSandboxMode: {
+                $ref: '#/$defs/Mode',
+              },
+              shell: {
+                $ref: '#/$defs/ShellPolicy',
+              },
+              decisions: {
+                $ref: '#/$defs/DecisionPolicy',
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'predictions',
+              'defaultPredictionPrompt',
+              'language',
+              'resolvedLanguage',
+              'compactionPrompt',
+              'defaultCompactionPrompt',
+              'revision',
+              'displayName',
+              'avatar',
+              'workspaceInstructions',
+              'memory',
+              'defaultSandboxMode',
+              'shell',
+              'decisions',
+            ],
+            $defs: {
+              MessagePredictionSettings: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  ordinarySessionsOnly: {
+                    type: 'boolean',
+                  },
+                  liveSamplePercent: {
+                    type: 'number',
+                    format: 'double',
+                    minimum: 0,
+                    maximum: 100,
+                  },
+                  catchUpSamplePercent: {
+                    type: 'number',
+                    format: 'double',
+                    minimum: 0,
+                    maximum: 100,
+                  },
+                  prompt: {
+                    description: 'None or blank selects the localized built-in instructions.',
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'enabled',
+                  'ordinarySessionsOnly',
+                  'liveSamplePercent',
+                  'catchUpSamplePercent',
+                  'prompt',
+                ],
+              },
+              LanguagePreference: {
+                description: 'Language preference: "auto" or a canonical BCP 47 locale tag.',
+                type: 'string',
+                minLength: 2,
+                maxLength: 35,
+              },
+              Language: {
+                description:
+                  'Resolved canonical BCP 47 language tag (for example en, zh-CN, zh-TW, zh-HK, ja, ko, es, fr, de, pt-BR, ru, it).',
+                type: 'string',
+                minLength: 2,
+                maxLength: 35,
+              },
+              ProfileAvatar: {
+                type: 'string',
+                enum: ['blue', 'green', 'rose', 'amber'],
+              },
+              MemoryPolicy: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  agentReadEnabled: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['enabled', 'agentReadEnabled'],
+              },
+              Mode: {
+                description:
+                  'User-facing isolation preset, independent of whether approval may be requested.',
+                type: 'string',
+                enum: ['read-only', 'workspace-write', 'danger-full-access'],
+              },
+              ShellPolicy: {
+                type: 'object',
+                properties: {
+                  preference: {
+                    $ref: '#/$defs/ShellPreference',
+                  },
+                  executable: {
+                    type: 'string',
+                  },
+                  titles: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['preference', 'executable', 'titles'],
+              },
+              ShellPreference: {
+                type: 'string',
+                enum: ['auto', 'git_bash'],
+              },
+              DecisionPolicy: {
+                type: 'object',
+                properties: {
+                  recommendTools: {
+                    type: 'boolean',
+                  },
+                  recommendSkills: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['recommendTools', 'recommendSkills'],
+              },
+            },
+          },
+          resources: {},
+        },
         workspaceLocations: {
           mode: 'query',
           input: {

@@ -86,6 +86,7 @@ mod recall;
 mod runs;
 pub(crate) mod sample;
 mod scheduler;
+pub(crate) mod settings_tools;
 pub(crate) mod setup;
 mod skills;
 mod steering;
@@ -617,6 +618,7 @@ impl Owner {
             additional.extend(bot.tools());
         }
         additional.extend(mcp::tools::declarations());
+        additional.extend(settings_tools::declarations());
         let mut mcp = match crate::mcp::Servers::open(&settings.mcp_servers, &configuration).await {
             Ok(mcp) => mcp,
             Err(error) => {

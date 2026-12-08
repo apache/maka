@@ -122,6 +122,12 @@ export function createGeneralSettings(
   let alive = true;
   let enabled = false;
   let read = 0;
+  let watchStarted = false;
+  let watchStream:
+    | { next(): Promise<SettingsAssistantPreferences | null>; close(): Promise<void> }
+    | undefined;
+  let watchTimer: ReturnType<typeof setTimeout> | undefined;
+  let watchDelay = 250;
   const visible = () => alive && enabled && active();
   const action = (): GeneralAction => {
     const form = editor();
@@ -188,7 +194,10 @@ export function createGeneralSettings(
       observePredictionPreferences(result);
       applyLanguagePreference(result.language ?? 'auto', result.revision, result.resolvedLanguage);
       languageChanged?.(currentLocale());
-      if (owns()) facts.set(result);
+      const currentFacts = facts();
+      if (owns() && (currentFacts === null || result.revision >= currentFacts.revision)) {
+        facts.set(result);
+      }
     } catch (reason) {
       if (owns()) operations.report(reason);
     } finally {
@@ -461,18 +470,97 @@ export function createGeneralSettings(
     closeEditor();
     return false;
   };
+  const applyObservedPreferences = (result: SettingsAssistantPreferences) => {
+    if (!alive) return;
+    observePredictionPreferences(result);
+    applyLanguagePreference(result.language ?? 'auto', result.revision, result.resolvedLanguage);
+    languageChanged?.(currentLocale());
+    const previous = facts();
+    if (
+      !editor() &&
+      (visible() || previous !== null) &&
+      (previous === null || result.revision >= previous.revision)
+    ) {
+      batch(() => {
+        facts.set(result);
+        if (visible() && loading()) loading.set(false);
+      });
+    }
+  };
   cleanup(() => {
     alive = false;
     enabled = false;
+    clearTimeout(watchTimer);
+    watchTimer = undefined;
+    const opened = watchStream;
+    watchStream = undefined;
+    if (opened) void opened.close().catch(() => {});
     cancelRead();
   });
   return {
     async initializeLanguage() {
-      const result = await host.query('settings', 'assistantPreferences', {});
-      if (!alive) return;
-      observePredictionPreferences(result);
-      applyLanguagePreference(result.language ?? 'auto', result.revision, result.resolvedLanguage);
-      languageChanged?.(currentLocale());
+      if (!alive || watchStarted) return;
+      if (typeof host.subscribe !== 'function') {
+        const result = await host.query('settings', 'assistantPreferences', {});
+        applyObservedPreferences(result);
+        return;
+      }
+      watchStarted = true;
+      let initialSettled = false;
+      let resolveInitial!: () => void;
+      let rejectInitial!: (reason: unknown) => void;
+      const initialReady = new Promise<void>((resolve, reject) => {
+        resolveInitial = resolve;
+        rejectInitial = reject;
+      });
+      const settleInitial = () => {
+        if (initialSettled) return;
+        initialSettled = true;
+        resolveInitial();
+      };
+      const connect = async () => {
+        try {
+          const opened = await host.subscribe('settings', 'watchAssistantPreferences', {});
+          if (!alive) return void (await opened.close().catch(() => {}));
+          watchStream = opened;
+          for (;;) {
+            const next = await opened.next();
+            if (!alive || !next) break;
+            watchDelay = 250;
+            applyObservedPreferences(next);
+            settleInitial();
+          }
+        } catch (reason) {
+          if (!initialSettled && alive) {
+            try {
+              const fallback = await host.query('settings', 'assistantPreferences', {});
+              applyObservedPreferences(fallback);
+              settleInitial();
+            } catch (fallbackError) {
+              initialSettled = true;
+              rejectInitial(fallbackError);
+            }
+          } else if (alive) {
+            console.warn('Could not observe assistant preferences:', reason);
+          }
+        } finally {
+          const opened = watchStream;
+          watchStream = undefined;
+          if (opened) await opened.close().catch(() => {});
+          if (!initialSettled) {
+            settleInitial();
+          }
+          if (alive) {
+            watchTimer = setTimeout(() => {
+              watchTimer = undefined;
+              void connect();
+            }, watchDelay);
+            watchDelay = Math.min(watchDelay * 2, 10_000);
+          }
+        }
+      };
+      void connect();
+      return initialReady;
     },
     snapshot: (): GeneralSettingsSnapshot => ({
       facts: facts(),

@@ -75,6 +75,7 @@ type MountedIdentity = (u64, u64);
 /// Owns the durable root lease. It cannot be cloned or fabricated.
 pub struct RootOwner {
     configuration_policy_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
+    runtime_policy_revision: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     capability_changes: tokio::sync::watch::Sender<()>,
     control_changes: tokio::sync::watch::Sender<()>,
     pub(crate) operation_live: std::sync::Arc<crate::applications::operations::LiveOperations>,
@@ -182,6 +183,11 @@ impl RootOwner {
         self.configuration_policy_gate.clone()
     }
 
+    /// Broadcasts committed runtime policy revisions across ConfigurationStore handles on this Root.
+    pub fn runtime_policy_revision(&self) -> std::sync::Arc<tokio::sync::watch::Sender<u64>> {
+        self.runtime_policy_revision.clone()
+    }
+
     /// Invalidates capability reads in this live Root; never a grant or a physical proof.
     pub fn capability_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.capability_changes.subscribe()
@@ -268,6 +274,7 @@ impl RootOwner {
             open_verified_marker(&marker_path, &marker)?;
         Ok(Self {
             configuration_policy_gate: Default::default(),
+            runtime_policy_revision: std::sync::Arc::new(tokio::sync::watch::channel(0).0),
             capability_changes: tokio::sync::watch::channel(()).0,
             control_changes: tokio::sync::watch::channel(()).0,
             operation_live: std::sync::Arc::new(
