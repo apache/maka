@@ -46,6 +46,10 @@
         "version": 82,
         "sha384": "c816a816acd4576e12af4ac9887e168fa9e11aad5634edf96c1763e3a98a89d78e8eb4a7e5e5ac2d7ffcae0e39fec295"
       },
+      "platform/event-log/migrations/0084_bot_watch_notified.sql": {
+        "version": 84,
+        "sha384": "177bda618ff024baf5cee6e6e4b675252a0453f2c03aee642df4f3346b548f7928982e977e0efcd57963ebcc2bd87716"
+      },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
         "sha384": "cc1d058e9b871d3ecdb844b7cd525dfa695cadbf0a70c2133def97d2f527089a198d3d433b0daa78bf214cf682a7f0c2"

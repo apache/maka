@@ -349,13 +349,16 @@ type HistoryWindow = Pick<ConversationHistoryPage, 'before' | 'after'> & {
 type HistoryListView = 'chat' | 'conversation';
 
 export type Control = (method: string, input: any) => Promise<any>;
+export type ExternalPromptSendResult = 'sent' | 'blocked' | 'reported';
 export type ConversationHandle = Omit<
   ComposerSession,
   'attachments' | 'modelDetails' | 'permissions' | 'projectMcp' | 'completion' | 'checklist'
 > & {
   inspectorInset(): number;
   attachments: AttachmentDraft;
-  sendExternalPrompt(input: string | { text?: string; quotes?: QuoteRef[] }): boolean;
+  sendExternalPrompt(
+    input: string | { text?: string; quotes?: QuoteRef[] },
+  ): ExternalPromptSendResult;
   addDraftQuotes(quotes: readonly QuoteRef[]): boolean;
   goal: ReturnType<typeof createSessionGoal>;
   modelDetails(): ModelDetails;
@@ -4649,16 +4652,18 @@ export function Conversation(props: ConversationProps) {
       return;
     void send(text, expectedBackend, false, delivery);
   };
-  const sendExternalPrompt = (input: string | { text?: string; quotes?: QuoteRef[] }): boolean => {
+  const sendExternalPrompt = (
+    input: string | { text?: string; quotes?: QuoteRef[] },
+  ): ExternalPromptSendResult => {
     const text = typeof input === 'string' ? input : (input.text ?? '');
     const externalQuotes = (typeof input === 'string' ? [] : (input.quotes ?? [])).filter((q) =>
       q.text.trim(),
     );
     if (!alive || pendingStop !== null || (!text.trim() && externalQuotes.length === 0))
-      return false;
+      return 'blocked';
     if (externalQuotes.length > 16) {
       notice.set(tr('Too many quotes'));
-      return false;
+      return 'reported';
     }
     if (sendBlock()) {
       notice.set(
@@ -4666,16 +4671,16 @@ export function Conversation(props: ConversationProps) {
           'This message was not sent. Your draft is kept; check the status below before trying again.',
         ),
       );
-      return false;
+      return 'reported';
     }
     const delivery: 'steer' | 'queue' = 'steer';
-    if (modelLoading(delivery)) return false;
+    if (modelLoading(delivery)) return 'blocked';
     let selected: ReturnType<typeof sendSelection>;
     try {
       selected = sendSelection(delivery, backend() ?? undefined);
     } catch (reason) {
       report(reason, 'Could not send the message.');
-      return false;
+      return 'reported';
     }
     const savedComposerEdit: ComposerDraftEdit = {
       text: draft(),
@@ -4701,7 +4706,7 @@ export function Conversation(props: ConversationProps) {
     error.set('');
     if (props.compact) list?.scrollToEnd({ animated: false });
     void freezeSend(frozen);
-    return true;
+    return 'sent';
   };
   const connected = () => transcriptStatus() === 'live' && !props.connectionLost();
   effect(() => {
@@ -6265,7 +6270,6 @@ export function Conversation(props: ConversationProps) {
               <DiscoveryPanel
                 host={host}
                 sessionId={sessionId}
-                control={props.control}
                 selection={() => selection()}
                 openWorker={openWorker}
                 chooseModel={() => props.chooseModel?.()}

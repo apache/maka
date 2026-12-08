@@ -102,7 +102,7 @@ enum Notice {
     },
 }
 
-fn finished_run_identity(session_id: &str, run: RunId) -> String {
+pub(super) fn finished_run_identity(session_id: &str, run: RunId) -> String {
     let key = format!("session-completion/{session_id}/{run}");
     hex::encode(Sha256::digest(key.as_bytes()))[..32].to_owned()
 }

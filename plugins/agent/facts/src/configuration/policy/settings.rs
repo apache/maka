@@ -94,6 +94,14 @@ pub struct ShellPolicy {
     pub executable: String,
     pub titles: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "PromptTemplatePinAction")]
+pub enum PromptTemplatePinAction {
+    Send,
+    Insert,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "PromptTemplate")]
@@ -104,6 +112,8 @@ pub struct PromptTemplate {
     pub content: String,
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_action: Option<PromptTemplatePinAction>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

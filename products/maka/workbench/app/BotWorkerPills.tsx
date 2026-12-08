@@ -44,9 +44,16 @@ import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import {
+  pinnedPromptPillState,
+  promptTemplatePillLabel,
+  promptTemplatePreview,
+  type PromptTemplate,
+} from './promptTemplatesCore';
+import {
   Button,
   C,
   captionTextStyle,
+  controlDisabledStyle,
   filledActiveStyle,
   filledHoverStyle,
   floatingStyle,
@@ -108,6 +115,14 @@ function isWaitingActivity(activity: ActiveWorker['activity']): boolean {
 
 export function BotWorkerPills(props: {
   workers: () => readonly ActiveWorker[];
+  pinnedTemplates?: () => readonly PromptTemplate[];
+  onActivatePinnedTemplate?(
+    template: PromptTemplate,
+    modifiers: { alt: boolean; shift: boolean },
+  ): void;
+  canSendPinnedTemplate?(): boolean;
+  canInsertPinnedTemplate?(): boolean;
+  pinnedSendBlockMessage?(): string | null;
   open?(id: string): void;
   reference?(worker: ActiveWorker): void;
   canReference?(): boolean;
@@ -207,14 +222,27 @@ export function BotWorkerPills(props: {
     if (untracked(dragActive)) dropSession.invalidate();
   });
 
+  const pinned = () => props.pinnedTemplates?.() ?? [];
+  const hasPills = () => pinned().length > 0 || props.workers().length > 0;
+  const canSendPinned = () => props.canSendPinnedTemplate?.() ?? true;
+  const canInsertPinned = () => props.canInsertPinnedTemplate?.() ?? true;
+  const pinnedSendBlockMessage = () => props.pinnedSendBlockMessage?.() ?? null;
+  const barLabel = () => {
+    const hasPinned = pinned().length > 0;
+    const hasWorkers = props.workers().length > 0;
+    if (hasPinned && hasWorkers) return tr('Bot shortcuts and active tasks');
+    if (hasPinned) return tr('Pinned prompt shortcuts');
+    return tr('Active bot tasks');
+  };
+
   const hiddenCount = () => Math.max(0, props.workers().length - DEFAULT_VISIBLE_WORKER_PILLS);
   const toggleLabel = () =>
     expanded() ? tr('Collapse tasks') : tr('Show {count} more tasks', { count: hiddenCount() });
 
   return (
-    <If when={props.workers().length > 0}>
+    <If when={hasPills()}>
       <View
-        accessibilityLabel={tr('Active bot tasks')}
+        accessibilityLabel={barLabel()}
         style={{
           flexDirection: 'row',
           flexWrap: 'wrap',
@@ -225,6 +253,202 @@ export function BotWorkerPills(props: {
           flexShrink: 0,
         }}
       >
+        <Each of={pinned()} key={(template) => template.id}>
+          {(template) => {
+            const initialPressKey = `prompt:${template().id}`;
+            cleanup(() => {
+              if (suppressedPressId === initialPressKey) {
+                clearSuppressedPressTimer();
+                suppressedPressId = null;
+              }
+            });
+            const label = () => promptTemplatePillLabel(template());
+            const pillState = () =>
+              pinnedPromptPillState({
+                template: template(),
+                canSend: canSendPinned(),
+                canInsert: canInsertPinned(),
+                sendBlockMessage: pinnedSendBlockMessage(),
+              });
+            const defaultAction = () => pillState().defaultAction;
+            const disabled = () => pillState().disabled;
+            const sendBlocked = () => pillState().sendBlocked;
+            const heading = () => {
+              const title = template().title.trim();
+              const slash = `/${template().name}`;
+              if (!title || title.toLowerCase() === template().name.toLowerCase()) return slash;
+              return `${slash} · ${title}`;
+            };
+            const preview = () => promptTemplatePreview(template().content, 120);
+            const blockMessage = () => pillState().blockMessage;
+            const actionHint = () => {
+              switch (pillState().actionHint) {
+                case 'send_or_insert':
+                  return tr('Click to send · Alt/Shift-click to insert');
+                case 'insert_or_send':
+                  return tr('Click to insert · Alt/Shift-click to send');
+                case 'insert_only':
+                  return tr('Click to insert');
+                case 'alt_insert':
+                  return tr('Alt/Shift-click to insert');
+                default:
+                  return null;
+              }
+            };
+            const accessibleLabel = () =>
+              defaultAction() === 'send'
+                ? tr('Send prompt {label}', { label: label() })
+                : tr('Insert prompt {label}', { label: label() });
+
+            return (
+              <View
+                role="button"
+                focusable={!disabled()}
+                disabled={disabled()}
+                accessibilityLabel={accessibleLabel()}
+                tooltip={
+                  <Tooltip disabled={dragActive()} placement="top" style={richTooltipStyle()}>
+                    <View style={{ gap: 2 }}>
+                      <Text
+                        style={[
+                          tooltipTextStyle(),
+                          { fontWeight: fontWeights.medium, numberOfLines: 1 },
+                        ]}
+                      >
+                        {heading()}
+                      </Text>
+                      <If when={preview().length > 0}>
+                        <Text
+                          style={[tooltipTextStyle(), { color: C.secondary, numberOfLines: 2 }]}
+                        >
+                          {preview()}
+                        </Text>
+                      </If>
+                      <If when={blockMessage() !== null}>
+                        <Text
+                          style={[
+                            tooltipTextStyle(),
+                            {
+                              color: C.warning,
+                              numberOfLines: 2,
+                            },
+                          ]}
+                        >
+                          {blockMessage()!}
+                        </Text>
+                      </If>
+                      <If when={actionHint() !== null}>
+                        <Text
+                          style={[
+                            tooltipTextStyle(),
+                            {
+                              color: C.muted,
+                              numberOfLines: 2,
+                            },
+                          ]}
+                        >
+                          {actionHint()!}
+                        </Text>
+                      </If>
+                    </View>
+                  </Tooltip>
+                }
+                onPress={(event) => {
+                  if (disabled()) return;
+                  const pressKey = `prompt:${template().id}`;
+                  if (suppressedPressId === pressKey) {
+                    clearSuppressedPressTimer();
+                    suppressedPressId = null;
+                    return;
+                  }
+                  props.onActivatePinnedTemplate?.(template(), {
+                    alt: Boolean(event?.modifiers?.alt),
+                    shift: Boolean(event?.modifiers?.shift),
+                  });
+                }}
+                onKeyDown={(event) => {
+                  if (disabled()) return;
+                  if (event.key === 'Enter' && (event.modifiers.alt || event.modifiers.shift)) {
+                    const pressKey = `prompt:${template().id}`;
+                    suppressPress(pressKey);
+                    clearSuppressedPress(pressKey);
+                    props.onActivatePinnedTemplate?.(template(), {
+                      alt: Boolean(event.modifiers.alt),
+                      shift: Boolean(event.modifiers.shift),
+                    });
+                  }
+                }}
+                style={{
+                  height: platform.idiom === 'terminal' ? undefined : 26,
+                  paddingHorizontal: platform.idiom === 'terminal' ? 6 : 9,
+                  paddingVertical: platform.idiom === 'terminal' ? 2 : 0,
+                  borderRadius: radius(platform.idiom === 'terminal' ? 6 : PILL),
+                  backgroundColor: C.cardRaised,
+                  borderWidth: lineWidth(),
+                  borderColor: sendBlocked() ? C.lineSoft : C.line,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  maxWidth: 220,
+                  flexShrink: 1,
+                  minWidth: 0,
+                  cursor: disabled() ? 'default' : 'pointer',
+                }}
+                hoverStyle={disabled() ? undefined : filledHoverStyle(C.cardRaised)}
+                activeStyle={disabled() ? undefined : filledActiveStyle(C.cardRaised)}
+                focusStyle={quietFocusStyle()}
+                disabledStyle={controlDisabledStyle}
+              >
+                <View style={{ flexShrink: 0 }}>
+                  <Icon
+                    name="snippet"
+                    size={12}
+                    color={disabled() ? C.muted : sendBlocked() ? C.secondary : C.accentText}
+                  />
+                </View>
+                <Text
+                  style={[
+                    {
+                      ...captionTextStyle,
+                      fontWeight: fontWeights.medium,
+                      color: disabled() ? C.muted : sendBlocked() ? C.secondary : C.text,
+                      flexShrink: 1,
+                      minWidth: 0,
+                    },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {label()}
+                </Text>
+                <View style={{ flexShrink: 0 }}>
+                  <Icon
+                    name={defaultAction() === 'insert' ? 'edit' : 'send'}
+                    size={10}
+                    color={disabled() || sendBlocked() ? C.muted : C.secondary}
+                  />
+                </View>
+              </View>
+            );
+          }}
+        </Each>
+        <If when={pinned().length > 0 && visibleWorkers().length > 0}>
+          <If
+            when={platform.idiom === 'terminal'}
+            else={
+              <View
+                style={{
+                  width: lineWidth(),
+                  height: 14,
+                  backgroundColor: C.line,
+                  marginHorizontal: 2,
+                  flexShrink: 0,
+                }}
+              />
+            }
+          >
+            <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>│</Text>
+          </If>
+        </If>
         <Each of={visibleWorkers()} key={(worker) => worker.id}>
           {(worker) => {
             const initialId = worker().id;
