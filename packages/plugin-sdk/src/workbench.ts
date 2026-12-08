@@ -367,8 +367,22 @@ export type UiKeyMappingStatusCode =
   | 'unavailable'
   | 'unsupported';
 
-export interface UiKeyMappingRule {
-  /** macOS Carbon virtual key code (ANSI letters/digits, Return, Delete, Escape, Tab, Space, arrows). */
+/**
+ * Optional frontmost-application filter (macOS bundle IDs, matched case-insensitively).
+ * When both lists are provided, `frontmostApplicationUnless` takes precedence.
+ */
+export interface UiKeyMappingAppCondition {
+  /** Only match when the frontmost application's bundle ID is in this list. */
+  readonly frontmostApplicationIf?: readonly string[];
+  /** Skip matching when the frontmost application's bundle ID is in this list. */
+  readonly frontmostApplicationUnless?: readonly string[];
+}
+
+export interface UiKeyMappingRule extends UiKeyMappingAppCondition {
+  /**
+   * macOS Carbon virtual key code (ANSI letters/digits, Return, Delete, Escape,
+   * Tab, Space, CapsLock, F1-F12, Home/End/PageUp/PageDown/ForwardDelete, arrows).
+   */
   readonly fromKey: number;
   /** Source modifier bitmask: 1=Shift, 2=Control, 4=Option, 8=Command (0..15). */
   readonly fromModifiers: number;
@@ -378,9 +392,49 @@ export interface UiKeyMappingRule {
   readonly toModifiers: number;
 }
 
+/**
+ * 1:1 simple key or independent modifier remap (e.g. CapsLock=57 -> LeftControl=59,
+ * CapsLock=57 -> Escape=53, RightCommand=54 -> RightOption=61).
+ */
+export interface UiKeyMappingModifierRemap extends UiKeyMappingAppCondition {
+  /** Source macOS Carbon virtual key code (including independent left/right modifiers and CapsLock). */
+  readonly fromKey: number;
+  /** Target macOS Carbon virtual key code (including independent left/right modifiers and CapsLock). */
+  readonly toKey: number;
+}
+
+/** Target keystroke emitted when a Tap-Hold key is tapped alone. */
+export interface UiKeyMappingKeyAction {
+  /** Target non-modifier macOS Carbon virtual key code (e.g. Escape=53). */
+  readonly key: number;
+  /** Optional target modifier bitmask: 1=Shift, 2=Control, 4=Option, 8=Command (0..15). Defaults to 0. */
+  readonly modifiers?: number;
+}
+
+/**
+ * Karabiner-style Tap-Hold rule:
+ * - Tapped alone and released within `aloneTimeoutMs` without interruption -> emits `toIfAlone`.
+ * - Held (or chorded with another key) -> asserts `toWhileHeld` virtual modifiers while held.
+ */
+export interface UiKeyMappingTapHoldRule extends UiKeyMappingAppCondition {
+  /** Source macOS Carbon virtual key code (e.g. CapsLock=57, independent modifier, or regular key). */
+  readonly fromKey: number;
+  /** Optional keystroke emitted when tapped alone within `aloneTimeoutMs`. */
+  readonly toIfAlone?: UiKeyMappingKeyAction;
+  /** Virtual modifier bitmask active while held (1..15, e.g. 2=Control, 15=Hyper). */
+  readonly toWhileHeld: number;
+  /** Maximum tap duration in ms for `toIfAlone` (default 250, valid range 50..2000). */
+  readonly aloneTimeoutMs?: number;
+}
+
 export interface UiKeyMappingApplyRequest {
   readonly leaseId: string;
-  readonly rules: readonly UiKeyMappingRule[];
+  /** Chord rules (`fromKey+fromModifiers -> toKey+toModifiers`). Backward compatible with v1. */
+  readonly rules?: readonly UiKeyMappingRule[];
+  /** Optional 1:1 simple key/modifier remaps (e.g. CapsLock -> LeftControl, RightCommand -> RightOption). */
+  readonly modifierRemaps?: readonly UiKeyMappingModifierRemap[];
+  /** Optional Karabiner-style Tap-Hold rules (`toIfAlone` + `toWhileHeld`). */
+  readonly tapHoldRules?: readonly UiKeyMappingTapHoldRule[];
 }
 
 export interface UiKeyMappingStatus {

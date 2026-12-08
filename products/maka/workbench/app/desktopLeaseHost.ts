@@ -600,11 +600,20 @@ export function createDesktopKeyMappingHandle(owner: string): {
       if (!desktopLeasesSupported()) {
         return UNSUPPORTED_KEY_MAPPING_STATUS;
       }
-      return shell.call<UiKeyMappingStatus>('desktopKeyMapping.apply', {
+      const payload: Record<string, unknown> = {
         owner,
         leaseId: request?.leaseId,
-        rules: request?.rules,
-      });
+      };
+      if (request?.rules !== undefined) {
+        payload.rules = request.rules;
+      }
+      if (request?.modifierRemaps !== undefined) {
+        payload.modifierRemaps = request.modifierRemaps;
+      }
+      if (request?.tapHoldRules !== undefined) {
+        payload.tapHoldRules = request.tapHoldRules;
+      }
+      return shell.call<UiKeyMappingStatus>('desktopKeyMapping.apply', payload);
     },
 
     async status(): Promise<UiKeyMappingStatus> {
