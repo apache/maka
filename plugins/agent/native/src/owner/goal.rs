@@ -33,7 +33,7 @@ use maka_event_log::{
 };
 use maka_goal::goal::{Arm, Meter, Pending, Repository, Saved, Status};
 use maka_plugin_core::operation::RecoveryRef;
-use maka_plugin_core::storage::{Data, Mutation, Namespace, Store as _};
+use maka_plugin_core::storage::{Data, Mutation, Namespace, Record, Store as _};
 use std::sync::{
     OnceLock, Weak,
     atomic::{AtomicBool, Ordering},
@@ -283,19 +283,29 @@ impl Owner {
                 saved.goal.pending = None;
                 self.goals.save(saved).await
             }
-            Ok(None) => self.forget_scheduled_goal(session).await,
+            Ok(None) => self.forget_goal(session, None).await,
             Err(maka_goal::goal::Error::Invalid(error)) => {
+                let record = self
+                    .goals
+                    .storage
+                    .read(maka_goal::goal::record_key(session))
+                    .await
+                    .map_err(reason)?
+                    .filter(|record| record.data.value().is_some());
+                let Some(record) = record else {
+                    return self.forget_goal(session, None).await;
+                };
                 tracing::warn!(
                     %session,
                     %error,
                     "Goal record is absent or invalid after Session removal"
                 );
-                self.forget_removed_goal(session).await
+                self.forget_goal(session, Some(record)).await
             }
             Err(maka_goal::goal::Error::Storage(error)) => Err(reason(error)),
         }
     }
-    async fn forget_removed_goal(&self, session: &str) -> Result<(), String> {
+    async fn forget_goal(&self, session: &str, record: Option<Record>) -> Result<(), String> {
         let (revision, mut index) = self
             .goals
             .repository
@@ -303,8 +313,6 @@ impl Owner {
             .await
             .map_err(reason)?;
         let scheduled = index.sessions.remove(session).is_some();
-        let key = maka_goal::goal::record_key(session);
-        let record = self.goals.storage.read(key.clone()).await.map_err(reason)?;
         if !scheduled && record.is_none() {
             return Ok(());
         }
@@ -318,34 +326,12 @@ impl Owner {
         }
         if let Some(record) = record {
             mutations.push(Mutation {
-                key,
+                key: maka_goal::goal::record_key(session),
                 expected_revision: Some(record.revision),
                 data: Data::Deleted,
             });
         }
         self.goals.storage.batch(mutations).await.map_err(reason)?;
-        self.goals.written();
-        Ok(())
-    }
-    async fn forget_scheduled_goal(&self, session: &str) -> Result<(), String> {
-        let (revision, mut index) = self
-            .goals
-            .repository
-            .schedule_snapshot()
-            .await
-            .map_err(reason)?;
-        if index.sessions.remove(session).is_none() {
-            return Ok(());
-        }
-        self.goals
-            .storage
-            .batch(vec![Mutation {
-                key: "schedule".into(),
-                expected_revision: revision,
-                data: Data::Present(serde_json::to_value(index).map_err(reason)?),
-            }])
-            .await
-            .map_err(reason)?;
         self.goals.written();
         Ok(())
     }

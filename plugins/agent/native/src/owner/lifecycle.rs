@@ -222,11 +222,11 @@ impl Owner {
                     self.executors
                         .remove_sessions(&[session.to_owned()])
                         .await?;
+                    self.retire_goal(session).await?;
                     self.durable
                         .release_removed_session(self.run_owner(), session.to_owned())
                         .await
                         .map_err(|error| error.to_string())?;
-                    self.retire_goal(session).await?;
                     match self.store.finish_session_retirement(session).await {
                         Ok(SessionRetirement::Removed) => return Ok(()),
                         Ok(SessionRetirement::Removing) | Err(StoreError::SessionBusy) => {}
@@ -275,15 +275,7 @@ impl Owner {
             }
         });
     }
-    pub(super) fn reconcile_removed_goals(self: &Arc<Self>) {
-        let owner = self.clone();
-        self.workers.spawn(async move {
-            if let Err(error) = owner.reconcile_removed_goals_inner().await {
-                tracing::error!(%error, "Goal reconciliation is unavailable");
-            }
-        });
-    }
-    pub(super) async fn reconcile_removed_goals_inner(&self) -> Result<(), String> {
+    pub(super) async fn reconcile_removed_goals(&self) -> Result<(), String> {
         let sessions = {
             let _gate = self.goals.gate.lock().await;
             self.goals
@@ -295,6 +287,7 @@ impl Owner {
                 .into_keys()
                 .collect::<Vec<_>>()
         };
+        let mut errors = Vec::new();
         for session in sessions {
             if self.stop.is_cancelled() {
                 return Ok(());
@@ -302,16 +295,18 @@ impl Owner {
             match self.store.session_retirement(&session).await {
                 Ok(Some(SessionRetirement::Removed)) => {
                     if let Err(error) = self.retire_goal(&session).await {
-                        tracing::error!(%session, %error, "Removed Session Goal remains unsettled");
+                        errors.push(format!("{session}: {error}"));
                     }
                 }
                 Ok(_) => {}
-                Err(error) => {
-                    tracing::error!(%session, %error, "Session retirement is unreadable");
-                }
+                Err(error) => errors.push(format!("{session}: {error}")),
             }
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
     }
 }
 struct SessionLifecycle {
