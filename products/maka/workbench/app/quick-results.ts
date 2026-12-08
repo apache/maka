@@ -77,7 +77,13 @@ function pruneAppEntries(
     }
     return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
   });
-  return Object.fromEntries(entries.slice(0, limit));
+  const kept = entries.slice(0, limit);
+  if (pinnedApp && entries.length > limit && limit > 0) {
+    const pinnedIndex = entries.findIndex(([key]) => key === pinnedApp);
+    const pinned = pinnedIndex >= limit ? entries[pinnedIndex] : undefined;
+    if (pinned) kept[limit - 1] = pinned;
+  }
+  return Object.fromEntries(kept);
 }
 
 function pruneApps(

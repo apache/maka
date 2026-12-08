@@ -131,6 +131,41 @@ test('recordUse caps per-entry app buckets at MAX_APPS_PER_ENTRY and normalizes 
   assert.equal(apps[latestApp], 1);
 });
 
+test('recordUse lets a 9th new app displace the lowest-count bucket and climb on subsequent uses', () => {
+  const base = localTimestamp(15);
+  let usage = {};
+  let tick = 0;
+  for (let i = 0; i < MAX_APPS_PER_ENTRY; i++) {
+    const count = i + 2; // 2..9 across 8 established apps
+    for (let j = 0; j < count; j++) {
+      usage = recordUse(usage, 'screenshot', base + tick++, { app: `com.example.Old${i}` });
+    }
+  }
+
+  assert.equal(Object.keys(usage.screenshot.apps).length, MAX_APPS_PER_ENTRY);
+  assert.equal(usage.screenshot.apps['com.example.old0'], 2);
+
+  // First use of a 9th app takes the last slot (replacing count=2) instead of starving.
+  usage = recordUse(usage, 'screenshot', base + tick++, { app: 'com.example.NewApp' });
+  assert.equal(Object.keys(usage.screenshot.apps).length, MAX_APPS_PER_ENTRY);
+  assert.equal(usage.screenshot.apps['com.example.newapp'], 1);
+  assert.equal(usage.screenshot.apps['com.example.old0'], undefined);
+  assert.equal(usage.screenshot.apps['com.example.old1'], 3);
+  assert.equal(usage.screenshot.apps['com.example.old7'], 9);
+
+  // Subsequent uses accumulate naturally and climb past established apps.
+  for (let i = 0; i < 4; i++) {
+    usage = recordUse(usage, 'screenshot', base + tick++, { app: 'com.example.NewApp' });
+  }
+  assert.equal(usage.screenshot.apps['com.example.newapp'], 5);
+  assert.equal(Object.keys(usage.screenshot.apps).length, MAX_APPS_PER_ENTRY);
+  const rankedApps = Object.entries(usage.screenshot.apps).map(([app]) => app);
+  assert.ok(
+    rankedApps.indexOf('com.example.newapp') < rankedApps.indexOf('com.example.old2'),
+    `expected newapp (5) to rank ahead of old2 (4), got ${rankedApps.join(', ')}`,
+  );
+});
+
 test('legacy Used records score cleanly and migrateUsage preserves and merges contextual fields', () => {
   const now = localTimestamp(16);
   const legacyOnly = {
