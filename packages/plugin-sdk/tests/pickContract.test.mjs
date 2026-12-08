@@ -72,3 +72,14 @@ test('pickContract rejects empty method lists, unknown names, and prototype keys
   assert.throws(() => pickContract(contracts.agent, ['doesNotExist']), /does not declare method/);
   assert.throws(() => pickContract(contracts.agent, ['toString']), /does not declare method/);
 });
+
+test('pickContract narrows workspaceDecisionsApi to status-only or runtime evaluate methods', () => {
+  const statusOnly = pickContract(contracts.workspaceDecisionsApi, ['status']);
+  const runtime = pickContract(contracts.workspaceDecisionsApi, ['status', 'evaluate']);
+  assert.deepEqual(Object.keys(statusOnly.interface.methods), ['status']);
+  assert.deepEqual(Object.keys(runtime.interface.methods).sort(), ['evaluate', 'status']);
+  for (const adminMethod of ['snapshot', 'save', 'credential']) {
+    assert.equal(adminMethod in statusOnly.interface.methods, false);
+    assert.equal(adminMethod in runtime.interface.methods, false);
+  }
+});

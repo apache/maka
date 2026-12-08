@@ -28,6 +28,13 @@ import { tr } from './locale';
 export const ownTitleBar = isAvailable && platform.desktop && platform.idiom !== 'terminal';
 /** The headers' height on macOS, which the system's traffic lights are centered in. */
 export const TITLE_BAR_HEIGHT = 48;
+/**
+ * Horizontal offset for macOS traffic lights so they align with sidebar row icons (12 + 8 pt)
+ * and stay clear of the collapsed content panel's left border (`PANEL_INSET`).
+ * Omit `y` so NSH centers them vertically against the real AppKit button height (16 pt on
+ * macOS 15, 14 pt on macOS 26+).
+ */
+export const WINDOW_CONTROLS_OFFSET = { x: 20 } as const;
 /** Dedicated top chrome bar height on Windows/Linux where native window controls live. */
 export const TOP_CHROME_HEIGHT = 38;
 /** Height of inner panel headers (conversation Header / Stage tab bar) below the top chrome bar. */

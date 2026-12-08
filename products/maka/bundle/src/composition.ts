@@ -182,6 +182,7 @@ const settingsUiImports = [
   'receipts',
   'skills',
   'web',
+  'decisions_api',
 ];
 const workspaceUiImports = ['agent', 'terminal'];
 
@@ -344,8 +345,7 @@ export function composition(configuration: CompositionConfiguration): Applicatio
     ],
     receipts: [{ kind: 'instance' as const, path: ['receipts'], export: 'Receipts' }],
   };
-  const { notes: _notes, ...conversationsBindings } = bindings;
-  source.host.instances['conversations-ui']!.bindings = conversationsBindings;
+  source.host.instances['conversations-ui']!.bindings = bindings;
   source.host.instances['settings-ui']!.bindings = selectUiBindings(bindings, settingsUiImports);
   source.host.instances['workspace-files-ui']!.bindings = selectUiBindings(
     bindings,
@@ -526,6 +526,9 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
         : {}),
       ...(computerMethods.length ? { computer: [local('workspace-computer', 'computer')] } : {}),
       ...(webMethods.length ? { web: [local('workspace-web', 'web')] } : {}),
+      ...(configuration.decisions_api
+        ? { decisions_api: [local('workspace-decisions-api', 'decisions_api')] }
+        : {}),
       ...(skillCalls.length ? { skills: [local('skills', 'skills')] } : {}),
       ...(noteMethods.length ? { notes: [local('notes', 'notes')] } : {}),
       ...(uiMethods.length ? { ui: [local('host-deployment-manager', 'Management')] } : {}),
@@ -633,7 +636,7 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
       decisions_api: expose(
         'gateway',
         'decisions_api',
-        ['snapshot', 'save', 'credential', 'evaluate'],
+        ['snapshot', 'status', 'save', 'credential', 'evaluate'],
         true,
       ),
     });

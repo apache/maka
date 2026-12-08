@@ -293,6 +293,8 @@ export interface NotesEditorBridge {
   getDocJson(): string;
   serializeBody(): string;
   paintHighlights(diff: DiffSummary | null): void;
+  onExternalApplied?(doc: LoadedDoc, beforeText: string, afterText: string): void;
+  onUserEdited?(): void;
 }
 
 export interface NotesSessionSnapshot {
@@ -437,6 +439,7 @@ export function createNotesDocSession(options: {
             if (doc.save.kind !== 'clean') applyExternalUpdate(doc, nextText, nextVersion);
             return;
           }
+          const previousText = doc.diskText;
           doc.version = nextVersion;
           doc.diskText = nextText;
           doc.frontmatter = res.frontmatter;
@@ -445,6 +448,9 @@ export function createNotesDocSession(options: {
           doc.error = null;
           editor.paintHighlights(null);
           emit();
+          if (previousText !== nextText) {
+            editor.onExternalApplied?.(doc, previousText, nextText);
+          }
         });
       return;
     }
@@ -934,6 +940,7 @@ export function createNotesDocSession(options: {
       return;
     }
     const v = backend.vault().nextVersion();
+    editor.onUserEdited?.();
     if (doc.save.kind === 'conflict') {
       doc.save = { ...doc.save, editVersion: v };
     } else {
@@ -952,6 +959,7 @@ export function createNotesDocSession(options: {
       doc.rawDraft = joinFrontmatter(doc.frontmatter, splitFrontmatter(doc.rawDraft).body);
     }
     const v = backend.vault().nextVersion();
+    editor.onUserEdited?.();
     if (doc.save.kind === 'conflict') {
       doc.save = { ...doc.save, editVersion: v };
       emit();
@@ -960,6 +968,51 @@ export function createNotesDocSession(options: {
     doc.save = { kind: 'dirty', editVersion: v };
     emit();
     void flushSave();
+  };
+
+  const replaceMarkdown = async (
+    nextMarkdown: string,
+    expectedDoc?: LoadedDoc,
+  ): Promise<boolean> => {
+    const doc = current;
+    if (
+      !alive ||
+      !doc ||
+      (expectedDoc && doc !== expectedDoc) ||
+      opening !== null ||
+      doc.save.kind === 'conflict' ||
+      doc.inflightSave !== null
+    ) {
+      return false;
+    }
+    const startEditVersion = doc.save.kind === 'clean' ? null : doc.save.editVersion;
+    const startDiskText = doc.diskText;
+    const unchanged = () =>
+      alive &&
+      current === doc &&
+      doc.diskText === startDiskText &&
+      (doc.save.kind === 'clean'
+        ? startEditVersion === null
+        : doc.save.kind === 'dirty' && doc.save.editVersion === startEditVersion);
+
+    doc.pendingExternalLoad = null;
+    const token = Symbol('replace-markdown');
+    doc.pendingExternalLoad = token;
+    const res = await editor.loadMarkdown(
+      nextMarkdown,
+      () => unchanged() && doc.pendingExternalLoad === token,
+      true,
+    );
+    if (!unchanged() || doc.pendingExternalLoad !== token) return false;
+    doc.pendingExternalLoad = null;
+    if (!res.applied) return false;
+    doc.frontmatter = res.frontmatter;
+    doc.rawDraft = null;
+    const v = backend.vault().nextVersion();
+    doc.save = { kind: 'dirty', editVersion: v };
+    emit();
+    await flushSave();
+    return alive && current === doc && current.save.kind === 'clean';
   };
 
   const enterRawMarkdown = (): string => {
@@ -990,6 +1043,7 @@ export function createNotesDocSession(options: {
       return;
     }
     const v = backend.vault().nextVersion();
+    editor.onUserEdited?.();
     if (doc.save.kind === 'conflict') {
       doc.save = { ...doc.save, editVersion: v };
     } else {
@@ -1102,6 +1156,7 @@ export function createNotesDocSession(options: {
     resolveConflict,
     markEditorUpdated,
     applyFrontmatterMarkdown,
+    replaceMarkdown,
     enterRawMarkdown,
     setRawMarkdown,
     exitRawMarkdown,

@@ -173,6 +173,27 @@ export function fileInvocation(path: string): string {
   return '@' + (!path || /[\s"'\\\u0000-\u001f\u007f]/.test(path) ? JSON.stringify(path) : path);
 }
 
+/** A personal note reference retains its title and stable note:// URI in the message text. */
+function encodeNoteUriPath(raw: string): string {
+  return raw
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29')
+    .replace(/\s/g, (ch) => encodeURIComponent(ch));
+}
+
+export function noteInvocation(note: { id: string; title: string; uri?: string }): string {
+  const label = (note.title || note.id)
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ')
+    .replace(/[\\\]]/g, '\\$&');
+  const rawUri =
+    note.uri && note.uri.startsWith('note://')
+      ? `note://${encodeNoteUriPath(note.uri.slice('note://'.length))}`
+      : `note://${encodeNoteUriPath(
+          note.id.replace(/%/g, '%25').replace(/#/g, '%23').replace(/\?/g, '%3F'),
+        )}`;
+  return `[@${label}](${rawUri})`;
+}
+
 /** A session reference retains its title and stable ID in the message text. */
 export function sessionInvocation(session: Pick<AgentSession, 'id' | 'title' | 'kind'>): string {
   const label = (session.title || session.id)

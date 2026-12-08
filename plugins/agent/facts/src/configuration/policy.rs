@@ -57,6 +57,7 @@ pub struct RuntimePolicy {
     pub chat_defaults: ChatDefaults,
     pub shell: ShellPolicy,
     pub external_agents: ExternalAgents,
+    pub decisions: DecisionPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<LanguagePreference>,
 }
@@ -111,6 +112,7 @@ impl Default for RuntimePolicy {
                 titles: true,
             },
             external_agents: ExternalAgents::default(),
+            decisions: DecisionPolicy::default(),
         }
     }
 }
@@ -138,6 +140,7 @@ pub enum RuntimePolicyMutation {
     SetChatDefaults { value: ChatDefaults },
     SetShell { value: ShellPolicy },
     SetExternalAgents { value: ExternalAgents },
+    SetDecisions { value: DecisionPolicy },
     PatchAgentSettings { value: AgentSettingsPatch },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -177,9 +177,9 @@ pub(crate) struct TitleBar {
     pub(crate) style: Cell<TitleBarStyle>,
     /// The app's title bar's height.
     height: Cell<Option<f32>>,
-    /// Where the app put the window's buttons: the close button's top left
-    /// corner from the window's.
-    controls_offset: Cell<Option<(f32, f32)>>,
+    /// Where the app put the window's buttons: the close button's left edge
+    /// from the window's, and optionally its top edge (else centered in the bar).
+    controls_offset: Cell<Option<(f32, Option<f32>)>>,
     /// The traffic lights placed in the app's bar; dropping it gives them
     /// back to AppKit.
     traffic_lights: RefCell<Option<TrafficLights>>,
@@ -339,7 +339,7 @@ pub(crate) fn title_bar_area(bar: &TitleBar, window: &NSWindow) -> Edges<Points>
         TITLE_BAR_HEIGHT
     };
     // Buttons the app moved down take as much room under them as above.
-    if let Some((_, y)) = bar.controls_offset.get()
+    if let Some((_, Some(y))) = bar.controls_offset.get()
         && let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton)
     {
         top = top.max(2.0 * y + close.frame().size.height as f32);
@@ -896,14 +896,20 @@ fn place_traffic_lights(surface: &Surface, id: NodeId, bar: &TitleBar, window: &
         *placed = TrafficLights::new(surface, id, window);
     }
     if let Some(placed) = placed.as_ref() {
+        let center = bar.controls_offset.get().is_none_or(|(_, y)| y.is_none());
         if let Some(height) = height {
-            placed.place(
-                window,
-                f64::from(height),
-                bar.controls_offset.get().is_none(),
-            );
+            placed.place(window, f64::from(height), center);
         } else if window.toolbar().is_none() {
             set_top(&placed.container, window, placed.container_height);
+            if center {
+                for (button, original) in &placed.buttons {
+                    let mut origin = button.frame().origin;
+                    if origin.y != original.y {
+                        origin.y = original.y;
+                        button.setFrameOrigin(origin);
+                    }
+                }
+            }
         }
     }
 }
@@ -1089,7 +1095,7 @@ pub(crate) fn set_title_bar(
     bar.style.set(options.style);
     bar.height.set(options.height.map(|h| h.0));
     bar.controls_offset
-        .set(options.controls_offset.map(|p| (p.x.0, p.y.0)));
+        .set(options.controls_offset.map(|o| (o.x.0, o.y.map(|y| y.0))));
     apply_title_bar(surface, id, bar, window);
 }
 
@@ -1180,6 +1186,7 @@ fn place_at_offset(bar: &TitleBar, window: &NSWindow) {
         let origin = controls_origin(
             (x, y),
             original.x - original_close.x,
+            f.origin.y,
             f.size.height,
             height,
             holder.isFlipped(),
@@ -1190,19 +1197,25 @@ fn place_at_offset(bar: &TitleBar, window: &NSWindow) {
     }
 }
 
-/// Where a window button `dx` right of the close button goes, its top left
-/// corner at `offset` from the window's, in its holder `height` tall
-/// (flipped or not).
+/// Where a window button `dx` right of the close button goes, at `offset`
+/// from the window's top left (keeping `current_y` when `offset.1` is `None`),
+/// in its holder `height` tall (flipped or not).
 fn controls_origin(
-    offset: (f32, f32),
+    offset: (f32, Option<f32>),
     dx: f64,
+    current_y: f64,
     button: f64,
     height: f64,
     flipped: bool,
 ) -> NSPoint {
     let x = f64::from(offset.0) + dx;
-    let top = f64::from(offset.1);
-    let y = if flipped { top } else { height - top - button };
+    let y = match offset.1 {
+        Some(top) => {
+            let top = f64::from(top);
+            if flipped { top } else { height - top - button }
+        }
+        None => current_y,
+    };
     NSPoint::new(x, y)
 }
 
@@ -1938,13 +1951,18 @@ mod tests {
         // The close button's top left 12 points in, 16 down, in a 52 tall
         // title bar view whose `y` goes up.
         assert_eq!(
-            controls_origin((12.0, 16.0), 0.0, 14.0, 52.0, false),
+            controls_origin((12.0, Some(16.0)), 0.0, 17.0, 14.0, 52.0, false),
             NSPoint::new(12.0, 22.0)
         );
         // The zoom button keeps its distance from the close button.
         assert_eq!(
-            controls_origin((12.0, 16.0), 40.0, 14.0, 52.0, true),
+            controls_origin((12.0, Some(16.0)), 40.0, 17.0, 14.0, 52.0, true),
             NSPoint::new(52.0, 16.0)
+        );
+        // Omitting y keeps the button's existing vertical placement.
+        assert_eq!(
+            controls_origin((20.0, None), 40.0, 17.0, 14.0, 48.0, false),
+            NSPoint::new(60.0, 17.0)
         );
     }
 

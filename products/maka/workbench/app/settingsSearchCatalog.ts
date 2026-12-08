@@ -52,6 +52,9 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
   ],
   connections: [
     ['default-model', 'Default model', '默认模型'],
+    ['decision-model', 'Decision model', '决策模型 decisions api'],
+    ['recommend-tools', 'Recommend tools', '推荐工具 decision model'],
+    ['recommend-skills', 'Recommend skills', '推荐 Skill decision model'],
     ['connections', 'Connections', '模型连接 providers'],
     ['external-agents', 'External agents', '外部 Agent 外部代理 ACP'],
   ],

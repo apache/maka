@@ -104,13 +104,21 @@ export function createSettingsOperations(host: Host) {
     input: Input<E, M>,
   ): Promise<Output<E, M>>;
   function mutate(
-    endpoint: 'settings' | 'setup' | 'authentication' | 'management' | 'web',
+    endpoint: 'settings' | 'setup' | 'authentication' | 'management' | 'web' | 'decisions_api',
     method: string,
     input: unknown,
     secret?: string | null,
   ): Promise<any>;
   async function mutate(
-    endpoint: 'settings' | 'setup' | 'authentication' | 'management' | 'web' | 'agent' | 'skills',
+    endpoint:
+      | 'settings'
+      | 'setup'
+      | 'authentication'
+      | 'management'
+      | 'web'
+      | 'decisions_api'
+      | 'agent'
+      | 'skills',
     method: string,
     input: unknown,
     secret: string | null = null,

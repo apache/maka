@@ -30,6 +30,14 @@ pub(super) fn settings(
 ) -> Result<Attachments, String> {
     let (required, error) = match (endpoint, method) {
         ("web", "saveKey") => (true, "web.saveKey requires a secret"),
+        ("decisions_api", "credential") => (
+            match input.get("change").and_then(Value::as_str) {
+                Some("replace") => true,
+                Some("remove") => false,
+                _ => return Err("decisions_api credential action is invalid".into()),
+            },
+            "decisions_api.credential accepts a required secret only when replacing a credential",
+        ),
         ("settings", "updateNetwork") => (
             match input.get("credential").and_then(Value::as_str) {
                 Some("replace") => true,

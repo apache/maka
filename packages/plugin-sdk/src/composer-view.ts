@@ -224,6 +224,12 @@ export interface ComposerChecklistSource {
   watch(offset: number): Promise<UiSubscription<AgentChecklist>>;
 }
 
+export interface ComposerNoteCandidate {
+  readonly id: string;
+  readonly title: string;
+  readonly uri: string;
+}
+
 export interface ComposerCompletionSource {
   files:
     | ((
@@ -236,6 +242,7 @@ export interface ComposerCompletionSource {
     backend: AgentBackendPreference;
   }): Promise<ServiceMethods['agent']['skillCandidates']['output']>;
   sessions(query: string): Promise<AgentSession[]>;
+  notes?(query: string): Promise<readonly ComposerNoteCandidate[]>;
   roles?(query: string): Promise<ServiceMethods['agent']['roles']['output']['roles']>;
   pathLabel(path: WorkspacePath): string;
 }

@@ -98,11 +98,38 @@ pub struct ListOutput {
     pub root_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "NotesReadMode")]
+pub enum ReadMode {
+    #[default]
+    Full,
+    Outline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NoteOutlineHeading")]
+pub struct NoteOutlineHeading {
+    pub level: u8,
+    pub text: String,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "NotesReadInput")]
 pub struct ReadInput {
     pub id: String,
+    #[serde(default)]
+    pub mode: ReadMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -110,6 +137,119 @@ pub struct ReadInput {
 #[schemars(rename = "NotesReadOutput")]
 pub struct ReadOutput {
     pub note: Option<NoteDocument>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<Vec<NoteOutlineHeading>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesSearchInput")]
+pub struct SearchInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NoteSearchMatch")]
+pub struct NoteSearchMatch {
+    pub line: usize,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NoteSearchHit")]
+pub struct NoteSearchHit {
+    #[serde(flatten)]
+    pub summary: NoteSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<NoteSearchMatch>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesSearchOutput")]
+pub struct SearchOutput {
+    pub notes: Vec<NoteSearchHit>,
+    #[serde(default)]
+    pub folders: Vec<String>,
+    pub total_matches: usize,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NoteMoveOp")]
+pub struct NoteMoveOp {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesApplyPatchInput")]
+pub struct ApplyPatchInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<NoteMoveOp>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expected_revisions: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "NotesApplyPatchChange")]
+pub enum ApplyPatchChange {
+    Added {
+        note: NoteDocument,
+    },
+    Updated {
+        note: NoteDocument,
+    },
+    Deleted {
+        id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Moved {
+        from_id: String,
+        note: NoteDocument,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "NotesApplyPatchOutput")]
+pub enum ApplyPatchOutput {
+    Applied {
+        changes: Vec<ApplyPatchChange>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Conflict {
+        id: String,
+        expected_revision: String,
+        current: NoteDocument,
+    },
+    NotFound {
+        id: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
@@ -543,8 +683,16 @@ pub fn contract() -> Contract {
             method::<ListInput, ListOutput>(MethodMode::Query),
         ),
         (
+            "search".into(),
+            method::<SearchInput, SearchOutput>(MethodMode::Query),
+        ),
+        (
             "read".into(),
             method::<ReadInput, ReadOutput>(MethodMode::Query),
+        ),
+        (
+            "applyPatch".into(),
+            method::<ApplyPatchInput, ApplyPatchOutput>(MethodMode::Mutation),
         ),
         (
             "readAsset".into(),

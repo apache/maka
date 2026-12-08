@@ -69,6 +69,7 @@ export type RuntimeProtocol =
   | DecisionsApiCredential
   | DecisionsApiUpdate
   | DecisionsEvaluation
+  | DecisionsApiStatus
   | DecisionsApiResult
   | WorkspaceWebConfiguration
   | WebCapture
@@ -1730,6 +1731,10 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'shell';
       value: ShellPolicy;
+    }
+  | {
+      kind: 'decisions';
+      value: DecisionPolicy;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -2422,6 +2427,7 @@ export type SkillPreparation =
       text?: string | null;
       record: SkillPreparationRecord;
       requiredTools: string[];
+      availableSkills?: SkillAvailableSummary[];
     }
   | {
       kind: 'blocked';
@@ -6374,6 +6380,10 @@ export interface DecisionsLevel {
   label: string;
   description?: unknown;
 }
+export interface DecisionsApiStatus {
+  available: boolean;
+  protocol?: DecisionsProtocol | null;
+}
 export interface DecisionsEvaluationResult {
   model: string;
   answers: {
@@ -7135,6 +7145,7 @@ export interface SettingsAssistantPreferences {
   memory: MemoryPolicy;
   defaultSandboxMode: Mode;
   shell: ShellPolicy;
+  decisions: DecisionPolicy;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -7154,6 +7165,10 @@ export interface ShellPolicy {
   preference: ShellPreference;
   executable: string;
   titles: boolean;
+}
+export interface DecisionPolicy {
+  recommendTools: boolean;
+  recommendSkills: boolean;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;
@@ -7797,6 +7812,7 @@ export interface SkillPrepare {
    */
   loadTool?: string | null;
   searchTool?: string | null;
+  includeAvailableSkills?: boolean;
 }
 export interface SkillPreparationRecord {
   revision: string;
@@ -7815,6 +7831,13 @@ export interface LoadedSkill {
 export interface SkillRequestFailure {
   request: string;
   reason: SkillFailureReason;
+}
+export interface SkillAvailableSummary {
+  reference: string;
+  name: string;
+  description: string;
+  scope: SkillScope;
+  source: SkillSource;
 }
 export interface AgentList {
   /**
@@ -9249,6 +9272,10 @@ export interface AgentHistoryChunk {
    */
   quotes?: HistoryQuote[];
   /**
+   * Turn-level Decision Model tool/skill recommendations, present only on the first user fragment.
+   */
+  recommendations?: HistoryTurnRecommendations | null;
+  /**
    * Part of the successfully completed native Turn's final output at `through`.
    * Includes body text and source citations; never a Thinking field.
    */
@@ -9303,6 +9330,14 @@ export interface HistoryQuote {
 export interface HistoryNote {
   text: string;
   truncated?: boolean;
+}
+export interface HistoryTurnRecommendations {
+  tools?: string[];
+  skills?: HistoryRecommendedSkill[];
+}
+export interface HistoryRecommendedSkill {
+  reference: string;
+  name: string;
 }
 /**
  * Duration of a successfully adopted context checkpoint, in recorded milliseconds.

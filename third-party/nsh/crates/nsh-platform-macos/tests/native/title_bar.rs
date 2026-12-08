@@ -10,7 +10,7 @@ use std::{
 };
 
 use nsh_core::{
-    desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
+    desktop::{ControlsOffset, TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::desktop,
     prelude::*,
 };
@@ -80,8 +80,16 @@ fn Bar() -> impl IntoElement {
             let mut bar = TitleBarOptions::default();
             if want != 0 {
                 bar.style = TitleBarStyle::Hidden;
-                if want == 52 || want == 53 {
-                    bar.controls_offset = Some(point(px(18.0), px(19.0)));
+                if want == 48 {
+                    bar.controls_offset = Some(ControlsOffset {
+                        x: px(20.0),
+                        y: None,
+                    });
+                } else if want == 52 || want == 53 {
+                    bar.controls_offset = Some(ControlsOffset {
+                        x: px(18.0),
+                        y: Some(px(19.0)),
+                    });
                 }
                 if want != 53 {
                     bar.height = Some(Points(want as f32));
@@ -318,6 +326,27 @@ pub(super) fn run() {
             "the system's title bar gets its traffic lights back: {light:?}, was {before:?}"
         );
     }
+    set_bar(48, 48);
+    assert_clickable(&window, "x-only offset with 48-point bar");
+    {
+        let actual = lights(&window);
+        assert!(
+            (actual[0].0 - 20.0).abs() <= 0.5,
+            "x-only offset close x: {actual:?}"
+        );
+        for (light, original) in actual.iter().zip(&system) {
+            assert!(
+                (light.0 - actual[0].0 - (original.0 - system[0].0)).abs() <= 0.5,
+                "x-only offset spacing must match AppKit: {actual:?}, default {system:?}"
+            );
+            assert!(
+                (light.1 - 24.0).abs() <= 0.5,
+                "x-only offset stays vertically centered in 48pt bar: {light:?}"
+            );
+        }
+    }
+    set_bar(0, 0);
+
     for bar in [52, 53] {
         window.orderOut(None);
         WANT.store(bar, Ordering::SeqCst);

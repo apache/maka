@@ -73,12 +73,23 @@ pub(super) fn text(
         text.push_str("\n\n");
         text.push_str(&session_refs);
     }
+    if let Some(note_refs) = maka_agent_facts::input::render_note_references(&content.text) {
+        text.push_str("\n\n");
+        text.push_str(&note_refs);
+    }
     if let Some(stage_ctx) = &content.stage_context {
         text.push_str("\n\n");
         text.push_str(
             &maka_agent_facts::input::render_stage_context(stage_ctx)
                 .map_err(RunError::Internal)?,
         );
+    }
+    if let Some(recommendations) = &content.turn_recommendations
+        && let Some(rendered) =
+            maka_agent_facts::input::render_turn_recommendations(recommendations)
+    {
+        text.push_str("\n\n");
+        text.push_str(&rendered);
     }
     Ok(text)
 }

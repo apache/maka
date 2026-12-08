@@ -37,6 +37,7 @@ pub(super) const PRODUCT_METHOD_ENDPOINTS: &[&str] = &[
     "setup",
     "terminal",
     "notes",
+    "decisions_api",
 ];
 
 pub(super) fn rebase(
@@ -121,17 +122,33 @@ fn rebase_endpoints(
     // Previously present endpoints removed by the user stay opted out.
     if product_managed {
         for &name in PRODUCT_METHOD_ENDPOINTS {
+            let Some(after) = target.get(name) else {
+                continue;
+            };
+            if let (Some(before), Some(current)) = (previous.get(name), endpoints.get(name)) {
+                // Only migrate decisions_api from pre-status baselines where it was not yet in PRODUCT_METHOD_ENDPOINTS.
+                if name == "decisions_api"
+                    && !product_methods.contains(name)
+                    && !before.grant.methods.contains("status")
+                    && after.grant.methods.contains("status")
+                    && current.consumer == after.consumer
+                    && current.import == after.import
+                    && current.grant.methods == before.grant.methods
+                    && current.grant.recovery == before.grant.recovery
+                {
+                    product_methods.insert(name.to_owned());
+                }
+                continue;
+            }
             if previous.contains_key(name) || endpoints.contains_key(name) {
                 continue;
             }
-            if let Some(after) = target.get(name) {
-                endpoints.insert(name.to_owned(), after.clone());
-                product_methods.insert(name.to_owned());
-                let path = name.replace('~', "~0").replace('/', "~1");
-                changes.push(format!(
-                    "/publication/endpoints/{path}: publish new product endpoint"
-                ));
-            }
+            endpoints.insert(name.to_owned(), after.clone());
+            product_methods.insert(name.to_owned());
+            let path = name.replace('~', "~0").replace('/', "~1");
+            changes.push(format!(
+                "/publication/endpoints/{path}: publish new product endpoint"
+            ));
         }
     }
     changes

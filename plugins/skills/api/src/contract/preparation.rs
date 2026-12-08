@@ -30,6 +30,8 @@ pub struct Prepare {
     pub load_tool: Option<String>,
     #[schemars(length(min = 1))]
     pub search_tool: Option<String>,
+    #[serde(default)]
+    pub include_available_skills: bool,
 }
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,6 +41,17 @@ pub struct PreparationRecord {
     pub metadata_prompt: String,
     pub invocation: maka_skills::SkillInvocationResult,
 }
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SkillAvailableSummary")]
+pub struct AvailableSkill {
+    pub reference: String,
+    pub name: String,
+    pub description: String,
+    pub scope: maka_skills::SkillScope,
+    pub source: maka_skills::SkillSource,
+}
+
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(
     tag = "kind",
@@ -53,6 +66,8 @@ pub enum Preparation {
         text: Option<String>,
         record: PreparationRecord,
         required_tools: std::collections::BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        available_skills: Vec<AvailableSkill>,
     },
     Blocked {
         invocation: maka_skills::SkillInvocationResult,

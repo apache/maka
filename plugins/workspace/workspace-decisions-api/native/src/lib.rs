@@ -131,11 +131,19 @@ impl Handler for Service {
             if owner.stopping.is_cancelled() || context.scope().cancellation.is_cancelled() {
                 return Err("decisions_api_closed".into());
             }
-            if name != "snapshot" && context.operation().is_none() {
+            if !matches!(name.as_str(), "snapshot" | "status") && context.operation().is_none() {
                 return Err("decisions_api_mutation_required".into());
             }
             match name.as_str() {
                 "snapshot" => encode(owner.repository.snapshot().await.map_err(message)?),
+                "status" => {
+                    let snapshot = owner.repository.snapshot().await.map_err(message)?;
+                    let available = snapshot.settings.enabled && snapshot.configured;
+                    encode(contract::Status {
+                        available,
+                        protocol: available.then_some(snapshot.settings.protocol),
+                    })
+                }
                 "save" => {
                     let input: Set = serde_json::from_value(input).map_err(message)?;
                     if input.settings.validate().is_err() {

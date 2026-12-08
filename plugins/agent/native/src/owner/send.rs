@@ -239,6 +239,7 @@ pub(super) fn finish_capture(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PinCapture {
     Excluded,
     Queued,
@@ -619,12 +620,15 @@ impl Owner {
         if !unprepared.has_content() {
             return Err("agent_message_invalid".into());
         }
-        let admission = self.runs.session(&id).await;
-        if admission.state().await.closing || self.stop.is_cancelled() {
+        // Probe readiness outside the global lifecycle read guard; no user content leaves the Host.
+        let decisions_policy = self.decisions_enabled_and_ready(parent).await;
+        let mut admission = Some(self.runs.session(&id).await);
+        if admission.as_ref().expect("admission").state().await.closing || self.stop.is_cancelled()
+        {
             return Err("agent_closed".into());
         }
         let latest = self.latest_session_run(&id).await?;
-        let handoff = match (&latest, delivery) {
+        let mut handoff = match (&latest, delivery) {
             (Some(view), SendDelivery::Steer) => self
                 .durable
                 .queue()
@@ -655,25 +659,24 @@ impl Owner {
                 skills: None,
             }));
         }
-        let mut after_stop = None;
-        let active = if handoff.is_some() {
+        let mut latest_stopped = latest.as_ref().is_some_and(|view| view.stopped);
+        let mut active = if handoff.is_some() {
             latest
-        } else if latest.as_ref().is_some_and(|view| view.stopped) {
-            if admission.state().await.busy(&id) {
+        } else if latest_stopped {
+            if admission
+                .as_ref()
+                .expect("admission")
+                .state()
+                .await
+                .busy(&id)
+            {
                 return Err("agent_admission_failed".into());
             }
-            after_stop = Some(
-                self.store
-                    .try_session_work_fence(&id)
-                    .await
-                    .map_err(|_| "agent_admission_failed")?
-                    .ok_or("agent_admission_failed")?,
-            );
             None
         } else {
             latest.filter(|view| view.terminal.is_none())
         };
-        let active_delivery = match (&active, delivery, &handoff) {
+        let mut active_delivery = match (&active, delivery, &handoff) {
             (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
             _ => ActiveDelivery::Queue,
         };
@@ -690,7 +693,7 @@ impl Owner {
             maka_agent_facts::memory::MemoryAdmission::Excluded
         };
         let mut backend = backend;
-        let followup = active.as_ref().map(|view| {
+        let mut followup = active.as_ref().map(|view| {
             if handoff.is_some() || matches!(active_delivery, ActiveDelivery::InterruptResume) {
                 if let BackendSpec::Executor { selection, .. } = &view.spec.backend {
                     backend.get_or_insert_with(|| BackendPreference::Executor {
@@ -732,11 +735,172 @@ impl Owner {
             }
             Err(error) => return Err(error.into()),
         };
+        let initial_steering = active.is_some() && matches!(active_delivery, ActiveDelivery::Steer);
+        if !initial_steering {
+            self.check_pinned_model(&id, &basis)?;
+        }
+        let skill_tools = self.skill_tool_names(
+            &id,
+            &basis,
+            basis.model.as_ref().and_then(|m| m.editing_tools),
+        )?;
+        let decisions_policy = decisions_policy.filter(|_| basis.model.is_some());
+        let (mut message, required_tools, available_skills) = match self
+            .prepare_skills(
+                unprepared.clone(),
+                basis.language,
+                Some(basis.workspace.clone()),
+                parent,
+                skill_tools,
+                decisions_policy.is_some_and(|policy| policy.recommend_skills),
+            )
+            .await?
+        {
+            skills::Input::Ready {
+                message,
+                required_tools,
+                available_skills,
+            } => (*message, required_tools, available_skills),
+            skills::Input::Rejected { reason, skills } => {
+                return Ok(PreparedSend::Returned(SendResult::Rejected {
+                    session_id: id,
+                    reason,
+                    skills,
+                }));
+            }
+        };
+        if let (Some(model), Some(decisions_policy)) = (&basis.model, decisions_policy) {
+            let initial_interrupt_target = matches!(
+                followup,
+                Some(Followup::Interrupt { .. } | Followup::Resume(_))
+            )
+            .then(|| active.as_ref().map(|view| view.run))
+            .flatten();
+            let selected = self.selected_tools(&id, &basis, model.editing_tools).ok();
+            let catalog = selected
+                .as_ref()
+                .map(crate::tools::Declarations::as_catalog);
+            let nested = catalog.map(maka_tools::ToolCatalog::nested);
+            let deferred_tools = match (catalog, nested.as_ref()) {
+                (Some(catalog), Some(nested)) if basis.tool_discovery => nested
+                    .definitions()
+                    .filter(|def| !catalog.visible_before_search(&def.name))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            // Release global lifecycle read guard before external Decisions API HTTP I/O.
+            drop(admission.take());
+            self.prepare_turn_recommendations(
+                decisions_policy,
+                decisions::RecommendationContext {
+                    tool_mode: model.tool_mode,
+                    code_language: model.code_language,
+                    tool_discovery: basis.tool_discovery,
+                    deferred_tools,
+                    available_skills: available_skills.as_ref(),
+                },
+                &mut message,
+                parent,
+            )
+            .await;
+            admission = Some(self.runs.session(&id).await);
+            if admission.as_ref().expect("admission").state().await.closing
+                || self.stop.is_cancelled()
+            {
+                return Err("agent_closed".into());
+            }
+            let latest = self.latest_session_run(&id).await?;
+            handoff = match (&latest, delivery) {
+                (Some(view), SendDelivery::Steer) => self
+                    .durable
+                    .queue()
+                    .interrupt_handoff(view)
+                    .await
+                    .map_err(|error| error.to_string())?,
+                _ => None,
+            };
+            if let Some(expected) = expected_run_id
+                && handoff.is_none_or(|h| h.interrupted() != expected)
+            {
+                let view = self
+                    .session_run(&id, expected)
+                    .await?
+                    .ok_or("agent_execution_unavailable")?;
+                if view.stopped || view.terminal.is_some() {
+                    return Ok(PreparedSend::Returned(SendResult::Rejected {
+                        session_id: id,
+                        reason: SendRejection::TurnStopped,
+                        skills: None,
+                    }));
+                }
+            }
+            if latest.as_ref().is_some_and(|view| view.blocks_followup()) {
+                return Ok(PreparedSend::Returned(SendResult::Rejected {
+                    session_id: id,
+                    reason: SendRejection::OriginalOperationUnsettled,
+                    skills: None,
+                }));
+            }
+            latest_stopped = latest.as_ref().is_some_and(|view| view.stopped);
+            active = if handoff.is_some() {
+                latest
+            } else if latest_stopped {
+                None
+            } else {
+                latest.filter(|view| view.terminal.is_none())
+            };
+            active_delivery = match (&active, delivery, &handoff) {
+                (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
+                _ => ActiveDelivery::Queue,
+            };
+            followup = match active.as_ref() {
+                Some(view)
+                    if handoff.is_some()
+                        || matches!(active_delivery, ActiveDelivery::InterruptResume) =>
+                {
+                    if matches!(&view.spec.backend, BackendSpec::Executor { .. })
+                        && initial_interrupt_target != Some(view.run)
+                    {
+                        return Err("agent_admission_failed".into());
+                    }
+                    if let Some(handoff) = handoff {
+                        Some(Followup::Resume(handoff))
+                    } else {
+                        Some(Followup::Interrupt {
+                            run: view.run,
+                            stop: self.control_id(operation, &format!("{key}:steering_interrupt")),
+                        })
+                    }
+                }
+                Some(view) => Some(Followup::Queued(view.run)),
+                None => None,
+            };
+        }
+        let mut after_stop = None;
+        if handoff.is_none() && latest_stopped {
+            if admission
+                .as_ref()
+                .expect("admission")
+                .state()
+                .await
+                .busy(&id)
+            {
+                return Err("agent_admission_failed".into());
+            }
+            after_stop = Some(
+                self.store
+                    .try_session_work_fence(&id)
+                    .await
+                    .map_err(|_| "agent_admission_failed")?
+                    .ok_or("agent_admission_failed")?,
+            );
+        }
         if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
             basis.memory_admission = queued_eligibility;
             return self
                 .steer_message(
                     unprepared,
+                    Some((message, required_tools)),
                     origin,
                     key,
                     view,
@@ -749,35 +913,11 @@ impl Owner {
         }
         // Check known fixed inputs for immediate feedback. The queue carries only
         // eligibility; the scheduler freezes the projection for the actual Run.
-        self.check_pinned_model(&id, &basis)?;
+        if initial_steering {
+            self.check_pinned_model(&id, &basis)?;
+        }
         basis.memory = None;
         basis.memory_admission = queued_eligibility;
-        let (message, required_tools) = match self
-            .prepare_skills(
-                unprepared.clone(),
-                basis.language,
-                Some(basis.workspace.clone()),
-                parent,
-                self.skill_tool_names(
-                    &id,
-                    &basis,
-                    basis.model.as_ref().and_then(|m| m.editing_tools),
-                )?,
-            )
-            .await?
-        {
-            skills::Input::Ready {
-                message,
-                required_tools,
-            } => (*message, required_tools),
-            skills::Input::Rejected { reason, skills } => {
-                return Ok(PreparedSend::Returned(SendResult::Rejected {
-                    session_id: id,
-                    reason,
-                    skills,
-                }));
-            }
-        };
         let independent_append = matches!(
             &origin,
             Some(MessageOrigin::Room {
@@ -839,7 +979,7 @@ impl Owner {
             followup,
             Some(Followup::Interrupt { .. } | Followup::Resume(_))
         )
-        .then(|| Arc::new(admission.into_ordered()));
+        .then(|| Arc::new(admission.expect("admission").into_ordered()));
         let statement = PreparedAgentSend {
             independent_append,
             queue: PreparedEnqueue {

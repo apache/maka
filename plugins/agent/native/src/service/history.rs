@@ -761,6 +761,7 @@ fn fragment_metadata(chunk: &mut wire::Chunk) {
         chunk.citation = None;
         chunk.citation_anchor = None;
         chunk.has_references = false;
+        chunk.recommendations = None;
     }
 }
 fn page_bytes(
@@ -1190,4 +1191,39 @@ fn public_context_field(field: wire::SourceField) -> bool {
             | wire::SourceField::ProviderMetadata
             | wire::SourceField::Original
     )
+}
+
+#[cfg(test)]
+mod fragment_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn continuation_fragment_clears_recommendations_while_first_fragment_keeps_them() {
+        let mut chunk: wire::Chunk = serde_json::from_value(serde_json::json!({
+            "importedTurn": null,
+            "order": { "path": [1], "itemIndex": 0 },
+            "field": "body",
+            "messageId": null,
+            "role": "user",
+            "text": "hello",
+            "turnId": "turn-1",
+            "runId": null,
+            "tool": null,
+            "attachments": [],
+            "hasReferences": true,
+            "recommendations": { "tools": ["NoteRead"], "skills": [] },
+            "position": { "kind": "live", "sequence": 1, "fact": "00000000-0000-0000-0000-000000000001", "itemIndex": 0 },
+            "offset": 0,
+            "totalBytes": 20,
+            "timestamp": 1
+        }))
+        .expect("chunk fixture");
+        fragment_metadata(&mut chunk);
+        assert!(chunk.recommendations.is_some());
+
+        chunk.offset = 5;
+        fragment_metadata(&mut chunk);
+        assert!(chunk.recommendations.is_none());
+        assert!(!chunk.has_references);
+    }
 }
