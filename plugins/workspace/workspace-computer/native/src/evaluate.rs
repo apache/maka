@@ -900,10 +900,11 @@ fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
         let count = order.len() - pos;
         let share = remaining / count;
         let full_cost = texts[index].len() + 1;
+        let first_char_len = texts[index].chars().next().map_or(0, char::len_utf8);
         if full_cost <= share {
             caps[index] = texts[index].len();
             remaining -= full_cost;
-        } else if share > ELLIPSIS_LINE.len() {
+        } else if share >= first_char_len + ELLIPSIS_LINE.len() {
             caps[index] = share - ELLIPSIS_LINE.len();
             remaining -= share;
         } else {
