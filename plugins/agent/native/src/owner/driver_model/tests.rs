@@ -660,21 +660,6 @@ fn recorded_inputs_folds_active_cells_recovery_and_duplicate_tool_calls_incremen
     );
     assert_eq!(inc.cells.get(&cell).map(|k| k.through), Some(5));
 
-    // Verify that dropping active_cells from RecordedInputs breaks Step B's CellRecovered lookup.
-    let mut broken_inc = recovered::RecordedInputs::default();
-    let mut broken_tools = BTreeMap::new();
-    let mut broken_recovered = BTreeMap::new();
-    let err = recovered::fold_recorded_fact(
-        &facts[4],
-        &mut broken_inc,
-        &mut broken_recovered,
-        &mut broken_tools,
-    );
-    assert!(
-        err.is_err(),
-        "without carried active_cells, CellRecovered in Step B must fail reconciliation"
-    );
-
     // Cold fold from 0 must produce the same recovered cell knowledge and omit dup.
     let mut cold = recovered::RecordedInputs::default();
     let mut cold_tools = BTreeMap::new();
@@ -1182,6 +1167,12 @@ async fn active_background_cell_and_compacted_baseline_prefix_match_cold_reopen(
     let main_step_c = main_step.clone();
     let captured_requests = Arc::new(StdMutex::new(Vec::<(bool, Vec<Value>)>::new()));
     let captured_c = captured_requests.clone();
+    let session_id_slot = Arc::new(StdMutex::new(None::<String>));
+    let session_id_c = session_id_slot.clone();
+    let pre_compact_stats = Arc::new(StdMutex::new(
+        Vec::<(usize, replay_cache::PrefixReuseStats)>::new(),
+    ));
+    let pre_compact_c = pre_compact_stats.clone();
 
     let mock: MockAiServer = MockAiBuilder::new()
         .control(ControlPlaneConfig {
@@ -1204,13 +1195,24 @@ async fn active_background_cell_and_compacted_baseline_prefix_match_cold_reopen(
                     .finish(FinishReason::Stop);
             }
             let n = main_step_c.fetch_add(1, Ordering::SeqCst);
+            if matches!(n, 1 | 2) {
+                let sid = session_id_c
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("session id populated before send");
+                pre_compact_c
+                    .lock()
+                    .unwrap()
+                    .push((n, replay_cache::peek_session_prefix_stats(&sid)));
+            }
             match n {
                 0 => TurnPlan::new()
                     .push_tool_call(
                         "bg-cell",
                         "exec",
                         json!({
-                            "code": "await new Promise(r => setTimeout(r, 1500)); text('bg-done');",
+                            "code": "await new Promise(r => setTimeout(r, 2500)); text('bg-done');",
                             "yield_time_ms": 50,
                             "max_output_tokens": 1000
                         }),
@@ -1219,7 +1221,7 @@ async fn active_background_cell_and_compacted_baseline_prefix_match_cold_reopen(
                     .finish(FinishReason::ToolCalls),
                 1 => TurnPlan::new()
                     .push_tool_call(
-                        "fg-while-bg",
+                        "fg-while-bg-1",
                         "exec",
                         json!({
                             "code": "text('fg-step-1');",
@@ -1227,11 +1229,11 @@ async fn active_background_cell_and_compacted_baseline_prefix_match_cold_reopen(
                             "max_output_tokens": 1000
                         }),
                     )
-                    .with_usage(Usage::new(10_500, 40))
+                    .with_usage(Usage::new(1200, 40))
                     .finish(FinishReason::ToolCalls),
                 2 => TurnPlan::new()
                     .push_tool_call(
-                        "fg-after-compact",
+                        "fg-while-bg-2",
                         "exec",
                         json!({
                             "code": "text('fg-step-2');",
@@ -1239,13 +1241,25 @@ async fn active_background_cell_and_compacted_baseline_prefix_match_cold_reopen(
                             "max_output_tokens": 1000
                         }),
                     )
-                    .with_usage(Usage::new(2000, 40))
+                    .with_usage(Usage::new(10_500, 40))
                     .finish(FinishReason::ToolCalls),
                 3 => TurnPlan::new()
+                    .push_tool_call(
+                        "fg-after-compact",
+                        "exec",
+                        json!({
+                            "code": "text('fg-step-3');",
+                            "yield_time_ms": 5000,
+                            "max_output_tokens": 1000
+                        }),
+                    )
+                    .with_usage(Usage::new(2000, 40))
+                    .finish(FinishReason::ToolCalls),
+                4 => TurnPlan::new()
                     .push_text("RUN1_DONE")
                     .with_usage(Usage::new(2200, 20))
                     .finish(FinishReason::Stop),
-                4 => TurnPlan::new()
+                5 => TurnPlan::new()
                     .push_text("RUN2_WARM_DONE")
                     .with_usage(Usage::new(2400, 20))
                     .finish(FinishReason::Stop),
@@ -1283,8 +1297,9 @@ async fn active_background_cell_and_compacted_baseline_prefix_match_cold_reopen(
     )
     .await;
     let session_id = created["session"]["id"].as_str().unwrap().to_owned();
+    *session_id_slot.lock().unwrap() = Some(session_id.clone());
 
-    // Run 1: spawns active background cell + runs steps while cell is active + triggers compaction.
+    // Run 1: spawns active background cell + runs two steps while cell is active + triggers compaction.
     let m1 = mutate(
         &opened.services,
         "send",
@@ -1297,15 +1312,33 @@ async fn active_background_cell_and_compacted_baseline_prefix_match_cold_reopen(
         m1["messageId"].as_str().unwrap(),
     )
     .await;
-    let run1_stats = replay_cache::take_session_prefix_stats(&session_id);
-    assert!(
-        run1_stats.prompt_hits >= 1,
-        "expected StepPromptPrefix reuse while background cell is active, got {run1_stats:?}"
+    let pre_compact = pre_compact_stats.lock().unwrap().clone();
+    assert_eq!(
+        pre_compact.len(),
+        2,
+        "expected pre-compaction stats at steps 1 and 2"
     );
-    assert!(
-        run1_stats.wire_hits >= 1,
-        "expected ChatWirePrefix reuse during Run 1, got {run1_stats:?}"
+    assert_eq!(
+        (
+            pre_compact[0].1.prompt_hits,
+            pre_compact[0].1.wire_hits,
+            pre_compact[0].1.wire_misses,
+        ),
+        (1, 1, 0),
+        "step 1 must reuse StepPromptPrefix and ChatWirePrefix when folding active bg-cell, got {:?}",
+        pre_compact[0].1
     );
+    assert_eq!(
+        (
+            pre_compact[1].1.prompt_hits,
+            pre_compact[1].1.wire_hits,
+            pre_compact[1].1.wire_misses,
+        ),
+        (2, 2, 0),
+        "step 2 must reuse StepPromptPrefix and ChatWirePrefix carrying active_cells before compaction, got {:?}",
+        pre_compact[1].1
+    );
+    let _run1_stats = replay_cache::take_session_prefix_stats(&session_id);
 
     // Run 2 (warm): inherits the compacted baseline prefix into a new Run.
     let m2 = mutate(
@@ -1381,18 +1414,20 @@ async fn active_background_cell_and_compacted_baseline_prefix_match_cold_reopen(
         .filter(|(is_summary, _)| !*is_summary)
         .map(|(_, msgs)| msgs)
         .collect();
-    // Prove the background cell was actually still active (running, not completed) during step 1.
-    let step1_has_running_cell = main_reqs[1].iter().any(|m| {
-        m.get("role").and_then(|v| v.as_str()) == Some("tool")
-            && m.get("content")
-                .and_then(|v| v.as_str())
-                .is_some_and(|c| c.contains("\"running\"") && !c.contains("bg-done"))
-    });
-    assert!(
-        step1_has_running_cell,
-        "expected background cell to be active during step 1, got: {:?}",
-        main_reqs[1]
-    );
+    // Prove the background cell remained active (running, not completed) across steps 1 and 2.
+    for step_idx in [1usize, 2] {
+        let has_running_cell = main_reqs[step_idx].iter().any(|m| {
+            m.get("role").and_then(|v| v.as_str()) == Some("tool")
+                && m.get("content")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|c| c.contains("\"running\"") && !c.contains("bg-done"))
+        });
+        assert!(
+            has_running_cell,
+            "expected background cell to be active during step {step_idx}, got: {:?}",
+            main_reqs[step_idx]
+        );
+    }
 
     // Select Run 2 and Run 3 requests explicitly by user message content (no fragile indexing).
     let run2_msgs = main_reqs

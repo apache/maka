@@ -433,11 +433,12 @@ async fn media_capture_prefix_closes_arenas_and_releases_permits_on_failure() {
         .await
         .unwrap()
         .accept(cancel.clone());
-    let io = PreparationIo::new(&work_lease.store()).unwrap();
+    let workers = tokio_util::task::TaskTracker::new();
+    let evidence = maka_agent_engine::cleanup::Evidence::default();
+    let io =
+        PreparationIo::new_tracked(&work_lease.store(), workers.clone(), evidence.clone()).unwrap();
     let res = resources();
 
-    // Build a PromptPrefixState with 64 distinct media entries so MediaCapture::from_prefix
-    // exceeds a tight staging directory budget after both arenas have been opened.
     let mut seed_builder = PromptBuilder::new(io.clone(), res.clone(), &cancel)
         .await
         .unwrap();
@@ -445,10 +446,10 @@ async fn media_capture_prefix_closes_arenas_and_releases_permits_on_failure() {
         .append(Message::user("carry media"))
         .await
         .unwrap();
-    for idx in 0..64u8 {
-        let mut payload = vec![b'A' + (idx % 26); 1024];
-        payload[0] = b'0' + (idx / 10);
-        payload[1] = b'0' + (idx % 10);
+    for idx in 0..128u16 {
+        let mut payload = vec![b'A' + ((idx % 26) as u8); 1024];
+        let tag = format!("{idx:04}");
+        payload[..4].copy_from_slice(tag.as_bytes());
         let payload_b64 = String::from_utf8(payload).unwrap();
         seed_builder
             .append(Message::tool(
@@ -469,14 +470,13 @@ async fn media_capture_prefix_closes_arenas_and_releases_permits_on_failure() {
         .unwrap()
         .expect("media prefix snapshot");
     assert!(
-        prefix.heap_bytes() > 64 * 1024,
-        "prefix snapshot should include the 64 media entries"
+        prefix.heap_bytes() > 96 * 1024,
+        "prefix snapshot should include the 128 media entries"
     );
-    seed_builder.close().await.unwrap();
-
-    // Tight staging policy: enough for initial_staging_bytes() + optional arena reservations,
-    // but too small for all 64 MediaCapture directory index entries inside from_prefix.
-    let staging_cap = 10 * 1024;
+    // Leave 16 KiB free in a 256 KiB staging pool via a peer lease: initial_staging_bytes() fits
+    // (proven by probe), both arenas open, and MediaCapture::from_prefix exhausts the semaphore
+    // inside plan_directory with WouldBlock("staging planning capacity unavailable").
+    let staging_cap = 256 * 1024;
     let tight = ModelPreparationResources::new(PreparationPolicy {
         staging_bytes: staging_cap,
         resident_bytes: 512 * 1024,
@@ -484,11 +484,38 @@ async fn media_capture_prefix_closes_arenas_and_releases_permits_on_failure() {
         work_bytes: 128 * 1024,
     })
     .unwrap();
-    let err = PromptBuilder::try_from_prefix(io.clone(), tight.clone(), &cancel, &prefix).await;
+    let peer_lease = tight
+        .try_reserve_staging(staging_cap - 16 * 1024)
+        .unwrap()
+        .expect("peer staging lease");
+    let probe = PromptBuilder::new(io.clone(), tight.clone(), &cancel)
+        .await
+        .expect("initial_staging_bytes must fit in remaining 16 KiB staging budget");
+    probe.close().await.unwrap();
+    drop(probe);
     assert!(
-        err.is_err(),
-        "try_from_prefix must fail when MediaCapture::from_prefix exhausts staging directory budget"
+        workers.is_empty(),
+        "clean probe close must not fall back to Drop worker close"
     );
+
+    let err = PromptBuilder::try_from_prefix(io.clone(), tight.clone(), &cancel, &prefix)
+        .await
+        .err()
+        .expect("try_from_prefix must fail when MediaCapture::from_prefix exhausts staging budget");
+    assert!(
+        err.to_string()
+            .contains("staging planning capacity unavailable"),
+        "expected MediaCapture::from_prefix plan_directory failure after arenas opened, got: {err}"
+    );
+    assert!(
+        workers.is_empty(),
+        "failed try_from_prefix must close both arenas explicitly rather than leaking to Drop"
+    );
+    assert!(
+        evidence.confirmed(),
+        "explicit arena cleanup on failure must remain confirmed"
+    );
+    drop(peer_lease);
     assert!(
         tight.try_reserve_staging(staging_cap).unwrap().is_some(),
         "failed try_from_prefix leaked staging permits"
@@ -498,7 +525,6 @@ async fn media_capture_prefix_closes_arenas_and_releases_permits_on_failure() {
         "failed try_from_prefix leaked resident permits"
     );
 
-    // When both arenas fit, closing PromptBuilder releases all staging and resident permits.
     let ample = ModelPreparationResources::new(PreparationPolicy {
         staging_bytes: 1024 * 1024,
         resident_bytes: 1024 * 1024,
@@ -512,6 +538,11 @@ async fn media_capture_prefix_closes_arenas_and_releases_permits_on_failure() {
         .expect("try_from_prefix succeeds with ample budget");
     restored_builder.close().await.unwrap();
     drop(restored_builder);
+    assert!(
+        workers.is_empty(),
+        "PromptBuilder::close must close both arenas explicitly without Drop fallback"
+    );
+    assert!(evidence.confirmed());
     assert!(
         ample.try_reserve_staging(1024 * 1024).unwrap().is_some(),
         "PromptBuilder::close must release staging permits from both arenas"

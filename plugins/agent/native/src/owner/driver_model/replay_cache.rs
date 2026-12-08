@@ -269,6 +269,16 @@ pub(super) fn record_session_prefix_stat(session_id: &str, f: impl FnOnce(&mut P
 }
 
 #[cfg(test)]
+pub(super) fn peek_session_prefix_stats(session_id: &str) -> PrefixReuseStats {
+    session_prefix_stats_store()
+        .lock()
+        .unwrap()
+        .get(session_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
 pub(super) fn take_session_prefix_stats(session_id: &str) -> PrefixReuseStats {
     session_prefix_stats_store()
         .lock()

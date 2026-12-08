@@ -782,24 +782,49 @@ async fn project_base_plan_matches_reference_scan_and_verifies_tail_and_ambiguou
         "canonical sql::tool_call rejects ambiguous duplicate"
     );
 
-    // Byte-budget enforcement: a tight budget stops after 1 materialized run and reports consumed.
+    // Byte-budget enforcement: resuming from batch.consumed across tight-budget batches
+    // must materialize every ordered run 1-to-1 with zero skips or duplicates.
     let all_ordered: Vec<(u64, RunId, u64)> = plan5
         .order
         .iter()
         .map(|(&adm, &(r, rev))| (adm, r, rev))
         .collect();
-    let tight_batch = history
-        .runs_replay_batch(&cut5, None, all_ordered.clone(), 1)
+    assert!(
+        all_ordered.len() >= 2,
+        "expected at least 2 runs in plan5.order to exercise multi-batch resumption"
+    );
+    let full_batch = history
+        .runs_replay_batch(&cut5, None, all_ordered.clone(), 4 * 1024 * 1024)
         .await
         .unwrap();
-    assert_eq!(tight_batch.entries.len(), 1);
+    assert_eq!(full_batch.consumed, all_ordered.len());
+    let expected_runs: Vec<RunId> = full_batch.entries.iter().map(|e| e.run).collect();
+
+    let mut resumed_runs = Vec::new();
+    let mut iterations = 0usize;
+    let mut idx = 0usize;
+    while idx < all_ordered.len() {
+        let tight_batch = history
+            .runs_replay_batch(&cut5, None, all_ordered[idx..].to_vec(), 1)
+            .await
+            .unwrap();
+        assert_eq!(tight_batch.entries.len(), 1);
+        assert_eq!(tight_batch.consumed, 1);
+        assert!(
+            tight_batch.entries[0].steps.is_empty(),
+            "step blobs exceeding byte_budget must be omitted for on-demand fallback"
+        );
+        resumed_runs.push(tight_batch.entries[0].run);
+        idx += tight_batch.consumed;
+        iterations += 1;
+    }
     assert!(
-        tight_batch.entries[0].steps.is_empty(),
-        "step blobs exceeding byte_budget must be omitted for on-demand fallback"
+        iterations > 1,
+        "tight byte_budget must split replay across multiple batches"
     );
-    assert!(
-        tight_batch.consumed < all_ordered.len() || all_ordered.len() == 1,
-        "byte_budget must stop before materializing remaining runs"
+    assert_eq!(
+        resumed_runs, expected_runs,
+        "resuming from batch.consumed must match full batch runs 1-to-1"
     );
 
     // Run 6: newer Request base ABOVE older Compacted base (Run 4) -> Request must win!

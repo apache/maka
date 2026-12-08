@@ -35,8 +35,6 @@ use maka_model::{
 use serde_json::json;
 use std::sync::Arc;
 
-/// Generates a deterministic multi-slice base64 payload (> 90 KiB) so items span
-/// multiple 64 KiB wire slices in both committed log storage and EphemeralTail.
 fn large_image_b64(tag: u8) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(96 * 1024);
@@ -310,4 +308,68 @@ async fn chat_wire_prefix_reuses_committed_prefix_across_parallel_tool_images_an
             .expect("final text turn commits all messages");
     assert_eq!(next_prefix.messages(), messages.len());
     assert_wire_matches_reference(&encoding, &res, recipes, &wire, "final-commit").await;
+}
+
+#[tokio::test]
+async fn chat_wire_prefix_commits_deferred_media_when_closed_by_tool_notification() {
+    let encoding = chat_encoding();
+    let res = resources();
+    let img_a = large_image_b64(21);
+    let img_b = large_image_b64(22);
+    let img_c = large_image_b64(23);
+
+    let mut messages = vec![
+        Message::System {
+            content: "sys".into(),
+            provider_options: None,
+        },
+        Message::user("notification boundary"),
+        assistant_calls(&["n1"]),
+        tool_image("n1", &img_a),
+    ];
+    let recipes = Arc::new(GeneratedMessages::new(&messages));
+    let (prefix, wire) = ChatWirePrefix::prepare(&encoding, recipes.clone(), res.clone(), None)
+        .await
+        .unwrap()
+        .expect("initial image tool prefix");
+    assert_eq!(prefix.messages(), 3);
+    assert_wire_matches_reference(&encoding, &res, recipes, &wire, "before-notification").await;
+
+    // A ToolResultKind::Notification message flushes deferred media and commits permanently.
+    messages.push(Message::notification("bg-1", "background cell completed"));
+    let recipes = Arc::new(GeneratedMessages::new(&messages));
+    let (prefix, wire) =
+        ChatWirePrefix::prepare(&encoding, recipes.clone(), res.clone(), Some(prefix))
+            .await
+            .unwrap()
+            .expect("notification must commit flushed deferred media");
+    assert_eq!(prefix.messages(), messages.len());
+    assert_wire_matches_reference(&encoding, &res, recipes, &wire, "after-notification").await;
+
+    // Interleaved image -> notification -> trailing image: first image + notification commit,
+    // only the trailing image remains in EphemeralTail.
+    messages.push(assistant_calls(&["n2", "n3"]));
+    messages.push(tool_image("n2", &img_b));
+    messages.push(Message::notification("bg-2", "mid-turn notice"));
+    messages.push(tool_image("n3", &img_c));
+    let recipes = Arc::new(GeneratedMessages::new(&messages));
+    let (prefix, wire) =
+        ChatWirePrefix::prepare(&encoding, recipes.clone(), res.clone(), Some(prefix))
+            .await
+            .unwrap()
+            .expect("mid-turn notification commits prior image and retains trailing image");
+    assert_eq!(prefix.messages(), messages.len() - 1);
+    assert_wire_matches_reference(&encoding, &res, recipes, &wire, "interleaved-notification")
+        .await;
+
+    // Closing with another notification commits the trailing image permanently.
+    messages.push(Message::notification("bg-3", "closing notice"));
+    let recipes = Arc::new(GeneratedMessages::new(&messages));
+    let (prefix, wire) =
+        ChatWirePrefix::prepare(&encoding, recipes.clone(), res.clone(), Some(prefix))
+            .await
+            .unwrap()
+            .expect("closing notification commits trailing image");
+    assert_eq!(prefix.messages(), messages.len());
+    assert_wire_matches_reference(&encoding, &res, recipes, &wire, "closing-notification").await;
 }
