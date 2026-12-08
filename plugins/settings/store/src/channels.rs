@@ -37,6 +37,8 @@ const DETAIL_LIMIT_BYTES: usize = 1024;
 const MAX_PAIRINGS_PER_ACCOUNT: i64 = 1000;
 const MAX_PENDING_INBOX: i64 = 1024;
 pub const MAX_RETAINED_TERMINAL_INBOX: i64 = 512;
+pub const MAX_RETAINED_REJECTED_INBOX: i64 = 512;
+pub const MAX_UNACKED_TERMINAL_FEEDBACK: i64 = 32;
 pub const MAX_RETAINED_TERMINAL_OUTBOX: i64 = 512;
 pub const MAX_OUTBOX_ATTEMPTS: u32 = 8;
 const RETRY_BASE_DELAY_MS: i64 = 2_000;
@@ -615,14 +617,43 @@ fn prune_terminal_outbox(tx: &Connection, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-fn prune_terminal_inbox(tx: &Connection, id: Uuid) -> Result<()> {
-    let id_str = id.to_string();
+fn expire_excess_unacked_feedback(tx: &Connection, id_str: &str, now: i64) -> Result<()> {
     let cutoff: Option<i64> = tx
         .query_row(
             "SELECT sequence FROM channel_inbox
-             WHERE account_id = ? AND status IN ('completed', 'failed', 'rejected')
+             WHERE account_id = ?
+               AND feedback_acked = 0
+               AND status IN ('completed', 'failed')
              ORDER BY sequence DESC LIMIT 1 OFFSET ?",
-            params![&id_str, MAX_RETAINED_TERMINAL_INBOX],
+            params![id_str, MAX_UNACKED_TERMINAL_FEEDBACK],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(cutoff) = cutoff {
+        tx.execute(
+            "UPDATE channel_inbox
+             SET feedback_acked = 1, reply_target = '{}', updated_at = ?
+             WHERE account_id = ?
+               AND feedback_acked = 0
+               AND status IN ('completed', 'failed')
+               AND sequence <= ?",
+            params![now, id_str, cutoff],
+        )?;
+    }
+    Ok(())
+}
+
+fn prune_rejected_inbox(tx: &Connection, id: Uuid) -> Result<()> {
+    let id_str = id.to_string();
+    // Repeating the partial-index predicate lets SQLite prove index eligibility.
+    let cutoff: Option<i64> = tx
+        .query_row(
+            "SELECT sequence FROM channel_inbox
+             WHERE account_id = ?
+               AND status IN ('completed', 'failed', 'rejected')
+               AND status = 'rejected'
+             ORDER BY sequence DESC LIMIT 1 OFFSET ?",
+            params![&id_str, MAX_RETAINED_REJECTED_INBOX],
             |r| r.get(0),
         )
         .optional()?;
@@ -631,6 +662,8 @@ fn prune_terminal_inbox(tx: &Connection, id: Uuid) -> Result<()> {
             "DELETE FROM channel_inbox
              WHERE account_id = ?
                AND status IN ('completed', 'failed', 'rejected')
+               AND status = 'rejected'
+               AND feedback_acked = 1
                AND sequence <= ?
                AND NOT EXISTS (
                    SELECT 1 FROM channel_outbox o WHERE o.inbox_sequence = channel_inbox.sequence
@@ -641,9 +674,40 @@ fn prune_terminal_inbox(tx: &Connection, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-fn prune_terminal_history(tx: &Connection, id: Uuid) -> Result<()> {
+fn prune_terminal_inbox(tx: &Connection, id: Uuid, now: i64) -> Result<()> {
+    let id_str = id.to_string();
+    expire_excess_unacked_feedback(tx, &id_str, now)?;
+    let cutoff: Option<i64> = tx
+        .query_row(
+            "SELECT sequence FROM channel_inbox
+             WHERE account_id = ?
+               AND status IN ('completed', 'failed', 'rejected')
+               AND status <> 'rejected'
+             ORDER BY sequence DESC LIMIT 1 OFFSET ?",
+            params![&id_str, MAX_RETAINED_TERMINAL_INBOX],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(cutoff) = cutoff {
+        tx.execute(
+            "DELETE FROM channel_inbox
+             WHERE account_id = ?
+               AND status IN ('completed', 'failed', 'rejected')
+               AND status <> 'rejected'
+               AND feedback_acked = 1
+               AND sequence <= ?
+               AND NOT EXISTS (
+                   SELECT 1 FROM channel_outbox o WHERE o.inbox_sequence = channel_inbox.sequence
+               )",
+            params![&id_str, cutoff],
+        )?;
+    }
+    prune_rejected_inbox(tx, id)
+}
+
+fn prune_terminal_history(tx: &Connection, id: Uuid, now: i64) -> Result<()> {
     prune_terminal_outbox(tx, id)?;
-    prune_terminal_inbox(tx, id)
+    prune_terminal_inbox(tx, id, now)
 }
 
 fn close_pending(tx: &Connection, id: Uuid, now: i64) -> Result<()> {
@@ -660,7 +724,7 @@ fn close_pending(tx: &Connection, id: Uuid, now: i64) -> Result<()> {
          WHERE account_id = ? AND status = 'pending'",
         params![now, now, &id_str],
     )?;
-    prune_terminal_history(tx, id)
+    prune_terminal_history(tx, id, now)
 }
 
 fn insert_rejected_inbox(
@@ -684,7 +748,7 @@ fn insert_rejected_inbox(
             now,
         ],
     )?;
-    prune_terminal_inbox(tx, id)
+    prune_rejected_inbox(tx, id)
 }
 
 impl ConfigurationStore {
@@ -869,7 +933,7 @@ impl ConfigurationStore {
                     [input.id.to_string()],
                 )?;
             }
-            if id_changed || cfg_changed {
+            if id_changed || cfg_changed || input.reset_pairings {
                 close_pending(tx, input.id, now)?;
             }
             match input.credential {
@@ -1019,7 +1083,7 @@ impl ConfigurationStore {
                        AND status = 'pending'",
                     params![now, now, &id_str, &input.conversation_id, &input.sender_id],
                 )?;
-                prune_terminal_history(tx, input.id)?;
+                prune_terminal_history(tx, input.id, now)?;
             }
             tx.execute(
                 "UPDATE channel_accounts SET revision = ?, updated_at = ? WHERE id = ? AND deployment = ?",
@@ -1518,7 +1582,7 @@ impl ConfigurationStore {
                 )?,
             };
             if changed == 1 && final_status.is_some() {
-                prune_terminal_inbox(tx, id)?;
+                prune_terminal_inbox(tx, id, now)?;
             }
             Ok(changed == 1)
         })
@@ -1581,7 +1645,7 @@ impl ConfigurationStore {
                 "SELECT sequence, conversation_id, sender_id, reply_target, feedback_stage, updated_at
                  FROM channel_inbox
                  WHERE account_id = ? AND feedback_acked = 0
-                 ORDER BY sequence ASC LIMIT 32",
+                 ORDER BY sequence DESC LIMIT 32",
             )?;
             let mut fb_rows = fb_stmt.query([id.to_string()])?;
             let mut feedback = Vec::new();
@@ -1595,6 +1659,7 @@ impl ConfigurationStore {
                     updated_at: crate::database::unsigned(r.get::<_, i64>(5)?)?,
                 });
             }
+            feedback.reverse();
             Ok(OutboxPullResult::Ready { items, feedback })
         })
         .await
@@ -1627,7 +1692,7 @@ impl ConfigurationStore {
                    AND status IN ('completed', 'failed', 'rejected')",
                 params![now, id.to_string(), through_sequence],
             )?;
-            prune_terminal_inbox(tx, id)?;
+            prune_terminal_inbox(tx, id, now)?;
             Ok(FenceResult::Applied)
         })
         .await
@@ -1721,11 +1786,18 @@ impl ConfigurationStore {
                 tx.execute(
                     "UPDATE channel_pairings SET reply_delivered = 1, updated_at = ?
                      WHERE account_id = ? AND conversation_id = ? AND sender_id = ? AND decision = 'approved'",
-                    params![now, id.to_string(), conv, sender],
+                    params![now, id.to_string(), &conv, &sender],
                 )?;
+                if let Some(target) = target_json.as_deref() {
+                    tx.execute(
+                        "UPDATE channel_outbox SET reply_target = ?, updated_at = ?
+                         WHERE account_id = ? AND conversation_id = ? AND sender_id = ? AND status = 'pending'",
+                        params![target, now, id.to_string(), &conv, &sender],
+                    )?;
+                }
             }
             if status != "pending" {
-                prune_terminal_history(tx, id)?;
+                prune_terminal_history(tx, id, now)?;
             }
             let next_attempt_at = next_attempt_at
                 .map(crate::database::unsigned)

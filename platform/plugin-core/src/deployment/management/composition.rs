@@ -147,7 +147,11 @@ pub enum CompositionChange {
     },
     Update {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        package: Option<PackageRef>,
+        #[serde(default)]
         configuration: BTreeMap<String, serde_json::Value>,
+        #[serde(default)]
         bindings: BTreeMap<String, Vec<Target>>,
     },
     Remove {

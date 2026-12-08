@@ -18,11 +18,11 @@
  */
 
 use super::{BotOutboxRead, Owner};
-use futures_util::future::BoxFuture;
+use maka_agent_api::contract::{BotOpened, BotRejection, SendRejection, SendResult};
+use maka_agent_facts::{configuration::ModelSelection, executor::BackendPreference};
 use maka_agent_state::queue::MessageResolution;
 use maka_capabilities::call::{Attachments, Identity};
-use maka_config::ConfigurationStore;
-use maka_config::channels::{FeedbackStage, InboxFinalStatus, WorkerAccount};
+use maka_config::channels::{FeedbackStage, InboxFinalStatus, PendingInbox, WorkerAccount};
 use maka_event_log::{CommitTopic, root_store::RootSubscription};
 use maka_plugin_core::{
     contract::ServiceTarget,
@@ -34,94 +34,104 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ChannelFeedbackEvent {
-    pub account_id: Uuid,
-    pub generation: u64,
-    pub inbox_sequence: i64,
-    pub conversation_id: String,
-    pub sender_id: String,
-    pub reply_target: Value,
-    pub stage: FeedbackStage,
-    pub detail: Option<String>,
-}
+const BRIDGE_FALLBACK_POLL: Duration = Duration::from_secs(5);
 
-pub(crate) trait ChannelFeedbackHook: Send + Sync {
-    fn on_feedback(&self, event: ChannelFeedbackEvent);
-}
-
-struct TracingFeedbackHook;
-
-impl ChannelFeedbackHook for TracingFeedbackHook {
-    fn on_feedback(&self, event: ChannelFeedbackEvent) {
-        tracing::debug!(
-            account_id = %event.account_id,
-            generation = event.generation,
-            inbox_sequence = event.inbox_sequence,
-            stage = event.stage.as_str(),
-            detail = ?event.detail,
-            "Channel inbox feedback transition"
-        );
-    }
-}
-
-pub(crate) struct BotReplyChunk {
-    pub sequence: u64,
-    pub turn_id: Option<String>,
-    pub text: String,
-}
-
-pub(crate) struct BotOutboxPage {
-    pub through: u64,
-    pub messages: Vec<BotReplyChunk>,
-    pub has_more: bool,
-}
-
-pub(crate) enum TurnState {
+enum TurnState {
     Pending,
     Running { turn_id: String, terminal: bool },
     Aborted,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum BackendError {
-    Transient(String),
-    Terminal(String),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DispatchOutcome {
+    Progressed,
+    Waiting,
+    Idle,
 }
 
-pub(crate) trait ChannelBotBackend: Send + Sync {
-    fn open_bot<'a>(
-        &'a self,
-        operation: Uuid,
-        stop: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<String, BackendError>>;
-
-    fn send_message<'a>(
-        &'a self,
-        session_id: &'a str,
-        text: &'a str,
-        operation: Uuid,
-        stop: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<String, BackendError>>;
-
-    fn turn_state<'a>(
-        &'a self,
-        session_id: &'a str,
-        message_id: &'a str,
-    ) -> BoxFuture<'a, Result<TurnState, String>>;
-
-    fn read_outbox<'a>(
-        &'a self,
-        session_id: &'a str,
-        after: u64,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<BotOutboxPage, String>>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BackendError {
+    Transient(String),
+    Terminal(String),
 }
 
 struct RunningWorker {
     generation: u64,
     stop: CancellationToken,
     task: JoinHandle<()>,
+}
+
+fn log_feedback(
+    account: &WorkerAccount,
+    inbox_sequence: i64,
+    stage: FeedbackStage,
+    detail: Option<&str>,
+) {
+    tracing::debug!(
+        account_id = %account.id,
+        generation = account.generation,
+        inbox_sequence,
+        stage = stage.as_str(),
+        detail = ?detail,
+        "Channel inbox feedback transition"
+    );
+}
+
+fn bot_rejection_label(reason: BotRejection) -> &'static str {
+    match reason {
+        BotRejection::Disabled => "disabled",
+        BotRejection::CreationRejected => "creation_rejected",
+        BotRejection::NoWorkspace => "no_workspace",
+    }
+}
+
+fn send_rejection_label(reason: SendRejection) -> &'static str {
+    match reason {
+        SendRejection::ModelUnavailable => "model_unavailable",
+        SendRejection::WorkspaceUnavailable => "workspace_unavailable",
+        SendRejection::SkillsUnavailable => "skills_unavailable",
+        SendRejection::TurnStopped => "turn_stopped",
+        SendRejection::OriginalOperationUnsettled => "original_operation_unsettled",
+    }
+}
+
+fn parse_bot_opened(value: Value) -> Result<String, BackendError> {
+    match serde_json::from_value::<BotOpened>(value) {
+        Ok(BotOpened::Opened { session_id, .. }) => Ok(session_id),
+        Ok(BotOpened::Rejected { reason }) => Err(BackendError::Terminal(format!(
+            "channel_bot_rejected: {}",
+            bot_rejection_label(reason)
+        ))),
+        Err(error) => Err(BackendError::Terminal(format!(
+            "channel_bot_response_invalid: {error}"
+        ))),
+    }
+}
+
+fn parse_send_result(value: Value) -> Result<String, BackendError> {
+    match serde_json::from_value::<SendResult>(value) {
+        Ok(
+            SendResult::Started { message_id, .. }
+            | SendResult::Queued { message_id, .. }
+            | SendResult::Posted { message_id, .. },
+        ) => Ok(message_id),
+        Ok(SendResult::Rejected {
+            reason: SendRejection::OriginalOperationUnsettled,
+            ..
+        }) => Err(BackendError::Transient(
+            "channel_send_rejected: original_operation_unsettled".into(),
+        )),
+        Ok(SendResult::Rejected { reason, .. }) => Err(BackendError::Terminal(format!(
+            "channel_send_rejected: {}",
+            send_rejection_label(reason)
+        ))),
+        Ok(SendResult::NotYourWorker { .. }) => Err(BackendError::Terminal(
+            "channel_send_rejected: not_your_worker".into(),
+        )),
+        Err(error) => Err(BackendError::Terminal(format!(
+            "channel_send_response_invalid: {error}"
+        ))),
+    }
 }
 
 fn classify_settled_outcome(
@@ -253,7 +263,7 @@ impl Owner {
                         config_changes = None;
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+                _ = tokio::time::sleep(BRIDGE_FALLBACK_POLL) => {},
             }
         }
         for (_, worker) in running {
@@ -268,7 +278,7 @@ impl Owner {
         let mut config_changes = self.configuration.subscribe_changes();
         let mut queue_changes = Some(self.store.subscribe_topic(CommitTopic::Queue));
         let mut run_changes = Some(self.store.subscribe_topic(CommitTopic::RunFinished));
-        let hook = TracingFeedbackHook;
+        let mut bot_changes = Some(self.bot_changes());
         while !stop.is_cancelled() {
             if let Some(rx) = config_changes.as_mut() {
                 rx.borrow_and_update();
@@ -279,18 +289,21 @@ impl Owner {
             if let Some(rx) = run_changes.as_mut() {
                 rx.borrow_and_update();
             }
-            let result = dispatch_pending_once(
-                self.data_source.deployment,
-                &self.configuration,
-                &*self,
-                &account,
-                &hook,
-                &stop,
-            )
-            .await;
-            let delay = match result {
-                Ok(true) => Duration::from_millis(200),
-                Ok(false) => Duration::from_secs(2),
+            if let Some(rx) = bot_changes.as_mut() {
+                rx.borrow_and_update();
+            }
+            let producer = tokio::select! {
+                _ = stop.cancelled() => break,
+                guard = self.producer() => match guard {
+                    Some(guard) => guard,
+                    None => break,
+                },
+            };
+            let result = self.dispatch_pending_once(&account, &stop).await;
+            drop(producer);
+            match result {
+                Ok(DispatchOutcome::Progressed) => continue,
+                Ok(DispatchOutcome::Waiting | DispatchOutcome::Idle) => {}
                 Err(error) => {
                     if !stop.is_cancelled() {
                         tracing::warn!(
@@ -300,9 +313,8 @@ impl Owner {
                             "Channel bridge dispatch deferred"
                         );
                     }
-                    Duration::from_secs(5)
                 }
-            };
+            }
             tokio::select! {
                 _ = stop.cancelled() => break,
                 alive = wait_watch(config_changes.as_mut()) => {
@@ -320,7 +332,12 @@ impl Owner {
                         run_changes = None;
                     }
                 }
-                _ = tokio::time::sleep(delay) => {},
+                alive = wait_watch(bot_changes.as_mut()) => {
+                    if !alive {
+                        bot_changes = None;
+                    }
+                }
+                _ = tokio::time::sleep(BRIDGE_FALLBACK_POLL) => {},
             }
         }
     }
@@ -387,335 +404,362 @@ impl Owner {
         request.finish().await.map_err(BackendError::Transient)?;
         result
     }
-}
 
-impl ChannelBotBackend for Owner {
-    fn open_bot<'a>(
-        &'a self,
+    async fn channel_open_bot(
+        &self,
         operation: Uuid,
-        stop: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<String, BackendError>> {
-        Box::pin(async move {
-            let opened = self
-                .channel_mutation("openBot", json!({}), operation, stop)
-                .await?;
-            opened
-                .get("session")
-                .and_then(|session| session.get("id"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| BackendError::Terminal("channel_bot_unavailable".into()))
-        })
+        stop: &CancellationToken,
+    ) -> Result<String, BackendError> {
+        let opened = self
+            .channel_mutation("openBot", json!({}), operation, stop)
+            .await?;
+        parse_bot_opened(opened)
     }
 
-    fn send_message<'a>(
-        &'a self,
-        session_id: &'a str,
-        text: &'a str,
-        operation: Uuid,
-        stop: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<String, BackendError>> {
-        Box::pin(async move {
-            let sent = self
-                .channel_mutation(
-                    "send",
-                    json!({ "sessionId": session_id, "message": text, "delivery": "queue" }),
-                    operation,
-                    stop,
-                )
-                .await?;
-            sent.get("messageId")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| BackendError::Terminal("channel_message_not_admitted".into()))
-        })
-    }
-
-    fn turn_state<'a>(
-        &'a self,
-        session_id: &'a str,
-        message_id: &'a str,
-    ) -> BoxFuture<'a, Result<TurnState, String>> {
-        Box::pin(async move {
-            let resolution = self
-                .durable
-                .queue()
-                .resolve_message(session_id.to_owned(), message_id.to_owned())
-                .await
-                .map_err(|error| error.to_string())?;
-            match resolution {
-                MessageResolution::Delivered { run, .. } => {
-                    let Some(view) = self
-                        .durable
-                        .find_run(run)
-                        .await
-                        .map_err(|error| error.to_string())?
-                    else {
-                        return Ok(TurnState::Aborted);
-                    };
-                    Ok(TurnState::Running {
-                        turn_id: view.spec.turn_id,
-                        terminal: view.terminal.is_some(),
-                    })
-                }
-                MessageResolution::Pending => Ok(TurnState::Pending),
-                MessageResolution::Cancelled | MessageResolution::Missing => Ok(TurnState::Aborted),
-            }
-        })
-    }
-
-    fn read_outbox<'a>(
-        &'a self,
-        session_id: &'a str,
-        after: u64,
-        limit: u32,
-    ) -> BoxFuture<'a, Result<BotOutboxPage, String>> {
-        Box::pin(async move {
-            let outbox = self
-                .bot_outbox(&BotOutboxRead {
-                    session_id: Some(session_id.to_owned()),
-                    after,
-                    limit,
-                })
-                .await?;
-            Ok(BotOutboxPage {
-                through: outbox.through,
-                messages: outbox
-                    .messages
-                    .into_iter()
-                    .map(|msg| BotReplyChunk {
-                        sequence: msg.sequence,
-                        turn_id: msg.turn_id,
-                        text: msg.text,
-                    })
-                    .collect(),
-                has_more: outbox.next_after.is_some(),
-            })
-        })
-    }
-}
-
-async fn fail_inbox(
-    deployment: Uuid,
-    store: &ConfigurationStore,
-    account: &WorkerAccount,
-    pending: &maka_config::channels::PendingInbox,
-    hook: &dyn ChannelFeedbackHook,
-    status: InboxFinalStatus,
-    detail: String,
-) -> Result<bool, String> {
-    store
-        .channel_inbox_advance(
-            deployment,
-            account.id,
-            account.generation,
-            pending.sequence,
-            pending.outbox_cursor,
-            Some(status),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    hook.on_feedback(ChannelFeedbackEvent {
-        account_id: account.id,
-        generation: account.generation,
-        inbox_sequence: pending.sequence,
-        conversation_id: pending.conversation_id.clone(),
-        sender_id: pending.sender_id.clone(),
-        reply_target: pending.reply_target.clone(),
-        stage: FeedbackStage::Failed,
-        detail: Some(detail),
-    });
-    Ok(true)
-}
-
-pub(crate) async fn dispatch_pending_once(
-    deployment: Uuid,
-    store: &ConfigurationStore,
-    backend: &dyn ChannelBotBackend,
-    account: &WorkerAccount,
-    hook: &dyn ChannelFeedbackHook,
-    stop: &CancellationToken,
-) -> Result<bool, String> {
-    let Some(mut pending) = store
-        .channel_pending_inbox(deployment, account.id, account.generation)
-        .await
-        .map_err(|error| error.to_string())?
-    else {
-        return Ok(false);
-    };
-    let authorized = store
-        .channel_authorized(
-            deployment,
-            account.id,
-            account.generation,
-            pending.conversation_id.clone(),
-            pending.sender_id.clone(),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    if !authorized {
-        return fail_inbox(
-            deployment,
-            store,
-            account,
-            &pending,
-            hook,
-            InboxFinalStatus::Rejected,
-            "sender_unauthorized".into(),
-        )
-        .await;
-    }
-    if pending.feedback_stage == FeedbackStage::Accepted
-        && store
-            .channel_inbox_feedback(
-                deployment,
-                account.id,
-                account.generation,
-                pending.sequence,
-                FeedbackStage::Typing,
-            )
+    async fn channel_default_backend(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<BackendPreference>, BackendError> {
+        if self
+            .session(session_id)
             .await
-            .map_err(|error| error.to_string())?
-    {
-        pending.feedback_stage = FeedbackStage::Typing;
-        hook.on_feedback(ChannelFeedbackEvent {
-            account_id: account.id,
-            generation: account.generation,
-            inbox_sequence: pending.sequence,
-            conversation_id: pending.conversation_id.clone(),
-            sender_id: pending.sender_id.clone(),
-            reply_target: pending.reply_target.clone(),
-            stage: FeedbackStage::Typing,
-            detail: None,
-        });
-    }
-    if pending.session_id.is_none() {
-        let mut open_op = *pending.operation_id.as_bytes();
-        open_op[0] ^= 0x80;
-        let session = match backend.open_bot(Uuid::from_bytes(open_op), stop).await {
-            Ok(session) => session,
-            Err(BackendError::Terminal(reason)) => {
-                return fail_inbox(
-                    deployment,
-                    store,
-                    account,
-                    &pending,
-                    hook,
-                    InboxFinalStatus::Failed,
-                    reason,
-                )
-                .await;
-            }
-            Err(BackendError::Transient(reason)) => return Err(reason),
-        };
-        let head = backend.read_outbox(&session, 0, 0).await?;
-        if !store
-            .channel_inbox_prepare(
-                deployment,
-                account.id,
-                account.generation,
-                pending.sequence,
-                session.clone(),
-                head.through,
-            )
-            .await
-            .map_err(|error| error.to_string())?
+            .ok()
+            .is_some_and(|session| session.configuration.backend.is_some())
         {
-            return Ok(false);
+            return Ok(None);
         }
-        pending.session_id = Some(session);
-        pending.outbox_cursor = head.through;
-    }
-    if pending.submitted.is_none() {
-        let session = pending
-            .session_id
+        let snapshot = self
+            .catalog
+            .snapshot
+            .read()
+            .await
             .as_ref()
-            .ok_or("channel_session_missing")?;
-        let message_id = match backend
-            .send_message(session, &pending.text, pending.operation_id, stop)
+            .map_err(|_| BackendError::Transient("channel_catalog_unavailable".into()))?
+            .clone();
+        let catalog = self
+            .configuration
+            .catalog()
             .await
-        {
-            Ok(message_id) => message_id,
-            Err(BackendError::Terminal(reason)) => {
-                return fail_inbox(
-                    deployment,
-                    store,
-                    account,
-                    &pending,
-                    hook,
-                    InboxFinalStatus::Failed,
-                    reason,
-                )
-                .await;
-            }
-            Err(BackendError::Transient(reason)) => return Err(reason),
+            .map_err(|_| BackendError::Transient("channel_configuration_unavailable".into()))?;
+        let is_usable = |connection_id: &str, model_id: &str| {
+            catalog.connections.iter().any(|row| {
+                row.connection_id == connection_id
+                    && row.enabled
+                    && row.enabled_model_ids.iter().any(|id| id == model_id)
+                    && maka_providers::definition(&row.provider, snapshot.clone()).is_ok()
+            })
         };
-        if !store
-            .channel_inbox_submitted(
-                deployment,
+        if let Some(target) = &catalog.default_target
+            && is_usable(&target.connection_id, &target.model_id)
+        {
+            return Ok(Some(BackendPreference::model(
+                ModelSelection {
+                    service_tier: None,
+                    connection_id: target.connection_id.clone(),
+                    model_id: target.model_id.clone(),
+                },
+                None,
+            )));
+        }
+        for row in catalog.connections.iter().filter(|row| row.enabled) {
+            if maka_providers::definition(&row.provider, snapshot.clone()).is_err() {
+                continue;
+            }
+            if let Some(model_id) = row.enabled_model_ids.first() {
+                return Ok(Some(BackendPreference::model(
+                    ModelSelection {
+                        service_tier: None,
+                        connection_id: row.connection_id.clone(),
+                        model_id: model_id.clone(),
+                    },
+                    None,
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn channel_send_message(
+        &self,
+        session_id: &str,
+        text: &str,
+        operation: Uuid,
+        stop: &CancellationToken,
+    ) -> Result<String, BackendError> {
+        let mut payload = json!({
+            "sessionId": session_id,
+            "message": text,
+            "delivery": "queue",
+        });
+        if let Some(backend) = self.channel_default_backend(session_id).await? {
+            payload["backend"] = serde_json::to_value(backend).map_err(|error| {
+                BackendError::Terminal(format!("channel_send_input_invalid: {error}"))
+            })?;
+        }
+        let sent = self
+            .channel_mutation("send", payload, operation, stop)
+            .await?;
+        parse_send_result(sent)
+    }
+
+    async fn channel_turn_state(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<TurnState, String> {
+        let resolution = self
+            .durable
+            .queue()
+            .resolve_message(session_id.to_owned(), message_id.to_owned())
+            .await
+            .map_err(|error| error.to_string())?;
+        match resolution {
+            MessageResolution::Delivered { run, .. } => {
+                let Some(view) = self
+                    .durable
+                    .find_run(run)
+                    .await
+                    .map_err(|error| error.to_string())?
+                else {
+                    return Ok(TurnState::Aborted);
+                };
+                Ok(TurnState::Running {
+                    turn_id: view.spec.turn_id,
+                    terminal: view.terminal.is_some(),
+                })
+            }
+            MessageResolution::Pending => Ok(TurnState::Pending),
+            MessageResolution::Cancelled | MessageResolution::Missing => Ok(TurnState::Aborted),
+        }
+    }
+
+    async fn fail_channel_inbox(
+        &self,
+        account: &WorkerAccount,
+        pending: &PendingInbox,
+        status: InboxFinalStatus,
+        detail: &str,
+    ) -> Result<DispatchOutcome, String> {
+        self.configuration
+            .channel_inbox_advance(
+                self.data_source.deployment,
                 account.id,
                 account.generation,
                 pending.sequence,
-                session.clone(),
-                message_id.clone(),
                 pending.outbox_cursor,
+                Some(status),
             )
             .await
-            .map_err(|error| error.to_string())?
-        {
-            return Ok(false);
-        }
-        pending.submitted = Some((session.clone(), message_id));
+            .map_err(|error| error.to_string())?;
+        log_feedback(
+            account,
+            pending.sequence,
+            FeedbackStage::Failed,
+            Some(detail),
+        );
+        Ok(DispatchOutcome::Progressed)
     }
-    let (session, message_id) = pending
-        .submitted
-        .as_ref()
-        .ok_or("channel_submission_missing")?;
-    let (turn_id, terminal) = match backend.turn_state(session, message_id).await? {
-        TurnState::Pending => return Ok(true),
-        TurnState::Running { turn_id, terminal } => (turn_id, terminal),
-        TurnState::Aborted => {
-            return fail_inbox(
+
+    async fn dispatch_pending_once(
+        &self,
+        account: &WorkerAccount,
+        stop: &CancellationToken,
+    ) -> Result<DispatchOutcome, String> {
+        let deployment = self.data_source.deployment;
+        let Some(mut pending) = self
+            .configuration
+            .channel_pending_inbox(deployment, account.id, account.generation)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(DispatchOutcome::Idle);
+        };
+        let authorized = self
+            .configuration
+            .channel_authorized(
                 deployment,
-                store,
-                account,
-                &pending,
-                hook,
-                InboxFinalStatus::Failed,
-                "bot_turn_aborted".into(),
+                account.id,
+                account.generation,
+                pending.conversation_id.clone(),
+                pending.sender_id.clone(),
             )
-            .await;
+            .await
+            .map_err(|error| error.to_string())?;
+        if !authorized {
+            return self
+                .fail_channel_inbox(
+                    account,
+                    &pending,
+                    InboxFinalStatus::Rejected,
+                    "sender_unauthorized",
+                )
+                .await;
         }
-    };
-    let page = backend
-        .read_outbox(session, pending.outbox_cursor, 100)
-        .await?;
-    for chunk in &page.messages {
-        if chunk.turn_id.as_deref() == Some(turn_id.as_str()) {
-            let allowed = store
-                .channel_authorized(
+        if pending.feedback_stage == FeedbackStage::Accepted
+            && self
+                .configuration
+                .channel_inbox_feedback(
                     deployment,
                     account.id,
                     account.generation,
-                    pending.conversation_id.clone(),
-                    pending.sender_id.clone(),
+                    pending.sequence,
+                    FeedbackStage::Typing,
                 )
                 .await
-                .map_err(|error| error.to_string())?;
-            if !allowed {
-                return fail_inbox(
+                .map_err(|error| error.to_string())?
+        {
+            pending.feedback_stage = FeedbackStage::Typing;
+            log_feedback(account, pending.sequence, FeedbackStage::Typing, None);
+        }
+        if pending.session_id.is_none() {
+            let mut open_op = *pending.operation_id.as_bytes();
+            open_op[0] ^= 0x80;
+            let session = match self.channel_open_bot(Uuid::from_bytes(open_op), stop).await {
+                Ok(session) => session,
+                Err(BackendError::Terminal(reason)) => {
+                    return self
+                        .fail_channel_inbox(account, &pending, InboxFinalStatus::Failed, &reason)
+                        .await;
+                }
+                Err(BackendError::Transient(reason)) => return Err(reason),
+            };
+            let head = self
+                .bot_outbox(&BotOutboxRead {
+                    session_id: Some(session.clone()),
+                    after: 0,
+                    limit: 0,
+                })
+                .await?;
+            if !self
+                .configuration
+                .channel_inbox_prepare(
                     deployment,
-                    store,
-                    account,
-                    &pending,
-                    hook,
-                    InboxFinalStatus::Rejected,
-                    "sender_unauthorized".into(),
+                    account.id,
+                    account.generation,
+                    pending.sequence,
+                    session.clone(),
+                    head.through,
                 )
-                .await;
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(DispatchOutcome::Idle);
             }
-            if chunk.text.is_empty() {
-                store
+            pending.session_id = Some(session);
+            pending.outbox_cursor = head.through;
+        }
+        if pending.submitted.is_none() {
+            let session = pending
+                .session_id
+                .as_ref()
+                .ok_or("channel_session_missing")?;
+            let message_id = match self
+                .channel_send_message(session, &pending.text, pending.operation_id, stop)
+                .await
+            {
+                Ok(message_id) => message_id,
+                Err(BackendError::Terminal(reason)) => {
+                    return self
+                        .fail_channel_inbox(account, &pending, InboxFinalStatus::Failed, &reason)
+                        .await;
+                }
+                Err(BackendError::Transient(reason)) => return Err(reason),
+            };
+            if !self
+                .configuration
+                .channel_inbox_submitted(
+                    deployment,
+                    account.id,
+                    account.generation,
+                    pending.sequence,
+                    session.clone(),
+                    message_id.clone(),
+                    pending.outbox_cursor,
+                )
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(DispatchOutcome::Idle);
+            }
+            pending.submitted = Some((session.clone(), message_id));
+        }
+        let (session, message_id) = pending
+            .submitted
+            .as_ref()
+            .ok_or("channel_submission_missing")?;
+        let (turn_id, terminal) = match self.channel_turn_state(session, message_id).await? {
+            TurnState::Pending => return Ok(DispatchOutcome::Waiting),
+            TurnState::Running { turn_id, terminal } => (turn_id, terminal),
+            TurnState::Aborted => {
+                return self
+                    .fail_channel_inbox(
+                        account,
+                        &pending,
+                        InboxFinalStatus::Failed,
+                        "bot_turn_aborted",
+                    )
+                    .await;
+            }
+        };
+        let outbox = self
+            .bot_outbox(&BotOutboxRead {
+                session_id: Some(session.clone()),
+                after: pending.outbox_cursor,
+                limit: 100,
+            })
+            .await?;
+        for chunk in &outbox.messages {
+            if chunk.turn_id.as_deref() == Some(turn_id.as_str()) {
+                let allowed = self
+                    .configuration
+                    .channel_authorized(
+                        deployment,
+                        account.id,
+                        account.generation,
+                        pending.conversation_id.clone(),
+                        pending.sender_id.clone(),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !allowed {
+                    return self
+                        .fail_channel_inbox(
+                            account,
+                            &pending,
+                            InboxFinalStatus::Rejected,
+                            "sender_unauthorized",
+                        )
+                        .await;
+                }
+                if chunk.text.is_empty() {
+                    self.configuration
+                        .channel_inbox_advance(
+                            deployment,
+                            account.id,
+                            account.generation,
+                            pending.sequence,
+                            chunk.sequence,
+                            None,
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                } else if !self
+                    .configuration
+                    .channel_outbox_enqueue(
+                        deployment,
+                        account.id,
+                        account.generation,
+                        pending.sequence,
+                        chunk.sequence,
+                        chunk.text.clone(),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    return Ok(DispatchOutcome::Idle);
+                }
+            } else {
+                self.configuration
                     .channel_inbox_advance(
                         deployment,
                         account.id,
@@ -726,681 +770,101 @@ pub(crate) async fn dispatch_pending_once(
                     )
                     .await
                     .map_err(|error| error.to_string())?;
-            } else if !store
-                .channel_outbox_enqueue(
-                    deployment,
-                    account.id,
-                    account.generation,
-                    pending.sequence,
-                    chunk.sequence,
-                    chunk.text.clone(),
-                )
-                .await
-                .map_err(|error| error.to_string())?
-            {
-                return Ok(false);
             }
-        } else {
-            store
+            pending.outbox_cursor = chunk.sequence;
+        }
+        if terminal && outbox.next_after.is_none() {
+            self.configuration
                 .channel_inbox_advance(
                     deployment,
                     account.id,
                     account.generation,
                     pending.sequence,
-                    chunk.sequence,
-                    None,
+                    pending.outbox_cursor,
+                    Some(InboxFinalStatus::Completed),
                 )
                 .await
                 .map_err(|error| error.to_string())?;
+            log_feedback(account, pending.sequence, FeedbackStage::Completed, None);
+            return Ok(DispatchOutcome::Progressed);
         }
-        pending.outbox_cursor = chunk.sequence;
+        if outbox.next_after.is_some() {
+            Ok(DispatchOutcome::Progressed)
+        } else {
+            Ok(DispatchOutcome::Waiting)
+        }
     }
-    if terminal && !page.has_more {
-        store
-            .channel_inbox_advance(
-                deployment,
-                account.id,
-                account.generation,
-                pending.sequence,
-                pending.outbox_cursor,
-                Some(InboxFinalStatus::Completed),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        hook.on_feedback(ChannelFeedbackEvent {
-            account_id: account.id,
-            generation: account.generation,
-            inbox_sequence: pending.sequence,
-            conversation_id: pending.conversation_id,
-            sender_id: pending.sender_id,
-            reply_target: pending.reply_target,
-            stage: FeedbackStage::Completed,
-            detail: None,
-        });
-    }
-    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maka_config::channels::{
-        Admission, CredentialAction, FenceResult, Incoming, OutboxAckOutcome, OutboxPullResult,
-        PAYLOAD_LIMIT_BYTES, Pair, PairingDecision, Save, Updated,
+    use maka_agent_facts::configuration::CatalogMutationResult;
+    use maka_agent_facts::provider::Credential;
+    use maka_config::{
+        ConfigurationStore,
+        channels::{
+            Admission, CredentialAction, FenceResult, Incoming, OutboxAckOutcome, OutboxAckResult,
+            OutboxPullResult, Pair, PairingDecision, Save, Updated,
+        },
+        oauth::enrollment::{LoginCompletion, LoginPreparation},
     };
-    use maka_event_log::root::{RootNamespaces, RootOwner};
-    use maka_plugin_core::composition::InstanceId;
-    use std::sync::Mutex;
+    use maka_event_log::{
+        ROOT_MIGRATIONS,
+        root::{RootNamespaces, RootOwner},
+        root_store::RootStore,
+    };
+    use maka_host_runtime::application::{
+        NativeActivation, NativeRegistry,
+        host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
+    };
+    use maka_mock_ai::{
+        ControlPlaneConfig, FinishReason, MockAiBuilder, ModelEntry, NormalizedRole, TurnPlan,
+        Usage,
+    };
+    use maka_packages::Package;
+    use maka_plugin_core::{
+        composition::InstanceId,
+        contract::{Availability, Cardinality, Export, Import},
+        package::{Declaration, EntryDeclaration, Implementation},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const TEST_PROVIDER: &str = "community.channel.loopback";
+    const TEST_PROVIDER: &str = "community.channel.boundary";
 
-    struct RecordingHook(Mutex<Vec<ChannelFeedbackEvent>>);
-
-    impl ChannelFeedbackHook for RecordingHook {
-        fn on_feedback(&self, event: ChannelFeedbackEvent) {
-            self.0.lock().expect("hook lock").push(event);
-        }
-    }
-
-    struct LoopbackBot {
-        calls: Mutex<Vec<String>>,
-        state: Mutex<TurnState>,
-        replies: Mutex<Vec<BotReplyChunk>>,
-        fail_send: Mutex<Option<BackendError>>,
-    }
-
-    impl LoopbackBot {
-        fn new(state: TurnState) -> Self {
-            Self {
-                calls: Mutex::new(Vec::new()),
-                state: Mutex::new(state),
-                replies: Mutex::new(Vec::new()),
-                fail_send: Mutex::new(None),
-            }
-        }
-    }
-
-    impl ChannelBotBackend for LoopbackBot {
-        fn open_bot<'a>(
-            &'a self,
-            _operation: Uuid,
-            _stop: &'a CancellationToken,
-        ) -> BoxFuture<'a, Result<String, BackendError>> {
-            Box::pin(async move {
-                self.calls.lock().unwrap().push("open_bot".into());
-                Ok("bot-session-1".into())
-            })
-        }
-
-        fn send_message<'a>(
-            &'a self,
-            _session_id: &'a str,
-            text: &'a str,
-            _operation: Uuid,
-            _stop: &'a CancellationToken,
-        ) -> BoxFuture<'a, Result<String, BackendError>> {
-            let text = text.to_owned();
-            Box::pin(async move {
-                self.calls.lock().unwrap().push(format!("send:{text}"));
-                if let Some(error) = self.fail_send.lock().unwrap().take() {
-                    return Err(error);
-                }
-                Ok("msg-1".into())
-            })
-        }
-
-        fn turn_state<'a>(
-            &'a self,
-            _session_id: &'a str,
-            _message_id: &'a str,
-        ) -> BoxFuture<'a, Result<TurnState, String>> {
-            Box::pin(async move {
-                let state = match &*self.state.lock().unwrap() {
-                    TurnState::Pending => TurnState::Pending,
-                    TurnState::Running { turn_id, terminal } => TurnState::Running {
-                        turn_id: turn_id.clone(),
-                        terminal: *terminal,
-                    },
-                    TurnState::Aborted => TurnState::Aborted,
-                };
-                Ok(state)
-            })
-        }
-
-        fn read_outbox<'a>(
-            &'a self,
-            _session_id: &'a str,
-            after: u64,
-            limit: u32,
-        ) -> BoxFuture<'a, Result<BotOutboxPage, String>> {
-            Box::pin(async move {
-                let guard = self.replies.lock().unwrap();
-                let through = guard.last().map_or(0, |item| item.sequence);
-                if limit == 0 {
-                    return Ok(BotOutboxPage {
-                        through,
-                        messages: Vec::new(),
-                        has_more: false,
-                    });
-                }
-                let messages = guard
-                    .iter()
-                    .filter(|item| item.sequence > after)
-                    .take(limit as usize)
-                    .map(|item| BotReplyChunk {
-                        sequence: item.sequence,
-                        turn_id: item.turn_id.clone(),
-                        text: item.text.clone(),
-                    })
-                    .collect();
-                Ok(BotOutboxPage {
-                    through,
-                    messages,
-                    has_more: false,
-                })
-            })
-        }
-    }
-
-    async fn setup_store(dir: &std::path::Path) -> (ConfigurationStore, Uuid, WorkerAccount) {
-        let owner = Arc::new(
-            RootOwner::create(
-                &dir.join("root"),
-                &RootNamespaces {
-                    ownership: dir.join("owners"),
-                    control: dir.join("control"),
-                },
-            )
-            .unwrap(),
-        );
-        let store = ConfigurationStore::for_root(owner).await.unwrap();
-        let dep = Uuid::new_v4();
-        let ch = Uuid::new_v4();
-        let inst = InstanceId(vec![Uuid::new_v4()]);
-        assert_eq!(
-            store
-                .save_channel(
-                    dep,
-                    Save {
-                        id: ch,
-                        expected_revision: 0,
-                        installation_id: inst.clone(),
-                        provider_package: TEST_PROVIDER.into(),
-                        channel_kind: "loopback.test".into(),
-                        enabled: true,
-                        config: json!({}),
-                        credential: CredentialAction::Keep,
-                        reset_generation: false,
-                        reset_pairings: false,
-                    },
-                    None,
-                )
-                .await
-                .unwrap(),
-            Updated::Applied {
-                revision: 1,
-                generation: 1
-            }
-        );
-        let account = store
-            .channel_worker_accounts(dep, None, None, Some(inst))
-            .await
-            .unwrap()
-            .remove(0);
-        (store, dep, account)
-    }
-
-    #[tokio::test]
-    async fn loopback_bridge_enforces_pairing_feedback_and_durable_outbox() {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, dep, account) = setup_store(dir.path()).await;
-        let stop = CancellationToken::new();
-        let hook = RecordingHook(Mutex::new(Vec::new()));
-        let bot = LoopbackBot::new(TurnState::Pending);
-
-        assert_eq!(
-            store
-                .channel_admit(
-                    dep,
-                    TEST_PROVIDER.into(),
-                    account.id,
-                    account.generation,
-                    Incoming {
-                        conversation_id: "c1".into(),
-                        sender_id: "s1".into(),
-                        external_message_id: "unpaired".into(),
-                        text: "hello".into(),
-                        reply_target: json!({ "chat": "c1" }),
-                    },
-                )
-                .await
-                .unwrap(),
-            Admission::PairingRequired
-        );
-        assert!(
-            !dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
-                .await
-                .unwrap()
-        );
-        assert!(bot.calls.lock().unwrap().is_empty());
-
-        assert_eq!(
-            store
-                .pair_channel(
-                    dep,
-                    Pair {
-                        id: account.id,
-                        expected_revision: 1,
-                        conversation_id: "c1".into(),
-                        sender_id: "s1".into(),
-                        decision: PairingDecision::Approved,
-                    },
-                )
-                .await
-                .unwrap(),
-            Updated::Applied {
-                revision: 2,
-                generation: 1
-            }
-        );
-
-        let accepted_seq = match store
-            .channel_admit(
-                dep,
-                TEST_PROVIDER.into(),
-                account.id,
-                account.generation,
-                Incoming {
-                    conversation_id: "c1".into(),
-                    sender_id: "s1".into(),
-                    external_message_id: "paired-1".into(),
-                    text: "ping".into(),
-                    reply_target: json!({ "chat": "c1" }),
-                },
-            )
-            .await
-            .unwrap()
-        {
-            Admission::Accepted {
-                sequence,
-                feedback_stage: FeedbackStage::Accepted,
-            } => sequence,
-            other => panic!("unexpected {other:?}"),
-        };
-
-        // P0-3 regression: approving another sender increments revision without invalidating
-        // queued messages from already-approved senders or requiring worker restart.
-        assert_eq!(
-            store
-                .pair_channel(
-                    dep,
-                    Pair {
-                        id: account.id,
-                        expected_revision: 2,
-                        conversation_id: "c2".into(),
-                        sender_id: "s2".into(),
-                        decision: PairingDecision::Approved,
-                    },
-                )
-                .await
-                .unwrap(),
-            Updated::Applied {
-                revision: 3,
-                generation: 1
-            }
-        );
-
-        assert!(
-            dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            hook.0
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|e| e.stage)
-                .collect::<Vec<_>>(),
-            vec![FeedbackStage::Typing]
-        );
-        match store
-            .channel_outbox_pull(
-                dep,
-                TEST_PROVIDER.into(),
-                account.id,
-                account.generation,
-                10,
-            )
-            .await
-            .unwrap()
-        {
-            OutboxPullResult::Ready { items, feedback } => {
-                assert!(items.is_empty());
-                assert_eq!(feedback.len(), 1);
-                assert_eq!(feedback[0].stage, FeedbackStage::Typing);
-                assert_eq!(feedback[0].reply_target, json!({ "chat": "c1" }));
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-
-        *bot.state.lock().unwrap() = TurnState::Running {
-            turn_id: "t1".into(),
-            terminal: true,
-        };
-        bot.replies.lock().unwrap().push(BotReplyChunk {
-            sequence: 1,
-            turn_id: Some("t1".into()),
-            text: "pong".into(),
+    fn test_pkg(id: &str, declaration: Declaration) -> Package {
+        let manifest = json!({
+            "schemaVersion": 1,
+            "id": id,
+            "displayName": id,
+            "description": "channel boundary test",
+            "application": declaration,
         });
-        assert!(
-            dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            hook.0
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|e| e.stage)
-                .collect::<Vec<_>>(),
-            vec![FeedbackStage::Typing, FeedbackStage::Completed]
-        );
-
-        // P1-3 regression: terminal Completed feedback remains visible with reply_target
-        // until acknowledged via channel_feedback_ack.
-        let outbox_id = match store
-            .channel_outbox_pull(
-                dep,
-                TEST_PROVIDER.into(),
-                account.id,
-                account.generation,
-                10,
-            )
-            .await
-            .unwrap()
-        {
-            OutboxPullResult::Ready { items, feedback } => {
-                assert_eq!(feedback.len(), 1);
-                assert_eq!(feedback[0].sequence, accepted_seq);
-                assert_eq!(feedback[0].stage, FeedbackStage::Completed);
-                assert_eq!(feedback[0].reply_target, json!({ "chat": "c1" }));
-                assert_eq!(items.len(), 1);
-                assert_eq!(items[0].text, "pong");
-                items[0].id
-            }
-            other => panic!("unexpected {other:?}"),
-        };
-        assert_eq!(
-            store
-                .channel_feedback_ack(
-                    dep,
-                    TEST_PROVIDER.into(),
-                    account.id,
-                    account.generation,
-                    accepted_seq
-                )
-                .await
-                .unwrap(),
-            FenceResult::Applied
-        );
-        match store
-            .channel_outbox_pull(
-                dep,
-                TEST_PROVIDER.into(),
-                account.id,
-                account.generation,
-                10,
-            )
-            .await
-            .unwrap()
-        {
-            OutboxPullResult::Ready { feedback, .. } => assert!(feedback.is_empty()),
-            other => panic!("unexpected {other:?}"),
-        }
-        assert!(matches!(
-            store
-                .channel_outbox_ack(
-                    dep,
-                    TEST_PROVIDER.into(),
-                    account.id,
-                    account.generation,
-                    outbox_id,
-                    OutboxAckOutcome::Delivered,
-                    None,
-                    None
-                )
-                .await
-                .unwrap(),
-            maka_config::channels::OutboxAckResult::Updated { status, .. } if status == "delivered"
-        ));
-        store.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn loopback_bridge_emits_failed_feedback_on_aborted_turn() {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, dep, account) = setup_store(dir.path()).await;
-        let stop = CancellationToken::new();
-        let hook = RecordingHook(Mutex::new(Vec::new()));
-        let bot = LoopbackBot::new(TurnState::Aborted);
-
-        store
-            .pair_channel(
-                dep,
-                Pair {
-                    id: account.id,
-                    expected_revision: 1,
-                    conversation_id: "c1".into(),
-                    sender_id: "s1".into(),
-                    decision: PairingDecision::Approved,
-                },
-            )
-            .await
-            .unwrap();
-        let seq = match store
-            .channel_admit(
-                dep,
-                TEST_PROVIDER.into(),
-                account.id,
-                account.generation,
-                Incoming {
-                    conversation_id: "c1".into(),
-                    sender_id: "s1".into(),
-                    external_message_id: "abort-1".into(),
-                    text: "cancel me".into(),
-                    reply_target: json!({ "chat": "c1", "typingToken": "tk-1" }),
-                },
-            )
-            .await
-            .unwrap()
-        {
-            Admission::Accepted { sequence, .. } => sequence,
-            other => panic!("unexpected {other:?}"),
-        };
-
-        assert!(
-            dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            hook.0
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|e| e.stage)
-                .collect::<Vec<_>>(),
-            vec![FeedbackStage::Typing, FeedbackStage::Failed]
-        );
-        assert!(
-            store
-                .channel_pending_inbox(dep, account.id, account.generation)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        match store
-            .channel_outbox_pull(
-                dep,
-                TEST_PROVIDER.into(),
-                account.id,
-                account.generation,
-                10,
-            )
-            .await
-            .unwrap()
-        {
-            OutboxPullResult::Ready { items, feedback } => {
-                assert!(items.is_empty());
-                assert_eq!(feedback.len(), 1);
-                assert_eq!(feedback[0].sequence, seq);
-                assert_eq!(feedback[0].stage, FeedbackStage::Failed);
-                assert_eq!(
-                    feedback[0].reply_target,
-                    json!({ "chat": "c1", "typingToken": "tk-1" })
-                );
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-        store.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn poison_pills_never_block_channel_queue() {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, dep, account) = setup_store(dir.path()).await;
-        let stop = CancellationToken::new();
-        let hook = RecordingHook(Mutex::new(Vec::new()));
-        let bot = LoopbackBot::new(TurnState::Running {
-            turn_id: "t-ok".into(),
-            terminal: true,
-        });
-
-        store
-            .pair_channel(
-                dep,
-                Pair {
-                    id: account.id,
-                    expected_revision: 1,
-                    conversation_id: "c1".into(),
-                    sender_id: "s1".into(),
-                    decision: PairingDecision::Approved,
-                },
-            )
-            .await
-            .unwrap();
-
-        // 1. Confirmed terminal backend failure fails msg-1 and lets msg-2 proceed.
-        store
-            .channel_admit(
-                dep,
-                TEST_PROVIDER.into(),
-                account.id,
-                account.generation,
-                Incoming {
-                    conversation_id: "c1".into(),
-                    sender_id: "s1".into(),
-                    external_message_id: "poison-terminal".into(),
-                    text: "first".into(),
-                    reply_target: json!({ "chat": "c1" }),
-                },
-            )
-            .await
-            .unwrap();
-        store
-            .channel_admit(
-                dep,
-                TEST_PROVIDER.into(),
-                account.id,
-                account.generation,
-                Incoming {
-                    conversation_id: "c1".into(),
-                    sender_id: "s1".into(),
-                    external_message_id: "oversized-reply".into(),
-                    text: "second".into(),
-                    reply_target: json!({ "chat": "c1" }),
-                },
-            )
-            .await
-            .unwrap();
-
-        *bot.fail_send.lock().unwrap() = Some(BackendError::Terminal("session_rejected".into()));
-        assert!(
-            dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            hook.0.lock().unwrap().last().map(|e| e.stage),
-            Some(FeedbackStage::Failed)
-        );
-
-        // 2. Empty reply chunk + >64KiB UTF-8 reply chunk both advance cleanly without error.
-        *bot.state.lock().unwrap() = TurnState::Pending;
-        assert!(
-            dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
-                .await
-                .unwrap()
-        );
-        let huge_utf8 = "你好世界🚀".repeat(8000);
-        assert!(huge_utf8.len() > PAYLOAD_LIMIT_BYTES);
-        bot.replies.lock().unwrap().push(BotReplyChunk {
-            sequence: 1,
-            turn_id: Some("t-ok".into()),
-            text: String::new(),
-        });
-        bot.replies.lock().unwrap().push(BotReplyChunk {
-            sequence: 2,
-            turn_id: Some("t-ok".into()),
-            text: huge_utf8.clone(),
-        });
-        *bot.state.lock().unwrap() = TurnState::Running {
-            turn_id: "t-ok".into(),
-            terminal: true,
-        };
-        assert!(
-            dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
-                .await
-                .unwrap()
-        );
-        assert!(
-            store
-                .channel_pending_inbox(dep, account.id, account.generation)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        match store
-            .channel_outbox_pull(
-                dep,
-                TEST_PROVIDER.into(),
-                account.id,
-                account.generation,
-                20,
-            )
-            .await
-            .unwrap()
-        {
-            OutboxPullResult::Ready { items, .. } => {
-                assert!(items.len() >= 2);
-                let combined: String = items.iter().map(|i| i.text.as_str()).collect();
-                assert_eq!(combined, huge_utf8);
-                assert!(items.iter().all(|i| i.text.len() <= PAYLOAD_LIMIT_BYTES));
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-        store.close().await.unwrap();
+        let files = BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&manifest).expect("manifest json"),
+        )]);
+        Package::new(files).expect("test package")
     }
 
     #[test]
     fn classify_settled_outcome_distinguishes_terminal_from_transient() {
+        assert_eq!(
+            classify_settled_outcome(
+                OperationOutcome::Returned {
+                    result: OperationResult::Success {
+                        value: json!({ "ok": true }),
+                    },
+                },
+                OperationCleanup::Confirmed,
+            ),
+            Ok(json!({ "ok": true }))
+        );
         assert!(matches!(
             classify_settled_outcome(
                 OperationOutcome::Returned {
                     result: OperationResult::Failure {
-                        diagnostic: "boom".into(),
+                        diagnostic: "bad".into(),
                     },
                 },
                 OperationCleanup::Confirmed,
@@ -1418,8 +882,683 @@ mod tests {
             Err(BackendError::Terminal(_))
         ));
         assert!(matches!(
-            classify_settled_outcome(OperationOutcome::Unresolved, OperationCleanup::Unconfirmed,),
+            classify_settled_outcome(OperationOutcome::Unresolved, OperationCleanup::Unconfirmed),
             Err(BackendError::Transient(_))
         ));
+    }
+
+    #[test]
+    fn parse_bot_opened_and_send_result_classify_typed_contracts() {
+        assert_eq!(
+            parse_bot_opened(
+                serde_json::to_value(BotOpened::Opened {
+                    session_id: "s-bot-1".into(),
+                    created: true,
+                })
+                .expect("serialize BotOpened")
+            ),
+            Ok("s-bot-1".into())
+        );
+        assert_eq!(
+            parse_bot_opened(
+                serde_json::to_value(BotOpened::Rejected {
+                    reason: BotRejection::NoWorkspace,
+                })
+                .expect("serialize BotOpened::Rejected")
+            ),
+            Err(BackendError::Terminal(
+                "channel_bot_rejected: no_workspace".into()
+            ))
+        );
+        assert!(matches!(
+            parse_bot_opened(json!({ "session": { "id": "wrong-shape" } })),
+            Err(BackendError::Terminal(_))
+        ));
+
+        assert_eq!(
+            parse_send_result(
+                serde_json::to_value(SendResult::Queued {
+                    session_id: "s-bot-1".into(),
+                    message_id: "m-1".into(),
+                    revision: 1,
+                    completion: None,
+                })
+                .expect("serialize SendResult::Queued")
+            ),
+            Ok("m-1".into())
+        );
+        assert_eq!(
+            parse_send_result(
+                serde_json::to_value(SendResult::Rejected {
+                    session_id: "s-bot-1".into(),
+                    reason: SendRejection::OriginalOperationUnsettled,
+                    skills: None,
+                })
+                .expect("serialize SendResult::Rejected transient")
+            ),
+            Err(BackendError::Transient(
+                "channel_send_rejected: original_operation_unsettled".into()
+            ))
+        );
+        assert_eq!(
+            parse_send_result(
+                serde_json::to_value(SendResult::Rejected {
+                    session_id: "s-bot-1".into(),
+                    reason: SendRejection::ModelUnavailable,
+                    skills: None,
+                })
+                .expect("serialize SendResult::Rejected terminal")
+            ),
+            Err(BackendError::Terminal(
+                "channel_send_rejected: model_unavailable".into()
+            ))
+        );
+        assert_eq!(
+            parse_send_result(
+                serde_json::to_value(SendResult::NotYourWorker {
+                    session_id: "s-bot-1".into(),
+                })
+                .expect("serialize SendResult::NotYourWorker")
+            ),
+            Err(BackendError::Terminal(
+                "channel_send_rejected: not_your_worker".into()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_dispatches_open_bot_send_bot_outbox_to_channel_outbox() {
+        let model_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_mock = model_calls.clone();
+        let mock = MockAiBuilder::new()
+            .control(ControlPlaneConfig {
+                models: vec![ModelEntry::simple("channel-fixture")],
+                ..Default::default()
+            })
+            .handler_fn(move |request, _ctx| {
+                let n = calls_for_mock.fetch_add(1, Ordering::SeqCst);
+                let has_tool_result = request
+                    .messages
+                    .last()
+                    .is_some_and(|msg| msg.role == NormalizedRole::Tool);
+                if has_tool_result {
+                    return TurnPlan::new()
+                        .push_tool_call(format!("sleep-{n}"), "sleep", json!({}))
+                        .with_usage(Usage::new(32, 8))
+                        .finish(FinishReason::ToolCalls);
+                }
+                let user_text = request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|msg| msg.role == NormalizedRole::User)
+                    .map(|msg| msg.text.as_str())
+                    .unwrap_or("");
+                if user_text.contains("second turn") {
+                    TurnPlan::new()
+                        .push_tool_call(
+                            format!("send-{n}"),
+                            "SendUser",
+                            json!({
+                                "messageId": format!("bot-msg-{n}"),
+                                "messages": [{ "text": "reply two from real owner" }]
+                            }),
+                        )
+                        .with_usage(Usage::new(40, 12))
+                        .finish(FinishReason::ToolCalls)
+                } else {
+                    TurnPlan::new()
+                        .push_tool_call(
+                            format!("send-{n}"),
+                            "SendUser",
+                            json!({
+                                "messageId": format!("bot-msg-{n}"),
+                                "messages": [
+                                    { "text": "part 1 from real owner" },
+                                    { "text": "part 2 from real owner" }
+                                ]
+                            }),
+                        )
+                        .with_usage(Usage::new(48, 16))
+                        .finish(FinishReason::ToolCalls)
+                }
+            })
+            .start()
+            .await
+            .expect("start mock ai");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_dir = dir.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).expect("create workspace");
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+
+        let config = Arc::new(
+            ConfigurationStore::for_root(root.clone())
+                .await
+                .expect("open config store"),
+        );
+        let provider = json!({
+            "packageId": "maka.providers",
+            "entryId": "maka.providers",
+            "scope": "profile",
+            "name": "openai-compatible"
+        });
+        let base = mock.base_url();
+        let CatalogMutationResult::Committed {
+            connection: Some(connection),
+            ..
+        } = config
+            .create_connection(
+                serde_json::from_value(json!({
+                    "expectedCatalogRevision": 0,
+                    "connection": {
+                        "slug": "channel-boundary-fixture",
+                        "name": "Channel Boundary Fixture",
+                        "provider": provider,
+                        "configuration": { "baseUrl": base },
+                        "enabled": true,
+                        "enabledModelIds": ["channel-fixture"],
+                        "modelOverrides": {
+                            "channel-fixture": { "contextWindow": 128000, "codeMode": false }
+                        }
+                    }
+                }))
+                .expect("connection input"),
+            )
+            .await
+            .expect("create connection")
+        else {
+            panic!("expected committed connection");
+        };
+        let LoginPreparation::Ready(login) = config
+            .prepare_oauth_login(
+                serde_json::from_value(json!({
+                    "expectedCredential": null,
+                    "attemptId": Uuid::new_v4(),
+                    "target": {
+                        "kind": "existing",
+                        "expected": {
+                            "connectionId": connection.connection_id,
+                            "revision": connection.revision,
+                            "provider": provider,
+                            "slug": "channel-boundary-fixture",
+                            "configuration": { "baseUrl": base }
+                        },
+                        "configuration": { "baseUrl": base }
+                    },
+                    "authentication": {
+                        "method": "api-key",
+                        "input": { "apiKey": "channel-test-key" }
+                    }
+                }))
+                .expect("login input"),
+            )
+            .await
+            .expect("prepare credential")
+        else {
+            panic!("expected ready login");
+        };
+        assert!(login.claim().await.expect("claim login"));
+        assert!(matches!(
+            login
+                .complete(
+                    Credential {
+                        secret: "channel-test-key".into(),
+                        refresh_at: None,
+                    },
+                    1,
+                )
+                .await
+                .expect("complete login"),
+            LoginCompletion::Committed(_)
+        ));
+        let catalog_rev = config.catalog().await.expect("catalog").revision;
+        assert!(matches!(
+            config
+                .set_default_target(
+                    serde_json::from_value(json!({
+                        "expectedCatalogRevision": catalog_rev,
+                        "target": {
+                            "connectionId": connection.connection_id,
+                            "modelId": "channel-fixture"
+                        }
+                    }))
+                    .expect("default target input"),
+                )
+                .await
+                .expect("set default target"),
+            CatalogMutationResult::Committed { .. }
+        ));
+
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let store = Arc::new(
+            RootStore::open(root.clone(), &migrations)
+                .await
+                .expect("open root store"),
+        );
+        let data = store.data_writer().expect("data writer");
+        let state = maka_agent_state::Store::new(
+            data.clone(),
+            maka_agent_state::DriverDomain::new(data).expect("driver domain"),
+        )
+        .expect("agent state");
+
+        let mut native = NativeRegistry::default();
+        crate::provide(
+            &mut native,
+            Arc::new(maka_providers::catalog::Catalog::new(
+                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+            )),
+            state,
+            std::env::current_exe().expect("current exe"),
+        )
+        .expect("provide agent");
+        native
+            .insert(
+                "test.noop".into(),
+                Arc::new(|_, _| {
+                    Box::pin(async {
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .expect("insert noop");
+
+        let agent_pkg = test_pkg(
+            "test.agent.bot",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: crate::IMPLEMENTATION.into(),
+                    },
+                    configuration: crate::configuration_schema().into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        crate::EXPORT.into(),
+                        Export {
+                            contract: crate::contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let gateway_pkg = test_pkg(
+            "test.gateway",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.noop".into(),
+                    },
+                    configuration: json!({ "type": "object" }).into(),
+                    imports: BTreeMap::from([(
+                        "agent".into(),
+                        Import {
+                            contract: crate::contract(),
+                            cardinality: Cardinality::One,
+                        },
+                    )]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let deployment = Uuid::new_v4();
+        let agent_key = Uuid::from_u128(0xB07);
+        let gateway_key = Uuid::from_u128(0x6A7E);
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "bot": {
+                            "key": agent_key,
+                            "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                            "usePackage": "host",
+                            "configuration": {
+                                "values": {
+                                    "bot": true,
+                                    "permissions": {
+                                        "access": "read_only",
+                                        "requestPermissions": false
+                                    },
+                                    "workspaceRoots": [{
+                                        "label": "ws",
+                                        "path": ws_dir.to_string_lossy()
+                                    }],
+                                    "tools": []
+                                }
+                            }
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "agent": [{ "kind": "instance", "path": ["bot"], "export": crate::EXPORT }]
+                            }
+                        }
+                    }
+                }))
+                .expect("application spec"),
+                vec![],
+                vec![agent_pkg, gateway_pkg],
+            )
+            .await
+            .expect("commit application");
+
+        let host_config = HostConfiguration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "agent": {
+                    "consumer": [gateway_key],
+                    "import": "agent",
+                    "grant": {
+                        "methods": ["botOutbox"],
+                        "recovery": false
+                    }
+                }
+            }))
+            .expect("endpoints"),
+            product_methods: Default::default(),
+        };
+        store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&host_config).expect("host config json"),
+            )
+            .await
+            .expect("select launch");
+
+        let host = Host::open_with_options(
+            store.clone(),
+            deployment,
+            native,
+            None,
+            host_config,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("open real host with bot Owner");
+
+        // Configure channel pointing at the real Bot Owner instance and approve sender.
+        let channel_id = Uuid::new_v4();
+        let Updated::Applied {
+            revision: rev1,
+            generation,
+        } = config
+            .save_channel(
+                deployment,
+                Save {
+                    id: channel_id,
+                    expected_revision: 0,
+                    installation_id: InstanceId(vec![agent_key]),
+                    provider_package: TEST_PROVIDER.into(),
+                    channel_kind: "boundary.test".into(),
+                    enabled: true,
+                    config: json!({}),
+                    credential: CredentialAction::Keep,
+                    reset_generation: false,
+                    reset_pairings: false,
+                },
+                None,
+            )
+            .await
+            .expect("save channel")
+        else {
+            panic!("expected applied save");
+        };
+        assert!(matches!(
+            config
+                .pair_channel(
+                    deployment,
+                    Pair {
+                        id: channel_id,
+                        expected_revision: rev1,
+                        conversation_id: "conv-real".into(),
+                        sender_id: "user-real".into(),
+                        decision: PairingDecision::Approved,
+                    },
+                )
+                .await
+                .expect("approve sender"),
+            Updated::Applied { .. }
+        ));
+
+        // Turn 1: real Owner executes openBot -> send -> SendUser (2 parts) -> bot_outbox -> channel_outbox.
+        let Admission::Accepted { sequence: seq1, .. } = config
+            .channel_admit(
+                deployment,
+                TEST_PROVIDER.into(),
+                channel_id,
+                generation,
+                Incoming {
+                    conversation_id: "conv-real".into(),
+                    sender_id: "user-real".into(),
+                    external_message_id: "real-msg-1".into(),
+                    text: "hello real owner".into(),
+                    reply_target: json!({ "chat": "conv-real", "token": "tok-1" }),
+                },
+            )
+            .await
+            .expect("admit msg 1")
+        else {
+            panic!("expected accepted msg 1");
+        };
+
+        let mut watch = config.subscribe_changes().expect("config watch");
+        let (items1, feedback1) = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                watch.borrow_and_update();
+                let OutboxPullResult::Ready { items, feedback } = config
+                    .channel_outbox_pull(deployment, TEST_PROVIDER.into(), channel_id, generation, 20)
+                    .await
+                    .expect("pull outbox")
+                else {
+                    panic!("expected ready pull");
+                };
+                if items.len() == 2
+                    && feedback
+                        .iter()
+                        .any(|f| f.sequence == seq1 && f.stage == FeedbackStage::Completed)
+                {
+                    break (items, feedback);
+                }
+                tokio::select! {
+                    _ = watch.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let conn = rusqlite::Connection::open(dir.path().join("root/configuration-rust.sqlite"))
+                .expect("open config db");
+            let mut stmt = conn
+                .prepare("SELECT sequence, status, session_id, agent_message_id, feedback_stage, outbox_cursor FROM channel_inbox")
+                .unwrap();
+            let rows: Vec<_> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            panic!(
+                "timed out waiting for turn 1; model_calls={}, inbox_rows={rows:?}",
+                model_calls.load(Ordering::SeqCst)
+            );
+        });
+
+        assert_eq!(items1[0].text, "part 1 from real owner");
+        assert_eq!(items1[1].text, "part 2 from real owner");
+        assert_eq!(
+            items1[0].reply_target,
+            json!({ "chat": "conv-real", "token": "tok-1" })
+        );
+        assert!(
+            feedback1
+                .iter()
+                .any(|f| f.sequence == seq1 && f.stage == FeedbackStage::Completed)
+        );
+
+        // Ack first chunk with rotated token and confirm second pending chunk received it.
+        assert!(matches!(
+            config
+                .channel_outbox_ack(
+                    deployment,
+                    TEST_PROVIDER.into(),
+                    channel_id,
+                    generation,
+                    items1[0].id,
+                    OutboxAckOutcome::Delivered,
+                    None,
+                    Some(json!({ "chat": "conv-real", "token": "tok-2" })),
+                )
+                .await
+                .expect("ack chunk 1"),
+            OutboxAckResult::Updated { status, .. } if status == "delivered"
+        ));
+        let OutboxPullResult::Ready { items: rem1, .. } = config
+            .channel_outbox_pull(deployment, TEST_PROVIDER.into(), channel_id, generation, 20)
+            .await
+            .expect("pull remaining chunk 1")
+        else {
+            panic!("expected ready pull");
+        };
+        assert_eq!(rem1.len(), 1);
+        assert_eq!(
+            rem1[0].reply_target,
+            json!({ "chat": "conv-real", "token": "tok-2" })
+        );
+        assert!(matches!(
+            config
+                .channel_outbox_ack(
+                    deployment,
+                    TEST_PROVIDER.into(),
+                    channel_id,
+                    generation,
+                    rem1[0].id,
+                    OutboxAckOutcome::Delivered,
+                    None,
+                    None,
+                )
+                .await
+                .expect("ack chunk 2"),
+            OutboxAckResult::Updated { status, .. } if status == "delivered"
+        ));
+        assert_eq!(
+            config
+                .channel_feedback_ack(
+                    deployment,
+                    TEST_PROVIDER.into(),
+                    channel_id,
+                    generation,
+                    seq1
+                )
+                .await
+                .expect("ack feedback 1"),
+            FenceResult::Applied
+        );
+
+        // Turn 2: reuses the opened Bot session without replaying Turn 1 messages.
+        let Admission::Accepted { sequence: seq2, .. } = config
+            .channel_admit(
+                deployment,
+                TEST_PROVIDER.into(),
+                channel_id,
+                generation,
+                Incoming {
+                    conversation_id: "conv-real".into(),
+                    sender_id: "user-real".into(),
+                    external_message_id: "real-msg-2".into(),
+                    text: "second turn please".into(),
+                    reply_target: json!({ "chat": "conv-real", "token": "tok-3" }),
+                },
+            )
+            .await
+            .expect("admit msg 2")
+        else {
+            panic!("expected accepted msg 2");
+        };
+
+        let items2 = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                watch.borrow_and_update();
+                let OutboxPullResult::Ready { items, feedback } = config
+                    .channel_outbox_pull(
+                        deployment,
+                        TEST_PROVIDER.into(),
+                        channel_id,
+                        generation,
+                        20,
+                    )
+                    .await
+                    .expect("pull outbox turn 2")
+                else {
+                    panic!("expected ready pull");
+                };
+                if items.len() == 1
+                    && feedback
+                        .iter()
+                        .any(|f| f.sequence == seq2 && f.stage == FeedbackStage::Completed)
+                {
+                    break items;
+                }
+                tokio::select! {
+                    _ = watch.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for real Owner channel bridge turn 2");
+
+        assert_eq!(items2[0].text, "reply two from real owner");
+        assert_eq!(
+            items2[0].reply_target,
+            json!({ "chat": "conv-real", "token": "tok-3" })
+        );
+
+        // Clean non-interrupt retirement exercises Owner::prepare_retirement (producer_gate)
+        // once the bridge settles into Idle after Turn 2 completes.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !host.retire(false, true, false).await.expect("retire host") {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for clean Host retirement");
+        config.shutdown().await.expect("close config");
+        let panics = mock.shutdown_taking_panics().await;
+        assert!(panics.is_empty(), "mock ai panicked: {panics:?}");
     }
 }

@@ -19,7 +19,7 @@
 
 import { SettingsAnchor } from './SettingsAnchor';
 import { inputAction, List, platform, Text, View } from 'nsh';
-import { tr } from './locale';
+import { currentLocale, tr } from './locale';
 import type {
   DesktopCapability,
   ManagedInstance,
@@ -31,6 +31,11 @@ import { desktopLeaseHost } from './desktopLeaseHost';
 import { C, captionTextStyle, fontWeights, ink, PILL, radius } from './ui';
 import { sameValue } from '../../../../plugins/shared/value';
 import { entryLabel, groupEnabledState } from './pluginGrouping';
+import {
+  formatVersionLabel,
+  groupInstalledVersion,
+  isRemovablePluginGroup,
+} from './pluginLifecycle';
 import { pluginDescription, pluginTitle, settingCaption } from './pluginSettingsState.ts';
 import type {
   MemberFields,
@@ -42,11 +47,12 @@ import type {
 import { CommunityPlugins } from './CommunityPlugins';
 import { PluginIcon } from './PluginIcon';
 import { ChoiceIndicator } from './ChoiceIndicator';
-import { SettingsSkeleton } from './Loading';
+import { LoadingIndicator, SettingsSkeleton } from './Loading';
 import { RootUiSettings } from './RootUiSettings';
 import {
   SettingsBody,
   SettingsButton,
+  SettingsConfirm,
   SettingsDiscard,
   SettingsFormFooter,
   SettingsInput,
@@ -169,6 +175,23 @@ export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: Q
           onKeep={owner.discarding.keep}
         />
       </If>
+      <If when={owner.confirmingRemove()}>
+        <SettingsConfirm
+          title={tr('Remove {name}?', {
+            name: pluginTitle(owner.confirmingRemove()!.primary),
+          })}
+          body={tr(
+            'This removes the plugin and all of its instances from this Host. Your other settings stay intact.',
+          )}
+          confirm={owner.removingGroup() ? tr('Removing…') : tr('Remove')}
+          cancel={tr('Cancel')}
+          destructive
+          disabled={owner.disabled() || owner.removingGroup() !== null}
+          error={owner.removeError() || undefined}
+          onConfirm={() => void owner.confirmRemove()}
+          onCancel={owner.cancelRemove}
+        />
+      </If>
     </>
   );
 }
@@ -235,6 +258,7 @@ function PluginGroup(props: {
           {(row) => {
             const primary = () => row().primary;
             const state = () => groupEnabledState(row().members);
+            const updateInfo = () => owner.updateAvailableForGroup(row());
             return (
               <SettingsRow
                 label={pluginTitle(primary())}
@@ -254,7 +278,9 @@ function PluginGroup(props: {
                     ? tr('Parent disabled')
                     : state().partial
                       ? tr('Partially enabled')
-                      : undefined
+                      : updateInfo()
+                        ? (updateInfo()!.transition ?? tr('Update available'))
+                        : undefined
                 }
                 accessibilityLabel={tr('Open plugin {name}', { name: pluginTitle(primary()) })}
                 opens
@@ -281,6 +307,23 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
   const state = () => groupEnabledState(members());
   const locked = () => owner.disabled() || (!state().allEnabled && state().allParentDisabled);
   const allStructural = () => members().every((member) => member.structural);
+  const installedVersion = () => groupInstalledVersion(group());
+  const communityRepo = () => owner.communityRepoForGroup(group());
+  const communitySlug = () => owner.communitySlugForGroup(group());
+  const updateInfo = () => owner.updateAvailableForGroup(group());
+  const feedback = () => {
+    const current = owner.updateFeedback();
+    return current?.groupId === group().id ? current : null;
+  };
+  const checking = () => owner.checkingUpdate() === group().id;
+  const updating = () => {
+    const slug = communitySlug();
+    const active = owner.updatingCommunity();
+    return !!slug && !!active && active.toLowerCase() === slug.toLowerCase();
+  };
+  const canInstallUpdate = () =>
+    Boolean(updateInfo() || (feedback()?.kind === 'verify' && communityRepo()?.installable));
+  const removable = () => isRemovablePluginGroup(group());
   const locationText = () =>
     members().length > 1
       ? `${group().baseName} (${members().map(entryLabel).join(' · ')})`
@@ -340,8 +383,77 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
           onPress={inputAction(owner.toggle, { request, enabled: !state().allEnabled })}
         />
         <SettingsRow label={tr('Location')} description={locationText()} />
+        <If when={installedVersion()}>
+          <SettingsRow
+            label={tr('Version')}
+            description={formatVersionLabel(installedVersion())!}
+          />
+        </If>
         <SettingsRow label={tr('Package')} description={packageText()} />
       </SettingsSection>
+      <If when={communitySlug()}>
+        <SettingsSection>
+          <SettingsRow
+            label={updateInfo() ? tr('Update available') : tr('Updates')}
+            description={
+              updating() || checking()
+                ? communitySlug()!
+                : feedback()?.kind === 'error'
+                  ? feedback()!.text
+                  : updateInfo()
+                    ? (updateInfo()!.transition ?? communitySlug()!)
+                    : feedback()
+                      ? feedback()!.text
+                      : communitySlug()!
+            }
+            tone={feedback()?.kind === 'error' ? 'danger' : undefined}
+            trailing={
+              <If
+                when={updating()}
+                else={
+                  <If
+                    when={checking()}
+                    else={
+                      <If
+                        when={canInstallUpdate()}
+                        else={
+                          <SettingsButton
+                            label={tr('Check for updates')}
+                            disabled={owner.disabled()}
+                            onPress={() => void owner.checkGroupUpdate(group(), currentLocale())}
+                          />
+                        }
+                      >
+                        <SettingsButton
+                          label={tr('Update')}
+                          tone="primary"
+                          disabled={owner.disabled()}
+                          onPress={() => {
+                            const slug = communitySlug();
+                            if (slug) void owner.updateCommunity(slug, group());
+                          }}
+                        />
+                      </If>
+                    }
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <LoadingIndicator size={14} label={tr('Checking…')} />
+                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                        {tr('Checking…')}
+                      </Text>
+                    </View>
+                  </If>
+                }
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <LoadingIndicator size={14} label={tr('Updating…')} />
+                  <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Updating…')}</Text>
+                </View>
+              </If>
+            }
+          />
+        </SettingsSection>
+      </If>
       <If when={capabilities().length > 0}>
         <SettingsSection title={tr('Desktop capabilities')}>
           <Each<{ instance: ManagedInstance; cap: DesktopCapability; key: string }>
@@ -468,6 +580,25 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
       </Each>
       <If when={!allStructural() && visibleSections().length === 0 && !owner.loading()}>
         <SettingsProblem retry={inputAction(owner.reload, request)} />
+      </If>
+      <If when={removable()}>
+        <SettingsSection>
+          <SettingsRow
+            label={tr('Remove plugin')}
+            trailing={
+              <SettingsButton
+                label={tr('Remove')}
+                tone="danger"
+                disabled={
+                  owner.disabled() ||
+                  owner.removingGroup() !== null ||
+                  owner.checkingUpdate() !== null
+                }
+                onPress={() => owner.requestRemove(group())}
+              />
+            }
+          />
+        </SettingsSection>
       </If>
     </SettingsBody>
   );

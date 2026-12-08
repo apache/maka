@@ -21,9 +21,9 @@ use crate::support;
 use maka_config::ConfigurationStore;
 use maka_config::channels::{
     Admission, BumpGeneration, CredentialAction, CredentialReadResult, FeedbackStage, FenceResult,
-    InboxFinalStatus, Incoming, MAX_OUTBOX_ATTEMPTS, MAX_RETAINED_TERMINAL_INBOX, OutboxAckOutcome,
-    OutboxAckResult, OutboxPullResult, PAYLOAD_LIMIT_BYTES, Pair, PairingDecision, Remove, Save,
-    Updated,
+    InboxFinalStatus, Incoming, MAX_OUTBOX_ATTEMPTS, MAX_RETAINED_REJECTED_INBOX,
+    MAX_RETAINED_TERMINAL_INBOX, MAX_UNACKED_TERMINAL_FEEDBACK, OutboxAckOutcome, OutboxAckResult,
+    OutboxPullResult, PAYLOAD_LIMIT_BYTES, Pair, PairingDecision, Remove, Save, Updated,
 };
 use maka_event_log::root::RootOwner;
 use maka_plugin_core::composition::InstanceId;
@@ -905,5 +905,481 @@ async fn terminal_feedback_chunking_retention_watch_and_query_plan() {
     assert!(
         plan_text.contains("channel_inbox_active") && !plan_text.contains("TEMP B-TREE"),
         "expected channel_inbox_active without temp B-tree, got: {plan_text}"
+    );
+}
+
+#[tokio::test]
+async fn reset_pairings_closes_pending_outbox_and_prevents_resurrection() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let (dep, ch, inst) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        InstanceId(vec![Uuid::new_v4()]),
+    );
+    let Updated::Applied {
+        revision: rev1,
+        generation,
+    } = store
+        .save_channel(
+            dep,
+            save_req(ch, inst.clone(), 0, CredentialAction::Keep),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected save");
+    };
+    let Updated::Applied { revision: rev2, .. } = store
+        .pair_channel(dep, pair_req(ch, rev1, PairingDecision::Approved))
+        .await
+        .unwrap()
+    else {
+        panic!("expected pair");
+    };
+    let Admission::Accepted { sequence, .. } = store
+        .channel_admit(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            generation,
+            msg("m-reset-1", "hi"),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted");
+    };
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, sequence, 1, "secret reply".into())
+            .await
+            .unwrap()
+    );
+
+    // Save with reset_pairings: true and unchanged installation_id / channel_kind / config.
+    let mut reset = save_req(ch, inst, rev2, CredentialAction::Keep);
+    reset.reset_pairings = true;
+    let Updated::Applied {
+        revision: rev3,
+        generation: gen_after_reset,
+    } = store.save_channel(dep, reset, None).await.unwrap()
+    else {
+        panic!("expected reset_pairings save");
+    };
+    assert_eq!(gen_after_reset, generation);
+
+    // Re-approving the same sender must never resurrect the pre-reset pending outbox row.
+    assert!(matches!(
+        store
+            .pair_channel(dep, pair_req(ch, rev3, PairingDecision::Approved))
+            .await
+            .unwrap(),
+        Updated::Applied { .. }
+    ));
+    let OutboxPullResult::Ready { items, feedback } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready");
+    };
+    assert!(
+        items.is_empty(),
+        "stale pre-reset outbox resurrected after re-approval: {items:?}"
+    );
+    assert!(feedback.is_empty());
+    store.close().await.unwrap();
+
+    // Plaintext on the closed outbox row must also be cleared in SQLite.
+    let conn =
+        rusqlite::Connection::open(dir.path().join("root/configuration-rust.sqlite")).unwrap();
+    let (status, text): (String, String) = conn
+        .query_row(
+            "SELECT status, text FROM channel_outbox WHERE account_id = ?",
+            [ch.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "failed_terminal");
+    assert!(text.is_empty());
+}
+
+#[tokio::test]
+async fn delivered_outbox_ack_propagates_next_reply_target_to_pending_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let (dep, ch, inst) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        InstanceId(vec![Uuid::new_v4()]),
+    );
+    let Updated::Applied {
+        revision: rev1,
+        generation,
+    } = store
+        .save_channel(dep, save_req(ch, inst, 0, CredentialAction::Keep), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected save");
+    };
+    let Updated::Applied { revision: rev2, .. } = store
+        .pair_channel(dep, pair_req(ch, rev1, PairingDecision::Approved))
+        .await
+        .unwrap()
+    else {
+        panic!("expected pair 1");
+    };
+    assert!(matches!(
+        store
+            .pair_channel(
+                dep,
+                Pair {
+                    id: ch,
+                    expected_revision: rev2,
+                    conversation_id: "conv-other".into(),
+                    sender_id: "sender-other".into(),
+                    decision: PairingDecision::Approved,
+                },
+            )
+            .await
+            .unwrap(),
+        Updated::Applied { .. }
+    ));
+
+    let Admission::Accepted { sequence: seq1, .. } = store
+        .channel_admit(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            generation,
+            Incoming {
+                conversation_id: "conv-1".into(),
+                sender_id: "sender-1".into(),
+                external_message_id: "rot-1".into(),
+                text: "part1".into(),
+                reply_target: json!({ "contextToken": "tok-v1" }),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted seq1");
+    };
+    let Admission::Accepted { sequence: seq2, .. } = store
+        .channel_admit(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            generation,
+            Incoming {
+                conversation_id: "conv-other".into(),
+                sender_id: "sender-other".into(),
+                external_message_id: "rot-other".into(),
+                text: "other".into(),
+                reply_target: json!({ "contextToken": "tok-other" }),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted seq2");
+    };
+
+    // Enqueue two pending replies for (conv-1, sender-1) and one for an unrelated conversation.
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, seq1, 1, "chunk 1".into())
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, seq1, 2, "chunk 2".into())
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, seq2, 3, "other reply".into())
+            .await
+            .unwrap()
+    );
+
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready");
+    };
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].reply_target, json!({ "contextToken": "tok-v1" }));
+    assert_eq!(items[1].reply_target, json!({ "contextToken": "tok-v1" }));
+
+    let rotated = json!({ "contextToken": "tok-v2" });
+    assert!(matches!(
+        store
+            .channel_outbox_ack(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                generation,
+                items[0].id,
+                OutboxAckOutcome::Delivered,
+                None,
+                Some(rotated.clone()),
+            )
+            .await
+            .unwrap(),
+        OutboxAckResult::Updated { status, .. } if status == "delivered"
+    ));
+
+    let OutboxPullResult::Ready {
+        items: remaining, ..
+    } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready");
+    };
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining[0].id, items[1].id);
+    assert_eq!(remaining[0].reply_target, rotated);
+    assert_eq!(remaining[1].id, items[2].id);
+    assert_eq!(
+        remaining[1].reply_target,
+        json!({ "contextToken": "tok-other" })
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_spam_preserves_legitimate_dedup_and_unacked_feedback_window_advances() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let (dep, ch, inst) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        InstanceId(vec![Uuid::new_v4()]),
+    );
+    let Updated::Applied {
+        revision: rev1,
+        generation,
+    } = store
+        .save_channel(dep, save_req(ch, inst, 0, CredentialAction::Keep), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected save");
+    };
+    assert!(matches!(
+        store
+            .pair_channel(dep, pair_req(ch, rev1, PairingDecision::Approved))
+            .await
+            .unwrap(),
+        Updated::Applied { .. }
+    ));
+
+    // Scenario 1: Legitimate completed message (no outbox rows, unacked feedback) must survive
+    // a flood of >512 unpaired/rejected messages without losing dedup or unacked feedback.
+    let Admission::Accepted {
+        sequence: legit_seq,
+        ..
+    } = store
+        .channel_admit(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            generation,
+            msg("legit-keep-1", "important"),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted legit");
+    };
+    assert!(
+        store
+            .channel_inbox_advance(
+                dep,
+                ch,
+                generation,
+                legit_seq,
+                1,
+                Some(InboxFinalStatus::Completed),
+            )
+            .await
+            .unwrap()
+    );
+
+    for i in 0..(MAX_RETAINED_REJECTED_INBOX + 64) {
+        let res = store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "noisy-group".into(),
+                    sender_id: format!("stranger-{i}"),
+                    external_message_id: format!("reject-flood-{i}"),
+                    text: "unpaired".into(),
+                    reply_target: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res, Admission::PairingRequired);
+    }
+
+    // Legitimate dedup record is still intact.
+    assert_eq!(
+        store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                generation,
+                msg("legit-keep-1", "important"),
+            )
+            .await
+            .unwrap(),
+        Admission::Duplicate
+    );
+    // Its unacked Completed feedback was not evicted by rejected rows.
+    let OutboxPullResult::Ready { feedback, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready");
+    };
+    assert_eq!(feedback.len(), 1);
+    assert_eq!(feedback[0].sequence, legit_seq);
+    assert_eq!(feedback[0].stage, FeedbackStage::Completed);
+
+    // Scenario 2: A plugin that never calls channel_feedback_ack completes >32 messages;
+    // older terminal feedback auto-expires so newer feedback (completed and active) is never clogged.
+    let mut last_completed_seq = legit_seq;
+    for i in 0..(MAX_UNACKED_TERMINAL_FEEDBACK + 15) {
+        let Admission::Accepted { sequence, .. } = store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                generation,
+                msg(&format!("no-ack-{i}"), "hi"),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected accepted no-ack-{i}");
+        };
+        assert!(
+            store
+                .channel_inbox_advance(
+                    dep,
+                    ch,
+                    generation,
+                    sequence,
+                    1,
+                    Some(InboxFinalStatus::Completed),
+                )
+                .await
+                .unwrap()
+        );
+        last_completed_seq = sequence;
+    }
+
+    // Also admit one brand-new active message while 32 terminal feedback rows are unacked.
+    let Admission::Accepted {
+        sequence: active_seq,
+        ..
+    } = store
+        .channel_admit(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            generation,
+            msg("active-after-32", "still visible"),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted active");
+    };
+
+    let OutboxPullResult::Ready { feedback, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready");
+    };
+    assert_eq!(feedback.len(), 32);
+    assert_eq!(feedback.last().unwrap().sequence, active_seq);
+    assert_eq!(feedback.last().unwrap().stage, FeedbackStage::Accepted);
+    assert!(
+        feedback.iter().any(|f| f.sequence == last_completed_seq),
+        "latest completed feedback must not be clogged behind stale unacked rows"
+    );
+    assert!(
+        !feedback.iter().any(|f| f.sequence == legit_seq),
+        "oldest unacked terminal feedback should have been expired to free the window"
+    );
+    store.close().await.unwrap();
+
+    // Verify rejected rows stayed bounded, expired feedback cleared reply_target, and reverse
+    // feedback pull uses channel_inbox_feedback_unacked without a temp B-tree.
+    let conn =
+        rusqlite::Connection::open(dir.path().join("root/configuration-rust.sqlite")).unwrap();
+    let rejected_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM channel_inbox WHERE account_id = ? AND status = 'rejected'",
+            [ch.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        rejected_count <= MAX_RETAINED_REJECTED_INBOX,
+        "rejected inbox grew unbounded: {rejected_count}"
+    );
+    let (expired_acked, expired_target): (i64, String) = conn
+        .query_row(
+            "SELECT feedback_acked, reply_target FROM channel_inbox WHERE sequence = ?",
+            [legit_seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(expired_acked, 1);
+    assert_eq!(expired_target, "{}");
+
+    let fb_plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT sequence, conversation_id, sender_id, reply_target, feedback_stage, updated_at
+             FROM channel_inbox
+             WHERE account_id = ? AND feedback_acked = 0
+             ORDER BY sequence DESC LIMIT 32",
+        )
+        .unwrap()
+        .query_map([ch.to_string()], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    let fb_plan_text = fb_plan.join(" | ");
+    assert!(
+        fb_plan_text.contains("channel_inbox_feedback_unacked")
+            && !fb_plan_text.contains("TEMP B-TREE"),
+        "expected channel_inbox_feedback_unacked without temp B-tree, got: {fb_plan_text}"
     );
 }
