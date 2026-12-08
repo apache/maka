@@ -27,7 +27,7 @@ use maka_agent_facts::{
 };
 use maka_model::{
     ModelPreparationResources,
-    prompt::{Message, Prompt},
+    prompt::{AssistantPart, ContentPart, Message, Prompt, ToolOutput},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -90,20 +90,112 @@ fn decode_sha256_digest(digest: &str) -> io::Result<[u8; 32]> {
     bytes.try_into().map_err(|_| invalid())
 }
 
+pub(crate) enum MediaSnapshot {
+    Empty,
+    Captured(PromptPrefixMedia),
+    Unavailable,
+}
+
 pub(crate) struct MediaCapture {
     io: PreparationIo,
+    resources: ModelPreparationResources,
     preparation: Arc<RequestPreparation>,
     arena: Mutex<Option<CaptureArena>>,
     index: Mutex<MediaIndex>,
 }
 impl MediaCapture {
-    pub(crate) fn new(io: PreparationIo, preparation: Arc<RequestPreparation>) -> Arc<Self> {
+    pub(crate) fn new(
+        io: PreparationIo,
+        resources: ModelPreparationResources,
+        preparation: Arc<RequestPreparation>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             io,
+            resources,
             preparation,
             arena: Mutex::new(None),
             index: Mutex::new(MediaIndex::default()),
         })
+    }
+    pub(crate) async fn from_prefix(
+        io: PreparationIo,
+        resources: ModelPreparationResources,
+        preparation: Arc<RequestPreparation>,
+        prefix: &PromptPrefixMedia,
+    ) -> io::Result<Arc<Self>> {
+        let desired = prefix.bytes.len().saturating_add(64 * 1024);
+        let resident = CaptureArena::reserve_prefix_with_min(&preparation, &resources, desired)?;
+        let arena = CaptureArena::new(io.clone(), resident).await?;
+        let init = async {
+            arena.append_prefix_bytes(prefix.bytes.clone()).await?;
+            let mut index = MediaIndex::default();
+            index.entries.reserve_exact(prefix.entries.len());
+            index.by_key.reserve(prefix.entries.len());
+            index.leases.reserve_exact(prefix.entries.len());
+            for entry in &prefix.entries {
+                let entry_bytes = media_index_entry_bytes(entry.reference.digest.capacity());
+                let lease = preparation.plan_directory(entry_bytes)?;
+                let slot = index.entries.len();
+                index
+                    .by_key
+                    .insert((entry.digest, entry.reference.bytes), slot);
+                index.entries.push(entry.clone());
+                index.charged_bytes = index.charged_bytes.saturating_add(entry_bytes);
+                index.leases.push(lease);
+            }
+            Ok::<MediaIndex, io::Error>(index)
+        }
+        .await;
+        let index = match init {
+            Ok(index) => index,
+            Err(error) => {
+                let _ = arena.close().await;
+                return Err(error);
+            }
+        };
+        Ok(Arc::new(Self {
+            io,
+            resources,
+            preparation,
+            arena: Mutex::new(Some(arena)),
+            index: Mutex::new(index),
+        }))
+    }
+    pub(crate) async fn snapshot_len(&self) -> Option<usize> {
+        let arena = self.current_arena();
+        let entries_bytes = {
+            let guard = self
+                .index
+                .lock()
+                .expect("media capture index lock poisoned");
+            if guard.entries.is_empty() {
+                return Some(0);
+            }
+            guard
+                .entries
+                .len()
+                .checked_mul(std::mem::size_of::<ExternalMediaEntry>())?
+                .checked_add(guard.entries.iter().try_fold(0usize, |acc, entry| {
+                    acc.checked_add(entry.reference.digest.len())
+                })?)?
+        };
+        arena?.snapshot_len().await?.checked_add(entries_bytes)
+    }
+    pub(crate) async fn snapshot(&self) -> io::Result<MediaSnapshot> {
+        let entries = self.entries();
+        if entries.is_empty() {
+            return Ok(MediaSnapshot::Empty);
+        }
+        let Some(arena) = self.current_arena() else {
+            return Ok(MediaSnapshot::Unavailable);
+        };
+        let Some(bytes) = arena.snapshot().await? else {
+            return Ok(MediaSnapshot::Unavailable);
+        };
+        Ok(MediaSnapshot::Captured(PromptPrefixMedia {
+            bytes,
+            entries,
+        }))
     }
     pub(crate) fn charged_bytes(&self) -> usize {
         self.index
@@ -128,7 +220,8 @@ impl MediaCapture {
         if let Some(existing) = self.current_arena() {
             return Ok(existing);
         }
-        let created = CaptureArena::new(self.io.clone(), None).await?;
+        let resident = CaptureArena::reserve_prefix(&self.preparation, &self.resources)?;
+        let created = CaptureArena::new(self.io.clone(), resident).await?;
         let existing = {
             let mut guard = self
                 .arena
@@ -515,8 +608,27 @@ pub(crate) struct CapturedPrompt {
 
 /// Self-contained pre-system canonical prompt arena snapshot that can seed a
 /// successor step in O(1) without re-indexing prior messages.
+#[derive(Clone)]
+pub(crate) struct PromptPrefixMedia {
+    pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) entries: Vec<ExternalMediaEntry>,
+}
+
+impl PromptPrefixMedia {
+    fn heap_bytes(&self) -> usize {
+        self.bytes.capacity()
+            + self.entries.capacity() * std::mem::size_of::<ExternalMediaEntry>()
+            + self
+                .entries
+                .iter()
+                .map(|entry| entry.reference.digest.capacity())
+                .sum::<usize>()
+    }
+}
+
 pub struct PromptPrefixState {
     pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) media: Option<PromptPrefixMedia>,
     count: usize,
     tail: u64,
     last_non_system_stable: Option<bool>,
@@ -527,7 +639,33 @@ pub struct PromptPrefixState {
 
 impl PromptPrefixState {
     pub fn heap_bytes(&self) -> usize {
-        self.bytes.capacity() + std::mem::size_of::<Self>()
+        self.bytes.capacity()
+            + self.media.as_ref().map_or(0, PromptPrefixMedia::heap_bytes)
+            + std::mem::size_of::<Self>()
+    }
+}
+
+fn message_has_media(message: &Message) -> bool {
+    let has_file = |parts: &[ContentPart]| {
+        parts
+            .iter()
+            .any(|part| matches!(part, ContentPart::File { .. }))
+    };
+    match message {
+        Message::System { .. } => false,
+        Message::User { content, .. } => has_file(content),
+        Message::Assistant { content, .. } => content.iter().any(|part| {
+            matches!(
+                part,
+                AssistantPart::ToolResult {
+                    output: ToolOutput::Content(parts),
+                    ..
+                } if has_file(parts)
+            )
+        }),
+        Message::Tool { content, .. } => content
+            .iter()
+            .any(|result| matches!(&result.output, ToolOutput::Content(parts) if has_file(parts))),
     }
 }
 
@@ -542,38 +680,9 @@ pub(crate) struct Builder {
     breakdown: PreparedContextBreakdown,
 }
 impl Builder {
-    pub fn new(
-        arena: CaptureArena,
-        resources: ModelPreparationResources,
-        preparation: Arc<RequestPreparation>,
-        cancellation: CancellationToken,
-    ) -> io::Result<Self> {
-        Self::new_with_media(
-            arena,
-            MediaBacking::None,
-            resources,
-            preparation,
-            cancellation,
-        )
-    }
     pub fn new_external_media(
         arena: CaptureArena,
         media: Arc<MediaCapture>,
-        resources: ModelPreparationResources,
-        preparation: Arc<RequestPreparation>,
-        cancellation: CancellationToken,
-    ) -> io::Result<Self> {
-        Self::new_with_media(
-            arena,
-            MediaBacking::Capture(media),
-            resources,
-            preparation,
-            cancellation,
-        )
-    }
-    fn new_with_media(
-        arena: CaptureArena,
-        media: MediaBacking,
         resources: ModelPreparationResources,
         preparation: Arc<RequestPreparation>,
         cancellation: CancellationToken,
@@ -583,7 +692,7 @@ impl Builder {
         Ok(Self {
             store: Store {
                 arena,
-                media,
+                media: MediaBacking::Capture(media),
                 resources,
                 owner,
                 inspection: true,
@@ -607,24 +716,40 @@ impl Builder {
         self.breakdown.counts.media != 0
     }
     pub async fn prefix_snapshot_bytes(&self) -> Option<usize> {
-        if self.has_media() || !matches!(self.store.media, MediaBacking::None) || self.count == 0 {
+        if self.count == 0 {
             return None;
         }
+        let media_bytes = match &self.store.media {
+            MediaBacking::None => 0,
+            MediaBacking::Capture(capture) => capture.snapshot_len().await?,
+            MediaBacking::Restored(_) => return None,
+        };
         self.store
             .arena
             .snapshot_len()
             .await?
+            .checked_add(media_bytes)?
             .checked_add(std::mem::size_of::<PromptPrefixState>())
     }
     pub async fn snapshot_prefix(&self) -> io::Result<Option<PromptPrefixState>> {
-        if self.has_media() || !matches!(self.store.media, MediaBacking::None) || self.count == 0 {
+        if self.count == 0 {
             return Ok(None);
         }
+        let media = match &self.store.media {
+            MediaBacking::None => None,
+            MediaBacking::Capture(capture) => match capture.snapshot().await? {
+                MediaSnapshot::Empty => None,
+                MediaSnapshot::Captured(media) => Some(media),
+                MediaSnapshot::Unavailable => return Ok(None),
+            },
+            MediaBacking::Restored(_) => return Ok(None),
+        };
         let Some(bytes) = self.store.arena.snapshot().await? else {
             return Ok(None);
         };
         Ok(Some(PromptPrefixState {
             bytes,
+            media,
             count: self.count,
             tail: self.tail,
             last_non_system_stable: self.last_non_system_stable,
@@ -635,13 +760,15 @@ impl Builder {
     }
     pub async fn from_prefix(
         arena: CaptureArena,
+        media: Arc<MediaCapture>,
         resources: ModelPreparationResources,
         preparation: Arc<RequestPreparation>,
         cancellation: CancellationToken,
         state: &PromptPrefixState,
     ) -> io::Result<Self> {
         arena.append_prefix_bytes(state.bytes.clone()).await?;
-        let mut builder = Self::new(arena, resources, preparation, cancellation)?;
+        let mut builder =
+            Self::new_external_media(arena, media, resources, preparation, cancellation)?;
         builder.count = state.count;
         builder.tail = state.tail;
         builder.last_non_system_stable = state.last_non_system_stable;
@@ -654,6 +781,12 @@ impl Builder {
         std::mem::size_of::<Self>() + std::mem::size_of::<Directory>() + 4096
     }
     pub async fn append(&mut self, message: Message, is_pinned_memory: bool) -> io::Result<()> {
+        if matches!(self.store.media, MediaBacking::Capture(_)) && message_has_media(&message) {
+            let recipe = generated::message(&message);
+            return self
+                .append_recipe_inner(&recipe, None, is_pinned_memory)
+                .await;
+        }
         self.check()?;
         let budget = self.acquire_budget().await?;
         let buffer = budget.allocate(4096).await?;
@@ -681,6 +814,15 @@ impl Builder {
         self.capture(range, None, is_pinned_memory).await
     }
     pub async fn append_recipe(&mut self, message: &MessageRecipe) -> io::Result<()> {
+        self.append_recipe_inner(message, Some(message), message.is_pinned_memory())
+            .await
+    }
+    async fn append_recipe_inner(
+        &mut self,
+        message: &MessageRecipe,
+        original: Option<&MessageRecipe>,
+        is_pinned_memory: bool,
+    ) -> io::Result<()> {
         self.check()?;
         let budget = self.acquire_budget().await?;
         let mut emit = super::serialize_source::ArenaEmit::new(
@@ -715,8 +857,7 @@ impl Builder {
         let end = emit.position();
         emit.finish().await?;
         drop(budget);
-        self.capture(start..end, Some(message), message.is_pinned_memory())
-            .await
+        self.capture(start..end, original, is_pinned_memory).await
     }
     async fn acquire_budget(&self) -> io::Result<Arc<dyn SourceBudget>> {
         tokio::select! {
@@ -875,10 +1016,15 @@ impl Builder {
         store.inspection = false;
         let bytes = store.bytes(0..byte_len);
         let arena_bytes = store.arena.resident_capacity().await?;
+        let media_arena_bytes = match &media_arena {
+            Some(arena) => arena.resident_capacity().await?,
+            None => 0,
+        };
         let prompt = make_prompt(store, &layout);
         let resident_bytes = Self::resident_bytes()
             .checked_add(media_dir_bytes)
             .and_then(|bytes| bytes.checked_add(arena_bytes))
+            .and_then(|bytes| bytes.checked_add(media_arena_bytes))
             .ok_or_else(overflow)?;
         Ok((
             CapturedPrompt {

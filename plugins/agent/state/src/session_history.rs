@@ -193,6 +193,65 @@ pub struct LiveRunObservation {
     pub pending_interactions: u64,
 }
 
+#[derive(Clone, Debug)]
+pub enum ProjectBase {
+    None,
+    Compacted {
+        sequence: u64,
+        id: FactId,
+        run: RunId,
+        baseline: ContentRef,
+    },
+    Request {
+        sequence: u64,
+        run: RunId,
+        request: Box<RequestSpec>,
+    },
+    Snapshot {
+        sequence: u64,
+        run: RunId,
+    },
+    UnsupportedNonLocal {
+        sequence: u64,
+        run: RunId,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectBasePlan {
+    pub base: ProjectBase,
+    pub order: std::collections::BTreeMap<u64, (RunId, u64)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunReplayStep {
+    pub protocol: String,
+    pub protocol_version: u32,
+    pub purpose: maka_agent_facts::context::ModelPurpose,
+    pub model_id: String,
+    pub steering: Vec<ContentRef>,
+    pub frozen_bytes: Option<Vec<u8>>,
+    pub provenance_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunReplayBatch {
+    pub entries: Vec<RunReplayEntry>,
+    pub consumed: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunReplayEntry {
+    pub run: RunId,
+    pub after_revision: u64,
+    pub view: crate::fold::RunView,
+    pub facts: Vec<RecordedFact>,
+    pub input_bytes: Option<Vec<u8>>,
+    pub tool_calls: std::collections::BTreeMap<ToolKey, maka_agent_facts::model::ModelToolCall>,
+    pub steps: std::collections::BTreeMap<StepId, RunReplayStep>,
+    pub inline_contents: std::collections::BTreeMap<ContentRef, std::sync::Arc<[u8]>>,
+}
+
 pub struct StepPrepareSnapshot {
     pub steering: crate::queue::Queue,
     pub notifications: Vec<crate::cells::PendingNotification>,
@@ -591,6 +650,58 @@ impl SessionHistory {
             .query(Previous(self.clone(), cut.clone(), before_sequence, limit))
             .await
     }
+    pub async fn verify_single_run_tail(
+        &self,
+        cut: &HistoryCut,
+        after_cut_sequence: u64,
+        run: RunId,
+        boundary: &HistoryCut,
+    ) -> Result<bool, StoreError> {
+        self.data
+            .query(VerifySingleRunTail(
+                self.namespace.clone(),
+                cut.clone(),
+                after_cut_sequence,
+                run,
+                boundary.clone(),
+            ))
+            .await
+    }
+    pub async fn project_base_plan(&self, cut: &HistoryCut) -> Result<ProjectBasePlan, StoreError> {
+        self.data
+            .query(ReadProjectBasePlan(self.namespace.clone(), cut.clone()))
+            .await
+    }
+    pub async fn run_order_after(
+        &self,
+        cut: &HistoryCut,
+        after_sequence: u64,
+    ) -> Result<std::collections::BTreeMap<u64, (RunId, u64)>, StoreError> {
+        self.data
+            .query(ReadRunOrderAfter(
+                self.namespace.clone(),
+                cut.clone(),
+                after_sequence,
+            ))
+            .await
+    }
+    pub async fn runs_replay_batch(
+        &self,
+        cut: &HistoryCut,
+        covered: Option<u64>,
+        runs: Vec<(u64, RunId, u64)>,
+        byte_budget: usize,
+    ) -> Result<RunReplayBatch, StoreError> {
+        self.data
+            .query(LoadRunsReplayBatch(
+                self.namespace.clone(),
+                cut.clone(),
+                covered,
+                runs,
+                byte_budget,
+            ))
+            .await
+    }
     pub async fn run_revision_through(
         &self,
         cut: &HistoryCut,
@@ -793,6 +904,40 @@ impl Query for Previous {
     type Output = HistoryPage;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::previous(c, &self.0.namespace, &self.1, self.2, self.3)
+    }
+}
+struct VerifySingleRunTail(HistoryNamespace, HistoryCut, u64, RunId, HistoryCut);
+impl Query for VerifySingleRunTail {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::verify_single_run_tail(c, &self.0, &self.1, self.2, self.3, &self.4)
+    }
+}
+struct ReadProjectBasePlan(HistoryNamespace, HistoryCut);
+impl Query for ReadProjectBasePlan {
+    type Output = ProjectBasePlan;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::project_base_plan(c, &self.0, &self.1)
+    }
+}
+struct ReadRunOrderAfter(HistoryNamespace, HistoryCut, u64);
+impl Query for ReadRunOrderAfter {
+    type Output = std::collections::BTreeMap<u64, (RunId, u64)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::run_order_after(c, &self.0, &self.1, self.2)
+    }
+}
+struct LoadRunsReplayBatch(
+    HistoryNamespace,
+    HistoryCut,
+    Option<u64>,
+    Vec<(u64, RunId, u64)>,
+    usize,
+);
+impl Query for LoadRunsReplayBatch {
+    type Output = RunReplayBatch;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::runs_replay_batch(c, &self.0, &self.1, self.2, &self.3, self.4)
     }
 }
 struct Sources(SessionHistory, HistoryCut, u64, Option<u64>, u32);

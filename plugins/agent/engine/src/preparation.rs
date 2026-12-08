@@ -78,12 +78,13 @@ pub use crate::history::preparation_io::PreparationIo;
 pub struct PromptBuilder {
     builder: crate::history::canonical_prompt::Builder,
     arena: crate::history::capture_arena::CaptureArena,
+    media_capture: Arc<crate::history::canonical_prompt::MediaCapture>,
     resources: maka_model::ModelPreparationResources,
     preparation: Arc<crate::history::preparation::RequestPreparation>,
 }
 impl PromptBuilder {
     fn initial_staging_bytes() -> usize {
-        crate::history::capture_arena::CaptureArena::metadata_bytes()
+        2 * crate::history::capture_arena::CaptureArena::metadata_bytes()
             + crate::history::preparation::RequestPreparation::metadata_bytes()
             + crate::history::canonical_prompt::Builder::resident_bytes()
             + PreparedPrompt::overlay_plan_bytes(true, true, 2)
@@ -126,18 +127,30 @@ impl PromptBuilder {
         staged: maka_model::StagedPreparation,
     ) -> Result<Self, RunError> {
         let preparation = crate::history::preparation::RequestPreparation::new(staged);
-        use crate::history::capture_arena::CaptureArena;
+        use crate::history::{canonical_prompt::MediaCapture, capture_arena::CaptureArena};
         let resident = CaptureArena::reserve_prefix(&preparation, &resources)?;
-        let arena = CaptureArena::new(io, resident).await?;
-        let builder = crate::history::canonical_prompt::Builder::new(
+        let arena = CaptureArena::new(io.clone(), resident).await?;
+        let media_capture = MediaCapture::new(io, resources.clone(), preparation.clone());
+        let builder = match crate::history::canonical_prompt::Builder::new_external_media(
             arena.clone(),
+            media_capture.clone(),
             resources.clone(),
             preparation.clone(),
             cancellation.clone(),
-        )?;
+        ) {
+            Ok(builder) => builder,
+            Err(error) => {
+                let original = RunError::from(error);
+                return Err(match arena.close().await {
+                    Ok(()) => original,
+                    Err(close) => preparation_cleanup_error(original, close),
+                });
+            }
+        };
         Ok(Self {
             builder,
             arena,
+            media_capture,
             resources,
             preparation,
         })
@@ -159,12 +172,33 @@ impl PromptBuilder {
             return Ok(None);
         };
         let preparation = crate::history::preparation::RequestPreparation::new(staged);
-        use crate::history::capture_arena::CaptureArena;
+        use crate::history::{canonical_prompt::MediaCapture, capture_arena::CaptureArena};
         let desired = prefix.bytes.len().saturating_add(256 * 1024);
         let resident = CaptureArena::reserve_prefix_with_min(&preparation, &resources, desired)?;
-        let arena = CaptureArena::new(io, resident).await?;
+        let arena = CaptureArena::new(io.clone(), resident).await?;
+        let media_capture = match &prefix.media {
+            Some(media) => {
+                MediaCapture::from_prefix(io, resources.clone(), preparation.clone(), media).await
+            }
+            None => Ok(MediaCapture::new(
+                io,
+                resources.clone(),
+                preparation.clone(),
+            )),
+        };
+        let media_capture = match media_capture {
+            Ok(media_capture) => media_capture,
+            Err(error) => {
+                let original = RunError::from(error);
+                return Err(match arena.close().await {
+                    Ok(()) => original,
+                    Err(close) => preparation_cleanup_error(original, close),
+                });
+            }
+        };
         let builder = match crate::history::canonical_prompt::Builder::from_prefix(
             arena.clone(),
+            media_capture.clone(),
             resources.clone(),
             preparation.clone(),
             cancellation.clone(),
@@ -175,7 +209,12 @@ impl PromptBuilder {
             Ok(builder) => builder,
             Err(error) => {
                 let original = RunError::from(error);
-                return Err(match arena.close().await {
+                let main_close = arena.close().await;
+                let media_close = match media_capture.current_arena() {
+                    Some(media) => media.close().await,
+                    None => Ok(()),
+                };
+                return Err(match main_close.and(media_close) {
                     Ok(()) => original,
                     Err(close) => preparation_cleanup_error(original, close),
                 });
@@ -184,6 +223,7 @@ impl PromptBuilder {
         Ok(Some(Self {
             builder,
             arena,
+            media_capture,
             resources,
             preparation,
         }))
@@ -223,7 +263,13 @@ impl PromptBuilder {
         self.builder.needs_continuation_cue()
     }
     pub async fn close(&self) -> std::io::Result<()> {
-        self.arena.close().await
+        let main = self.arena.close().await;
+        let media = match self.media_capture.current_arena() {
+            Some(media) => media.close().await,
+            None => Ok(()),
+        };
+        main?;
+        media
     }
 
     pub async fn finish(self) -> Result<PreparedPrompt, RunError> {
@@ -240,16 +286,29 @@ impl PromptBuilder {
             Ok(captured) => captured,
             Err(error) => {
                 let original = RunError::from(error);
-                return Err(match self.arena.close().await {
+                let main_close = self.arena.close().await;
+                let media_close = match self.media_capture.current_arena() {
+                    Some(media) => media.close().await,
+                    None => Ok(()),
+                };
+                return Err(match main_close.and(media_close) {
                     Ok(()) => original,
                     Err(close) => preparation_cleanup_error(original, close),
                 });
             }
         };
-        let snapshot = layout.map(|layout| SharedSnapshot::new(layout, self.arena.clone()));
+        let snapshot = layout.map(|layout| {
+            SharedSnapshot::new(
+                layout,
+                self.arena.clone(),
+                captured.media_arena.clone(),
+                captured.media_entries,
+            )
+        });
         let prompt = PreparedPrompt::from_canonical(
             captured.prompt,
             self.arena,
+            captured.media_arena,
             self.resources,
             self.preparation,
             captured.resident_bytes,
@@ -270,17 +329,16 @@ pub async fn prepare_prompt(
     initialize_prompt(prompt, settings, cancellation, system, purpose, instruction).await
 }
 
-/// Initial and tool-continuation Chat requests keep their capture through publication
-/// and dispatch. Text-only requests can also publish their frozen bytes from it.
+/// Initial and tool-continuation requests keep their capture through publication
+/// and dispatch and reuse it to publish frozen bytes when media is unchanged.
 pub async fn prepare_dispatch_prompt(
     builder: PromptBuilder,
     settings: &PromptSettings<'_>,
     cancellation: &CancellationToken,
     system: Arc<String>,
 ) -> Result<(PreparedPrompt, Option<SharedSnapshot>), RunError> {
-    let recipe = (!builder.builder.has_media())
-        .then(|| crate::prepared_prompt::OwnedOverlay::system(system.clone()).recipe());
-    let (prompt, snapshot) = builder.finish_with_system(recipe.as_ref()).await?;
+    let recipe = crate::prepared_prompt::OwnedOverlay::system(system.clone()).recipe();
+    let (prompt, snapshot) = builder.finish_with_system(Some(&recipe)).await?;
     let prompt = initialize_prompt(
         prompt,
         settings,
