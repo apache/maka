@@ -586,10 +586,7 @@ export async function packageNightly({
 
       const issPath = join(stage, 'Maka.iss');
       const iconPath = join(repositoryRoot, 'products/maka/desktop-shell/maka.ico');
-      const wizardSmallImagePath = join(
-        repositoryRoot,
-        'products/maka/workbench/assets/app-icons/sky.png',
-      );
+      const wizardSmallImagePath = join(repositoryRoot, 'assets/logo.png');
       const setupBaseName = installerName.replace(/\.exe$/iu, '');
       await writeFile(
         issPath,
@@ -599,7 +596,7 @@ export async function packageNightly({
           setupBaseName,
           version,
           iconPath: existsSync(iconPath) ? iconPath : null,
-          wizardSmallImagePath: existsSync(wizardSmallImagePath) ? wizardSmallImagePath : null,
+          wizardSmallImagePath,
           channel,
         }),
         'utf8',
