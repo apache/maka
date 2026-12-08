@@ -1030,6 +1030,50 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     );
                 }
             }
+            if versions.contains(&84) {
+                let has_watch_store: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master
+                         WHERE type = 'table' AND name = 'plugin_data'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if has_watch_store > 0 {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT key, value_json FROM plugin_data
+                             WHERE package_id = 'maka.bot' AND scope_id = 'profile'
+                               AND key GLOB 'ma_*_watch/*' AND value_json IS NOT NULL",
+                        )
+                        .unwrap();
+                    let mut rows = stmt.query([]).unwrap();
+                    while let Some(row) = rows.next().unwrap() {
+                        let key: String = row.get(0).unwrap();
+                        let raw: String = row.get(1).unwrap();
+                        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                        let object = parsed.as_object().unwrap_or_else(|| {
+                            panic!("migration 84 left invalid Bot watch {key} on {rel}: {raw}")
+                        });
+                        assert!(
+                            ["model", "thinkingLevel", "workspace", "binding"]
+                                .iter()
+                                .all(|field| object.get(*field).is_none()),
+                            "migration 84 left a cached route in Bot watch {key} on {rel}: {raw}"
+                        );
+                        match object.get("notified") {
+                            None | Some(Value::Null) => {}
+                            Some(Value::String(run)) => assert!(
+                                Uuid::parse_str(run).is_ok_and(|uuid| !uuid.is_nil()),
+                                "migration 84 left a non-Run identifier in Bot watch {key} on {rel}: {raw}"
+                            ),
+                            Some(other) => panic!(
+                                "migration 84 left a non-string Run in Bot watch {key} on {rel}: {other}"
+                            ),
+                        }
+                    }
+                }
+            }
             if has_runs > 0 && versions.contains(&57) {
                 let body_text = if has_encoding {
                     "maka_content_text(b.payload, b.encoding)"
