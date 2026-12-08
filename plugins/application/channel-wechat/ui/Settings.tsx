@@ -102,7 +102,7 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
       case 'loading':
         return t('qr.statusLoading');
       case 'waiting':
-        return t('qr.statusWaiting', { seconds: state.secondsLeft });
+        return t('qr.statusWaiting', { seconds: store.qrSecondsLeft() });
       case 'scanned':
         return t('qr.statusScanned');
       case 'confirmed':
@@ -119,6 +119,10 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
     const grid = qr().qrMatrix;
     if (!grid) return 4;
     return Math.max(2, Math.min(5, Math.floor(280 / (grid.length + 8))));
+  };
+  const qrCanvasSize = () => {
+    const len = qr().qrMatrix?.length ?? 0;
+    return len > 0 ? (len + 8) * qrModuleSize() : 0;
   };
   const qrIsHttpLink = () => {
     const content = qr().qrContent;
@@ -197,8 +201,8 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
                 <Canvas
                   accessibilityElementsHidden
                   style={{
-                    width: (qr().qrMatrix!.length + 8) * qrModuleSize(),
-                    height: (qr().qrMatrix!.length + 8) * qrModuleSize(),
+                    width: qrCanvasSize(),
+                    height: qrCanvasSize(),
                   }}
                   draw={(ctx) => {
                     const grid = qr().qrMatrix;
@@ -223,7 +227,7 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
               <View style={{ alignItems: 'center', paddingVertical: 12 }}>
                 <View style={{ padding: 8, backgroundColor: '#ffffff' }}>
                   <Image
-                    src={qr().qrContent!}
+                    src={qr().qrContent ?? ''}
                     role="image"
                     accessibilityLabel={t('qr.accessibilityLabel')}
                     style={{ width: 240, height: 240, objectFit: 'contain' }}
@@ -234,11 +238,11 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
             <If when={qrIsHttpLink()}>
               <SettingsRow
                 label={t('qr.linkLabel')}
-                description={qr().qrContent!}
+                description={qr().qrContent ?? ''}
                 trailing={
                   <SettingsButton
                     label={store.copiedLink() ? t('qr.copiedButton') : t('qr.copyLinkButton')}
-                    onPress={() => void store.copyQrLink(qr().qrContent!)}
+                    onPress={() => void store.copyQrLink(qr().qrContent ?? '')}
                   />
                 }
               />
@@ -289,7 +293,7 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
                       <If when={!confirming()}>
                         <SettingsButton
                           label={t('account.reloginButton')}
-                          disabled={store.busy()}
+                          disabled={store.busy() || isQrOpen()}
                           onPress={() => void store.reloginAccount(acc())}
                         />
                         <SettingsButton

@@ -258,3 +258,193 @@ test('Vault credential serialization roundtrip and secret redaction prevent plai
   assert.ok(!redacted.includes('bt_9'));
   assert.ok(!redacted.includes('ctx_99'));
 });
+
+test('P0-1: redactDiagnostic scrubs camelCase keys, escaped JSON, bare k=v, and URL queries', () => {
+  const raw =
+    'error sending request for url (https://ilinkai.weixin.qq.com/ilink/bot/get_qrcode_status?qrcode=RAW_QR_SECRET_1&other=RAW_Q2): ' +
+    'token=BARE_TOK_1 qrcode=BARE_QR_2 secret=BARE_SEC_3 ' +
+    '{"botToken":"CAMEL_BT","contextToken":"CAMEL_CT","qrToken":"CAMEL_QT","accessToken":"CAMEL_AT","access_token":"SNAKE_AT"} ' +
+    '{\\"botToken\\":\\"ESC_BT\\",\\"context_token\\":\\"ESC_CT\\"} ' +
+    '{\\\\"accessToken\\\\":\\\\"DBL_ESC_AT\\\\"}';
+
+  const redacted = protocol.redactDiagnostic(raw, 2000);
+  for (const leak of [
+    'RAW_QR_SECRET_1',
+    'RAW_Q2',
+    'BARE_TOK_1',
+    'BARE_QR_2',
+    'BARE_SEC_3',
+    'CAMEL_BT',
+    'CAMEL_CT',
+    'CAMEL_QT',
+    'CAMEL_AT',
+    'SNAKE_AT',
+    'ESC_BT',
+    'ESC_CT',
+    'DBL_ESC_AT',
+  ]) {
+    assert.ok(!redacted.includes(leak), `diagnostic leaked ${leak}: ${redacted}`);
+  }
+});
+
+test('P0-2: parseHttpUrl, normalizeIlinkBaseUrl, and validateDiscoveredBaseUrl block SSRF, backslash confusion, non-canonical IPv4, and non-weixin domains', () => {
+  assert.equal(
+    protocol.normalizeIlinkBaseUrl('https://ilinkai.weixin.qq.com:443/'),
+    'https://ilinkai.weixin.qq.com',
+  );
+
+  const badUrls = [
+    'https://evil.com\\.weixin.qq.com',
+    'https://127.0.0.1\\.weixin.qq.com',
+    'https://127.1',
+    'https://2130706433',
+    'https://0x7f000001',
+    'https://0177.0.0.1',
+    'https://evil.com%2f.weixin.qq.com',
+    'https://ilinkai.weixin.qq.com .evil.com',
+    'https://ilinkai.weixin.qq.com\t.evil.com',
+    'https://user@ilinkai.weixin.qq.com',
+    'https://evil.example.com',
+    'https://ilinkai.weixin.qq.com:8443',
+    'https://[::ffff:127.0.0.1]',
+    'https://ilinkai.weixin.qq.com?foo=bar',
+  ];
+
+  for (const url of badUrls) {
+    assert.throws(
+      () => protocol.normalizeIlinkBaseUrl(url),
+      (err) => err.kind === 'invalid_endpoint',
+      `normalizeIlinkBaseUrl should reject ${url}`,
+    );
+    assert.throws(
+      () => protocol.validateDiscoveredBaseUrl(url, 'https://ilinkai.weixin.qq.com'),
+      (err) => err.kind === 'invalid_endpoint',
+      `validateDiscoveredBaseUrl should reject ${url}`,
+    );
+  }
+
+  // Even when allowLoopbackHttp is enabled for tests, foreign domains and mismatched loopback origins remain blocked.
+  assert.throws(
+    () => protocol.normalizeIlinkBaseUrl('https://evil.example.com', { allowLoopbackHttp: true }),
+    (err) => err.kind === 'invalid_endpoint',
+  );
+  assert.throws(
+    () =>
+      protocol.validateDiscoveredBaseUrl('http://127.0.0.1:9999', 'http://127.0.0.1:18080', {
+        allowLoopbackHttp: true,
+      }),
+    (err) => err.kind === 'invalid_endpoint',
+  );
+});
+
+test('P1-1 & P2-3: decodeGetUpdatesResponse handles attachment-only messages, skips whitespace/empty text items, and safely truncates >64KiB UTF-8', () => {
+  const longEmoji = '🚀'.repeat(17_000); // 68,000 UTF-8 bytes
+  const batch = protocol.decodeGetUpdatesResponse(
+    {
+      ret: 0,
+      get_updates_buf: 'cursor-safe',
+      msgs: [
+        {
+          message_type: 1,
+          message_id: 'empty-text-item',
+          from_user_id: 'wx_u1',
+          context_token: 'ctx-1',
+          item_list: [
+            { type: 1, text_item: { text: '' } },
+            { type: 1, text_item: {} },
+          ],
+        },
+        {
+          message_type: 1,
+          message_id: 'whitespace-only',
+          from_user_id: 'wx_u1',
+          context_token: 'ctx-1',
+          item_list: [{ type: 1, text_item: { text: '   \n\t  ' } }],
+        },
+        {
+          message_type: 1,
+          message_id: 'image-only',
+          from_user_id: 'wx_u2',
+          context_token: 'ctx-2',
+          item_list: [{ type: 2, image_item: { url: 'ignored' } }],
+        },
+        {
+          message_type: 1,
+          message_id: 'ws-plus-attachment',
+          from_user_id: 'wx_u2',
+          context_token: 'ctx-2',
+          item_list: [
+            { type: 1, text_item: { text: '   ' } },
+            { type: 3, voice_item: { text: '' } },
+          ],
+        },
+        {
+          message_type: 1,
+          message_id: 'oversized-utf8',
+          from_user_id: 'wx_u3',
+          context_token: 'ctx-3',
+          item_list: [{ type: 1, text_item: { text: longEmoji } }],
+        },
+      ],
+    },
+    'cursor-prev',
+  );
+
+  assert.equal(batch.nextCursor, 'cursor-safe');
+  assert.equal(batch.messages.length, 3);
+  assert.equal(batch.messages[0].externalMessageId, 'image-only');
+  assert.equal(batch.messages[0].text, '[attachment]');
+  assert.equal(batch.messages[0].hasAttachments, true);
+
+  assert.equal(batch.messages[1].externalMessageId, 'ws-plus-attachment');
+  assert.equal(batch.messages[1].text, '[attachment]');
+
+  assert.equal(batch.messages[2].externalMessageId, 'oversized-utf8');
+  const utf8Bytes = Buffer.byteLength(batch.messages[2].text, 'utf8');
+  assert.ok(utf8Bytes <= 65536, `expected <= 65536 bytes, got ${utf8Bytes}`);
+  assert.equal(utf8Bytes, 65536);
+  const lastUnit = batch.messages[2].text.charCodeAt(batch.messages[2].text.length - 1);
+  assert.ok(!(lastUnit >= 0xd800 && lastUnit <= 0xdbff), 'must not split UTF-16 surrogate pair');
+
+  // Verify boundary with 3-byte CJK + 4-byte emoji right across byte cap.
+  const truncated = protocol.truncateUtf8Safe('你🚀好', 6);
+  assert.equal(truncated, '你');
+  assert.equal(Buffer.byteLength(truncated, 'utf8'), 3);
+});
+
+test('P2-2: decodeQrCodeResponse accepts valid HTTPS URL or PNG data URI and rejects unsafe schemes or bare base64', () => {
+  const png = protocol.decodeQrCodeResponse({
+    ret: 0,
+    qrcode: 'tok-png',
+    qrcode_img_content: 'data:image/png;base64,iVBORw0KGgo=',
+  });
+  assert.equal(png.qrContent, 'data:image/png;base64,iVBORw0KGgo=');
+
+  const httpsWithQuery = protocol.decodeQrCodeResponse({
+    ret: 0,
+    qrcode: 'tok-url',
+    qrcode_img_content: 'https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=abc%2B1',
+  });
+  assert.equal(httpsWithQuery.qrContent, 'https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=abc%2B1');
+
+  for (const invalidContent of [
+    'http://login.weixin.qq.com/l/insecure',
+    'javascript:alert(1)',
+    'data:image/svg+xml;base64,PHN2Zz4=',
+    'data:image/png;base64,',
+    'iVBORw0KGgoAAAANSUhEUg==',
+    'https://evil.com\\.weixin.qq.com/qr',
+    'https://user@login.weixin.qq.com/qr',
+  ]) {
+    assert.throws(
+      () =>
+        protocol.decodeQrCodeResponse({
+          ret: 0,
+          qrcode: 'tok-bad',
+          qrcode_img_content: invalidContent,
+        }),
+      (err) => err.kind === 'protocol',
+      `decodeQrCodeResponse should reject ${invalidContent}`,
+    );
+  }
+});

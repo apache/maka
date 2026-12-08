@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 
 const pluginDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-export async function loadPluginModule(relativeEntry) {
+export async function loadPluginModule(relativeEntry, options = {}) {
   const result = await build({
     entryPoints: [resolve(pluginDir, relativeEntry)],
     bundle: true,
@@ -31,6 +31,7 @@ export async function loadPluginModule(relativeEntry) {
     format: 'esm',
     platform: 'neutral',
     target: 'es2022',
+    plugins: options.plugins ?? [],
   });
   const code = result.outputFiles[0].text;
   const encoded = Buffer.from(code, 'utf8').toString('base64');

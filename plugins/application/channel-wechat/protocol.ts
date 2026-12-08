@@ -25,6 +25,8 @@ export const ILINK_SESSION_EXPIRED_CODE = -14;
 export const ILINK_MAX_TEXT_LENGTH = 4000;
 export const ILINK_CHUNK_TARGET_LENGTH = 3800;
 export const ILINK_MAX_QR_CONTENT_BYTES = 512 * 1024;
+export const ILINK_MAX_INBOUND_UTF8_BYTES = 64 * 1024;
+export const ILINK_ATTACHMENT_PLACEHOLDER = '[attachment]';
 export const ILINK_TRUSTED_DOMAIN_SUFFIX = 'weixin.qq.com';
 
 export type IlinkErrorKind =
@@ -125,13 +127,23 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
-function isIpv4OrBracketedIp(hostname: string): boolean {
-  if (hostname.startsWith('[') && hostname.endsWith(']')) return true;
-  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname);
+const RFC1035_DNS_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
+}
+
+function isValidDnsHostname(hostname: string): boolean {
+  if (hostname.length === 0 || hostname.length > 253) return false;
+  if (!RFC1035_DNS_RE.test(hostname)) return false;
+  const lastDot = hostname.lastIndexOf('.');
+  const tld = hostname.slice(lastDot + 1);
+  return /^[a-z]{2,}$/.test(tld);
 }
 
 function isSubdomainOrExact(hostname: string, suffix: string): boolean {
-  const lower = hostname.toLowerCase().replace(/\.$/, '');
+  const lower = hostname.toLowerCase();
   const expected = suffix.toLowerCase();
   return lower === expected || lower.endsWith(`.${expected}`);
 }
@@ -150,10 +162,10 @@ interface ParsedUrl {
  */
 function parseHttpUrl(raw: string): ParsedUrl {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2048 || hasControlChars(trimmed)) {
+  if (!trimmed || trimmed.length > 2048 || hasControlChars(trimmed) || /[\s\\%]/.test(trimmed)) {
     throw new IlinkProtocolError('invalid_endpoint', 'invalid iLink endpoint URL');
   }
-  const match = /^(https?):\/\/([^/?#]+)([^?#]*)(?:\?[^#]*)?(?:#.*)?$/i.exec(trimmed);
+  const match = /^(https?):\/\/([^/?#]+)([^?#]*)$/i.exec(trimmed);
   if (!match) {
     throw new IlinkProtocolError('invalid_endpoint', 'invalid iLink endpoint URL');
   }
@@ -177,15 +189,22 @@ function parseHttpUrl(raw: string): ParsedUrl {
       throw new IlinkProtocolError('invalid_endpoint', 'invalid authority in iLink endpoint');
     }
   } else {
-    const colon = authority.lastIndexOf(':');
-    if (colon !== -1) {
-      hostname = authority.slice(0, colon);
-      port = authority.slice(colon + 1);
+    const firstColon = authority.indexOf(':');
+    const lastColon = authority.lastIndexOf(':');
+    if (firstColon !== lastColon) {
+      throw new IlinkProtocolError('invalid_endpoint', 'invalid authority in iLink endpoint');
+    }
+    if (lastColon !== -1) {
+      hostname = authority.slice(0, lastColon);
+      port = authority.slice(lastColon + 1);
     }
   }
   hostname = hostname.toLowerCase();
   if (!hostname) {
     throw new IlinkProtocolError('invalid_endpoint', 'missing hostname in iLink endpoint');
+  }
+  if (!isLoopbackHost(hostname) && !isValidDnsHostname(hostname)) {
+    throw new IlinkProtocolError('invalid_endpoint', 'iLink endpoint hostname is not valid DNS');
   }
   if (port && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535)) {
     throw new IlinkProtocolError('invalid_endpoint', 'invalid port in iLink endpoint');
@@ -196,9 +215,30 @@ function parseHttpUrl(raw: string): ParsedUrl {
   return { protocol, hostname, port: normalizedPort, origin, pathname };
 }
 
+function isValidQrHttpsUrl(raw: string): boolean {
+  if (!raw || raw.length > 2048 || hasControlChars(raw) || /[\s\\]/.test(raw)) {
+    return false;
+  }
+  const match = /^https:\/\/([^/?#]+)((?:\/[^?#]*)?(?:\?[^#]*)?(?:#.*)?)$/i.exec(raw);
+  if (!match) return false;
+  const authority = match[1]!;
+  if (authority.includes('@') || authority.includes('%') || authority.startsWith('[')) {
+    return false;
+  }
+  const firstColon = authority.indexOf(':');
+  const lastColon = authority.lastIndexOf(':');
+  if (firstColon !== lastColon) return false;
+  const hostname = (lastColon === -1 ? authority : authority.slice(0, lastColon)).toLowerCase();
+  const port = lastColon === -1 ? '' : authority.slice(lastColon + 1);
+  if (!isValidDnsHostname(hostname)) return false;
+  if (port && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535)) return false;
+  return true;
+}
+
 /**
  * Normalize and validate a configured iLink base URL.
  * Defaults to https://ilinkai.weixin.qq.com when blank.
+ * Restricts non-test endpoints to HTTPS on default port 443 under *.weixin.qq.com.
  * Allows http://127.0.0.1 / http://localhost ONLY when explicitly enabled for local tests.
  */
 export function normalizeIlinkBaseUrl(
@@ -207,22 +247,22 @@ export function normalizeIlinkBaseUrl(
 ): string {
   const source = raw?.trim() ? raw.trim() : DEFAULT_ILINK_BASE_URL;
   const parsed = parseHttpUrl(source);
-  const isLoopback =
-    parsed.hostname === '127.0.0.1' ||
-    parsed.hostname === 'localhost' ||
-    parsed.hostname === '[::1]';
-  if (parsed.protocol === 'http') {
-    if (!options?.allowLoopbackHttp || !isLoopback) {
-      throw new IlinkProtocolError('invalid_endpoint', 'iLink endpoint must use HTTPS');
+  const isLoopback = isLoopbackHost(parsed.hostname);
+  if (isLoopback) {
+    if (!options?.allowLoopbackHttp) {
+      throw new IlinkProtocolError('invalid_endpoint', 'iLink endpoint must not target loopback');
     }
-  } else if (parsed.protocol !== 'https') {
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
+  }
+  if (parsed.protocol !== 'https') {
     throw new IlinkProtocolError('invalid_endpoint', 'iLink endpoint must use HTTPS');
   }
-  if (isLoopback && !options?.allowLoopbackHttp) {
-    throw new IlinkProtocolError('invalid_endpoint', 'iLink endpoint must not target loopback');
+  if (parsed.port) {
+    throw new IlinkProtocolError('invalid_endpoint', 'iLink endpoint must use default HTTPS port');
   }
-  if (!isLoopback && isIpv4OrBracketedIp(parsed.hostname)) {
-    throw new IlinkProtocolError('invalid_endpoint', 'iLink endpoint must use a hostname, not IP');
+  if (!isSubdomainOrExact(parsed.hostname, ILINK_TRUSTED_DOMAIN_SUFFIX)) {
+    throw new IlinkProtocolError('invalid_endpoint', 'untrusted iLink endpoint domain');
   }
   const cleanPath = parsed.pathname.replace(/\/+$/, '');
   return `${parsed.origin}${cleanPath}`;
@@ -230,7 +270,7 @@ export function normalizeIlinkBaseUrl(
 
 /**
  * Validate a server-discovered baseurl returned by get_qrcode_status confirmation.
- * Accepts HTTPS endpoints under weixin.qq.com or matching the login origin exactly.
+ * Accepts HTTPS endpoints under weixin.qq.com (default port) or matching the login origin exactly.
  */
 export function validateDiscoveredBaseUrl(
   discoveredRaw: string,
@@ -365,9 +405,14 @@ export function decodeQrCodeResponse(raw: unknown): IlinkQrCodePayload {
     throw new IlinkProtocolError('protocol', 'iLink QR payload exceeds size limit');
   }
   if (qrContent.startsWith('data:')) {
-    if (!qrContent.startsWith('data:image/png;base64,')) {
-      throw new IlinkProtocolError('protocol', 'iLink QR data URI must be PNG');
+    if (!/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(qrContent)) {
+      throw new IlinkProtocolError('protocol', 'iLink QR data URI must be a valid PNG data URI');
     }
+  } else if (!isValidQrHttpsUrl(qrContent)) {
+    throw new IlinkProtocolError(
+      'protocol',
+      'iLink QR content must be a valid HTTPS URL or PNG data URI',
+    );
   }
   return { qrToken, qrContent };
 }
@@ -410,6 +455,46 @@ export function decodeQrStatusResponse(
   }
 }
 
+/**
+ * Truncate a UTF-16 string to at most maxBytes UTF-8 bytes without splitting
+ * multi-byte code points or UTF-16 surrogate pairs.
+ */
+export function truncateUtf8Safe(
+  text: string,
+  maxBytes: number = ILINK_MAX_INBOUND_UTF8_BYTES,
+): string {
+  if (maxBytes <= 0 || text.length === 0) return '';
+  if (text.length * 3 <= maxBytes) return text;
+  let bytes = 0;
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    let charUnits = 1;
+    let charBytes = 1;
+    if (code <= 0x7f) {
+      charBytes = 1;
+    } else if (code <= 0x7ff) {
+      charBytes = 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        charUnits = 2;
+        charBytes = 4;
+      } else {
+        charBytes = 3;
+      }
+    } else {
+      charBytes = 3;
+    }
+    if (bytes + charBytes > maxBytes) {
+      return text.slice(0, i);
+    }
+    bytes += charBytes;
+    i += charUnits;
+  }
+  return text;
+}
+
 export function decodeGetUpdatesResponse(raw: unknown, previousCursor: string): IlinkPollBatch {
   const obj = checkIlinkResponseCode(raw);
   let nextCursor = previousCursor;
@@ -438,14 +523,9 @@ export function decodeGetUpdatesResponse(raw: unknown, previousCursor: string): 
         const itemType = item.type;
         if (itemType === 1) {
           const textItem = item.text_item;
-          if (
-            !isRecord(textItem) ||
-            typeof textItem.text !== 'string' ||
-            textItem.text.length === 0
-          ) {
-            throw new IlinkProtocolError('protocol', 'iLink text_item.text missing');
+          if (isRecord(textItem) && typeof textItem.text === 'string' && textItem.text.length > 0) {
+            texts.push(textItem.text);
           }
-          texts.push(textItem.text);
         } else if (itemType === 3) {
           hasAttachments = true;
           const voiceItem = item.voice_item;
@@ -460,7 +540,11 @@ export function decodeGetUpdatesResponse(raw: unknown, previousCursor: string): 
           hasAttachments = true;
         }
       }
-      if (texts.length === 0 && !hasAttachments) continue;
+      let normalizedText = truncateUtf8Safe(texts.join('\n'), ILINK_MAX_INBOUND_UTF8_BYTES);
+      if (normalizedText.trim().length === 0) {
+        if (!hasAttachments) continue;
+        normalizedText = ILINK_ATTACHMENT_PLACEHOLDER;
+      }
       const userId = requiredString(entry, 'from_user_id');
       const contextToken = requiredString(entry, 'context_token');
       const externalMessageId = parseMessageId(entry.message_id);
@@ -468,7 +552,7 @@ export function decodeGetUpdatesResponse(raw: unknown, previousCursor: string): 
         conversationId: userId,
         senderId: userId,
         externalMessageId,
-        text: texts.join('\n'),
+        text: normalizedText,
         hasAttachments,
         replyTarget: {
           kind: 'wechat_ilink',
@@ -601,18 +685,42 @@ export function parseVaultCredential(
   }
 }
 
+const REDACT_SECRET_KEYS =
+  'qrcode|qr_token|qrToken|token|bot_token|botToken|context_token|contextToken|access_token|accessToken|refresh_token|refreshToken|secret|api_key|apiKey|password|passwd';
+const REDACT_ESCAPED_JSON_RE = new RegExp(
+  `(\\\\+"(?:${REDACT_SECRET_KEYS})\\\\+"\\s*:\\s*\\\\+")(?:\\\\(?!\\\\*")[\\s\\S]|[^\\\\"])*(\\\\+")`,
+  'gi',
+);
+const REDACT_JSON_RE = new RegExp(
+  `("(?:${REDACT_SECRET_KEYS})"\\s*:\\s*")(?:\\\\[\\s\\S]|[^"\\\\])*(")`,
+  'gi',
+);
+const REDACT_KV_RE = new RegExp(
+  `(^|[\\s?&;,("'{\\[])((?:${REDACT_SECRET_KEYS})\\s*=\\s*)([^&\\s;,"')\\]}]+)`,
+  'gi',
+);
+
 /**
- * Strip tokens, query parameters, and long opaque strings from diagnostics before
- * reporting to ChannelRuntime status_detail or logs.
+ * Strip tokens, URL query values, escaped/plain JSON secrets, and bare secret
+ * key=value pairs from diagnostics before reporting to ChannelRuntime or callers.
  */
 export function redactDiagnostic(input: string, maxLen = 240): string {
   const cleaned = input
-    .replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
-    .replace(/([?&](?:qrcode|token|bot_token|context_token|secret)=)[^&\s]+/gi, '$1[redacted]')
-    .replace(
-      /("(?:token|bot_token|context_token|qrcode|secret)"\s*:\s*)"[^"]*"/gi,
-      '$1"[redacted]"',
-    )
+    .replace(/Bearer\s+[^\s,;'"`)]+/gi, 'Bearer [redacted]')
+    .replace(/(https?:\/\/[^?\s)'"`]+)\?([^\s)'"`]*)/gi, (_full, base: string, qs: string) => {
+      const safeQs = qs
+        .split('&')
+        .map((pair) => {
+          const eq = pair.indexOf('=');
+          if (eq === -1) return '[redacted]';
+          return `${pair.slice(0, eq + 1)}[redacted]`;
+        })
+        .join('&');
+      return `${base}?${safeQs}`;
+    })
+    .replace(REDACT_ESCAPED_JSON_RE, '$1[redacted]$2')
+    .replace(REDACT_JSON_RE, '$1[redacted]$2')
+    .replace(REDACT_KV_RE, '$1$2[redacted]')
     .replace(/[\r\n\t]+/g, ' ')
     .trim();
   if (cleaned.length <= maxLen) return cleaned;

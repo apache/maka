@@ -169,7 +169,7 @@ function createHostChannelRuntimeClient(host: HostInstanceContext): ChannelRunti
   };
 }
 
-function createHostHttpClient(host: HostInstanceContext): HttpClient {
+function createHostHttpClient(host: RequestContext): HttpClient {
   return {
     async fetch(request) {
       return await host.invoke({
@@ -222,12 +222,14 @@ export async function close(): Promise<void> {
 }
 
 export const service = {
-  async startQrLogin(input: unknown, _observation: HostObservation, _context: RequestContext) {
-    return await activeCoordinator().startQrLogin(input as StartQrLoginInput);
+  async startQrLogin(input: unknown, _observation: HostObservation, context: RequestContext) {
+    const requestHttp = createHostHttpClient(context);
+    return await activeCoordinator().startQrLogin(input as StartQrLoginInput, requestHttp);
   },
-  async pollQrLogin(input: unknown, _observation: HostObservation, _context: RequestContext) {
+  async pollQrLogin(input: unknown, _observation: HostObservation, context: RequestContext) {
     const { loginId } = input as PollQrLoginInput;
-    return await activeCoordinator().pollQrLogin(loginId);
+    const requestHttp = createHostHttpClient(context);
+    return await activeCoordinator().pollQrLogin(loginId, requestHttp);
   },
   async cancelQrLogin(input: unknown, _observation: HostObservation, _context: RequestContext) {
     const { loginId } = input as CancelQrLoginInput;

@@ -56,6 +56,7 @@ export const OUTBOX_BUSY_POLL_MS = 100;
 export const OUTBOX_PULL_LIMIT = 20;
 export const QR_SESSION_TTL_MS = 5 * 60_000;
 export const MAX_ACTIVE_QR_SESSIONS = 8;
+export const MAX_TRACKED_OUTBOX_PROGRESS = 256;
 
 export interface HttpFetchRequest {
   url: string;
@@ -215,6 +216,16 @@ function isFenced(result: { kind?: string; outcome?: string }): boolean {
   );
 }
 
+function sanitizeQrError(error: unknown, fallbackCode: string): IlinkProtocolError {
+  if (error instanceof IlinkProtocolError) {
+    return new IlinkProtocolError(error.kind, redactDiagnostic(error.message), {
+      code: error.code,
+      retryable: error.retryable,
+    });
+  }
+  return new IlinkProtocolError('http_error', fallbackCode, { retryable: true });
+}
+
 async function fetchJson(http: HttpClient, request: HttpFetchRequest): Promise<unknown> {
   const response = await http.fetch(request);
   if (!response.ok) {
@@ -318,6 +329,7 @@ export class WechatAccountWorker {
 
   private readonly inboundSleeps: SleepRegistry;
   private readonly outboxSleeps: SleepRegistry;
+  private readonly sentChunkProgress = new Map<number, number>();
 
   private stopped = false;
   private sessionExpired = false;
@@ -368,8 +380,19 @@ export class WechatAccountWorker {
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.sentChunkProgress.clear();
     this.inboundSleeps.close();
     this.outboxSleeps.close();
+  }
+
+  private setOutboxProgress(outboxId: number, nextChunkIndex: number): void {
+    this.sentChunkProgress.delete(outboxId);
+    this.sentChunkProgress.set(outboxId, nextChunkIndex);
+    while (this.sentChunkProgress.size > MAX_TRACKED_OUTBOX_PROGRESS) {
+      const oldest = this.sentChunkProgress.keys().next().value;
+      if (oldest === undefined) break;
+      this.sentChunkProgress.delete(oldest);
+    }
   }
 
   isStopped(): boolean {
@@ -395,7 +418,7 @@ export class WechatAccountWorker {
         status,
         cleanDetail,
       );
-      if (isFenced(res)) {
+      if (this.stopped || isFenced(res)) {
         this.stop();
         return false;
       }
@@ -413,6 +436,7 @@ export class WechatAccountWorker {
     try {
       credResult = await this.runtime.readCredential(this.accountId, this.generation);
     } catch (error) {
+      if (this.stopped) return;
       await this.safeReportStatus(
         'error',
         error instanceof Error ? error.message : 'credential_read_failed',
@@ -429,16 +453,19 @@ export class WechatAccountWorker {
       allowLoopbackHttp: this.options.allowLoopbackHttp,
     });
     if (!parsed) {
+      if (this.stopped) return;
       await this.safeReportStatus('awaiting_login', null);
       return;
     }
     this.credentials = parsed;
-    if (!(await this.safeReportStatus('connecting', null))) return;
+    if (this.stopped || !(await this.safeReportStatus('connecting', null))) return;
+    if (this.stopped) return;
 
     await Promise.all([this.inboundLoop(), this.outboxLoop()]);
   }
 
   private async handleSessionExpired(): Promise<void> {
+    if (this.stopped) return;
     this.sessionExpired = true;
     await this.safeReportStatus('session_expired', 'ilink_session_expired');
     this.stop();
@@ -463,16 +490,14 @@ export class WechatAccountWorker {
           body: req.body,
           timeoutMs: this.options.longPollTimeoutMs,
         });
-        if (this.stopped) return;
+        if (this.stopped || this.sessionExpired) return;
 
         const batch = decodeGetUpdatesResponse(json, this.cursor);
-        this.cursor = batch.nextCursor;
-        consecutiveFailures = 0;
-
         if (!(await this.safeReportStatus('connected', null))) return;
 
+        let backpressured = false;
         for (const msg of batch.messages) {
-          if (this.stopped) return;
+          if (this.stopped || this.sessionExpired) return;
           const admission = await this.runtime.submitInbound({
             id: this.accountId,
             generation: this.generation,
@@ -482,14 +507,31 @@ export class WechatAccountWorker {
             text: msg.text,
             replyTarget: msg.replyTarget,
           });
-          if (isFenced(admission)) {
+          if (this.stopped || isFenced(admission)) {
             this.stop();
             return;
+          }
+          if (admission.outcome === 'backpressure') {
+            backpressured = true;
+            break;
           }
           if (admission.outcome === 'accepted') {
             this.nudgeOutbox();
           }
         }
+
+        if (backpressured) {
+          consecutiveFailures += 1;
+          const delayMs = computeBackoffMs(consecutiveFailures - 1, this.timers.random, {
+            baseMs: this.options.backoffBaseMs,
+            maxMs: this.options.backoffMaxMs,
+          });
+          await this.inboundSleeps.sleep(delayMs);
+          continue;
+        }
+
+        this.cursor = batch.nextCursor;
+        consecutiveFailures = 0;
       } catch (error) {
         if (this.stopped) return;
         if (error instanceof IlinkProtocolError && error.kind === 'session_expired') {
@@ -514,6 +556,7 @@ export class WechatAccountWorker {
     let consecutiveFailures = 0;
     while (!this.stopped && !this.sessionExpired && this.credentials) {
       try {
+        if (this.stopped || this.sessionExpired) return;
         const pulled = await this.runtime.pullOutbox(
           this.accountId,
           this.generation,
@@ -526,11 +569,22 @@ export class WechatAccountWorker {
         consecutiveFailures = 0;
 
         if (pulled.feedback.length > 0) {
-          const maxSeq = pulled.feedback.reduce((acc, item) => Math.max(acc, item.sequence), 0);
-          if (maxSeq > 0) {
-            // WeChat iLink Bot API has no separate typing endpoint; cleanly ack observed feedback.
-            const acked = await this.runtime.ackFeedback(this.accountId, this.generation, maxSeq);
-            if (isFenced(acked)) {
+          let maxTerminalSeq = 0;
+          for (const item of pulled.feedback) {
+            if (item.stage === 'completed' || item.stage === 'failed') {
+              if (item.sequence > maxTerminalSeq) {
+                maxTerminalSeq = item.sequence;
+              }
+            }
+          }
+          if (maxTerminalSeq > 0) {
+            if (this.stopped || this.sessionExpired) return;
+            const acked = await this.runtime.ackFeedback(
+              this.accountId,
+              this.generation,
+              maxTerminalSeq,
+            );
+            if (this.stopped || isFenced(acked)) {
               this.stop();
               return;
             }
@@ -562,10 +616,12 @@ export class WechatAccountWorker {
 
   private async deliverOutboxItem(item: OutboxItemRecord): Promise<boolean> {
     const creds = this.credentials;
-    if (!creds || this.stopped) return false;
+    if (!creds || this.stopped || this.sessionExpired) return false;
 
     const target = parseReplyTarget(item.replyTarget);
     if (!target) {
+      this.sentChunkProgress.delete(item.id);
+      if (this.stopped) return false;
       const ack = await this.runtime.ackOutbox({
         id: this.accountId,
         generation: this.generation,
@@ -573,7 +629,7 @@ export class WechatAccountWorker {
         outcome: 'terminal_failure',
         error: 'invalid_reply_target',
       });
-      if (isFenced(ack)) {
+      if (this.stopped || isFenced(ack)) {
         this.stop();
         return false;
       }
@@ -582,23 +638,28 @@ export class WechatAccountWorker {
 
     const chunks = splitOutboundText(item.text);
     if (chunks.length === 0) {
+      this.sentChunkProgress.delete(item.id);
+      if (this.stopped) return false;
       const ack = await this.runtime.ackOutbox({
         id: this.accountId,
         generation: this.generation,
         outboxId: item.id,
         outcome: 'delivered',
       });
-      if (isFenced(ack)) {
+      if (this.stopped || isFenced(ack)) {
         this.stop();
         return false;
       }
       return true;
     }
 
-    for (const chunk of chunks) {
+    const startChunk = Math.min(this.sentChunkProgress.get(item.id) ?? 0, chunks.length);
+    for (let chunkIndex = startChunk; chunkIndex < chunks.length; chunkIndex += 1) {
       if (this.stopped || this.sessionExpired) return false;
+      const chunk = chunks[chunkIndex]!;
       try {
-        const body = buildSendMessageBody(target, chunk, this.timers.randomUuid());
+        const clientId = `maka-${item.id}-${chunkIndex}`;
+        const body = buildSendMessageBody(target, chunk, clientId);
         const req = buildBotCallRequest(
           creds.baseUrl,
           creds.token,
@@ -613,21 +674,35 @@ export class WechatAccountWorker {
           body: req.body,
           timeoutMs: this.options.sendMessageTimeoutMs,
         });
+        if (this.stopped) return false;
         checkIlinkResponseCode(json);
+        this.setOutboxProgress(item.id, chunkIndex + 1);
       } catch (error) {
         if (this.stopped) return false;
         if (error instanceof IlinkProtocolError && error.kind === 'session_expired') {
-          await this.runtime.ackOutbox({
-            id: this.accountId,
-            generation: this.generation,
-            outboxId: item.id,
-            outcome: 'terminal_failure',
-            error: 'ilink_session_expired',
-          });
-          await this.handleSessionExpired();
+          this.sentChunkProgress.delete(item.id);
+          try {
+            if (!this.stopped) {
+              await this.runtime.ackOutbox({
+                id: this.accountId,
+                generation: this.generation,
+                outboxId: item.id,
+                outcome: 'terminal_failure',
+                error: 'ilink_session_expired',
+              });
+            }
+          } catch {
+            // Best-effort outbox ack; session expiry handling below must still execute.
+          } finally {
+            await this.handleSessionExpired();
+          }
           return false;
         }
         const terminal = error instanceof IlinkProtocolError && !error.retryable;
+        if (terminal) {
+          this.sentChunkProgress.delete(item.id);
+        }
+        if (this.stopped) return false;
         const ack = await this.runtime.ackOutbox({
           id: this.accountId,
           generation: this.generation,
@@ -635,7 +710,16 @@ export class WechatAccountWorker {
           outcome: terminal ? 'terminal_failure' : 'retryable_failure',
           error: redactDiagnostic(error instanceof Error ? error.message : 'send_failed'),
         });
-        if (isFenced(ack)) {
+        if (
+          ack.kind === 'not_found' ||
+          (ack.kind === 'updated' &&
+            (ack.status === 'terminal_failure' ||
+              ack.status === 'failed' ||
+              ack.status === 'dead_letter'))
+        ) {
+          this.sentChunkProgress.delete(item.id);
+        }
+        if (this.stopped || isFenced(ack)) {
           this.stop();
           return false;
         }
@@ -643,13 +727,15 @@ export class WechatAccountWorker {
       }
     }
 
+    this.sentChunkProgress.delete(item.id);
+    if (this.stopped || this.sessionExpired) return false;
     const ack = await this.runtime.ackOutbox({
       id: this.accountId,
       generation: this.generation,
       outboxId: item.id,
       outcome: 'delivered',
     });
-    if (isFenced(ack)) {
+    if (this.stopped || isFenced(ack)) {
       this.stop();
       return false;
     }
@@ -679,11 +765,13 @@ export class WechatRuntimeCoordinator {
 
   private readonly workers = new Map<string, WechatAccountWorker>();
   private readonly qrSessions = new Map<string, QrLoginSession>();
+  private readonly pendingQrAccounts = new Map<string, number>();
   private readonly reconcileSleeps: SleepRegistry;
 
   private closed = false;
   private started = false;
   private reconciling = false;
+  private reconcilePending = false;
   private loopPromise: Promise<void> | null = null;
 
   constructor(runtime: ChannelRuntimeClient, http: HttpClient, options?: CoordinatorOptions) {
@@ -732,56 +820,105 @@ export class WechatRuntimeCoordinator {
     }
   }
 
+  private qrAccountKey(accountId: string, generation: number): string {
+    return `${accountId}:${generation}`;
+  }
+
+  private hasActiveQrLogin(accountId: string, generation: number): boolean {
+    if ((this.pendingQrAccounts.get(this.qrAccountKey(accountId, generation)) ?? 0) > 0) {
+      return true;
+    }
+    const now = this.timers.now();
+    for (const session of this.qrSessions.values()) {
+      if (
+        session.accountId === accountId &&
+        session.generation === generation &&
+        session.expiresAt > now
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private evictQrSessionsForAccountAndCap(accountId: string): void {
+    this.pruneExpiredQrSessions();
+    for (const [existingId, existing] of [...this.qrSessions.entries()]) {
+      if (existing.accountId === accountId) {
+        this.qrSessions.delete(existingId);
+      }
+    }
+    while (this.qrSessions.size >= MAX_ACTIVE_QR_SESSIONS) {
+      const oldest = this.qrSessions.keys().next().value;
+      if (!oldest) break;
+      this.qrSessions.delete(oldest);
+    }
+  }
+
+  private async reconcileOnce(): Promise<number> {
+    this.pruneExpiredQrSessions();
+    const accounts = await this.runtime.listWorkerAccounts(WECHAT_CHANNEL_KIND);
+    if (this.closed) return 0;
+
+    const desired = new Map<string, WorkerAccountRecord>();
+    for (const account of accounts) {
+      desired.set(account.id, account);
+    }
+
+    // Stop workers for removed/disabled accounts, active QR re-login, or stale generations.
+    for (const [id, worker] of [...this.workers.entries()]) {
+      const target = desired.get(id);
+      const needsReplacement =
+        !target ||
+        this.hasActiveQrLogin(target.id, target.generation) ||
+        worker.generation !== target.generation ||
+        worker.credentialConfigured !== target.credentialConfigured ||
+        (worker.isStopped() && target.status !== 'session_expired' && target.credentialConfigured);
+      if (needsReplacement) {
+        worker.stop();
+        this.workers.delete(id);
+      }
+    }
+
+    for (const [id, account] of desired) {
+      if (this.closed) break;
+      if (this.workers.has(id)) continue;
+      if (account.status === 'session_expired') continue;
+      if (this.hasActiveQrLogin(account.id, account.generation)) continue;
+      const worker = new WechatAccountWorker(
+        account,
+        this.runtime,
+        this.http,
+        this.options,
+        this.timers,
+      );
+      this.workers.set(id, worker);
+      void worker.start();
+    }
+
+    return this.workers.size;
+  }
+
   async reconcileNow(): Promise<number> {
     if (this.closed) return 0;
     if (this.reconciling) {
+      this.reconcilePending = true;
       return this.activeWorkerCount();
     }
     this.reconciling = true;
+    let lastCount = 0;
     try {
-      this.pruneExpiredQrSessions();
-      const accounts = await this.runtime.listWorkerAccounts(WECHAT_CHANNEL_KIND);
-      if (this.closed) return 0;
-
-      const desired = new Map<string, WorkerAccountRecord>();
-      for (const account of accounts) {
-        desired.set(account.id, account);
-      }
-
-      // Stop workers for removed/disabled accounts or stale generations before spawning replacements.
-      for (const [id, worker] of [...this.workers.entries()]) {
-        const target = desired.get(id);
-        const needsReplacement =
-          !target ||
-          worker.generation !== target.generation ||
-          worker.credentialConfigured !== target.credentialConfigured ||
-          (worker.isStopped() &&
-            target.status !== 'session_expired' &&
-            target.credentialConfigured);
-        if (needsReplacement) {
-          worker.stop();
-          this.workers.delete(id);
-        }
-      }
-
-      for (const [id, account] of desired) {
-        if (this.closed) break;
-        if (this.workers.has(id)) continue;
-        if (account.status === 'session_expired') continue;
-        const worker = new WechatAccountWorker(
-          account,
-          this.runtime,
-          this.http,
-          this.options,
-          this.timers,
-        );
-        this.workers.set(id, worker);
-        void worker.start();
-      }
-
-      return this.workers.size;
+      do {
+        this.reconcilePending = false;
+        lastCount = await this.reconcileOnce();
+      } while (this.reconcilePending && !this.closed);
+      return this.closed ? 0 : lastCount;
     } finally {
       this.reconciling = false;
+      if (this.reconcilePending && !this.closed) {
+        this.reconcilePending = false;
+        void this.reconcileNow().catch(() => {});
+      }
     }
   }
 
@@ -797,54 +934,82 @@ export class WechatRuntimeCoordinator {
     }
   }
 
-  async startQrLogin(input: StartQrLoginInput): Promise<StartQrLoginOutput> {
+  async startQrLogin(
+    input: StartQrLoginInput,
+    httpOverride?: HttpClient,
+  ): Promise<StartQrLoginOutput> {
     if (this.closed) {
       throw new Error('wechat_plugin_closing');
     }
-    this.pruneExpiredQrSessions();
-    // Replace any existing QR session for the same account so stale QR tokens are discarded.
-    for (const [existingId, existing] of [...this.qrSessions.entries()]) {
-      if (existing.accountId === input.accountId) {
-        this.qrSessions.delete(existingId);
-      }
-    }
-    if (this.qrSessions.size >= MAX_ACTIVE_QR_SESSIONS) {
-      const oldest = this.qrSessions.keys().next().value;
-      if (oldest) this.qrSessions.delete(oldest);
-    }
-
     const baseUrl = normalizeIlinkBaseUrl(input.baseUrl ?? DEFAULT_ILINK_BASE_URL, {
       allowLoopbackHttp: this.options.allowLoopbackHttp,
     });
-    const json = await fetchJson(this.http, {
-      url: buildGetQrCodeUrl(baseUrl),
-      method: 'GET',
-      timeoutMs: this.options.qrStartTimeoutMs,
-    });
+    const accounts = await this.runtime.listWorkerAccounts(WECHAT_CHANNEL_KIND);
     if (this.closed) {
       throw new Error('wechat_plugin_closing');
     }
+    const active = accounts.find(
+      (account) => account.id === input.accountId && account.generation === input.generation,
+    );
+    if (!active) {
+      throw new IlinkProtocolError('invalid_target', 'wechat_account_not_active');
+    }
 
-    const decoded = decodeQrCodeResponse(json);
-    const loginId = this.timers.randomUuid();
-    const expiresAt = this.timers.now() + QR_SESSION_TTL_MS;
-    this.qrSessions.set(loginId, {
-      loginId,
-      accountId: input.accountId,
-      generation: input.generation,
-      baseUrl,
-      qrToken: decoded.qrToken,
-      expiresAt,
-      inFlight: false,
-    });
-    return {
-      loginId,
-      qrContent: decoded.qrContent,
-      expiresAt,
-    };
+    // Stop any running worker for this account so old credentials cannot race with QR re-login.
+    const existingWorker = this.workers.get(input.accountId);
+    if (existingWorker) {
+      existingWorker.stop();
+      this.workers.delete(input.accountId);
+    }
+
+    const pendingKey = this.qrAccountKey(input.accountId, input.generation);
+    this.pendingQrAccounts.set(pendingKey, (this.pendingQrAccounts.get(pendingKey) ?? 0) + 1);
+    const http = httpOverride ?? this.http;
+    try {
+      let json: unknown;
+      try {
+        json = await fetchJson(http, {
+          url: buildGetQrCodeUrl(baseUrl),
+          method: 'GET',
+          timeoutMs: this.options.qrStartTimeoutMs,
+        });
+      } catch (error) {
+        throw sanitizeQrError(error, 'ilink_qr_start_failed');
+      }
+      if (this.closed) {
+        throw new Error('wechat_plugin_closing');
+      }
+
+      const decoded = decodeQrCodeResponse(json);
+      const loginId = this.timers.randomUuid();
+      const expiresAt = this.timers.now() + QR_SESSION_TTL_MS;
+      // Enforce same-account replacement and MAX_ACTIVE_QR_SESSIONS cap atomically after await.
+      this.evictQrSessionsForAccountAndCap(input.accountId);
+      this.qrSessions.set(loginId, {
+        loginId,
+        accountId: input.accountId,
+        generation: input.generation,
+        baseUrl,
+        qrToken: decoded.qrToken,
+        expiresAt,
+        inFlight: false,
+      });
+      return {
+        loginId,
+        qrContent: decoded.qrContent,
+        expiresAt,
+      };
+    } finally {
+      const remaining = (this.pendingQrAccounts.get(pendingKey) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.pendingQrAccounts.delete(pendingKey);
+      } else {
+        this.pendingQrAccounts.set(pendingKey, remaining);
+      }
+    }
   }
 
-  async pollQrLogin(loginId: string): Promise<PollQrLoginOutput> {
+  async pollQrLogin(loginId: string, httpOverride?: HttpClient): Promise<PollQrLoginOutput> {
     if (this.closed) {
       return { status: 'not_found' };
     }
@@ -857,10 +1022,11 @@ export class WechatRuntimeCoordinator {
       return { status: 'waiting', expiresAt: session.expiresAt };
     }
     session.inFlight = true;
+    const http = httpOverride ?? this.http;
     try {
       let json: unknown;
       try {
-        json = await fetchJson(this.http, {
+        json = await fetchJson(http, {
           url: buildPollQrStatusUrl(session.baseUrl, session.qrToken),
           method: 'GET',
           headers: buildPollQrStatusHeaders(),
@@ -877,7 +1043,7 @@ export class WechatRuntimeCoordinator {
         ) {
           return { status: 'waiting', expiresAt: session.expiresAt };
         }
-        throw error;
+        throw sanitizeQrError(error, 'ilink_qr_poll_failed');
       }
       if (this.closed || !this.qrSessions.has(loginId)) {
         return { status: 'not_found' };
@@ -894,6 +1060,8 @@ export class WechatRuntimeCoordinator {
       }
       if (polled.status === 'expired') {
         this.qrSessions.delete(loginId);
+        this.reconcileSleeps.wakeAll();
+        void this.reconcileNow().catch(() => {});
         return { status: 'expired' };
       }
 
@@ -937,13 +1105,19 @@ export class WechatRuntimeCoordinator {
   }
 
   cancelQrLogin(loginId: string): CancelQrLoginOutput {
-    return { cancelled: this.qrSessions.delete(loginId) };
+    const cancelled = this.qrSessions.delete(loginId);
+    if (cancelled && !this.closed) {
+      this.reconcileSleeps.wakeAll();
+      void this.reconcileNow().catch(() => {});
+    }
+    return { cancelled };
   }
 
   async cleanup(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     this.qrSessions.clear();
+    this.pendingQrAccounts.clear();
     this.reconcileSleeps.close();
     const workers = [...this.workers.values()];
     this.workers.clear();
