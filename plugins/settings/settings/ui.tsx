@@ -17,7 +17,17 @@
  * under the License.
  */
 
-import { cleanup, effect, keymap, lifecycle, platform, signal, untracked, type JSX } from 'nsh';
+import {
+  cleanup,
+  computed,
+  effect,
+  keymap,
+  lifecycle,
+  platform,
+  signal,
+  untracked,
+  type JSX,
+} from 'nsh';
 import type { UiModule, UiViewProps } from '../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
@@ -328,7 +338,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     blocked: operations.busy,
     recover,
   });
-  const reservedSlashTriggers = () =>
+  const reservedSlashTriggers = computed(() =>
     collectReservedSlashTriggers(
       runtime
         .contributions()
@@ -337,7 +347,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             ? [contribution.declaration.trigger]
             : [],
         ),
-    );
+    ),
+  );
   const invokeOwn = (id: string, argument?: string) => {
     const command = runtime
       .contributions()

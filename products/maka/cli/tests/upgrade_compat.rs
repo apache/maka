@@ -2819,6 +2819,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 && prefs["decisions"]["recommendSkills"].is_boolean(),
             "assistantPreferences missing decisions policy after upgrade: {prefs}"
         );
+        assert!(
+            prefs["promptTemplates"].is_array(),
+            "assistantPreferences missing promptTemplates after upgrade: {prefs}"
+        );
 
         // Sessions & full history deserialization.
         for session_id in [
@@ -3158,6 +3162,50 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             "{prefs_decisions}"
         );
 
+        let prompt_templates_updated = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs_decisions["revision"],
+                "mutation": {
+                    "kind": "prompt_templates",
+                    "templates": [{
+                        "id": "compat-tpl-1",
+                        "name": "/Review_PR",
+                        "title": "Code review",
+                        "content": "Review the diff carefully.",
+                        "updatedAt": 1_700_000_000_000u64
+                    }]
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            prompt_templates_updated["kind"], "committed",
+            "{prompt_templates_updated}"
+        );
+        let prefs_prompt_templates = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            prefs_prompt_templates["promptTemplates"],
+            json!([{
+                "id": "compat-tpl-1",
+                "name": "review_pr",
+                "title": "Code review",
+                "content": "Review the diff carefully.",
+                "updatedAt": 1_700_000_000_000u64
+            }]),
+            "{prefs_prompt_templates}"
+        );
+
         let updated_conn = call(
             &client,
             "settings",
@@ -3191,7 +3239,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             "settings",
             "updateAssistantPreferences",
             json!({
-                "expectedRevision": prefs_decisions["revision"],
+                "expectedRevision": prefs_prompt_templates["revision"],
                 "mutation": {"kind": "memory", "value": {"enabled": true, "agentReadEnabled": true}}
             }),
             Attachments::new(),
