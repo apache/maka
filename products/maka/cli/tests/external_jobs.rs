@@ -2609,15 +2609,41 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
         let cancel = rig.controller.event("ACP-manual", "cancel_pending").await?;
         let rejected = steer("unexpected", Some(&manual)).await?;
         assert_eq!(rejected["reason"], "turn_stopped", "{rejected}");
-        let error = steer("unexpected", None)
-            .await
-            .expect_err("manual stop still owns the session");
-        assert!(error.contains("agent_admission_failed"), "{error}");
+        let after_manual = steer("ACP-steer-after-manual-stop", None).await?;
+        let after_manual_msg = after_manual["messageId"]
+            .as_str()
+            .ok_or_else(|| format!("queued messageId missing: {after_manual}"))?
+            .to_owned();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !rig.controller
+                .events()
+                .iter()
+                .any(|e| e["kind"] == "ready" && e["job"] == "ACP-steer-after-manual-stop"),
+            "follow-up must wait while manual stop still owns the session"
+        );
         rig.controller.send(
             cancel["pid"].as_u64().unwrap(),
             json!({"action":"release_cancel"}),
         )?;
         terminal_state(&sdk, &session, &manual, "cancelled").await?;
+        rig.controller
+            .event("ACP-steer-after-manual-stop", "ready")
+            .await?;
+        let after_manual_run = loop {
+            let work = query(
+                &sdk,
+                "agent",
+                "work",
+                json!({"sessionId":session,"target":{"kind":"message","messageId":after_manual_msg}}),
+            )
+            .await?;
+            if work["kind"] == "delivered" {
+                break work["execution"]["runId"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        terminal_state(&sdk, &session, &after_manual_run, "completed").await?;
         sdk.close().await?;
         rig.clients.pop();
         rig.hosts[0].quit(&mut anchor).await?;

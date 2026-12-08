@@ -178,7 +178,6 @@ impl Owner {
                 command,
                 contents,
                 followup: None,
-                work_fence: None,
             },
             completion: completion_request
                 .map(|request| self.completion_statement(session, &source_message_id, request))
