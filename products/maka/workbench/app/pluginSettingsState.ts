@@ -869,7 +869,7 @@ export function createPluginSettings(
       return operations.run(
         async () => {
           updateCheckGeneration += 1;
-          if (checkingUpdate() === group.id) checkingUpdate.set(null);
+          checkingUpdate.set(null);
           updatingCommunity.set(repo);
           if (updateFeedback()?.groupId === group.id) updateFeedback.set(null);
           const keepSelected = selected()?.instance ?? null;

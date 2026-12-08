@@ -485,6 +485,34 @@ test('inferCommunityRepoFromBaseName and matchCommunityRepo handle community slu
     undefined,
   );
   assert.equal(findCommunityGroup([acmeGroup], 'ACME/demo', 'community.demo'), acmeGroup);
+
+  const [customGroup] = groupManagedInstances([
+    makeInstance({
+      path: ['custom-demo'],
+      packageId: 'community.demo',
+      usePackage: 'ui',
+      removable: true,
+    }),
+  ]);
+  const acmeRepo = {
+    name: 'ACME/demo',
+    id: 'community.demo',
+    installable: true,
+    version: 'v2.0.0',
+  };
+  const recorded = { 'acme/demo': 'community.demo' };
+  assert.equal(matchCommunityRepo(customGroup, [evilClone], recorded), null);
+  assert.equal(matchCommunityRepo(customGroup, [evilClone, acmeRepo], recorded), acmeRepo);
+  assert.equal(resolveCommunityRepoSlug(customGroup, [evilClone], recorded), 'acme/demo');
+  assert.equal(
+    findCommunityGroup([customGroup], 'evil/demo', 'community.demo', recorded),
+    undefined,
+  );
+  assert.equal(
+    findCommunityGroup([customGroup], 'ACME/demo', 'community.demo', recorded),
+    customGroup,
+  );
+  assert.equal(findCommunityGroup([customGroup], 'ACME/demo', undefined, recorded), customGroup);
 });
 
 test('buildUpgradeCompositionEdits removes replaced entries before same-name insertions on shape switches', () => {

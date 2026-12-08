@@ -398,11 +398,13 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
             description={
               updating() || checking()
                 ? communitySlug()!
-                : updateInfo()
-                  ? (updateInfo()!.transition ?? communitySlug()!)
-                  : feedback()
-                    ? feedback()!.text
-                    : communitySlug()!
+                : feedback()?.kind === 'error'
+                  ? feedback()!.text
+                  : updateInfo()
+                    ? (updateInfo()!.transition ?? communitySlug()!)
+                    : feedback()
+                      ? feedback()!.text
+                      : communitySlug()!
             }
             tone={feedback()?.kind === 'error' ? 'danger' : undefined}
             trailing={

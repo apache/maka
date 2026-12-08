@@ -174,6 +174,17 @@ export function inferCommunityRepoFromBaseName(baseName: string): string | null 
   return `${owner}/${repo}`;
 }
 
+function recordedCommunityReposForPackage(
+  packageId: string,
+  installedCommunityIds: Readonly<Record<string, string>>,
+): string[] {
+  const repos: string[] = [];
+  for (const [repoName, recordedId] of Object.entries(installedCommunityIds)) {
+    if (recordedId === packageId) repos.push(repoName);
+  }
+  return repos;
+}
+
 export function findCommunityGroup<
   G extends Pick<PluginEntryGroup, 'baseName' | 'primary' | 'members'>,
 >(
@@ -190,12 +201,23 @@ export function findCommunityGroup<
       (!packageId || group.primary.package.id === packageId),
   );
   if (byRepo) return byRepo;
-  const resolvedId = packageId || installedCommunityIds[repo];
+  const recordedIdForRepo = Object.entries(installedCommunityIds).find(
+    ([repoName]) => repoName.toLowerCase() === lower,
+  )?.[1];
+  const resolvedId = packageId || recordedIdForRepo;
   if (!resolvedId) return undefined;
   return removableGroups.find((group) => {
+    if (group.primary.package.id !== resolvedId) return false;
     const inferred = inferCommunityRepoFromBaseName(group.baseName);
-    if (inferred && inferred.toLowerCase() !== lower) return false;
-    return group.primary.package.id === resolvedId;
+    if (inferred) return inferred.toLowerCase() === lower;
+    const recordedRepos = recordedCommunityReposForPackage(
+      group.primary.package.id,
+      installedCommunityIds,
+    );
+    if (recordedRepos.length > 0) {
+      return recordedRepos.some((repoName) => repoName.toLowerCase() === lower);
+    }
+    return true;
   });
 }
 
@@ -215,8 +237,15 @@ export function matchCommunityRepo<T extends CommunityRepoMetadata>(
       ) ?? null
     );
   }
-  const byRecorded = repos.find((repo) => installedCommunityIds[repo.name] === packageId);
-  if (byRecorded) return byRecorded;
+  const recordedRepos = recordedCommunityReposForPackage(packageId, installedCommunityIds);
+  if (recordedRepos.length > 0) {
+    const needles = new Set(recordedRepos.map((repoName) => repoName.toLowerCase()));
+    return (
+      repos.find(
+        (repo) => needles.has(repo.name.toLowerCase()) && (!repo.id || repo.id === packageId),
+      ) ?? null
+    );
+  }
   return repos.find((repo) => repo.id === packageId) ?? null;
 }
 
@@ -237,11 +266,11 @@ export function resolveCommunityRepoSlug(
   }
   const matched = matchCommunityRepo(group, repos, installedCommunityIds);
   if (matched) return matched.name;
-  const packageId = group.primary.package.id;
-  for (const [repoName, recordedId] of Object.entries(installedCommunityIds)) {
-    if (recordedId === packageId) return repoName;
-  }
-  return null;
+  const recordedRepos = recordedCommunityReposForPackage(
+    group.primary.package.id,
+    installedCommunityIds,
+  );
+  return recordedRepos[0] ?? null;
 }
 
 export function isRemovablePluginGroup(
