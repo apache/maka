@@ -93076,9 +93076,20 @@ export const contracts: {
                       name: {
                         type: 'string',
                       },
+                      package: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/PackageRef',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
                       configuration: {
                         type: 'object',
                         additionalProperties: true,
+                        default: {},
                       },
                       bindings: {
                         type: 'object',
@@ -93088,10 +93099,11 @@ export const contracts: {
                             $ref: '#/$defs/Target',
                           },
                         },
+                        default: {},
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'name', 'configuration', 'bindings'],
+                    required: ['kind', 'name'],
                   },
                   {
                     type: 'object',
@@ -94137,6 +94149,9 @@ export const contracts: {
                   package: {
                     $ref: '#/$defs/PackageRef',
                   },
+                  version: {
+                    type: ['string', 'null'],
+                  },
                   presentation: {
                     $ref: '#/$defs/PackagePresentation',
                     default: {
@@ -94156,6 +94171,9 @@ export const contracts: {
                     type: 'boolean',
                   },
                   parentDisabled: {
+                    type: 'boolean',
+                  },
+                  removable: {
                     type: 'boolean',
                   },
                   desktopCapabilities: {
