@@ -174,12 +174,7 @@ impl Executors {
         if let Some(configuration) =
             external.filter(|configuration| configuration.enabled_runtimes().next().is_some())
         {
-            let services = context.services();
-            let declaration =
-                services.binding(&maka_plugin_core::contract::ServiceTarget::Export {
-                    name: maka_agent_api::EXPORT.into(),
-                })?;
-            let owner = external::External::capture(context, configuration, declaration)?;
+            let owner = external::External::capture(context, configuration)?;
             let backend = Backend {
                 accepted: Accepted {
                     selection: Selection {

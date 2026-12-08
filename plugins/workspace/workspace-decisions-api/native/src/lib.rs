@@ -247,6 +247,9 @@ impl Handler for Service {
     }
 }
 impl NativeOwner for Service {
+    fn execution_basis(&self) -> Option<Value> {
+        self.0.storage.execution_basis()
+    }
     fn prepare_retirement(
         &self,
     ) -> Option<Box<dyn maka_host_runtime::application::NativeRetirement>> {
