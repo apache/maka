@@ -22,6 +22,7 @@ import { cleanup, keyboardFrame, mount, safeArea, Scroll, signal, Text, View } f
 import { initializeAppearance } from '../workbench/app/appearance';
 import { PANEL_INSET } from '../workbench/app/chrome';
 import { initializeComposerToolbar } from '../workbench/app/composerToolbar';
+import { initializePromptTemplates } from '../workbench/app/promptTemplates';
 import { Icon } from '../workbench/app/Icon';
 import { currentLocale, resolveUiLocale, tr } from '../workbench/app/locale';
 import { installWorkbenchLocaleCatalog } from '../workbench/app/localeCatalog';
@@ -113,6 +114,7 @@ export default function App() {
   installWebWorkbenchModules();
   void initializeAppearance();
   initializeComposerToolbar();
+  initializePromptTemplates();
   initializeSidebarPreferences();
 
   const ready = signal(false);

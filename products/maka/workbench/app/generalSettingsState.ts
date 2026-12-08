@@ -80,9 +80,12 @@ type GlobalEditor = {
   id: number;
   document: { basis: GlobalInstructions; content: string; conflict: boolean } | null;
 };
-// The look is the window's own and saved as it changes: its page has no form.
-type AppearanceEditor = { kind: 'theme'; id: number } | { kind: 'appIcon'; id: number };
-type Editor = PreferencesEditor | GlobalEditor | AppearanceEditor;
+// Window-owned pages save as they change and have no server preference form.
+type LocalEditor =
+  | { kind: 'theme'; id: number }
+  | { kind: 'appIcon'; id: number }
+  | { kind: 'promptTemplates'; id: number };
+type Editor = PreferencesEditor | GlobalEditor | LocalEditor;
 export type GeneralSettingsSnapshot = {
   facts: SettingsAssistantPreferences | null;
   editor: Editor | null;
@@ -91,7 +94,7 @@ export type GeneralSettingsSnapshot = {
 type PreferencesAction = {
   view: number;
   policyRevision: number | null;
-  kind: 'root' | PreferencesEditor['kind'] | AppearanceEditor['kind'];
+  kind: 'root' | PreferencesEditor['kind'] | LocalEditor['kind'];
 };
 export type GeneralAction =
   | PreferencesAction
@@ -133,7 +136,7 @@ export function createGeneralSettings(
           ? { source: form.document.basis.source, revision: form.document.basis.revision }
           : null,
       };
-    if (form?.kind === 'theme' || form?.kind === 'appIcon')
+    if (form?.kind === 'theme' || form?.kind === 'appIcon' || form?.kind === 'promptTemplates')
       return { view: view(), policyRevision: facts()?.revision ?? null, kind: form.kind };
     return {
       view: view(),
@@ -524,22 +527,24 @@ export function createGeneralSettings(
         ? tr('appIcon.title')
         : editor()?.kind === 'theme'
           ? tr('Theme')
-          : editor()?.kind === 'dictation'
-            ? tr('Dictation')
-            : editor()?.kind === 'personalization'
-              ? tr('Personalization')
-              : editor()?.kind === 'shell'
-                ? tr('Bash tool shell')
-                : editor()?.kind === 'globalInstructions'
-                  ? tr('Global instructions')
-                  : editor()?.kind === 'compaction'
-                    ? tr('Compaction prompt')
-                    : editor()?.kind === 'predictions'
-                      ? tr('Message predictions')
-                      : tr('General'),
+          : editor()?.kind === 'promptTemplates'
+            ? tr('Prompt templates')
+            : editor()?.kind === 'dictation'
+              ? tr('Dictation')
+              : editor()?.kind === 'personalization'
+                ? tr('Personalization')
+                : editor()?.kind === 'shell'
+                  ? tr('Bash tool shell')
+                  : editor()?.kind === 'globalInstructions'
+                    ? tr('Global instructions')
+                    : editor()?.kind === 'compaction'
+                      ? tr('Compaction prompt')
+                      : editor()?.kind === 'predictions'
+                        ? tr('Message predictions')
+                        : tr('General'),
     open: ({ request, kind }: { request: GeneralAction; kind: PreferencesEditor['kind'] }) =>
       open(request, kind),
-    openAppearance({ request, kind }: { request: GeneralAction; kind: AppearanceEditor['kind'] }) {
+    openAppearance({ request, kind }: { request: GeneralAction; kind: LocalEditor['kind'] }) {
       if (request.kind !== 'root' || !current(request)) return;
       cancelRead();
       editor.set({ kind, id: view() });
@@ -699,7 +704,8 @@ export function createGeneralSettings(
         form.kind === 'globalInstructions' ||
         form.kind === 'dictation' ||
         form.kind === 'theme' ||
-        form.kind === 'appIcon'
+        form.kind === 'appIcon' ||
+        form.kind === 'promptTemplates'
       )
         return;
       if (form.kind === 'shell') {

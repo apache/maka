@@ -81,6 +81,10 @@ import {
   initializeComposerToolbar,
 } from '../../../products/maka/workbench/app/composerToolbar';
 import {
+  initializePromptTemplates,
+  promptTemplates,
+} from '../../../products/maka/workbench/app/promptTemplates';
+import {
   initializeUiScale,
   uiScale,
   type UiScaleSnapshot,
@@ -238,6 +242,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const mcp = createMcpSettings(host, operations, configurationWorkspace);
   initializeAppearance();
   initializeComposerToolbar();
+  initializePromptTemplates();
   initializeUiScale(restored?.scale);
   void general.initializeLanguage().catch(operations.report);
   const mountPage = (
@@ -410,8 +415,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       },
       general: {
         kind: 'settings',
-        search: () =>
-          settingsItems('general').filter((item) => {
+        search: () => [
+          ...settingsItems('general').filter((item) => {
             if (item.id === 'app-icon') return supportsAppIcon;
             if (item.id === 'interface-scale')
               return uiScale.supported || platform.idiom === 'terminal';
@@ -428,14 +433,46 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               return composerToolbar.supported;
             return true;
           }),
+          ...promptTemplates.templates().map((template) => ({
+            id: `prompt-template:${template.id}`,
+            title: template.title ? `/${template.name} · ${template.title}` : `/${template.name}`,
+            keywords: [
+              template.name,
+              template.title,
+              'prompt',
+              'template',
+              'shortcut',
+              'slash',
+              '快捷提示词',
+              '提示词',
+              '模板',
+            ].filter(Boolean),
+          })),
+        ],
         render: (props) => {
           const adding = signal(false);
           const openDictation = signal(false);
+          const openPromptTemplates = signal(false);
+          const createPromptTemplate = signal(0);
           effect(() => {
             if (!openDictation() || general.disabled()) return;
             untracked(() => {
               openDictation.set(false);
               general.open({ request: general.action(), kind: 'dictation' });
+            });
+          });
+          effect(() => {
+            if (!openPromptTemplates() || !active('general')()) return;
+            const request = general.action();
+            untracked(() => {
+              if (request.kind === 'promptTemplates') {
+                openPromptTemplates.set(false);
+                return;
+              }
+              if (request.kind === 'root') {
+                openPromptTemplates.set(false);
+                general.openAppearance({ request, kind: 'promptTemplates' });
+              }
             });
           });
           const finish = () => {
@@ -489,15 +526,26 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                   <BrandIcon id="deepseek" />
                 </If>
               ),
+              action: () =>
+                !adding() && general.editor()?.kind === 'promptTemplates'
+                  ? {
+                      label: tr('New template'),
+                      run: () => createPromptTemplate.set(createPromptTemplate() + 1),
+                    }
+                  : null,
               nested: () => adding() || general.editor() !== null,
               navigation: () => (adding() ? form.navigation() : general.navigation()),
               back,
               leave: (next) => (adding() ? form.leave(next) : general.leave(next)),
               revealTarget(id) {
                 openDictation.set(id === 'enable-dictation' || id === 'microphone');
+                openPromptTemplates.set(
+                  id === 'prompt-templates' || id.startsWith('prompt-template:'),
+                );
                 return id;
               },
               returnToRoot: () => {
+                openPromptTemplates.set(false);
                 if (adding()) finish();
                 if (general.editor() !== null) general.back();
               },
@@ -507,7 +555,13 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             () => (
               <If
                 when={adding()}
-                else={<GeneralSettings owner={general} addConnection={() => void open()} />}
+                else={
+                  <GeneralSettings
+                    owner={general}
+                    addConnection={() => void open()}
+                    createPromptTemplate={() => createPromptTemplate()}
+                  />
+                }
               >
                 <If
                   when={form.editor() !== null}

@@ -25,9 +25,11 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { Composer } from './Composer';
 import { initializeComposerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
+import { initializePromptTemplates } from '../../../../products/maka/workbench/app/promptTemplates';
 
 export function activate(): UiActivation<JSX.Element> {
   initializeComposerToolbar();
+  initializePromptTemplates();
   return {
     exports: {
       composer: {

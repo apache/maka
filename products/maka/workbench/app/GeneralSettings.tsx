@@ -38,6 +38,8 @@ import {
   type GeneralSettingsOwner,
 } from './generalSettingsState.ts';
 import { ComposerToolbarSettings } from './ComposerToolbarSettings';
+import { PromptTemplatesSettings } from './PromptTemplatesSettings';
+import { promptTemplates } from './promptTemplates';
 import { composerToolbar } from './composerToolbar';
 import { appUpdater } from './appUpdater';
 import { UiScaleSettings } from './UiScaleSettings';
@@ -94,7 +96,11 @@ const avatarChoices = [
   { avatar: 'amber', label: 'Amber avatar' },
 ] satisfies { avatar: Avatar | null; label: MessageKey }[];
 
-export function GeneralSettings(props: { owner: GeneralSettingsOwner; addConnection: () => void }) {
+export function GeneralSettings(props: {
+  owner: GeneralSettingsOwner;
+  addConnection: () => void;
+  createPromptTemplate?: () => number;
+}) {
   const owner = props.owner;
   return (
     <>
@@ -108,6 +114,8 @@ export function GeneralSettings(props: { owner: GeneralSettingsOwner; addConnect
             return <DictationSettings addConnection={props.addConnection} />;
           if (request.kind === 'appIcon') return <AppIconSettings />;
           if (request.kind === 'theme') return <ThemeEditor />;
+          if (request.kind === 'promptTemplates')
+            return <PromptTemplatesSettings createTrigger={props.createPromptTemplate} />;
           if (request.kind === 'predictions')
             return <PredictionSettings owner={owner} request={request} />;
           return <PreferenceEditor owner={owner} request={request} />;
@@ -308,6 +316,22 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
               />
             </SettingsAnchor>
           </If>
+          <SettingsAnchor id="prompt-templates">
+            <SettingsRow
+              label={tr('Prompt templates')}
+              description={
+                promptTemplates.templates().length > 0
+                  ? tr('promptTemplates.count', { count: promptTemplates.templates().length })
+                  : tr('Reusable / shortcuts for the composer.')
+              }
+              accessibilityLabel={tr('Manage prompt templates')}
+              opens
+              onPress={inputAction(owner.openAppearance, {
+                request,
+                kind: 'promptTemplates' as const,
+              })}
+            />
+          </SettingsAnchor>
         </SettingsSection>
       </SettingsAnchor>
       <UpdatesSection />
