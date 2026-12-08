@@ -286,6 +286,7 @@ export function renderInnoSetupScript({
   setupBaseName,
   version,
   iconPath,
+  wizardSmallImagePath = null,
   channel = 'nightly',
 }) {
   assertChannel(channel, version);
@@ -317,12 +318,21 @@ export function renderInnoSetupScript({
     'OutputBaseFilename=' + esc(setupBaseName),
     'Compression=lzma2',
     'SolidCompression=yes',
-    'WizardStyle=modern',
+    'WizardStyle=modern dynamic',
+    'WizardResizable=yes',
     'CloseApplications=force',
     'ChangesEnvironment=yes',
     'UninstallDisplayIcon={app}\\maka-desktop-shell.exe',
     isRelease ? 'UninstallDisplayName=Maka' : 'UninstallDisplayName=Maka (Nightly)',
     ...(iconPath ? ['SetupIconFile=' + esc(iconPath)] : []),
+    ...(wizardSmallImagePath
+      ? [
+          'WizardSmallImageFile=' + esc(wizardSmallImagePath),
+          'WizardSmallImageFileDynamicDark=' + esc(wizardSmallImagePath),
+          'WizardSmallImageBackColor=clNone',
+          'WizardSmallImageBackColorDynamicDark=clNone',
+        ]
+      : []),
     '',
     '[Tasks]',
     'Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked',
@@ -576,6 +586,10 @@ export async function packageNightly({
 
       const issPath = join(stage, 'Maka.iss');
       const iconPath = join(repositoryRoot, 'products/maka/desktop-shell/maka.ico');
+      const wizardSmallImagePath = join(
+        repositoryRoot,
+        'products/maka/workbench/assets/app-icons/sky.png',
+      );
       const setupBaseName = installerName.replace(/\.exe$/iu, '');
       await writeFile(
         issPath,
@@ -585,6 +599,7 @@ export async function packageNightly({
           setupBaseName,
           version,
           iconPath: existsSync(iconPath) ? iconPath : null,
+          wizardSmallImagePath: existsSync(wizardSmallImagePath) ? wizardSmallImagePath : null,
           channel,
         }),
         'utf8',
