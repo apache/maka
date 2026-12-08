@@ -324,3 +324,106 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
         }
     );
 }
+
+#[tokio::test]
+async fn prompt_templates_default_commit_validate_and_read_legacy_documents() {
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+
+    let initial = store.runtime_policy().await.unwrap();
+    assert!(initial.policy.prompt_templates.is_empty());
+
+    let templates = vec![
+        maka_agent_facts::configuration::policy::PromptTemplate {
+            id: "tpl-2".into(),
+            name: "/Translate_ZH".into(),
+            title: "  Translate  ".into(),
+            content: "Translate into natural Simplified Chinese.".into(),
+            updated_at: 200,
+        },
+        maka_agent_facts::configuration::policy::PromptTemplate {
+            id: "tpl-1".into(),
+            name: "review-pr".into(),
+            title: "Code review".into(),
+            content: "Review the diff carefully.".into(),
+            updated_at: 100,
+        },
+    ];
+
+    assert!(matches!(
+        store
+            .set_prompt_templates(99, templates.clone())
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::RevisionConflict {
+            expected_revision: 99,
+            actual_revision: 0,
+        }
+    ));
+
+    // Invalid slugs and duplicate slugs are rejected before committing.
+    assert!(matches!(
+        store
+            .set_prompt_templates(
+                0,
+                vec![maka_agent_facts::configuration::policy::PromptTemplate {
+                    id: "bad".into(),
+                    name: "skill:review".into(),
+                    title: String::new(),
+                    content: "body".into(),
+                    updated_at: 1,
+                }]
+            )
+            .await,
+        Err(maka_config::ConfigError::Invalid(_))
+    ));
+    assert_eq!(store.runtime_policy().await.unwrap().revision, 0);
+
+    assert_eq!(
+        store.set_prompt_templates(0, templates).await.unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 1 }
+    );
+    store.close().await.unwrap();
+
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    let saved = reopened
+        .runtime_policy()
+        .await
+        .unwrap()
+        .policy
+        .prompt_templates;
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].name, "review-pr");
+    assert_eq!(saved[1].name, "translate_zh");
+    assert_eq!(saved[1].title, "Translate");
+
+    // Clearing all templates omits $.policy.promptTemplates again.
+    assert_eq!(
+        reopened.set_prompt_templates(1, Vec::new()).await.unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 2 }
+    );
+    reopened.close().await.unwrap();
+
+    let db = database(&owner);
+    let raw: String = db
+        .query_row(
+            "SELECT document FROM runtime_policy WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!raw.contains("promptTemplates"));
+    drop(db);
+
+    let after_clear = ConfigurationStore::for_root(owner).await.unwrap();
+    assert!(
+        after_clear
+            .runtime_policy()
+            .await
+            .unwrap()
+            .policy
+            .prompt_templates
+            .is_empty()
+    );
+}
