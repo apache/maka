@@ -1949,6 +1949,9 @@ export function QuickLauncher(
     }
     register(commands.launcher(), toggle);
   });
+  effect(() => {
+    if (props.opened() && quick.enabled()) void quick.ensureStarted();
+  });
   return (
     <>
       <Each of={quick.enabled() ? tools() : []} key={(tool: UiContributionRef) => tool.key}>

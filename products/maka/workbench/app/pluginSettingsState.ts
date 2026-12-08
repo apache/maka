@@ -37,7 +37,7 @@ import type {
   Target,
   ManagementResultForDeploymentRef,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import type { SettingsOperations } from './settingsOperations';
+import { readManagedInstances, type SettingsOperations } from './settingsOperations';
 import { createRootUiSettings } from './rootUiSettingsState';
 import { createSettingsDiscard } from './settingsDiscard';
 import { allocateGroupBase, groupManagedInstances, type PluginEntryGroup } from './pluginGrouping';
@@ -423,37 +423,20 @@ export function createPluginSettings(
       loading.set(true);
     });
     try {
-      const first = await host.query('management', 'instances', {
-        kind: 'start',
-      });
-      if (!visible() || reading !== generation) return;
-      const instances = [...first.instances];
-      let after = first.next ?? null;
-      while (after !== null) {
-        const next = await host.query('management', 'instances', {
-          kind: 'continue',
-          source: first.source,
-          after,
-        });
-        if (!visible() || reading !== generation) return;
-        if (!same(next.source, first.source))
-          throw new UiError('Plugin inventory changed its source while reading.');
-        if (same(next.next, after)) throw new UiError('Plugin inventory paging did not advance.');
-        instances.push(...next.instances);
-        after = next.next ?? null;
-      }
-      if (!visible() || reading !== generation) return;
+      const result = await readManagedInstances(host, () => visible() && reading === generation);
+      if (!result || !visible() || reading !== generation) return;
+      const { source, instances } = result;
       const retained = keep
         ? (instances.find((instance) => same(instance.instance, keep)) ?? null)
         : null;
       const groups = groupManagedInstances(instances);
       const retainedGroup = groupFor(retained, groups);
       batch(() => {
-        inventory.set({ source: first.source, instances });
+        inventory.set({ source, instances });
         selected.set(retainedGroup?.primary ?? retained);
         loading.set(false);
       });
-      if (retainedGroup) await readGroupFields(retainedGroup, first.source);
+      if (retainedGroup) await readGroupFields(retainedGroup, source);
     } catch (reason) {
       if (visible() && reading === generation) operations.report(reason);
     } finally {

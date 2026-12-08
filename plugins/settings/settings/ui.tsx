@@ -287,44 +287,40 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       }
     });
   };
-  const recover = () =>
-    operations.recover(async (original, value) => {
-      if (original.endpoint === 'agent' && original.method === 'updateGlobalInstructions')
-        await general.recovered(value);
-      else if (
-        original.endpoint === 'agent' &&
-        ['saveRole', 'deleteRole'].includes(original.method)
-      )
-        await roles.recovered(value);
-      else if (original.endpoint === 'web') await webSearch.load();
-      else if (original.endpoint === 'decisions_api') await decisionModel.load();
-      else if (original.endpoint === 'skills') skills.recovered();
-      else if (
-        original.endpoint === 'agent' &&
-        ['manageMcpServer', 'setProjectMcpDecision'].includes(original.method)
-      )
-        mcp.recovered();
-      else if (original.endpoint === 'agent' && original.method === 'selectWorkspace')
-        configurationWorkspace.recovered(value);
-      else if (original.endpoint === 'management') {
-        if (original.method === 'configureBatch') refreshRecoveredDeployment();
-        else {
-          plugins.reset();
-          externalAgents.reset();
-        }
-      } else if (original.method === 'updateAssistantPreferences') {
-        general.reset();
-        await decisionModel.loadPreferences();
-      } else if (original.method === 'updateNetwork') network.reset();
-      else if (original.method === 'storageCleanup') storage.reload();
+  operations.onRecovered(async (original, value) => {
+    if (original.endpoint === 'agent' && original.method === 'updateGlobalInstructions')
+      await general.recovered(value);
+    else if (original.endpoint === 'agent' && ['saveRole', 'deleteRole'].includes(original.method))
+      await roles.recovered(value);
+    else if (original.endpoint === 'web') await webSearch.load();
+    else if (original.endpoint === 'decisions_api') await decisionModel.load();
+    else if (original.endpoint === 'skills') skills.recovered();
+    else if (
+      original.endpoint === 'agent' &&
+      ['manageMcpServer', 'setProjectMcpDecision'].includes(original.method)
+    )
+      mcp.recovered();
+    else if (original.endpoint === 'agent' && original.method === 'selectWorkspace')
+      configurationWorkspace.recovered(value);
+    else if (original.endpoint === 'management') {
+      if (original.method === 'configureBatch') refreshRecoveredDeployment();
       else {
-        connections.reset();
+        plugins.reset();
+        externalAgents.reset();
       }
-    });
+    } else if (original.method === 'updateAssistantPreferences') {
+      general.reset();
+      await decisionModel.loadPreferences();
+    } else if (original.method === 'updateNetwork') network.reset();
+    else if (original.method === 'storageCleanup') storage.reload();
+    else {
+      connections.reset();
+    }
+  });
   createPendingRecovery({
     pending: () => !operations.pendingKnown() || operations.pending().length > 0,
     blocked: operations.busy,
-    recover,
+    recover: () => operations.recover(),
   });
   const invokeOwn = (id: string, argument?: string) => {
     const command = runtime

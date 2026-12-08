@@ -30,6 +30,7 @@ import {
   signal,
   Storage,
   Scroll,
+  untracked,
   View,
   type JSX,
   type Signal,
@@ -40,7 +41,8 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { sameValue } from '../../../../plugins/shared/value';
 import type { Host } from './host';
-import { settingsValue } from './settingsOperations';
+import { createPendingRecovery } from './pendingRecovery';
+import { createSettingsOperations, readManagedInstances } from './settingsOperations';
 import type {
   UiContributionRef,
   UiRuntime,
@@ -72,10 +74,7 @@ import {
   disabledQuickToolPrefixes,
   groupQuickTools,
   isQuickToolInstance,
-  LEGACY_DISABLED_PLUGINS_KEY,
-  LegacyDisabledMigrationError,
   migrateLegacyDisabledPlugins,
-  pruneLegacyDisabledPlugins,
   quickToolGroupEnabled,
   quickToolGroups,
   quickToolToggleTargets,
@@ -95,38 +94,56 @@ import {
   settingsColumnStyle,
   settingsInset,
 } from './SettingsPage';
-import { errorMessage, errorText, renderText, UiError } from './text';
+import { ActionPending, errorText, renderText, UiError } from './text';
 
 export type { QuickToolsDeployment, QuickToolsInventory };
 
 export function createHostQuickToolsDeployment(host: Host): QuickToolsDeployment | undefined {
   if (!host.hasService('management')) return undefined;
+  const operations = createSettingsOperations(host);
+  const recoveredListeners = new Set<() => void>();
+  operations.onRecovered(() => {
+    for (const listener of [...recoveredListeners]) listener();
+  });
+  createPendingRecovery({
+    pending: () => !operations.pendingKnown() || operations.pending().length > 0,
+    blocked: operations.busy,
+    recover: () => operations.recover(),
+  });
   return {
-    async instances() {
-      const first = await host.query('management', 'instances', { kind: 'start' });
-      const instances = [...first.instances];
-      let after = first.next ?? null;
-      while (after !== null) {
-        const next = await host.query('management', 'instances', {
-          kind: 'continue',
-          source: first.source,
-          after,
-        });
-        if (!sameValue(next.source, first.source))
-          throw new UiError('Plugin inventory changed its source while reading.');
-        if (sameValue(next.next, after))
-          throw new UiError('Plugin inventory paging did not advance.');
-        instances.push(...next.instances);
-        after = next.next ?? null;
-      }
-      return { source: first.source, instances };
-    },
+    instances: () => readManagedInstances(host),
     async setEnabled(input) {
-      return settingsValue(
-        (await host.settingsMutation('management', 'setEnabled', input)).reply,
-      ) as ManagementResultForDeploymentRef;
+      await operations.ready();
+      if (!operations.pendingKnown() || operations.pending().length > 0 || operations.busy()) {
+        throw new ActionPending();
+      }
+      let outcome: ManagementResultForDeploymentRef | undefined;
+      let mutationError: unknown = null;
+      let ran = false;
+      await operations.run(async () => {
+        ran = true;
+        try {
+          outcome = (await operations.mutate(
+            'management',
+            'setEnabled',
+            input,
+          )) as ManagementResultForDeploymentRef;
+        } catch (reason) {
+          mutationError = reason;
+          throw reason;
+        }
+      });
+      if (mutationError !== null) throw mutationError;
+      if (!ran || outcome === undefined) throw new ActionPending();
+      return outcome;
     },
     watch: (source) => host.subscribe('management', 'watch', { source }),
+    busy: () => operations.busy() || !operations.pendingKnown() || operations.pending().length > 0,
+    whenIdle: () => operations.whenIdle(),
+    onRecovered(listener) {
+      recoveredListeners.add(listener);
+      return () => recoveredListeners.delete(listener);
+    },
   };
 }
 export type Attached = { tool: UiContributionRef; handle: QuickToolHandle };
@@ -134,31 +151,6 @@ export type Attached = { tool: UiContributionRef; handle: QuickToolHandle };
 const ENABLED_KEY = 'maka.quick-launcher.tools-enabled';
 const MAX_TOGGLE_ATTEMPTS = 2;
 const WATCH_RETRY_DELAYS_MS = [500, 1500, 5000] as const;
-const JOURNAL_BUSY_DELAYS_MS = [250, 500] as const;
-
-function isJournalBusy(reason: unknown): boolean {
-  const detail = errorMessage(reason);
-  return (
-    detail === 'client journal still has active preparation' ||
-    detail === 'client operation ended before dispatch'
-  );
-}
-
-function toQuickToolsError(reason: unknown): unknown {
-  if (reason instanceof LegacyDisabledMigrationError) {
-    return reason.code === 'conflict'
-      ? new UiError(
-          'Plugin configuration changed elsewhere. Discard this edit and refresh before trying again.',
-        )
-      : new UiError('Plugin change rejected: {reason}', {
-          reason: reason.reason ?? 'unknown',
-        });
-  }
-  if (isJournalBusy(reason)) {
-    return new UiError('Earlier settings actions must be resolved before another change.');
-  }
-  return reason;
-}
 
 export function quickPluginName(tool: UiContributionRef): string {
   const { presentation, package: owner } = tool.instance;
@@ -191,6 +183,8 @@ export type QuickTools = {
   /** Why a switch or deployment update could not be read or saved. */
   failure(): unknown;
   ready(): boolean;
+  refresh(): Promise<void>;
+  ensureStarted(): Promise<void>;
   whenIdle(): Promise<void>;
   plugins(): readonly QuickToolPlugin[];
   toolEnabled(tool: UiContributionRef): boolean;
@@ -258,14 +252,20 @@ export function createQuickTools(
       activeTimers.add(cancel);
     });
 
-  let hasResidualLegacyDisabled = false;
+  let migrationDone = deployment === undefined;
+  let watchRunning = false;
   let watchSubscription: { close(): Promise<void> } | null = null;
   let watchGeneration = 0;
+  const deploymentBusy = () => deployment?.busy?.() ?? false;
+
+  const applyInventory = (latest: QuickToolsInventory) => {
+    if (!sameValue(untracked(inventory), latest)) inventory.set(latest);
+  };
 
   const refreshInventory = async (): Promise<QuickToolsInventory | null> => {
     if (!deployment || !alive) return null;
     const latest = await deployment.instances();
-    if (alive) inventory.set(latest);
+    if (alive) applyInventory(latest);
     return latest;
   };
 
@@ -273,101 +273,125 @@ export function createQuickTools(
     if (!deployment?.watch || !alive) return;
     const ticket = ++watchGeneration;
     const isCurrent = () => alive && ticket === watchGeneration;
+    watchRunning = true;
     void (async () => {
       let source = initialSource;
-      let previousWatchSource: QuickToolsInventory['source'] | null = null;
       let stalledAttempts = 0;
-      while (isCurrent()) {
-        const startSource = source;
-        let advanced = false;
-        let stream: { next(): Promise<typeof source | null>; close(): Promise<void> } | undefined;
-        try {
-          stream = await deployment.watch!(source);
-          if (!isCurrent()) {
-            await stream.close();
-            return;
-          }
-          watchSubscription = stream;
-          for (;;) {
-            const nextSource = await stream.next();
-            if (!isCurrent()) return;
-            if (nextSource === null) break;
-            if (!sameValue(nextSource, source)) {
-              advanced = true;
-              stalledAttempts = 0;
+      try {
+        while (isCurrent()) {
+          const startSource = source;
+          let advanced = false;
+          let stream: { next(): Promise<typeof source | null>; close(): Promise<void> } | undefined;
+          try {
+            stream = await deployment.watch!(source);
+            if (!isCurrent()) {
+              await stream.close();
+              return;
             }
-            source = nextSource;
-            await refreshInventory();
+            watchSubscription = stream;
+            for (;;) {
+              const nextSource = await stream.next();
+              if (!isCurrent()) return;
+              if (nextSource === null) break;
+              if (!sameValue(nextSource, source)) {
+                advanced = true;
+                stalledAttempts = 0;
+              }
+              source = nextSource;
+              await refreshInventory();
+            }
+          } catch {
+            if (!isCurrent()) return;
+          } finally {
+            if (stream) {
+              if (watchSubscription === stream) watchSubscription = null;
+              await stream.close().catch(() => {});
+            }
           }
-        } catch {
           if (!isCurrent()) return;
-        } finally {
-          if (stream) {
-            if (watchSubscription === stream) watchSubscription = null;
-            await stream.close().catch(() => {});
+          const refreshed = await refreshInventory().catch(() => null);
+          if (!isCurrent()) return;
+          if (refreshed && !sameValue(refreshed.source, startSource)) {
+            source = refreshed.source;
+            stalledAttempts = 0;
+            continue;
           }
+          if (advanced) {
+            stalledAttempts = 0;
+            continue;
+          }
+          stalledAttempts += 1;
+          if (stalledAttempts > WATCH_RETRY_DELAYS_MS.length) return;
+          const delay = WATCH_RETRY_DELAYS_MS[stalledAttempts - 1]!;
+          if (!(await waitMs(delay)) || !isCurrent()) return;
         }
-        if (!isCurrent()) return;
-        const refreshed = await refreshInventory().catch(() => null);
-        if (!isCurrent()) return;
-        if (refreshed && !sameValue(refreshed.source, startSource)) {
-          source = refreshed.source;
-          previousWatchSource = startSource;
-          stalledAttempts = 0;
-          continue;
-        }
-        if (advanced) {
-          previousWatchSource = startSource;
-          stalledAttempts = 0;
-          continue;
-        }
-        const repeated =
-          previousWatchSource !== null && sameValue(previousWatchSource, startSource);
-        previousWatchSource = startSource;
-        stalledAttempts += 1;
-        if (stalledAttempts > WATCH_RETRY_DELAYS_MS.length) return;
-        const delay =
-          WATCH_RETRY_DELAYS_MS[
-            repeated
-              ? Math.min(stalledAttempts, WATCH_RETRY_DELAYS_MS.length) - 1
-              : stalledAttempts - 1
-          ]!;
-        if (!(await waitMs(delay)) || !isCurrent()) return;
+      } finally {
+        if (ticket === watchGeneration) watchRunning = false;
       }
     })();
   };
 
-  if (deployment) {
-    void track(async () => {
-      try {
-        const result = await migrateLegacyDisabledPlugins(Storage, deployment, {
-          shouldRetryError: async (reason, attempt) => {
-            if (!isJournalBusy(reason) || attempt >= JOURNAL_BUSY_DELAYS_MS.length) return false;
-            return waitMs(JOURNAL_BUSY_DELAYS_MS[attempt]!);
-          },
-        });
+  const loadOrMigrate = async () => {
+    if (!deployment || !alive) return;
+    try {
+      if (!migrationDone) {
+        const result = await migrateLegacyDisabledPlugins(Storage, deployment);
         if (!alive) return;
-        hasResidualLegacyDisabled = false;
+        migrationDone = true;
         batch(() => {
-          inventory.set(result.inventory);
+          applyInventory(result.inventory);
           failure.set(null);
           ready.set(true);
         });
-        startWatch(result.inventory.source);
-      } catch (reason) {
-        if (!alive) return;
-        hasResidualLegacyDisabled =
-          (await Storage.getItem(LEGACY_DISABLED_PLUGINS_KEY).catch(() => null)) !== null;
-        const fallback = await deployment.instances().catch(() => null);
-        if (!alive) return;
-        batch(() => {
-          if (fallback) inventory.set(fallback);
-          failure.set(toQuickToolsError(reason));
-          ready.set(fallback !== null);
-        });
-        if (fallback) startWatch(fallback.source);
+        if (!watchRunning) startWatch(result.inventory.source);
+        return;
       }
+      const latest = await deployment.instances();
+      if (!alive) return;
+      batch(() => {
+        applyInventory(latest);
+        failure.set(null);
+        ready.set(true);
+      });
+      if (!watchRunning) startWatch(latest.source);
+    } catch (reason) {
+      if (!alive) return;
+      const fallback = await deployment.instances().catch(() => null);
+      if (!alive) return;
+      batch(() => {
+        if (fallback) applyInventory(fallback);
+        failure.set(reason);
+        ready.set(fallback !== null);
+      });
+      if (fallback && !watchRunning) startWatch(fallback.source);
+    }
+  };
+
+  let refreshing: Promise<void> | null = null;
+  const refresh = () => {
+    if (!deployment || !alive) return Promise.resolve();
+    if (refreshing) return refreshing;
+    const next = track(loadOrMigrate).finally(() => {
+      if (refreshing === next) refreshing = null;
     });
+    refreshing = next;
+    return next;
+  };
+
+  const ensureStarted = () => {
+    if (!deployment || !alive) return Promise.resolve();
+    if (ready() && inventory() !== null && migrationDone && (watchRunning || !deployment.watch)) {
+      return Promise.resolve();
+    }
+    return refresh();
+  };
+
+  if (deployment) {
+    void refresh();
+    const stopRecovered = deployment.onRecovered?.(() => {
+      void refresh();
+    });
+    if (stopRecovered) cleanup(stopRecovered);
   }
 
   cleanup(() => {
@@ -441,7 +465,11 @@ export function createQuickTools(
           title: memberTools.length === 1 ? title(memberTools[0]!) : managedPluginName(uiMember),
           icon: uiMember.presentation?.icon,
           enabled: isEnabled,
-          canToggle: ready() && !mutating() && quickToolToggleTargets(group, !isEnabled).length > 0,
+          canToggle:
+            ready() &&
+            !mutating() &&
+            !deploymentBusy() &&
+            quickToolToggleTargets(group, !isEnabled).length > 0,
         };
       });
     }
@@ -460,14 +488,13 @@ export function createQuickTools(
   const disabledPrefixes = computed(() => disabledQuickToolPrefixes(inventory()?.instances ?? []));
 
   const toggleGroupById = (groupId: string, desiredEnabled: boolean) => {
-    if (!deployment || !ready() || mutating()) return;
+    if (!deployment || !ready() || mutating() || deploymentBusy()) return;
     mutating.set(true);
     void track(async () => {
       try {
         if (!alive) return;
         failure.set(null);
         let current = inventory() ?? (await deployment.instances());
-        let journalRetries = 0;
         for (let attempt = 0; attempt < MAX_TOGGLE_ATTEMPTS; attempt += 1) {
           const group = quickToolGroups(current.instances).find((item) => item.id === groupId);
           if (!group) {
@@ -480,24 +507,12 @@ export function createQuickTools(
             return;
           }
           const [primary, ...rest] = targets;
-          let result: ManagementResultForDeploymentRef;
-          try {
-            result = await deployment.setEnabled({
-              expectedRevision: current.source.revision,
-              instance: primary!.instance,
-              enabled: desiredEnabled,
-              ...(rest.length > 0 ? { related: rest.map((member) => member.instance) } : {}),
-            });
-          } catch (reason) {
-            if (isJournalBusy(reason) && journalRetries < JOURNAL_BUSY_DELAYS_MS.length) {
-              const delay = JOURNAL_BUSY_DELAYS_MS[journalRetries++]!;
-              if (!(await waitMs(delay)) || !alive) return;
-              current = await deployment.instances();
-              attempt -= 1;
-              continue;
-            }
-            throw reason;
-          }
+          const result = await deployment.setEnabled({
+            expectedRevision: current.source.revision,
+            instance: primary!.instance,
+            enabled: desiredEnabled,
+            ...(rest.length > 0 ? { related: rest.map((member) => member.instance) } : {}),
+          });
           if (result.status === 'conflict') {
             current = await deployment.instances();
             continue;
@@ -507,14 +522,6 @@ export function createQuickTools(
               reason: result.diagnostic ?? result.reason,
             });
           }
-          if (hasResidualLegacyDisabled) {
-            await pruneLegacyDisabledPlugins(
-              Storage,
-              group.members.map((member) => member.path),
-            ).catch(() => {});
-            hasResidualLegacyDisabled =
-              (await Storage.getItem(LEGACY_DISABLED_PLUGINS_KEY).catch(() => null)) !== null;
-          }
           await refreshInventory();
           return;
         }
@@ -522,7 +529,7 @@ export function createQuickTools(
           'Plugin configuration changed elsewhere. Discard this edit and refresh before trying again.',
         );
       } catch (reason) {
-        if (alive) failure.set(toQuickToolsError(reason));
+        if (alive) failure.set(reason);
       } finally {
         if (alive) mutating.set(false);
       }
@@ -561,8 +568,13 @@ export function createQuickTools(
     failure,
     tools,
     plugins,
-    ready: () => ready() && !mutating(),
-    whenIdle: () => pendingWork,
+    ready: () => ready() && !mutating() && !deploymentBusy(),
+    refresh,
+    ensureStarted,
+    whenIdle: async () => {
+      await pendingWork;
+      await deployment?.whenIdle?.();
+    },
     toolEnabled,
     togglePlugin,
     toggleTool,
@@ -798,6 +810,7 @@ export function QuickToolsSettings(props: {
   exitTool?: (() => void) | undefined;
 }): JSX.Element {
   const { quick } = props;
+  void quick.refresh();
   const plugins = quick.plugins;
   const selectedGroup = signal<string | null>(null);
   const selected = signal<UiContributionRef | null>(props.initialTool ?? null);

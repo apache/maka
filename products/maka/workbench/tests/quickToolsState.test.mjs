@@ -22,11 +22,11 @@ import test from 'node:test';
 import {
   disabledQuickToolPrefixes,
   groupQuickTools,
+  isPureQuickToolUiInstance,
   LEGACY_DISABLED_PLUGINS_KEY,
-  LegacyDisabledMigrationError,
   migrateDisabledPlugins,
   migrateLegacyDisabledPlugins,
-  pruneLegacyDisabledPlugins,
+  planLegacyDisabledMigration,
   quickToolGroups,
   quickToolToggleTargets,
   resolveQuickToolPage,
@@ -65,9 +65,6 @@ function makeMemoryStorage(initial = {}) {
     map,
     async getItem(key) {
       return map.has(key) ? map.get(key) : null;
-    },
-    async setItem(key, value) {
-      map.set(key, value);
     },
     async removeItem(key) {
       map.delete(key);
@@ -330,254 +327,111 @@ test('disabledQuickToolPrefixes collects all disabled quick tool contribution pa
   ]);
 });
 
-test('migrateLegacyDisabledPlugins migrates in place once, handles CAS conflict retry, and removes legacy key', async () => {
-  let revision = 4;
-  let conflictOnce = true;
-  const disabledSet = new Set(['id-already']);
-  const calls = [];
-  const baseInstances = () => [
+test('isPureQuickToolUiInstance distinguishes pure Quick Tool plugins from stage/root/command/renderer plugins', () => {
+  assert.equal(
+    isPureQuickToolUiInstance({
+      contributions: {
+        tool: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+        panel: { kind: 'view', contract: 'maka.quick-launcher.panel' },
+        prefs: { kind: 'settings', title: { fallback: 'Prefs' } },
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    isPureQuickToolUiInstance({
+      contributions: {
+        tool: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+        stage: { kind: 'stage', title: { fallback: 'Stage' } },
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    isPureQuickToolUiInstance({
+      contributions: {
+        tool: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+        cmd: { kind: 'command', title: { fallback: 'Cmd' } },
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    isPureQuickToolUiInstance({
+      contributions: {
+        tool: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+        renderer: { kind: 'tool_renderer', presentation: 'custom' },
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    isPureQuickToolUiInstance({
+      contributions: {
+        prefs: { kind: 'settings', title: { fallback: 'Only Settings' } },
+      },
+    }),
+    false,
+  );
+});
+
+test('planLegacyDisabledMigration and migrateLegacyDisabledPlugins migrate once and converge damaged JSON', async () => {
+  const instances = [
     makeManaged({
       instance: ['id-chat'],
       path: ['quick-chat-ui'],
       packageId: 'maka.quick-chat',
-      disabled: disabledSet.has('id-chat'),
       contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
-    }),
-    makeManaged({
-      instance: ['id-lib'],
-      path: ['quick-library-ui'],
-      packageId: 'maka.quick-library',
-      disabled: disabledSet.has('id-lib'),
-      contributions: {
-        links: { kind: 'view', contract: 'maka.quick-launcher.tool' },
-        snippets: { kind: 'view', contract: 'maka.quick-launcher.tool' },
-        notes: { kind: 'view', contract: 'maka.quick-launcher.tool' },
-      },
     }),
     makeManaged({
       instance: ['id-already'],
       path: ['symbols-ui'],
       packageId: 'maka.symbols',
-      disabled: disabledSet.has('id-already'),
+      disabled: true,
       contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
     }),
   ];
+  assert.deepEqual(
+    planLegacyDisabledMigration(
+      [JSON.stringify(['conversations-ui']), JSON.stringify(['symbols-ui'])],
+      instances,
+    ),
+    { targetsToDisable: [['id-chat']] },
+  );
+
+  let revision = 1;
+  const disabled = new Set(['id-already']);
   const deployment = {
     async instances() {
       return {
         source: { stateDomain: 'local', deployment: 'app', revision },
-        instances: baseInstances(),
+        instances: instances.map((item) => ({
+          ...item,
+          disabled: disabled.has(item.instance[0]),
+        })),
       };
     },
     async setEnabled(input) {
-      calls.push(input);
-      if (conflictOnce) {
-        conflictOnce = false;
-        revision += 1;
-        return { status: 'conflict', currentRevision: revision };
-      }
-      assert.equal(input.expectedRevision, revision);
       for (const id of [input.instance, ...(input.related ?? [])]) {
-        if (!input.enabled) disabledSet.add(id[0]);
+        if (!input.enabled) disabled.add(id[0]);
       }
       revision += 1;
-      return {
-        status: 'committed',
-        value: { stateDomain: 'local', deployment: 'app', revision },
-      };
+      return { status: 'committed', value: { stateDomain: 'local', deployment: 'app', revision } };
     },
   };
 
   const storage = makeMemoryStorage({
-    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([
-      JSON.stringify(['conversations-ui']),
-      JSON.stringify(['quick-library-ui', 'links']),
-      JSON.stringify(['quick-library-ui', 'snippets']),
-      JSON.stringify(['quick-library-ui', 'notes']),
-      JSON.stringify(['symbols-ui']),
-      JSON.stringify(['nonexistent-ui']),
-    ]),
+    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([JSON.stringify(['conversations-ui'])]),
   });
-
   const first = await migrateLegacyDisabledPlugins(storage, deployment);
   assert.equal(first.migrated, true);
+  assert.equal(disabled.has('id-chat'), true);
   assert.equal(storage.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
-  assert.equal(calls.length, 2);
-  assert.deepEqual(
-    new Set([calls[1].instance[0], ...(calls[1].related ?? []).map((id) => id[0])]),
-    new Set(['id-chat', 'id-lib']),
-  );
-  assert.equal(disabledSet.has('id-chat'), true);
-  assert.equal(disabledSet.has('id-lib'), true);
 
-  // Second run is a no-op (idempotent).
   const second = await migrateLegacyDisabledPlugins(storage, deployment);
   assert.equal(second.migrated, false);
-  assert.equal(calls.length, 2);
-});
 
-test('migrateLegacyDisabledPlugins cleans up obsolete empty or already-disabled keys without mutating deployment', async () => {
-  let mutated = false;
-  const deployment = {
-    async instances() {
-      return {
-        source: { stateDomain: 'local', deployment: 'app', revision: 1 },
-        instances: [
-          makeManaged({
-            instance: ['id-calc'],
-            path: ['calculator-ui'],
-            packageId: 'maka.calculator',
-            disabled: true,
-            contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
-          }),
-        ],
-      };
-    },
-    async setEnabled() {
-      mutated = true;
-      return {
-        status: 'committed',
-        value: { stateDomain: 'local', deployment: 'app', revision: 2 },
-      };
-    },
-  };
-
-  const storage = makeMemoryStorage({
-    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([
-      JSON.stringify(['calculator-ui']),
-      JSON.stringify(['removed-plugin-ui']),
-    ]),
-  });
-  const result = await migrateLegacyDisabledPlugins(storage, deployment);
-  assert.equal(result.migrated, true);
-  assert.equal(mutated, false);
-  assert.equal(storage.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
-});
-
-test('migrateLegacyDisabledPlugins raises structured errors on rejection/conflict and converges damaged JSON', async () => {
-  const makeDeployment = (mode) => ({
-    async instances() {
-      return {
-        source: { stateDomain: 'local', deployment: 'app', revision: 1 },
-        instances: [
-          makeManaged({
-            instance: ['id-calc'],
-            path: ['calculator-ui'],
-            packageId: 'maka.calculator',
-            disabled: false,
-            contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
-          }),
-        ],
-      };
-    },
-    async setEnabled() {
-      if (mode === 'conflict') return { status: 'conflict', currentRevision: 2 };
-      return { status: 'rejected', reason: 'instance_unavailable', diagnostic: 'locked' };
-    },
-  });
-
-  const rejectedStorage = makeMemoryStorage({
-    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([JSON.stringify(['calculator-ui'])]),
-  });
-  await assert.rejects(
-    () => migrateLegacyDisabledPlugins(rejectedStorage, makeDeployment('rejected')),
-    (err) =>
-      err instanceof LegacyDisabledMigrationError &&
-      err.code === 'rejected' &&
-      err.reason === 'locked',
-  );
-  assert.equal(rejectedStorage.map.has(LEGACY_DISABLED_PLUGINS_KEY), true);
-
-  const conflictStorage = makeMemoryStorage({
-    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([JSON.stringify(['calculator-ui'])]),
-  });
-  await assert.rejects(
-    () => migrateLegacyDisabledPlugins(conflictStorage, makeDeployment('conflict')),
-    (err) => err instanceof LegacyDisabledMigrationError && err.code === 'conflict',
-  );
-  assert.equal(conflictStorage.map.has(LEGACY_DISABLED_PLUGINS_KEY), true);
-
-  // Corrupted legacy JSON converges by deleting the unreadable key instead of wedging startup forever.
-  const damagedStorage = makeMemoryStorage({
-    [LEGACY_DISABLED_PLUGINS_KEY]: '{"not":"an array"}',
-  });
-  const damaged = await migrateLegacyDisabledPlugins(damagedStorage, makeDeployment('rejected'));
-  assert.equal(damaged.migrated, true);
-  assert.equal(damaged.damaged, true);
-  assert.equal(damagedStorage.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
-});
-
-test('migrateLegacyDisabledPlugins retries transient errors via hook and preserves key when retries exhaust', async () => {
-  let calls = 0;
-  let succeedOnSecond = true;
-  const deployment = {
-    async instances() {
-      return {
-        source: { stateDomain: 'local', deployment: 'app', revision: 1 },
-        instances: [
-          makeManaged({
-            instance: ['id-calc'],
-            path: ['calculator-ui'],
-            packageId: 'maka.calculator',
-            disabled: false,
-            contributions: { tool: { kind: 'view', contract: 'maka.quick-launcher.tool' } },
-          }),
-        ],
-      };
-    },
-    async setEnabled() {
-      calls += 1;
-      if (calls === 1 || !succeedOnSecond) {
-        throw new Error('client journal still has active preparation');
-      }
-      return {
-        status: 'committed',
-        value: { stateDomain: 'local', deployment: 'app', revision: 2 },
-      };
-    },
-  };
-
-  const storage = makeMemoryStorage({
-    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([JSON.stringify(['calculator-ui'])]),
-  });
-  const res = await migrateLegacyDisabledPlugins(storage, deployment, {
-    shouldRetryError: async () => true,
-  });
-  assert.equal(res.migrated, true);
-  assert.equal(calls, 2);
-  assert.equal(storage.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
-
-  succeedOnSecond = false;
-  const stuckStorage = makeMemoryStorage({
-    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([JSON.stringify(['calculator-ui'])]),
-  });
-  await assert.rejects(
-    () =>
-      migrateLegacyDisabledPlugins(stuckStorage, deployment, {
-        shouldRetryError: async () => true,
-      }),
-    /client journal still has active preparation/,
-  );
-  assert.equal(stuckStorage.map.has(LEGACY_DISABLED_PLUGINS_KEY), true);
-});
-
-test('pruneLegacyDisabledPlugins removes explicitly toggled plugins so residual migration cannot revert user intent', async () => {
-  const storage = makeMemoryStorage({
-    [LEGACY_DISABLED_PLUGINS_KEY]: JSON.stringify([
-      JSON.stringify(['conversations-ui']),
-      JSON.stringify(['calculator-ui']),
-    ]),
-  });
-  const prunedFirst = await pruneLegacyDisabledPlugins(storage, [['quick-chat-ui']]);
-  assert.equal(prunedFirst, true);
-  assert.deepEqual(JSON.parse(storage.map.get(LEGACY_DISABLED_PLUGINS_KEY)), [
-    JSON.stringify(['calculator-ui']),
-  ]);
-
-  const prunedSecond = await pruneLegacyDisabledPlugins(storage, [['calculator-ui']]);
-  assert.equal(prunedSecond, true);
-  assert.equal(storage.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
-
-  const prunedEmpty = await pruneLegacyDisabledPlugins(storage, [['calculator-ui']]);
-  assert.equal(prunedEmpty, false);
+  const damaged = makeMemoryStorage({ [LEGACY_DISABLED_PLUGINS_KEY]: '{"not":"an array"}' });
+  assert.equal((await migrateLegacyDisabledPlugins(damaged, deployment)).migrated, true);
+  assert.equal(damaged.map.has(LEGACY_DISABLED_PLUGINS_KEY), false);
 });

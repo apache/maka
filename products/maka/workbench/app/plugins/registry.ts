@@ -84,6 +84,7 @@ import {
   setDeployedDesktopCapabilities,
 } from '../desktopLeaseHost';
 import { sameValue } from '../../../../../plugins/shared/value';
+import { isPureQuickToolUiInstance } from '../quick-tools-state';
 import { renderContribution, renderEmbeddedView } from './RuntimeView';
 
 // The Host validates JSON maps; their present values cannot be undefined.
@@ -104,8 +105,15 @@ type State =
   | { kind: 'idle' }
   | ({ kind: 'loading' } & Pending)
   | ({ kind: 'loaded'; module: Loaded; bindings: Bindings } & Pending)
-  | { kind: 'active'; module: Loaded; activation: UiActivation<JSX.Element>; context: Context }
+  | {
+      kind: 'active';
+      module: Loaded;
+      activation: UiActivation<JSX.Element>;
+      context: Context;
+      closeBindings(): void;
+    }
   | { kind: 'failed'; reason: unknown };
+type ImportedPackage = { packageId: string; hotRetirable: boolean };
 
 export type Contribution = UiContributionRef & { entry: PluginEntry };
 export type PluginEntry = {
@@ -129,8 +137,8 @@ const targetKey = (target: UiTarget) => JSON.stringify([target.path, target.id])
 const instanceKey = (identity: InstanceIdentity) =>
   JSON.stringify([identity.instance, identity.packageId]);
 
-export function createPlugins(application = nativeHost) {
-  const local = application === nativeHost;
+export function createPlugins(application = nativeHost, options?: { local?: boolean }) {
+  const local = options?.local ?? application === nativeHost;
   const entries = signal<PluginEntry[]>([]);
   const catalog = signal<Catalog | null>(null);
   const ready = signal(false);
@@ -140,7 +148,7 @@ export function createPlugins(application = nativeHost) {
     return kind === 'pause_requested' || kind === 'preparing_reload' || kind === 'reload_accepted';
   });
   const updateError = signal<unknown | null>(null);
-  const importedPackages = new Set<string>();
+  const importedPackages = new Map<string, ImportedPackage>();
   const restored = application.restored as RestoredUi | null;
   const restoredInstances = new Map(
     restored?.instances.map((instance) => [instanceKey(instance), instance.state]),
@@ -407,12 +415,14 @@ export function createPlugins(application = nativeHost) {
   };
   const retire = (entry: PluginEntry) => {
     entry.live = false;
+    restoredInstances.delete(instanceKey(identityFor(entry)));
     disposeStatusItems(entry.key);
     disposeDesktopLeases(entry.key);
     const state = entry.state();
     if (state.kind === 'loading' || state.kind === 'loaded')
       state.reject(new UiError('Plugin was disabled or replaced.'));
     if (state.kind === 'loaded') closeBindings(state.bindings);
+    if (state.kind === 'active') state.closeBindings();
   };
   const validate = (value: Catalog) => {
     const presentation = new Set<string>();
@@ -479,15 +489,23 @@ export function createPlugins(application = nativeHost) {
     for (const entry of entries()) {
       if (entry.state().kind !== 'active') continue;
       const next = nextInstances.get(entry.identity);
+      if (!next) {
+        if (isPureQuickToolUiInstance(entry.instance)) continue;
+        return true;
+      }
       if (
-        !next ||
         next.definitionBasis !== entry.instance.definitionBasis ||
         !sameCapabilities(entry.instance.desktopCapabilities, next.desktopCapabilities)
       )
         return true;
     }
     const packages = new Set(value.instances.map((instance) => instance.package.revision));
-    return [...importedPackages].some((revision) => !packages.has(revision));
+    const nextPackageIds = new Set(value.instances.map((instance) => instance.package.id));
+    for (const [revision, meta] of importedPackages) {
+      if (packages.has(revision)) continue;
+      if (!meta.hotRetirable || nextPackageIds.has(meta.packageId)) return true;
+    }
+    return false;
   };
   const identityFor = (entry: PluginEntry): InstanceIdentity => ({
     instance: entry.instance.instance,
@@ -623,7 +641,13 @@ export function createPlugins(application = nativeHost) {
     entry.state.set({ kind: 'loading', ...pending });
     const id = `maka-ui-${entry.instance.package.revision.replace(/^sha256-/, '')}.js`;
     // A pending import may finish after its instance leaves the catalog.
-    importedPackages.add(entry.instance.package.revision);
+    const revision = entry.instance.package.revision;
+    const pureQuickTool = isPureQuickToolUiInstance(entry.instance);
+    const existingImport = importedPackages.get(revision);
+    importedPackages.set(revision, {
+      packageId: entry.instance.package.id,
+      hotRetirable: existingImport ? existingImport.hotRetirable && pureQuickTool : pureQuickTool,
+    });
     const customLoader = (
       application as { loadUiModule?: (moduleId: string, packageId: string) => Promise<Loaded> }
     ).loadUiModule;
@@ -791,10 +815,16 @@ export function createPlugins(application = nativeHost) {
     const pending = entry.state();
     if (reloading() || !entry.live || pending.kind !== 'loaded' || pending.module !== module)
       return;
+    let bindingsClosed = false;
+    const closeOnce = () => {
+      if (bindingsClosed) return;
+      bindingsClosed = true;
+      closeBindings(pending.bindings);
+    };
     cleanup(() => {
       disposeStatusItems(entry.key);
       disposeDesktopLeases(entry.key);
-      closeBindings(pending.bindings);
+      closeOnce();
       const state = entry.state();
       if (entry.live && state.kind === 'active' && state.module === module)
         entry.state.set({ kind: 'idle' });
@@ -838,7 +868,7 @@ export function createPlugins(application = nativeHost) {
           throw new UiError('Plugin returned an undeclared contribution: {contribution}', {
             contribution: id,
           });
-      entry.state.set({ kind: 'active', module, activation, context });
+      entry.state.set({ kind: 'active', module, activation, context, closeBindings: closeOnce });
       pending.resolve(exports);
     } catch (reason) {
       fail(entry, reason);

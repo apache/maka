@@ -54,16 +54,13 @@ impl QuickSettingsHost {
     }
 }
 
-fn quick_settings_app() -> nsh_testing::Headless {
+fn fixture_app(fixture: &str) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(QuickSettingsHost));
     let sets = vec![nsh_base::registry(), registry];
     let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
-        entry: manifest_dir
-            .join("tests/fixtures/quick-settings.tsx")
-            .canonicalize()
-            .unwrap(),
+        entry: manifest_dir.join(fixture).canonicalize().unwrap(),
         minify: false,
         split: false,
         ui_sets: sets
@@ -86,6 +83,14 @@ fn quick_settings_app() -> nsh_testing::Headless {
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     })
     .unwrap()
+}
+
+fn quick_settings_app() -> nsh_testing::Headless {
+    fixture_app("tests/fixtures/quick-settings.tsx")
+}
+
+fn quick_tool_registry_app() -> nsh_testing::Headless {
+    fixture_app("tests/fixtures/quick-tool-registry.tsx")
 }
 
 #[test]
@@ -195,4 +200,53 @@ fn empty_to_populated_tool_list_claims_focus_for_arrow_navigation() {
     app.press_key("down").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("text:Beta One").unwrap();
+}
+
+#[test]
+fn pure_quick_tool_disable_and_reenable_retires_in_place_without_reload() {
+    let mut app = quick_tool_registry_app();
+    app.wait_for("text:reloads:0 quick:1/0/0 stage:1/0 tools:1")
+        .unwrap();
+    app.wait_for("text:calc-tool-mounted").unwrap();
+
+    // Disabling an active pure UI Quick Tool retires it in place without reloadUi.
+    app.press("role:button[Disable quick tool]").unwrap();
+    app.wait_for("text:reloads:0 quick:1/1/1 stage:1/0 tools:0")
+        .unwrap();
+
+    // Re-enabling at the same package revision activates cleanly without reloadUi.
+    app.press("role:button[Enable quick tool]").unwrap();
+    app.wait_for("text:reloads:0 quick:2/1/1 stage:1/0 tools:1")
+        .unwrap();
+    app.wait_for("text:calc-tool-mounted").unwrap();
+
+    // Disabling v1 then re-enabling at a new package revision v2 still triggers reloadUi.
+    app.press("role:button[Disable quick tool]").unwrap();
+    app.wait_for("text:reloads:0 quick:2/2/2 stage:1/0 tools:0")
+        .unwrap();
+    app.press("role:button[Upgrade quick tool]").unwrap();
+    app.wait_for("text:reloads:1 quick:2/2/2 stage:1/0 tools:0")
+        .unwrap();
+}
+
+#[test]
+fn upgrading_active_quick_tool_revision_still_triggers_reload() {
+    let mut app = quick_tool_registry_app();
+    app.wait_for("text:reloads:0 quick:1/0/0 stage:1/0 tools:1")
+        .unwrap();
+
+    app.press("role:button[Upgrade quick tool]").unwrap();
+    app.wait_for("text:reloads:1 quick:1/0/0 stage:1/0 tools:1")
+        .unwrap();
+}
+
+#[test]
+fn disabling_non_quick_tool_plugin_still_triggers_reload() {
+    let mut app = quick_tool_registry_app();
+    app.wait_for("text:reloads:0 quick:1/0/0 stage:1/0 tools:1")
+        .unwrap();
+
+    app.press("role:button[Disable stage plugin]").unwrap();
+    app.wait_for("text:reloads:1 quick:1/0/0 stage:1/0 tools:1")
+        .unwrap();
 }
