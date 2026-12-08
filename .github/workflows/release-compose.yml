@@ -120,7 +120,7 @@ jobs:
             cd "${RUNNER_TEMP}/extracted"
             node scripts/asf-license-headers.mjs check --report
             node scripts/ci/comment-hygiene.mjs check
-            node scripts/ci/oracle-guard.mjs check
+            env -u GITHUB_EVENT_NAME -u GITHUB_EVENT_PATH -u MAKA_ORACLE_DIFF_BASE node scripts/ci/oracle-guard.mjs check
             node scripts/rust/migration-lock.mjs check
             node scripts/i18n/check.mjs
           )
@@ -138,6 +138,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - id: bundle
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/upload-artifact@v7
         with:
           name: source-${{ github.run_id }}-${{ github.run_attempt }}
@@ -201,16 +202,19 @@ jobs:
 
       - name: Stage V8 and install locked JS dependencies
         working-directory: ${{ runner.temp }}/candidate-source
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           node scripts/ci/setup.mjs v8
           just setup
 
-      - name: Verify licenses, build, and website from extracted archive
+      - name: Verify dependencies, notices, build, and website from extracted archive
         working-directory: ${{ runner.temp }}/candidate-source
         run: |
           set -euo pipefail
-          just licenses
+          node scripts/rust/dependencies.mjs check
+          node scripts/ci.mjs check notices
           just build
           target/debug/maka --version
           just website-setup
@@ -224,7 +228,7 @@ jobs:
     timeout-minutes: 15
     # Release approval gates signing with ASF-provisioned secrets and ATR upload.
     environment:
-      name: release
+      name: source-release
       url: https://releases.apache.org/projects/maka
     permissions:
       contents: read

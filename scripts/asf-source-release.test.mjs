@@ -391,6 +391,7 @@ describe('ASF source release verification', () => {
       git(repositoryRoot, ['init']);
       git(repositoryRoot, [
         'add',
+        'Cargo.toml',
         'package.json',
         'package-lock.json',
         'DISCLAIMER',
@@ -652,6 +653,7 @@ function git(repositoryRoot, arguments_) {
 
 function writeReleaseContents(root, { includeAttributes = false } = {}) {
   mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'Cargo.toml'), '[workspace.package]\nversion = "0.1.12"\n');
   writeFileSync(
     join(root, 'package.json'),
     `${JSON.stringify({ license: 'Apache-2.0', name: 'maka', private: true, version: '0.1.12' }, null, 2)}\n`,

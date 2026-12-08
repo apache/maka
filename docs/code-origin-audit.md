@@ -74,7 +74,7 @@ and original-request ownership model; no upstream implementation or tests are co
 - `third-party/nsh/crates/nsh-platform-ios/tests/video_file/clip.mp4`: Unmodified NSH iOS video test fixture from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-macos/tests/host/clip.mp4`: Unmodified NSH macOS video test fixture from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-macos/tests/native/window_escape.rs`: Unmodified NSH macOS Rust test containing a literal ASCII ESC (0x1b) character for escape-key testing; Apache-2.0.
-- `third-party/nsh/crates/nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf`: Unmodified subsetted Adwaita Sans variable test font from the pinned NSH source snapshot; SIL OFL-1.1 (see root `LICENSE`).
+- `third-party/nsh/crates/nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf`: Unmodified subsetted Adwaita Sans variable test font from the pinned NSH source snapshot; its SIL OFL-1.1 license and original copyright notices are preserved in `scripts/rust/licenses/adwaita-sans-ofl.txt`.
 - `third-party/nsh/crates/nsh-platform-web/tests/video/clip.mp4`: Unmodified NSH web video test fixture from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-windows/src/text_input.rs`: Unmodified NSH Windows Rust source containing a literal NUL (0x00) character in a `trim_end_matches` call; Apache-2.0.
 - `third-party/nsh/crates/nsh-testing/tests/testing/fonts/Pacifico-Regular.woff2`: Unmodified Pacifico WOFF2 test font from the NSH source snapshot; its SIL OFL-1.1 notice is preserved in `examples/gallery/fonts/OFL.txt`.

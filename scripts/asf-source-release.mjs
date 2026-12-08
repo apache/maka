@@ -43,7 +43,12 @@ const defaultRepoRoot = resolve(import.meta.dirname, '..');
 const archivePattern = /^apache-maka-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-incubating-src\.tar\.gz$/;
 const versionPattern = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const requiredReleaseDocuments = ['DISCLAIMER', 'LICENSE', 'NOTICE'];
-const requiredRootFiles = [...requiredReleaseDocuments, 'package.json', 'package-lock.json'];
+const requiredRootFiles = [
+  ...requiredReleaseDocuments,
+  'Cargo.toml',
+  'package.json',
+  'package-lock.json',
+];
 const forbiddenSegments = new Set(['.agents', '.claude', '.git', '.maka-shots', 'node_modules']);
 const knownNonCategoryXLicenses = new Set([
   '(AFL-2.1 OR BSD-3-Clause)',
@@ -429,12 +434,6 @@ function git(repositoryRoot, arguments_, options = {}) {
   });
 }
 
-function readOptionalCommittedFile(repositoryRoot, commit, path) {
-  const listed = git(repositoryRoot, ['ls-tree', '--name-only', commit, '--', path]).trim();
-  if (!listed) return undefined;
-  return git(repositoryRoot, ['show', `${commit}:${path}`]);
-}
-
 function readCargoWorkspaceVersion(cargoToml) {
   const section = cargoToml.split(/^\[workspace\.package\]\r?\n/mu, 2)[1]?.split(/^\[/mu, 1)[0];
   return section?.match(/^version\s*=\s*"([^"]+)"/mu)?.[1];
@@ -442,9 +441,9 @@ function readCargoWorkspaceVersion(cargoToml) {
 
 function resolveCandidateCommit({ repositoryRoot, revision, version }) {
   const commit = git(repositoryRoot, ['rev-parse', '--verify', `${revision}^{commit}`]).trim();
+  const cargoToml = git(repositoryRoot, ['show', `${commit}:Cargo.toml`]);
   const packageJson = JSON.parse(git(repositoryRoot, ['show', `${commit}:package.json`]));
   const packageLock = JSON.parse(git(repositoryRoot, ['show', `${commit}:package-lock.json`]));
-  const cargoToml = readOptionalCommittedFile(repositoryRoot, commit, 'Cargo.toml');
   validatePackageVersions({
     cargoToml,
     packageJson,
@@ -532,13 +531,11 @@ function validateTrackedNames(repositoryRoot, commit) {
 
 export function validatePackageVersions({ cargoToml, packageJson, packageLock, source, version }) {
   const versions = [
+    ['Cargo.toml [workspace.package]', readCargoWorkspaceVersion(cargoToml)],
     ['package.json', packageJson.version],
     ['package-lock.json', packageLock.version],
     ['package-lock.json packages[""]', packageLock.packages?.['']?.version],
   ];
-  if (cargoToml !== undefined) {
-    versions.push(['Cargo.toml [workspace.package]', readCargoWorkspaceVersion(cargoToml)]);
-  }
   for (const [name, actualVersion] of versions) {
     if (actualVersion !== version) {
       throw new Error(
@@ -602,10 +599,9 @@ function validateArchiveContents(archivePath, identity, entries) {
       }
     }
 
+    const cargoToml = readFileSync(join(candidateRoot, 'Cargo.toml'), 'utf8');
     const packageJson = JSON.parse(readFileSync(join(candidateRoot, 'package.json'), 'utf8'));
     const packageLock = JSON.parse(readFileSync(join(candidateRoot, 'package-lock.json'), 'utf8'));
-    const cargoTomlPath = join(candidateRoot, 'Cargo.toml');
-    const cargoToml = existsSync(cargoTomlPath) ? readFileSync(cargoTomlPath, 'utf8') : undefined;
     validatePackageVersions({
       cargoToml,
       packageJson,

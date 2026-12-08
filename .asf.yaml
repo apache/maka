@@ -65,8 +65,8 @@ project:
       [ ] +0 No opinion
       [ ] -1 Do not approve the release, with a reason
 
-      You can vote on ATR at the candidate page above, or by replying to
-      this email. The vote is open for at least {{DURATION}} hours.
+      {{VOTE_INSTRUCTIONS}}
+      The vote is open for at least {{DURATION}} hours.
 
       Best regards,
       {{YOUR_FULL_NAME}} ({{YOUR_ASF_ID}})
@@ -172,6 +172,19 @@ github:
     # Nightly relies on exact ref admission instead. Naming an environment here
     # replaces its settings wholesale, so keep every protection rule in this
     # declarative authority.
+    source-release:
+      required_reviewers:
+        - id: M4n5ter
+          type: User
+        - id: Astro-Han
+          type: User
+      wait_timer: 0
+      prevent_self_review: true
+      deployment_branch_policy:
+        protected_branches: false
+        policies:
+          - name: "v*-incubating-rc.*"
+            type: tag
     release:
       required_reviewers:
         - id: M4n5ter
@@ -184,8 +197,6 @@ github:
         protected_branches: false
         policies:
           - name: "v*-incubating"
-            type: tag
-          - name: "v*-incubating-rc.*"
             type: tag
     nightly:
       required_reviewers: []
