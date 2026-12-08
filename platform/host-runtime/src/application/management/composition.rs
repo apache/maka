@@ -155,6 +155,36 @@ fn defaults(schema: &Value) -> Value {
     }
     Value::Object(values)
 }
+fn rejects_unknown_properties(schema: &Value) -> bool {
+    let root = settings::resolved(schema, schema, None);
+    root.get("additionalProperties") == Some(&Value::Bool(false))
+        && root
+            .get("patternProperties")
+            .and_then(Value::as_object)
+            .is_none_or(|patterns| patterns.is_empty())
+}
+
+fn schema_declared_properties(schema: &Value) -> Option<&serde_json::Map<String, Value>> {
+    settings::resolved(schema, schema, None)
+        .get("properties")
+        .and_then(Value::as_object)
+}
+
+fn reconcile_values_for_schema(values: &mut BTreeMap<String, Value>, next_schema: &Value) {
+    if rejects_unknown_properties(next_schema) {
+        if let Some(properties) = schema_declared_properties(next_schema) {
+            values.retain(|key, _| properties.contains_key(key));
+        } else {
+            values.clear();
+        }
+    }
+    if let Some(default_values) = defaults(next_schema).as_object() {
+        for (key, value) in default_values {
+            values.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+}
+
 fn candidate_key(candidate: &BindingCandidate) -> &str {
     match candidate {
         BindingCandidate::Bound { key, .. } | BindingCandidate::Package { key, .. } => key,
@@ -560,6 +590,7 @@ impl Manager {
                     }
                     CompositionChange::Update {
                         name,
+                        package,
                         configuration,
                         bindings,
                     } => {
@@ -567,6 +598,50 @@ impl Manager {
                             .instances
                             .get(&name)
                             .ok_or("instance root unavailable")?;
+                        if let Some(next_package) = package {
+                            let Some(local) = source.input.instances.get_mut(&name) else {
+                                return Err(format!(
+                                    "cannot replace package for baseline instance {name}"
+                                ));
+                            };
+                            next_package.validate().map_err(|error| error.to_string())?;
+                            let current_package = match &node.package {
+                                maka_plugin_core::package::PackageSelection::Pinned { package } => {
+                                    package
+                                }
+                                maka_plugin_core::package::PackageSelection::Current => {
+                                    return Err("instance package is not pinned".into());
+                                }
+                            };
+                            if next_package.id != current_package.id {
+                                return Err(format!(
+                                    "cannot change package id for instance {name}: expected {}, got {}",
+                                    current_package.id, next_package.id
+                                ));
+                            }
+                            let next_declaration = declaration(&packages, &next_package)?;
+                            let next_schema = package_schema(next_declaration, &node.use_package)?;
+                            let next_imports =
+                                package_imports(&packages, &next_package, &node.use_package)?;
+                            local.package = next_package.into();
+                            local
+                                .bindings
+                                .retain(|import_name, _| next_imports.contains_key(import_name));
+                            match node.use_package {
+                                PackageUse::Composition => {
+                                    reconcile_values_for_schema(
+                                        &mut local.parameters.values,
+                                        &next_schema,
+                                    );
+                                }
+                                PackageUse::Host | PackageUse::HostEntry(_) | PackageUse::Ui => {
+                                    reconcile_values_for_schema(
+                                        &mut local.configuration.values,
+                                        &next_schema,
+                                    );
+                                }
+                            }
+                        }
                         match node.use_package {
                             PackageUse::Composition => {
                                 if let Some(local) = source.input.instances.get_mut(&name) {
@@ -648,3 +723,6 @@ impl Manager {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests;

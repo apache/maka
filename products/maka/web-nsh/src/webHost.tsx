@@ -1200,6 +1200,9 @@ class WebHostRuntime {
       openSystemPermissionSetup: () => {},
       revealPermissionApplication: () => {},
       communityPlugins: async () => [],
+      communityPlugin: async () => {
+        throw new Error('Community plugin inspection is not supported in this client.');
+      },
       remoteAccessStatus: async () => null,
       updateRemoteAccess: async () => null,
       listPairedDevices: async () => [],

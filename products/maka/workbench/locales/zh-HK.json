@@ -528,5 +528,11 @@
   "{count} queued messages": "{count} 則隊列訊息",
   "{count} sessions": "{count} 個會話",
   "{count} sessions · {size} orphaned": "{count} 個會話 · {size} 孤立檔案",
-  "{width} × {height} · Captured image": "{width} × {height} · 截取的影像"
+  "{width} × {height} · Captured image": "{width} × {height} · 截取的影像",
+  "No published release found for this plugin.": "找不到此插件的已發佈版本。",
+  "Could not check for plugin updates.": "無法檢查插件更新。",
+  "Could not update the plugin.": "無法更新此插件。",
+  "Could not remove the plugin.": "無法移除此插件。",
+  "Remove plugin": "移除插件",
+  "This removes the plugin and all of its instances from this Host. Your other settings stay intact.": "這會從此 Host 移除此插件及其所有實例，你的其他設定保持不變。"
 }

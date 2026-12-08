@@ -21,7 +21,7 @@ import { batch, cleanup, computed, signal } from 'nsh';
 import { host as nativeHost } from 'maka/host';
 import type { Host } from './host';
 import { localizedPresentation, tr } from './locale';
-import { message, UiError } from './text';
+import { createText, errorText, message, renderText, UiError } from './text';
 import { sameValue as same } from '../../../../plugins/shared/value';
 import type {
   CompositionChange,
@@ -41,6 +41,25 @@ import { readManagedInstances, type SettingsOperations } from './settingsOperati
 import { createRootUiSettings } from './rootUiSettingsState';
 import { createSettingsDiscard } from './settingsDiscard';
 import { allocateGroupBase, groupManagedInstances, type PluginEntryGroup } from './pluginGrouping';
+import {
+  buildRemovePluginEdits,
+  buildUpgradeCompositionEdits,
+  findCommunityGroup,
+  findInstalledGroupForCommunityRepo,
+  formatVersionLabel,
+  formatVersionTransition,
+  groupInstalledVersion,
+  hasAvailableUpdate,
+  isGroupAtRevision,
+  isGroupFromCommunityRepo,
+  isRemovablePluginGroup,
+  matchCommunityRepo,
+  planInPlaceUpgrade,
+  reconcileAgentToolProviders,
+  reconcileExistingImportTargets,
+  resolveCommunityRepoSlug,
+  targetReferencesAnyRoot,
+} from './pluginLifecycle';
 import type { UiContext, UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js';
 
 type Path = InstanceSettingsRead['path'];
@@ -101,6 +120,12 @@ export type CommunityPluginRepo = {
   installable: boolean;
   category: string;
   title: string;
+  version?: string | null;
+};
+export type PluginUpdateFeedback = {
+  groupId: string;
+  kind: 'up_to_date' | 'unavailable' | 'available' | 'verify' | 'error';
+  text: string;
 };
 type CommunityPluginCacheEntry = {
   rows: CommunityPluginRepo[];
@@ -178,6 +203,13 @@ export function createPluginSettings(
   const query = signal(restored?.query ?? '');
   const tab = signal<PluginSettingsTab>(restored?.tab ?? 'installed');
   const installingCommunity = signal<string | null>(null);
+  const updatingCommunity = signal<string | null>(null);
+  const checkingUpdate = signal<string | null>(null);
+  const removingGroup = signal<string | null>(null);
+  const confirmingRemove = signal<PluginEntryGroup | null>(null);
+  const removeError = createText();
+  const inspectedRepos = signal<Record<string, CommunityPluginRepo>>({});
+  const updateFeedback = signal<PluginUpdateFeedback | null>(null);
   const installedCommunityIds = signal<Record<string, string>>({});
   const communityQuery = signal(restored?.communityQuery ?? '');
   const communityCategory = signal<CommunityPluginCategory>(restored?.communityCategory ?? 'all');
@@ -187,6 +219,7 @@ export function createPluginSettings(
   const communityError = signal('');
   const communityCache = new Map<string, CommunityPluginCacheEntry>();
   let communityGeneration = 0,
+    updateCheckGeneration = 0,
     communityPage = 0,
     communityKey: string | null = null,
     communityInFlightKey: string | null = null,
@@ -479,6 +512,13 @@ export function createPluginSettings(
     return !!form && !same(form.value, initialValue(form.field));
   }, closeEditor);
   const back = () => {
+    if (confirmingRemove()) {
+      if (!removingGroup()) {
+        confirmingRemove.set(null);
+        removeError.set('');
+      }
+      return false;
+    }
     if (operations.navigationBusy() || discarding.back()) return false;
     if (editor()) {
       closeEditor();
@@ -501,6 +541,125 @@ export function createPluginSettings(
       detailFields.set(null);
     }
     return false;
+  };
+  const syncSourceRevision = (nextSource: DeploymentRef) => {
+    batch(() => {
+      const inv = inventory();
+      if (
+        inv &&
+        inv.source.stateDomain === nextSource.stateDomain &&
+        inv.source.deployment === nextSource.deployment
+      ) {
+        inventory.set({ ...inv, source: nextSource });
+      }
+      const detail = detailFields();
+      if (detail?.kind === 'nested') {
+        if (
+          detail.page.source.stateDomain === nextSource.stateDomain &&
+          detail.page.source.deployment === nextSource.deployment
+        ) {
+          detailFields.set({
+            ...detail,
+            page: { ...detail.page, source: nextSource },
+          });
+        }
+      } else if (detail?.kind === 'group') {
+        detailFields.set({
+          kind: 'group',
+          pages: detail.pages.map((entry) =>
+            entry.page.source.stateDomain === nextSource.stateDomain &&
+            entry.page.source.deployment === nextSource.deployment
+              ? { ...entry, page: { ...entry.page, source: nextSource } }
+              : entry,
+          ),
+        });
+      }
+    });
+  };
+  const resolveEntryBindings = async (
+    source: DeploymentRef,
+    pkg: PackageRef,
+    usePackage: PackageUse,
+    localHosts?: Map<string | null, string>,
+    selfHostKey?: string | null,
+    onlyImports?: ReadonlySet<string>,
+    excludeRoots?: ReadonlySet<string>,
+  ) => {
+    const page = await host.query('management', 'packageSettings', {
+      source,
+      package: pkg,
+      usePackage,
+      path: [],
+      changes: [],
+    });
+    const hasPeerLocalHost =
+      localHosts !== undefined &&
+      (selfHostKey === undefined ? localHosts.size > 0 : localHosts.size > 1);
+    const bindings: Record<string, Target[]> = {};
+    for (const imp of page.imports) {
+      if (onlyImports && !onlyImports.has(imp.name)) continue;
+      const localTargets: Target[] = [];
+      const boundTargets: Target[] = [];
+      let after: string | undefined;
+      for (;;) {
+        const candidates = await host.query('management', 'bindingCandidates', {
+          source,
+          consumer: { kind: 'package', package: pkg, usePackage },
+          import: imp.name,
+          includePackages: hasPeerLocalHost,
+          ...(after ? { after } : {}),
+        });
+        for (const candidate of candidates.candidates) {
+          if (
+            hasPeerLocalHost &&
+            localHosts &&
+            candidate.kind === 'package' &&
+            same(candidate.package, pkg)
+          ) {
+            const candidateKey = candidate.hostEntry ?? null;
+            if (selfHostKey !== undefined && candidateKey === selfHostKey) continue;
+            const targetInstance = localHosts.get(candidateKey);
+            if (!targetInstance) continue;
+            const target: Target = {
+              kind: 'instance',
+              path: [targetInstance],
+              export: candidate.export,
+            };
+            if (!localTargets.some((existing) => same(existing, target))) {
+              localTargets.push(target);
+            }
+          } else if (
+            candidate.kind === 'bound' &&
+            !(excludeRoots && targetReferencesAnyRoot(candidate.target, excludeRoots)) &&
+            !boundTargets.some((existing) => same(existing, candidate.target))
+          ) {
+            boundTargets.push(candidate.target);
+          }
+        }
+        if (
+          !candidates.next ||
+          (imp.cardinality.kind !== 'many' &&
+            (localTargets.length > 0 || (!hasPeerLocalHost && boundTargets.length > 0)))
+        ) {
+          break;
+        }
+        after = candidates.next;
+      }
+      const targets = [...localTargets];
+      for (const target of boundTargets) {
+        if (!targets.some((existing) => same(existing, target))) {
+          targets.push(target);
+        }
+      }
+      if (imp.cardinality.kind === 'one' || imp.cardinality.kind === 'optional') {
+        if (targets.length > 0) bindings[imp.name] = [targets[0]];
+      } else if (imp.cardinality.kind === 'many') {
+        const limited =
+          imp.cardinality.max != null ? targets.slice(0, imp.cardinality.max) : targets;
+        if (limited.length > 0) bindings[imp.name] = limited;
+      }
+    }
+    return bindings;
   };
   cleanup(() => {
     alive = false;
@@ -563,95 +722,478 @@ export function createPluginSettings(
           ? pluginTitle(selectedGroup()!.primary)
           : tr('Plugins'),
     installingCommunity,
+    updatingCommunity,
+    checkingUpdate,
+    removingGroup,
+    confirmingRemove,
+    removeError,
+    updateFeedback,
+    communityGroup(repo: string, packageId?: string | null) {
+      return findCommunityGroup(allGroups(), repo, packageId, installedCommunityIds());
+    },
+    marketplaceInstalledGroup(repo: string, packageId?: string | null) {
+      return findInstalledGroupForCommunityRepo(
+        allGroups(),
+        repo,
+        packageId,
+        installedCommunityIds(),
+      );
+    },
     communityInstance(repo: string, packageId?: string | null) {
-      const resolvedId = packageId || installedCommunityIds()[repo];
-      if (!resolvedId) return undefined;
-      return allGroups().find((group) => group.primary.package.id === resolvedId)?.primary;
+      return this.communityGroup(repo, packageId)?.primary;
+    },
+    communityRepoForGroup(group: PluginEntryGroup): CommunityPluginRepo | null {
+      const inspected = Object.values(inspectedRepos());
+      const ids = installedCommunityIds();
+      return (
+        matchCommunityRepo(group, inspected, ids) ?? matchCommunityRepo(group, communityRows(), ids)
+      );
+    },
+    communitySlugForGroup(group: PluginEntryGroup): string | null {
+      const combined = [...Object.values(inspectedRepos()), ...communityRows()];
+      return resolveCommunityRepoSlug(group, combined, installedCommunityIds());
+    },
+    updateAvailableForGroup(group: PluginEntryGroup) {
+      const repo = this.communityRepoForGroup(group);
+      if (!repo || !hasAvailableUpdate(group, repo)) return null;
+      return {
+        repo,
+        transition: formatVersionTransition(groupInstalledVersion(group), repo.version),
+      };
+    },
+    async checkGroupUpdate(group: PluginEntryGroup, locale: string) {
+      if (!isRemovablePluginGroup(group)) return;
+      const slug = this.communitySlugForGroup(group);
+      if (
+        !slug ||
+        disabled() ||
+        checkingUpdate() !== null ||
+        updatingCommunity() !== null ||
+        confirmingRemove() !== null ||
+        removingGroup() !== null
+      ) {
+        return;
+      }
+      const generation = ++updateCheckGeneration;
+      checkingUpdate.set(group.id);
+      if (updateFeedback()?.groupId === group.id) updateFeedback.set(null);
+      try {
+        const found = await nativeHost.communityPlugin(slug, locale);
+        if (!alive || generation !== updateCheckGeneration || updatingCommunity() !== null) return;
+        const currentGroup = allGroups().find((candidate) => candidate.id === group.id);
+        if (!currentGroup || !isRemovablePluginGroup(currentGroup)) return;
+        const key = found.name.toLowerCase();
+        inspectedRepos.set({ ...inspectedRepos(), [key]: found });
+        if (communityRows().some((row) => row.name.toLowerCase() === key)) {
+          communityRows.set(
+            communityRows().map((row) => (row.name.toLowerCase() === key ? found : row)),
+          );
+        }
+        if (found.id && found.id === currentGroup.primary.package.id) {
+          installedCommunityIds.set({ ...installedCommunityIds(), [found.name]: found.id });
+        }
+        if (generation !== updateCheckGeneration || updatingCommunity() !== null) return;
+        if (!found.installable) {
+          updateFeedback.set({
+            groupId: currentGroup.id,
+            kind: 'unavailable',
+            text: tr('No published release found for this plugin.'),
+          });
+        } else if (hasAvailableUpdate(currentGroup, found)) {
+          const transition = formatVersionTransition(
+            groupInstalledVersion(currentGroup),
+            found.version,
+          );
+          updateFeedback.set({
+            groupId: currentGroup.id,
+            kind: 'available',
+            text: transition ?? tr('Update available'),
+          });
+        } else if (groupInstalledVersion(currentGroup) && found.version) {
+          updateFeedback.set({
+            groupId: currentGroup.id,
+            kind: 'up_to_date',
+            text: tr('Already up to date.'),
+          });
+        } else {
+          const remoteLabel = formatVersionLabel(found.version);
+          updateFeedback.set({
+            groupId: currentGroup.id,
+            kind: 'verify',
+            text: remoteLabel
+              ? tr('Latest release: {version}', { version: remoteLabel })
+              : tr('Release available to verify and install.'),
+          });
+        }
+      } catch (reason) {
+        if (
+          alive &&
+          generation === updateCheckGeneration &&
+          updatingCommunity() === null &&
+          allGroups().some((candidate) => candidate.id === group.id)
+        ) {
+          updateFeedback.set({
+            groupId: group.id,
+            kind: 'error',
+            text: renderText(errorText(reason, 'Could not check for plugin updates.')),
+          });
+        }
+      } finally {
+        if (alive && generation === updateCheckGeneration && checkingUpdate() === group.id) {
+          checkingUpdate.set(null);
+        }
+      }
+    },
+    updateCommunity(repo: string, targetGroup?: PluginEntryGroup) {
+      const current = inventory();
+      const group = targetGroup ?? this.communityGroup(repo);
+      if (
+        !current ||
+        !group ||
+        !isRemovablePluginGroup(group) ||
+        !isGroupFromCommunityRepo(group, repo, installedCommunityIds()) ||
+        disabled() ||
+        !/^[\w.-]+\/[\w.-]+$/.test(repo)
+      ) {
+        return;
+      }
+      return operations.run(
+        async () => {
+          updateCheckGeneration += 1;
+          checkingUpdate.set(null);
+          updatingCommunity.set(repo);
+          if (updateFeedback()?.groupId === group.id) updateFeedback.set(null);
+          const keepSelected = selected()?.instance ?? null;
+          let reloadAfter = false;
+          try {
+            const downloaded = await operations.mutate('management', 'installUrl', {
+              expectedRevision: current.source.revision,
+              url: 'https://github.com/' + repo + '/releases/latest/download/plugin.maka-plugin',
+            });
+            if (downloaded.status !== 'committed') {
+              if (downloaded.status === 'conflict') reloadAfter = true;
+              throw new Error(
+                downloaded.diagnostic ?? downloaded.reason ?? tr('Refresh and try again.'),
+              );
+            }
+            const source = downloaded.value.source;
+            const pkg = downloaded.value.package;
+            const entries = downloaded.value.entries;
+            // installUrl commits a new deployment revision; synchronize cached inventory and
+            // detailFields immediately so subsequent actions never send a stale revision on
+            // same-revision returns or editComposition failures.
+            syncSourceRevision(source);
+            if (pkg.id === group.primary.package.id) {
+              installedCommunityIds.set({
+                ...installedCommunityIds(),
+                [repo]: pkg.id,
+              });
+            }
+
+            if (isGroupAtRevision(group, pkg, entries)) {
+              const name = pluginTitle(group.primary);
+              operations.notice.set(tr('{name} is already up to date.', { name }));
+              updateFeedback.set({
+                groupId: group.id,
+                kind: 'up_to_date',
+                text: tr('Already up to date.'),
+              });
+              return;
+            }
+
+            const takenNames = new Set(
+              current.instances
+                .filter((item) => item.path.length === 1)
+                .map((item) => item.path[0]),
+            );
+            const plan = planInPlaceUpgrade({
+              group,
+              pkg,
+              entries,
+              takenNames,
+            });
+
+            const insertBindings = new Map<string, Record<string, Target[]>>();
+            for (const insert of plan.insertions) {
+              const bindings = await resolveEntryBindings(
+                source,
+                pkg,
+                insert.usePackage,
+                plan.localHosts.size > 0 ? plan.localHosts : undefined,
+                insert.hostKey,
+                undefined,
+                plan.removedNames.size > 0 ? plan.removedNames : undefined,
+              );
+              insertBindings.set(insert.name, bindings);
+            }
+
+            const updateBindings = new Map<string, Record<string, Target[]>>();
+            for (const update of plan.updates) {
+              const [oldSettings, newSettings] = await Promise.all([
+                host.query('management', 'packageSettings', {
+                  source,
+                  package: update.member.package,
+                  usePackage: update.usePackage,
+                  path: [],
+                  changes: [],
+                }),
+                host.query('management', 'packageSettings', {
+                  source,
+                  package: pkg,
+                  usePackage: update.usePackage,
+                  path: [],
+                  changes: [],
+                }),
+              ]);
+              const oldImportNames = new Set(oldSettings.imports.map((imp) => imp.name));
+              const addedImports = new Set(
+                newSettings.imports
+                  .map((imp) => imp.name)
+                  .filter((name) => !oldImportNames.has(name)),
+              );
+              const staleImports = new Map<
+                string,
+                {
+                  current: Target[];
+                  cardinality:
+                    | { kind: 'one' }
+                    | { kind: 'optional' }
+                    | { kind: 'many'; max?: number | null };
+                }
+              >();
+              if (plan.removedNames.size > 0) {
+                for (const imp of newSettings.imports) {
+                  if (!oldImportNames.has(imp.name)) continue;
+                  const existingPage = await host.query('management', 'bindingCandidates', {
+                    source,
+                    consumer: { kind: 'root', name: update.name },
+                    import: imp.name,
+                    includePackages: false,
+                  });
+                  if (
+                    existingPage.current.some((target) =>
+                      targetReferencesAnyRoot(target, plan.removedNames),
+                    )
+                  ) {
+                    staleImports.set(imp.name, {
+                      current: [...existingPage.current],
+                      cardinality: imp.cardinality,
+                    });
+                  }
+                }
+              }
+              const importsToResolve = new Set([...addedImports, ...staleImports.keys()]);
+              if (importsToResolve.size > 0) {
+                const resolved = await resolveEntryBindings(
+                  source,
+                  pkg,
+                  update.usePackage,
+                  plan.localHosts.size > 0 ? plan.localHosts : undefined,
+                  update.hostKey,
+                  importsToResolve,
+                  plan.removedNames.size > 0 ? plan.removedNames : undefined,
+                );
+                const memberBindings: Record<string, Target[]> = {};
+                for (const name of addedImports) {
+                  if (resolved[name]) memberBindings[name] = resolved[name];
+                }
+                for (const [name, stale] of staleImports) {
+                  const reconciled = reconcileExistingImportTargets({
+                    currentTargets: stale.current,
+                    removedNames: plan.removedNames,
+                    replacementTargets: resolved[name] ?? [],
+                    cardinality: stale.cardinality,
+                  });
+                  if (reconciled !== null) memberBindings[name] = reconciled;
+                }
+                if (Object.keys(memberBindings).length > 0) {
+                  updateBindings.set(update.name, memberBindings);
+                }
+              }
+            }
+
+            let nextAgentToolProviders: Target[] | null = null;
+            const agentInstance = current.instances.find(
+              (item) => item.path.length === 1 && item.path[0] === 'agent',
+            );
+            const managedHostNames = new Set<string>([
+              ...plan.localHosts.values(),
+              ...plan.removedNames,
+            ]);
+            if (managedHostNames.size > 0 && agentInstance) {
+              const agentSettings = await host.query('management', 'packageSettings', {
+                source,
+                package: agentInstance.package,
+                usePackage: agentInstance.usePackage ?? 'host',
+                path: [],
+                changes: [],
+              });
+              const tpImport = agentSettings.imports.find((imp) => imp.name === 'toolProviders');
+              if (tpImport) {
+                let currentTargets: Target[] | null = null;
+                const matchedTargets: Target[] = [];
+                let after: string | undefined;
+                for (;;) {
+                  const page = await host.query('management', 'bindingCandidates', {
+                    source,
+                    consumer: { kind: 'root', name: 'agent' },
+                    import: 'toolProviders',
+                    includePackages: plan.localHosts.size > 0,
+                    ...(after ? { after } : {}),
+                  });
+                  if (currentTargets === null) currentTargets = [...page.current];
+                  for (const candidate of page.candidates) {
+                    if (candidate.kind === 'package' && same(candidate.package, pkg)) {
+                      const targetInstance = plan.localHosts.get(candidate.hostEntry ?? null);
+                      if (!targetInstance) continue;
+                      const target: Target = {
+                        kind: 'instance',
+                        path: [targetInstance],
+                        export: candidate.export,
+                      };
+                      if (!matchedTargets.some((existing) => same(existing, target))) {
+                        matchedTargets.push(target);
+                      }
+                    }
+                  }
+                  if (!page.next) break;
+                  after = page.next;
+                }
+                if (currentTargets !== null) {
+                  const maxTargets =
+                    tpImport.cardinality.kind === 'many' ? (tpImport.cardinality.max ?? null) : 1;
+                  nextAgentToolProviders = reconcileAgentToolProviders({
+                    currentTargets,
+                    managedHostNames,
+                    matchedTargets,
+                    maxTargets,
+                  });
+                }
+              }
+            }
+
+            const edits = buildUpgradeCompositionEdits({
+              plan,
+              updateBindings,
+              insertBindings,
+              nextAgentToolProviders,
+            });
+            const edited = await operations.mutate('management', 'editComposition', {
+              expectedRevision: source.revision,
+              edits,
+            });
+            if (edited.status !== 'committed') {
+              if (edited.status === 'conflict') reloadAfter = true;
+              throw new Error(edited.diagnostic ?? edited.reason ?? tr('Refresh and try again.'));
+            }
+            reloadAfter = true;
+            await host.refresh();
+            operations.notice.set(tr('{name} updated.', { name: pluginTitle(group.primary) }));
+          } catch (reason) {
+            if (alive && selectedGroup()?.id === group.id) {
+              updateFeedback.set({
+                groupId: group.id,
+                kind: 'error',
+                text: renderText(errorText(reason, 'Could not update the plugin.')),
+              });
+              return;
+            }
+            if (alive && updateFeedback()?.groupId === group.id) updateFeedback.set(null);
+            throw reason;
+          } finally {
+            try {
+              if (reloadAfter) {
+                if (visible()) await load(keepSelected);
+                else inventory.set(null);
+              }
+            } finally {
+              updatingCommunity.set(null);
+            }
+          }
+        },
+        { background: true },
+      );
+    },
+    requestRemove(group: PluginEntryGroup) {
+      if (disabled() || editor() || checkingUpdate() !== null || !isRemovablePluginGroup(group)) {
+        return;
+      }
+      removeError.set('');
+      confirmingRemove.set(group);
+    },
+    cancelRemove() {
+      if (removingGroup()) return;
+      confirmingRemove.set(null);
+      removeError.set('');
+    },
+    confirmRemove() {
+      const group = confirmingRemove();
+      const current = inventory();
+      if (!group || !current || disabled() || !isRemovablePluginGroup(group)) return;
+      return operations.run(async () => {
+        removingGroup.set(group.id);
+        removeError.set('');
+        try {
+          let currentToolProviders: Target[] | null = null;
+          const agentInstance = current.instances.find(
+            (item) => item.path.length === 1 && item.path[0] === 'agent',
+          );
+          if (agentInstance) {
+            try {
+              const page = await host.query('management', 'bindingCandidates', {
+                source: current.source,
+                consumer: { kind: 'root', name: 'agent' },
+                import: 'toolProviders',
+                includePackages: false,
+              });
+              currentToolProviders = [...page.current];
+            } catch {
+              currentToolProviders = null;
+            }
+          }
+          const edits = buildRemovePluginEdits(group, currentToolProviders);
+          const removed = await operations.mutate('management', 'editComposition', {
+            expectedRevision: current.source.revision,
+            edits,
+          });
+          if (removed.status === 'conflict') {
+            throw new UiError(
+              'Plugin configuration changed elsewhere. Discard this edit and refresh before trying again.',
+            );
+          }
+          if (removed.status === 'rejected') {
+            throw new UiError('Plugin change rejected: {reason}', {
+              reason: removed.diagnostic ?? removed.reason,
+            });
+          }
+          const name = pluginTitle(group.primary);
+          updateCheckGeneration += 1;
+          batch(() => {
+            cancelRead();
+            confirmingRemove.set(null);
+            removeError.set('');
+            checkingUpdate.set(null);
+            updateFeedback.set(null);
+            editor.set(null);
+            selected.set(null);
+            detailFields.set(null);
+            inventory.set(null);
+          });
+          await host.refresh();
+          operations.notice.set(tr('{name} removed.', { name }));
+          if (visible()) await load();
+        } catch (reason) {
+          if (alive) {
+            removeError.set(errorText(reason, 'Could not remove the plugin.'));
+          }
+        } finally {
+          if (alive) removingGroup.set(null);
+        }
+      });
     },
     installCommunity(repo: string) {
       const current = inventory();
       if (!current || disabled() || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return;
-      const resolveEntryBindings = async (
-        source: DeploymentRef,
-        pkg: PackageRef,
-        usePackage: PackageUse,
-        localHosts?: Map<string | null, string>,
-        selfHostKey?: string | null,
-      ) => {
-        const page = await host.query('management', 'packageSettings', {
-          source,
-          package: pkg,
-          usePackage,
-          path: [],
-          changes: [],
-        });
-        const hasPeerLocalHost =
-          localHosts !== undefined &&
-          (selfHostKey === undefined ? localHosts.size > 0 : localHosts.size > 1);
-        const bindings: Record<string, Target[]> = {};
-        for (const imp of page.imports) {
-          const localTargets: Target[] = [];
-          const boundTargets: Target[] = [];
-          let after: string | undefined;
-          for (;;) {
-            const candidates = await host.query('management', 'bindingCandidates', {
-              source,
-              consumer: { kind: 'package', package: pkg, usePackage },
-              import: imp.name,
-              includePackages: hasPeerLocalHost,
-              ...(after ? { after } : {}),
-            });
-            for (const candidate of candidates.candidates) {
-              if (
-                hasPeerLocalHost &&
-                localHosts &&
-                candidate.kind === 'package' &&
-                same(candidate.package, pkg)
-              ) {
-                const candidateKey = candidate.hostEntry ?? null;
-                if (selfHostKey !== undefined && candidateKey === selfHostKey) continue;
-                const targetInstance = localHosts.get(candidateKey);
-                if (!targetInstance) continue;
-                const target: Target = {
-                  kind: 'instance',
-                  path: [targetInstance],
-                  export: candidate.export,
-                };
-                if (!localTargets.some((existing) => same(existing, target))) {
-                  localTargets.push(target);
-                }
-              } else if (
-                candidate.kind === 'bound' &&
-                !boundTargets.some((existing) => same(existing, candidate.target))
-              ) {
-                boundTargets.push(candidate.target);
-              }
-            }
-            if (
-              !candidates.next ||
-              (imp.cardinality.kind !== 'many' &&
-                (localTargets.length > 0 || (!hasPeerLocalHost && boundTargets.length > 0)))
-            ) {
-              break;
-            }
-            after = candidates.next;
-          }
-          const targets = [...localTargets];
-          for (const target of boundTargets) {
-            if (!targets.some((existing) => same(existing, target))) {
-              targets.push(target);
-            }
-          }
-          if (imp.cardinality.kind === 'one' || imp.cardinality.kind === 'optional') {
-            if (targets.length > 0) bindings[imp.name] = [targets[0]];
-          } else if (imp.cardinality.kind === 'many') {
-            const limited =
-              imp.cardinality.max != null ? targets.slice(0, imp.cardinality.max) : targets;
-            if (limited.length > 0) bindings[imp.name] = limited;
-          }
-        }
-        return bindings;
-      };
       return operations.run(
         async () => {
           installingCommunity.set(repo);
@@ -664,10 +1206,6 @@ export function createPluginSettings(
               throw new Error(
                 downloaded.diagnostic ?? downloaded.reason ?? tr('Refresh and try again.'),
               );
-            installedCommunityIds.set({
-              ...installedCommunityIds(),
-              [repo]: downloaded.value.package.id,
-            });
             if (
               !current.instances.some((item) => item.package.id === downloaded.value.package.id)
             ) {
@@ -838,6 +1376,10 @@ export function createPluginSettings(
                 throw new Error(
                   inserted.diagnostic ?? inserted.reason ?? tr('Refresh and try again.'),
                 );
+              installedCommunityIds.set({
+                ...installedCommunityIds(),
+                [repo]: downloaded.value.package.id,
+              });
             }
             await host.refresh();
           } finally {
@@ -877,11 +1419,18 @@ export function createPluginSettings(
         clearCommunityTimer();
         if (communityInFlightKey === null) communityBusy.set(false);
       }
+      confirmingRemove.set(null);
+      removeError.set('');
       discarding.clear();
     },
     reset() {
+      updateCheckGeneration += 1;
       cancelRead();
       discarding.clear();
+      confirmingRemove.set(null);
+      removeError.set('');
+      checkingUpdate.set(null);
+      updateFeedback.set(null);
       editor.set(null);
       if (visible()) void load();
       else {
@@ -893,6 +1442,8 @@ export function createPluginSettings(
     returnToRoot() {
       cancelRead();
       closeEditor();
+      confirmingRemove.set(null);
+      removeError.set('');
       selected.set(null);
       detailFields.set(null);
     },
