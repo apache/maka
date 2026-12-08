@@ -140,7 +140,7 @@ function choiceSection(entry: RoomMentionChoice): MentionSection {
 export function RoomComposer(props: {
   sessionId: string;
   workspacePath?(): string | undefined;
-  activeStageContext?(): StageActiveContext | null;
+  activeStageContext?(sessionId: string): StageActiveContext | null;
   members(): readonly AgentRoomMember[];
   waitingMembers?(): readonly AgentRoomMember[];
   streamError?(): string;
@@ -594,7 +594,9 @@ export function RoomComposer(props: {
       await materializeRoleMentions();
       show();
       await flush();
-      const stageContext = buildStageContextPayload(props.activeStageContext?.() ?? null);
+      const stageContext = buildStageContextPayload(
+        props.activeStageContext?.(props.sessionId) ?? null,
+      );
       const id = await reserveSend(client, revision, {
         delivery: delivery(),
         ...(stageContext ? { stageContext } : {}),

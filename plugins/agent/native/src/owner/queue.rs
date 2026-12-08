@@ -254,6 +254,10 @@ impl Owner {
                             .controls
                             .get(&entry.session_id)
                             .is_some_and(|control| control.execution.run_id == entry.run)
+                        || runs
+                            .finishing
+                            .get(&entry.session_id)
+                            .is_some_and(|finishing| *finishing == entry.run)
                     {
                         continue;
                     }
@@ -961,6 +965,13 @@ impl Owner {
             .is_some_and(|control| control.execution.run_id == run)
         {
             runs.controls.remove(session);
+        }
+        if runs
+            .finishing
+            .get(session)
+            .is_some_and(|finishing| *finishing == run)
+        {
+            runs.finishing.remove(session);
         }
         if let Some(revision) = failed_revision {
             runs.failed_frontiers

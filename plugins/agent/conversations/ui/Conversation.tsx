@@ -579,6 +579,8 @@ export function Conversation(props: ConversationProps) {
   const confirmingContinuation = () => continuing() || props.continuationPending();
   const executionRevision = signal(0);
   const stoppingRun = signal<RunId | null>(null);
+  let stopSequence = 0;
+  let pendingStop: Promise<boolean> | null = null;
   const stopping = () => runId() !== null && stoppingRun() === runId();
   const sessionRevision = signal(0);
   const workspace = signal('');
@@ -3891,8 +3893,9 @@ export function Conversation(props: ConversationProps) {
     }
   };
 
+  const targetRunId = () => (stopping() ? null : runId());
   const nativeSteer = (delivery: 'steer' | 'queue') =>
-    delivery === 'steer' && runId() !== null && runBackend() === 'model';
+    delivery === 'steer' && targetRunId() !== null && runBackend() === 'model';
   const modelLoading = (delivery: 'steer' | 'queue' = 'steer') =>
     !nativeSteer(delivery) && backend() !== null && modelDetails().kind === 'loading';
   const autoSending = () => {
@@ -3900,7 +3903,7 @@ export function Conversation(props: ConversationProps) {
     return pending !== null && (!!pending.first || draft() === pending.text);
   };
   const sendSelection = (delivery: 'steer' | 'queue', expectedBackend?: BackendIdentity) => {
-    const expectedRunId = runId() ?? undefined;
+    const expectedRunId = targetRunId() ?? undefined;
     if (expectedRunId !== undefined && runBackend() === null)
       throw new UiError('Loading session history… Your draft is kept.');
     if (nativeSteer(delivery)) return { delivery, expectedRunId };
@@ -4102,10 +4105,30 @@ export function Conversation(props: ConversationProps) {
     }
     try {
       const capturedQuotes = quotes();
+      const capturedAttachments = attachments.ids();
+      if (pendingStop) {
+        const stopped = await pendingStop;
+        if (!alive || !stopped) return;
+        if (sendBlock()) {
+          notice.set(
+            uiMessage(
+              'This message was not sent. Your draft is kept; check the status below before trying again.',
+            ),
+          );
+          return;
+        }
+        if (
+          !first &&
+          (draft() !== text ||
+            !attachments.same(capturedAttachments) ||
+            !sameValue(quotes(), capturedQuotes))
+        ) {
+          throw new UiError('The draft changed before confirmation. Send again to confirm it.');
+        }
+      }
       let targetBackend = expectedBackend;
       if (modelLoading(delivery)) {
         const capturedBackend = expectedBackend ?? backend() ?? undefined;
-        const capturedAttachments = attachments.ids();
         checkingModel.set(true);
         try {
           await refreshModel();
@@ -4205,6 +4228,10 @@ export function Conversation(props: ConversationProps) {
   };
   const retryOriginal = async (id: string) => {
     if (workspaceUnavailable()) return;
+    if (pendingStop) {
+      const stopped = await pendingStop;
+      if (!alive || !stopped || workspaceUnavailable()) return;
+    }
     const freezing = freezeState();
     if (freezing.kind !== 'idle' && freezing.frozen.id === id) {
       await freezeSend(freezing.frozen);
@@ -4543,18 +4570,27 @@ export function Conversation(props: ConversationProps) {
     blocked: () => !draftReady() || sending() || recovering(),
     recover,
   });
-  const stop = async (targetRunId: RunId | null) => {
+  const stop = (targetRunId: RunId | null) => {
     if (!alive || !targetRunId || runId() !== targetRunId || stopping()) return;
     stoppingRun.set(targetRunId);
-    try {
-      const result = await props.control('stop', { sessionId, runId: targetRunId });
-      if (!alive) return;
-      if (!result.requested) await observe();
-      // Stop is a durable admission fence, not proof that in-flight work ended.
-    } catch (reason) {
-      if (alive && stoppingRun() === targetRunId) stoppingRun.set(null);
-      report(reason, 'Could not stop the response.');
-    }
+    const token = ++stopSequence;
+    const request = (async () => {
+      try {
+        const result = await props.control('stop', { sessionId, runId: targetRunId });
+        if (!alive) return false;
+        if (!result.requested) await observe();
+        // Stop is a durable admission fence, not proof that in-flight work ended.
+        return true;
+      } catch (reason) {
+        if (alive && stoppingRun() === targetRunId) stoppingRun.set(null);
+        report(reason, 'Could not stop the response.');
+        return false;
+      } finally {
+        if (stopSequence === token) pendingStop = null;
+      }
+    })();
+    pendingStop = request;
+    return request;
   };
   const chooseReading = ({ owner, mode }: { owner: string; mode: 'chat' | 'trajectory' }) => {
     if (!alive || owner !== sessionId || reading() === mode) return;
@@ -4618,7 +4654,8 @@ export function Conversation(props: ConversationProps) {
     const externalQuotes = (typeof input === 'string' ? [] : (input.quotes ?? [])).filter((q) =>
       q.text.trim(),
     );
-    if (!alive || (!text.trim() && externalQuotes.length === 0)) return false;
+    if (!alive || pendingStop !== null || (!text.trim() && externalQuotes.length === 0))
+      return false;
     if (externalQuotes.length > 16) {
       notice.set(tr('Too many quotes'));
       return false;
