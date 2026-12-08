@@ -107,11 +107,14 @@ impl ExtractionAuthority {
             })
             .await
             .map_err(|error| {
-                if stored::extraction::automatic_source_cause(&error).is_some() {
-                    extraction::source_read_error(&self.guard.history.cut.session, true, error)
-                } else {
-                    error.to_string()
+                if matches!(error.underlying(), StoreError::InvalidTransition(_)) {
+                    return error.to_string();
                 }
+                extraction::source_read_error(
+                    &self.guard.history.cut.session,
+                    self.automatic.is_some(),
+                    error,
+                )
             })
     }
 }

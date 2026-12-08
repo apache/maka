@@ -1000,7 +1000,7 @@ impl Owner {
                             )))
                         }
                         Err(auxiliary::Error::Model(maka_model::ModelError::LocalAuthorization(cause)))
-                            if cause == stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE => Err(failed(cause).into()),
+                            if matches!(cause.as_str(), stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE | extraction::INFRASTRUCTURE_UNAVAILABLE) => Err(failed(cause).into()),
                         Err(auxiliary::Error::Model(error)) if !error.cleanup_unconfirmed() => {
                             match error.failure_cause() {
                                 Some(cause) => {
@@ -1077,7 +1077,11 @@ impl Owner {
             .map_err(|_| "memory semantic resolution timed out")?
             .map_err(|error| match error {
                 ToolError::Failed(cause)
-                    if cause == stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE =>
+                    if matches!(
+                        cause.as_str(),
+                        stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE
+                            | extraction::INFRASTRUCTURE_UNAVAILABLE
+                    ) =>
                 {
                     cause
                 }

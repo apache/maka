@@ -95,16 +95,22 @@ pub(super) fn proposal_window(
         })
 }
 
+pub(super) const INFRASTRUCTURE_UNAVAILABLE: &str = "automatic memory infrastructure unavailable";
+
 pub(super) fn source_read_error(
     session: &str,
     automatic: bool,
     error: maka_event_log::StoreError,
 ) -> String {
-    if automatic {
+    if !automatic {
+        return error.to_string();
+    }
+    if stored::extraction::automatic_source_cause(&error).is_some() {
         tracing::warn!(session, %error, "Automatic memory original user evidence could not be read");
         stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE.into()
     } else {
-        error.to_string()
+        tracing::warn!(session, %error, "Automatic memory store read failed");
+        INFRASTRUCTURE_UNAVAILABLE.into()
     }
 }
 

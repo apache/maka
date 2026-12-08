@@ -176,6 +176,7 @@ fn submit(
 
 fn claim(db: &Connection, owner: &RunOwner) -> Work {
     let plan = Ready {
+        stop: CancellationToken::new(),
         owner: owner.clone(),
         now: 5,
     }
@@ -286,6 +287,102 @@ fn index_checkpoint(
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_checkpoint_survives_shutdown_and_database_faults_before_claim() {
+    use maka_event_log::{
+        RootStore,
+        root::{ROOT_DATABASE, RootNamespaces, RootOwner},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("root");
+    let namespaces = RootNamespaces {
+        ownership: temp.path().join("owners"),
+        control: temp.path().join("control"),
+    };
+    let owner = std::sync::Arc::new(RootOwner::create(&path, &namespaces).unwrap());
+    let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(crate::MIGRATIONS)
+        .copied()
+        .collect();
+    let root = RootStore::open(owner, &catalog).await.unwrap();
+    let writer = root.data_writer().unwrap();
+    let db = open_database(&path.join(ROOT_DATABASE));
+    let (run, spec) = admit_message(&db, true);
+    index_fact(
+        &db,
+        run,
+        &spec,
+        2,
+        Fact::SessionTitleFailed {
+            cause: maka_agent_facts::diagnostics::TitleFailureCause::EmptyOutput,
+        },
+    );
+    let cut = crate::session_history::capture_at(&db, &spec.owner, &spec.session_id, None).unwrap();
+    let marker = index_checkpoint(&db, run, &spec, 3, &cut);
+    assert!(checkpoint(&db, run, &spec, run, marker, 0, UnixMillis(5)).unwrap());
+    let ready = |stop| Ready {
+        owner: spec.owner.clone(),
+        now: 5,
+        stop,
+    };
+    let stop = CancellationToken::new();
+    let plan = writer.query(ready(stop.clone())).await.unwrap().unwrap();
+    assert!(plan.first_source.unwrap() < cut.through_sequence);
+    let fit = || plan.fit(cut.through_sequence, 4096, true);
+
+    db.execute_batch("ALTER TABLE agent_recall_heads RENAME TO unavailable_heads")
+        .unwrap();
+    let err = fit().resolve(&writer).await.unwrap_err();
+    assert!(matches!(err.underlying(), StoreError::Sqlite(_)), "{err}");
+    db.execute_batch("ALTER TABLE unavailable_heads RENAME TO agent_recall_heads")
+        .unwrap();
+    assert_eq!(
+        fit().resolve(&writer).await.unwrap(),
+        Some(cut.through_sequence)
+    );
+
+    db.execute_batch("ALTER TABLE agent_recall_gaps RENAME TO unavailable_gaps")
+        .unwrap();
+    let err = fit().resolve(&writer).await.unwrap_err();
+    assert!(matches!(err.underlying(), StoreError::Sqlite(_)), "{err}");
+    db.execute_batch("ALTER TABLE unavailable_gaps RENAME TO agent_recall_gaps")
+        .unwrap();
+
+    stop.cancel();
+    assert!(fit().resolve(&writer).await.is_err());
+    assert!(writer.write(plan).await.unwrap().is_none());
+    let untouched: bool = db.query_row(
+        "SELECT attempts=0 AND claimed=0 AND work_operation IS NULL AND pending_through=?2
+         AND settled_through=0 AND NOT EXISTS (SELECT 1 FROM agent_memory_automatic_receipts WHERE session=?1 AND operation IS NOT NULL)
+         FROM agent_memory_automatic_sessions WHERE session=?1",
+        params![spec.session_id, cut.through_sequence], |r| r.get(0)
+    ).unwrap();
+    assert!(untouched);
+    drop(db);
+    drop(writer);
+    root.close().await.unwrap();
+    let reopened = std::sync::Arc::new(RootOwner::open_existing(&path, &namespaces).unwrap());
+    let root = RootStore::open(reopened, &catalog).await.unwrap();
+    let writer = root.data_writer().unwrap();
+    let fresh = writer
+        .query(ready(CancellationToken::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fresh
+            .fit(cut.through_sequence, 4096, true)
+            .resolve(&writer)
+            .await
+            .unwrap(),
+        Some(cut.through_sequence)
+    );
+    let work = writer.write(fresh).await.unwrap().unwrap();
+    assert_eq!((work.attempt, work.cut), (1, cut));
+    root.close().await.unwrap();
+}
+
 #[test]
 fn checkpoint_coverage_reopens_and_preserves_the_in_flight_range() {
     for warm in [true, false] {
@@ -349,7 +446,10 @@ fn check_reopened_coverage(warm: bool) {
         [&session],
     )
     .unwrap();
-    let reason = read_messages(&db, &first).unwrap_err().to_string();
+    let error = read_messages(&db, &first).unwrap_err();
+    let reason = crate::memory::extraction::automatic_source_cause(&error)
+        .expect("missing retained source")
+        .to_string();
     assert!(
         reason.contains(if warm {
             "evidence content missing"

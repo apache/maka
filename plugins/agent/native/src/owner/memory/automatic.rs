@@ -22,8 +22,8 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use maka_agent_facts::durable::UnixMillis;
 use maka_event_log::{CommitTopic, StoreError, root_store::DataWriter};
 use stored::automatic::{
-    Check, Claim, Finish, FinishOutcome, InterruptedClaims, MAX_ACTIVE_CLAIMS, Ready, SkipPending,
-    Work, WorkCommit,
+    Check, Claim, Finish, FinishOutcome, FitClaim, InterruptedClaims, MAX_ACTIVE_CLAIMS,
+    PendingUpdate, Ready, UpdatePending, Work, WorkCommit,
 };
 
 type AutomaticRoute = (crate::model::AcceptedModel, ExecutionIdentity);
@@ -86,6 +86,7 @@ impl Owner {
                 let at = now();
                 match writer
                     .query(Ready {
+                        stop: self.stop.clone(),
                         now: at,
                         owner: owner.clone(),
                     })
@@ -171,17 +172,41 @@ impl Owner {
         writer: &DataWriter,
         mut plan: Claim,
     ) -> Result<Option<(Work, Result<AutomaticRoute, FinishOutcome>)>, String> {
-        let route = self.prepare_automatic_claim(writer, &mut plan).await;
-        match route {
-            Err(FinishOutcome::Skipped(reason)) => {
-                writer
-                    .write(SkipPending { plan, reason })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return Ok(None);
-            }
-            Err(FinishOutcome::Failed { .. }) => plan.limit_to_first_source(),
-            _ => {}
+        let route = match self.prepare_automatic_claim(writer, &plan).await {
+            Ok((route, Some(fit))) => match fit.resolve(writer).await {
+                Ok(Some(through)) => {
+                    plan.through = Some(through);
+                    Ok(route)
+                }
+                Ok(None) => Err(workspace_changed()),
+                Err(error) if stored::extraction::automatic_source_cause(&error).is_some() => Err(
+                    failed(extraction::source_read_error(&plan.session, true, error)),
+                ),
+                Err(_) if self.stop.is_cancelled() => return Ok(None),
+                Err(error) => {
+                    tracing::warn!(session = %plan.session, %error, "Automatic memory claim preparation failed");
+                    writer
+                        .write(UpdatePending {
+                            plan,
+                            update: PendingUpdate::RetryAt(retry_at()),
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    return Ok(None);
+                }
+            },
+            Ok((route, None)) => Ok(route),
+            Err(outcome) => Err(outcome),
+        };
+        if let Err(FinishOutcome::Skipped(reason)) = route {
+            writer
+                .write(UpdatePending {
+                    plan,
+                    update: PendingUpdate::Skip(reason),
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(None);
         }
         Ok(writer
             .write(plan)
@@ -218,8 +243,8 @@ impl Owner {
     async fn prepare_automatic_claim(
         self: &Arc<Self>,
         writer: &DataWriter,
-        plan: &mut Claim,
-    ) -> Result<(crate::model::AcceptedModel, ExecutionIdentity), FinishOutcome> {
+        plan: &Claim,
+    ) -> Result<(AutomaticRoute, Option<FitClaim>), FinishOutcome> {
         let session = &plan.session;
         let (enabled, epoch) = self
             .configuration
@@ -231,7 +256,7 @@ impl Owner {
         }
         let route = self.automatic_model(writer, session, plan.run).await?;
         let Some(through) = plan.through else {
-            return Ok(route);
+            return Ok((route, None));
         };
         let model = &route.0;
         let source = crate::model::Source::restore(
@@ -269,31 +294,10 @@ impl Owner {
             .has_bot_history(session)
             .await
             .map_err(infrastructure_failure)?;
-        let fitted = async {
-            maka_agent_state::recall::ensure_session_caught_up_through(
-                writer,
-                &self.run_owner(),
-                session,
-                Some(through),
-                Some(&self.stop),
-            )
-            .await?;
-            writer
-                .query(plan.fit(through, source_bytes, ordinary_steering))
-                .await
-        }
-        .await;
-        match fitted {
-            Ok(boundary) => plan.through = Some(boundary.ok_or_else(workspace_changed)?),
-            Err(error) => {
-                let reason = extraction::source_read_error(session, true, error);
-                plan.limit_to_first_source();
-                if plan.through == Some(through) {
-                    return Err(failed(reason));
-                }
-            }
-        }
-        Ok(route)
+        Ok((
+            route,
+            Some(plan.fit(through, source_bytes, ordinary_steering)),
+        ))
     }
 
     async fn extract_automatic_memory(
@@ -530,9 +534,8 @@ fn workspace_changed() -> FinishOutcome {
 
 fn classify_extraction_failure(error: &str) -> FinishOutcome {
     match error {
-        stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE => {
-            failed(stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE)
-        }
+        stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE
+        | extraction::INFRASTRUCTURE_UNAVAILABLE => failed(error),
         "agent_memory_ordinary_session_required" => {
             FinishOutcome::Skipped("automatic memory requires an ordinary Session".into())
         }
@@ -570,13 +573,17 @@ fn classify_extraction_failure(error: &str) -> FinishOutcome {
     }
 }
 
+fn retry_at() -> u64 {
+    now().saturating_add(RECHECK.as_millis() as u64)
+}
+
 fn failed(reason: impl Into<String>) -> FinishOutcome {
     FinishOutcome::Failed {
         reason: reason.into(),
-        retry_at: now().saturating_add(RECHECK.as_millis() as u64),
+        retry_at: retry_at(),
     }
 }
 
 fn infrastructure_failure<T>(_: T) -> FinishOutcome {
-    failed("automatic memory infrastructure unavailable")
+    failed(extraction::INFRASTRUCTURE_UNAVAILABLE)
 }

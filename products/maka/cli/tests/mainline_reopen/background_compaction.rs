@@ -356,9 +356,92 @@ async fn remove_source_pin(sandbox: &Sandbox, session: &str, message: &Value) {
     .unwrap();
 }
 
+async fn finish_summary_with_index_fault(sandbox: &Sandbox, session: &str, summary: ModelPost) {
+    let path = sandbox.root.join("runtime-rust.sqlite");
+    let session = session.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use rusqlite::OptionalExtension;
+        let db = rusqlite::Connection::open(path).unwrap();
+        let index: String = db.query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='agent_recall_visible_order'", [], |row| row.get(0)
+        ).unwrap();
+        db.execute_batch("DROP INDEX agent_recall_visible_order").unwrap();
+        summary.finish(CHECKPOINT);
+        let start = std::time::Instant::now();
+        loop {
+            let state = db.query_row(
+                "SELECT s.claimed,s.attempts,s.work_operation IS NULL,s.retry_at>f.at
+                 FROM agent_memory_automatic_sessions s JOIN agent_facts f ON f.id=s.pending_route->>'$.checkpoint.id'
+                 WHERE s.session=? AND s.pending_through IS NOT NULL", [&session],
+                |row| Ok((row.get::<_, bool>(0)?,row.get::<_, u32>(1)?,row.get::<_, bool>(2)?,row.get::<_, bool>(3)?)),
+            ).optional().unwrap();
+            if let Some((claimed, attempts, no_operation, deferred)) = state {
+                assert_eq!((claimed, attempts, no_operation), (false, 0, true));
+                if deferred { break; }
+            }
+            assert!(start.elapsed() < Duration::from_secs(15), "pending checkpoint was never deferred");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        db.execute_batch(&index).unwrap();
+    }).await.unwrap();
+}
+
+async fn verify_claimed_database_failure(
+    sandbox: &Sandbox,
+    client: &Client,
+    session: &str,
+    proposal: ModelPost,
+) {
+    let path = sandbox.root.join("runtime-rust.sqlite");
+    tokio::task::spawn_blocking(move || {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch("DROP TABLE agent_recall_gaps").unwrap();
+    })
+    .await
+    .unwrap();
+    proposal.finish(r#"{"candidates":[]}"#);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let status = call(
+                client,
+                "agent",
+                "automaticMemory",
+                json!({"sessionId":session}),
+                Attachments::new(),
+            )
+            .await;
+            if let Some(row) = status["receipts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["operationId"].is_string())
+            {
+                assert_eq!(row["outcome"]["kind"], "failed", "{status}");
+                assert_eq!(
+                    row["outcome"]["reason"], "automatic memory infrastructure unavailable",
+                    "{status}"
+                );
+                assert_eq!(row["attempts"], 2, "{status}");
+                assert_eq!(status["settledThrough"], row["throughSequence"], "{status}");
+                assert!(status["pendingThrough"].is_null(), "{status}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("database failure did not settle the active claim");
+}
+
+enum DatabaseFault {
+    BeforeClaim,
+    AfterClaim,
+}
+
 enum Scenario {
     GlobalMemoryOff,
     UnreadableSource,
+    DatabaseFailure(DatabaseFault),
     WithinRun { image: bool },
     LaterRun,
     ToolRequested,
@@ -422,7 +505,7 @@ async fn exercise(scenario: Scenario) {
         assert_eq!(saved["kind"], "saved", "{saved}");
         let cancel_after_adoption = matches!(scenario, Scenario::CancelAfterAdoption);
         let source_gap = matches!(scenario, Scenario::UnreadableSource);
-        let expect_extraction = source_gap || cancel_after_adoption || matches!(scenario, Scenario::WithinRun { image: false } | Scenario::LaterRun);
+        let expect_extraction = matches!(scenario, Scenario::DatabaseFailure(_)) || source_gap || cancel_after_adoption || matches!(scenario, Scenario::WithinRun { image: false } | Scenario::LaterRun);
         let global_off = matches!(scenario, Scenario::GlobalMemoryOff);
         let enable_automatic = expect_extraction || global_off || matches!(scenario, Scenario::ToolRequested);
         let created = call(&client, "agent", "create", json!({
@@ -525,7 +608,7 @@ async fn exercise(scenario: Scenario) {
 
         let effect = sandbox.workspace.join("compaction-effects.log");
         let earlier_run = match scenario {
-            Scenario::WithinRun { .. } | Scenario::CancelAfterAdoption | Scenario::UnreadableSource | Scenario::GlobalMemoryOff => {
+            Scenario::WithinRun { .. } | Scenario::CancelAfterAdoption | Scenario::UnreadableSource | Scenario::DatabaseFailure(_) | Scenario::GlobalMemoryOff => {
                 main.shell(
                     SUFFIX_CALL,
                     "printf 'during-summary\\n' >> compaction-effects.log && printf post-checkpoint-output",
@@ -552,7 +635,11 @@ async fn exercise(scenario: Scenario) {
                 if source_gap {
                     remove_source_pin(&sandbox, session, &sent["messageId"]).await;
                 }
-                summary.finish(CHECKPOINT);
+                if matches!(scenario, Scenario::DatabaseFailure(DatabaseFault::BeforeClaim)) {
+                    finish_summary_with_index_fault(&sandbox, session, summary).await;
+                } else {
+                    summary.finish(CHECKPOINT);
+                }
                 None
             }
             Scenario::ToolRequested | Scenario::LaterRun => {
@@ -607,7 +694,7 @@ async fn exercise(scenario: Scenario) {
         };
         assert!(compacted.contains(CHECKPOINT), "{}", compacted.body);
         match scenario {
-            Scenario::WithinRun { .. } | Scenario::CancelAfterAdoption | Scenario::UnreadableSource | Scenario::GlobalMemoryOff => {
+            Scenario::WithinRun { .. } | Scenario::CancelAfterAdoption | Scenario::UnreadableSource | Scenario::DatabaseFailure(_) | Scenario::GlobalMemoryOff => {
                 assert!(compacted.has_result(SUFFIX_CALL, "post-checkpoint-output"), "{}", compacted.body);
                 assert_eq!(tokio::fs::read_to_string(effect).await.unwrap(), "during-summary\n");
             }
@@ -635,6 +722,11 @@ async fn exercise(scenario: Scenario) {
             "completed"
         };
         let finished = work(&client, session, target, Some(terminal)).await;
+        if matches!(scenario, Scenario::DatabaseFailure(DatabaseFault::AfterClaim)) {
+            verify_claimed_database_failure(&sandbox, &client, session, proposal.unwrap()).await;
+            host.quit(&mut client).await.unwrap();
+            return;
+        }
         let through = if let Some(proposal) = proposal {
             proposal.finish(&json!({"candidates":[
                 {"body":COVERED_INPUT,"source":0,"quote":COVERED_INPUT},
@@ -743,4 +835,14 @@ async fn proactive_compaction_keeps_readable_ranges_on_their_first_attempt() {
 #[tokio::test]
 async fn proactive_compaction_while_global_memory_is_off_preserves_the_cursor() {
     exercise(Scenario::GlobalMemoryOff).await;
+}
+
+#[tokio::test]
+async fn proactive_compaction_reports_database_failure() {
+    exercise(Scenario::DatabaseFailure(DatabaseFault::AfterClaim)).await;
+}
+
+#[tokio::test]
+async fn proactive_compaction_retries_database_failure_before_claim() {
+    exercise(Scenario::DatabaseFailure(DatabaseFault::BeforeClaim)).await;
 }

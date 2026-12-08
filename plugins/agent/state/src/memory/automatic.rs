@@ -41,6 +41,7 @@ use maka_event_log::{
 use maka_sandbox::workspace::PermissionBasis;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub trait CheckpointMemoryPolicy: Send + Sync {
@@ -578,6 +579,7 @@ fn uuid(encoded: &str) -> Result<Uuid, StoreError> {
 }
 
 pub struct Ready {
+    pub stop: CancellationToken,
     pub now: u64,
     pub owner: RunOwner,
 }
@@ -681,6 +683,7 @@ fn active(c: &Connection, owner: &str, session: &str) -> Result<Option<Active>, 
 
 #[derive(Clone)]
 pub struct Claim {
+    stop: CancellationToken,
     owner: RunOwner,
     pub session: String,
     after: u64,
@@ -736,6 +739,7 @@ impl Query for Ready {
         };
         let bound = serde_json::from_str::<Route>(&route)?;
         Ok(Some(Claim {
+            stop: self.stop,
             owner: self.owner,
             session,
             after,
@@ -758,11 +762,10 @@ impl Query for Ready {
 }
 
 impl Claim {
-    pub fn limit_to_first_source(&mut self) {
-        self.through = self.first_source;
-    }
-
     fn current(&self, c: &Connection) -> Result<bool, StoreError> {
+        if self.stop.is_cancelled() {
+            return Ok(false);
+        }
         Ok(c.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM agent_memory_automatic_sessions
              WHERE owner=?1 AND session=?2 AND enabled=1 AND claimed=0 AND epoch=?7 AND settled_through=?3
@@ -785,6 +788,32 @@ pub struct FitClaim {
     through: u64,
     source_bytes: usize,
     ordinary_steering: bool,
+}
+
+impl FitClaim {
+    pub async fn resolve(
+        self,
+        writer: &maka_event_log::root_store::DataWriter,
+    ) -> Result<Option<u64>, StoreError> {
+        crate::recall::ensure_session_caught_up_through(
+            writer,
+            &self.plan.owner,
+            &self.plan.session,
+            Some(self.through),
+            Some(&self.plan.stop),
+        )
+        .await?;
+        let prefix = self.plan.first_source.filter(|first| *first < self.through);
+        match writer.query(self).await {
+            Err(error)
+                if prefix.is_some()
+                    && super::extraction::automatic_source_cause(&error).is_some() =>
+            {
+                Ok(prefix)
+            }
+            result => result,
+        }
+    }
 }
 
 impl Query for FitClaim {
@@ -915,12 +944,17 @@ impl Statement for Claim {
     }
 }
 
-pub struct SkipPending {
-    pub plan: Claim,
-    pub reason: String,
+pub enum PendingUpdate {
+    Skip(String),
+    RetryAt(u64),
 }
 
-impl Statement for SkipPending {
+pub struct UpdatePending {
+    pub plan: Claim,
+    pub update: PendingUpdate,
+}
+
+impl Statement for UpdatePending {
     type Value = ();
     type Output = ();
 
@@ -930,15 +964,17 @@ impl Statement for SkipPending {
             return Ok(prepared((), false));
         }
         let owner = serde_json::to_string(&plan.owner)?;
-        skip_through(
-            c,
-            &owner,
-            &plan.session,
-            number(plan.pending)?,
-            &self.reason,
-        )?;
         let mut change = prepared((), true);
-        change.notification = change.notification.with_sessions([plan.session.clone()]);
+        match &self.update {
+            PendingUpdate::Skip(reason) => {
+                skip_through(c, &owner, &plan.session, number(plan.pending)?, reason)?;
+                change.notification = change.notification.with_sessions([plan.session.clone()]);
+            }
+            PendingUpdate::RetryAt(at) => {
+                c.prepare_cached("UPDATE agent_memory_automatic_sessions SET retry_at=?3 WHERE owner=?1 AND session=?2")?
+                    .execute(params![owner, plan.session, number(*at)?])?;
+            }
+        }
         Ok(change)
     }
     fn committed(_: ()) {}
@@ -1126,10 +1162,8 @@ impl Statement for WorkCommit {
         value
     }
     fn isolated_rejection(error: &StoreError) -> bool {
-        matches!(
-            super::extraction::automatic_source_cause(error).unwrap_or(error),
-            StoreError::InvalidTransition(_)
-        )
+        matches!(error, StoreError::InvalidTransition(_))
+            || super::extraction::automatic_source_cause(error).is_some()
     }
 }
 
