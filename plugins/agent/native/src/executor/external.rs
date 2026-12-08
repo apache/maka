@@ -187,7 +187,6 @@ impl External {
     pub fn capture(
         context: &NativeContext,
         configuration: &ExternalConfiguration,
-        declaration: &Binding,
     ) -> Result<Arc<Self>, String> {
         let persistence = context
             .persistence()
@@ -210,17 +209,14 @@ impl External {
             .store()
             .owned_root()
             .map_err(|error| error.to_string())?;
-        // Own-export evidence follows the actual logical owner, not its live
-        // activation. It includes the declaration, configuration and imports.
         let basis = hex::encode(Sha256::digest(
             serde_json::to_vec(&(
-                "maka.native-external-basis.v1",
+                "maka.native-external-basis.v2",
                 root.root_id(),
                 &persistence.source().state_domain,
                 persistence.source().deployment,
                 context.activation().instance(),
                 context.package(),
-                declaration.execution_basis(),
                 &commands,
             ))
             .map_err(|e| e.to_string())?,

@@ -3580,10 +3580,11 @@ fn paste(surface: &Surface, view: &NshView, input: &InputState) {
     let mut paste = nsh_core::PasteEvent::new(text.unwrap_or_default());
     if view.state().events.contains(EventKind::Paste) {
         paste.html = crate::system::clipboard_html().unwrap_or_default();
-        if let Some(image) = crate::system::clipboard_image() {
+        let (uris, image) = crate::system::clipboard_paste_files();
+        paste.uris = uris;
+        if let Some(image) = image {
             paste.files.push(nsh_core::PastedFile::image(image));
         }
-        paste.uris = crate::system::clipboard_files();
     }
     paste_content(surface, view, input, paste);
 }
