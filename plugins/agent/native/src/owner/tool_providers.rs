@@ -34,12 +34,16 @@ use maka_agent_facts::{
         ToolNesting, ToolPreparer, ToolRegistration, ToolSemantics,
     },
 };
-use maka_host_runtime::application::{Attachments, NativeRequest, NativeServices};
+use maka_host_runtime::application::{Attachments, Binding, NativeRequest, NativeServices};
 use maka_plugin_core::operation::{OperationOutcome, OperationReply, OperationResult, Receipt};
 use maka_tool_catalog::input::Projection;
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use tokio_util::sync::CancellationToken;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -47,34 +51,267 @@ const DISCOVERY_FINISH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 struct ProviderBinding {
-    provider_index: usize,
+    provider_identity: String,
+    binding: Binding,
     tool_name: String,
+    definition: ToolDefinition,
+    nesting: ToolNesting,
+    semantics: ToolSemantics,
     input_projection: Projection,
     presentation: Option<String>,
 }
 
-pub(super) struct Registry {
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ProviderOrderKey {
+    instance: String,
+    export: String,
+    deployment: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProviderEpochKey {
+    identity: String,
+    registration_epoch: Uuid,
+    execution_basis: String,
+}
+
+#[derive(Clone)]
+struct DiscoveredTool {
+    registration: ToolRegistration,
+    binding: ProviderBinding,
+}
+
+#[derive(Clone)]
+struct DiscoveredProvider {
+    order: ProviderOrderKey,
+    epoch: ProviderEpochKey,
+    tools: Vec<DiscoveredTool>,
+}
+
+pub(crate) struct Snapshot {
+    pub(crate) declarations: crate::tools::Declarations,
+    pub(crate) registrations: Vec<ToolRegistration>,
+    pub(crate) definitions: Vec<ToolDefinition>,
+    pub(crate) internal_bindings: BTreeMap<String, Option<String>>,
+    bindings: BTreeMap<String, ProviderBinding>,
+}
+
+impl Snapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.registrations.is_empty()
+    }
+
+    fn empty() -> Self {
+        Self {
+            declarations: crate::tools::Declarations::from_catalog(
+                maka_tools::ToolCatalog::new(std::iter::empty()).expect("empty tool catalog"),
+            ),
+            registrations: Vec::new(),
+            definitions: Vec::new(),
+            internal_bindings: BTreeMap::new(),
+            bindings: BTreeMap::new(),
+        }
+    }
+}
+
+pub(crate) struct Registry {
     services: NativeServices,
-    bindings: Vec<ProviderBinding>,
+    snapshot: RwLock<Arc<Snapshot>>,
 }
 
 impl Registry {
-    pub(super) fn for_run(
+    pub(crate) async fn start(
+        services: NativeServices,
+        base_tools: &crate::tools::Declarations,
+        workers: &TaskTracker,
+        stop: CancellationToken,
+    ) -> Arc<Self> {
+        Self::start_with_timeout(services, base_tools, workers, stop, DISCOVERY_TIMEOUT).await
+    }
+
+    async fn start_with_timeout(
+        services: NativeServices,
+        base_tools: &crate::tools::Declarations,
+        workers: &TaskTracker,
+        stop: CancellationToken,
+        timeout: Duration,
+    ) -> Arc<Self> {
+        let base_tool_names: Arc<BTreeSet<String>> =
+            Arc::new(base_tools.as_catalog().names().into_iter().collect());
+        let registry = Arc::new(Self {
+            services: services.clone(),
+            snapshot: RwLock::new(Arc::new(Snapshot::empty())),
+        });
+        let mut watch = services.watch_dynamic_imports();
+        let initial_bindings = watch
+            .borrow_and_update()
+            .get(IMPORT)
+            .cloned()
+            .unwrap_or_default();
+        let mut discovered: BTreeMap<String, DiscoveredProvider> = BTreeMap::new();
+        let (_, initial_targets) = prune_and_diff(&mut discovered, &initial_bindings);
+        if !initial_targets.is_empty() {
+            discover_providers(&services, &stop, timeout, &mut discovered, initial_targets).await;
+            if !stop.is_cancelled() {
+                let latest_bindings = watch.borrow().get(IMPORT).cloned().unwrap_or_default();
+                let (_, _) = prune_and_diff(&mut discovered, &latest_bindings);
+                registry.publish(&discovered, &base_tool_names);
+            }
+        }
+        let watch_registry = registry.clone();
+        let watch_services = services;
+        let watch_base_names = base_tool_names;
+        let watch_stop = stop;
+        workers.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = watch_stop.cancelled() => break,
+                    changed = watch.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let current_bindings = watch
+                    .borrow_and_update()
+                    .get(IMPORT)
+                    .cloned()
+                    .unwrap_or_default();
+                let (removed_any, to_discover) = prune_and_diff(&mut discovered, &current_bindings);
+                if removed_any {
+                    watch_registry.publish(&discovered, &watch_base_names);
+                }
+                if !to_discover.is_empty() {
+                    discover_providers(
+                        &watch_services,
+                        &watch_stop,
+                        timeout,
+                        &mut discovered,
+                        to_discover,
+                    )
+                    .await;
+                    if watch_stop.is_cancelled() {
+                        break;
+                    }
+                    let latest_bindings = watch.borrow().get(IMPORT).cloned().unwrap_or_default();
+                    let (_, _) = prune_and_diff(&mut discovered, &latest_bindings);
+                    watch_registry.publish(&discovered, &watch_base_names);
+                }
+            }
+        });
+        registry
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
+        self.snapshot
+            .read()
+            .expect("tool providers snapshot lock")
+            .clone()
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.snapshot
+            .read()
+            .expect("tool providers snapshot lock")
+            .bindings
+            .contains_key(name)
+    }
+
+    fn publish(
         &self,
+        discovered: &BTreeMap<String, DiscoveredProvider>,
+        base_tool_names: &BTreeSet<String>,
+    ) {
+        let mut ordered: Vec<&DiscoveredProvider> = discovered.values().collect();
+        ordered.sort_by(|left, right| left.order.cmp(&right.order));
+        let mut declarations = crate::tools::Declarations::from_catalog(
+            maka_tools::ToolCatalog::new(std::iter::empty()).expect("empty tool catalog"),
+        );
+        let mut registrations = Vec::new();
+        let mut definitions = Vec::new();
+        let mut internal_bindings = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
+        for provider in ordered {
+            for tool in &provider.tools {
+                let name = &tool.binding.tool_name;
+                if base_tool_names.contains(name) || bindings.contains_key(name) {
+                    tracing::warn!(
+                        target: "maka_agent_native::tool_providers",
+                        provider = %provider.epoch.identity,
+                        tool = %name,
+                        "skipping colliding plugin tool"
+                    );
+                    continue;
+                }
+                match declarations
+                    .clone()
+                    .with_additional(std::iter::once(tool.registration.clone()))
+                {
+                    Ok(next) => {
+                        declarations = next;
+                        registrations.push(tool.registration.clone());
+                        definitions.push(tool.binding.definition.clone());
+                        internal_bindings
+                            .insert(name.clone(), Some(tool.binding.provider_identity.clone()));
+                        bindings.insert(name.clone(), tool.binding.clone());
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "maka_agent_native::tool_providers",
+                            provider = %provider.epoch.identity,
+                            tool = %name,
+                            %error,
+                            "skipping invalid plugin tool"
+                        );
+                    }
+                }
+            }
+        }
+        let next = Arc::new(Snapshot {
+            declarations,
+            registrations,
+            definitions,
+            internal_bindings,
+            bindings,
+        });
+        *self.snapshot.write().expect("tool providers snapshot lock") = next;
+    }
+
+    fn select_bindings_for_run<'a>(
+        snapshot: &'a Snapshot,
+        selected_bindings: &BTreeMap<String, Option<String>>,
+        tools: &maka_tools::ToolCatalog,
+    ) -> Vec<&'a ProviderBinding> {
+        snapshot
+            .bindings
+            .values()
+            .filter(|binding| {
+                !tools.contains(&binding.tool_name)
+                    && selected_bindings.get(&binding.tool_name)
+                        == Some(&Some(binding.provider_identity.clone()))
+                    && snapshot
+                        .declarations
+                        .as_catalog()
+                        .contains(&binding.tool_name)
+            })
+            .collect()
+    }
+
+    pub(super) fn for_run(
+        self: &Arc<Self>,
         access: Arc<RunAccess>,
-        declarations: &crate::tools::Declarations,
+        selected_bindings: &BTreeMap<String, Option<String>>,
         tools: maka_tools::ToolCatalog,
     ) -> Result<maka_tools::ToolCatalog, String> {
-        let handlers: Vec<_> = self
-            .bindings
-            .iter()
-            .filter(|binding| declarations.as_catalog().contains(&binding.tool_name))
+        let snapshot = self.snapshot();
+        let handlers: Vec<_> = Self::select_bindings_for_run(&snapshot, selected_bindings, &tools)
+            .into_iter()
             .map(|binding| {
                 (
                     binding.tool_name.clone(),
                     ToolHandler::Prepared(Arc::new(RunProviderTool {
-                        binding: binding.clone(),
-                        services: self.services.clone(),
+                        frozen: binding.clone(),
+                        registry: self.clone(),
                         access: access.clone(),
                     })),
                 )
@@ -83,10 +320,8 @@ impl Registry {
         if handlers.is_empty() {
             return Ok(tools);
         }
-        let names: Vec<_> = handlers.iter().map(|(name, _)| name.as_str()).collect();
         tools
-            .excluding(&names)
-            .with_rebound_from(declarations.as_catalog(), handlers)
+            .with_rebound_from(snapshot.declarations.as_catalog(), handlers)
             .map_err(|error| error.to_string())
     }
 }
@@ -102,14 +337,14 @@ fn require_compatible_floor(floor: &maka_sandbox::Sandbox) -> Result<(), &'stati
 }
 
 struct RunProviderTool {
-    binding: ProviderBinding,
-    services: NativeServices,
+    frozen: ProviderBinding,
+    registry: Arc<Registry>,
     access: Arc<RunAccess>,
 }
 
 impl ToolPreparer for RunProviderTool {
     fn names(&self) -> Vec<String> {
-        vec![self.binding.tool_name.clone()]
+        vec![self.frozen.tool_name.clone()]
     }
 
     fn prepare(
@@ -119,8 +354,8 @@ impl ToolPreparer for RunProviderTool {
         context: ToolCallContext,
         cancellation: CancellationToken,
     ) -> PreparationFuture {
-        let binding = self.binding.clone();
-        let services = self.services.clone();
+        let frozen = self.frozen.clone();
+        let registry = self.registry.clone();
         let access = self.access.clone();
         Box::pin(async move {
             access.target_for_context(&context).await.map_err(|error| {
@@ -128,7 +363,7 @@ impl ToolPreparer for RunProviderTool {
                     message: error.to_string(),
                 }
             })?;
-            if name != binding.tool_name {
+            if name != frozen.tool_name {
                 return Err(ToolRejection::Unavailable);
             }
             if cancellation.is_cancelled() {
@@ -143,7 +378,17 @@ impl ToolPreparer for RunProviderTool {
             require_compatible_floor(&floor).map_err(|message| ToolRejection::PolicyDenied {
                 message: message.into(),
             })?;
-            let input = binding.input_projection.decode(input)?;
+            let live_binding = {
+                let snapshot = registry.snapshot();
+                let Some(current) = snapshot.bindings.get(&frozen.tool_name) else {
+                    return Err(ToolRejection::Unavailable);
+                };
+                if !compatible_provider_binding(&frozen, current) {
+                    return Err(ToolRejection::Unavailable);
+                }
+                current.clone()
+            };
+            let input = live_binding.input_projection.decode(input)?;
             let live = access.live_configuration().await.map_err(|error| {
                 ToolRejection::PreparationFailed {
                     message: error.to_string(),
@@ -154,7 +399,7 @@ impl ToolPreparer for RunProviderTool {
                     message: "plugin tool is outside the current session permissions".into(),
                 });
             }
-            let presentation = binding.presentation.clone();
+            let presentation = live_binding.presentation.clone();
             let prepared = PreparedEffect::new(move |cancel| {
                 Box::pin(async move {
                     access.target_for_context(&context).await?;
@@ -167,11 +412,26 @@ impl ToolPreparer for RunProviderTool {
                             "plugin tool permissions changed before dispatch".into(),
                         ));
                     }
+                    let target_binding = {
+                        let snapshot = registry.snapshot();
+                        let Some(current) = snapshot.bindings.get(&frozen.tool_name) else {
+                            return Err(ToolError::Failed(
+                                "plugin tool provider is unavailable".into(),
+                            ));
+                        };
+                        if !compatible_provider_binding(&frozen, current) {
+                            return Err(ToolError::Failed(
+                                "plugin tool contract changed before dispatch".into(),
+                            ));
+                        }
+                        current.binding.clone()
+                    };
                     let session_id = context.execution.session_id.clone();
                     let workspace_path = Some(live.workspace.path.clone());
                     let operation =
                         crate::tools::operation_uuid(&context.execution, &context.operation_id);
-                    let request = services
+                    let request = registry
+                        .services
                         .request_with_work(
                             maka_capabilities::call::Identity::Agent {
                                 execution: context.execution,
@@ -185,7 +445,7 @@ impl ToolPreparer for RunProviderTool {
                         .map_err(ToolError::Failed)?;
                     dispatch_call(
                         request,
-                        binding.provider_index,
+                        target_binding,
                         CallToolInput {
                             name,
                             arguments: input,
@@ -206,14 +466,13 @@ impl ToolPreparer for RunProviderTool {
 }
 async fn dispatch_call(
     request: NativeRequest,
-    provider_index: usize,
+    binding: Binding,
     call_input: CallToolInput,
     operation: Uuid,
 ) -> Result<ToolSuccess, ToolError> {
     let payload = serde_json::to_value(call_input).map_err(|e| ToolError::Failed(e.to_string()))?;
-    let observer = match request.begin_mutation(
-        IMPORT,
-        provider_index,
+    let observer = match request.begin_mutation_with_binding(
+        binding,
         "callTool".into(),
         payload,
         operation,
@@ -358,81 +617,109 @@ fn decode_reply(reply: OperationReply) -> Result<ToolSuccess, ToolError> {
     }
 }
 
-pub(super) async fn load(
-    services: &NativeServices,
-    catalog: &mut crate::tools::Declarations,
-) -> (
-    Registry,
-    Vec<ToolDefinition>,
-    BTreeMap<String, Option<String>>,
-) {
-    load_with_timeout(services, catalog, DISCOVERY_TIMEOUT).await
+fn provider_keys(binding: &Binding) -> (ProviderOrderKey, ProviderEpochKey) {
+    let instance = serde_json::to_string(binding.provider().instance()).expect("instance identity");
+    let export = binding.export().to_owned();
+    let deployment = binding
+        .provider()
+        .remote_target()
+        .map_or("local", |target| target.deployment.as_str())
+        .to_owned();
+    let identity = format!("tool_provider:{instance}:{export}:{deployment}");
+    (
+        ProviderOrderKey {
+            instance,
+            export,
+            deployment,
+        },
+        ProviderEpochKey {
+            identity,
+            registration_epoch: binding.registration_epoch(),
+            execution_basis: binding.execution_basis().to_owned(),
+        },
+    )
 }
 
-async fn load_with_timeout(
+fn prune_and_diff(
+    discovered: &mut BTreeMap<String, DiscoveredProvider>,
+    current: &[Binding],
+) -> (bool, Vec<(ProviderOrderKey, ProviderEpochKey, Binding)>) {
+    let mut live_by_id: BTreeMap<String, (ProviderOrderKey, ProviderEpochKey, Binding)> =
+        BTreeMap::new();
+    for binding in current {
+        let (order, epoch) = provider_keys(binding);
+        live_by_id.insert(epoch.identity.clone(), (order, epoch, binding.clone()));
+    }
+    let before = discovered.len();
+    discovered.retain(|id, entry| {
+        live_by_id
+            .get(id)
+            .is_some_and(|(_, next_epoch, _)| &entry.epoch == next_epoch)
+    });
+    let removed_any = discovered.len() != before;
+    let to_discover = live_by_id
+        .into_iter()
+        .filter(|(id, _)| !discovered.contains_key(id))
+        .map(|(_, value)| value)
+        .collect();
+    (removed_any, to_discover)
+}
+
+fn compatible_provider_binding(frozen: &ProviderBinding, current: &ProviderBinding) -> bool {
+    current.provider_identity == frozen.provider_identity
+        && current.nesting == frozen.nesting
+        && current.semantics == frozen.semantics
+        && current.input_projection == frozen.input_projection
+        && super::driver::same_tool_contract(&frozen.definition, &current.definition)
+}
+
+async fn discover_one_provider(
     services: &NativeServices,
-    catalog: &mut crate::tools::Declarations,
+    stop: &CancellationToken,
     timeout: Duration,
-) -> (
-    Registry,
-    Vec<ToolDefinition>,
-    BTreeMap<String, Option<String>>,
-) {
-    let mut definitions = Vec::new();
-    let mut bindings = Vec::new();
-    let mut internal_bindings = BTreeMap::new();
-
-    let provider_identities: Vec<String> = services
-        .imports()
-        .find(|(name, _)| *name == IMPORT)
-        .map(|(_, bound)| {
-            bound
-                .iter()
-                .map(|binding| {
-                    format!(
-                        "tool_provider:{}:{}:{}",
-                        serde_json::to_string(binding.provider().instance())
-                            .expect("instance identity"),
-                        binding.export(),
-                        binding
-                            .provider()
-                            .remote_target()
-                            .map_or("local", |target| target.deployment.as_str()),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    for (provider_index, provider_identity) in provider_identities.into_iter().enumerate() {
-        let cancel = CancellationToken::new();
-        let Ok(request) =
-            services.request(maka_capabilities::call::Identity::Native, cancel.clone())
-        else {
-            continue;
-        };
-        let list_input =
-            serde_json::to_value(ListToolsInput::default()).expect("ListToolsInput serializes");
-        let call = match request.call(
-            IMPORT,
-            provider_index,
-            "listTools".into(),
-            list_input,
-            Attachments::default(),
-        ) {
-            Ok(fut) => fut,
-            Err(error) => {
-                tracing::warn!(
-                    target: "maka_agent_native::tool_providers",
-                    provider_index,
-                    %error,
-                    "failed to query plugin tool provider"
-                );
-                let _ = request.finish().await;
-                continue;
-            }
-        };
-        let value = match tokio::time::timeout(timeout, call).await {
+    order: ProviderOrderKey,
+    epoch: ProviderEpochKey,
+    binding: Binding,
+) -> Option<DiscoveredProvider> {
+    if stop.is_cancelled() {
+        return None;
+    }
+    let cancel = CancellationToken::new();
+    let Ok(request) = services.request(maka_capabilities::call::Identity::Native, cancel.clone())
+    else {
+        return None;
+    };
+    let list_input =
+        serde_json::to_value(ListToolsInput::default()).expect("ListToolsInput serializes");
+    let call = match request.call_binding(
+        binding.clone(),
+        "listTools".into(),
+        list_input,
+        Attachments::default(),
+    ) {
+        Ok(fut) => fut,
+        Err(error) => {
+            tracing::warn!(
+                target: "maka_agent_native::tool_providers",
+                provider = %epoch.identity,
+                %error,
+                "failed to query plugin tool provider"
+            );
+            let _ = request.finish().await;
+            return Some(DiscoveredProvider {
+                order,
+                epoch,
+                tools: Vec::new(),
+            });
+        }
+    };
+    let value = tokio::select! {
+        _ = stop.cancelled() => {
+            cancel.cancel();
+            let _ = request.finish().await;
+            return None;
+        }
+        outcome = tokio::time::timeout(timeout, call) => match outcome {
             Ok(Ok(value)) => {
                 let _ = request.finish().await;
                 value
@@ -440,120 +727,144 @@ async fn load_with_timeout(
             Ok(Err(error)) => {
                 tracing::warn!(
                     target: "maka_agent_native::tool_providers",
-                    provider_index,
+                    provider = %epoch.identity,
                     %error,
                     "plugin tool provider listTools failed"
                 );
                 let _ = request.finish().await;
-                continue;
+                return Some(DiscoveredProvider {
+                    order,
+                    epoch,
+                    tools: Vec::new(),
+                });
             }
             Err(_) => {
                 tracing::warn!(
                     target: "maka_agent_native::tool_providers",
-                    provider_index,
+                    provider = %epoch.identity,
                     timeout_ms = timeout.as_millis() as u64,
                     "plugin tool provider listTools timed out; skipping provider"
                 );
                 cancel.cancel();
                 let _ = tokio::time::timeout(DISCOVERY_FINISH_TIMEOUT, request.finish()).await;
-                continue;
-            }
-        };
-        let output: ListToolsOutput = match serde_json::from_value(value) {
-            Ok(output) => output,
-            Err(error) => {
-                tracing::warn!(
-                    target: "maka_agent_native::tool_providers",
-                    provider_index,
-                    %error,
-                    "invalid ListToolsOutput from plugin tool provider"
-                );
-                continue;
-            }
-        };
-        for tool in output.tools {
-            if tool.name.trim().is_empty() || tool.description.trim().is_empty() {
-                tracing::warn!(
-                    target: "maka_agent_native::tool_providers",
-                    provider_index,
-                    tool = %tool.name,
-                    "skipping plugin tool with empty name or description"
-                );
-                continue;
-            }
-            if let Some(key) = tool.presentation.as_deref()
-                && let Err(error) = maka_agent_facts::display::validate_presentation(key)
-            {
-                tracing::warn!(
-                    target: "maka_agent_native::tool_providers",
-                    provider_index,
-                    tool = %tool.name,
-                    presentation = %key,
-                    %error,
-                    "skipping plugin tool with invalid presentation key"
-                );
-                continue;
-            }
-            let (input_projection, input_schema) = Projection::project(tool.input_schema);
-            let definition = ToolDefinition {
-                provider: None,
-                name: tool.name.clone(),
-                description: tool.description,
-                input_schema,
-                output_schema: None,
-                freeform: None,
-            };
-            let registration = ToolRegistration {
-                definition: definition.clone(),
-                nesting: if tool.nestable {
-                    ToolNesting::Nestable
-                } else {
-                    ToolNesting::DirectOnly
-                },
-                semantics: if tool.parallel {
-                    ToolSemantics::Parallel
-                } else {
-                    ToolSemantics::ExclusiveStep
-                },
-                handler: ToolHandler::Declaration(tool.name.clone()),
-            };
-            match catalog
-                .clone()
-                .with_additional(std::iter::once(registration))
-            {
-                Ok(next) => {
-                    *catalog = next;
-                    definitions.push(definition);
-                    internal_bindings.insert(tool.name.clone(), Some(provider_identity.clone()));
-                    bindings.push(ProviderBinding {
-                        provider_index,
-                        tool_name: tool.name,
-                        input_projection,
-
-                        presentation: tool.presentation,
-                    });
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        target: "maka_agent_native::tool_providers",
-                        provider_index,
-                        tool = %tool.name,
-                        %error,
-                        "skipping invalid or colliding plugin tool"
-                    );
-                }
+                return Some(DiscoveredProvider {
+                    order,
+                    epoch,
+                    tools: Vec::new(),
+                });
             }
         }
+    };
+    let output: ListToolsOutput = match serde_json::from_value(value) {
+        Ok(output) => output,
+        Err(error) => {
+            tracing::warn!(
+                target: "maka_agent_native::tool_providers",
+                provider = %epoch.identity,
+                %error,
+                "invalid ListToolsOutput from plugin tool provider"
+            );
+            return Some(DiscoveredProvider {
+                order,
+                epoch,
+                tools: Vec::new(),
+            });
+        }
+    };
+    let mut tools = Vec::new();
+    for tool in output.tools {
+        if tool.name.trim().is_empty() || tool.description.trim().is_empty() {
+            tracing::warn!(
+                target: "maka_agent_native::tool_providers",
+                provider = %epoch.identity,
+                tool = %tool.name,
+                "skipping plugin tool with empty name or description"
+            );
+            continue;
+        }
+        if !tool.input_schema.is_object() && !tool.input_schema.is_boolean() {
+            tracing::warn!(
+                target: "maka_agent_native::tool_providers",
+                provider = %epoch.identity,
+                tool = %tool.name,
+                "skipping plugin tool with non-object/non-boolean input schema"
+            );
+            continue;
+        }
+        if let Some(key) = tool.presentation.as_deref()
+            && let Err(error) = maka_agent_facts::display::validate_presentation(key)
+        {
+            tracing::warn!(
+                target: "maka_agent_native::tool_providers",
+                provider = %epoch.identity,
+                tool = %tool.name,
+                presentation = %key,
+                %error,
+                "skipping plugin tool with invalid presentation key"
+            );
+            continue;
+        }
+        let (input_projection, input_schema) = Projection::project(tool.input_schema);
+        let nesting = if tool.nestable {
+            ToolNesting::Nestable
+        } else {
+            ToolNesting::DirectOnly
+        };
+        let semantics = if tool.parallel {
+            ToolSemantics::Parallel
+        } else {
+            ToolSemantics::ExclusiveStep
+        };
+        let definition = ToolDefinition {
+            provider: None,
+            name: tool.name.clone(),
+            description: tool.description,
+            input_schema,
+            output_schema: None,
+            freeform: None,
+        };
+        let registration = ToolRegistration {
+            definition: definition.clone(),
+            nesting,
+            semantics,
+            handler: ToolHandler::Declaration(tool.name.clone()),
+        };
+        tools.push(DiscoveredTool {
+            registration,
+            binding: ProviderBinding {
+                provider_identity: epoch.identity.clone(),
+                binding: binding.clone(),
+                tool_name: tool.name,
+                definition,
+                nesting,
+                semantics,
+                input_projection,
+                presentation: tool.presentation,
+            },
+        });
     }
+    Some(DiscoveredProvider {
+        order,
+        epoch,
+        tools,
+    })
+}
 
-    (
-        Registry {
-            services: services.clone(),
-            bindings,
-        },
-        definitions,
-        internal_bindings,
-    )
+async fn discover_providers(
+    services: &NativeServices,
+    stop: &CancellationToken,
+    timeout: Duration,
+    discovered: &mut BTreeMap<String, DiscoveredProvider>,
+    targets: Vec<(ProviderOrderKey, ProviderEpochKey, Binding)>,
+) {
+    let futures = targets.into_iter().map(|(order, epoch, binding)| {
+        discover_one_provider(services, stop, timeout, order, epoch, binding)
+    });
+    for result in futures_util::future::join_all(futures).await {
+        if let Some(provider) = result {
+            discovered.insert(provider.epoch.identity.clone(), provider);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -949,7 +1260,7 @@ mod tests {
                             IMPORT.into(),
                             Import {
                                 contract: contract(),
-                                cardinality: Cardinality::Many { min: 0, max: 32 },
+                                cardinality: Cardinality::Dynamic { max: 32 },
                             },
                         ),
                         (
@@ -1190,11 +1501,39 @@ mod tests {
             semantics: ToolSemantics::Parallel,
             handler: ToolHandler::Declaration("Read".into()),
         };
-        let mut catalog = crate::tools::Declarations::from_catalog(
+        let base_catalog = crate::tools::Declarations::from_catalog(
             maka_tools::ToolCatalog::new(std::iter::once(builtin_read)).unwrap(),
         );
-        let (registry, defs, frozen_bindings) =
-            load_with_timeout(&services, &mut catalog, Duration::from_millis(120)).await;
+        let workers = TaskTracker::new();
+        let stop = CancellationToken::new();
+        let registry = Registry::start_with_timeout(
+            services.clone(),
+            &base_catalog,
+            &workers,
+            stop.clone(),
+            Duration::from_millis(120),
+        )
+        .await;
+        // Wait briefly for dynamic providers that activated concurrently with consumer.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let snapshot = loop {
+            let snap = registry.snapshot();
+            if snap.definitions.len() == 2 {
+                break snap;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for healthy tool provider discovery, got {:?}",
+                snap.definitions.iter().map(|d| &d.name).collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let defs = snapshot.definitions.clone();
+        let frozen_bindings = snapshot.internal_bindings.clone();
+        let catalog = base_catalog
+            .clone()
+            .with_additional(snapshot.registrations.clone())
+            .unwrap();
 
         assert_eq!(defs.len(), 2);
         assert_eq!(defs[0].name, "ArtifactCreate");
@@ -1212,10 +1551,12 @@ mod tests {
         assert!(!catalog.as_catalog().contains("BadSchemaTool"));
         assert!(!catalog.as_catalog().contains("BadPresentationTool"));
         assert!(!catalog.as_catalog().contains("exec"));
-        assert_eq!(registry.bindings.len(), 2);
+        assert_eq!(snapshot.bindings.len(), 2);
 
+        let create_binding = snapshot.bindings["ArtifactCreate"].binding.clone();
+        let preview_binding = snapshot.bindings["ArtifactPreview"].binding.clone();
         assert_eq!(
-            registry.bindings[0].presentation.as_deref(),
+            snapshot.bindings["ArtifactCreate"].presentation.as_deref(),
             Some("openartifacts.open-artifacts@1/ArtifactCreate")
         );
         let bound_id = frozen_bindings
@@ -1254,6 +1595,7 @@ mod tests {
         let mcp_catalog = crate::mcp::Catalog {
             revision: None,
             client_mcp: None,
+            plugin_overlay: false,
             live_bindings: Vec::new(),
             live_servers: Arc::new(BTreeMap::new()),
             _parent: None,
@@ -1275,7 +1617,7 @@ mod tests {
 
         let ok_out = dispatch_call(
             req,
-            registry.bindings[0].provider_index,
+            create_binding.clone(),
             CallToolInput {
                 name: "ArtifactCreate".into(),
                 arguments: json!({"title": "demo"}),
@@ -1335,7 +1677,7 @@ mod tests {
             .unwrap();
         let err_out = dispatch_call(
             err_req,
-            registry.bindings[0].provider_index,
+            create_binding.clone(),
             CallToolInput {
                 name: "ArtifactCreate".into(),
                 arguments: json!({"fail": true}),
@@ -1387,7 +1729,7 @@ mod tests {
             .unwrap();
         let img_out = dispatch_call(
             img_req,
-            registry.bindings[1].provider_index,
+            preview_binding.clone(),
             CallToolInput {
                 name: "ArtifactPreview".into(),
                 arguments: json!({ "withImage": true }),
@@ -1466,7 +1808,7 @@ mod tests {
             .unwrap();
         let bad_img_out = dispatch_call(
             bad_img_req,
-            registry.bindings[1].provider_index,
+            preview_binding.clone(),
             CallToolInput {
                 name: "ArtifactPreview".into(),
                 arguments: json!({ "withImage": true, "corruptImage": true }),
@@ -1510,7 +1852,7 @@ mod tests {
             .unwrap();
         let fake_img_out = dispatch_call(
             fake_img_req,
-            registry.bindings[1].provider_index,
+            preview_binding.clone(),
             CallToolInput {
                 name: "ArtifactPreview".into(),
                 arguments: json!({ "withImage": true, "nonImageBytes": true }),
@@ -1555,7 +1897,7 @@ mod tests {
             .unwrap();
         let trunc_img_out = dispatch_call(
             trunc_img_req,
-            registry.bindings[1].provider_index,
+            preview_binding.clone(),
             CallToolInput {
                 name: "ArtifactPreview".into(),
                 arguments: json!({ "withImage": true, "truncatedPng": true }),
@@ -1598,7 +1940,7 @@ mod tests {
                     CancellationToken::new(),
                 )
                 .unwrap(),
-            registry.bindings[1].provider_index,
+            preview_binding.clone(),
             CallToolInput {
                 name: "ArtifactPreview".into(),
                 arguments: json!({ "withImage": true, "truncatedAvif": true }),
@@ -1626,7 +1968,7 @@ mod tests {
                     CancellationToken::new(),
                 )
                 .unwrap(),
-            registry.bindings[1].provider_index,
+            preview_binding.clone(),
             CallToolInput {
                 name: "ArtifactPreview".into(),
                 arguments: json!({ "withImage": true, "nonAvifHeif": true }),
@@ -1653,7 +1995,7 @@ mod tests {
                     CancellationToken::new(),
                 )
                 .unwrap(),
-            registry.bindings[1].provider_index,
+            preview_binding.clone(),
             CallToolInput {
                 name: "ArtifactPreview".into(),
                 arguments: json!({ "withImage": true, "validAvif": true }),
@@ -1695,10 +2037,9 @@ mod tests {
                 cancel_b.clone(),
             )
             .unwrap();
-        let idx = registry.bindings[1].provider_index;
         let fut_a = tokio::spawn(dispatch_call(
             req_a,
-            idx,
+            preview_binding.clone(),
             CallToolInput {
                 name: "ArtifactPreview".into(),
                 arguments: json!({ "parallelBarrier": true, "waitForCancel": true, "id": "a" }),
@@ -1709,7 +2050,7 @@ mod tests {
         ));
         let fut_b = tokio::spawn(dispatch_call(
             req_b,
-            idx,
+            preview_binding.clone(),
             CallToolInput {
                 name: "ArtifactPreview".into(),
                 arguments: json!({ "parallelBarrier": true, "waitForCancel": false, "id": "b" }),
@@ -1750,5 +2091,529 @@ mod tests {
                 value: json!({ "parallelOk": "b" }),
             }
         );
+
+        stop.cancel();
+        workers.close();
+        workers.wait().await;
+    }
+
+    #[tokio::test]
+    async fn dynamic_tool_providers_hot_reload_without_retiring_agent_consumer() {
+        use maka_host_runtime::application::{Application, transport::PeerPolicy};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+
+        let consumer_opens = Arc::new(AtomicUsize::new(0));
+        let provider_a_lists = Arc::new(AtomicUsize::new(0));
+        let provider_b_lists = Arc::new(AtomicUsize::new(0));
+
+        struct VersionedProvider {
+            prefix: &'static str,
+            version: u64,
+            list_calls: Arc<AtomicUsize>,
+        }
+        impl Handler for VersionedProvider {
+            fn call(
+                &self,
+                method: String,
+                input: Value,
+                _context: maka_host_runtime::application::Context,
+            ) -> futures_util::future::BoxFuture<'static, HandlerResult> {
+                let prefix = self.prefix;
+                let version = self.version;
+                let list_calls = self.list_calls.clone();
+                Box::pin(async move {
+                    match method.as_str() {
+                        "listTools" => {
+                            list_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                            let mut tools = vec![ProvidedTool {
+                                name: format!("{prefix}Tool"),
+                                description: format!("{prefix} v{version}"),
+                                input_schema: json!({"type": "object"}),
+                                nestable: true,
+                                parallel: true,
+                                presentation: None,
+                            }];
+                            if prefix == "Alpha" && version >= 2 {
+                                tools.push(ProvidedTool {
+                                    name: "AlphaBadSchema".into(),
+                                    description: "malformed schema must not kill watcher".into(),
+                                    input_schema: json!("not-an-object-or-bool"),
+                                    nestable: true,
+                                    parallel: true,
+                                    presentation: None,
+                                });
+                                tools.push(ProvidedTool {
+                                    name: "AlphaExtra".into(),
+                                    description: "added in v2".into(),
+                                    input_schema: json!({"type": "object"}),
+                                    nestable: true,
+                                    parallel: true,
+                                    presentation: None,
+                                });
+                            }
+                            Ok(HandlerValue::Json(
+                                serde_json::to_value(ListToolsOutput { tools }).unwrap(),
+                            ))
+                        }
+                        "callTool" => {
+                            let req: CallToolInput = serde_json::from_value(input).unwrap();
+                            Ok(HandlerValue::Json(
+                                serde_json::to_value(CallToolOutput {
+                                    content: json!({
+                                        "tool": req.name,
+                                        "provider": prefix,
+                                        "version": version,
+                                    }),
+                                    is_error: false,
+                                    images: Vec::new(),
+                                })
+                                .unwrap(),
+                            ))
+                        }
+                        other => Err(HandlerError::from(format!("unexpected method {other}"))),
+                    }
+                })
+            }
+        }
+
+        let provider_contract = contract();
+        let make_provider_decl = |impl_name: &str| Declaration {
+            host: Some(EntryDeclaration {
+                implementation: Implementation::Native {
+                    implementation: impl_name.into(),
+                },
+                configuration: json!({
+                    "type": "object",
+                    "properties": { "version": { "type": "integer" } }
+                })
+                .into(),
+                imports: BTreeMap::new(),
+                exports: BTreeMap::from([(
+                    "tools".into(),
+                    Export {
+                        contract: provider_contract.clone(),
+                        availability: Availability::Required,
+                    },
+                )]),
+            }),
+            hosts: BTreeMap::new(),
+            ui: None,
+            composition: None,
+        };
+
+        let consumer_pkg = make_pkg(
+            "test.consumer",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.consumer.hotreload".into(),
+                    },
+                    configuration: json!({"type": "object"}).into(),
+                    imports: BTreeMap::from([(
+                        IMPORT.into(),
+                        Import {
+                            contract: provider_contract.clone(),
+                            cardinality: Cardinality::Dynamic { max: 32 },
+                        },
+                    )]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let alpha_pkg = make_pkg("test.alpha", make_provider_decl("test.alpha.hotreload"));
+        let beta_pkg = make_pkg("test.beta", make_provider_decl("test.beta.hotreload"));
+
+        let (tx, rx) = oneshot::channel::<NativeServices>();
+        let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+        let opens_for_factory = consumer_opens.clone();
+        let mut native = NativeRegistry::default();
+        native
+            .insert(
+                "test.consumer.hotreload".into(),
+                Arc::new(move |ctx, _| {
+                    let tx = tx.clone();
+                    let opens = opens_for_factory.clone();
+                    Box::pin(async move {
+                        opens.fetch_add(1, AtomicOrdering::SeqCst);
+                        if let Some(sender) = tx.lock().unwrap().take() {
+                            let _ = sender.send(ctx.services());
+                        }
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+
+        let alpha_lists = provider_a_lists.clone();
+        let alpha_contract = provider_contract.clone();
+        native
+            .insert(
+                "test.alpha.hotreload".into(),
+                Arc::new(move |_, configuration| {
+                    let lists = alpha_lists.clone();
+                    let contract = alpha_contract.clone();
+                    Box::pin(async move {
+                        let version = configuration
+                            .get("version")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1);
+                        let handler: Arc<dyn Handler> = Arc::new(VersionedProvider {
+                            prefix: "Alpha",
+                            version,
+                            list_calls: lists,
+                        });
+                        NativeActivation {
+                            exports: Ok(BTreeMap::from([(
+                                "tools".into(),
+                                Published {
+                                    contract,
+                                    value: handler,
+                                },
+                            )])),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+
+        let beta_lists = provider_b_lists.clone();
+        let beta_contract = provider_contract.clone();
+        native
+            .insert(
+                "test.beta.hotreload".into(),
+                Arc::new(move |_, configuration| {
+                    let lists = beta_lists.clone();
+                    let contract = beta_contract.clone();
+                    Box::pin(async move {
+                        let version = configuration
+                            .get("version")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1);
+                        let handler: Arc<dyn Handler> = Arc::new(VersionedProvider {
+                            prefix: "Beta",
+                            version,
+                            list_calls: lists,
+                        });
+                        NativeActivation {
+                            exports: Ok(BTreeMap::from([(
+                                "tools".into(),
+                                Published {
+                                    contract,
+                                    value: handler,
+                                },
+                            )])),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+
+        let deployment = Uuid::new_v4();
+        let consumer_key = Uuid::new_v4();
+        let alpha_key = Uuid::new_v4();
+        let beta_key = Uuid::new_v4();
+
+        let make_composition = |alpha_version: Option<u64>| {
+            let mut instances = serde_json::Map::new();
+            let mut bindings = vec![json!({
+                "kind": "instance",
+                "path": ["beta"],
+                "export": "tools"
+            })];
+            instances.insert(
+                "beta".into(),
+                json!({
+                    "key": beta_key,
+                    "package": { "source": "pinned", "package": beta_pkg.application_ref() },
+                    "usePackage": "host",
+                    "configuration": { "values": { "version": 1 } }
+                }),
+            );
+            if let Some(version) = alpha_version {
+                bindings.push(json!({
+                    "kind": "instance",
+                    "path": ["alpha"],
+                    "export": "tools"
+                }));
+                instances.insert(
+                    "alpha".into(),
+                    json!({
+                        "key": alpha_key,
+                        "package": { "source": "pinned", "package": alpha_pkg.application_ref() },
+                        "usePackage": "host",
+                        "configuration": { "values": { "version": version } }
+                    }),
+                );
+            }
+            instances.insert(
+                "consumer".into(),
+                json!({
+                    "key": consumer_key,
+                    "package": { "source": "pinned", "package": consumer_pkg.application_ref() },
+                    "usePackage": "host",
+                    "bindings": {
+                        "toolProviders": bindings
+                    }
+                }),
+            );
+            serde_json::from_value(json!({ "instances": instances })).unwrap()
+        };
+
+        let rev1 = store
+            .commit_application(
+                deployment,
+                0,
+                make_composition(Some(1)),
+                vec![],
+                vec![alpha_pkg.clone(), beta_pkg.clone(), consumer_pkg.clone()],
+            )
+            .await
+            .unwrap();
+        let loaded = store.load_application(deployment).await.unwrap().unwrap();
+        let policy = Arc::new(PeerPolicy::default());
+        let app =
+            Application::start_loaded(store.clone(), loaded, native, policy.issuer(), policy, None)
+                .unwrap();
+        app.ready().await.unwrap();
+
+        let services = rx.await.unwrap();
+        let base_catalog = crate::tools::Declarations::from_catalog(
+            maka_tools::ToolCatalog::new(std::iter::empty()).unwrap(),
+        );
+        let workers = TaskTracker::new();
+        let stop = CancellationToken::new();
+        let registry = Registry::start_with_timeout(
+            services.clone(),
+            &base_catalog,
+            &workers,
+            stop.clone(),
+            Duration::from_secs(2),
+        )
+        .await;
+
+        let wait_for = |predicate: Box<dyn Fn(&Snapshot) -> bool>| {
+            let registry = registry.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let snap = registry.snapshot();
+                    if predicate(&snap) {
+                        return snap;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "timed out waiting for expected tool provider snapshot; got {:?}",
+                        snap.definitions.iter().map(|d| &d.name).collect::<Vec<_>>()
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+
+        // Phase 1: Initial deployment discovers Alpha v1 + Beta v1.
+        let _snap1 = wait_for(Box::new(|snap| {
+            snap.bindings.contains_key("AlphaTool") && snap.bindings.contains_key("BetaTool")
+        }))
+        .await;
+        assert_eq!(consumer_opens.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(provider_a_lists.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(provider_b_lists.load(AtomicOrdering::SeqCst), 1);
+
+        let call_tool = |name: &str, op_id: &str| {
+            let registry = registry.clone();
+            let services = services.clone();
+            let name = name.to_owned();
+            let op_id = op_id.to_owned();
+            async move {
+                let binding = registry.snapshot().bindings[&name].binding.clone();
+                let execution = ExecutionIdentity {
+                    session_id: "session-hot".into(),
+                    turn_id: "turn-1".into(),
+                    run_id: RunId::new(),
+                };
+                let req = services
+                    .request(
+                        maka_capabilities::call::Identity::Agent {
+                            execution: execution.clone(),
+                            operation_id: Some(op_id),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .unwrap()
+                    .with_sandbox_floor(&Sandbox::Disabled)
+                    .unwrap();
+                dispatch_call(
+                    req,
+                    binding,
+                    CallToolInput {
+                        name,
+                        arguments: json!({}),
+                        session_id: "session-hot".into(),
+                        workspace_path: None,
+                    },
+                    Uuid::new_v4(),
+                )
+                .await
+                .unwrap()
+                .into_durable("call", std::time::SystemTime::now(), &execution)
+                .unwrap()
+            }
+        };
+
+        let out_v1 = call_tool("AlphaTool", "op-v1").await;
+        assert_eq!(
+            out_v1.projection,
+            DurableToolProjection::Json {
+                value: json!({ "tool": "AlphaTool", "provider": "Alpha", "version": 1 })
+            }
+        );
+
+        // Phase 2: Hot-upgrade Alpha v1 -> v2. Consumer MUST NOT retire, Beta MUST NOT re-list.
+        let rev2 = store
+            .commit_application(
+                deployment,
+                rev1.revision,
+                make_composition(Some(2)),
+                vec![],
+                vec![alpha_pkg.clone(), beta_pkg.clone(), consumer_pkg.clone()],
+            )
+            .await
+            .unwrap();
+        app.adopt_committed(rev2.clone()).await.unwrap();
+        app.ready().await.unwrap();
+
+        let snap2 = wait_for(Box::new(|snap| {
+            snap.bindings.contains_key("AlphaTool")
+                && snap.bindings.contains_key("AlphaExtra")
+                && snap.bindings.contains_key("BetaTool")
+        }))
+        .await;
+        assert!(
+            !snap2.bindings.contains_key("AlphaBadSchema"),
+            "malformed non-object/non-bool schema must be skipped without killing watcher"
+        );
+        // Colliding MCP tool in base catalog must NOT be overwritten by Registry::for_run.
+        let mcp_def = ToolDefinition {
+            provider: None,
+            name: "AlphaTool".into(),
+            description: "MCP owned AlphaTool".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            freeform: None,
+        };
+        let mcp_catalog = maka_tools::ToolCatalog::new(std::iter::once(ToolRegistration {
+            definition: mcp_def,
+            nesting: ToolNesting::Nestable,
+            semantics: ToolSemantics::Parallel,
+            handler: ToolHandler::Declaration("AlphaTool".into()),
+        }))
+        .unwrap();
+        let mut selected = BTreeMap::new();
+        selected.insert("AlphaTool".into(), Some("mcp:project-server".into()));
+        selected.insert(
+            "AlphaExtra".into(),
+            Some(snap2.bindings["AlphaExtra"].provider_identity.clone()),
+        );
+        let picked = Registry::select_bindings_for_run(&snap2, &selected, &mcp_catalog);
+        assert_eq!(
+            picked
+                .iter()
+                .map(|b| b.tool_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["AlphaExtra"],
+            "for_run must skip MCP-colliding AlphaTool and only select non-colliding AlphaExtra"
+        );
+        let merged = mcp_catalog
+            .with_rebound_from(
+                snap2.declarations.as_catalog(),
+                picked.into_iter().map(|b| {
+                    (
+                        b.tool_name.clone(),
+                        ToolHandler::Declaration(b.tool_name.clone()),
+                    )
+                }),
+            )
+            .unwrap();
+        let alpha_after = merged
+            .definitions()
+            .find(|d| d.name == "AlphaTool")
+            .unwrap();
+        assert_eq!(
+            alpha_after.description, "MCP owned AlphaTool",
+            "for_run must not overwrite an existing MCP tool with a colliding plugin tool"
+        );
+        assert!(merged.contains("AlphaExtra"));
+        assert_eq!(
+            consumer_opens.load(AtomicOrdering::SeqCst),
+            1,
+            "upgrading a dynamic tool provider must never retire the consumer"
+        );
+        assert_eq!(provider_a_lists.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(
+            provider_b_lists.load(AtomicOrdering::SeqCst),
+            1,
+            "unchanged sibling provider must not re-run listTools"
+        );
+
+        let out_v2 = call_tool("AlphaTool", "op-v2").await;
+        assert_eq!(
+            out_v2.projection,
+            DurableToolProjection::Json {
+                value: json!({ "tool": "AlphaTool", "provider": "Alpha", "version": 2 })
+            }
+        );
+
+        // Phase 3: Remove Alpha. Its tools vanish immediately; consumer still does not retire.
+        let rev3 = store
+            .commit_application(
+                deployment,
+                rev2.revision,
+                make_composition(None),
+                vec![],
+                vec![beta_pkg.clone(), consumer_pkg.clone()],
+            )
+            .await
+            .unwrap();
+        app.adopt_committed(rev3).await.unwrap();
+        app.ready().await.unwrap();
+
+        let _snap3 = wait_for(Box::new(|snap| {
+            !snap.bindings.contains_key("AlphaTool")
+                && !snap.bindings.contains_key("AlphaExtra")
+                && snap.bindings.contains_key("BetaTool")
+        }))
+        .await;
+        assert_eq!(
+            consumer_opens.load(AtomicOrdering::SeqCst),
+            1,
+            "removing a dynamic tool provider must never retire the consumer"
+        );
+        assert_eq!(provider_b_lists.load(AtomicOrdering::SeqCst), 1);
+
+        stop.cancel();
+        workers.close();
+        workers.wait().await;
+        app.shutdown().await.unwrap();
     }
 }

@@ -294,11 +294,14 @@ impl Declarations {
         self.0.with_additional(declarations).map(Self)
     }
 
+    pub(crate) fn with_non_colliding_from(self, other: &Self) -> Self {
+        Self(self.0.with_non_colliding_from(&other.0))
+    }
+
     pub(crate) fn as_catalog(&self) -> &ToolCatalog {
         &self.0
     }
 
-    #[cfg(test)]
     pub(crate) fn from_catalog(catalog: ToolCatalog) -> Self {
         Self(catalog)
     }

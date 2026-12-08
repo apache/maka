@@ -57,7 +57,7 @@ export default localizePackage({
         },
         toolProviders: {
           contract: sdk.contracts.toolProvider,
-          cardinality: { kind: 'many', min: 0, max: 32 },
+          cardinality: { kind: 'dynamic', max: 32 },
         },
       },
     },

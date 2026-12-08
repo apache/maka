@@ -243,6 +243,7 @@ pub enum Cardinality {
     One,
     Optional,
     Many { min: usize, max: usize },
+    Dynamic { max: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1325,11 +1326,19 @@ impl<'a> SubsumptionCtx<'a> {
 }
 
 impl Cardinality {
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic { .. })
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        if let Self::Many { min, max } = self
-            && min > max
-        {
-            return Err(Error::Declaration("invalid import cardinality".into()));
+        match *self {
+            Self::Many { min, max } if min > max => {
+                return Err(Error::Declaration("invalid import cardinality".into()));
+            }
+            Self::Dynamic { max: 0 } => {
+                return Err(Error::Declaration("invalid import cardinality".into()));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1339,6 +1348,7 @@ impl Cardinality {
             Self::One => total == 1 && guaranteed == 1,
             Self::Optional => total <= 1,
             Self::Many { min, max } => guaranteed >= min && total <= max,
+            Self::Dynamic { max } => total <= max,
         }
     }
 }

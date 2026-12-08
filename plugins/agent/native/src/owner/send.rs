@@ -367,7 +367,7 @@ impl Owner {
         let read_only_discovery =
             self.scheduler.investigation_profile(id) == Some(DiscoveryWorkerTools::ReadOnly);
         let selected_catalog = if read_only_discovery || (external && !host_bridge) {
-            self.mcp_projects.base.clone()
+            self.mcp_projects.base()
         } else {
             match self
                 .mcp_projects

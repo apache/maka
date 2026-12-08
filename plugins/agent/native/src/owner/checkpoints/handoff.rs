@@ -342,7 +342,7 @@ impl Owner {
                     .clone();
                 let grant = execution.grant();
                 if input.tools.iter().any(|name| {
-                    !owner.tools.contains(name)
+                    (!owner.tools.contains(name) && !owner.tool_providers.contains(name))
                         || grant
                             .permissions
                             .tools
