@@ -21,8 +21,9 @@ use crate::support;
 use maka_config::ConfigurationStore;
 use maka_config::channels::{
     Admission, BumpGeneration, CredentialAction, CredentialReadResult, FeedbackStage, FenceResult,
-    Incoming, MAX_OUTBOX_ATTEMPTS, OutboxAckOutcome, OutboxAckResult, OutboxPullResult, Pair,
-    PairingDecision, Remove, Save, Updated,
+    InboxFinalStatus, Incoming, MAX_OUTBOX_ATTEMPTS, MAX_RETAINED_TERMINAL_INBOX, OutboxAckOutcome,
+    OutboxAckResult, OutboxPullResult, PAYLOAD_LIMIT_BYTES, Pair, PairingDecision, Remove, Save,
+    Updated,
 };
 use maka_event_log::root::RootOwner;
 use maka_plugin_core::composition::InstanceId;
@@ -30,16 +31,30 @@ use serde_json::json;
 use std::{path::Path, sync::Arc};
 use uuid::Uuid;
 
+const PROVIDER_A: &str = "community.channel.alpha";
+const PROVIDER_B: &str = "community.channel.beta";
+
 async fn reopen(path: &Path) -> ConfigurationStore {
     let owner = Arc::new(RootOwner::open(&path.join("root"), &support::namespaces(path)).unwrap());
     ConfigurationStore::for_root(owner).await.unwrap()
 }
 
 fn save_req(id: Uuid, inst: InstanceId, rev: u64, cred: CredentialAction) -> Save {
+    save_req_for(id, inst, PROVIDER_A, rev, cred)
+}
+
+fn save_req_for(
+    id: Uuid,
+    inst: InstanceId,
+    provider: &str,
+    rev: u64,
+    cred: CredentialAction,
+) -> Save {
     Save {
         id,
         expected_revision: rev,
         installation_id: inst,
+        provider_package: provider.into(),
         channel_kind: "loopback.mock".into(),
         enabled: true,
         config: json!({ "mode": "loopback" }),
@@ -93,14 +108,14 @@ async fn inbound_idempotency_and_pairing_decisions_survive_restart() {
     );
     assert_eq!(
         store
-            .channel_admit(ch, 1, 1, msg("ext-0", "hi"))
+            .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("ext-0", "hi"))
             .await
             .unwrap(),
         Admission::PairingRequired
     );
     assert_eq!(
         store
-            .channel_admit(ch, 1, 1, msg("ext-0", "hi"))
+            .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("ext-0", "hi"))
             .await
             .unwrap(),
         Admission::Duplicate
@@ -134,12 +149,18 @@ async fn inbound_idempotency_and_pairing_decisions_survive_restart() {
     );
     assert_eq!(
         store
-            .channel_admit(ch, 1, 2, msg("ext-denied", "blocked"))
+            .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("ext-denied", "blocked"))
             .await
             .unwrap(),
         Admission::Denied
     );
-    assert!(store.channel_pending_inbox(ch, 1).await.unwrap().is_none());
+    assert!(
+        store
+            .channel_pending_inbox(dep, ch, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     assert_eq!(
         store
@@ -151,6 +172,18 @@ async fn inbound_idempotency_and_pairing_decisions_survive_restart() {
             generation: 1
         }
     );
+    // P0-3: approving a sender must allow immediate admission on the SAME generation without Revoked.
+    assert!(matches!(
+        store
+            .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("ext-immediate", "works"))
+            .await
+            .unwrap(),
+        Admission::Accepted {
+            feedback_stage: FeedbackStage::Accepted,
+            ..
+        }
+    ));
+
     assert_eq!(
         store
             .bump_channel_generation(
@@ -173,19 +206,25 @@ async fn inbound_idempotency_and_pairing_decisions_survive_restart() {
     let listed = store.channels(dep, None).await.unwrap();
     assert_eq!(listed[0].generation, 2);
     assert_eq!(listed[0].pairings[0].decision, PairingDecision::Approved);
+    let admitted = store
+        .channel_admit(dep, PROVIDER_A.into(), ch, 2, msg("ext-1", "hello"))
+        .await
+        .unwrap();
     assert!(matches!(
-        store
-            .channel_admit(ch, 2, 4, msg("ext-1", "hello"))
-            .await
-            .unwrap(),
+        admitted,
         Admission::Accepted {
             feedback_stage: FeedbackStage::Accepted,
             ..
         }
     ));
+    // P2-3: Admission::Accepted serializes camelCase feedbackStage.
+    let encoded = serde_json::to_value(&admitted).unwrap();
+    assert_eq!(encoded["feedbackStage"], json!("accepted"));
+    assert!(encoded.get("feedback_stage").is_none());
+
     assert_eq!(
         store
-            .channel_admit(ch, 2, 4, msg("ext-1", "hello"))
+            .channel_admit(dep, PROVIDER_A.into(), ch, 2, msg("ext-1", "hello"))
             .await
             .unwrap(),
         Admission::Duplicate
@@ -195,7 +234,7 @@ async fn inbound_idempotency_and_pairing_decisions_survive_restart() {
     let store = reopen(dir.path()).await;
     assert_eq!(
         store
-            .channel_admit(ch, 2, 4, msg("ext-1", "hello"))
+            .channel_admit(dep, PROVIDER_A.into(), ch, 2, msg("ext-1", "hello"))
             .await
             .unwrap(),
         Admission::Duplicate
@@ -204,12 +243,13 @@ async fn inbound_idempotency_and_pairing_decisions_survive_restart() {
 }
 
 #[tokio::test]
-async fn vault_credential_isolation_and_rotation() {
+async fn vault_credential_isolation_and_rotation_bumps_generation() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigurationStore::for_root(support::root(dir.path()))
         .await
         .unwrap();
-    let (dep, ch, inst) = (
+    let (dep, other_dep, ch, inst) = (
+        Uuid::new_v4(),
         Uuid::new_v4(),
         Uuid::new_v4(),
         InstanceId(vec![Uuid::new_v4()]),
@@ -220,7 +260,7 @@ async fn vault_credential_isolation_and_rotation() {
         store
             .save_channel(
                 dep,
-                save_req(ch, inst, 0, CredentialAction::Replace),
+                save_req(ch, inst.clone(), 0, CredentialAction::Replace),
                 Some(secret.into())
             )
             .await
@@ -232,8 +272,53 @@ async fn vault_credential_isolation_and_rotation() {
     );
     let view = &store.channels(dep, None).await.unwrap()[0];
     assert!(view.credential_configured && !serde_json::to_string(view).unwrap().contains(secret));
+
+    // P0-1: cross-provider and cross-deployment access are rejected with Revoked.
     assert_eq!(
-        store.channel_credential_read(ch, 1, 1).await.unwrap(),
+        store
+            .channel_credential_read(dep, PROVIDER_B.into(), ch, 1)
+            .await
+            .unwrap(),
+        CredentialReadResult::Revoked
+    );
+    assert_eq!(
+        store
+            .channel_credential_read(other_dep, PROVIDER_A.into(), ch, 1)
+            .await
+            .unwrap(),
+        CredentialReadResult::Revoked
+    );
+    assert_eq!(
+        store
+            .channel_credential_write(dep, PROVIDER_B.into(), ch, 1, Some("stolen".into()))
+            .await
+            .unwrap(),
+        FenceResult::Revoked
+    );
+    assert!(
+        store
+            .channel_worker_accounts(dep, Some(PROVIDER_B.into()), None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .save_channel(
+                dep,
+                save_req_for(ch, inst.clone(), PROVIDER_B, 1, CredentialAction::Keep),
+                None
+            )
+            .await
+            .unwrap(),
+        Updated::Rejected
+    );
+
+    assert_eq!(
+        store
+            .channel_credential_read(dep, PROVIDER_A.into(), ch, 1)
+            .await
+            .unwrap(),
         CredentialReadResult::Found {
             secret: Some(secret.into()),
             generation: 1
@@ -241,26 +326,29 @@ async fn vault_credential_isolation_and_rotation() {
     );
     assert_eq!(
         store
-            .channel_credential_write(ch, 1, 1, Some("rotated-v2".into()))
+            .channel_credential_write(dep, PROVIDER_A.into(), ch, 1, Some("rotated-v2".into()))
             .await
             .unwrap(),
         FenceResult::Applied
     );
     assert_eq!(
-        store.channel_credential_read(ch, 1, 1).await.unwrap(),
+        store
+            .channel_credential_read(dep, PROVIDER_A.into(), ch, 1)
+            .await
+            .unwrap(),
         CredentialReadResult::Found {
             secret: Some("rotated-v2".into()),
             generation: 1
         }
     );
+
+    // P1-1: save_channel Replace and Delete must bump generation and fence stale workers.
     assert_eq!(
         store
-            .remove_channel(
+            .save_channel(
                 dep,
-                Remove {
-                    id: ch,
-                    expected_revision: 1
-                }
+                save_req(ch, inst.clone(), 1, CredentialAction::Replace),
+                Some("admin-rotated-v3".into())
             )
             .await
             .unwrap(),
@@ -270,7 +358,61 @@ async fn vault_credential_isolation_and_rotation() {
         }
     );
     assert_eq!(
-        store.channel_credential_read(ch, 2, 2).await.unwrap(),
+        store
+            .channel_credential_read(dep, PROVIDER_A.into(), ch, 1)
+            .await
+            .unwrap(),
+        CredentialReadResult::StaleGeneration
+    );
+    assert_eq!(
+        store
+            .save_channel(dep, save_req(ch, inst, 2, CredentialAction::Delete), None)
+            .await
+            .unwrap(),
+        Updated::Applied {
+            revision: 3,
+            generation: 3
+        }
+    );
+    assert_eq!(
+        store
+            .channel_credential_read(dep, PROVIDER_A.into(), ch, 2)
+            .await
+            .unwrap(),
+        CredentialReadResult::StaleGeneration
+    );
+    assert_eq!(
+        store
+            .channel_credential_read(dep, PROVIDER_A.into(), ch, 3)
+            .await
+            .unwrap(),
+        CredentialReadResult::Found {
+            secret: None,
+            generation: 3
+        }
+    );
+
+    assert_eq!(
+        store
+            .remove_channel(
+                dep,
+                Remove {
+                    id: ch,
+                    expected_revision: 3
+                }
+            )
+            .await
+            .unwrap(),
+        Updated::Applied {
+            revision: 4,
+            generation: 4
+        }
+    );
+    assert_eq!(
+        store
+            .channel_credential_read(dep, PROVIDER_A.into(), ch, 4)
+            .await
+            .unwrap(),
         CredentialReadResult::Revoked
     );
     store.close().await.unwrap();
@@ -278,10 +420,18 @@ async fn vault_credential_isolation_and_rotation() {
     let conn =
         rusqlite::Connection::open(dir.path().join("root/configuration-rust.sqlite")).unwrap();
     let leaked: i64 = conn
-        .query_row("SELECT COUNT(*) FROM channel_accounts WHERE config LIKE '%secret%' OR COALESCE(status_detail, '') LIKE '%secret%'", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM channel_accounts WHERE config LIKE '%secret%' OR COALESCE(status_detail, '') LIKE '%secret%'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     let vault_left: i64 = conn
-        .query_row("SELECT COUNT(*) FROM plugin_credentials WHERE package_id = 'maka.host.channels' AND scope_id = ?", [ch.to_string()], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM plugin_credentials WHERE package_id = 'maka.host.channels' AND scope_id = ?",
+            [ch.to_string()],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!((leaked, vault_left), (0, 0));
 }
@@ -311,7 +461,7 @@ async fn generation_fence_blocks_stale_workers() {
         .await
         .unwrap();
     let Admission::Accepted { sequence, .. } = store
-        .channel_admit(ch, 1, 2, msg("m1", "ping"))
+        .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("m1", "ping"))
         .await
         .unwrap()
     else {
@@ -319,7 +469,7 @@ async fn generation_fence_blocks_stale_workers() {
     };
     assert!(
         store
-            .channel_outbox_enqueue(ch, 1, sequence, 1, "pong".into())
+            .channel_outbox_enqueue(dep, ch, 1, sequence, 1, "pong".into())
             .await
             .unwrap()
     );
@@ -342,49 +492,74 @@ async fn generation_fence_blocks_stale_workers() {
 
     assert_eq!(
         store
-            .channel_status_report(ch, 1, "running".into(), None)
+            .channel_status_report(dep, PROVIDER_A.into(), ch, 1, "running".into(), None)
             .await
             .unwrap(),
         FenceResult::StaleGeneration
     );
     assert_eq!(
-        store.channel_credential_read(ch, 1, 3).await.unwrap(),
+        store
+            .channel_credential_read(dep, PROVIDER_A.into(), ch, 1)
+            .await
+            .unwrap(),
         CredentialReadResult::StaleGeneration
     );
     assert_eq!(
         store
-            .channel_credential_write(ch, 1, 3, Some("hijack".into()))
+            .channel_credential_write(dep, PROVIDER_A.into(), ch, 1, Some("hijack".into()))
             .await
             .unwrap(),
         FenceResult::StaleGeneration
     );
     assert_eq!(
         store
-            .channel_admit(ch, 1, 3, msg("m2", "stale"))
+            .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("m2", "stale"))
             .await
             .unwrap(),
         Admission::StaleGeneration
     );
     assert_eq!(
-        store.channel_outbox_pull(ch, 1, 10).await.unwrap(),
+        store
+            .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 10)
+            .await
+            .unwrap(),
         OutboxPullResult::StaleGeneration
     );
     assert_eq!(
         store
-            .channel_outbox_ack(ch, 1, 1, OutboxAckOutcome::Delivered, None, None)
+            .channel_outbox_ack(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                1,
+                1,
+                OutboxAckOutcome::Delivered,
+                None,
+                None
+            )
             .await
             .unwrap(),
         OutboxAckResult::StaleGeneration
     );
     assert_eq!(
         store
-            .channel_status_report(ch, 2, "running".into(), None)
+            .channel_feedback_ack(dep, PROVIDER_A.into(), ch, 1, sequence)
+            .await
+            .unwrap(),
+        FenceResult::StaleGeneration
+    );
+    assert_eq!(
+        store
+            .channel_status_report(dep, PROVIDER_A.into(), ch, 2, "running".into(), None)
             .await
             .unwrap(),
         FenceResult::Applied
     );
     assert_eq!(
-        store.channel_credential_read(ch, 2, 3).await.unwrap(),
+        store
+            .channel_credential_read(dep, PROVIDER_A.into(), ch, 2)
+            .await
+            .unwrap(),
         CredentialReadResult::Found {
             secret: Some("tok".into()),
             generation: 2
@@ -394,7 +569,7 @@ async fn generation_fence_blocks_stale_workers() {
 }
 
 #[tokio::test]
-async fn outbox_restart_recovery_and_terminal_failure_stops_retries() {
+async fn deny_revokes_pending_inbox_and_outbox_and_backoff_delays_retries() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigurationStore::for_root(support::root(dir.path()))
         .await
@@ -414,7 +589,7 @@ async fn outbox_restart_recovery_and_terminal_failure_stops_retries() {
         .await
         .unwrap();
     let Admission::Accepted { sequence, .. } = store
-        .channel_admit(ch, 1, 2, msg("m1", "go"))
+        .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("m1", "go"))
         .await
         .unwrap()
     else {
@@ -422,32 +597,35 @@ async fn outbox_restart_recovery_and_terminal_failure_stops_retries() {
     };
     assert!(
         store
-            .channel_outbox_enqueue(ch, 1, sequence, 1, "r1".into())
+            .channel_outbox_enqueue(dep, ch, 1, sequence, 1, "r1".into())
             .await
             .unwrap()
     );
     assert!(
         store
-            .channel_outbox_enqueue(ch, 1, sequence, 1, "r1".into())
+            .channel_outbox_enqueue(dep, ch, 1, sequence, 1, "r1".into())
             .await
             .unwrap()
     );
     assert!(
         store
-            .channel_outbox_enqueue(ch, 1, sequence, 2, "r2".into())
+            .channel_outbox_enqueue(dep, ch, 1, sequence, 2, "r2".into())
             .await
             .unwrap()
     );
     assert!(
         store
-            .channel_outbox_enqueue(ch, 1, sequence, 3, "r3".into())
+            .channel_outbox_enqueue(dep, ch, 1, sequence, 3, "r3".into())
             .await
             .unwrap()
     );
     store.close().await.unwrap();
 
     let store = reopen(dir.path()).await;
-    let OutboxPullResult::Ready { items, .. } = store.channel_outbox_pull(ch, 1, 10).await.unwrap()
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 10)
+        .await
+        .unwrap()
     else {
         panic!("expected ready");
     };
@@ -455,6 +633,8 @@ async fn outbox_restart_recovery_and_terminal_failure_stops_retries() {
     assert_eq!(
         store
             .channel_outbox_ack(
+                dep,
+                PROVIDER_A.into(),
                 ch,
                 1,
                 items[0].id,
@@ -466,13 +646,58 @@ async fn outbox_restart_recovery_and_terminal_failure_stops_retries() {
             .unwrap(),
         OutboxAckResult::Updated {
             status: "failed_terminal".into(),
-            attempts: 1
+            attempts: 1,
+            next_attempt_at: None,
         }
     );
-    for attempt in 1..MAX_OUTBOX_ATTEMPTS {
-        assert_eq!(
+
+    // P1-4: RetryableFailure sets next_attempt_at in the future and hides item from immediate pull.
+    let retry_res = store
+        .channel_outbox_ack(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            1,
+            items[1].id,
+            OutboxAckOutcome::RetryableFailure,
+            Some("timeout".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    match &retry_res {
+        OutboxAckResult::Updated {
+            status,
+            attempts,
+            next_attempt_at,
+        } => {
+            assert_eq!(status, "pending");
+            assert_eq!(*attempts, 1);
+            assert!(next_attempt_at.is_some());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let encoded_retry = serde_json::to_value(&retry_res).unwrap();
+    assert!(encoded_retry.get("nextAttemptAt").is_some());
+
+    let OutboxPullResult::Ready {
+        items: after_retry, ..
+    } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready");
+    };
+    assert_eq!(after_retry.len(), 1);
+    assert_eq!(after_retry[0].id, items[2].id);
+
+    for attempt in 2..MAX_OUTBOX_ATTEMPTS {
+        assert!(matches!(
             store
                 .channel_outbox_ack(
+                    dep,
+                    PROVIDER_A.into(),
                     ch,
                     1,
                     items[1].id,
@@ -483,14 +708,17 @@ async fn outbox_restart_recovery_and_terminal_failure_stops_retries() {
                 .await
                 .unwrap(),
             OutboxAckResult::Updated {
-                status: "pending".into(),
-                attempts: attempt
-            }
-        );
+                status,
+                attempts,
+                next_attempt_at: Some(_),
+            } if status == "pending" && attempts == attempt
+        ));
     }
     assert_eq!(
         store
             .channel_outbox_ack(
+                dep,
+                PROVIDER_A.into(),
                 ch,
                 1,
                 items[1].id,
@@ -502,27 +730,180 @@ async fn outbox_restart_recovery_and_terminal_failure_stops_retries() {
             .unwrap(),
         OutboxAckResult::Updated {
             status: "failed_terminal".into(),
-            attempts: MAX_OUTBOX_ATTEMPTS
+            attempts: MAX_OUTBOX_ATTEMPTS,
+            next_attempt_at: None,
         }
     );
+
+    // P1-2: denying a previously approved sender immediately scrubs pending outbox & inbox.
     assert_eq!(
         store
-            .channel_outbox_ack(ch, 1, items[2].id, OutboxAckOutcome::Delivered, None, None)
+            .pair_channel(dep, pair_req(ch, 2, PairingDecision::Denied))
             .await
             .unwrap(),
-        OutboxAckResult::Updated {
-            status: "delivered".into(),
-            attempts: 0
+        Updated::Applied {
+            revision: 3,
+            generation: 1
         }
     );
-    store.close().await.unwrap();
-
-    let store = reopen(dir.path()).await;
-    let OutboxPullResult::Ready { items, .. } = store.channel_outbox_pull(ch, 1, 10).await.unwrap()
+    let OutboxPullResult::Ready {
+        items: after_deny,
+        feedback: fb_after_deny,
+    } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 10)
+        .await
+        .unwrap()
     else {
         panic!("expected ready");
     };
-    assert!(items.is_empty());
-    assert!(store.channels(dep, None).await.unwrap()[0].pairings[0].reply_delivered);
+    assert!(after_deny.is_empty());
+    assert!(fb_after_deny.is_empty());
+    assert!(
+        store
+            .channel_pending_inbox(dep, ch, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
     store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_feedback_chunking_retention_watch_and_query_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = support::root(dir.path());
+    let writer = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    let reader = ConfigurationStore::for_root(owner).await.unwrap();
+    let mut watch = reader.subscribe_changes().expect("watch receiver");
+    watch.borrow_and_update();
+
+    let (dep, ch, inst) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        InstanceId(vec![Uuid::new_v4()]),
+    );
+    writer
+        .save_channel(dep, save_req(ch, inst, 0, CredentialAction::Keep), None)
+        .await
+        .unwrap();
+    // P1-5: cross-store write on shared RootOwner immediately wakes watch subscriber.
+    assert!(watch.has_changed().unwrap());
+    watch.borrow_and_update();
+
+    writer
+        .pair_channel(dep, pair_req(ch, 1, PairingDecision::Approved))
+        .await
+        .unwrap();
+    let Admission::Accepted { sequence, .. } = writer
+        .channel_admit(dep, PROVIDER_A.into(), ch, 1, msg("big-1", "long reply"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted");
+    };
+
+    // P0-4: >64KiB UTF-8 text splits into valid UTF-8 chunks <= PAYLOAD_LIMIT_BYTES.
+    let huge = "测试🔥".repeat(12_000);
+    assert!(huge.len() > PAYLOAD_LIMIT_BYTES);
+    assert!(
+        writer
+            .channel_outbox_enqueue(dep, ch, 1, sequence, 1, huge.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        writer
+            .channel_inbox_advance(dep, ch, 1, sequence, 1, Some(InboxFinalStatus::Completed))
+            .await
+            .unwrap()
+    );
+
+    // P1-3: terminal Completed feedback stays visible with reply_target until acked.
+    let OutboxPullResult::Ready { items, feedback } = writer
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready");
+    };
+    assert!(items.len() >= 2);
+    assert!(items.iter().all(|i| i.text.len() <= PAYLOAD_LIMIT_BYTES));
+    assert_eq!(
+        items.iter().map(|i| i.text.as_str()).collect::<String>(),
+        huge
+    );
+    assert_eq!(feedback.len(), 1);
+    assert_eq!(feedback[0].sequence, sequence);
+    assert_eq!(feedback[0].stage, FeedbackStage::Completed);
+    assert_eq!(feedback[0].reply_target, json!({ "chat": "conv-1" }));
+
+    assert_eq!(
+        writer
+            .channel_feedback_ack(dep, PROVIDER_A.into(), ch, 1, sequence)
+            .await
+            .unwrap(),
+        FenceResult::Applied
+    );
+    let OutboxPullResult::Ready { feedback, .. } = writer
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, 1, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready");
+    };
+    assert!(feedback.is_empty());
+
+    // P2-1: stranger spam stays bounded at MAX_RETAINED_TERMINAL_INBOX.
+    for i in 0..(MAX_RETAINED_TERMINAL_INBOX + 60) {
+        let res = writer
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                1,
+                Incoming {
+                    conversation_id: "stranger-conv".into(),
+                    sender_id: "stranger".into(),
+                    external_message_id: format!("spam-{i}"),
+                    text: "spam".into(),
+                    reply_target: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res, Admission::PairingRequired);
+    }
+    reader.close().await.unwrap();
+    writer.close().await.unwrap();
+
+    // P2-1 & P2-2: verify bounded terminal rows, STRICT tables, and indexed query plan.
+    let conn =
+        rusqlite::Connection::open(dir.path().join("root/configuration-rust.sqlite")).unwrap();
+    let inbox_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM channel_inbox WHERE account_id = ?",
+            [ch.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        inbox_count <= MAX_RETAINED_TERMINAL_INBOX + 2,
+        "terminal inbox grew unbounded: {inbox_count}"
+    );
+    let plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT sequence FROM channel_inbox
+             WHERE account_id = ? AND status IN ('queued', 'dispatched')
+             ORDER BY sequence ASC LIMIT 1",
+        )
+        .unwrap()
+        .query_map([ch.to_string()], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    let plan_text = plan.join(" | ");
+    assert!(
+        plan_text.contains("channel_inbox_active") && !plan_text.contains("TEMP B-TREE"),
+        "expected channel_inbox_active without temp B-tree, got: {plan_text}"
+    );
 }

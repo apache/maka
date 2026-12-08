@@ -82350,6 +82350,9 @@ export const contracts: {
                   installationId: {
                     $ref: '#/$defs/InstanceId',
                   },
+                  providerPackage: {
+                    type: 'string',
+                  },
                   channelKind: {
                     type: 'string',
                   },
@@ -82384,6 +82387,7 @@ export const contracts: {
                   'revision',
                   'generation',
                   'installationId',
+                  'providerPackage',
                   'channelKind',
                   'enabled',
                   'config',
@@ -82546,6 +82550,9 @@ export const contracts: {
               installationId: {
                 $ref: '#/$defs/InstanceId',
               },
+              providerPackage: {
+                type: 'string',
+              },
               channelKind: {
                 type: 'string',
               },
@@ -82570,6 +82577,7 @@ export const contracts: {
               'id',
               'expectedRevision',
               'installationId',
+              'providerPackage',
               'channelKind',
               'enabled',
               'config',
@@ -103069,14 +103077,9 @@ export const contracts: {
                 format: 'uint64',
                 minimum: 0,
               },
-              expectedRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
             },
             additionalProperties: false,
-            required: ['id', 'generation', 'expectedRevision'],
+            required: ['id', 'generation'],
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -103140,18 +103143,13 @@ export const contracts: {
                 format: 'uint64',
                 minimum: 0,
               },
-              expectedRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
               clear: {
                 type: 'boolean',
                 default: false,
               },
             },
             additionalProperties: false,
-            required: ['id', 'generation', 'expectedRevision'],
+            required: ['id', 'generation'],
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -103199,6 +103197,68 @@ export const contracts: {
             },
           },
         },
+        channelFeedbackAck: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelFeedbackAck',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              generation: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              throughSequence: {
+                type: 'integer',
+                format: 'int64',
+              },
+            },
+            additionalProperties: false,
+            required: ['id', 'generation', 'throughSequence'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelRuntimeFenceResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'applied',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'stale_generation',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'revoked',
+                  },
+                },
+                required: ['kind'],
+              },
+            ],
+          },
+          resources: {},
+        },
         channelInboundSubmit: {
           mode: 'mutation',
           input: {
@@ -103211,11 +103271,6 @@ export const contracts: {
                 format: 'uuid',
               },
               generation: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              expectedRevision: {
                 type: 'integer',
                 format: 'uint64',
                 minimum: 0,
@@ -103238,7 +103293,6 @@ export const contracts: {
             required: [
               'id',
               'generation',
-              'expectedRevision',
               'conversationId',
               'senderId',
               'externalMessageId',
@@ -103261,11 +103315,11 @@ export const contracts: {
                     type: 'integer',
                     format: 'int64',
                   },
-                  feedback_stage: {
+                  feedbackStage: {
                     $ref: '#/$defs/ChannelFeedbackStage',
                   },
                 },
-                required: ['outcome', 'sequence', 'feedback_stage'],
+                required: ['outcome', 'sequence', 'feedbackStage'],
               },
               {
                 type: 'object',
@@ -103394,6 +103448,11 @@ export const contracts: {
                   attempts: {
                     type: 'integer',
                     format: 'uint32',
+                    minimum: 0,
+                  },
+                  nextAttemptAt: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
                     minimum: 0,
                   },
                 },
@@ -103532,6 +103591,11 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                   },
+                  chunkIndex: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                   conversationId: {
                     type: 'string',
                   },
@@ -103563,6 +103627,7 @@ export const contracts: {
                   'generation',
                   'inboxSequence',
                   'botOutboxSequence',
+                  'chunkIndex',
                   'conversationId',
                   'senderId',
                   'replyTarget',
@@ -103726,6 +103791,9 @@ export const contracts: {
                   installationId: {
                     $ref: '#/$defs/InstanceId',
                   },
+                  providerPackage: {
+                    type: 'string',
+                  },
                   channelKind: {
                     type: 'string',
                   },
@@ -103751,6 +103819,7 @@ export const contracts: {
                   'revision',
                   'generation',
                   'installationId',
+                  'providerPackage',
                   'channelKind',
                   'config',
                   'credentialConfigured',

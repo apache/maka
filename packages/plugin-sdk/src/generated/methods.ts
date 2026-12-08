@@ -6793,6 +6793,7 @@ export interface ServiceMethods {
         id: string;
         expectedRevision: number;
         installationId: SettingsChannelSaveInput_InstanceId;
+        providerPackage: string;
         channelKind: string;
         enabled: boolean;
         config: unknown;
@@ -7103,7 +7104,6 @@ export interface ServiceMethods {
       input: {
         id: string;
         generation: number;
-        expectedRevision: number;
       };
       output:
         | {
@@ -7126,8 +7126,28 @@ export interface ServiceMethods {
       input: {
         id: string;
         generation: number;
-        expectedRevision: number;
         clear?: boolean;
+      };
+      output:
+        | {
+            kind: 'applied';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'stale_generation';
+            [k: string]: unknown | undefined;
+          }
+        | {
+            kind: 'revoked';
+            [k: string]: unknown | undefined;
+          };
+    };
+    channelFeedbackAck: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        generation: number;
+        throughSequence: number;
       };
       output:
         | {
@@ -7148,7 +7168,6 @@ export interface ServiceMethods {
       input: {
         id: string;
         generation: number;
-        expectedRevision: number;
         conversationId: string;
         senderId: string;
         externalMessageId: string;
@@ -7159,7 +7178,7 @@ export interface ServiceMethods {
         | {
             outcome: 'accepted';
             sequence: number;
-            feedback_stage: ChannelRuntimeChannelInboundSubmitOutput_ChannelFeedbackStage;
+            feedbackStage: ChannelRuntimeChannelInboundSubmitOutput_ChannelFeedbackStage;
             [k: string]: unknown | undefined;
           }
         | {
@@ -7204,6 +7223,7 @@ export interface ServiceMethods {
             kind: 'updated';
             status: string;
             attempts: number;
+            nextAttemptAt?: number | null;
             [k: string]: unknown | undefined;
           }
         | {
@@ -10344,6 +10364,7 @@ export interface SettingsChannelQueryOutput_SettingsChannel {
   revision: number;
   generation: number;
   installationId: SettingsChannelQueryOutput_InstanceId;
+  providerPackage: string;
   channelKind: string;
   enabled: boolean;
   config: unknown;
@@ -10796,6 +10817,7 @@ export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
   generation: number;
   inboxSequence: number;
   botOutboxSequence: number;
+  chunkIndex: number;
   conversationId: string;
   senderId: string;
   replyTarget: unknown;
@@ -10817,6 +10839,7 @@ export interface ChannelRuntimeChannelWorkerAccountsOutput_ChannelWorkerAccount 
   revision: number;
   generation: number;
   installationId: ChannelRuntimeChannelWorkerAccountsOutput_InstanceId;
+  providerPackage: string;
   channelKind: string;
   config: unknown;
   credentialConfigured: boolean;

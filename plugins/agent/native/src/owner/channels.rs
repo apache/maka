@@ -23,6 +23,7 @@ use maka_agent_state::queue::MessageResolution;
 use maka_capabilities::call::{Attachments, Identity};
 use maka_config::ConfigurationStore;
 use maka_config::channels::{FeedbackStage, InboxFinalStatus, WorkerAccount};
+use maka_event_log::{CommitTopic, root_store::RootSubscription};
 use maka_plugin_core::{
     contract::ServiceTarget,
     operation::{OperationCleanup, OperationOutcome, OperationResult, Receipt},
@@ -82,12 +83,18 @@ pub(crate) enum TurnState {
     Aborted,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BackendError {
+    Transient(String),
+    Terminal(String),
+}
+
 pub(crate) trait ChannelBotBackend: Send + Sync {
     fn open_bot<'a>(
         &'a self,
         operation: Uuid,
         stop: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<String, String>>;
+    ) -> BoxFuture<'a, Result<String, BackendError>>;
 
     fn send_message<'a>(
         &'a self,
@@ -95,7 +102,7 @@ pub(crate) trait ChannelBotBackend: Send + Sync {
         text: &'a str,
         operation: Uuid,
         stop: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<String, String>>;
+    ) -> BoxFuture<'a, Result<String, BackendError>>;
 
     fn turn_state<'a>(
         &'a self,
@@ -112,10 +119,54 @@ pub(crate) trait ChannelBotBackend: Send + Sync {
 }
 
 struct RunningWorker {
-    revision: u64,
     generation: u64,
     stop: CancellationToken,
     task: JoinHandle<()>,
+}
+
+fn classify_settled_outcome(
+    outcome: OperationOutcome,
+    cleanup: OperationCleanup,
+) -> Result<Value, BackendError> {
+    match (outcome, cleanup) {
+        (
+            OperationOutcome::Returned {
+                result: OperationResult::Success { value },
+            },
+            OperationCleanup::Confirmed,
+        ) => Ok(value),
+        (
+            OperationOutcome::Returned {
+                result: OperationResult::Failure { diagnostic },
+            },
+            OperationCleanup::Confirmed,
+        ) => Err(BackendError::Terminal(format!(
+            "channel_agent_operation_failed: {diagnostic}"
+        ))),
+        (OperationOutcome::NotExecuted { .. }, OperationCleanup::Confirmed) => Err(
+            BackendError::Terminal("channel_agent_operation_not_executed".into()),
+        ),
+        (OperationOutcome::Unknown { diagnostic }, OperationCleanup::Confirmed) => Err(
+            BackendError::Terminal(format!("channel_agent_operation_unknown: {diagnostic}")),
+        ),
+        _ => Err(BackendError::Transient(
+            "channel_agent_operation_unsettled".into(),
+        )),
+    }
+}
+
+async fn wait_watch(rx: Option<&mut tokio::sync::watch::Receiver<()>>) -> bool {
+    match rx {
+        Some(rx) => rx.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_root_change(rx: Option<&mut RootSubscription>) -> bool {
+    match rx {
+        Some(rx) => rx.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
 }
 
 impl Owner {
@@ -129,13 +180,12 @@ impl Owner {
     }
 
     async fn channel_supervisor(self: Arc<Self>) {
-        let Ok(mut changes) = self.store.subscribe_control_changes() else {
-            tracing::error!("Channel configuration subscription unavailable");
-            return;
-        };
+        let mut config_changes = self.configuration.subscribe_changes();
         let mut running: BTreeMap<Uuid, RunningWorker> = BTreeMap::new();
         loop {
-            changes.borrow_and_update();
+            if let Some(rx) = config_changes.as_mut() {
+                rx.borrow_and_update();
+            }
             if self.stop.is_cancelled() {
                 break;
             }
@@ -143,6 +193,7 @@ impl Owner {
                 .configuration
                 .channel_worker_accounts(
                     self.data_source.deployment,
+                    None,
                     None,
                     Some(self.data_source.namespace.clone()),
                 )
@@ -154,9 +205,7 @@ impl Owner {
                         .filter(|(id, worker)| {
                             worker.task.is_finished()
                                 || !accounts.iter().any(|account| {
-                                    account.id == **id
-                                        && account.revision == worker.revision
-                                        && account.generation == worker.generation
+                                    account.id == **id && account.generation == worker.generation
                                 })
                         })
                         .map(|(id, _)| *id)
@@ -179,7 +228,6 @@ impl Owner {
                         let owner = self.clone();
                         let worker_stop = stop.clone();
                         entry.insert(RunningWorker {
-                            revision: account.revision,
                             generation: account.generation,
                             stop,
                             task: tokio::spawn(async move {
@@ -200,7 +248,11 @@ impl Owner {
             }
             tokio::select! {
                 _ = self.stop.cancelled() => break,
-                result = changes.changed() => if result.is_err() { break; },
+                alive = wait_watch(config_changes.as_mut()) => {
+                    if !alive {
+                        config_changes = None;
+                    }
+                }
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {},
             }
         }
@@ -213,14 +265,29 @@ impl Owner {
     }
 
     async fn run_channel_bridge(self: Arc<Self>, account: WorkerAccount, stop: CancellationToken) {
-        let mut changes = self.store.subscribe_control_changes().ok();
+        let mut config_changes = self.configuration.subscribe_changes();
+        let mut queue_changes = Some(self.store.subscribe_topic(CommitTopic::Queue));
+        let mut run_changes = Some(self.store.subscribe_topic(CommitTopic::RunFinished));
         let hook = TracingFeedbackHook;
         while !stop.is_cancelled() {
-            if let Some(rx) = changes.as_mut() {
+            if let Some(rx) = config_changes.as_mut() {
                 rx.borrow_and_update();
             }
-            let result =
-                dispatch_pending_once(&self.configuration, &*self, &account, &hook, &stop).await;
+            if let Some(rx) = queue_changes.as_mut() {
+                rx.borrow_and_update();
+            }
+            if let Some(rx) = run_changes.as_mut() {
+                rx.borrow_and_update();
+            }
+            let result = dispatch_pending_once(
+                self.data_source.deployment,
+                &self.configuration,
+                &*self,
+                &account,
+                &hook,
+                &stop,
+            )
+            .await;
             let delay = match result {
                 Ok(true) => Duration::from_millis(200),
                 Ok(false) => Duration::from_secs(2),
@@ -236,17 +303,24 @@ impl Owner {
                     Duration::from_secs(5)
                 }
             };
-            if let Some(rx) = changes.as_mut() {
-                tokio::select! {
-                    _ = stop.cancelled() => break,
-                    _ = rx.changed() => {},
-                    _ = tokio::time::sleep(delay) => {},
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                alive = wait_watch(config_changes.as_mut()) => {
+                    if !alive {
+                        config_changes = None;
+                    }
                 }
-            } else {
-                tokio::select! {
-                    _ = stop.cancelled() => break,
-                    _ = tokio::time::sleep(delay) => {},
+                alive = wait_root_change(queue_changes.as_mut()) => {
+                    if !alive {
+                        queue_changes = None;
+                    }
                 }
+                alive = wait_root_change(run_changes.as_mut()) => {
+                    if !alive {
+                        run_changes = None;
+                    }
+                }
+                _ = tokio::time::sleep(delay) => {},
             }
         }
     }
@@ -257,27 +331,33 @@ impl Owner {
         input: Value,
         operation: Uuid,
         stop: &CancellationToken,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, BackendError> {
         let target = ServiceTarget::Export {
             name: maka_agent_api::EXPORT.into(),
         };
-        let services = self.services.select_method(&target, method)?;
-        let request = services.request(Identity::Native, stop.child_token())?;
+        let services = self
+            .services
+            .select_method(&target, method)
+            .map_err(BackendError::Transient)?;
+        let request = services
+            .request(Identity::Native, stop.child_token())
+            .map_err(BackendError::Transient)?;
         let result = async {
-            if let Some(intent) = request.lookup_intent(operation)?.await? {
+            if let Some(intent) = request
+                .lookup_intent(operation)
+                .map_err(BackendError::Transient)?
+                .await
+                .map_err(BackendError::Transient)?
+            {
                 let observed = request
-                    .recover(intent.reference)?
-                    .await?
-                    .ok_or("channel_agent_operation_unsettled")?;
-                return match (observed.outcome, observed.cleanup) {
-                    (
-                        OperationOutcome::Returned {
-                            result: OperationResult::Success { value },
-                        },
-                        OperationCleanup::Confirmed,
-                    ) => Ok(value),
-                    _ => Err("channel_agent_operation_unsettled".into()),
-                };
+                    .recover(intent.reference)
+                    .map_err(BackendError::Transient)?
+                    .await
+                    .map_err(BackendError::Transient)?
+                    .ok_or_else(|| {
+                        BackendError::Transient("channel_agent_operation_unsettled".into())
+                    })?;
+                return classify_settled_outcome(observed.outcome, observed.cleanup);
             }
             let completed = request
                 .begin_mutation_target(
@@ -287,24 +367,24 @@ impl Owner {
                     operation,
                     json!({ "channel": true }),
                     Attachments::new(),
-                )?
-                .await?
+                )
+                .map_err(BackendError::Transient)?
+                .await
+                .map_err(BackendError::Transient)?
                 .completion()
                 .await;
-            completed.cleanup?;
+            completed.cleanup.map_err(BackendError::Transient)?;
             match completed.reply.receipt {
-                Receipt::Recorded {
-                    outcome:
-                        OperationOutcome::Returned {
-                            result: OperationResult::Success { value },
-                        },
-                    cleanup: OperationCleanup::Confirmed,
-                } => Ok(value),
-                _ => Err("channel_agent_operation_unsettled".into()),
+                Receipt::Recorded { outcome, cleanup } => {
+                    classify_settled_outcome(outcome, cleanup)
+                }
+                _ => Err(BackendError::Transient(
+                    "channel_agent_operation_unsettled".into(),
+                )),
             }
         }
         .await;
-        request.finish().await?;
+        request.finish().await.map_err(BackendError::Transient)?;
         result
     }
 }
@@ -314,7 +394,7 @@ impl ChannelBotBackend for Owner {
         &'a self,
         operation: Uuid,
         stop: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<String, String>> {
+    ) -> BoxFuture<'a, Result<String, BackendError>> {
         Box::pin(async move {
             let opened = self
                 .channel_mutation("openBot", json!({}), operation, stop)
@@ -324,7 +404,7 @@ impl ChannelBotBackend for Owner {
                 .and_then(|session| session.get("id"))
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-                .ok_or_else(|| "channel_bot_unavailable".into())
+                .ok_or_else(|| BackendError::Terminal("channel_bot_unavailable".into()))
         })
     }
 
@@ -334,7 +414,7 @@ impl ChannelBotBackend for Owner {
         text: &'a str,
         operation: Uuid,
         stop: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<String, String>> {
+    ) -> BoxFuture<'a, Result<String, BackendError>> {
         Box::pin(async move {
             let sent = self
                 .channel_mutation(
@@ -347,7 +427,7 @@ impl ChannelBotBackend for Owner {
             sent.get("messageId")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-                .ok_or_else(|| "channel_message_not_admitted".into())
+                .ok_or_else(|| BackendError::Terminal("channel_message_not_admitted".into()))
         })
     }
 
@@ -364,21 +444,22 @@ impl ChannelBotBackend for Owner {
                 .await
                 .map_err(|error| error.to_string())?;
             match resolution {
-                MessageResolution::Delivered { run, shared: false } => {
-                    let view = self
+                MessageResolution::Delivered { run, .. } => {
+                    let Some(view) = self
                         .durable
                         .find_run(run)
                         .await
                         .map_err(|error| error.to_string())?
-                        .ok_or("channel_run_missing")?;
+                    else {
+                        return Ok(TurnState::Aborted);
+                    };
                     Ok(TurnState::Running {
                         turn_id: view.spec.turn_id,
                         terminal: view.terminal.is_some(),
                     })
                 }
-                MessageResolution::Pending | MessageResolution::Missing => Ok(TurnState::Pending),
-                MessageResolution::Cancelled
-                | MessageResolution::Delivered { shared: true, .. } => Ok(TurnState::Aborted),
+                MessageResolution::Pending => Ok(TurnState::Pending),
+                MessageResolution::Cancelled | MessageResolution::Missing => Ok(TurnState::Aborted),
             }
         })
     }
@@ -414,7 +495,41 @@ impl ChannelBotBackend for Owner {
     }
 }
 
+async fn fail_inbox(
+    deployment: Uuid,
+    store: &ConfigurationStore,
+    account: &WorkerAccount,
+    pending: &maka_config::channels::PendingInbox,
+    hook: &dyn ChannelFeedbackHook,
+    status: InboxFinalStatus,
+    detail: String,
+) -> Result<bool, String> {
+    store
+        .channel_inbox_advance(
+            deployment,
+            account.id,
+            account.generation,
+            pending.sequence,
+            pending.outbox_cursor,
+            Some(status),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    hook.on_feedback(ChannelFeedbackEvent {
+        account_id: account.id,
+        generation: account.generation,
+        inbox_sequence: pending.sequence,
+        conversation_id: pending.conversation_id.clone(),
+        sender_id: pending.sender_id.clone(),
+        reply_target: pending.reply_target.clone(),
+        stage: FeedbackStage::Failed,
+        detail: Some(detail),
+    });
+    Ok(true)
+}
+
 pub(crate) async fn dispatch_pending_once(
+    deployment: Uuid,
     store: &ConfigurationStore,
     backend: &dyn ChannelBotBackend,
     account: &WorkerAccount,
@@ -422,7 +537,7 @@ pub(crate) async fn dispatch_pending_once(
     stop: &CancellationToken,
 ) -> Result<bool, String> {
     let Some(mut pending) = store
-        .channel_pending_inbox(account.id, account.generation)
+        .channel_pending_inbox(deployment, account.id, account.generation)
         .await
         .map_err(|error| error.to_string())?
     else {
@@ -430,39 +545,30 @@ pub(crate) async fn dispatch_pending_once(
     };
     let authorized = store
         .channel_authorized(
+            deployment,
             account.id,
             account.generation,
-            account.revision,
             pending.conversation_id.clone(),
             pending.sender_id.clone(),
         )
         .await
         .map_err(|error| error.to_string())?;
     if !authorized {
-        let _ = store
-            .channel_inbox_advance(
-                account.id,
-                account.generation,
-                pending.sequence,
-                pending.outbox_cursor,
-                Some(InboxFinalStatus::Rejected),
-            )
-            .await;
-        hook.on_feedback(ChannelFeedbackEvent {
-            account_id: account.id,
-            generation: account.generation,
-            inbox_sequence: pending.sequence,
-            conversation_id: pending.conversation_id,
-            sender_id: pending.sender_id,
-            reply_target: pending.reply_target,
-            stage: FeedbackStage::Failed,
-            detail: Some("sender_unauthorized".into()),
-        });
-        return Ok(true);
+        return fail_inbox(
+            deployment,
+            store,
+            account,
+            &pending,
+            hook,
+            InboxFinalStatus::Rejected,
+            "sender_unauthorized".into(),
+        )
+        .await;
     }
     if pending.feedback_stage == FeedbackStage::Accepted
         && store
             .channel_inbox_feedback(
+                deployment,
                 account.id,
                 account.generation,
                 pending.sequence,
@@ -486,10 +592,26 @@ pub(crate) async fn dispatch_pending_once(
     if pending.session_id.is_none() {
         let mut open_op = *pending.operation_id.as_bytes();
         open_op[0] ^= 0x80;
-        let session = backend.open_bot(Uuid::from_bytes(open_op), stop).await?;
+        let session = match backend.open_bot(Uuid::from_bytes(open_op), stop).await {
+            Ok(session) => session,
+            Err(BackendError::Terminal(reason)) => {
+                return fail_inbox(
+                    deployment,
+                    store,
+                    account,
+                    &pending,
+                    hook,
+                    InboxFinalStatus::Failed,
+                    reason,
+                )
+                .await;
+            }
+            Err(BackendError::Transient(reason)) => return Err(reason),
+        };
         let head = backend.read_outbox(&session, 0, 0).await?;
         if !store
             .channel_inbox_prepare(
+                deployment,
                 account.id,
                 account.generation,
                 pending.sequence,
@@ -509,11 +631,28 @@ pub(crate) async fn dispatch_pending_once(
             .session_id
             .as_ref()
             .ok_or("channel_session_missing")?;
-        let message_id = backend
+        let message_id = match backend
             .send_message(session, &pending.text, pending.operation_id, stop)
-            .await?;
+            .await
+        {
+            Ok(message_id) => message_id,
+            Err(BackendError::Terminal(reason)) => {
+                return fail_inbox(
+                    deployment,
+                    store,
+                    account,
+                    &pending,
+                    hook,
+                    InboxFinalStatus::Failed,
+                    reason,
+                )
+                .await;
+            }
+            Err(BackendError::Transient(reason)) => return Err(reason),
+        };
         if !store
             .channel_inbox_submitted(
+                deployment,
                 account.id,
                 account.generation,
                 pending.sequence,
@@ -536,27 +675,16 @@ pub(crate) async fn dispatch_pending_once(
         TurnState::Pending => return Ok(true),
         TurnState::Running { turn_id, terminal } => (turn_id, terminal),
         TurnState::Aborted => {
-            store
-                .channel_inbox_advance(
-                    account.id,
-                    account.generation,
-                    pending.sequence,
-                    pending.outbox_cursor,
-                    Some(InboxFinalStatus::Failed),
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            hook.on_feedback(ChannelFeedbackEvent {
-                account_id: account.id,
-                generation: account.generation,
-                inbox_sequence: pending.sequence,
-                conversation_id: pending.conversation_id,
-                sender_id: pending.sender_id,
-                reply_target: pending.reply_target,
-                stage: FeedbackStage::Failed,
-                detail: Some("bot_turn_aborted".into()),
-            });
-            return Ok(true);
+            return fail_inbox(
+                deployment,
+                store,
+                account,
+                &pending,
+                hook,
+                InboxFinalStatus::Failed,
+                "bot_turn_aborted".into(),
+            )
+            .await;
         }
     };
     let page = backend
@@ -566,19 +694,41 @@ pub(crate) async fn dispatch_pending_once(
         if chunk.turn_id.as_deref() == Some(turn_id.as_str()) {
             let allowed = store
                 .channel_authorized(
+                    deployment,
                     account.id,
                     account.generation,
-                    account.revision,
                     pending.conversation_id.clone(),
                     pending.sender_id.clone(),
                 )
                 .await
                 .map_err(|error| error.to_string())?;
             if !allowed {
-                return Ok(false);
+                return fail_inbox(
+                    deployment,
+                    store,
+                    account,
+                    &pending,
+                    hook,
+                    InboxFinalStatus::Rejected,
+                    "sender_unauthorized".into(),
+                )
+                .await;
             }
-            if !store
+            if chunk.text.is_empty() {
+                store
+                    .channel_inbox_advance(
+                        deployment,
+                        account.id,
+                        account.generation,
+                        pending.sequence,
+                        chunk.sequence,
+                        None,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+            } else if !store
                 .channel_outbox_enqueue(
+                    deployment,
                     account.id,
                     account.generation,
                     pending.sequence,
@@ -593,6 +743,7 @@ pub(crate) async fn dispatch_pending_once(
         } else {
             store
                 .channel_inbox_advance(
+                    deployment,
                     account.id,
                     account.generation,
                     pending.sequence,
@@ -607,6 +758,7 @@ pub(crate) async fn dispatch_pending_once(
     if terminal && !page.has_more {
         store
             .channel_inbox_advance(
+                deployment,
                 account.id,
                 account.generation,
                 pending.sequence,
@@ -633,12 +785,14 @@ pub(crate) async fn dispatch_pending_once(
 mod tests {
     use super::*;
     use maka_config::channels::{
-        Admission, CredentialAction, Incoming, OutboxAckOutcome, OutboxPullResult, Pair,
-        PairingDecision, Save, Updated,
+        Admission, CredentialAction, FenceResult, Incoming, OutboxAckOutcome, OutboxPullResult,
+        PAYLOAD_LIMIT_BYTES, Pair, PairingDecision, Save, Updated,
     };
     use maka_event_log::root::{RootNamespaces, RootOwner};
     use maka_plugin_core::composition::InstanceId;
     use std::sync::Mutex;
+
+    const TEST_PROVIDER: &str = "community.channel.loopback";
 
     struct RecordingHook(Mutex<Vec<ChannelFeedbackEvent>>);
 
@@ -652,6 +806,18 @@ mod tests {
         calls: Mutex<Vec<String>>,
         state: Mutex<TurnState>,
         replies: Mutex<Vec<BotReplyChunk>>,
+        fail_send: Mutex<Option<BackendError>>,
+    }
+
+    impl LoopbackBot {
+        fn new(state: TurnState) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                state: Mutex::new(state),
+                replies: Mutex::new(Vec::new()),
+                fail_send: Mutex::new(None),
+            }
+        }
     }
 
     impl ChannelBotBackend for LoopbackBot {
@@ -659,7 +825,7 @@ mod tests {
             &'a self,
             _operation: Uuid,
             _stop: &'a CancellationToken,
-        ) -> BoxFuture<'a, Result<String, String>> {
+        ) -> BoxFuture<'a, Result<String, BackendError>> {
             Box::pin(async move {
                 self.calls.lock().unwrap().push("open_bot".into());
                 Ok("bot-session-1".into())
@@ -672,10 +838,13 @@ mod tests {
             text: &'a str,
             _operation: Uuid,
             _stop: &'a CancellationToken,
-        ) -> BoxFuture<'a, Result<String, String>> {
+        ) -> BoxFuture<'a, Result<String, BackendError>> {
             let text = text.to_owned();
             Box::pin(async move {
                 self.calls.lock().unwrap().push(format!("send:{text}"));
+                if let Some(error) = self.fail_send.lock().unwrap().take() {
+                    return Err(error);
+                }
                 Ok("msg-1".into())
             })
         }
@@ -756,6 +925,7 @@ mod tests {
                         id: ch,
                         expected_revision: 0,
                         installation_id: inst.clone(),
+                        provider_package: TEST_PROVIDER.into(),
                         channel_kind: "loopback.test".into(),
                         enabled: true,
                         config: json!({}),
@@ -773,7 +943,7 @@ mod tests {
             }
         );
         let account = store
-            .channel_worker_accounts(dep, None, Some(inst))
+            .channel_worker_accounts(dep, None, None, Some(inst))
             .await
             .unwrap()
             .remove(0);
@@ -783,21 +953,18 @@ mod tests {
     #[tokio::test]
     async fn loopback_bridge_enforces_pairing_feedback_and_durable_outbox() {
         let dir = tempfile::tempdir().unwrap();
-        let (store, dep, mut account) = setup_store(dir.path()).await;
+        let (store, dep, account) = setup_store(dir.path()).await;
         let stop = CancellationToken::new();
         let hook = RecordingHook(Mutex::new(Vec::new()));
-        let bot = LoopbackBot {
-            calls: Mutex::new(Vec::new()),
-            state: Mutex::new(TurnState::Pending),
-            replies: Mutex::new(Vec::new()),
-        };
+        let bot = LoopbackBot::new(TurnState::Pending);
 
         assert_eq!(
             store
                 .channel_admit(
+                    dep,
+                    TEST_PROVIDER.into(),
                     account.id,
                     account.generation,
-                    account.revision,
                     Incoming {
                         conversation_id: "c1".into(),
                         sender_id: "s1".into(),
@@ -811,7 +978,7 @@ mod tests {
             Admission::PairingRequired
         );
         assert!(
-            !dispatch_pending_once(&store, &bot, &account, &hook, &stop)
+            !dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
                 .await
                 .unwrap()
         );
@@ -836,32 +1003,55 @@ mod tests {
                 generation: 1
             }
         );
-        account.revision = 2;
 
-        assert!(matches!(
+        let accepted_seq = match store
+            .channel_admit(
+                dep,
+                TEST_PROVIDER.into(),
+                account.id,
+                account.generation,
+                Incoming {
+                    conversation_id: "c1".into(),
+                    sender_id: "s1".into(),
+                    external_message_id: "paired-1".into(),
+                    text: "ping".into(),
+                    reply_target: json!({ "chat": "c1" }),
+                },
+            )
+            .await
+            .unwrap()
+        {
+            Admission::Accepted {
+                sequence,
+                feedback_stage: FeedbackStage::Accepted,
+            } => sequence,
+            other => panic!("unexpected {other:?}"),
+        };
+
+        // P0-3 regression: approving another sender increments revision without invalidating
+        // queued messages from already-approved senders or requiring worker restart.
+        assert_eq!(
             store
-                .channel_admit(
-                    account.id,
-                    account.generation,
-                    account.revision,
-                    Incoming {
-                        conversation_id: "c1".into(),
-                        sender_id: "s1".into(),
-                        external_message_id: "paired-1".into(),
-                        text: "ping".into(),
-                        reply_target: json!({ "chat": "c1" }),
+                .pair_channel(
+                    dep,
+                    Pair {
+                        id: account.id,
+                        expected_revision: 2,
+                        conversation_id: "c2".into(),
+                        sender_id: "s2".into(),
+                        decision: PairingDecision::Approved,
                     },
                 )
                 .await
                 .unwrap(),
-            Admission::Accepted {
-                feedback_stage: FeedbackStage::Accepted,
-                ..
+            Updated::Applied {
+                revision: 3,
+                generation: 1
             }
-        ));
+        );
 
         assert!(
-            dispatch_pending_once(&store, &bot, &account, &hook, &stop)
+            dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
                 .await
                 .unwrap()
         );
@@ -875,7 +1065,13 @@ mod tests {
             vec![FeedbackStage::Typing]
         );
         match store
-            .channel_outbox_pull(account.id, account.generation, 10)
+            .channel_outbox_pull(
+                dep,
+                TEST_PROVIDER.into(),
+                account.id,
+                account.generation,
+                10,
+            )
             .await
             .unwrap()
         {
@@ -883,6 +1079,7 @@ mod tests {
                 assert!(items.is_empty());
                 assert_eq!(feedback.len(), 1);
                 assert_eq!(feedback[0].stage, FeedbackStage::Typing);
+                assert_eq!(feedback[0].reply_target, json!({ "chat": "c1" }));
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -897,7 +1094,7 @@ mod tests {
             text: "pong".into(),
         });
         assert!(
-            dispatch_pending_once(&store, &bot, &account, &hook, &stop)
+            dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
                 .await
                 .unwrap()
         );
@@ -911,22 +1108,69 @@ mod tests {
             vec![FeedbackStage::Typing, FeedbackStage::Completed]
         );
 
+        // P1-3 regression: terminal Completed feedback remains visible with reply_target
+        // until acknowledged via channel_feedback_ack.
         let outbox_id = match store
-            .channel_outbox_pull(account.id, account.generation, 10)
+            .channel_outbox_pull(
+                dep,
+                TEST_PROVIDER.into(),
+                account.id,
+                account.generation,
+                10,
+            )
             .await
             .unwrap()
         {
             OutboxPullResult::Ready { items, feedback } => {
-                assert!(feedback.is_empty());
+                assert_eq!(feedback.len(), 1);
+                assert_eq!(feedback[0].sequence, accepted_seq);
+                assert_eq!(feedback[0].stage, FeedbackStage::Completed);
+                assert_eq!(feedback[0].reply_target, json!({ "chat": "c1" }));
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].text, "pong");
                 items[0].id
             }
             other => panic!("unexpected {other:?}"),
         };
+        assert_eq!(
+            store
+                .channel_feedback_ack(
+                    dep,
+                    TEST_PROVIDER.into(),
+                    account.id,
+                    account.generation,
+                    accepted_seq
+                )
+                .await
+                .unwrap(),
+            FenceResult::Applied
+        );
+        match store
+            .channel_outbox_pull(
+                dep,
+                TEST_PROVIDER.into(),
+                account.id,
+                account.generation,
+                10,
+            )
+            .await
+            .unwrap()
+        {
+            OutboxPullResult::Ready { feedback, .. } => assert!(feedback.is_empty()),
+            other => panic!("unexpected {other:?}"),
+        }
         assert!(matches!(
             store
-                .channel_outbox_ack(account.id, account.generation, outbox_id, OutboxAckOutcome::Delivered, None, None)
+                .channel_outbox_ack(
+                    dep,
+                    TEST_PROVIDER.into(),
+                    account.id,
+                    account.generation,
+                    outbox_id,
+                    OutboxAckOutcome::Delivered,
+                    None,
+                    None
+                )
                 .await
                 .unwrap(),
             maka_config::channels::OutboxAckResult::Updated { status, .. } if status == "delivered"
@@ -937,14 +1181,10 @@ mod tests {
     #[tokio::test]
     async fn loopback_bridge_emits_failed_feedback_on_aborted_turn() {
         let dir = tempfile::tempdir().unwrap();
-        let (store, dep, mut account) = setup_store(dir.path()).await;
+        let (store, dep, account) = setup_store(dir.path()).await;
         let stop = CancellationToken::new();
         let hook = RecordingHook(Mutex::new(Vec::new()));
-        let bot = LoopbackBot {
-            calls: Mutex::new(Vec::new()),
-            state: Mutex::new(TurnState::Aborted),
-            replies: Mutex::new(Vec::new()),
-        };
+        let bot = LoopbackBot::new(TurnState::Aborted);
 
         store
             .pair_channel(
@@ -959,25 +1199,29 @@ mod tests {
             )
             .await
             .unwrap();
-        account.revision = 2;
-        store
+        let seq = match store
             .channel_admit(
+                dep,
+                TEST_PROVIDER.into(),
                 account.id,
                 account.generation,
-                account.revision,
                 Incoming {
                     conversation_id: "c1".into(),
                     sender_id: "s1".into(),
                     external_message_id: "abort-1".into(),
                     text: "cancel me".into(),
-                    reply_target: json!({ "chat": "c1" }),
+                    reply_target: json!({ "chat": "c1", "typingToken": "tk-1" }),
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+        {
+            Admission::Accepted { sequence, .. } => sequence,
+            other => panic!("unexpected {other:?}"),
+        };
 
         assert!(
-            dispatch_pending_once(&store, &bot, &account, &hook, &stop)
+            dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
                 .await
                 .unwrap()
         );
@@ -992,11 +1236,190 @@ mod tests {
         );
         assert!(
             store
-                .channel_pending_inbox(account.id, account.generation)
+                .channel_pending_inbox(dep, account.id, account.generation)
                 .await
                 .unwrap()
                 .is_none()
         );
+        match store
+            .channel_outbox_pull(
+                dep,
+                TEST_PROVIDER.into(),
+                account.id,
+                account.generation,
+                10,
+            )
+            .await
+            .unwrap()
+        {
+            OutboxPullResult::Ready { items, feedback } => {
+                assert!(items.is_empty());
+                assert_eq!(feedback.len(), 1);
+                assert_eq!(feedback[0].sequence, seq);
+                assert_eq!(feedback[0].stage, FeedbackStage::Failed);
+                assert_eq!(
+                    feedback[0].reply_target,
+                    json!({ "chat": "c1", "typingToken": "tk-1" })
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
         store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn poison_pills_never_block_channel_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, dep, account) = setup_store(dir.path()).await;
+        let stop = CancellationToken::new();
+        let hook = RecordingHook(Mutex::new(Vec::new()));
+        let bot = LoopbackBot::new(TurnState::Running {
+            turn_id: "t-ok".into(),
+            terminal: true,
+        });
+
+        store
+            .pair_channel(
+                dep,
+                Pair {
+                    id: account.id,
+                    expected_revision: 1,
+                    conversation_id: "c1".into(),
+                    sender_id: "s1".into(),
+                    decision: PairingDecision::Approved,
+                },
+            )
+            .await
+            .unwrap();
+
+        // 1. Confirmed terminal backend failure fails msg-1 and lets msg-2 proceed.
+        store
+            .channel_admit(
+                dep,
+                TEST_PROVIDER.into(),
+                account.id,
+                account.generation,
+                Incoming {
+                    conversation_id: "c1".into(),
+                    sender_id: "s1".into(),
+                    external_message_id: "poison-terminal".into(),
+                    text: "first".into(),
+                    reply_target: json!({ "chat": "c1" }),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .channel_admit(
+                dep,
+                TEST_PROVIDER.into(),
+                account.id,
+                account.generation,
+                Incoming {
+                    conversation_id: "c1".into(),
+                    sender_id: "s1".into(),
+                    external_message_id: "oversized-reply".into(),
+                    text: "second".into(),
+                    reply_target: json!({ "chat": "c1" }),
+                },
+            )
+            .await
+            .unwrap();
+
+        *bot.fail_send.lock().unwrap() = Some(BackendError::Terminal("session_rejected".into()));
+        assert!(
+            dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            hook.0.lock().unwrap().last().map(|e| e.stage),
+            Some(FeedbackStage::Failed)
+        );
+
+        // 2. Empty reply chunk + >64KiB UTF-8 reply chunk both advance cleanly without error.
+        *bot.state.lock().unwrap() = TurnState::Pending;
+        assert!(
+            dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
+                .await
+                .unwrap()
+        );
+        let huge_utf8 = "你好世界🚀".repeat(8000);
+        assert!(huge_utf8.len() > PAYLOAD_LIMIT_BYTES);
+        bot.replies.lock().unwrap().push(BotReplyChunk {
+            sequence: 1,
+            turn_id: Some("t-ok".into()),
+            text: String::new(),
+        });
+        bot.replies.lock().unwrap().push(BotReplyChunk {
+            sequence: 2,
+            turn_id: Some("t-ok".into()),
+            text: huge_utf8.clone(),
+        });
+        *bot.state.lock().unwrap() = TurnState::Running {
+            turn_id: "t-ok".into(),
+            terminal: true,
+        };
+        assert!(
+            dispatch_pending_once(dep, &store, &bot, &account, &hook, &stop)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .channel_pending_inbox(dep, account.id, account.generation)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        match store
+            .channel_outbox_pull(
+                dep,
+                TEST_PROVIDER.into(),
+                account.id,
+                account.generation,
+                20,
+            )
+            .await
+            .unwrap()
+        {
+            OutboxPullResult::Ready { items, .. } => {
+                assert!(items.len() >= 2);
+                let combined: String = items.iter().map(|i| i.text.as_str()).collect();
+                assert_eq!(combined, huge_utf8);
+                assert!(items.iter().all(|i| i.text.len() <= PAYLOAD_LIMIT_BYTES));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        store.close().await.unwrap();
+    }
+
+    #[test]
+    fn classify_settled_outcome_distinguishes_terminal_from_transient() {
+        assert!(matches!(
+            classify_settled_outcome(
+                OperationOutcome::Returned {
+                    result: OperationResult::Failure {
+                        diagnostic: "boom".into(),
+                    },
+                },
+                OperationCleanup::Confirmed,
+            ),
+            Err(BackendError::Terminal(_))
+        ));
+        assert!(matches!(
+            classify_settled_outcome(
+                OperationOutcome::NotExecuted {
+                    proof:
+                        maka_plugin_core::operation::NotExecutedProof::ProviderPreventedBeforeStart,
+                },
+                OperationCleanup::Confirmed,
+            ),
+            Err(BackendError::Terminal(_))
+        ));
+        assert!(matches!(
+            classify_settled_outcome(OperationOutcome::Unresolved, OperationCleanup::Unconfirmed,),
+            Err(BackendError::Transient(_))
+        ));
     }
 }

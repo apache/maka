@@ -4309,13 +4309,14 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         {
             use maka_config::channels::{
                 Admission, BumpGeneration, CredentialAction, CredentialReadResult,
-                FeedbackStage, Incoming, OutboxAckOutcome, OutboxAckResult, OutboxPullResult,
-                Pair, PairingDecision, Remove, Save, Updated,
+                FeedbackStage, FenceResult, InboxFinalStatus, Incoming, OutboxAckOutcome,
+                OutboxAckResult, OutboxPullResult, Pair, PairingDecision, Remove, Save, Updated,
             };
             use maka_plugin_core::composition::InstanceId;
             let compat_settings = open_compat_settings(&dirs.root).await;
             let dep = Uuid::from_u128(0x83d98f4ceb2f4df8a92f97a687e481c4);
             let ch_id = Uuid::from_u128(0x33c1848b7641404fa448405695207ad4);
+            let provider = "compat.channel.loopback".to_string();
             assert_eq!(
                 compat_settings
                     .save_channel(
@@ -4324,6 +4325,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                             id: ch_id,
                             expected_revision: 0,
                             installation_id: InstanceId(vec![dep]),
+                            provider_package: provider.clone(),
                             channel_kind: "compat_loopback".into(),
                             enabled: true,
                             config: json!({"mode": "compat"}),
@@ -4355,9 +4357,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             );
             let seq = match compat_settings
                 .channel_admit(
+                    dep,
+                    provider.clone(),
                     ch_id,
                     1,
-                    2,
                     Incoming {
                         conversation_id: "compat-conv".into(),
                         sender_id: "compat-sender".into(),
@@ -4374,7 +4377,13 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             };
             assert!(
                 compat_settings
-                    .channel_outbox_enqueue(ch_id, 1, seq, 1, "reply".into())
+                    .channel_outbox_enqueue(dep, ch_id, 1, seq, 1, "reply".into())
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                compat_settings
+                    .channel_inbox_advance(dep, ch_id, 1, seq, 1, Some(InboxFinalStatus::Completed))
                     .await
                     .unwrap()
             );
@@ -4386,19 +4395,41 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 Updated::Applied { revision: 3, generation: 2 }
             );
             assert_eq!(
-                compat_settings.channel_credential_read(ch_id, 1, 3).await.unwrap(),
+                compat_settings.channel_credential_read(dep, provider.clone(), ch_id, 1).await.unwrap(),
                 CredentialReadResult::StaleGeneration
             );
-            let outbox_id = match compat_settings.channel_outbox_pull(ch_id, 2, 10).await.unwrap() {
-                OutboxPullResult::Ready { items, .. } => {
+            let outbox_id = match compat_settings
+                .channel_outbox_pull(dep, provider.clone(), ch_id, 2, 10)
+                .await
+                .unwrap()
+            {
+                OutboxPullResult::Ready { items, feedback } => {
                     assert_eq!(items.len(), 1);
+                    assert_eq!(feedback.len(), 1);
+                    assert_eq!(feedback[0].stage, FeedbackStage::Completed);
                     items[0].id
                 }
                 other => panic!("expected outbox item after generation bump, got {other:?}"),
             };
+            assert_eq!(
+                compat_settings
+                    .channel_feedback_ack(dep, provider.clone(), ch_id, 2, seq)
+                    .await
+                    .unwrap(),
+                FenceResult::Applied
+            );
             assert!(matches!(
                 compat_settings
-                    .channel_outbox_ack(ch_id, 2, outbox_id, OutboxAckOutcome::Delivered, None, None)
+                    .channel_outbox_ack(
+                        dep,
+                        provider,
+                        ch_id,
+                        2,
+                        outbox_id,
+                        OutboxAckOutcome::Delivered,
+                        None,
+                        None
+                    )
                     .await
                     .unwrap(),
                 OutboxAckResult::Updated { status, .. } if status == "delivered"

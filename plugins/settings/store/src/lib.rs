@@ -111,6 +111,10 @@ impl ConfigurationStore {
         self.change_revision.load(Ordering::Acquire)
     }
 
+    pub fn subscribe_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.owner.upgrade().map(|owner| owner.control_changes())
+    }
+
     pub(crate) async fn transaction<T: Send + 'static>(
         &self,
         mode: TransactionMode,

@@ -835,6 +835,12 @@ pub fn channel_runtime_contract() -> Contract {
                         MethodMode::Mutation,
                     ),
                 ),
+                (
+                    "channelFeedbackAck".into(),
+                    method::<crate::channels::FeedbackAck, maka_config::channels::FenceResult>(
+                        MethodMode::Mutation,
+                    ),
+                ),
             ]),
         },
     }

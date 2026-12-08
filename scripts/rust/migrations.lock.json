@@ -384,7 +384,7 @@
       },
       "plugins/settings/store/migrations/0010_channels.sql": {
         "version": 10,
-        "sha384": "a789d0546a7ecfd3e0c7234b192ee3abd0452464063f0a2f1341e6f2760ccff84de53d790dd1e8f57bcd47fedbadc5bb"
+        "sha384": "6269266b68e292c86505acaf3e5fb13a1757c7c27f5020bbfd26ca86dd0bf1315272bd0e363ea282bc2f0eb05e27e01c"
       }
     },
     "deployment": {

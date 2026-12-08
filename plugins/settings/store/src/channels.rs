@@ -29,12 +29,18 @@ use uuid::Uuid;
 const VAULT_PACKAGE: &str = "maka.host.channels";
 const VAULT_KEY: &str = "credentials";
 const CONFIG_LIMIT_BYTES: usize = 16 * 1024;
-const PAYLOAD_LIMIT_BYTES: usize = 64 * 1024;
+pub const PAYLOAD_LIMIT_BYTES: usize = 64 * 1024;
+const MAX_OUTBOX_CHUNKS: usize = 16;
+const TRUNCATED_SUFFIX: &str = "\n...[truncated]";
 const SECRET_LIMIT_BYTES: usize = 256 * 1024;
 const DETAIL_LIMIT_BYTES: usize = 1024;
 const MAX_PAIRINGS_PER_ACCOUNT: i64 = 1000;
 const MAX_PENDING_INBOX: i64 = 1024;
+pub const MAX_RETAINED_TERMINAL_INBOX: i64 = 512;
+pub const MAX_RETAINED_TERMINAL_OUTBOX: i64 = 512;
 pub const MAX_OUTBOX_ATTEMPTS: u32 = 8;
+const RETRY_BASE_DELAY_MS: i64 = 2_000;
+const RETRY_MAX_DELAY_MS: i64 = 60_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -44,6 +50,7 @@ pub struct Channel {
     pub revision: u64,
     pub generation: u64,
     pub installation_id: InstanceId,
+    pub provider_package: String,
     pub channel_kind: String,
     pub enabled: bool,
     pub config: Value,
@@ -102,6 +109,7 @@ pub struct Save {
     pub id: Uuid,
     pub expected_revision: u64,
     pub installation_id: InstanceId,
+    pub provider_package: String,
     pub channel_kind: String,
     pub enabled: bool,
     pub config: Value,
@@ -149,7 +157,11 @@ pub struct BumpGeneration {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 #[schemars(rename = "SettingsChannelUpdated")]
 pub enum Updated {
     Applied { revision: u64, generation: u64 },
@@ -165,6 +177,7 @@ pub struct WorkerAccount {
     pub revision: u64,
     pub generation: u64,
     pub installation_id: InstanceId,
+    pub provider_package: String,
     pub channel_kind: String,
     pub config: Value,
     pub credential_configured: bool,
@@ -239,7 +252,11 @@ pub struct Incoming {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
+#[serde(
+    tag = "outcome",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 #[schemars(rename = "ChannelAdmission")]
 pub enum Admission {
     Accepted {
@@ -279,6 +296,7 @@ pub struct OutboxItem {
     pub generation: u64,
     pub inbox_sequence: i64,
     pub bot_outbox_sequence: u64,
+    pub chunk_index: u32,
     pub conversation_id: String,
     pub sender_id: String,
     pub reply_target: Value,
@@ -311,7 +329,11 @@ pub enum OutboxAckOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 #[schemars(rename = "ChannelRuntimeFenceResult")]
 pub enum FenceResult {
     Applied,
@@ -320,7 +342,11 @@ pub enum FenceResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 #[schemars(rename = "ChannelCredentialReadResult")]
 pub enum CredentialReadResult {
     Found {
@@ -333,7 +359,11 @@ pub enum CredentialReadResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 #[schemars(rename = "ChannelOutboxPullResult")]
 pub enum OutboxPullResult {
     Ready {
@@ -345,10 +375,19 @@ pub enum OutboxPullResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 #[schemars(rename = "ChannelOutboxAckResult")]
 pub enum OutboxAckResult {
-    Updated { status: String, attempts: u32 },
+    Updated {
+        status: String,
+        attempts: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_attempt_at: Option<u64>,
+    },
     NotFound,
     StaleGeneration,
     Revoked,
@@ -382,9 +421,71 @@ fn valid_kind(v: &str) -> bool {
         })
 }
 
+fn valid_package_id(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 128
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 fn valid_detail(v: &Option<String>) -> bool {
     v.as_deref()
         .is_none_or(|t| t.len() <= DETAIL_LIMIT_BYTES && !t.chars().any(char::is_control))
+}
+
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if max >= s.len() {
+        return s.len();
+    }
+    let mut i = max;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+pub fn split_utf8_chunks(text: &str, max_bytes: usize, max_chunks: usize) -> Vec<String> {
+    if text.is_empty() || max_bytes == 0 || max_chunks == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() && chunks.len() < max_chunks {
+        if rest.len() <= max_bytes {
+            chunks.push(rest.to_owned());
+            break;
+        }
+        if chunks.len() + 1 == max_chunks {
+            let budget = max_bytes.saturating_sub(TRUNCATED_SUFFIX.len());
+            let cut = floor_char_boundary(rest, budget);
+            let mut out = String::with_capacity(cut + TRUNCATED_SUFFIX.len());
+            out.push_str(&rest[..cut]);
+            out.push_str(TRUNCATED_SUFFIX);
+            chunks.push(out);
+            break;
+        }
+        let mut cut = floor_char_boundary(rest, max_bytes);
+        if cut == 0 {
+            cut = rest.chars().next().map_or(0, char::len_utf8);
+        }
+        chunks.push(rest[..cut].to_owned());
+        rest = &rest[cut..];
+    }
+    chunks
+}
+
+fn retry_backoff_ms(outbox_id: i64, attempt: u32, now: i64) -> i64 {
+    let shift = attempt.saturating_sub(1).min(10);
+    let base = RETRY_BASE_DELAY_MS
+        .saturating_mul(1_i64 << shift)
+        .min(RETRY_MAX_DELAY_MS);
+    let jitter_span = (base / 4).max(1);
+    let mix = (outbox_id as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(u64::from(attempt).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        .wrapping_add(now as u64);
+    let jitter = (mix % (jitter_span as u64)) as i64;
+    base.saturating_add(jitter)
 }
 
 fn current_meta(tx: &Connection, dep: Uuid, id: Uuid) -> Result<Option<(u64, u64)>> {
@@ -394,45 +495,49 @@ fn current_meta(tx: &Connection, dep: Uuid, id: Uuid) -> Result<Option<(u64, u64
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
     )
     .optional()?
-    .map(|(rev, generation)| Ok((crate::database::unsigned(rev)?, crate::database::unsigned(generation)?)))
+    .map(|(rev, generation)| {
+        Ok((
+            crate::database::unsigned(rev)?,
+            crate::database::unsigned(generation)?,
+        ))
+    })
     .transpose()
 }
 
 fn check_fence(
     tx: &Connection,
+    deployment: Uuid,
+    provider_package: Option<&str>,
     id: Uuid,
     generation: u64,
-    rev: Option<u64>,
 ) -> Result<AccountFence> {
-    let row: Option<(i64, i64, bool, bool)> = tx
+    let row: Option<(i64, bool, bool, String)> = tx
         .query_row(
-            "SELECT generation, revision, enabled, deleted FROM channel_accounts WHERE id = ?",
-            [id.to_string()],
+            "SELECT generation, enabled, deleted, provider_package
+             FROM channel_accounts WHERE id = ? AND deployment = ?",
+            params![id.to_string(), deployment.to_string()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((db_gen, db_rev, enabled, deleted)) = row else {
+    let Some((db_gen, enabled, deleted, db_provider)) = row else {
         return Ok(AccountFence::Revoked);
     };
     if deleted || !enabled {
         return Ok(AccountFence::Revoked);
     }
-    let (db_gen, db_rev) = (
-        crate::database::unsigned(db_gen)?,
-        crate::database::unsigned(db_rev)?,
-    );
+    if provider_package.is_some_and(|expected| expected != db_provider) {
+        return Ok(AccountFence::Revoked);
+    }
+    let db_gen = crate::database::unsigned(db_gen)?;
     if db_gen != generation {
         return Ok(AccountFence::StaleGeneration);
-    }
-    if rev.is_some_and(|expected| expected != db_rev) {
-        return Ok(AccountFence::Revoked);
     }
     Ok(AccountFence::Active { generation: db_gen })
 }
 
-fn is_active(tx: &Connection, id: Uuid, generation: u64) -> Result<bool> {
+fn is_active(tx: &Connection, deployment: Uuid, id: Uuid, generation: u64) -> Result<bool> {
     Ok(matches!(
-        check_fence(tx, id, generation, None)?,
+        check_fence(tx, deployment, None, id, generation)?,
         AccountFence::Active { .. }
     ))
 }
@@ -479,28 +584,83 @@ fn map_worker(tx: &Connection, r: &Row<'_>) -> Result<WorkerAccount> {
         revision: crate::database::unsigned(r.get::<_, i64>(1)?)?,
         generation: crate::database::unsigned(r.get::<_, i64>(2)?)?,
         installation_id: serde_json::from_str(&r.get::<_, String>(3)?)?,
-        channel_kind: r.get(4)?,
-        config: serde_json::from_str(&r.get::<_, String>(5)?)?,
+        provider_package: r.get(4)?,
+        channel_kind: r.get(5)?,
+        config: serde_json::from_str(&r.get::<_, String>(6)?)?,
         credential_configured: has_secret(tx, id)?,
-        status: r.get(6)?,
-        status_detail: r.get(7)?,
-        updated_at: crate::database::unsigned(r.get::<_, i64>(8)?)?,
+        status: r.get(7)?,
+        status_detail: r.get(8)?,
+        updated_at: crate::database::unsigned(r.get::<_, i64>(9)?)?,
     })
+}
+
+fn prune_terminal_outbox(tx: &Connection, id: Uuid) -> Result<()> {
+    let id_str = id.to_string();
+    let cutoff: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM channel_outbox
+             WHERE account_id = ? AND status IN ('delivered', 'failed_terminal')
+             ORDER BY id DESC LIMIT 1 OFFSET ?",
+            params![&id_str, MAX_RETAINED_TERMINAL_OUTBOX],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(cutoff) = cutoff {
+        tx.execute(
+            "DELETE FROM channel_outbox
+             WHERE account_id = ? AND status IN ('delivered', 'failed_terminal') AND id <= ?",
+            params![&id_str, cutoff],
+        )?;
+    }
+    Ok(())
+}
+
+fn prune_terminal_inbox(tx: &Connection, id: Uuid) -> Result<()> {
+    let id_str = id.to_string();
+    let cutoff: Option<i64> = tx
+        .query_row(
+            "SELECT sequence FROM channel_inbox
+             WHERE account_id = ? AND status IN ('completed', 'failed', 'rejected')
+             ORDER BY sequence DESC LIMIT 1 OFFSET ?",
+            params![&id_str, MAX_RETAINED_TERMINAL_INBOX],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(cutoff) = cutoff {
+        tx.execute(
+            "DELETE FROM channel_inbox
+             WHERE account_id = ?
+               AND status IN ('completed', 'failed', 'rejected')
+               AND sequence <= ?
+               AND NOT EXISTS (
+                   SELECT 1 FROM channel_outbox o WHERE o.inbox_sequence = channel_inbox.sequence
+               )",
+            params![&id_str, cutoff],
+        )?;
+    }
+    Ok(())
+}
+
+fn prune_terminal_history(tx: &Connection, id: Uuid) -> Result<()> {
+    prune_terminal_outbox(tx, id)?;
+    prune_terminal_inbox(tx, id)
 }
 
 fn close_pending(tx: &Connection, id: Uuid, now: i64) -> Result<()> {
     let id_str = id.to_string();
     tx.execute(
-        "UPDATE channel_inbox SET text = '', reply_target = '{}', status = 'rejected', feedback_stage = 'failed', updated_at = ?
+        "UPDATE channel_inbox SET text = '', reply_target = '{}', status = 'rejected',
+         feedback_stage = 'failed', feedback_acked = 1, updated_at = ?
          WHERE account_id = ? AND status IN ('queued', 'dispatched')",
-        params![now, id_str],
+        params![now, &id_str],
     )?;
     tx.execute(
-        "UPDATE channel_outbox SET text = '', status = 'failed_terminal', last_error = COALESCE(last_error, 'account_reset'), updated_at = ?
+        "UPDATE channel_outbox SET text = '', status = 'failed_terminal',
+         last_error = COALESCE(last_error, 'account_reset'), next_attempt_at = ?, updated_at = ?
          WHERE account_id = ? AND status = 'pending'",
-        params![now, id_str],
+        params![now, now, &id_str],
     )?;
-    Ok(())
+    prune_terminal_history(tx, id)
 }
 
 fn insert_rejected_inbox(
@@ -512,14 +672,19 @@ fn insert_rejected_inbox(
 ) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO channel_inbox(account_id, generation, conversation_id, sender_id, external_message_id,
-         text, reply_target, operation_id, status, feedback_stage, updated_at)
-         VALUES(?, ?, ?, ?, ?, '', '{}', ?, 'rejected', 'failed', ?)",
+         text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at)
+         VALUES(?, ?, ?, ?, ?, '', '{}', ?, 'rejected', 'failed', 1, ?)",
         params![
-            id.to_string(), generation as i64, &input.conversation_id, &input.sender_id,
-            &input.external_message_id, Uuid::new_v4().to_string(), now,
+            id.to_string(),
+            generation as i64,
+            &input.conversation_id,
+            &input.sender_id,
+            &input.external_message_id,
+            Uuid::new_v4().to_string(),
+            now,
         ],
     )?;
-    Ok(())
+    prune_terminal_inbox(tx, id)
 }
 
 impl ConfigurationStore {
@@ -533,14 +698,18 @@ impl ConfigurationStore {
         }
         self.transaction(TransactionMode::Deferred, move |tx| {
             let mut stmt = tx.prepare_cached(
-                "SELECT id, revision, generation, installation, channel_kind, config, status, status_detail, updated_at, enabled
+                "SELECT id, revision, generation, installation, provider_package, channel_kind, config, status, status_detail, updated_at, enabled
                  FROM channel_accounts WHERE deployment = ? AND deleted = 0 AND (? IS NULL OR channel_kind = ?) ORDER BY id",
             )?;
-            let mut rows = stmt.query(params![deployment.to_string(), channel_kind.as_deref(), channel_kind.as_deref()])?;
+            let mut rows = stmt.query(params![
+                deployment.to_string(),
+                channel_kind.as_deref(),
+                channel_kind.as_deref()
+            ])?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
                 let w = map_worker(tx, row)?;
-                let enabled: bool = row.get(9)?;
+                let enabled: bool = row.get(10)?;
                 let mut ps = tx.prepare_cached(
                     "SELECT conversation_id, sender_id, decision, generation, reply_delivered, updated_at
                      FROM channel_pairings WHERE account_id = ? ORDER BY conversation_id, sender_id",
@@ -558,10 +727,19 @@ impl ConfigurationStore {
                     });
                 }
                 out.push(Channel {
-                    id: w.id, revision: w.revision, generation: w.generation, installation_id: w.installation_id,
-                    channel_kind: w.channel_kind, enabled, config: w.config,
-                    credential_configured: w.credential_configured, status: w.status,
-                    status_detail: w.status_detail, updated_at: w.updated_at, pairings,
+                    id: w.id,
+                    revision: w.revision,
+                    generation: w.generation,
+                    installation_id: w.installation_id,
+                    provider_package: w.provider_package,
+                    channel_kind: w.channel_kind,
+                    enabled,
+                    config: w.config,
+                    credential_configured: w.credential_configured,
+                    status: w.status,
+                    status_detail: w.status_detail,
+                    updated_at: w.updated_at,
+                    pairings,
                 });
             }
             Ok(out)
@@ -577,6 +755,7 @@ impl ConfigurationStore {
     ) -> Result<Updated> {
         if input.id.is_nil()
             || input.installation_id.validate().is_err()
+            || !valid_package_id(&input.provider_package)
             || !valid_kind(&input.channel_kind)
             || !input.config.is_object()
             || serde_json::to_vec(&input.config)?.len() > CONFIG_LIMIT_BYTES
@@ -598,46 +777,97 @@ impl ConfigurationStore {
                 return Ok(Updated::Conflict);
             }
             if current.is_none()
-                && tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_accounts WHERE id = ?)", [input.id.to_string()], |r| r.get::<_, bool>(0))?
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM channel_accounts WHERE id = ?)",
+                    [input.id.to_string()],
+                    |r| r.get::<_, bool>(0),
+                )?
             {
                 return Ok(Updated::Conflict);
             }
             let next_rev = crate::catalog::next_revision(input.expected_revision)?;
             let installation = serde_json::to_string(&input.installation_id)?;
             let config = serde_json::to_string(&input.config)?;
-            let prev: Option<(String, String, String, i64)> = tx
+            let prev: Option<(String, String, String, String, i64, bool)> = tx
                 .query_row(
-                    "SELECT installation, channel_kind, config, generation FROM channel_accounts WHERE id = ?",
-                    [input.id.to_string()],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    "SELECT installation, provider_package, channel_kind, config, generation, enabled
+                     FROM channel_accounts WHERE id = ? AND deployment = ?",
+                    params![input.id.to_string(), deployment.to_string()],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            let id_changed = prev.as_ref().is_some_and(|(i, k, _, _)| i != &installation || k != &input.channel_kind);
-            let cfg_changed = prev.as_ref().is_some_and(|(_, _, c, _)| c != &config);
-            let bump = prev.is_none() || id_changed || cfg_changed || input.reset_generation;
+            if prev
+                .as_ref()
+                .is_some_and(|(_, provider, _, _, _, _)| provider != &input.provider_package)
+            {
+                return Ok(Updated::Rejected);
+            }
+            let id_changed = prev
+                .as_ref()
+                .is_some_and(|(i, _, k, _, _, _)| i != &installation || k != &input.channel_kind);
+            let cfg_changed = prev.as_ref().is_some_and(|(_, _, _, c, _, _)| c != &config);
+            let cred_changed = matches!(
+                input.credential,
+                CredentialAction::Replace | CredentialAction::Delete
+            );
+            let enabled_changed = prev
+                .as_ref()
+                .is_some_and(|(_, _, _, _, _, was_enabled)| *was_enabled != input.enabled);
+            let bump = prev.is_none()
+                || id_changed
+                || cfg_changed
+                || cred_changed
+                || enabled_changed
+                || input.reset_generation;
             let next_gen = match prev {
                 None => 1,
-                Some((_, _, _, old)) => {
+                Some((_, _, _, _, old, _)) => {
                     let old = crate::database::unsigned(old)?;
-                    if bump { crate::catalog::next_revision(old)? } else { old }
+                    if bump {
+                        crate::catalog::next_revision(old)?
+                    } else {
+                        old
+                    }
                 }
             };
             let reset_status = bump || !input.enabled;
             tx.execute(
-                "INSERT INTO channel_accounts(id, deployment, installation, revision, generation, channel_kind, enabled, config, deleted, status, status_detail, updated_at)
-                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, 'stopped', NULL, ?)
+                "INSERT INTO channel_accounts(id, deployment, installation, provider_package, revision, generation, channel_kind, enabled, config, deleted, status, status_detail, updated_at)
+                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'stopped', NULL, ?)
                  ON CONFLICT(id) DO UPDATE SET
                     installation = excluded.installation, revision = excluded.revision, generation = excluded.generation,
                     channel_kind = excluded.channel_kind, enabled = excluded.enabled, config = excluded.config,
                     status = CASE WHEN ? THEN 'stopped' ELSE status END,
                     status_detail = CASE WHEN ? THEN NULL ELSE status_detail END, updated_at = excluded.updated_at",
                 params![
-                    input.id.to_string(), deployment.to_string(), installation, next_rev as i64, next_gen as i64,
-                    input.channel_kind, input.enabled, config, now, reset_status, reset_status,
+                    input.id.to_string(),
+                    deployment.to_string(),
+                    installation,
+                    input.provider_package,
+                    next_rev as i64,
+                    next_gen as i64,
+                    input.channel_kind,
+                    input.enabled,
+                    config,
+                    now,
+                    reset_status,
+                    reset_status,
                 ],
             )?;
             if id_changed || input.reset_pairings {
-                tx.execute("DELETE FROM channel_pairings WHERE account_id = ?", [input.id.to_string()])?;
+                tx.execute(
+                    "DELETE FROM channel_pairings WHERE account_id = ?",
+                    [input.id.to_string()],
+                )?;
             }
             if id_changed || cfg_changed {
                 close_pending(tx, input.id, now)?;
@@ -647,7 +877,10 @@ impl ConfigurationStore {
                 CredentialAction::Replace => write_secret(tx, input.id, credential.as_deref())?,
                 CredentialAction::Delete => write_secret(tx, input.id, None)?,
             }
-            Ok(Updated::Applied { revision: next_rev, generation: next_gen })
+            Ok(Updated::Applied {
+                revision: next_rev,
+                generation: next_gen,
+            })
         })
         .await
     }
@@ -659,15 +892,29 @@ impl ConfigurationStore {
     ) -> Result<Updated> {
         let now = now_millis();
         self.transaction(TransactionMode::Immediate, move |tx| {
-            let Some((rev, generation)) = current_meta(tx, deployment, input.id)?.filter(|(r, _)| *r == input.expected_revision) else {
+            let Some((rev, generation)) =
+                current_meta(tx, deployment, input.id)?.filter(|(r, _)| *r == input.expected_revision)
+            else {
                 return Ok(Updated::Conflict);
             };
-            let (next_rev, next_gen) = (crate::catalog::next_revision(rev)?, crate::catalog::next_revision(generation)?);
+            let (next_rev, next_gen) = (
+                crate::catalog::next_revision(rev)?,
+                crate::catalog::next_revision(generation)?,
+            );
             tx.execute(
-                "UPDATE channel_accounts SET revision = ?, generation = ?, status = 'reconnecting', status_detail = NULL, updated_at = ? WHERE id = ?",
-                params![next_rev as i64, next_gen as i64, now, input.id.to_string()],
+                "UPDATE channel_accounts SET revision = ?, generation = ?, status = 'reconnecting', status_detail = NULL, updated_at = ? WHERE id = ? AND deployment = ?",
+                params![
+                    next_rev as i64,
+                    next_gen as i64,
+                    now,
+                    input.id.to_string(),
+                    deployment.to_string()
+                ],
             )?;
-            Ok(Updated::Applied { revision: next_rev, generation: next_gen })
+            Ok(Updated::Applied {
+                revision: next_rev,
+                generation: next_gen,
+            })
         })
         .await
     }
@@ -675,18 +922,37 @@ impl ConfigurationStore {
     pub async fn remove_channel(&self, deployment: Uuid, input: Remove) -> Result<Updated> {
         let now = now_millis();
         self.transaction(TransactionMode::Immediate, move |tx| {
-            let Some((rev, generation)) = current_meta(tx, deployment, input.id)?.filter(|(r, _)| *r == input.expected_revision) else {
+            let Some((rev, generation)) =
+                current_meta(tx, deployment, input.id)?.filter(|(r, _)| *r == input.expected_revision)
+            else {
                 return Ok(Updated::Conflict);
             };
-            let (next_rev, next_gen) = (crate::catalog::next_revision(rev)?, crate::catalog::next_revision(generation)?);
+            let (next_rev, next_gen) = (
+                crate::catalog::next_revision(rev)?,
+                crate::catalog::next_revision(generation)?,
+            );
+            let id_str = input.id.to_string();
             tx.execute(
-                "UPDATE channel_accounts SET deleted = 1, enabled = 0, revision = ?, generation = ?, status = 'stopped', status_detail = NULL, updated_at = ? WHERE id = ?",
-                params![next_rev as i64, next_gen as i64, now, input.id.to_string()],
+                "UPDATE channel_accounts SET deleted = 1, enabled = 0, revision = ?, generation = ?, status = 'stopped', status_detail = NULL, updated_at = ? WHERE id = ? AND deployment = ?",
+                params![next_rev as i64, next_gen as i64, now, &id_str, deployment.to_string()],
             )?;
             write_secret(tx, input.id, None)?;
-            tx.execute("DELETE FROM channel_pairings WHERE account_id = ?", [input.id.to_string()])?;
-            close_pending(tx, input.id, now)?;
-            Ok(Updated::Applied { revision: next_rev, generation: next_gen })
+            tx.execute(
+                "DELETE FROM channel_pairings WHERE account_id = ?",
+                [&id_str],
+            )?;
+            tx.execute(
+                "DELETE FROM channel_outbox WHERE account_id = ?",
+                [&id_str],
+            )?;
+            tx.execute(
+                "DELETE FROM channel_inbox WHERE account_id = ?",
+                [&id_str],
+            )?;
+            Ok(Updated::Applied {
+                revision: next_rev,
+                generation: next_gen,
+            })
         })
         .await
     }
@@ -700,17 +966,24 @@ impl ConfigurationStore {
         }
         let now = now_millis();
         self.transaction(TransactionMode::Immediate, move |tx| {
-            let Some((rev, generation)) = current_meta(tx, deployment, input.id)?.filter(|(r, _)| *r == input.expected_revision) else {
+            let Some((rev, generation)) =
+                current_meta(tx, deployment, input.id)?.filter(|(r, _)| *r == input.expected_revision)
+            else {
                 return Ok(Updated::Conflict);
             };
             let next_rev = crate::catalog::next_revision(rev)?;
+            let id_str = input.id.to_string();
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM channel_pairings WHERE account_id = ? AND conversation_id = ? AND sender_id = ?)",
-                params![input.id.to_string(), &input.conversation_id, &input.sender_id],
+                params![&id_str, &input.conversation_id, &input.sender_id],
                 |r| r.get(0),
             )?;
             if !exists {
-                let count: i64 = tx.query_row("SELECT COUNT(*) FROM channel_pairings WHERE account_id = ?", [input.id.to_string()], |r| r.get(0))?;
+                let count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM channel_pairings WHERE account_id = ?",
+                    [&id_str],
+                    |r| r.get(0),
+                )?;
                 if count >= MAX_PAIRINGS_PER_ACCOUNT {
                     return Ok(Updated::Rejected);
                 }
@@ -722,10 +995,40 @@ impl ConfigurationStore {
                     decision = excluded.decision, generation = excluded.generation,
                     reply_delivered = CASE WHEN excluded.decision = 'approved' THEN channel_pairings.reply_delivered ELSE 0 END,
                     updated_at = excluded.updated_at",
-                params![input.id.to_string(), &input.conversation_id, &input.sender_id, input.decision.as_str(), generation as i64, now],
+                params![
+                    &id_str,
+                    &input.conversation_id,
+                    &input.sender_id,
+                    input.decision.as_str(),
+                    generation as i64,
+                    now
+                ],
             )?;
-            tx.execute("UPDATE channel_accounts SET revision = ?, updated_at = ? WHERE id = ?", params![next_rev as i64, now, input.id.to_string()])?;
-            Ok(Updated::Applied { revision: next_rev, generation })
+            if input.decision == PairingDecision::Denied {
+                tx.execute(
+                    "UPDATE channel_inbox SET text = '', reply_target = '{}', status = 'rejected',
+                     feedback_stage = 'failed', feedback_acked = 1, updated_at = ?
+                     WHERE account_id = ? AND conversation_id = ? AND sender_id = ?
+                       AND status IN ('queued', 'dispatched')",
+                    params![now, &id_str, &input.conversation_id, &input.sender_id],
+                )?;
+                tx.execute(
+                    "UPDATE channel_outbox SET text = '', status = 'failed_terminal',
+                     last_error = COALESCE(last_error, 'sender_denied'), next_attempt_at = ?, updated_at = ?
+                     WHERE account_id = ? AND conversation_id = ? AND sender_id = ?
+                       AND status = 'pending'",
+                    params![now, now, &id_str, &input.conversation_id, &input.sender_id],
+                )?;
+                prune_terminal_history(tx, input.id)?;
+            }
+            tx.execute(
+                "UPDATE channel_accounts SET revision = ?, updated_at = ? WHERE id = ? AND deployment = ?",
+                params![next_rev as i64, now, &id_str, deployment.to_string()],
+            )?;
+            Ok(Updated::Applied {
+                revision: next_rev,
+                generation,
+            })
         })
         .await
     }
@@ -733,10 +1036,15 @@ impl ConfigurationStore {
     pub async fn channel_worker_accounts(
         &self,
         deployment: Uuid,
+        provider_package: Option<String>,
         channel_kind: Option<String>,
         installation_id: Option<InstanceId>,
     ) -> Result<Vec<WorkerAccount>> {
-        if channel_kind.as_deref().is_some_and(|k| !valid_kind(k)) {
+        if provider_package
+            .as_deref()
+            .is_some_and(|p| !valid_package_id(p))
+            || channel_kind.as_deref().is_some_and(|k| !valid_kind(k))
+        {
             return Err(invalid());
         }
         let inst = installation_id
@@ -745,12 +1053,20 @@ impl ConfigurationStore {
             .transpose()?;
         self.transaction(TransactionMode::Deferred, move |tx| {
             let mut stmt = tx.prepare_cached(
-                "SELECT id, revision, generation, installation, channel_kind, config, status, status_detail, updated_at
+                "SELECT id, revision, generation, installation, provider_package, channel_kind, config, status, status_detail, updated_at
                  FROM channel_accounts WHERE deployment = ? AND deleted = 0 AND enabled = 1
-                   AND (? IS NULL OR channel_kind = ?) AND (? IS NULL OR installation = ?) ORDER BY id",
+                   AND (? IS NULL OR provider_package = ?)
+                   AND (? IS NULL OR channel_kind = ?)
+                   AND (? IS NULL OR installation = ?) ORDER BY id",
             )?;
             let mut rows = stmt.query(params![
-                deployment.to_string(), channel_kind.as_deref(), channel_kind.as_deref(), inst.as_deref(), inst.as_deref(),
+                deployment.to_string(),
+                provider_package.as_deref(),
+                provider_package.as_deref(),
+                channel_kind.as_deref(),
+                channel_kind.as_deref(),
+                inst.as_deref(),
+                inst.as_deref(),
             ])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
@@ -763,12 +1079,16 @@ impl ConfigurationStore {
 
     pub async fn channel_credential_read(
         &self,
+        deployment: Uuid,
+        provider_package: String,
         id: Uuid,
         generation: u64,
-        expected_revision: u64,
     ) -> Result<CredentialReadResult> {
+        if !valid_package_id(&provider_package) {
+            return Err(invalid());
+        }
         self.transaction(TransactionMode::Deferred, move |tx| {
-            match check_fence(tx, id, generation, Some(expected_revision))? {
+            match check_fence(tx, deployment, Some(&provider_package), id, generation)? {
                 AccountFence::Active { generation } => Ok(CredentialReadResult::Found {
                     secret: read_secret(tx, id)?,
                     generation,
@@ -782,19 +1102,21 @@ impl ConfigurationStore {
 
     pub async fn channel_credential_write(
         &self,
+        deployment: Uuid,
+        provider_package: String,
         id: Uuid,
         generation: u64,
-        expected_revision: u64,
         secret: Option<String>,
     ) -> Result<FenceResult> {
-        if secret
-            .as_ref()
-            .is_some_and(|v| v.is_empty() || v.len() > SECRET_LIMIT_BYTES)
+        if !valid_package_id(&provider_package)
+            || secret
+                .as_ref()
+                .is_some_and(|v| v.is_empty() || v.len() > SECRET_LIMIT_BYTES)
         {
             return Err(invalid());
         }
         self.transaction(TransactionMode::Immediate, move |tx| {
-            match check_fence(tx, id, generation, Some(expected_revision))? {
+            match check_fence(tx, deployment, Some(&provider_package), id, generation)? {
                 AccountFence::Active { .. } => {
                     write_secret(tx, id, secret.as_deref())?;
                     Ok(FenceResult::Applied)
@@ -808,37 +1130,50 @@ impl ConfigurationStore {
 
     pub async fn channel_status_report(
         &self,
+        deployment: Uuid,
+        provider_package: String,
         id: Uuid,
         generation: u64,
         status: String,
         detail: Option<String>,
     ) -> Result<FenceResult> {
-        if !identifier(&status) || !valid_detail(&detail) {
+        if !valid_package_id(&provider_package) || !identifier(&status) || !valid_detail(&detail) {
             return Err(invalid());
         }
         let now = now_millis();
-        self.transaction(TransactionMode::Immediate, move |tx| match check_fence(tx, id, generation, None)? {
-            AccountFence::Active { .. } => {
-                tx.execute(
-                    "UPDATE channel_accounts SET status = ?, status_detail = ?, updated_at = ? WHERE id = ? AND generation = ?",
-                    params![status, detail, now, id.to_string(), generation as i64],
-                )?;
-                Ok(FenceResult::Applied)
+        self.transaction(TransactionMode::Immediate, move |tx| {
+            match check_fence(tx, deployment, Some(&provider_package), id, generation)? {
+                AccountFence::Active { .. } => {
+                    tx.execute(
+                        "UPDATE channel_accounts SET status = ?, status_detail = ?, updated_at = ? WHERE id = ? AND deployment = ? AND generation = ?",
+                        params![
+                            status,
+                            detail,
+                            now,
+                            id.to_string(),
+                            deployment.to_string(),
+                            generation as i64
+                        ],
+                    )?;
+                    Ok(FenceResult::Applied)
+                }
+                AccountFence::StaleGeneration => Ok(FenceResult::StaleGeneration),
+                AccountFence::Revoked => Ok(FenceResult::Revoked),
             }
-            AccountFence::StaleGeneration => Ok(FenceResult::StaleGeneration),
-            AccountFence::Revoked => Ok(FenceResult::Revoked),
         })
         .await
     }
 
     pub async fn channel_admit(
         &self,
+        deployment: Uuid,
+        provider_package: String,
         id: Uuid,
         generation: u64,
-        expected_revision: u64,
         input: Incoming,
     ) -> Result<Admission> {
-        if !identifier(&input.conversation_id)
+        if !valid_package_id(&provider_package)
+            || !identifier(&input.conversation_id)
             || !identifier(&input.sender_id)
             || !identifier(&input.external_message_id)
             || input.text.len() > PAYLOAD_LIMIT_BYTES
@@ -849,7 +1184,7 @@ impl ConfigurationStore {
         }
         let now = now_millis();
         self.transaction(TransactionMode::Immediate, move |tx| {
-            match check_fence(tx, id, generation, Some(expected_revision))? {
+            match check_fence(tx, deployment, Some(&provider_package), id, generation)? {
                 AccountFence::StaleGeneration => return Ok(Admission::StaleGeneration),
                 AccountFence::Revoked => return Ok(Admission::Revoked),
                 AccountFence::Active { .. } => {}
@@ -879,7 +1214,15 @@ impl ConfigurationStore {
                     tx.execute(
                         "INSERT OR IGNORE INTO channel_pairings(account_id, conversation_id, sender_id, decision, generation, reply_delivered, updated_at)
                          SELECT ?, ?, ?, 'pending', ?, 0, ? WHERE (SELECT COUNT(*) FROM channel_pairings WHERE account_id = ?) < ?",
-                        params![id.to_string(), &input.conversation_id, &input.sender_id, generation as i64, now, id.to_string(), MAX_PAIRINGS_PER_ACCOUNT],
+                        params![
+                            id.to_string(),
+                            &input.conversation_id,
+                            &input.sender_id,
+                            generation as i64,
+                            now,
+                            id.to_string(),
+                            MAX_PAIRINGS_PER_ACCOUNT
+                        ],
                     )?;
                     insert_rejected_inbox(tx, id, generation, &input, now)?;
                     return Ok(Admission::PairingRequired);
@@ -895,32 +1238,48 @@ impl ConfigurationStore {
             }
             tx.execute(
                 "INSERT INTO channel_inbox(account_id, generation, conversation_id, sender_id, external_message_id,
-                 text, reply_target, operation_id, status, feedback_stage, updated_at)
-                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'accepted', ?)",
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at)
+                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'accepted', 0, ?)",
                 params![
-                    id.to_string(), generation as i64, &input.conversation_id, &input.sender_id, &input.external_message_id,
-                    &input.text, serde_json::to_string(&input.reply_target)?, Uuid::new_v4().to_string(), now,
+                    id.to_string(),
+                    generation as i64,
+                    &input.conversation_id,
+                    &input.sender_id,
+                    &input.external_message_id,
+                    &input.text,
+                    serde_json::to_string(&input.reply_target)?,
+                    Uuid::new_v4().to_string(),
+                    now,
                 ],
             )?;
-            Ok(Admission::Accepted { sequence: tx.last_insert_rowid(), feedback_stage: FeedbackStage::Accepted })
+            Ok(Admission::Accepted {
+                sequence: tx.last_insert_rowid(),
+                feedback_stage: FeedbackStage::Accepted,
+            })
         })
         .await
     }
 
     pub async fn channel_authorized(
         &self,
+        deployment: Uuid,
         id: Uuid,
         generation: u64,
-        expected_revision: u64,
         conversation_id: String,
         sender_id: String,
     ) -> Result<bool> {
         self.transaction(TransactionMode::Deferred, move |tx| {
             Ok(tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM channel_accounts c JOIN channel_pairings p ON p.account_id = c.id
-                 WHERE c.id = ? AND c.generation = ? AND c.revision = ? AND c.enabled = 1 AND c.deleted = 0
+                 WHERE c.id = ? AND c.deployment = ? AND c.generation = ? AND c.enabled = 1 AND c.deleted = 0
                    AND p.conversation_id = ? AND p.sender_id = ? AND p.decision = 'approved')",
-                params![id.to_string(), generation as i64, expected_revision as i64, conversation_id, sender_id],
+                params![
+                    id.to_string(),
+                    deployment.to_string(),
+                    generation as i64,
+                    conversation_id,
+                    sender_id
+                ],
                 |r| r.get(0),
             )?)
         })
@@ -929,11 +1288,12 @@ impl ConfigurationStore {
 
     pub async fn channel_pending_inbox(
         &self,
+        deployment: Uuid,
         id: Uuid,
         generation: u64,
     ) -> Result<Option<PendingInbox>> {
         self.transaction(TransactionMode::Deferred, move |tx| {
-            if !is_active(tx, id, generation)? {
+            if !is_active(tx, deployment, id, generation)? {
                 return Ok(None);
             }
             let mut stmt = tx.prepare_cached(
@@ -967,6 +1327,7 @@ impl ConfigurationStore {
 
     pub async fn channel_inbox_feedback(
         &self,
+        deployment: Uuid,
         id: Uuid,
         generation: u64,
         sequence: i64,
@@ -974,7 +1335,7 @@ impl ConfigurationStore {
     ) -> Result<bool> {
         let now = now_millis();
         self.transaction(TransactionMode::Immediate, move |tx| {
-            if !is_active(tx, id, generation)? {
+            if !is_active(tx, deployment, id, generation)? {
                 return Ok(false);
             }
             Ok(tx.execute(
@@ -988,6 +1349,7 @@ impl ConfigurationStore {
 
     pub async fn channel_inbox_prepare(
         &self,
+        deployment: Uuid,
         id: Uuid,
         generation: u64,
         sequence: i64,
@@ -997,7 +1359,7 @@ impl ConfigurationStore {
         let cursor = i64::try_from(outbox_cursor).map_err(|_| invalid())?;
         let now = now_millis();
         self.transaction(TransactionMode::Immediate, move |tx| {
-            if !is_active(tx, id, generation)? {
+            if !is_active(tx, deployment, id, generation)? {
                 return Ok(false);
             }
             Ok(tx.execute(
@@ -1009,8 +1371,10 @@ impl ConfigurationStore {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn channel_inbox_submitted(
         &self,
+        deployment: Uuid,
         id: Uuid,
         generation: u64,
         sequence: i64,
@@ -1021,7 +1385,7 @@ impl ConfigurationStore {
         let cursor = i64::try_from(outbox_cursor).map_err(|_| invalid())?;
         let now = now_millis();
         self.transaction(TransactionMode::Immediate, move |tx| {
-            if !is_active(tx, id, generation)? {
+            if !is_active(tx, deployment, id, generation)? {
                 return Ok(false);
             }
             Ok(tx.execute(
@@ -1036,22 +1400,27 @@ impl ConfigurationStore {
 
     pub async fn channel_outbox_enqueue(
         &self,
+        deployment: Uuid,
         id: Uuid,
         generation: u64,
         inbox_sequence: i64,
         bot_outbox_sequence: u64,
         text: String,
     ) -> Result<bool> {
-        if text.is_empty() || text.len() > PAYLOAD_LIMIT_BYTES {
+        if text.is_empty() {
             return Err(invalid());
         }
         let bot_seq = i64::try_from(bot_outbox_sequence).map_err(|_| invalid())?;
         if bot_seq <= 0 {
             return Err(invalid());
         }
+        let chunks = split_utf8_chunks(&text, PAYLOAD_LIMIT_BYTES, MAX_OUTBOX_CHUNKS);
+        if chunks.is_empty() {
+            return Err(invalid());
+        }
         let now = now_millis();
         self.transaction(TransactionMode::Immediate, move |tx| {
-            if !is_active(tx, id, generation)? {
+            if !is_active(tx, deployment, id, generation)? {
                 return Ok(false);
             }
             let Some((conv, sender, target)) = tx
@@ -1059,7 +1428,13 @@ impl ConfigurationStore {
                     "SELECT conversation_id, sender_id, reply_target FROM channel_inbox
                      WHERE sequence = ? AND account_id = ? AND status IN ('queued', 'dispatched')",
                     params![inbox_sequence, id.to_string()],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
                 )
                 .optional()?
             else {
@@ -1073,12 +1448,25 @@ impl ConfigurationStore {
             if !approved {
                 return Ok(false);
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO channel_outbox(account_id, generation, inbox_sequence, bot_outbox_sequence,
-                 conversation_id, sender_id, reply_target, text, status, attempts, updated_at)
-                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)",
-                params![id.to_string(), generation as i64, inbox_sequence, bot_seq, conv, sender, target, text, now],
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO channel_outbox(account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at)
+                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?)",
             )?;
+            for (index, chunk) in chunks.into_iter().enumerate() {
+                stmt.execute(params![
+                    id.to_string(),
+                    generation as i64,
+                    inbox_sequence,
+                    bot_seq,
+                    index as i64,
+                    &conv,
+                    &sender,
+                    &target,
+                    chunk,
+                    now
+                ])?;
+            }
             tx.execute(
                 "UPDATE channel_inbox SET outbox_cursor = MAX(outbox_cursor, ?), updated_at = ? WHERE sequence = ? AND account_id = ?",
                 params![bot_seq, now, inbox_sequence, id.to_string()],
@@ -1090,6 +1478,7 @@ impl ConfigurationStore {
 
     pub async fn channel_inbox_advance(
         &self,
+        deployment: Uuid,
         id: Uuid,
         generation: u64,
         sequence: i64,
@@ -1099,15 +1488,28 @@ impl ConfigurationStore {
         let cursor = i64::try_from(outbox_cursor).map_err(|_| invalid())?;
         let now = now_millis();
         self.transaction(TransactionMode::Immediate, move |tx| {
-            if !is_active(tx, id, generation)? {
+            if !is_active(tx, deployment, id, generation)? {
                 return Ok(false);
             }
             let changed = match final_status {
-                Some(st) => tx.execute(
-                    "UPDATE channel_inbox SET outbox_cursor = MAX(outbox_cursor, ?), status = ?, feedback_stage = ?,
-                     text = '', reply_target = '{}', updated_at = ?
+                Some(InboxFinalStatus::Rejected) => tx.execute(
+                    "UPDATE channel_inbox SET outbox_cursor = MAX(outbox_cursor, ?), status = 'rejected',
+                     feedback_stage = 'failed', feedback_acked = 1, text = '', reply_target = '{}', updated_at = ?
                      WHERE sequence = ? AND account_id = ? AND status IN ('queued', 'dispatched')",
-                    params![cursor, st.as_str(), st.feedback_stage().as_str(), now, sequence, id.to_string()],
+                    params![cursor, now, sequence, id.to_string()],
+                )?,
+                Some(st) => tx.execute(
+                    "UPDATE channel_inbox SET outbox_cursor = MAX(outbox_cursor, ?), status = ?,
+                     feedback_stage = ?, feedback_acked = 0, text = '', updated_at = ?
+                     WHERE sequence = ? AND account_id = ? AND status IN ('queued', 'dispatched')",
+                    params![
+                        cursor,
+                        st.as_str(),
+                        st.feedback_stage().as_str(),
+                        now,
+                        sequence,
+                        id.to_string()
+                    ],
                 )?,
                 None => tx.execute(
                     "UPDATE channel_inbox SET outbox_cursor = MAX(outbox_cursor, ?), updated_at = ?
@@ -1115,6 +1517,9 @@ impl ConfigurationStore {
                     params![cursor, now, sequence, id.to_string()],
                 )?,
             };
+            if changed == 1 && final_status.is_some() {
+                prune_terminal_inbox(tx, id)?;
+            }
             Ok(changed == 1)
         })
         .await
@@ -1122,22 +1527,38 @@ impl ConfigurationStore {
 
     pub async fn channel_outbox_pull(
         &self,
+        deployment: Uuid,
+        provider_package: String,
         id: Uuid,
         generation: u64,
         limit: usize,
     ) -> Result<OutboxPullResult> {
+        if !valid_package_id(&provider_package) {
+            return Err(invalid());
+        }
         let limit = limit.clamp(1, 100) as i64;
+        let now = now_millis();
         self.transaction(TransactionMode::Deferred, move |tx| {
-            match check_fence(tx, id, generation, None)? {
+            match check_fence(tx, deployment, Some(&provider_package), id, generation)? {
                 AccountFence::StaleGeneration => return Ok(OutboxPullResult::StaleGeneration),
                 AccountFence::Revoked => return Ok(OutboxPullResult::Revoked),
                 AccountFence::Active { .. } => {}
             }
             let mut stmt = tx.prepare_cached(
-                "SELECT id, generation, inbox_sequence, bot_outbox_sequence, conversation_id, sender_id, reply_target, text, attempts, last_error, updated_at
-                 FROM channel_outbox WHERE account_id = ? AND status = 'pending' ORDER BY id ASC LIMIT ?",
+                "SELECT o.id, o.generation, o.inbox_sequence, o.bot_outbox_sequence, o.chunk_index,
+                        o.conversation_id, o.sender_id, o.reply_target, o.text, o.attempts, o.last_error, o.updated_at
+                 FROM channel_outbox o
+                 JOIN channel_pairings p
+                   ON p.account_id = o.account_id
+                  AND p.conversation_id = o.conversation_id
+                  AND p.sender_id = o.sender_id
+                 WHERE o.account_id = ?
+                   AND o.status = 'pending'
+                   AND o.next_attempt_at <= ?
+                   AND p.decision = 'approved'
+                 ORDER BY o.id ASC LIMIT ?",
             )?;
-            let mut rows = stmt.query(params![id.to_string(), limit])?;
+            let mut rows = stmt.query(params![id.to_string(), now, limit])?;
             let mut items = Vec::new();
             while let Some(r) = rows.next()? {
                 items.push(OutboxItem {
@@ -1146,18 +1567,21 @@ impl ConfigurationStore {
                     generation: crate::database::unsigned(r.get::<_, i64>(1)?)?,
                     inbox_sequence: r.get(2)?,
                     bot_outbox_sequence: crate::database::unsigned(r.get::<_, i64>(3)?)?,
-                    conversation_id: r.get(4)?,
-                    sender_id: r.get(5)?,
-                    reply_target: serde_json::from_str(&r.get::<_, String>(6)?)?,
-                    text: r.get(7)?,
-                    attempts: u32::try_from(r.get::<_, i64>(8)?).map_err(|_| invalid())?,
-                    last_error: r.get(9)?,
-                    updated_at: crate::database::unsigned(r.get::<_, i64>(10)?)?,
+                    chunk_index: u32::try_from(r.get::<_, i64>(4)?).map_err(|_| invalid())?,
+                    conversation_id: r.get(5)?,
+                    sender_id: r.get(6)?,
+                    reply_target: serde_json::from_str(&r.get::<_, String>(7)?)?,
+                    text: r.get(8)?,
+                    attempts: u32::try_from(r.get::<_, i64>(9)?).map_err(|_| invalid())?,
+                    last_error: r.get(10)?,
+                    updated_at: crate::database::unsigned(r.get::<_, i64>(11)?)?,
                 });
             }
             let mut fb_stmt = tx.prepare_cached(
                 "SELECT sequence, conversation_id, sender_id, reply_target, feedback_stage, updated_at
-                 FROM channel_inbox WHERE account_id = ? AND status IN ('queued', 'dispatched') ORDER BY sequence ASC LIMIT 32",
+                 FROM channel_inbox
+                 WHERE account_id = ? AND feedback_acked = 0
+                 ORDER BY sequence ASC LIMIT 32",
             )?;
             let mut fb_rows = fb_stmt.query([id.to_string()])?;
             let mut feedback = Vec::new();
@@ -1176,8 +1600,44 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn channel_feedback_ack(
+        &self,
+        deployment: Uuid,
+        provider_package: String,
+        id: Uuid,
+        generation: u64,
+        through_sequence: i64,
+    ) -> Result<FenceResult> {
+        if !valid_package_id(&provider_package) || through_sequence <= 0 {
+            return Err(invalid());
+        }
+        let now = now_millis();
+        self.transaction(TransactionMode::Immediate, move |tx| {
+            match check_fence(tx, deployment, Some(&provider_package), id, generation)? {
+                AccountFence::StaleGeneration => return Ok(FenceResult::StaleGeneration),
+                AccountFence::Revoked => return Ok(FenceResult::Revoked),
+                AccountFence::Active { .. } => {}
+            }
+            tx.execute(
+                "UPDATE channel_inbox
+                 SET feedback_acked = 1, reply_target = '{}', updated_at = ?
+                 WHERE account_id = ?
+                   AND sequence <= ?
+                   AND feedback_acked = 0
+                   AND status IN ('completed', 'failed', 'rejected')",
+                params![now, id.to_string(), through_sequence],
+            )?;
+            prune_terminal_inbox(tx, id)?;
+            Ok(FenceResult::Applied)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn channel_outbox_ack(
         &self,
+        deployment: Uuid,
+        provider_package: String,
         id: Uuid,
         generation: u64,
         outbox_id: i64,
@@ -1185,7 +1645,7 @@ impl ConfigurationStore {
         error: Option<String>,
         next_reply_target: Option<Value>,
     ) -> Result<OutboxAckResult> {
-        if !valid_detail(&error) {
+        if !valid_package_id(&provider_package) || !valid_detail(&error) {
             return Err(invalid());
         }
         let target_json = next_reply_target
@@ -1200,7 +1660,7 @@ impl ConfigurationStore {
         }
         let now = now_millis();
         self.transaction(TransactionMode::Immediate, move |tx| {
-            match check_fence(tx, id, generation, None)? {
+            match check_fence(tx, deployment, Some(&provider_package), id, generation)? {
                 AccountFence::StaleGeneration => return Ok(OutboxAckResult::StaleGeneration),
                 AccountFence::Revoked => return Ok(OutboxAckResult::Revoked),
                 AccountFence::Active { .. } => {}
@@ -1209,26 +1669,53 @@ impl ConfigurationStore {
                 .query_row(
                     "SELECT conversation_id, sender_id, attempts FROM channel_outbox WHERE id = ? AND account_id = ? AND status = 'pending'",
                     params![outbox_id, id.to_string()],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
                 )
                 .optional()?
             else {
                 return Ok(OutboxAckResult::NotFound);
             };
             let current = u32::try_from(attempts).map_err(|_| invalid())?;
-            let (status, next_attempts, clear_text, stored_err) = match outcome {
-                OutboxAckOutcome::Delivered => ("delivered", current, true, None),
-                OutboxAckOutcome::TerminalFailure => ("failed_terminal", current.saturating_add(1), true, error),
+            let (status, next_attempts, clear_text, stored_err, next_attempt_at) = match outcome {
+                OutboxAckOutcome::Delivered => ("delivered", current, true, None, None),
+                OutboxAckOutcome::TerminalFailure => (
+                    "failed_terminal",
+                    current.saturating_add(1),
+                    true,
+                    error,
+                    None,
+                ),
                 OutboxAckOutcome::RetryableFailure => {
                     let next = current.saturating_add(1);
-                    if next >= MAX_OUTBOX_ATTEMPTS { ("failed_terminal", next, true, error) } else { ("pending", next, false, error) }
+                    if next >= MAX_OUTBOX_ATTEMPTS {
+                        ("failed_terminal", next, true, error, None)
+                    } else {
+                        let retry_at = now.saturating_add(retry_backoff_ms(outbox_id, next, now));
+                        ("pending", next, false, error, Some(retry_at))
+                    }
                 }
             };
             tx.execute(
-                "UPDATE channel_outbox SET status = ?, attempts = ?, last_error = ?,
+                "UPDATE channel_outbox SET status = ?, attempts = ?, last_error = ?, next_attempt_at = ?,
                  text = CASE WHEN ? THEN '' ELSE text END, reply_target = COALESCE(?, reply_target), updated_at = ?
                  WHERE id = ? AND account_id = ?",
-                params![status, next_attempts as i64, stored_err, clear_text, target_json, now, outbox_id, id.to_string()],
+                params![
+                    status,
+                    next_attempts as i64,
+                    stored_err,
+                    next_attempt_at.unwrap_or(now),
+                    clear_text,
+                    target_json,
+                    now,
+                    outbox_id,
+                    id.to_string()
+                ],
             )?;
             if outcome == OutboxAckOutcome::Delivered {
                 tx.execute(
@@ -1237,7 +1724,17 @@ impl ConfigurationStore {
                     params![now, id.to_string(), conv, sender],
                 )?;
             }
-            Ok(OutboxAckResult::Updated { status: status.into(), attempts: next_attempts })
+            if status != "pending" {
+                prune_terminal_history(tx, id)?;
+            }
+            let next_attempt_at = next_attempt_at
+                .map(crate::database::unsigned)
+                .transpose()?;
+            Ok(OutboxAckResult::Updated {
+                status: status.into(),
+                attempts: next_attempts,
+                next_attempt_at,
+            })
         })
         .await
     }

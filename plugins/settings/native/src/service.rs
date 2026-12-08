@@ -313,7 +313,9 @@ impl Handler for Settings {
                     )
                     .await
                 }
-                "channelQuery" => super::channels::read(&store, &log, &source, input).await,
+                "channelQuery" => {
+                    super::channels::read(&store, &log, &source, input, context).await
+                }
                 "channelSave" => super::channels::save(&store, &log, &source, input, context).await,
                 "channelRemove" => super::channels::remove(&store, &source, input, context).await,
                 "channelPair" => super::channels::pair(&store, &source, input, context).await,
@@ -747,24 +749,34 @@ impl Handler for ChannelRuntime {
         context: Context,
     ) -> BoxFuture<'static, HandlerResult> {
         let store = self.0.configuration.clone();
+        let log = self.0.log.clone();
         let source = self.0.source.clone();
         let result = async move {
             match method.as_str() {
                 "channelWorkerAccounts" => {
-                    super::channels::worker_accounts(&store, &source, input).await
+                    super::channels::worker_accounts(&store, &log, &source, input, context).await
                 }
-                "channelCredentialRead" => super::channels::credential_read(&store, input).await,
+                "channelCredentialRead" => {
+                    super::channels::credential_read(&store, &log, &source, input, context).await
+                }
                 "channelCredentialWrite" => {
-                    super::channels::credential_write(&store, input, context).await
+                    super::channels::credential_write(&store, &log, &source, input, context).await
                 }
                 "channelStatusReport" => {
-                    super::channels::status_report(&store, input, context).await
+                    super::channels::status_report(&store, &log, &source, input, context).await
                 }
                 "channelInboundSubmit" => {
-                    super::channels::inbound_submit(&store, input, context).await
+                    super::channels::inbound_submit(&store, &log, &source, input, context).await
                 }
-                "channelOutboxPull" => super::channels::outbox_pull(&store, input).await,
-                "channelOutboxAck" => super::channels::outbox_ack(&store, input, context).await,
+                "channelOutboxPull" => {
+                    super::channels::outbox_pull(&store, &log, &source, input, context).await
+                }
+                "channelOutboxAck" => {
+                    super::channels::outbox_ack(&store, &log, &source, input, context).await
+                }
+                "channelFeedbackAck" => {
+                    super::channels::feedback_ack(&store, &log, &source, input, context).await
+                }
                 _ => Err("settings_method_unknown".into()),
             }
         };
