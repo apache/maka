@@ -3446,6 +3446,7 @@ export function createConversationUi(
         workspaceViewContract,
       );
       if (view === 'unavailable') return 'unavailable';
+      if (view === 'loading') return 'loading';
       if (workspace() !== null) {
         return runtime.hasStageHandler() ? 'ready' : 'unavailable';
       }

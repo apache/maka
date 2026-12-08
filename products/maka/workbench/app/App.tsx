@@ -1137,6 +1137,22 @@ function App(
     cancelStageOpen();
     const generation = stageOpenGeneration;
     const stillCurrent = () => alive && !blocked() && stageOpenGeneration === generation;
+    const targetRuntime = options?.scope === 'local' ? runtime : viewRuntime();
+    if (!targetRuntime || !stillCurrent()) return false;
+    const sameRuntime = viewRuntime() === targetRuntime;
+    if (
+      targetRuntime.viewState?.(configuration.preview, conversationPreviewView) === 'unavailable' ||
+      (sameRuntime && preview()?.workspaceState?.() === 'unavailable')
+    ) {
+      return false;
+    }
+    const needsSwitch =
+      (options?.scope === 'local' && !isLocal()) || workspaceMode() !== 'conversations';
+    if (settingsOpened()) {
+      navigationGeneration++;
+      settingsOpened.set(false);
+    }
+    if (needsSwitch) mainWindow?.focus();
     if (options?.scope === 'local' && !isLocal()) {
       await showLocal({ preserveStageOpen: true });
       if (!stillCurrent() || !isLocal()) return false;
@@ -1144,18 +1160,6 @@ function App(
     if (workspaceMode() !== 'conversations') {
       const switched = await switchWorkspace('conversations', { preserveStageOpen: true });
       if (!switched || !stillCurrent()) return false;
-    }
-    const targetRuntime = options?.scope === 'local' ? runtime : viewRuntime();
-    if (!targetRuntime || !stillCurrent()) return false;
-    if (
-      targetRuntime.viewState?.(configuration.preview, conversationPreviewView) === 'unavailable' ||
-      preview()?.workspaceState?.() === 'unavailable'
-    ) {
-      return false;
-    }
-    if (settingsOpened()) {
-      navigationGeneration++;
-      settingsOpened.set(false);
     }
     if (preview()?.leaveAutomations) {
       const left = await preview()!.leaveAutomations!(() => mainWindow?.focus());

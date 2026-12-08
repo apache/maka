@@ -301,12 +301,19 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
         if (event.kind === 'changed') {
           dropPreviewIds([event.id]);
         } else if (event.kind === 'deleted') {
+          listSeq += 1;
+          searchSeq += 1;
           dropPreviewIds([event.id]);
           dropIdsFromHits([event.id]);
+          summaries.set(untracked(summaries).filter((note) => note.id !== event.id));
         } else if (event.kind === 'moved') {
+          listSeq += 1;
+          searchSeq += 1;
           dropPreviewIds([event.fromId, event.toId]);
           dropIdsFromHits([event.fromId]);
         } else if (event.kind === 'folder_moved') {
+          listSeq += 1;
+          searchSeq += 1;
           const affected = event.movedNotes.flatMap((m) => [m.fromId, m.toId]);
           dropPreviewIds(affected);
           dropIdsFromHits(event.movedNotes.map((m) => m.fromId));
