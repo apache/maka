@@ -176,6 +176,8 @@ pub struct ManagedInstance {
     pub instance: InstanceId,
     pub path: Vec<String>,
     pub package: PackageRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(default)]
     pub presentation: crate::package::PackagePresentation,
     #[serde(default)]
@@ -183,6 +185,8 @@ pub struct ManagedInstance {
     pub structural: bool,
     pub disabled: bool,
     pub parent_disabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removable: bool,
     #[serde(
         default,
         rename = "desktopCapabilities",

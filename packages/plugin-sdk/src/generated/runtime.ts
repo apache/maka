@@ -621,10 +621,11 @@ export type CompositionChange =
   | {
       kind: 'update';
       name: string;
-      configuration: {
+      package?: PackageRef | null;
+      configuration?: {
         [k: string]: unknown | undefined;
       };
-      bindings: {
+      bindings?: {
         [k: string]: Target[] | undefined;
       };
     }
@@ -5903,11 +5904,13 @@ export interface ManagedInstance {
   instance: InstanceId;
   path: string[];
   package: PackageRef;
+  version?: string | null;
   presentation?: PackagePresentation;
   usePackage?: PackageUse;
   structural: boolean;
   disabled: boolean;
   parentDisabled: boolean;
+  removable?: boolean;
   desktopCapabilities?: DesktopCapability[];
 }
 export interface InstanceSetEnabled {

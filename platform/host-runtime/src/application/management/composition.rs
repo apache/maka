@@ -560,6 +560,7 @@ impl Manager {
                     }
                     CompositionChange::Update {
                         name,
+                        package,
                         configuration,
                         bindings,
                     } => {
@@ -567,6 +568,42 @@ impl Manager {
                             .instances
                             .get(&name)
                             .ok_or("instance root unavailable")?;
+                        if let Some(next_package) = package {
+                            next_package.validate().map_err(|error| error.to_string())?;
+                            let current_package = match &node.package {
+                                maka_plugin_core::package::PackageSelection::Pinned { package } => {
+                                    package
+                                }
+                                maka_plugin_core::package::PackageSelection::Current => {
+                                    return Err("instance package is not pinned".into());
+                                }
+                            };
+                            if next_package.id != current_package.id {
+                                return Err(format!(
+                                    "cannot change package id for instance {name}: expected {}, got {}",
+                                    current_package.id, next_package.id
+                                ));
+                            }
+                            let next_declaration = declaration(&packages, &next_package)?;
+                            package_schema(next_declaration, &node.use_package)?;
+                            let next_imports =
+                                package_imports(&packages, &next_package, &node.use_package)?;
+                            if let Some(local) = source.input.instances.get_mut(&name) {
+                                local.package = next_package.into();
+                                local.bindings.retain(|import_name, _| {
+                                    next_imports.contains_key(import_name)
+                                });
+                            } else {
+                                let patch = source
+                                    .input
+                                    .override_mut(std::slice::from_ref(&name))
+                                    .map_err(|error| error.to_string())?;
+                                patch.package = Some(next_package);
+                                patch.bindings.retain(|import_name, _| {
+                                    next_imports.contains_key(import_name)
+                                });
+                            }
+                        }
                         match node.use_package {
                             PackageUse::Composition => {
                                 if let Some(local) = source.input.instances.get_mut(&name) {
@@ -646,5 +683,492 @@ impl Manager {
             |source| source,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_event_log::{
+        ROOT_MIGRATIONS,
+        root::{RootNamespaces, RootOwner, private_directory},
+        root_store::RootStore,
+    };
+    use maka_plugin_core::{
+        composition::{Input, RootComposition, Template},
+        deployment::management::{DeploymentInstances, ManagedInstancesPage},
+    };
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn backend_contract() -> Value {
+        json!({
+            "name": "test.upgrade.Backend",
+            "version": 1,
+            "transport": "remote",
+            "interface": {
+                "kind": "service",
+                "methods": {
+                    "ping": {
+                        "mode": "query",
+                        "input": { "type": "object" },
+                        "output": { "type": "object" },
+                        "resources": {}
+                    }
+                }
+            }
+        })
+    }
+
+    fn backend_package() -> Package {
+        Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "maka.builtin.backend",
+                "version": "1.0.0",
+                "displayName": "Backend",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "native", "implementation": "test.backend" },
+                        "configuration": { "type": "object", "properties": {}, "additionalProperties": false },
+                        "exports": {
+                            "backend": { "contract": backend_contract(), "availability": "required" }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap()
+    }
+
+    fn demo_package(
+        id: &str,
+        version: &str,
+        include_host: bool,
+        include_legacy_import: bool,
+        ui_body: &str,
+    ) -> Package {
+        let mut host_imports = serde_json::Map::new();
+        host_imports.insert(
+            "backend".into(),
+            json!({ "contract": backend_contract(), "cardinality": { "kind": "one" } }),
+        );
+        if include_legacy_import {
+            host_imports.insert(
+                "legacy".into(),
+                json!({ "contract": backend_contract(), "cardinality": { "kind": "optional" } }),
+            );
+        }
+
+        let mut app = serde_json::Map::new();
+        if include_host {
+            app.insert(
+                "host".into(),
+                json!({
+                    "implementation": { "kind": "javascript", "module": "host.js", "realm": "dedicated" },
+                    "configuration": {
+                        "type": "object",
+                        "properties": {
+                            "label": { "type": "string", "default": "default-label" },
+                            "count": { "type": "integer", "default": 1 }
+                        },
+                        "additionalProperties": false
+                    },
+                    "imports": Value::Object(host_imports),
+                    "exports": {}
+                }),
+            );
+        }
+        app.insert(
+            "ui".into(),
+            json!({
+                "module": "ui.js",
+                "configuration": {
+                    "type": "object",
+                    "properties": {
+                        "theme": { "type": "string", "default": "auto" }
+                    },
+                    "additionalProperties": false
+                },
+                "imports": {},
+                "contributions": {}
+            }),
+        );
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": id,
+                "version": version,
+                "displayName": "Demo Plugin",
+                "application": Value::Object(app)
+            }))
+            .unwrap(),
+        );
+        files.insert("ui.js".into(), ui_body.as_bytes().to_vec());
+        if include_host {
+            files.insert(
+                "host.js".into(),
+                format!("export const version = {version:?};").into_bytes(),
+            );
+        }
+        Package::new(files).unwrap()
+    }
+
+    async fn setup_manager_with_baseline()
+    -> (tempfile::TempDir, Manager, Package, Package, Uuid, Uuid) {
+        let dir = tempfile::tempdir().unwrap();
+        private_directory(dir.path()).unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+        let backend = backend_package();
+        let demo_v1 = demo_package("community.demo", "0.2.0", true, true, "export default 1;");
+
+        let baseline_template = Template {
+            ui: None,
+            parameters: BTreeMap::new(),
+            imports: BTreeMap::new(),
+            exports: BTreeMap::new(),
+            children: BTreeMap::from([(
+                "backend".into(),
+                Node {
+                    key: Uuid::new_v4(),
+                    package: backend.application_ref().into(),
+                    use_package: PackageUse::Host,
+                    configuration: Values::default(),
+                    parameters: Values::default(),
+                    bindings: BTreeMap::new(),
+                    disabled: false,
+                    overrides: vec![],
+                },
+            )]),
+        };
+        let baseline = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "maka.product.installation",
+                "displayName": "Baseline",
+                "application": { "composition": baseline_template }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+
+        let host_key = Uuid::new_v4();
+        let ui_key = Uuid::new_v4();
+        let input = Input {
+            base: Some(RootComposition {
+                package: baseline.application_ref(),
+                parameters: BTreeMap::new(),
+                overrides: vec![],
+                ui: None,
+            }),
+            instances: BTreeMap::from([
+                (
+                    "community-acme--demo".into(),
+                    Node {
+                        key: host_key,
+                        package: demo_v1.application_ref().into(),
+                        use_package: PackageUse::Host,
+                        configuration: Values {
+                            values: BTreeMap::from([
+                                ("label".into(), json!("my-custom-label")),
+                                ("count".into(), json!(42)),
+                            ]),
+                            parameters: BTreeMap::new(),
+                        },
+                        parameters: Values::default(),
+                        bindings: BTreeMap::from([
+                            (
+                                "backend".into(),
+                                vec![Target::Instance {
+                                    path: vec!["backend".into()],
+                                    export: "backend".into(),
+                                }],
+                            ),
+                            (
+                                "legacy".into(),
+                                vec![Target::Instance {
+                                    path: vec!["backend".into()],
+                                    export: "backend".into(),
+                                }],
+                            ),
+                        ]),
+                        disabled: false,
+                        overrides: vec![],
+                    },
+                ),
+                (
+                    "community-acme--demo-ui".into(),
+                    Node {
+                        key: ui_key,
+                        package: demo_v1.application_ref().into(),
+                        use_package: PackageUse::Ui,
+                        configuration: Values {
+                            values: BTreeMap::from([("theme".into(), json!("dark"))]),
+                            parameters: BTreeMap::new(),
+                        },
+                        parameters: Values::default(),
+                        bindings: BTreeMap::new(),
+                        disabled: true,
+                        overrides: vec![],
+                    },
+                ),
+            ]),
+            ui: None,
+        };
+
+        let deployment = Uuid::new_v4();
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                input,
+                vec![],
+                vec![baseline, backend.clone(), demo_v1.clone()],
+            )
+            .await
+            .unwrap();
+        let manager = Manager {
+            source,
+            store,
+            writes: Arc::new(tokio::sync::Mutex::new(())),
+        };
+        (dir, manager, backend, demo_v1, host_key, ui_key)
+    }
+
+    async fn list_instances(manager: &Manager) -> ManagedInstancesPage {
+        serde_json::from_value(
+            manager
+                .instances(serde_json::to_value(DeploymentInstances::Start {}).unwrap())
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn in_place_package_upgrade_preserves_key_enabled_configuration_and_bindings() {
+        let (_dir, manager, _backend, _demo_v1, host_key, ui_key) =
+            setup_manager_with_baseline().await;
+
+        let before = list_instances(&manager).await;
+        let by_path = |page: &ManagedInstancesPage, name: &str| {
+            page.instances
+                .iter()
+                .find(|item| item.path == [name])
+                .unwrap()
+                .clone()
+        };
+
+        let backend_before = by_path(&before, "backend");
+        let host_before = by_path(&before, "community-acme--demo");
+        let ui_before = by_path(&before, "community-acme--demo-ui");
+
+        assert!(
+            !backend_before.removable,
+            "baseline plugin must not be removable"
+        );
+        assert_eq!(backend_before.version.as_deref(), Some("1.0.0"));
+        assert!(
+            host_before.removable,
+            "user-installed host must be removable"
+        );
+        assert!(ui_before.removable, "user-installed ui must be removable");
+        assert_eq!(host_before.version.as_deref(), Some("0.2.0"));
+        assert_eq!(ui_before.version.as_deref(), Some("0.2.0"));
+        assert_eq!(host_before.instance.0, vec![host_key]);
+        assert_eq!(ui_before.instance.0, vec![ui_key]);
+        assert!(!host_before.disabled);
+        assert!(ui_before.disabled);
+
+        // Install v0.3.0 (same package id, drops optional "legacy" import, keeps host + ui).
+        let demo_v2 = demo_package("community.demo", "0.3.0", true, false, "export default 2;");
+        let v2_ref = demo_v2.application_ref();
+        let meta = manager.metadata().await.unwrap();
+        let installed = manager
+            .install_package(meta.source.reference.revision, demo_v2, meta)
+            .await
+            .unwrap();
+        assert_eq!(installed["status"], json!("committed"));
+        let rev_after_install = installed["value"]["source"]["revision"].as_u64().unwrap();
+
+        // Atomically upgrade both host + ui in-place without passing configuration/bindings.
+        let edited = manager
+            .edit_composition(json!({
+                "expectedRevision": rev_after_install,
+                "edits": [
+                    {
+                        "kind": "update",
+                        "name": "community-acme--demo",
+                        "package": v2_ref
+                    },
+                    {
+                        "kind": "update",
+                        "name": "community-acme--demo-ui",
+                        "package": v2_ref
+                    }
+                ]
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            edited["status"],
+            json!("committed"),
+            "edit response: {edited}"
+        );
+
+        let after = list_instances(&manager).await;
+        let host_after = by_path(&after, "community-acme--demo");
+        let ui_after = by_path(&after, "community-acme--demo-ui");
+
+        assert_eq!(
+            host_after.instance, host_before.instance,
+            "host key must be preserved"
+        );
+        assert_eq!(
+            ui_after.instance, ui_before.instance,
+            "ui key must be preserved"
+        );
+        assert_eq!(host_after.package, v2_ref);
+        assert_eq!(ui_after.package, v2_ref);
+        assert_eq!(host_after.version.as_deref(), Some("0.3.0"));
+        assert_eq!(ui_after.version.as_deref(), Some("0.3.0"));
+        assert!(!host_after.disabled, "host enabled state must be preserved");
+        assert!(ui_after.disabled, "ui disabled state must be preserved");
+
+        // Verify configuration and retained backend binding survived while dropped legacy binding was pruned.
+        let loaded = manager.source_at(Some(after.source)).await.unwrap();
+        let host_node = loaded
+            .source()
+            .input
+            .instances
+            .get("community-acme--demo")
+            .unwrap();
+        let ui_node = loaded
+            .source()
+            .input
+            .instances
+            .get("community-acme--demo-ui")
+            .unwrap();
+        assert_eq!(host_node.key, host_key);
+        assert_eq!(
+            host_node.configuration.values.get("label"),
+            Some(&json!("my-custom-label"))
+        );
+        assert_eq!(
+            host_node.configuration.values.get("count"),
+            Some(&json!(42))
+        );
+        assert!(host_node.bindings.contains_key("backend"));
+        assert!(!host_node.bindings.contains_key("legacy"));
+        assert_eq!(ui_node.key, ui_key);
+        assert_eq!(
+            ui_node.configuration.values.get("theme"),
+            Some(&json!("dark"))
+        );
+    }
+
+    #[tokio::test]
+    async fn in_place_package_upgrade_rejects_cross_id_unknown_revision_and_missing_component() {
+        let (_dir, manager, _backend, _demo_v1, _host_key, _ui_key) =
+            setup_manager_with_baseline().await;
+
+        let other_pkg = demo_package("community.other", "0.3.0", true, false, "export default 9;");
+        let other_ref = other_pkg.application_ref();
+        let meta = manager.metadata().await.unwrap();
+        let installed = manager
+            .install_package(meta.source.reference.revision, other_pkg, meta)
+            .await
+            .unwrap();
+        assert_eq!(installed["status"], json!("committed"));
+
+        let ui_only_v2 = demo_package("community.demo", "0.4.0", false, false, "export default 4;");
+        let ui_only_ref = ui_only_v2.application_ref();
+        let meta = manager.metadata().await.unwrap();
+        let installed = manager
+            .install_package(meta.source.reference.revision, ui_only_v2, meta)
+            .await
+            .unwrap();
+        assert_eq!(installed["status"], json!("committed"));
+
+        let rev = manager.metadata().await.unwrap().source.reference.revision;
+
+        // 1. Reject cross-package-id upgrade.
+        let cross_id = manager
+            .edit_composition(json!({
+                "expectedRevision": rev,
+                "edits": [{
+                    "kind": "update",
+                    "name": "community-acme--demo",
+                    "package": other_ref
+                }]
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cross_id["status"], json!("rejected"));
+        assert!(
+            cross_id["diagnostic"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("cannot change package id")
+        );
+
+        // 2. Reject unknown/uninstalled revision of the same package id.
+        let unknown_rev = manager
+            .edit_composition(json!({
+                "expectedRevision": rev,
+                "edits": [{
+                    "kind": "update",
+                    "name": "community-acme--demo",
+                    "package": {
+                        "id": "community.demo",
+                        "revision": "sha256-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                    }
+                }]
+            }))
+            .await
+            .unwrap();
+        assert_eq!(unknown_rev["status"], json!("rejected"));
+
+        // 3. Reject upgrading a Host instance to a package revision missing the Host component.
+        let missing_component = manager
+            .edit_composition(json!({
+                "expectedRevision": rev,
+                "edits": [{
+                    "kind": "update",
+                    "name": "community-acme--demo",
+                    "package": ui_only_ref
+                }]
+            }))
+            .await
+            .unwrap();
+        assert_eq!(missing_component["status"], json!("rejected"));
+        assert!(
+            missing_component["diagnostic"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Host entry unavailable")
+        );
+
+        // Revision must not have advanced on any rejected upgrade.
+        assert_eq!(
+            manager.metadata().await.unwrap().source.reference.revision,
+            rev
+        );
     }
 }

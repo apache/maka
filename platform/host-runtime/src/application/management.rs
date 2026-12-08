@@ -99,6 +99,8 @@ impl Manager {
         {
             return Err("managed instance cursor not found".into());
         }
+        let source_input = &loaded.source().input;
+        let has_baseline = source_input.base.is_some();
         let mut remaining = plan.instances().values().filter(|instance| {
             after
                 .as_ref()
@@ -107,27 +109,34 @@ impl Manager {
         let instances: Vec<_> = remaining
             .by_ref()
             .take(8)
-            .map(|instance| ManagedInstance {
-                instance: instance.identity.clone(),
-                path: instance.path.clone(),
-                package: instance.package.clone(),
-                presentation: loaded
+            .map(|instance| {
+                let package = loaded
                     .packages()
                     .iter()
-                    .find(|package| package.application_ref() == instance.package)
-                    .map(|package| package.manifest().presentation())
-                    .unwrap_or_default(),
-                use_package: instance.use_package.clone(),
-                structural: instance.entry.is_none(),
-                disabled: instance.disabled,
-                parent_disabled: instance
-                    .parent
-                    .as_ref()
-                    .is_some_and(|parent| plan.instances()[parent].disabled),
-                desktop_capabilities: instance
-                    .ui_entry()
-                    .map(|entry| entry.desktop_capabilities.clone())
-                    .unwrap_or_default(),
+                    .find(|package| package.application_ref() == instance.package);
+                ManagedInstance {
+                    instance: instance.identity.clone(),
+                    path: instance.path.clone(),
+                    package: instance.package.clone(),
+                    version: package.and_then(|package| package.manifest().version.clone()),
+                    presentation: package
+                        .map(|package| package.manifest().presentation())
+                        .unwrap_or_default(),
+                    use_package: instance.use_package.clone(),
+                    structural: instance.entry.is_none(),
+                    disabled: instance.disabled,
+                    parent_disabled: instance
+                        .parent
+                        .as_ref()
+                        .is_some_and(|parent| plan.instances()[parent].disabled),
+                    removable: has_baseline
+                        && instance.path.len() == 1
+                        && source_input.instances.contains_key(&instance.path[0]),
+                    desktop_capabilities: instance
+                        .ui_entry()
+                        .map(|entry| entry.desktop_capabilities.clone())
+                        .unwrap_or_default(),
+                }
             })
             .collect();
         let next = remaining.next().map(|_| {

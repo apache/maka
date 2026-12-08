@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 pub struct Manifest {
     pub schema_version: u8,
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(default)]
     pub display_name: String,
     #[serde(default)]
@@ -52,6 +54,13 @@ impl Manifest {
         maka_plugin_core::identifier(&self.id).map_err(|e| Error::Invalid(e.to_string()))?;
         if self.schema_version != 1 {
             return Err(Error::Invalid("unsupported manifest version".into()));
+        }
+        if let Some(version) = &self.version
+            && (version.trim().is_empty()
+                || version.len() > 64
+                || version.chars().any(|c| c.is_control()))
+        {
+            return Err(Error::Invalid("invalid package version".into()));
         }
         let application = self
             .application
@@ -118,5 +127,58 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn base_manifest() -> serde_json::Value {
+        json!({
+            "schemaVersion": 1,
+            "id": "community.demo",
+            "application": {
+                "ui": {
+                    "module": "ui.js",
+                    "configuration": { "type": "object" },
+                    "contributions": {}
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn manifest_version_is_optional_and_validated() {
+        let omitted: Manifest = serde_json::from_value(base_manifest()).unwrap();
+        assert_eq!(omitted.version, None);
+        omitted.validate().unwrap();
+        assert!(
+            serde_json::to_value(&omitted)
+                .unwrap()
+                .get("version")
+                .is_none()
+        );
+
+        let mut with_version = base_manifest();
+        with_version["version"] = json!("0.3.0-beta.1");
+        let parsed: Manifest = serde_json::from_value(with_version).unwrap();
+        assert_eq!(parsed.version.as_deref(), Some("0.3.0-beta.1"));
+        parsed.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["version"],
+            json!("0.3.0-beta.1")
+        );
+
+        for invalid in ["", "   ", "1.0.0\n", &"1".repeat(65)] {
+            let mut bad = base_manifest();
+            bad["version"] = json!(invalid);
+            let parsed: Manifest = serde_json::from_value(bad).unwrap();
+            assert!(
+                parsed.validate().is_err(),
+                "expected invalid version {invalid:?} to fail validation"
+            );
+        }
     }
 }

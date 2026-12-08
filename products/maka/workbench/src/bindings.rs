@@ -1057,6 +1057,16 @@ impl ApplicationHost {
         execute(owner, community::search(query, page, locale)).await
     }
 
+    pub async fn community_plugin(
+        this: Instance<Self>,
+        repo: String,
+        locale: String,
+    ) -> Result<community::Repository, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner, community::inspect(repo, locale)).await
+    }
+
     pub async fn installed_applications(this: Instance<Self>) -> Result<Vec<String>, String> {
         let owner = this.with(|host| host.owner.clone());
         drop(this);

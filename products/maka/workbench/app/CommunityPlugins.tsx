@@ -33,6 +33,12 @@ import {
 import { Button, C, captionTextStyle, quietFocusStyle, radius, fontWeights } from './ui';
 import { currentLocale, tr } from './locale';
 
+import {
+  formatVersionLabel,
+  formatVersionTransition,
+  groupInstalledVersion,
+  hasAvailableUpdate,
+} from './pluginLifecycle';
 import type {
   CommunityPluginCategory,
   CommunityPluginRepo,
@@ -169,11 +175,26 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
           <Each of={filtered()} key={(r: CommunityPluginRepo) => r.name}>
             {(r) => {
               const installing = () => props.owner.installingCommunity() === r().name;
-              const installed = () =>
-                r().installable ? props.owner.communityInstance(r().name, r().id) : undefined;
+              const updating = () => props.owner.updatingCommunity() === r().name;
+              const installedGroup = () =>
+                r().installable ? props.owner.communityGroup(r().name, r().id) : undefined;
+              const updateAvailable = () => {
+                const group = installedGroup();
+                return !!group && hasAvailableUpdate(group, r());
+              };
+              const versionTransition = () => {
+                const group = installedGroup();
+                return group
+                  ? formatVersionTransition(groupInstalledVersion(group), r().version)
+                  : null;
+              };
+              const installedVersionLabel = () => {
+                const group = installedGroup();
+                return group ? formatVersionLabel(groupInstalledVersion(group)) : null;
+              };
               return (
                 <If
-                  when={r().installable && !installing() && !!installed()}
+                  when={r().installable && !installing() && !!installedGroup()}
                   else={
                     <SettingsRow
                       label={r().title || r().name}
@@ -211,31 +232,85 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                     />
                   }
                 >
-                  <SettingsRow
-                    label={r().title || r().name}
-                    description={r().description}
-                    accessibilityLabel={tr('Open plugin {name}', {
-                      name: r().title || r().name,
-                    })}
-                    disabled={props.owner.disabled()}
-                    opens
-                    trailing={
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <Icon name="check" color={C.secondary} size={14} />
-                        <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                          {tr('Installed')}
-                        </Text>
-                      </View>
+                  <If
+                    when={updating() || updateAvailable()}
+                    else={
+                      <SettingsRow
+                        label={r().title || r().name}
+                        description={r().description}
+                        accessibilityLabel={tr('Open plugin {name}', {
+                          name: r().title || r().name,
+                        })}
+                        disabled={props.owner.disabled()}
+                        opens
+                        trailing={
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <If when={installedVersionLabel()}>
+                              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                                {installedVersionLabel()!}
+                              </Text>
+                            </If>
+                            <Icon name="check" color={C.secondary} size={14} />
+                            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                              {tr('Installed')}
+                            </Text>
+                          </View>
+                        }
+                        onPress={() => {
+                          const group = installedGroup();
+                          if (group)
+                            props.owner.open({
+                              request: props.owner.action(),
+                              instance: group.primary.instance,
+                            });
+                        }}
+                      />
                     }
-                    onPress={() => {
-                      const target = installed();
-                      if (target)
-                        props.owner.open({
-                          request: props.owner.action(),
-                          instance: target.instance,
-                        });
-                    }}
-                  />
+                  >
+                    <SettingsRow
+                      label={r().title || r().name}
+                      description={r().description}
+                      status={versionTransition() ?? tr('Update available')}
+                      trailing={
+                        <If
+                          when={updating()}
+                          else={
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                              <SettingsButton
+                                label={tr('Update')}
+                                tone="primary"
+                                disabled={props.owner.disabled()}
+                                onPress={() => {
+                                  const group = installedGroup();
+                                  if (group) void props.owner.updateCommunity(r().name, group);
+                                }}
+                              />
+                              <SettingsButton
+                                label={tr('Details')}
+                                tone="quiet"
+                                disabled={props.owner.disabled()}
+                                onPress={() => {
+                                  const group = installedGroup();
+                                  if (group)
+                                    props.owner.open({
+                                      request: props.owner.action(),
+                                      instance: group.primary.instance,
+                                    });
+                                }}
+                              />
+                            </View>
+                          }
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <LoadingIndicator size={14} label={tr('Updating…')} />
+                            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                              {tr('Updating…')}
+                            </Text>
+                          </View>
+                        </If>
+                      }
+                    />
+                  </If>
                 </If>
               );
             }}
