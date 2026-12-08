@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.acp-executor',
   displayName: 'ACP agents',
+  icon: 'terminal',
   description: 'Run agents through the Agent Client Protocol.',
   application: {
     host: {

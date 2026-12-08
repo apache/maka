@@ -25,63 +25,15 @@ import { C } from './ui';
 
 type Mark = Parameters<typeof Icon>[0]['name'] | 'maka';
 
-// Package identities persist even when a plugin is disabled and its commands are unmounted.
-const packageMarks: Readonly<Partial<Record<string, Mark>>> = {
-  'maka.workbench': 'maka',
-  'maka.conversations': 'maka',
-  'maka.composer': 'edit',
-  'maka.applications': 'app',
-  'maka.calculator': 'calculator',
-  'maka.clipboard-history': 'clipboard',
-  'maka.dictation': 'mic',
-  'maka.symbols': 'symbol',
-  'maka.quick-library': 'folder',
-  'maka.quick-chat': 'maka',
-  'maka.quick-qa': 'maka',
-  'maka.file-search': 'file',
-  'maka.screenshot': 'camera',
-  'maka.agent.agent': 'bot',
-  'maka.agent.acp-executor': 'terminal',
-  'maka.agent.gateway': 'link',
-  'maka.agent.deployment-gateway': 'link',
-  'maka.agent.recovery-gateway': 'refresh',
-  'maka.agent.host-deployment-manager': 'settings',
-  'maka.application.host-logs': 'text',
-  'maka.agent.settings': 'settings',
-  'maka.agent.settings-authentication': 'lock',
-  'maka.agent.settings-setup': 'settings',
-  'maka.agent.forms': 'clipboard',
-  'maka.agent.questions': 'conversation',
-  'maka.agent.receipts': 'check',
-  'maka.agent.skills': 'archive',
-  'maka.agent.workspace-files': 'folder',
-  'maka.agent.workspace-web': 'globe',
-  'maka.agent.workspace-computer': 'inspector',
-  'maka.agent.workspace-processes': 'terminal',
-  'maka.agent.protocol-processes': 'code',
-  'maka.agent.workspace-decisions-api': 'approval',
-};
-const libraryMarks: Readonly<Partial<Record<string, Mark>>> = {
-  links: 'link',
-  notes: 'note',
-  snippets: 'snippet',
-};
+const isMark = (value: string): value is Mark => value === 'maka' || isIconName(value);
 
 export function PluginIcon(props: {
-  packageId: string;
   icon?: string | null;
-  toolId?: string;
   entry?: QuickEntry | undefined;
   muted: boolean;
 }) {
-  const name = () =>
-    props.entry?.icon ??
-    (props.icon && isIconName(props.icon) ? props.icon : undefined) ??
-    (props.packageId === 'maka.quick-library' && props.toolId
-      ? libraryMarks[props.toolId]
-      : undefined) ??
-    packageMarks[props.packageId] ??
-    'app';
+  const name = (): Mark =>
+    props.entry?.icon ?? (props.icon && isMark(props.icon) ? props.icon : undefined) ?? 'app';
   const image = () => props.entry?.image?.();
   return (
     <View

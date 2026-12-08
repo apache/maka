@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.clipboard-history',
   displayName: 'Clipboard History',
+  icon: 'clipboard',
   description:
     'Type "cb" in the quick launcher on macOS or Windows to copy recent text, images, PDFs and files again. History stays in memory and skips copies marked private.',
   application: {

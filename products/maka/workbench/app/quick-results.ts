@@ -28,11 +28,27 @@ export type Usage = Readonly<Record<string, Used>>;
 const weight = (used: Used | undefined) =>
   used === undefined ? 0 : Math.min(used.uses, 50) + Math.min(used.lastUsed / 1e13, 1);
 
+export type LegacyLibraryToolId = 'links' | 'snippets' | 'notes';
+
+export const LEGACY_LIBRARY_ITEMS_KEY = 'maka.quick-library.items';
+const LEGACY_LIBRARY_USAGE_PREFIX = 'quick-library-ui/tool/';
+
 const LEGACY_USAGE_KEYS: readonly (readonly [legacy: string, current: string])[] = [
   ['conversations-ui/quickConversations/history', 'quick-qa-ui/tool/history'],
   ['conversations-ui/quickConversations/bot', 'quick-chat-ui/tool/bot'],
   ['conversations-ui/quickConversations/sessions', 'quick-chat-ui/tool/sessions'],
+  ['quick-library-ui/tool/links', 'quick-library-ui/links/links'],
+  ['quick-library-ui/tool/snippets', 'quick-library-ui/snippets/snippets'],
+  ['quick-library-ui/tool/notes', 'quick-library-ui/notes/notes'],
 ];
+
+const STATIC_LEGACY_LIBRARY_IDS = new Set(['links', 'snippets', 'notes']);
+
+const LIBRARY_KIND_TO_TOOL_ID: Readonly<Record<string, LegacyLibraryToolId>> = {
+  link: 'links',
+  snippet: 'snippets',
+  note: 'notes',
+};
 
 export function parseUsage(stored: string | null): Usage {
   if (stored === null) return {};
@@ -42,7 +58,43 @@ export function parseUsage(stored: string | null): Usage {
   return parsed as Usage;
 }
 
-export function migrateUsage(usage: Usage): { value: Usage; migrated: boolean } {
+export function hasLegacyLibraryItemUsage(usage: Usage): boolean {
+  return Object.keys(usage).some(
+    (key) =>
+      key.startsWith(LEGACY_LIBRARY_USAGE_PREFIX) &&
+      !STATIC_LEGACY_LIBRARY_IDS.has(key.slice(LEGACY_LIBRARY_USAGE_PREFIX.length)),
+  );
+}
+
+export function parseLibraryToolKinds(
+  stored: string | null,
+): ReadonlyMap<string, LegacyLibraryToolId> {
+  const map = new Map<string, LegacyLibraryToolId>();
+  if (stored === null) return map;
+  const parsed: unknown = JSON.parse(stored);
+  if (!Array.isArray(parsed)) throw new Error('Quick library items are damaged.');
+  for (const item of parsed) {
+    if (typeof item !== 'object' || item === null) continue;
+    const { id, kind } = item as { id?: unknown; kind?: unknown };
+    if (typeof id !== 'string' || typeof kind !== 'string') continue;
+    const toolId = LIBRARY_KIND_TO_TOOL_ID[kind];
+    if (toolId) map.set(id, toolId);
+  }
+  return map;
+}
+
+function mergeUsed(existing: Used | undefined, legacy: Used): Used {
+  if (existing === undefined) return legacy;
+  return {
+    uses: existing.uses + legacy.uses,
+    lastUsed: Math.max(existing.lastUsed, legacy.lastUsed),
+  };
+}
+
+export function migrateUsage(
+  usage: Usage,
+  libraryKinds?: ReadonlyMap<string, LegacyLibraryToolId> | null,
+): { value: Usage; migrated: boolean } {
   let migrated = false;
   let next: Record<string, Used> | null = null;
   for (const [legacyKey, currentKey] of LEGACY_USAGE_KEYS) {
@@ -54,6 +106,22 @@ export function migrateUsage(usage: Usage): { value: Usage; migrated: boolean } 
       next[currentKey] = legacy;
     }
     migrated = true;
+  }
+  if (libraryKinds !== undefined && libraryKinds !== null) {
+    const source = next ?? usage;
+    for (const key of Object.keys(source)) {
+      if (!key.startsWith(LEGACY_LIBRARY_USAGE_PREFIX)) continue;
+      if (next === null) next = { ...usage };
+      const legacy = next[key];
+      delete next[key];
+      const itemId = key.slice(LEGACY_LIBRARY_USAGE_PREFIX.length);
+      const toolId = libraryKinds.get(itemId);
+      if (legacy !== undefined && toolId) {
+        const currentKey = `quick-library-ui/${toolId}/${itemId}`;
+        next[currentKey] = mergeUsed(next[currentKey], legacy);
+      }
+      migrated = true;
+    }
   }
   return { value: next ?? usage, migrated };
 }

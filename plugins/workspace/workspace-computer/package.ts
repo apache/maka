@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.workspace-computer',
   displayName: 'Computer Use',
+  icon: 'inspector',
   description:
     'Observe and control the selected desktop and available browsers with session approval.',
   application: {

@@ -24,6 +24,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.quick-chat',
   displayName: 'Quick Chat',
+  icon: 'maka',
   description:
     'Chat with Maka Bot, resume recent sessions, or start a new conversation with a role from the quick launcher.',
   application: {

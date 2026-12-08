@@ -24,6 +24,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.quick-qa',
   displayName: 'Quick Q&A',
+  icon: 'maka',
   description:
     'Ask a quick question from the quick launcher, browse recent Q&A history, and continue any thread as a full conversation.',
   application: {

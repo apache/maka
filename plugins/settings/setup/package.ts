@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.settings-setup',
   displayName: 'Connection setup',
+  icon: 'settings',
   description: 'Discover and configure model provider connections.',
   application: {
     host: native(sdk.nativeImplementations.settingsSetup),
