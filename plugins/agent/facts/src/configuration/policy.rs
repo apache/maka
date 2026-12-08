@@ -60,6 +60,8 @@ pub struct RuntimePolicy {
     pub decisions: DecisionPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<LanguagePreference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_templates: Vec<PromptTemplate>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +115,7 @@ impl Default for RuntimePolicy {
             },
             external_agents: ExternalAgents::default(),
             decisions: DecisionPolicy::default(),
+            prompt_templates: Vec::new(),
         }
     }
 }
@@ -141,6 +144,7 @@ pub enum RuntimePolicyMutation {
     SetShell { value: ShellPolicy },
     SetExternalAgents { value: ExternalAgents },
     SetDecisions { value: DecisionPolicy },
+    SetPromptTemplates { value: Vec<PromptTemplate> },
     PatchAgentSettings { value: AgentSettingsPatch },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

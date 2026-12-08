@@ -18,20 +18,21 @@
  */
 
 import { effect, platform, signal, Text, untracked, View } from 'nsh';
+import type { GeneralSettingsOwner } from './generalSettingsState';
 import { tr } from './locale';
+import { LoadingIndicator } from './Loading';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
-import { initializePromptTemplates, promptTemplates } from './promptTemplates';
 import {
-  conflictsWithBuiltinSlashCommand,
+  deletePromptTemplate,
   matchPromptTemplates,
   promptTemplateDetail,
+  upsertPromptTemplate,
   validatePromptTemplateDraft,
   type PromptTemplate,
 } from './promptTemplatesCore';
 import { SettingsAnchor } from './SettingsAnchor';
 import { SettingsEditor, SettingsField } from './SettingsField';
 import {
-  RowLine,
   SettingsBody,
   SettingsButton,
   SettingsConfirm,
@@ -40,10 +41,9 @@ import {
   SettingsRow,
   SettingsSearch,
   SettingsSection,
-  settingsInset,
 } from './SettingsPage';
 import { errorText, renderText } from './text';
-import { C, fontSizes, fontWeights, menuDetailTextStyle } from './ui';
+import { C, fontSizes, fontWeights } from './ui';
 
 type TemplateDraft = {
   id: string | null;
@@ -53,8 +53,11 @@ type TemplateDraft = {
   original: { name: string; title: string; content: string } | null;
 };
 
-export function PromptTemplatesSettings(props: { createTrigger?: () => number } = {}) {
-  void initializePromptTemplates();
+export function PromptTemplatesSettings(props: {
+  owner: GeneralSettingsOwner;
+  reservedSlashTriggers: () => ReadonlySet<string>;
+  createTrigger?: () => number;
+}) {
   const query = signal('');
   const editor = signal<TemplateDraft | null>(null);
   const deleting = signal<PromptTemplate | null>(null);
@@ -72,8 +75,15 @@ export function PromptTemplatesSettings(props: { createTrigger?: () => number } 
     composingContent.set(false);
   };
 
+  const loaded = () => props.owner.facts() !== null;
+  const all = () => props.owner.facts()?.promptTemplates ?? [];
+  const filtered = () => matchPromptTemplates(all(), query());
+  const loadFailure = () => (props.owner.facts() === null ? props.owner.loadError() : null);
+  const saving = () => props.owner.busy();
+  const blocked = () => props.owner.blocked();
+
   const openCreate = () => {
-    if (promptTemplates.status() === 'failed') return;
+    if (!loaded() || blocked()) return;
     resetComposing();
     saveError.set(null);
     discarding.set(false);
@@ -112,18 +122,10 @@ export function PromptTemplatesSettings(props: { createTrigger?: () => number } 
     }
   });
 
-  const all = () => promptTemplates.templates();
-  const filtered = () => matchPromptTemplates(all(), query());
-  const loadFailure = () => {
-    const current = promptTemplates.failure();
-    return current?.operation === 'load' ? current : null;
-  };
-  const saving = () => promptTemplates.saving();
-
   const validation = () => {
     const draft = editor();
     if (!draft) return null;
-    return validatePromptTemplateDraft(draft, all(), draft.id);
+    return validatePromptTemplateDraft(draft, all(), draft.id, props.reservedSlashTriggers());
   };
 
   const dirty = () => {
@@ -150,8 +152,11 @@ export function PromptTemplatesSettings(props: { createTrigger?: () => number } 
     if (!draft || !result || !draft.name.trim()) return undefined;
     if (result.nameIssue === 'empty' || result.nameIssue === 'invalid') {
       return tr(
-        'Use lowercase letters, numbers, dots, underscores, or hyphens, starting with a letter or number (up to 48 characters).',
+        'Use lowercase letters, numbers, dots, underscores, or hyphens, starting with a letter or number.',
       );
+    }
+    if (result.nameIssue === 'reserved') {
+      return tr('/{name} is reserved by a built-in command.', { name: result.name });
     }
     if (result.nameIssue === 'duplicate') {
       return tr('A template named /{name} already exists.', { name: result.name });
@@ -159,10 +164,17 @@ export function PromptTemplatesSettings(props: { createTrigger?: () => number } 
     return undefined;
   };
 
+  const updateDraft = (patch: Partial<Pick<TemplateDraft, 'name' | 'title' | 'content'>>) => {
+    const draft = editor();
+    if (!draft) return;
+    saveError.set(null);
+    editor.set({ ...draft, ...patch });
+  };
+
   const closeEditorImmediately = () => {
     resetComposing();
-    saveError.set(null);
     discarding.set(false);
+    saveError.set(null);
     editor.set(null);
   };
 
@@ -176,71 +188,67 @@ export function PromptTemplatesSettings(props: { createTrigger?: () => number } 
   };
 
   const handleEditorEscape = () => {
-    if (anyComposing() || saving() || deleting() !== null || discarding()) return;
+    if (anyComposing()) return;
     requestCloseEditor();
   };
 
   const saveEditor = async () => {
     const draft = editor();
     const result = validation();
-    if (!draft || !result || !result.valid || !dirty() || saving()) return;
+    if (!draft || !result?.valid || saving() || blocked()) return;
     saveError.set(null);
-    const outcome = await promptTemplates.save(
-      {
-        name: draft.name,
-        title: draft.title,
-        content: draft.content,
-      },
-      draft.id,
-    );
-    if (!outcome.ok) {
-      saveError.set(
-        renderText(errorText(outcome.reason, 'Could not load or save prompt templates.')),
+    try {
+      const { templates } = upsertPromptTemplate(
+        all(),
+        {
+          name: draft.name,
+          title: draft.title,
+          content: draft.content,
+        },
+        { id: draft.id, reservedTriggers: props.reservedSlashTriggers() },
       );
-      return;
+      const outcome = await props.owner.savePromptTemplates(templates);
+      if (outcome.ok) {
+        closeEditorImmediately();
+      } else {
+        saveError.set(
+          renderText(errorText(outcome.reason, 'Could not load or save prompt templates.')),
+        );
+      }
+    } catch (reason) {
+      saveError.set(renderText(errorText(reason, 'Could not load or save prompt templates.')));
     }
-    if (editor() === draft) closeEditorImmediately();
-  };
-
-  const updateDraft = (patch: Partial<Pick<TemplateDraft, 'name' | 'title' | 'content'>>) => {
-    const draft = editor();
-    if (!draft) return;
-    saveError.set(null);
-    editor.set({ ...draft, ...patch });
-  };
-
-  const requestDelete = (target: PromptTemplate) => {
-    deleteError.set(null);
-    deleting.set(target);
   };
 
   const requestDeleteFromEditor = () => {
     const draft = editor();
-    if (!draft?.id || saving()) return;
-    const target = all().find((item) => item.id === draft.id);
-    if (!target) return;
-    requestDelete(target);
+    if (!draft?.id || saving() || blocked()) return;
+    const current = all().find((item) => item.id === draft.id);
+    if (!current) return;
+    deleteError.set(null);
+    deleting.set(current);
   };
 
   const confirmDelete = async () => {
     const target = deleting();
-    if (!target || saving()) return;
+    if (!target || saving() || blocked()) return;
     deleteError.set(null);
-    const outcome = await promptTemplates.remove(target.id);
-    if (!outcome.ok) {
+    const next = deletePromptTemplate(all(), target.id);
+    const outcome = await props.owner.savePromptTemplates(next);
+    if (outcome.ok) {
+      deleting.set(null);
+      deleteError.set(null);
+      if (editor()?.id === target.id) {
+        closeEditorImmediately();
+      }
+    } else {
       deleteError.set(
         renderText(errorText(outcome.reason, 'Could not load or save prompt templates.')),
       );
-      return;
     }
-    if (deleting()?.id === target.id) deleting.set(null);
-    if (editor()?.id === target.id) closeEditorImmediately();
   };
 
   const discardName = () => {
-    const draft = editor();
-    if (!draft) return undefined;
-    if (draft.original) return `/${draft.original.name}`;
     const normalized = validation()?.name;
     return normalized ? `/${normalized}` : tr('New template');
   };
@@ -251,9 +259,9 @@ export function PromptTemplatesSettings(props: { createTrigger?: () => number } 
         <If when={loadFailure() !== null}>
           <SettingsProblem
             message={renderText(
-              errorText(loadFailure()?.reason, 'Could not load or save prompt templates.'),
+              errorText(loadFailure(), 'Could not load or save prompt templates.'),
             )}
-            retry={() => void promptTemplates.initialize()}
+            retry={() => props.owner.reloadPromptTemplates()}
           />
         </If>
         <If when={all().length > 0}>
@@ -261,53 +269,29 @@ export function PromptTemplatesSettings(props: { createTrigger?: () => number } 
         </If>
         <SettingsAnchor id="prompt-templates">
           <SettingsSection title={tr('Prompt templates')}>
+            <If when={!loaded() && props.owner.loading()}>
+              <LoadingIndicator />
+            </If>
             <Each of={filtered()} key={(item) => item.id}>
               {(item) => (
                 <SettingsAnchor id={`prompt-template:${item().id}`}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                    <RowLine />
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <SettingsRow
-                        label={`/${item().name}`}
-                        description={promptTemplateDetail(item())}
-                        status={
-                          conflictsWithBuiltinSlashCommand(item().name)
-                            ? tr('Conflicts with built-in command')
-                            : undefined
-                        }
-                        accessibilityLabel={tr('Edit /{name}', { name: item().name })}
-                        opens
-                        line={false}
-                        onPress={() => openEdit(item())}
-                      />
-                    </View>
-                    <View
-                      style={{
-                        paddingHorizontal: settingsInset,
-                        alignSelf: 'stretch',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <SettingsButton
-                        label={tr('Delete')}
-                        tone="quiet"
-                        accessibilityLabel={tr('Delete /{name}', { name: item().name })}
-                        onPress={() => requestDelete(item())}
-                      />
-                    </View>
-                  </View>
+                  <SettingsRow
+                    label={`/${item().name}`}
+                    description={promptTemplateDetail(item())}
+                    status={
+                      props.reservedSlashTriggers().has(item().name)
+                        ? tr('Conflicts with built-in command')
+                        : undefined
+                    }
+                    accessibilityLabel={tr('Edit /{name}', { name: item().name })}
+                    opens
+                    onPress={() => openEdit(item())}
+                  />
                 </SettingsAnchor>
               )}
             </Each>
-            <If when={promptTemplates.status() === 'ready' && all().length === 0}>
-              <SettingsRow
-                label={tr('No prompt templates yet.')}
-                tone="muted"
-                trailing={
-                  <SettingsButton label={tr('New template')} tone="primary" onPress={openCreate} />
-                }
-              />
+            <If when={loaded() && all().length === 0}>
+              <SettingsRow label={tr('No prompt templates yet.')} tone="muted" />
             </If>
             <If when={all().length > 0 && filtered().length === 0}>
               <SettingsRow label={tr('No matching prompt templates.')} tone="muted" />
@@ -334,20 +318,7 @@ export function PromptTemplatesSettings(props: { createTrigger?: () => number } 
               disabled={saving()}
               autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
               error={nameError()}
-              hint={
-                !nameError() && !validation()?.conflictsWithCommand && validation()?.name
-                  ? tr('Type /{name} in the composer to insert.', { name: validation()!.name })
-                  : undefined
-              }
             />
-            <If when={validation()?.conflictsWithCommand}>
-              <Text style={{ color: C.warning, ...menuDetailTextStyle }}>
-                {tr(
-                  'Conflicts with the built-in /{name} command. Built-in commands take priority at the start of a message.',
-                  { name: validation()?.name ?? '' },
-                )}
-              </Text>
-            </If>
             <SettingsField
               label={tr('Title (optional)')}
               placeholder={tr('Code review')}
@@ -369,7 +340,6 @@ export function PromptTemplatesSettings(props: { createTrigger?: () => number } 
             </Text>
             <SettingsEditor
               label={tr('Prompt')}
-              placeholder={tr('Enter the prompt text to insert…')}
               value={editor()?.content ?? ''}
               change={(value) => updateDraft({ content: value })}
               composing={composingContent.set}
@@ -384,7 +354,7 @@ export function PromptTemplatesSettings(props: { createTrigger?: () => number } 
               <SettingsButton
                 label={tr('Delete')}
                 tone="danger"
-                disabled={saving()}
+                disabled={saving() || blocked()}
                 onPress={requestDeleteFromEditor}
               />
             </If>
@@ -398,7 +368,7 @@ export function PromptTemplatesSettings(props: { createTrigger?: () => number } 
             <SettingsButton
               label={tr('Save')}
               tone="primary"
-              disabled={!validation()?.valid || !dirty() || saving()}
+              disabled={!validation()?.valid || !dirty() || saving() || blocked()}
               onPress={() => void saveEditor()}
             />
           </DialogFooter>
@@ -420,7 +390,7 @@ export function PromptTemplatesSettings(props: { createTrigger?: () => number } 
           error={deleteError() ?? undefined}
           confirm={tr('Delete')}
           destructive
-          disabled={saving()}
+          disabled={saving() || blocked()}
           onConfirm={() => void confirmDelete()}
           onCancel={() => {
             deleteError.set(null);

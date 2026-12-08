@@ -41,7 +41,6 @@ import type { WorkspaceViewHandle } from '../../../../packages/plugin-sdk/src/wo
 import { RoomView } from './RoomView';
 import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
 import { initializeComposerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
-import { initializePromptTemplates } from '../../../../products/maka/workbench/app/promptTemplates';
 import { initializeSidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import {
   createRoomPeople,
@@ -57,7 +56,6 @@ import { createText, errorText } from '../../../../products/maka/workbench/app/t
 export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const host = createHost(context.application);
   initializeComposerToolbar();
-  initializePromptTemplates();
   initializeSidebarPreferences();
   const sides = signal<ReturnType<typeof createConversationUi>[]>([]);
   const rooms = signal<

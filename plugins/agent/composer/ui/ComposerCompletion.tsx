@@ -63,11 +63,13 @@ import {
 } from '../../../../products/maka/workbench/app/ComposerEditor';
 import { promptTemplates } from '../../../../products/maka/workbench/app/promptTemplates';
 import {
+  createPendingTemplateInsert,
+  matchPendingTemplateInsert,
   matchPromptTemplates,
   matchSlashCommands,
-  mergeLeadingSlashMatches,
   promptTemplateDetail,
-  promptTemplateEdit,
+  resolveSlashCompletionItems,
+  type PendingTemplateInsert,
   type PromptTemplate,
 } from '../../../../products/maka/workbench/app/promptTemplatesCore';
 
@@ -158,14 +160,7 @@ export function createComposerCompletion(options: Options) {
   let serial = 0;
   let current: Read | null = null;
   let dismissed: Pick<Read, 'owner' | 'editor' | 'text' | 'selection'> | null = null;
-  let pendingInsert: {
-    owner: Owner;
-    editor: ComposerEditor;
-    beforeText: string;
-    beforeSelection: Selection;
-    afterText: string;
-    afterSelection: Selection;
-  } | null = null;
+  let pendingInsert: PendingTemplateInsert<Owner, ComposerEditor> | null = null;
   let wanted: Read | null = null;
   let querying = false;
   let alive = true;
@@ -217,25 +212,8 @@ export function createComposerCompletion(options: Options) {
     dismissed.editor === context.editor &&
     dismissed.text === context.text &&
     sameSelection(dismissed.selection, context.selection);
-  const matchPendingInsert = (
-    context: Pick<Read, 'owner' | 'editor' | 'text' | 'selection'>,
-  ): 'none' | 'transit' | 'settled' => {
-    if (!pendingInsert) return 'none';
-    if (pendingInsert.owner !== context.owner || pendingInsert.editor !== context.editor)
-      return 'none';
-    if (
-      context.text === pendingInsert.afterText &&
-      sameSelection(context.selection, pendingInsert.afterSelection)
-    ) {
-      return 'settled';
-    }
-    const textMatches =
-      context.text === pendingInsert.beforeText || context.text === pendingInsert.afterText;
-    const selectionMatches =
-      sameSelection(context.selection, pendingInsert.beforeSelection) ||
-      sameSelection(context.selection, pendingInsert.afterSelection);
-    return textMatches && selectionMatches ? 'transit' : 'none';
-  };
+  const matchPendingInsert = (context: Pick<Read, 'owner' | 'editor' | 'text' | 'selection'>) =>
+    matchPendingTemplateInsert(pendingInsert, context);
   const hide = () => {
     stopFile();
     current = null;
@@ -383,11 +361,11 @@ export function createComposerCompletion(options: Options) {
     if (read.source === 'commands') return commandRows(read);
     if (read.source === 'prompts') return promptRows(read);
     if (read.source === 'slash') {
-      if (!read.token?.leading) return promptRows(read);
-      return mergeLeadingSlashMatches(
+      return resolveSlashCompletionItems(
         eligibleCommands(read),
         promptTemplates.templates(),
         read.query,
+        Boolean(read.token?.leading),
       ).map((item) =>
         item.kind === 'command' ? commandRow(read, item.command) : promptRow(read, item.template),
       );
@@ -867,17 +845,14 @@ export function createComposerCompletion(options: Options) {
       return;
     }
     if (item.kind === 'template') {
-      const edit = promptTemplateEdit(read.text, read.selection, read.token, item.content);
-      const afterText = read.text.slice(0, edit.start) + edit.text + read.text.slice(edit.end);
-      const afterCaret = edit.start + edit.text.length;
-      const inserted = {
+      const { edit, pending: inserted } = createPendingTemplateInsert({
         owner: read.owner,
         editor: read.editor,
-        beforeText: read.text,
-        beforeSelection: { ...read.selection },
-        afterText,
-        afterSelection: { start: afterCaret, end: afterCaret },
-      };
+        text: read.text,
+        selection: read.selection,
+        token: read.token,
+        content: item.content,
+      });
       close();
       // Suppress immediate re-opening when inserted template text ends with a / or @ token.
       pendingInsert = inserted;

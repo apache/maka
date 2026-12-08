@@ -17,28 +17,12 @@
  * under the License.
  */
 
-export const PROMPT_TEMPLATES_STORAGE_KEY = 'maka.composer.prompt-templates';
-export const PROMPT_TEMPLATE_NAME_MAX_LENGTH = 48;
-export const PROMPT_TEMPLATE_PREVIEW_MAX_LENGTH = 140;
+import {
+  validSelection,
+  type Selection,
+} from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
 
-export const BUILTIN_SLASH_TRIGGERS: ReadonlySet<string> = new Set([
-  'resume',
-  'find',
-  'new',
-  'bot',
-  'workspace',
-  'model',
-  'settings',
-  'files',
-  'goal',
-  'compact',
-  'latest',
-  'history',
-  'activity',
-  'stop',
-  'reset-scale',
-  'skill',
-]);
+export const PROMPT_TEMPLATE_PREVIEW_MAX_LENGTH = 140;
 
 export interface PromptTemplate {
   readonly id: string;
@@ -54,12 +38,11 @@ export interface PromptTemplateInput {
   readonly content: string;
 }
 
-export type PromptTemplateNameIssue = 'empty' | 'invalid' | 'duplicate';
+export type PromptTemplateNameIssue = 'empty' | 'invalid' | 'duplicate' | 'reserved';
 
 export interface PromptTemplateValidation {
   readonly name: string;
   readonly nameIssue: PromptTemplateNameIssue | null;
-  readonly conflictsWithCommand: boolean;
   readonly contentEmpty: boolean;
   readonly valid: boolean;
 }
@@ -71,17 +54,26 @@ export function normalizePromptTemplateName(raw: string): string {
 }
 
 export function isValidPromptTemplateName(name: string): boolean {
-  return name.length <= PROMPT_TEMPLATE_NAME_MAX_LENGTH && SLUG_PATTERN.test(name);
+  return SLUG_PATTERN.test(name);
 }
 
-export function conflictsWithBuiltinSlashCommand(name: string): boolean {
-  return BUILTIN_SLASH_TRIGGERS.has(normalizePromptTemplateName(name));
+export function collectReservedSlashTriggers(
+  triggers: Iterable<string | null | undefined>,
+): Set<string> {
+  const reserved = new Set<string>();
+  for (const trigger of triggers) {
+    if (!trigger) continue;
+    const normalized = normalizePromptTemplateName(trigger);
+    if (normalized) reserved.add(normalized);
+  }
+  return reserved;
 }
 
 export function validatePromptTemplateDraft(
   input: PromptTemplateInput,
   existing: readonly PromptTemplate[],
   editingId?: string | null,
+  reservedTriggers?: ReadonlySet<string>,
 ): PromptTemplateValidation {
   const name = normalizePromptTemplateName(input.name);
   let nameIssue: PromptTemplateNameIssue | null = null;
@@ -89,6 +81,8 @@ export function validatePromptTemplateDraft(
     nameIssue = 'empty';
   } else if (!isValidPromptTemplateName(name)) {
     nameIssue = 'invalid';
+  } else if (reservedTriggers?.has(name)) {
+    nameIssue = 'reserved';
   } else if (existing.some((item) => item.id !== editingId && item.name === name)) {
     nameIssue = 'duplicate';
   }
@@ -96,17 +90,9 @@ export function validatePromptTemplateDraft(
   return {
     name,
     nameIssue,
-    conflictsWithCommand: nameIssue === null && conflictsWithBuiltinSlashCommand(name),
     contentEmpty,
     valid: nameIssue === null && !contentEmpty,
   };
-}
-
-export function promptTemplateDisplayTitle(
-  template: Pick<PromptTemplate, 'name' | 'title'>,
-): string {
-  const trimmed = template.title.trim();
-  return trimmed || template.name;
 }
 
 function isHighSurrogate(code: number): boolean {
@@ -182,76 +168,12 @@ export function promptTemplateDetail(
   return preview ? `${title} · ${preview}` : title;
 }
 
-function sanitizeTemplate(entry: unknown): PromptTemplate | null {
-  if (!entry || typeof entry !== 'object') return null;
-  const record = entry as Record<string, unknown>;
-  if (typeof record.id !== 'string' || !record.id.trim()) return null;
-  if (typeof record.name !== 'string') return null;
-  const name = normalizePromptTemplateName(record.name);
-  if (!isValidPromptTemplateName(name)) return null;
-  if (typeof record.content !== 'string' || !record.content.trim()) return null;
-  const title = typeof record.title === 'string' ? record.title.trim() : '';
-  const updatedAt =
-    typeof record.updatedAt === 'number' &&
-    Number.isFinite(record.updatedAt) &&
-    record.updatedAt >= 0
-      ? Math.floor(record.updatedAt)
-      : 0;
-  return {
-    id: record.id.trim(),
-    name,
-    title,
-    content: record.content,
-    updatedAt,
-  };
+function compareSlug(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 function sortByName(templates: readonly PromptTemplate[]): PromptTemplate[] {
-  return [...templates].sort((a, b) => a.name.localeCompare(b.name));
-}
-
-export function parsePromptTemplates(raw: string | null | undefined): PromptTemplate[] {
-  if (!raw || typeof raw !== 'string') return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return [];
-  }
-  const list = Array.isArray(parsed)
-    ? parsed
-    : parsed &&
-        typeof parsed === 'object' &&
-        Array.isArray((parsed as Record<string, unknown>).templates)
-      ? ((parsed as Record<string, unknown>).templates as unknown[])
-      : null;
-  if (!list) return [];
-
-  const byId = new Map<string, PromptTemplate>();
-  for (const item of list) {
-    const clean = sanitizeTemplate(item);
-    if (!clean) continue;
-    const prev = byId.get(clean.id);
-    if (!prev || clean.updatedAt > prev.updatedAt) {
-      byId.set(clean.id, clean);
-    }
-  }
-
-  const byName = new Map<string, PromptTemplate>();
-  for (const clean of byId.values()) {
-    const prev = byName.get(clean.name);
-    if (!prev || clean.updatedAt > prev.updatedAt) {
-      byName.set(clean.name, clean);
-    }
-  }
-  return sortByName([...byName.values()]);
-}
-
-export function serializePromptTemplates(templates: readonly PromptTemplate[]): string {
-  return JSON.stringify({
-    version: 1,
-    templates: sortByName(templates),
-  });
+  return [...templates].sort((a, b) => compareSlug(a.name, b.name));
 }
 
 function matchRank(template: PromptTemplate, query: string): number {
@@ -319,7 +241,7 @@ export function matchPromptTemplates(
     (a, b) =>
       a.rank - b.rank ||
       b.template.updatedAt - a.template.updatedAt ||
-      a.template.name.localeCompare(b.template.name),
+      compareSlug(a.template.name, b.template.name),
   );
   return scored.map((entry) => entry.template);
 }
@@ -353,7 +275,7 @@ export function mergeLeadingSlashMatches<TCommand extends SlashCommandCandidate>
     (a, b) =>
       a.rank - b.rank ||
       b.template.updatedAt - a.template.updatedAt ||
-      a.template.name.localeCompare(b.template.name),
+      compareSlug(a.template.name, b.template.name),
   );
 
   const commandItems: SlashMatchItem<TCommand>[] = scoredCommands.map(({ command }) => ({
@@ -373,6 +295,21 @@ export function mergeLeadingSlashMatches<TCommand extends SlashCommandCandidate>
     : [...commandItems, ...templateItems];
 }
 
+export function resolveSlashCompletionItems<TCommand extends SlashCommandCandidate>(
+  commands: readonly TCommand[],
+  templates: readonly PromptTemplate[],
+  rawQuery: string,
+  leading: boolean,
+): SlashMatchItem<TCommand>[] {
+  if (!leading) {
+    return matchPromptTemplates(templates, rawQuery).map((template) => ({
+      kind: 'template' as const,
+      template,
+    }));
+  }
+  return mergeLeadingSlashMatches(commands, templates, rawQuery);
+}
+
 function defaultTemplateId(now: number, existing: readonly PromptTemplate[]): string {
   const used = new Set(existing.map((item) => item.id));
   for (let attempt = 0; attempt < 32; attempt += 1) {
@@ -387,19 +324,31 @@ function defaultTemplateId(now: number, existing: readonly PromptTemplate[]): st
 export function upsertPromptTemplate(
   existing: readonly PromptTemplate[],
   input: PromptTemplateInput,
-  options: { id?: string | null; now?: number; createId?: () => string } = {},
+  options: {
+    id?: string | null;
+    now?: number;
+    createId?: () => string;
+    reservedTriggers?: ReadonlySet<string>;
+  } = {},
 ): { templates: PromptTemplate[]; saved: PromptTemplate } {
   const editingId = options.id ?? null;
-  const validation = validatePromptTemplateDraft(input, existing, editingId);
+  const validation = validatePromptTemplateDraft(
+    input,
+    existing,
+    editingId,
+    options.reservedTriggers,
+  );
   if (!validation.valid) {
     throw new Error(
       validation.nameIssue === 'duplicate'
         ? `Duplicate prompt template name: ${validation.name}`
-        : validation.nameIssue === 'empty'
-          ? 'Prompt template name is required.'
-          : validation.nameIssue === 'invalid'
-            ? `Invalid prompt template name: ${validation.name}`
-            : 'Prompt template content is required.',
+        : validation.nameIssue === 'reserved'
+          ? `Reserved command name: ${validation.name}`
+          : validation.nameIssue === 'empty'
+            ? 'Prompt template name is required.'
+            : validation.nameIssue === 'invalid'
+              ? `Invalid prompt template name: ${validation.name}`
+              : 'Prompt template content is required.',
     );
   }
   const now = options.now ?? Date.now();
@@ -425,38 +374,14 @@ export function deletePromptTemplate(
   return existing.filter((item) => item.id !== id);
 }
 
-function isUtf16Boundary(text: string, offset: number): boolean {
-  return (
-    Number.isInteger(offset) &&
-    offset >= 0 &&
-    offset <= text.length &&
-    !(
-      offset > 0 &&
-      offset < text.length &&
-      text.charCodeAt(offset - 1) >= 0xd800 &&
-      text.charCodeAt(offset - 1) <= 0xdbff &&
-      text.charCodeAt(offset) >= 0xdc00 &&
-      text.charCodeAt(offset) <= 0xdfff
-    )
-  );
-}
-
-function isValidUtf16Range(text: string, range: { start: number; end: number }): boolean {
-  return (
-    range.start <= range.end &&
-    isUtf16Boundary(text, range.start) &&
-    isUtf16Boundary(text, range.end)
-  );
-}
-
 export function promptTemplateEdit(
   text: string,
-  selection: { start: number; end: number },
+  selection: Selection,
   token: { start: number; end: number } | null,
   content: string,
 ): { start: number; end: number; text: string } {
   const range = token ?? selection;
-  if (!isValidUtf16Range(text, selection) || !isValidUtf16Range(text, range)) {
+  if (!validSelection(text, selection) || !validSelection(text, range)) {
     throw new RangeError('Invalid UTF-16 completion range.');
   }
   return {
@@ -464,4 +389,62 @@ export function promptTemplateEdit(
     end: range.end,
     text: content,
   };
+}
+
+export interface PendingTemplateInsert<TOwner = unknown, TEditor = unknown> {
+  readonly owner: TOwner;
+  readonly editor: TEditor;
+  readonly beforeText: string;
+  readonly beforeSelection: Selection;
+  readonly afterText: string;
+  readonly afterSelection: Selection;
+}
+
+const sameSelection = (left: Selection, right: Selection) =>
+  left.start === right.start && left.end === right.end;
+
+export function createPendingTemplateInsert<TOwner, TEditor>(input: {
+  owner: TOwner;
+  editor: TEditor;
+  text: string;
+  selection: Selection;
+  token: { start: number; end: number } | null;
+  content: string;
+}): {
+  edit: { start: number; end: number; text: string };
+  pending: PendingTemplateInsert<TOwner, TEditor>;
+} {
+  const edit = promptTemplateEdit(input.text, input.selection, input.token, input.content);
+  const afterText = input.text.slice(0, edit.start) + edit.text + input.text.slice(edit.end);
+  const afterCaret = edit.start + edit.text.length;
+  return {
+    edit,
+    pending: {
+      owner: input.owner,
+      editor: input.editor,
+      beforeText: input.text,
+      beforeSelection: { ...input.selection },
+      afterText,
+      afterSelection: { start: afterCaret, end: afterCaret },
+    },
+  };
+}
+
+export function matchPendingTemplateInsert<TOwner, TEditor>(
+  pending: PendingTemplateInsert<TOwner, TEditor> | null,
+  context: { owner: TOwner; editor: TEditor; text: string; selection: Selection },
+): 'none' | 'transit' | 'settled' {
+  if (!pending) return 'none';
+  if (pending.owner !== context.owner || pending.editor !== context.editor) return 'none';
+  if (
+    context.text === pending.afterText &&
+    sameSelection(context.selection, pending.afterSelection)
+  ) {
+    return 'settled';
+  }
+  const textMatches = context.text === pending.beforeText || context.text === pending.afterText;
+  const selectionMatches =
+    sameSelection(context.selection, pending.beforeSelection) ||
+    sameSelection(context.selection, pending.afterSelection);
+  return textMatches && selectionMatches ? 'transit' : 'none';
 }

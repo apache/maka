@@ -1,4 +1,5 @@
 {
+  "/{name} is reserved by a built-in command.": "/{name} 已被內置命令保留。",
   "64 hex characters": "64 位十六進制字元",
   "A history landmark has no source turn identity.": "歷史導覽位置缺少來源輪次身份。",
   "A shortcut runs the command from any app. Typing the alias finds it; left empty, the built-in alias is used.": "快捷鍵可在任何應用程式中直接執行命令。輸入別名即可找到命令；留空時使用內置別名。",
@@ -82,7 +83,6 @@
   "Configure GitHub token": "設定 GitHub 令牌",
   "Confirming upload…": "正在確認上載…",
   "Conflicts with built-in command": "與內置命令重複",
-  "Conflicts with the built-in /{name} command. Built-in commands take priority at the start of a message.": "與內置命令 /{name} 衝突。在訊息開頭輸入時，內置命令會優先觸發。",
   "Connect to a relay before pairing a device.": "配對裝置前請先連接至中繼。",
   "Connect your computers, browsers, and phones through a Maka Server so all your sessions stay reachable from one place.": "透過 Maka Server 將你的多部電腦、瀏覽器與手機連成一體，隨時在同一處存取全部工作階段。",
   "Connected": "已連接",

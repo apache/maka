@@ -152,6 +152,7 @@ import type {
   ComposerCommand,
 } from '../../../../products/maka/workbench/app/composerCommands';
 import { matchComposerCommand } from '../../../../products/maka/workbench/app/composerCommands';
+import { promptTemplates } from '../../../../products/maka/workbench/app/promptTemplates';
 import { WorkspacePicker } from '../../../../products/maka/workbench/app/WorkspacePicker';
 import {
   ProjectRemoveDialog,
@@ -539,8 +540,15 @@ export function createConversationUi(
   // Reads and writes of the Host default run in order, so an earlier read
   // never replaces a later choice.
   let defaultAccessTask = Promise.resolve();
-  const preferences = async () =>
-    (await host.query('settings', 'assistantPreferences', {})) as SettingsAssistantPreferences;
+  const preferences = async () => {
+    const value = (await host.query(
+      'settings',
+      'assistantPreferences',
+      {},
+    )) as SettingsAssistantPreferences;
+    promptTemplates.observe(value);
+    return value;
+  };
   const refreshDefaultAccess = () => {
     defaultAccessTask = defaultAccessTask.then(async () => {
       try {

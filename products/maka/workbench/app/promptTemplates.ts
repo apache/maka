@@ -17,12 +17,27 @@
  * under the License.
  */
 
-import { signal, Storage } from 'nsh';
-import { sharedPromptTemplatesOwner } from './promptTemplatesStore.ts';
+import { signal } from 'nsh';
+import type { PromptTemplate } from './promptTemplatesCore';
 
-// Independent UI bundles share the window owner, including its in-flight reads and writes.
-export const promptTemplates = sharedPromptTemplatesOwner(
-  globalThis as Record<PropertyKey, unknown>,
-  { storage: Storage, createSignal: signal },
-);
-export const initializePromptTemplates = promptTemplates.initialize;
+const createSharedState = () => ({
+  revision: null as number | null,
+  templates: signal<PromptTemplate[]>([]),
+});
+
+// Settings, conversations, and composer run in independent bundles inside one window VM.
+const OWNER = Symbol.for('maka.prompt-templates');
+const shared = globalThis as {
+  [OWNER]?: ReturnType<typeof createSharedState>;
+};
+const state = (shared[OWNER] ??= createSharedState());
+
+export const promptTemplates = {
+  templates: (): readonly PromptTemplate[] => state.templates(),
+  observe(snapshot: { revision: number; promptTemplates?: readonly PromptTemplate[] }): void {
+    if (!Array.isArray(snapshot.promptTemplates)) return;
+    if (state.revision !== null && snapshot.revision < state.revision) return;
+    state.revision = snapshot.revision;
+    state.templates.set([...snapshot.promptTemplates]);
+  },
+};

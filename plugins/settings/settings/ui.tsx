@@ -80,10 +80,8 @@ import {
   composerToolbar,
   initializeComposerToolbar,
 } from '../../../products/maka/workbench/app/composerToolbar';
-import {
-  initializePromptTemplates,
-  promptTemplates,
-} from '../../../products/maka/workbench/app/promptTemplates';
+import { promptTemplates } from '../../../products/maka/workbench/app/promptTemplates';
+import { collectReservedSlashTriggers } from '../../../products/maka/workbench/app/promptTemplatesCore';
 import {
   initializeUiScale,
   uiScale,
@@ -242,7 +240,6 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const mcp = createMcpSettings(host, operations, configurationWorkspace);
   initializeAppearance();
   initializeComposerToolbar();
-  initializePromptTemplates();
   initializeUiScale(restored?.scale);
   void general.initializeLanguage().catch(operations.report);
   const mountPage = (
@@ -331,6 +328,16 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     blocked: operations.busy,
     recover,
   });
+  const reservedSlashTriggers = () =>
+    collectReservedSlashTriggers(
+      runtime
+        .contributions()
+        .flatMap((contribution) =>
+          contribution.declaration.kind === 'command' && contribution.declaration.trigger
+            ? [contribution.declaration.trigger]
+            : [],
+        ),
+    );
   const invokeOwn = (id: string, argument?: string) => {
     const command = runtime
       .contributions()
@@ -471,7 +478,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               }
               if (request.kind === 'root') {
                 openPromptTemplates.set(false);
-                general.openAppearance({ request, kind: 'promptTemplates' });
+                general.openLocalEditor({ request, kind: 'promptTemplates' });
               }
             });
           });
@@ -529,7 +536,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               action: () =>
                 !adding() &&
                 general.editor()?.kind === 'promptTemplates' &&
-                promptTemplates.status() !== 'failed'
+                general.facts() !== null
                   ? {
                       label: tr('New template'),
                       run: () => createPromptTemplate.set(createPromptTemplate() + 1),
@@ -564,6 +571,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                   <GeneralSettings
                     owner={general}
                     addConnection={() => void open()}
+                    reservedSlashTriggers={reservedSlashTriggers}
                     createPromptTemplate={() => createPromptTemplate()}
                   />
                 }

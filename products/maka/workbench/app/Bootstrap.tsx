@@ -39,7 +39,6 @@ import { installWorkbenchLocaleCatalog } from './localeCatalog';
 import { appIcons, supportsAppIcon } from './appIcons';
 import { initializeAppearance } from './appearance';
 import { initializeComposerToolbar } from './composerToolbar';
-import { initializePromptTemplates } from './promptTemplates';
 import { initializeSidebarPreferences } from './sidebarPreferences';
 import {
   Button,
@@ -110,7 +109,6 @@ function Bootstrap() {
       if (restored()) void appIcons.follow(colorScheme());
     });
   initializeComposerToolbar();
-  initializePromptTemplates();
   initializeSidebarPreferences();
   const plugins = createPlugins();
   return (

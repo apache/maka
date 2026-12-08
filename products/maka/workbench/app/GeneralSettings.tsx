@@ -99,6 +99,7 @@ const avatarChoices = [
 export function GeneralSettings(props: {
   owner: GeneralSettingsOwner;
   addConnection: () => void;
+  reservedSlashTriggers?: () => ReadonlySet<string>;
   createPromptTemplate?: () => number;
 }) {
   const owner = props.owner;
@@ -115,7 +116,13 @@ export function GeneralSettings(props: {
           if (request.kind === 'appIcon') return <AppIconSettings />;
           if (request.kind === 'theme') return <ThemeEditor />;
           if (request.kind === 'promptTemplates')
-            return <PromptTemplatesSettings createTrigger={props.createPromptTemplate} />;
+            return (
+              <PromptTemplatesSettings
+                owner={owner}
+                reservedSlashTriggers={props.reservedSlashTriggers ?? (() => new Set())}
+                createTrigger={props.createPromptTemplate}
+              />
+            );
           if (request.kind === 'predictions')
             return <PredictionSettings owner={owner} request={request} />;
           return <PreferenceEditor owner={owner} request={request} />;
@@ -164,8 +171,11 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
         <SettingsSection title={tr('Appearance & language')}>
           <If when={appearance.supported}>
             <AppearanceRows
-              openTheme={inputAction(owner.openAppearance, { request, kind: 'theme' as const })}
-              openAppIcon={inputAction(owner.openAppearance, { request, kind: 'appIcon' as const })}
+              openTheme={inputAction(owner.openLocalEditor, { request, kind: 'theme' as const })}
+              openAppIcon={inputAction(owner.openLocalEditor, {
+                request,
+                kind: 'appIcon' as const,
+              })}
             />
           </If>
           {/* A terminal without pixel scaling is sized by its font; a desktop window has neither. */}
@@ -326,7 +336,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
               }
               accessibilityLabel={tr('Manage prompt templates')}
               opens
-              onPress={inputAction(owner.openAppearance, {
+              onPress={inputAction(owner.openLocalEditor, {
                 request,
                 kind: 'promptTemplates' as const,
               })}

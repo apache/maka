@@ -27,6 +27,7 @@ import type {
   LanguagePreference,
   MessagePredictionSettings,
   ProfileAvatar,
+  PromptTemplate,
   SettingsAssistantPreferences,
   SettingsPreferencesMutation,
   SettingsPreferencesUpdated,
@@ -34,6 +35,7 @@ import type {
 import type { SettingsOperations } from './settingsOperations';
 import { sameValue } from '../../../../plugins/shared/value';
 import { invalidatePredictionPreferences, observePredictionPreferences } from './messagePrediction';
+import { promptTemplates } from './promptTemplates';
 import { createSettingsDiscard } from './settingsDiscard';
 
 type PreferencesEditor =
@@ -80,7 +82,6 @@ type GlobalEditor = {
   id: number;
   document: { basis: GlobalInstructions; content: string; conflict: boolean } | null;
 };
-// Window-owned pages save as they change and have no server preference form.
 type LocalEditor =
   | { kind: 'theme'; id: number }
   | { kind: 'appIcon'; id: number }
@@ -121,6 +122,7 @@ export function createGeneralSettings(
   const facts = signal<SettingsAssistantPreferences | null>(restored?.facts ?? null);
   const editor = signal<Editor | null>(restored?.editor ?? null);
   const loading = signal(false);
+  const loadError = signal<unknown>(null);
   const view = signal(restored?.view ?? 0);
   let alive = true;
   let enabled = false;
@@ -174,12 +176,22 @@ export function createGeneralSettings(
     loading.set(false);
   };
   const load = async () => {
-    if (!visible() || editor()) return;
+    const form = editor();
+    if (!visible() || (form && form.kind !== 'promptTemplates')) return;
     const generation = ++read;
     const capturedView = view();
-    const owns = () => visible() && generation === read && capturedView === view() && !editor();
+    const owns = () => {
+      const currentForm = editor();
+      return (
+        visible() &&
+        generation === read &&
+        capturedView === view() &&
+        (!currentForm || currentForm.kind === 'promptTemplates')
+      );
+    };
     batch(() => {
       facts.set(null);
+      loadError.set(null);
       loading.set(true);
     });
     try {
@@ -189,11 +201,15 @@ export function createGeneralSettings(
         {},
       );
       observePredictionPreferences(result);
+      promptTemplates.observe(result);
       applyLanguagePreference(result.language ?? 'auto', result.revision, result.resolvedLanguage);
       languageChanged?.(currentLocale());
       if (owns()) facts.set(result);
     } catch (reason) {
-      if (owns()) operations.report(reason);
+      if (owns()) {
+        loadError.set(reason);
+        operations.report(reason);
+      }
     } finally {
       if (owns()) loading.set(false);
     }
@@ -474,6 +490,7 @@ export function createGeneralSettings(
       const result = await host.query('settings', 'assistantPreferences', {});
       if (!alive) return;
       observePredictionPreferences(result);
+      promptTemplates.observe(result);
       applyLanguagePreference(result.language ?? 'auto', result.revision, result.resolvedLanguage);
       languageChanged?.(currentLocale());
     },
@@ -485,6 +502,7 @@ export function createGeneralSettings(
     facts,
     editor,
     loading,
+    loadError,
     busy: operations.busy,
     action,
     navigation: () => JSON.stringify(action()),
@@ -505,7 +523,7 @@ export function createGeneralSettings(
       cancelRead();
       const form = editor();
       if (form?.kind === 'globalInstructions' && !form.document) void loadGlobal(form.id);
-      else if (!form) void load();
+      else if (!form || (form.kind === 'promptTemplates' && !facts())) void load();
     },
     deactivate() {
       const preserveDraft = dirty();
@@ -544,10 +562,80 @@ export function createGeneralSettings(
                         : tr('General'),
     open: ({ request, kind }: { request: GeneralAction; kind: PreferencesEditor['kind'] }) =>
       open(request, kind),
-    openAppearance({ request, kind }: { request: GeneralAction; kind: LocalEditor['kind'] }) {
+    openLocalEditor({ request, kind }: { request: GeneralAction; kind: LocalEditor['kind'] }) {
       if (request.kind !== 'root' || !current(request)) return;
       cancelRead();
       editor.set({ kind, id: view() });
+      if (kind === 'promptTemplates' && facts() === null && visible()) void load();
+    },
+    reloadPromptTemplates() {
+      if (!visible() || operations.busy() || loading()) return;
+      operations.error.set('');
+      void load();
+    },
+    async savePromptTemplates(
+      nextTemplates: PromptTemplate[],
+    ): Promise<{ ok: true } | { ok: false; reason: unknown }> {
+      const currentFacts = facts();
+      if (!currentFacts || blocked()) {
+        return {
+          ok: false,
+          reason: new UiError('Could not load or save prompt templates.'),
+        };
+      }
+      const expectedRevision = currentFacts.revision;
+      let outcome: { ok: true } | { ok: false; reason: unknown } = {
+        ok: false,
+        reason: new UiError('Could not load or save prompt templates.'),
+      };
+      await operations.run(async () => {
+        try {
+          const result: SettingsPreferencesUpdated = await operations.mutate(
+            'settings',
+            'updateAssistantPreferences',
+            {
+              expectedRevision,
+              mutation: { kind: 'prompt_templates', templates: nextTemplates },
+            },
+          );
+          if (!alive) return;
+          switch (result.kind) {
+            case 'committed': {
+              invalidatePredictionPreferences(result.revision);
+              const updated: SettingsAssistantPreferences = {
+                ...currentFacts,
+                revision: result.revision,
+                promptTemplates: nextTemplates,
+              };
+              promptTemplates.observe(updated);
+              facts.set(updated);
+              operations.notice.set(message('Preferences saved.'));
+              outcome = { ok: true };
+              break;
+            }
+            case 'revision_conflict':
+              outcome = {
+                ok: false,
+                reason: new UiError(
+                  'These settings changed elsewhere. Reload before saving again.',
+                ),
+              };
+              void load();
+              break;
+            case 'rejected':
+              outcome = {
+                ok: false,
+                reason: new UiError(
+                  'The Host rejected these preferences. Check the values before saving.',
+                ),
+              };
+              break;
+          }
+        } catch (reason) {
+          outcome = { ok: false, reason };
+        }
+      });
+      return outcome;
     },
     openGlobal(request: GeneralAction) {
       if (request.kind !== 'root' || !current(request) || blocked()) return;
