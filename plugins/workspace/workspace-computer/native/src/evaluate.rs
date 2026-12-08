@@ -226,16 +226,26 @@ impl Computer {
             }
         };
         let closed = runtime.is_closed() || kernel.admission.check_open().is_err();
-        if closed {
+        let retire_error = if closed {
             // The old worker already confirmed durable admission before its
             // observer returned. Retain that exact worker in the task owner.
-            self.retire_kernel(&interaction, &mut kernels).await?;
-        }
-        let state = if closed {
+            self.retire_kernel(&interaction, &mut kernels).await.err()
+        } else {
+            None
+        };
+        let state = if kernels.is_none() {
             ReplState::Fresh
+        } else if kernels
+            .as_ref()
+            .is_some_and(|kernel| kernel.admission.check_open().is_err())
+        {
+            ReplState::ResetRequired
         } else {
             ReplState::Ready
         };
+        if let Some(error) = retire_error {
+            return Err(partial(error, &context, language, state));
+        }
         if let Some(reason) = denied {
             let error = match result {
                 Err(maka_code_runtime::CellAbort::Tool(error))
@@ -860,6 +870,7 @@ impl ToolExecutor for Bridge {
 }
 fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
     const TOTAL_CAP: usize = 16 * 1024;
+    const ELLIPSIS_LINE: &str = "…\n";
     let texts: Vec<String> = outputs
         .into_iter()
         .filter_map(|output| match output {
@@ -871,43 +882,60 @@ fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
         return String::new();
     }
     let mut caps = vec![0usize; texts.len()];
-    let mut order: Vec<usize> = (0..texts.len()).collect();
-    order.sort_by_key(|&index| texts[index].len());
-    let mut remaining = TOTAL_CAP;
-    for (pos, &index) in order.iter().enumerate() {
-        let count = order.len() - pos;
-        let share = remaining / count;
-        let full_cost = texts[index].len() + 1;
-        if full_cost <= share {
-            caps[index] = texts[index].len();
-            remaining -= full_cost;
-        } else {
-            caps[index] = share.saturating_sub("…\n".len());
-            remaining = remaining.saturating_sub(share);
+    if texts.len().saturating_mul(64) <= TOTAL_CAP {
+        let mut order: Vec<usize> = (0..texts.len()).collect();
+        order.sort_by_key(|&index| texts[index].len());
+        let mut remaining = TOTAL_CAP;
+        for (pos, &index) in order.iter().enumerate() {
+            let count = order.len() - pos;
+            let share = remaining / count;
+            let full_cost = texts[index].len() + 1;
+            if full_cost <= share {
+                caps[index] = texts[index].len();
+                remaining -= full_cost;
+            } else {
+                caps[index] = share.saturating_sub(ELLIPSIS_LINE.len());
+                remaining = remaining.saturating_sub(share);
+            }
         }
+    } else {
+        caps.fill(TOTAL_CAP / 4);
     }
     let mut observations = String::new();
+    let mut omitted = false;
     for (text, cap) in texts.into_iter().zip(caps) {
-        if observations.len() >= TOTAL_CAP {
+        let remaining = TOTAL_CAP.saturating_sub(observations.len());
+        if remaining == 0 {
+            omitted = true;
+            break;
+        }
+        if text.len() <= cap && text.len() < remaining {
+            observations.push_str(&text);
+            observations.push('\n');
+            continue;
+        }
+        let content_limit = cap.min(remaining.saturating_sub(ELLIPSIS_LINE.len()));
+        if content_limit == 0 {
+            omitted = true;
             break;
         }
         let mut written = 0;
-        let mut truncated = false;
         for c in text.chars() {
             let len = c.len_utf8();
-            if written + len > cap || observations.len() + len > TOTAL_CAP {
-                truncated = true;
+            if written + len > content_limit {
                 break;
             }
             observations.push(c);
             written += len;
         }
-        if truncated && observations.len() + "…".len() <= TOTAL_CAP {
-            observations.push('…');
+        if written == 0 {
+            omitted = true;
+            break;
         }
-        if observations.len() < TOTAL_CAP {
-            observations.push('\n');
-        }
+        observations.push_str(ELLIPSIS_LINE);
+    }
+    if omitted && observations.len() + ELLIPSIS_LINE.len() <= TOTAL_CAP {
+        observations.push_str(ELLIPSIS_LINE);
     }
     observations
 }
