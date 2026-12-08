@@ -38,6 +38,7 @@ impl Owner {
             let mut runs = owner.store.subscribe_topic(maka_event_log::CommitTopic::RunScheduling);
             let mut previous_error = None;
             let mut retry: Option<Retry> = None;
+            let mut reconciled = false;
             loop {
                 changes.borrow_and_update();
                 queue.borrow_and_update();
@@ -45,13 +46,34 @@ impl Owner {
                 let Some(producer) = owner.producer().await else {
                     return;
                 };
-                let (deadline, error) = match owner.tick_goals().await {
-                    Ok((deadline, errors)) => (deadline, (!errors.is_empty()).then(|| errors.join("\n"))),
-                    Err(error) => {
-                        owner.goals.awake.store(true, Ordering::Release);
-                        (None, Some(error))
+                let mut deadline = None;
+                let mut errors = Vec::new();
+                let mut failed = false;
+                if !reconciled {
+                    match owner.reconcile_removed_goals().await {
+                        Ok(()) => reconciled = true,
+                        Err(error) => {
+                            errors.push(error);
+                            failed = true;
+                        }
                     }
-                };
+                }
+                if reconciled {
+                    match owner.tick_goals().await {
+                        Ok((at, tick_errors)) => {
+                            deadline = at;
+                            errors.extend(tick_errors);
+                        }
+                        Err(error) => {
+                            errors.push(error);
+                            failed = true;
+                        }
+                    }
+                }
+                if failed {
+                    owner.goals.awake.store(true, Ordering::Release);
+                }
+                let error = (!errors.is_empty()).then(|| errors.join("\n"));
                 // A failed tick and a per-Goal error both leave no future deadline,
                 // so retain a bounded retry instead of letting select! sleep forever.
                 retry = if error.is_some() {

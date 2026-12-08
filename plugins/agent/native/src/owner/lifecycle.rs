@@ -187,7 +187,11 @@ impl Owner {
                 .await
                 .map_err(|error| error.to_string())?
             {
-                Some(SessionRetirement::Removed) | None => return Ok(()),
+                Some(SessionRetirement::Removed) => {
+                    self.retire_goal(session).await?;
+                    return Ok(());
+                }
+                None => return Ok(()),
                 Some(SessionRetirement::Removing) => {}
                 _ => return Err("agent_session_retirement_changed".into()),
             }
@@ -218,6 +222,7 @@ impl Owner {
                     self.executors
                         .remove_sessions(&[session.to_owned()])
                         .await?;
+                    self.retire_goal(session).await?;
                     self.durable
                         .release_removed_session(self.run_owner(), session.to_owned())
                         .await
@@ -269,6 +274,39 @@ impl Owner {
                 after = sessions.last().cloned();
             }
         });
+    }
+    pub(super) async fn reconcile_removed_goals(&self) -> Result<(), String> {
+        let sessions = {
+            let _gate = self.goals.gate.lock().await;
+            self.goals
+                .repository
+                .schedule()
+                .await
+                .map_err(|error| error.to_string())?
+                .sessions
+                .into_keys()
+                .collect::<Vec<_>>()
+        };
+        let mut errors = Vec::new();
+        for session in sessions {
+            if self.stop.is_cancelled() {
+                return Ok(());
+            }
+            match self.store.session_retirement(&session).await {
+                Ok(Some(SessionRetirement::Removed)) => {
+                    if let Err(error) = self.retire_goal(&session).await {
+                        errors.push(format!("{session}: {error}"));
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => errors.push(format!("{session}: {error}")),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
     }
 }
 struct SessionLifecycle {
