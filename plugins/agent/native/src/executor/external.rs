@@ -169,12 +169,21 @@ async fn await_closed_task(
         .ok_or(Error::Unknown)
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct AgyUpdateState {
+    in_flight: bool,
+    last_attempt: Option<Instant>,
+}
+
 pub(crate) struct External {
     commands: BTreeMap<NativeRuntime, NativeCommand>,
     queries: Arc<maka_plugin_core::work::resources::Resources>,
     catalog: tokio::sync::Mutex<Catalog>,
     catalog_changes: tokio::sync::watch::Sender<()>,
     usage_limits: tokio::sync::Mutex<UsageLimitsCache>,
+    #[cfg(windows)]
+    agy_update: std::sync::Mutex<AgyUpdateState>,
     stop: CancellationToken,
     endpoints: tokio::sync::Mutex<BTreeMap<(String, NativeRuntime), Arc<mcp::Endpoint>>>,
     root: Arc<RootStore>,
@@ -245,6 +254,8 @@ impl External {
             catalog: tokio::sync::Mutex::new(Catalog::default()),
             catalog_changes: tokio::sync::watch::channel(()).0,
             usage_limits: tokio::sync::Mutex::new(UsageLimitsCache::default()),
+            #[cfg(windows)]
+            agy_update: std::sync::Mutex::new(AgyUpdateState::default()),
             stop: CancellationToken::new(),
             endpoints: tokio::sync::Mutex::new(BTreeMap::new()),
             root: persistence.store().clone(),
@@ -758,6 +769,59 @@ impl External {
         }
         failure.map_or(Ok(()), Err)
     }
+    #[cfg(windows)]
+    fn maybe_update_antigravity(self: &Arc<Self>, cwd: &str) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+        let Some(config) = self.commands.get(&NativeRuntime::Antigravity).cloned() else {
+            return;
+        };
+        if agy::auto_update_disabled(&config) {
+            return;
+        }
+        let Ok(mut ticket) = self.queries.reserve() else {
+            return;
+        };
+        {
+            let mut state = self
+                .agy_update
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.in_flight
+                || state
+                    .last_attempt
+                    .is_some_and(|at| at.elapsed() < agy::UPDATE_INTERVAL)
+            {
+                return;
+            }
+            state.in_flight = true;
+        }
+        let owner = self.clone();
+        let cwd = cwd.to_owned();
+        tokio::spawn(async move {
+            ticket.start();
+            struct ClearInFlight(Arc<External>);
+            impl Drop for ClearInFlight {
+                fn drop(&mut self) {
+                    let mut state = self
+                        .0
+                        .agy_update
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.in_flight = false;
+                    state.last_attempt = Some(Instant::now());
+                }
+            }
+            let _clear = ClearInFlight(owner.clone());
+            let result = agy::background_update(&config, &cwd, owner.stop.child_token()).await;
+            ticket.complete(if matches!(result, Err(Error::CleanupUnconfirmed)) {
+                Err("agy background update cleanup is unconfirmed".into())
+            } else {
+                Ok(())
+            });
+        });
+    }
     pub async fn finish(&self) -> Result<(), String> {
         self.stop.cancel();
         self.catalog.lock().await.invalidate();
@@ -1150,7 +1214,7 @@ impl Call {
         if let Some(dir) = materials.handoff() {
             root_resources.record_materialized_dir(dir);
         }
-        runtime::execute(
+        let result = runtime::execute(
             runtime,
             &owner,
             cwd,
@@ -1161,7 +1225,15 @@ impl Call {
             &mut steering,
             isolated,
         )
-        .await
+        .await;
+        #[cfg(windows)]
+        if runtime == NativeRuntime::Antigravity
+            && !cancellation.is_cancelled()
+            && !binding.observation_retired().is_cancelled()
+        {
+            owner.maybe_update_antigravity(cwd);
+        }
+        result
     }
 }
 

@@ -429,6 +429,15 @@ impl Rig {
         sdk: &Client,
         runtime: &str,
     ) -> Result<DeploymentRef> {
+        self.configure_with_env(anchor, sdk, runtime, &[]).await
+    }
+    async fn configure_with_env(
+        &mut self,
+        anchor: &mut HostClient,
+        sdk: &Client,
+        runtime: &str,
+        extra_env: &[(&str, String)],
+    ) -> Result<DeploymentRef> {
         let node = node_executable().await?;
         let path = self.sandbox.workspace.join("external-codex-cli.mjs");
         tokio::fs::write(&path, include_bytes!("support/external_codex_cli.mjs"))
@@ -451,11 +460,16 @@ impl Rig {
             serde_json::from_value(source).map_err(|error| error.to_string())?;
         let external_path: Vec<String> =
             serde_json::from_value(target["path"].clone()).map_err(|error| error.to_string())?;
+        let mut env = serde_json::Map::from_iter([
+            ("FAKE_CONTROL".into(), json!(self.controller.address)),
+            ("FAKE_ROOT_PID".into(), json!(status.pid.get().to_string())),
+        ]);
+        for (key, value) in extra_env {
+            env.insert((*key).to_owned(), json!(value));
+        }
         let runtime_config = json!({
             "runtimes": {runtime: true},
-            "commands": {runtime: {"executable": node, "args":[path], "env":{
-                "FAKE_CONTROL": self.controller.address, "FAKE_ROOT_PID": status.pid.get().to_string()
-            }}}
+            "commands": {runtime: {"executable": node, "args":[path], "env": env}}
         });
         deployment
             .source
@@ -3846,4 +3860,98 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
         Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
         Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
     }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disable() {
+    let run_scenario = |extra_env: Vec<(&'static str, String)>, expect_update: bool| async move {
+        let mut rig = Rig::new().await.expect("isolated ACP Host");
+        let update_log = rig.sandbox.directory.path().join("agy-update.log");
+        let mut env = extra_env;
+        env.push(("FAKE_AGY_UPDATE_LOG", update_log.display().to_string()));
+        let outcome = AssertUnwindSafe(async {
+            let (mut anchor, bootstrap) = phase("start Host", rig.start()).await?;
+            phase(
+                "enable Antigravity",
+                rig.configure_with_env(&mut anchor, &bootstrap, "antigravity", &env),
+            )
+            .await?;
+            bootstrap.close().await?;
+            rig.clients.pop();
+            let sdk = connect_sdk(&mut rig, &anchor).await?;
+            let (session, first_run) = phase(
+                "run first Antigravity turn",
+                launch(
+                    &sdk,
+                    &rig.sandbox.workspace,
+                    "ACP-followup",
+                    "Windows background update 1",
+                    false,
+                    "antigravity",
+                ),
+            )
+            .await?;
+            phase(
+                "first turn completes",
+                terminal_state(&sdk, &session, &first_run, "completed"),
+            )
+            .await?;
+            if expect_update {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    if let Ok(text) = tokio::fs::read_to_string(&update_log).await
+                        && !text.is_empty()
+                    {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err("expected Windows background agy update to run".into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let second_run = phase(
+                    "run second Antigravity turn inside cooldown",
+                    send_native(
+                        &sdk,
+                        &session,
+                        "ACP-followup",
+                        "Windows background update 2",
+                        false,
+                    ),
+                )
+                .await?;
+                phase(
+                    "second turn completes",
+                    terminal_state(&sdk, &session, &second_run, "completed"),
+                )
+                .await?;
+            }
+            sdk.close().await?;
+            rig.clients.pop();
+            phase(
+                "quit Host and drain queries",
+                rig.hosts[0].quit(&mut anchor),
+            )
+            .await?;
+            let lines = match tokio::fs::read_to_string(&update_log).await {
+                Ok(text) => text.lines().count(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(error.to_string()),
+            };
+            assert_eq!(lines, usize::from(expect_update), "update log lines");
+            Ok::<_, String>(())
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = rig.cleanup().await;
+        match outcome {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+            Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+        }
+    };
+
+    run_scenario(vec![], true).await;
+    run_scenario(vec![("agy_cli_disable_auto_update", "true".into())], false).await;
 }
