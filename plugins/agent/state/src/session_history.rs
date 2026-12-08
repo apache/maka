@@ -235,6 +235,12 @@ pub struct RunReplayStep {
 }
 
 #[derive(Clone, Debug)]
+pub struct RunReplayBatch {
+    pub entries: Vec<RunReplayEntry>,
+    pub consumed: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct RunReplayEntry {
     pub run: RunId,
     pub after_revision: u64,
@@ -684,13 +690,15 @@ impl SessionHistory {
         cut: &HistoryCut,
         covered: Option<u64>,
         runs: Vec<(u64, RunId, u64)>,
-    ) -> Result<Vec<RunReplayEntry>, StoreError> {
+        byte_budget: usize,
+    ) -> Result<RunReplayBatch, StoreError> {
         self.data
             .query(LoadRunsReplayBatch(
                 self.namespace.clone(),
                 cut.clone(),
                 covered,
                 runs,
+                byte_budget,
             ))
             .await
     }
@@ -924,11 +932,12 @@ struct LoadRunsReplayBatch(
     HistoryCut,
     Option<u64>,
     Vec<(u64, RunId, u64)>,
+    usize,
 );
 impl Query for LoadRunsReplayBatch {
-    type Output = Vec<RunReplayEntry>;
+    type Output = RunReplayBatch;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        sql::runs_replay_batch(c, &self.0, &self.1, self.2, &self.3)
+        sql::runs_replay_batch(c, &self.0, &self.1, self.2, &self.3, self.4)
     }
 }
 struct Sources(SessionHistory, HistoryCut, u64, Option<u64>, u32);

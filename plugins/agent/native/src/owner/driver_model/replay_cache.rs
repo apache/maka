@@ -97,10 +97,12 @@ impl StepPromptPrefix {
                 recorded.attempt_steps.len()
                     * tree_entry_bytes::<maka_agent_facts::durable::ModelAttemptId, StepId>(),
             )
-            .saturating_add(
-                recorded.seen_tool_calls.len()
-                    * (tree_entry_bytes::<maka_agent_facts::durable::ToolKey, ()>() + 32),
-            )
+            .saturating_add(recorded.seen_tool_calls.iter().fold(0usize, |acc, key| {
+                acc.saturating_add(
+                    tree_entry_bytes::<maka_agent_facts::durable::ToolKey, ()>()
+                        + key.call.capacity(),
+                )
+            }))
             .saturating_add(
                 allowed_attempts.len()
                     * tree_entry_bytes::<maka_agent_facts::durable::ModelAttemptId, ()>(),
@@ -251,6 +253,28 @@ pub(in crate::owner) struct PrefixReuseStats {
     pub last_prompt_covered_through: Option<u64>,
     pub fast_launch_hits: usize,
     pub inherited_hits: usize,
+}
+
+#[cfg(test)]
+fn session_prefix_stats_store() -> &'static Mutex<BTreeMap<String, PrefixReuseStats>> {
+    static STORE: std::sync::OnceLock<Mutex<BTreeMap<String, PrefixReuseStats>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(test)]
+pub(super) fn record_session_prefix_stat(session_id: &str, f: impl FnOnce(&mut PrefixReuseStats)) {
+    let mut store = session_prefix_stats_store().lock().unwrap();
+    f(store.entry(session_id.to_owned()).or_default());
+}
+
+#[cfg(test)]
+pub(super) fn take_session_prefix_stats(session_id: &str) -> PrefixReuseStats {
+    session_prefix_stats_store()
+        .lock()
+        .unwrap()
+        .remove(session_id)
+        .unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -990,6 +1014,23 @@ impl DriverModel {
                 .cache_step_purpose(&self.resources, step, replay.purpose);
         }
         Ok(replay)
+    }
+
+    pub(super) async fn decode_batched_steps(
+        steps: BTreeMap<StepId, maka_agent_state::session_history::RunReplayStep>,
+    ) -> Result<BTreeMap<StepId, ReplayStep>, RunError> {
+        if steps.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        tokio::task::spawn_blocking(move || {
+            let mut decoded = BTreeMap::new();
+            for (step_id, step_data) in steps {
+                decoded.insert(step_id, Self::decode_batched_step(&step_data)?);
+            }
+            Ok(decoded)
+        })
+        .await
+        .map_err(|error| RunError::Internal(format!("replay step decode task failed: {error}")))?
     }
 
     pub(super) fn decode_batched_step(

@@ -2773,17 +2773,25 @@ pub(super) fn runs_replay_batch(
     cut: &HistoryCut,
     covered: Option<u64>,
     runs: &[(u64, RunId, u64)],
-) -> Result<Vec<RunReplayEntry>, StoreError> {
+    byte_budget: usize,
+) -> Result<RunReplayBatch, StoreError> {
     let (owner, Some(ns_id)) = check_cut(c, history, cut)? else {
-        return Ok(Vec::new());
+        return Ok(RunReplayBatch {
+            entries: Vec::new(),
+            consumed: runs.len(),
+        });
     };
     const REPLAY_INLINE_LIMIT: u64 = 8 * 1024;
-    const BATCH_INLINE_BUDGET: usize = 4 * 1024 * 1024;
     let through_seq = bind_u64(cut.through_sequence)?;
     let mut entries = Vec::with_capacity(runs.len());
-    let mut batch_inline_bytes: usize = 0;
+    let mut batch_bytes: usize = 0;
+    let mut consumed: usize = 0;
 
     for &(admission, run, through_rev) in runs {
+        if !entries.is_empty() && batch_bytes >= byte_budget {
+            break;
+        }
+        consumed += 1;
         let after = match covered {
             Some(cov) if admission <= cov => {
                 let bound = cov.min(cut.through_sequence);
@@ -2838,6 +2846,9 @@ pub(super) fn runs_replay_batch(
                     return Err(invalid("canonical history bytes corrupt"));
                 }
                 let record = decode_record(row.get(0)?, &bytes)?;
+                batch_bytes = batch_bytes
+                    .saturating_add(bytes.len())
+                    .saturating_add(std::mem::size_of::<RecordedFact>());
                 view.apply(&record)?;
                 match &record.fact {
                     Fact::StepPrepared { step, request, .. } => {
@@ -2887,7 +2898,9 @@ pub(super) fn runs_replay_batch(
             run,
         )?;
         let input_bytes = if include_input {
-            Some(content.read_bytes(&view.spec.input)?)
+            let bytes = content.read_bytes(&view.spec.input)?;
+            batch_bytes = batch_bytes.saturating_add(bytes.len());
+            Some(bytes)
         } else {
             None
         };
@@ -2897,14 +2910,33 @@ pub(super) fn runs_replay_batch(
             if spec.schema_version != SCHEMA_VERSION || spec.step != step {
                 return Err(invalid("request original schema/Step differs"));
             }
-            let frozen_bytes =
-                if spec.accounting.purpose == maka_agent_facts::context::ModelPurpose::Main {
-                    Some(content.read_bytes(&spec.request)?)
-                } else {
-                    None
-                };
-            let provenance_bytes = if thinking_steps.contains(&step) {
-                Some(content.read_bytes(&spec.provenance)?)
+            let need_frozen =
+                spec.accounting.purpose == maka_agent_facts::context::ModelPurpose::Main;
+            let need_provenance = thinking_steps.contains(&step);
+            let step_bytes = if need_frozen {
+                usize::try_from(spec.request.bytes).unwrap_or(usize::MAX)
+            } else {
+                0
+            }
+            .saturating_add(if need_provenance {
+                usize::try_from(spec.provenance.bytes).unwrap_or(usize::MAX)
+            } else {
+                0
+            });
+            if batch_bytes.saturating_add(step_bytes) > byte_budget {
+                continue;
+            }
+            let frozen_bytes = if need_frozen {
+                let bytes = content.read_bytes(&spec.request)?;
+                batch_bytes = batch_bytes.saturating_add(bytes.len());
+                Some(bytes)
+            } else {
+                None
+            };
+            let provenance_bytes = if need_provenance {
+                let bytes = content.read_bytes(&spec.provenance)?;
+                batch_bytes = batch_bytes.saturating_add(bytes.len());
+                Some(bytes)
             } else {
                 None
             };
@@ -2929,7 +2961,7 @@ pub(super) fn runs_replay_batch(
             }
             if let Fact::ToolResultAccepted { result, .. } = &fact.fact
                 && result.bytes <= REPLAY_INLINE_LIMIT
-                && batch_inline_bytes.saturating_add(result.bytes as usize) <= BATCH_INLINE_BUDGET
+                && batch_bytes.saturating_add(result.bytes as usize) <= byte_budget
                 && !inline_contents.contains_key(result)
                 && let Ok(bytes) = content.read_bytes(result)
             {
@@ -2961,16 +2993,15 @@ pub(super) fn runs_replay_batch(
                         } => Some(report),
                         _ => None,
                     });
-                batch_inline_bytes = batch_inline_bytes.saturating_add(bytes.len());
+                batch_bytes = batch_bytes.saturating_add(bytes.len());
                 inline_contents.insert(result.clone(), std::sync::Arc::from(bytes));
                 if let Some(inner) = inner_ref
                     && inner.bytes <= REPLAY_INLINE_LIMIT
-                    && batch_inline_bytes.saturating_add(inner.bytes as usize)
-                        <= BATCH_INLINE_BUDGET
+                    && batch_bytes.saturating_add(inner.bytes as usize) <= byte_budget
                     && !inline_contents.contains_key(&inner)
                     && let Ok(inner_bytes) = content.read_bytes(&inner)
                 {
-                    batch_inline_bytes = batch_inline_bytes.saturating_add(inner_bytes.len());
+                    batch_bytes = batch_bytes.saturating_add(inner_bytes.len());
                     inline_contents.insert(inner, std::sync::Arc::from(inner_bytes));
                 }
             }
@@ -2986,5 +3017,5 @@ pub(super) fn runs_replay_batch(
             inline_contents,
         });
     }
-    Ok(entries)
+    Ok(RunReplayBatch { entries, consumed })
 }

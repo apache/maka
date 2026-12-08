@@ -198,7 +198,7 @@ impl ChatWirePrefix {
             _ => None,
         };
         let mut tail = Log::default();
-        let mut ephemeral: Option<Arc<EphemeralTail>> = None;
+        let mut open_deferred: Option<OpenDeferred> = None;
         let mut next_recipe = cursor.next().await.map_err(error)?;
         for message in prefix.messages..recipes.len() {
             tokio::task::coop::consume_budget().await;
@@ -210,18 +210,22 @@ impl ChatWirePrefix {
                 None
             };
             let is_last_message = message + 1 == recipes.len();
-            let before_hash = (is_last_message
-                && matches!(encoding.options.as_ref(), WireOptions::Chat(_)))
-            .then(|| prefix.hash.clone());
-            let before_tail_items = tail.items.values.len();
-            let start = prefix.items + before_tail_items;
+            let before_message = (open_deferred.is_none()
+                && matches!(encoding.options.as_ref(), WireOptions::Chat(_))
+                && matches!(recipe, MessageRecipe::Tool { .. }))
+            .then(|| OpenDeferred {
+                hash: prefix.hash.clone(),
+                tail_messages: tail.messages.values.len(),
+                tail_items: tail.items.values.len(),
+            });
+            let start = prefix.items + tail.items.values.len();
             prefix.hash.update([MESSAGE_BEGIN]);
             match encoding.options.as_ref() {
                 WireOptions::Chat(_) => {
-                    // A Tool message followed by a non-Tool message is permanently closed in
-                    // append-only prefixes. If the final message defers Tool media, flush it
-                    // into a step-local ephemeral tail so the committed prefix stays reusable
-                    // across consecutive image tool steps without re-hashing prior images.
+                    // A Tool run followed by a non-Tool message flushes deferred media permanently
+                    // into the committed prefix. If deferred media remains open at the final
+                    // message (single or parallel Tool calls), flush it into a step-local
+                    // ephemeral tail from the start of that Tool run so prior messages stay cached.
                     let last_tool = next_recipe
                         .as_ref()
                         .is_some_and(|next| !matches!(next, MessageRecipe::Tool { .. }));
@@ -244,49 +248,28 @@ impl ChatWirePrefix {
                     }
                     drop(encoded);
                     if compiler.has_deferred_media() {
-                        if !is_last_message {
-                            return Ok(None);
+                        if open_deferred.is_none() {
+                            open_deferred = before_message;
                         }
-                        for item in compiler.flush_deferred(budget.clone()).await? {
-                            if !push_item(
-                                &mut tail,
-                                &mut prefix.hash,
-                                &resources,
-                                &budget,
-                                message,
-                                item,
-                                false,
-                            )
-                            .await?
-                            {
-                                return Ok(None);
+                        if is_last_message {
+                            for item in compiler.flush_deferred(budget.clone()).await? {
+                                if !push_item(
+                                    &mut tail,
+                                    &mut prefix.hash,
+                                    &resources,
+                                    &budget,
+                                    message,
+                                    item,
+                                    false,
+                                )
+                                .await?
+                                {
+                                    return Ok(None);
+                                }
                             }
                         }
-                        prefix.hash.update([MESSAGE_END]);
-                        let wire_root: [u8; 32] = prefix.hash.clone().finalize().into();
-                        prefix.hash = before_hash.expect("saved before final Chat message");
-                        let count = tail.items.values.len() - before_tail_items;
-                        let mut eph_items = ResidentVec::default();
-                        if !eph_items.reserve(&resources, count) {
-                            return Ok(None);
-                        }
-                        eph_items
-                            .values
-                            .extend(tail.items.values.drain(before_tail_items..));
-                        let Some(eph_owner) =
-                            resources.try_retain_resident(arc_bytes::<EphemeralTail>())
-                        else {
-                            return Ok(None);
-                        };
-                        ephemeral = Some(Arc::new(EphemeralTail {
-                            items: eph_items,
-                            message: MessageEnd {
-                                start,
-                                root: wire_root,
-                            },
-                            _owner: eph_owner,
-                        }));
-                        break;
+                    } else {
+                        open_deferred = None;
                     }
                     if start == prefix.items + tail.items.values.len() {
                         if !tail.items.reserve(&resources, 1) {
@@ -370,6 +353,36 @@ impl ChatWirePrefix {
             });
         }
 
+        let ephemeral = if let Some(cp) = open_deferred {
+            prefix.hash = cp.hash;
+            let msg_count = tail.messages.values.len() - cp.tail_messages;
+            let item_count = tail.items.values.len() - cp.tail_items;
+            let mut eph_messages = ResidentVec::default();
+            let mut eph_items = ResidentVec::default();
+            if !eph_messages.reserve(&resources, msg_count)
+                || !eph_items.reserve(&resources, item_count)
+            {
+                return Ok(None);
+            }
+            eph_messages
+                .values
+                .extend(tail.messages.values.drain(cp.tail_messages..));
+            eph_items
+                .values
+                .extend(tail.items.values.drain(cp.tail_items..));
+            let Some(eph_owner) = resources.try_retain_resident(arc_bytes::<EphemeralTail>())
+            else {
+                return Ok(None);
+            };
+            Some(Arc::new(EphemeralTail {
+                messages: eph_messages,
+                items: eph_items,
+                _owner: eph_owner,
+            }))
+        } else {
+            None
+        };
+
         let Some(owner) = resources.try_retain_resident(arc_bytes::<ChatWire>()) else {
             return Ok(None);
         };
@@ -417,9 +430,15 @@ impl ChatWirePrefix {
         };
         let (wire_messages, wire_items, identity) = match &ephemeral {
             Some(eph) => (
-                prefix.messages + 1,
+                prefix.messages + eph.messages.values.len(),
                 prefix.items + eph.items.values.len(),
-                hex_digest(eph.message.root),
+                hex_digest(
+                    eph.messages
+                        .values
+                        .last()
+                        .expect("non-empty ephemeral tail")
+                        .root,
+                ),
             ),
             None => (
                 prefix.messages,
@@ -430,6 +449,7 @@ impl ChatWirePrefix {
         let source = Arc::new(ChatWire {
             store: prefix.store.clone(),
             messages: wire_messages,
+            committed_messages: prefix.messages,
             items: wire_items,
             committed_items: prefix.items,
             ephemeral,
@@ -543,15 +563,22 @@ async fn push_item(
     Ok(true)
 }
 
+struct OpenDeferred {
+    hash: Sha256,
+    tail_messages: usize,
+    tail_items: usize,
+}
+
 struct EphemeralTail {
+    messages: ResidentVec<MessageEnd>,
     items: ResidentVec<Item>,
-    message: MessageEnd,
     _owner: OwnedSemaphorePermit,
 }
 
 struct ChatWire {
     store: Arc<Store>,
     messages: usize,
+    committed_messages: usize,
     items: usize,
     committed_items: usize,
     ephemeral: Option<Arc<EphemeralTail>>,
@@ -566,10 +593,14 @@ impl ChatWire {
         if message >= self.messages {
             return self.items;
         }
-        if let Some(eph) = &self.ephemeral
-            && message == self.messages - 1
-        {
-            return eph.message.start;
+        if message >= self.committed_messages {
+            return self
+                .ephemeral
+                .as_ref()
+                .expect("ephemeral tail present beyond committed messages")
+                .messages
+                .values[message - self.committed_messages]
+                .start;
         }
         self.store.log.lock().unwrap().messages.values[message].start
     }
@@ -577,6 +608,7 @@ impl ChatWire {
     fn cursor(&self, item: usize, metadata_start: usize) -> Box<dyn wire::WireCursor> {
         Box::new(Cursor {
             store: self.store.clone(),
+            committed_messages: self.committed_messages,
             committed_items: self.committed_items,
             ephemeral: self.ephemeral.clone(),
             resources: self.resources.clone(),
@@ -628,16 +660,21 @@ impl wire::WireSource for ChatWire {
         Box::pin(async move {
             Ok(if messages == 0 {
                 Some(hex_digest(self.store.initial_root))
-            } else if let Some(eph) = &self.ephemeral
-                && messages == self.messages
-            {
-                Some(hex_digest(eph.message.root))
-            } else if messages <= self.messages {
+            } else if messages > self.messages {
+                None
+            } else if messages > self.committed_messages {
+                Some(hex_digest(
+                    self.ephemeral
+                        .as_ref()
+                        .expect("ephemeral tail present beyond committed messages")
+                        .messages
+                        .values[messages - self.committed_messages - 1]
+                        .root,
+                ))
+            } else {
                 Some(hex_digest(
                     self.store.log.lock().unwrap().messages.values[messages - 1].root,
                 ))
-            } else {
-                None
             })
         })
     }
@@ -705,6 +742,7 @@ impl wire::WireMetadataCursor for AnthropicMetadata {
 
 struct Cursor {
     store: Arc<Store>,
+    committed_messages: usize,
     committed_items: usize,
     ephemeral: Option<Arc<EphemeralTail>>,
     resources: ModelPreparationResources,
@@ -733,39 +771,40 @@ impl wire::WireCursor for Cursor {
                 self.budget = Some(work.budget());
                 self.work = Some(work);
             }
-            let (bytes, end, item_end, message_index, first, item_metadata) =
-                if self.item >= self.committed_items {
-                    let eph = self
-                        .ephemeral
-                        .as_ref()
-                        .expect("ephemeral tail present beyond committed items");
-                    let entry = &eph.items.values[self.item - self.committed_items];
-                    let end = (self.offset + SLICE_BYTES).min(entry.body.len());
-                    (
-                        entry.body.slice(self.offset..end),
-                        end,
-                        end == entry.body.len(),
-                        entry.message,
-                        eph.message.start == self.item,
-                        None,
-                    )
-                } else {
-                    let log = self.store.log.lock().unwrap();
-                    let entry = &log.items.values[self.item];
-                    let end = (self.offset + SLICE_BYTES).min(entry.body.len());
-                    (
-                        entry.body.slice(self.offset..end),
-                        end,
-                        end == entry.body.len(),
-                        entry.message,
-                        log.messages.values[entry.message].start == self.item,
-                        if self.store.anthropic && self.offset == 0 {
-                            entry.metadata.clone()
-                        } else {
-                            None
-                        },
-                    )
-                };
+            let (bytes, end, item_end, message_index, first, item_metadata) = if self.item
+                >= self.committed_items
+            {
+                let eph = self
+                    .ephemeral
+                    .as_ref()
+                    .expect("ephemeral tail present beyond committed items");
+                let entry = &eph.items.values[self.item - self.committed_items];
+                let end = (self.offset + SLICE_BYTES).min(entry.body.len());
+                (
+                    entry.body.slice(self.offset..end),
+                    end,
+                    end == entry.body.len(),
+                    entry.message,
+                    eph.messages.values[entry.message - self.committed_messages].start == self.item,
+                    None,
+                )
+            } else {
+                let log = self.store.log.lock().unwrap();
+                let entry = &log.items.values[self.item];
+                let end = (self.offset + SLICE_BYTES).min(entry.body.len());
+                (
+                    entry.body.slice(self.offset..end),
+                    end,
+                    end == entry.body.len(),
+                    entry.message,
+                    log.messages.values[entry.message].start == self.item,
+                    if self.store.anthropic && self.offset == 0 {
+                        entry.metadata.clone()
+                    } else {
+                        None
+                    },
+                )
+            };
             let item_start = self.offset == 0;
             let metadata = if self.store.anthropic {
                 item_metadata

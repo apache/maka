@@ -70,6 +70,94 @@ use materialize::FrozenMaterializer;
 
 const PROTOCOL: &str = "maka.native-model-input";
 const VERSION: u32 = 2;
+const REPLAY_BATCH_BUDGET: usize = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+enum ProjectScanBase {
+    Request {
+        sequence: u64,
+        run: RunId,
+        request: Box<RequestSpec>,
+    },
+    Compacted {
+        id: FactId,
+        run: RunId,
+        baseline: ContentRef,
+    },
+    Snapshot {
+        sequence: u64,
+        run: RunId,
+    },
+}
+
+async fn scan_snapshot_base_plan(
+    reader: &HistorySource<'_>,
+) -> Result<
+    (
+        Option<ProjectScanBase>,
+        std::collections::BTreeMap<u64, (RunId, u64)>,
+        Option<u64>,
+    ),
+    RunError,
+> {
+    let mut base = None;
+    let mut order = std::collections::BTreeMap::<u64, (RunId, u64)>::new();
+    let mut before = None;
+    let mut min_seen = None;
+    'scan: loop {
+        let (items, next) = reader.previous_page(before, 256).await?;
+        for item in items.into_iter().rev() {
+            min_seen = Some(item.sequence);
+            order
+                .entry(item.admission_sequence)
+                .or_insert((item.recorded.run, item.recorded.revision));
+            match &item.recorded.fact {
+                Fact::RunAdmitted { .. } => {
+                    let source = reader.run_source(item.recorded.run).await?;
+                    if !matches!(source.spec.origin, RunOrigin::Local) {
+                        if !matches!(source.spec.backend, BackendSpec::Historical {}) {
+                            return Err(unsupported("historical-installation-backend"));
+                        }
+                        base = Some(ProjectScanBase::Snapshot {
+                            sequence: item.sequence,
+                            run: item.recorded.run,
+                        });
+                        break 'scan;
+                    }
+                }
+                Fact::StepPrepared {
+                    step,
+                    adjudications,
+                    ..
+                } if !adjudications.is_empty() => {
+                    let request = reader.request(item.recorded.run, *step).await?;
+                    if !request.adjudications.is_empty() {
+                        base = Some(ProjectScanBase::Request {
+                            sequence: item.sequence,
+                            run: item.recorded.run,
+                            request: Box::new(request),
+                        });
+                        break 'scan;
+                    }
+                }
+                Fact::ContextCompacted { baseline } => {
+                    base = Some(ProjectScanBase::Compacted {
+                        id: item.recorded.id,
+                        run: item.recorded.run,
+                        baseline: baseline.clone(),
+                    });
+                    break 'scan;
+                }
+                _ => {}
+            }
+        }
+        let Some(next) = next else {
+            break;
+        };
+        before = Some(next);
+    }
+    Ok((base, order, min_seen))
+}
 
 pub(in crate::owner) fn validate_native_compaction_producer(
     enabled: bool,
@@ -1160,16 +1248,8 @@ impl DriverModel {
                     }
                     _ => None,
                 };
-                #[cfg(test)]
-                if matches!(mode, Preparation::ToolContinuation { .. }) {
-                    let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
-                    if prior.is_some() {
-                        stats.wire_hits += 1;
-                    } else {
-                        stats.wire_misses += 1;
-                    }
-                }
-                if prior.is_some()
+                let had_prior = prior.is_some();
+                let prepared = if had_prior
                     || matches!(
                         mode,
                         Preparation::Initial | Preparation::ToolContinuation { .. }
@@ -1192,7 +1272,25 @@ impl DriverModel {
                     }
                 } else {
                     None
+                };
+                #[cfg(test)]
+                if matches!(mode, Preparation::ToolContinuation { .. }) {
+                    let hit = had_prior && prepared.is_some();
+                    let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
+                    if hit {
+                        stats.wire_hits += 1;
+                    } else {
+                        stats.wire_misses += 1;
+                    }
+                    replay_cache::record_session_prefix_stat(&self.execution.session_id, |s| {
+                        if hit {
+                            s.wire_hits += 1;
+                        } else {
+                            s.wire_misses += 1;
+                        }
+                    });
                 }
+                prepared
             } else {
                 drop(cached_wire);
                 None
@@ -2316,6 +2414,14 @@ impl DriverModel {
                 stats.last_prompt_start_after = None;
                 stats.last_prompt_covered_through = None;
             }
+            let hit = restored.is_some();
+            replay_cache::record_session_prefix_stat(&self.execution.session_id, |s| {
+                if hit {
+                    s.prompt_hits += 1;
+                } else {
+                    s.prompt_misses += 1;
+                }
+            });
         }
         Ok(restored)
     }
@@ -2438,6 +2544,9 @@ impl DriverModel {
                 .lock()
                 .unwrap()
                 .inherited_hits += 1;
+            replay_cache::record_session_prefix_stat(&self.execution.session_id, |s| {
+                s.inherited_hits += 1;
+            });
         }
         Ok(Some(InheritedHistory {
             builder,
@@ -3228,22 +3337,6 @@ impl DriverModel {
         messages: &'a mut preparation::PromptBuilder,
     ) -> BoxFuture<'a, Result<ProjectedHistory, RunError>> {
         Box::pin(async move {
-            enum Base {
-                Request {
-                    sequence: u64,
-                    run: RunId,
-                    request: Box<RequestSpec>,
-                },
-                Compacted {
-                    id: FactId,
-                    run: RunId,
-                    baseline: ContentRef,
-                },
-                Snapshot {
-                    sequence: u64,
-                    run: RunId,
-                },
-            }
             struct Frame<'reader, 'source: 'reader> {
                 reader: std::borrow::Cow<'reader, HistorySource<'source>>,
                 covered: u64,
@@ -3300,13 +3393,16 @@ impl DriverModel {
                                 id,
                                 run,
                                 baseline,
-                            } => (Some(Base::Compacted { id, run, baseline }), Some(sequence)),
+                            } => (
+                                Some(ProjectScanBase::Compacted { id, run, baseline }),
+                                Some(sequence),
+                            ),
                             maka_agent_state::session_history::ProjectBase::Request {
                                 sequence,
                                 run,
                                 request,
                             } => (
-                                Some(Base::Request {
+                                Some(ProjectScanBase::Request {
                                     sequence,
                                     run,
                                     request,
@@ -3316,7 +3412,7 @@ impl DriverModel {
                             maka_agent_state::session_history::ProjectBase::Snapshot {
                                 sequence,
                                 run,
-                            } => (Some(Base::Snapshot { sequence, run }), Some(sequence)),
+                            } => (Some(ProjectScanBase::Snapshot { sequence, run }), Some(sequence)),
                             maka_agent_state::session_history::ProjectBase::UnsupportedNonLocal {
                                 ..
                             } => {
@@ -3325,73 +3421,11 @@ impl DriverModel {
                         };
                         (base, plan.order, min_seen)
                     } else {
-                        let mut base = None;
-                        let mut order = std::collections::BTreeMap::<u64, (RunId, u64)>::new();
-                        let mut before = None;
-                        let mut min_seen = None;
-                        'scan: loop {
-                            let (items, next) = reader.previous_page(before, 256).await?;
-                            for item in items.into_iter().rev() {
-                                min_seen = Some(item.sequence);
-                                order
-                                    .entry(item.admission_sequence)
-                                    .or_insert((item.recorded.run, item.recorded.revision));
-                                match &item.recorded.fact {
-                                    Fact::RunAdmitted { .. } => {
-                                        let source = reader.run_source(item.recorded.run).await?;
-                                        if !matches!(source.spec.origin, RunOrigin::Local) {
-                                            if !matches!(
-                                                source.spec.backend,
-                                                BackendSpec::Historical {}
-                                            ) {
-                                                return Err(unsupported(
-                                                    "historical-installation-backend",
-                                                ));
-                                            }
-                                            base = Some(Base::Snapshot {
-                                                sequence: item.sequence,
-                                                run: item.recorded.run,
-                                            });
-                                            break 'scan;
-                                        }
-                                    }
-                                    Fact::StepPrepared {
-                                        step,
-                                        adjudications,
-                                        ..
-                                    } if !adjudications.is_empty() => {
-                                        let request =
-                                            reader.request(item.recorded.run, *step).await?;
-                                        if !request.adjudications.is_empty() {
-                                            base = Some(Base::Request {
-                                                sequence: item.sequence,
-                                                run: item.recorded.run,
-                                                request: Box::new(request),
-                                            });
-                                            break 'scan;
-                                        }
-                                    }
-                                    Fact::ContextCompacted { baseline } => {
-                                        base = Some(Base::Compacted {
-                                            id: item.recorded.id,
-                                            run: item.recorded.run,
-                                            baseline: baseline.clone(),
-                                        });
-                                        break 'scan;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            let Some(next) = next else {
-                                break;
-                            };
-                            before = Some(next);
-                        }
-                        (base, order, min_seen)
+                        scan_snapshot_base_plan(reader).await?
                     };
                     let (covered, previous_checkpoint_id, compacted_baseline) = match base {
                         None => (None, None, None),
-                        Some(Base::Request {
+                        Some(ProjectScanBase::Request {
                             sequence,
                             run,
                             request,
@@ -3405,7 +3439,7 @@ impl DriverModel {
                                 None,
                             )
                         }
-                        Some(Base::Compacted { id, run, baseline }) => {
+                        Some(ProjectScanBase::Compacted { id, run, baseline }) => {
                             let capture = self
                                 .append_compacted(
                                     reader, run, &baseline, target, language, messages,
@@ -3446,7 +3480,7 @@ impl DriverModel {
                                 .then_some(baseline);
                             (Some(through), Some(id.to_string()), anchor)
                         }
-                        Some(Base::Snapshot { sequence, run }) => {
+                        Some(ProjectScanBase::Snapshot { sequence, run }) => {
                             let nested = reader.nested(run).await?;
                             frames.push(Frame {
                                 reader: current,
@@ -3475,17 +3509,69 @@ impl DriverModel {
                 let single_current_run = frames.is_empty()
                     && compacted_baseline.is_some()
                     && order.values().all(|(run, _)| *run == self.execution.run_id);
-                if let Some((history, cut)) = reader.as_live() {
+                let batch_budget = self
+                    .resources
+                    .policy()
+                    .staging_bytes
+                    .min(REPLAY_BATCH_BUDGET);
+                let batch_lease =
+                    if reader.as_live().is_some() && !order.is_empty() && batch_budget > 0 {
+                        self.resources.try_reserve_staging(batch_budget)?
+                    } else {
+                        None
+                    };
+                if let (Some((history, cut)), Some(_batch_lease)) = (reader.as_live(), batch_lease)
+                {
                     const REPLAY_BATCH_RUNS: usize = 16;
                     let ordered: Vec<(u64, RunId, u64)> = order
                         .into_iter()
                         .map(|(admission, (run, through))| (admission, run, through))
                         .collect();
-                    for chunk in ordered.chunks(REPLAY_BATCH_RUNS) {
-                        let batch = history
-                            .runs_replay_batch(cut, covered, chunk.to_vec())
+                    let mut idx = 0;
+                    while idx < ordered.len() {
+                        let end = (idx + REPLAY_BATCH_RUNS).min(ordered.len());
+                        let mut batch = history
+                            .runs_replay_batch(
+                                cut,
+                                covered,
+                                ordered[idx..end].to_vec(),
+                                batch_budget,
+                            )
                             .await?;
-                        for entry in batch {
+                        idx += batch.consumed.max(1);
+                        let raw_steps: Vec<_> = batch
+                            .entries
+                            .iter_mut()
+                            .map(|entry| std::mem::take(&mut entry.steps))
+                            .collect();
+                        let decoded_steps: Vec<BTreeMap<StepId, replay_cache::ReplayStep>> =
+                            if raw_steps.iter().any(|steps| !steps.is_empty()) {
+                                tokio::task::spawn_blocking(move || {
+                                    raw_steps
+                                        .into_iter()
+                                        .map(|steps| {
+                                            let mut map = BTreeMap::new();
+                                            for (step_id, step_data) in steps {
+                                                map.insert(
+                                                    step_id,
+                                                    Self::decode_batched_step(&step_data)?,
+                                                );
+                                            }
+                                            Ok::<_, RunError>(map)
+                                        })
+                                        .collect::<Result<Vec<_>, _>>()
+                                })
+                                .await
+                                .map_err(|error| {
+                                    RunError::Internal(format!(
+                                        "replay batch decode task failed: {error}"
+                                    ))
+                                })??
+                            } else {
+                                vec![BTreeMap::new(); batch.entries.len()]
+                            };
+                        for (entry, mut step_cache) in batch.entries.into_iter().zip(decoded_steps)
+                        {
                             let run = entry.run;
                             let after = entry.after_revision;
                             let view = entry.view;
@@ -3505,10 +3591,6 @@ impl DriverModel {
                             }
                             let facts: Vec<Arc<RecordedFact>> =
                                 entry.facts.into_iter().map(Arc::new).collect();
-                            let mut step_cache = BTreeMap::new();
-                            for (step_id, step_data) in &entry.steps {
-                                step_cache.insert(*step_id, Self::decode_batched_step(step_data)?);
-                            }
                             let mut tool_calls = entry.tool_calls;
                             let preloaded = (!entry.inline_contents.is_empty())
                                 .then(|| Arc::new(entry.inline_contents));
@@ -3942,21 +4024,28 @@ impl DriverModel {
             let mut tool_calls = BTreeMap::new();
             let mut preloaded: Option<Arc<BTreeMap<ContentRef, Arc<[u8]>>>> = None;
             let mut batch_facts: Option<Vec<Arc<RecordedFact>>> = None;
+            let mut batch_lease = None;
             let has_warm_history =
                 self.live_replay(reader, view.run) && self.replay_cache.has_history();
+            let batch_budget = self
+                .resources
+                .policy()
+                .staging_bytes
+                .min(REPLAY_BATCH_BUDGET);
             if recorded_after == 0
                 && prefetched.is_none()
                 && !has_warm_history
                 && view.revision > 64
+                && batch_budget > 0
                 && let Some((history, cut)) = reader.as_live()
+                && let Some(lease) = self.resources.try_reserve_staging(batch_budget)?
             {
+                batch_lease = Some(lease);
                 let mut batch = history
-                    .runs_replay_batch(cut, None, vec![(0, view.run, view.revision)])
+                    .runs_replay_batch(cut, None, vec![(0, view.run, view.revision)], batch_budget)
                     .await?;
-                if let Some(entry) = batch.pop() {
-                    for (step_id, step_data) in &entry.steps {
-                        step_cache.insert(*step_id, Self::decode_batched_step(step_data)?);
-                    }
+                if let Some(entry) = batch.entries.pop() {
+                    step_cache = Self::decode_batched_steps(entry.steps).await?;
                     tool_calls = entry.tool_calls;
                     if !entry.inline_contents.is_empty() {
                         preloaded = Some(Arc::new(entry.inline_contents));
@@ -3975,27 +4064,30 @@ impl DriverModel {
                 Some(facts) => Some((0, facts)),
                 None => prefetched,
             };
-            self.semantic_tail_with_caches(
-                target,
-                reader,
-                view,
-                prefix_attempt,
-                vision,
-                system,
-                messages,
-                covered_through,
-                recorded_after,
-                start_after,
-                base_recorded,
-                last_emitted_attempt,
-                allowed_attempts,
-                failure_note,
-                effective_prefetched,
-                &mut step_cache,
-                &mut tool_calls,
-                preloaded.as_ref(),
-            )
-            .await
+            let outcome = self
+                .semantic_tail_with_caches(
+                    target,
+                    reader,
+                    view,
+                    prefix_attempt,
+                    vision,
+                    system,
+                    messages,
+                    covered_through,
+                    recorded_after,
+                    start_after,
+                    base_recorded,
+                    last_emitted_attempt,
+                    allowed_attempts,
+                    failure_note,
+                    effective_prefetched,
+                    &mut step_cache,
+                    &mut tool_calls,
+                    preloaded.as_ref(),
+                )
+                .await;
+            drop(batch_lease);
+            outcome
         })
     }
 
