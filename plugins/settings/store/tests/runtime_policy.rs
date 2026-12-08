@@ -341,6 +341,8 @@ async fn prompt_templates_default_commit_validate_and_read_legacy_documents() {
             title: "  Translate  ".into(),
             content: "Translate into natural Simplified Chinese.".into(),
             updated_at: 200,
+            pinned: true,
+            pin_action: maka_agent_facts::configuration::policy::PromptTemplatePinAction::Insert,
         },
         maka_agent_facts::configuration::policy::PromptTemplate {
             id: "tpl-1".into(),
@@ -348,6 +350,8 @@ async fn prompt_templates_default_commit_validate_and_read_legacy_documents() {
             title: "Code review".into(),
             content: "Review the diff carefully.".into(),
             updated_at: 100,
+            pinned: false,
+            pin_action: maka_agent_facts::configuration::policy::PromptTemplatePinAction::Send,
         },
     ];
 
@@ -373,6 +377,9 @@ async fn prompt_templates_default_commit_validate_and_read_legacy_documents() {
                     title: String::new(),
                     content: "body".into(),
                     updated_at: 1,
+                    pinned: false,
+                    pin_action:
+                        maka_agent_facts::configuration::policy::PromptTemplatePinAction::Send,
                 }]
             )
             .await,
@@ -395,8 +402,18 @@ async fn prompt_templates_default_commit_validate_and_read_legacy_documents() {
         .prompt_templates;
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[0].name, "review-pr");
+    assert!(!saved[0].pinned);
+    assert_eq!(
+        saved[0].pin_action,
+        maka_agent_facts::configuration::policy::PromptTemplatePinAction::Send
+    );
     assert_eq!(saved[1].name, "translate_zh");
     assert_eq!(saved[1].title, "Translate");
+    assert!(saved[1].pinned);
+    assert_eq!(
+        saved[1].pin_action,
+        maka_agent_facts::configuration::policy::PromptTemplatePinAction::Insert
+    );
 
     // Clearing all templates omits $.policy.promptTemplates again.
     assert_eq!(
@@ -416,14 +433,40 @@ async fn prompt_templates_default_commit_validate_and_read_legacy_documents() {
     assert!(!raw.contains("promptTemplates"));
     drop(db);
 
-    let after_clear = ConfigurationStore::for_root(owner).await.unwrap();
-    assert!(
-        after_clear
-            .runtime_policy()
-            .await
-            .unwrap()
-            .policy
-            .prompt_templates
-            .is_empty()
+    // Legacy SQLite documents containing templates without pinned/pinAction decode losslessly.
+    let db = database(&owner);
+    let mut legacy_doc = serde_json::to_value(RuntimePolicySnapshot {
+        revision: 3,
+        policy: RuntimePolicy::default(),
+    })
+    .unwrap();
+    legacy_doc["policy"]["promptTemplates"] = serde_json::json!([{
+        "id": "legacy-1",
+        "name": "daily-summary",
+        "title": "Daily summary",
+        "content": "Summarize today's progress.",
+        "updatedAt": 1_700_000_000_000u64,
+    }]);
+    db.execute(
+        "UPDATE runtime_policy SET document = ?1 WHERE singleton = 1",
+        [legacy_doc.to_string()],
+    )
+    .unwrap();
+    drop(db);
+
+    let after_legacy = ConfigurationStore::for_root(owner).await.unwrap();
+    let loaded = after_legacy
+        .runtime_policy()
+        .await
+        .unwrap()
+        .policy
+        .prompt_templates;
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, "legacy-1");
+    assert_eq!(loaded[0].name, "daily-summary");
+    assert!(!loaded[0].pinned);
+    assert_eq!(
+        loaded[0].pin_action,
+        maka_agent_facts::configuration::policy::PromptTemplatePinAction::Send
     );
 }

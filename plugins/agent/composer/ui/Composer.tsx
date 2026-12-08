@@ -33,6 +33,7 @@ import {
   textTooltip,
 } from '../../../../products/maka/workbench/app/ui';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
+import { insertPromptTemplateEdit } from '../../../../products/maka/workbench/app/promptTemplatesCore';
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import { sendBlockNotice } from './sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
@@ -1012,6 +1013,46 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                               const currentSelection = selection();
                               if (!validSelection(text, currentSelection)) return 'rejected';
                               const edit = referenceEdit(text, currentSelection, null, token);
+                              completion.close();
+                              let applied: boolean;
+                              try {
+                                applied = await node.replaceRange({
+                                  ...edit,
+                                  expectedText: text,
+                                  expectedSelection: currentSelection,
+                                });
+                              } catch {
+                                return 'rejected';
+                              }
+                              if ((props.session() ?? pending()) !== target) return 'rejected';
+                              if (!applied) {
+                                return node.composing() || completion.composing()
+                                  ? 'composing'
+                                  : 'rejected';
+                              }
+                              node.focus();
+                              return 'applied';
+                            },
+                            insertText: async (
+                              content: string,
+                            ): Promise<ComposerReferenceInsertResult> => {
+                              if (
+                                !target ||
+                                (props.session() ?? pending()) !== target ||
+                                (owner && !owner.editable()) ||
+                                (local && local.sending())
+                              ) {
+                                return 'rejected';
+                              }
+                              if (node.composing() || completion.composing()) return 'composing';
+                              const text = target.draft();
+                              const currentSelection = selection();
+                              if (!validSelection(text, currentSelection)) return 'rejected';
+                              const edit = insertPromptTemplateEdit(
+                                text,
+                                currentSelection,
+                                content,
+                              );
                               completion.close();
                               let applied: boolean;
                               try {

@@ -19,16 +19,21 @@
 
 import { effect, platform, signal, Text, untracked, View } from 'nsh';
 import type { GeneralSettingsOwner } from './generalSettingsState';
+import { Icon } from './Icon';
 import { tr } from './locale';
 import { LoadingIndicator } from './Loading';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import {
+  DEFAULT_PROMPT_TEMPLATE_PIN_ACTION,
   deletePromptTemplate,
+  isPromptTemplatePinned,
   matchPromptTemplates,
   promptTemplateDetail,
+  promptTemplatePinAction,
   upsertPromptTemplate,
   validatePromptTemplateDraft,
   type PromptTemplate,
+  type PromptTemplatePinAction,
 } from './promptTemplatesCore';
 import { SettingsAnchor } from './SettingsAnchor';
 import { SettingsEditor, SettingsField } from './SettingsField';
@@ -41,16 +46,26 @@ import {
   SettingsRow,
   SettingsSearch,
   SettingsSection,
+  SettingsSegmented,
+  SettingsSwitch,
 } from './SettingsPage';
 import { errorText, renderText } from './text';
-import { C, fontSizes, fontWeights } from './ui';
+import { C, captionTextStyle, fontSizes, fontWeights, lineWidth, PILL, radius } from './ui';
 
 type TemplateDraft = {
   id: string | null;
   name: string;
   title: string;
   content: string;
-  original: { name: string; title: string; content: string } | null;
+  pinned: boolean;
+  pinAction: PromptTemplatePinAction;
+  original: {
+    name: string;
+    title: string;
+    content: string;
+    pinned: boolean;
+    pinAction: PromptTemplatePinAction;
+  } | null;
 };
 
 export function PromptTemplatesSettings(props: {
@@ -92,6 +107,8 @@ export function PromptTemplatesSettings(props: {
       name: '',
       title: '',
       content: '',
+      pinned: false,
+      pinAction: DEFAULT_PROMPT_TEMPLATE_PIN_ACTION,
       original: null,
     });
   };
@@ -100,15 +117,21 @@ export function PromptTemplatesSettings(props: {
     resetComposing();
     saveError.set(null);
     discarding.set(false);
+    const pinned = isPromptTemplatePinned(template);
+    const pinAction = promptTemplatePinAction(template);
     editor.set({
       id: template.id,
       name: template.name,
       title: template.title,
       content: template.content,
+      pinned,
+      pinAction,
       original: {
         name: template.name,
         title: template.title,
         content: template.content,
+        pinned,
+        pinAction,
       },
     });
   };
@@ -135,14 +158,19 @@ export function PromptTemplatesSettings(props: {
       return (
         draft.name.trim().length > 0 ||
         draft.title.trim().length > 0 ||
-        draft.content.trim().length > 0
+        draft.content.trim().length > 0 ||
+        draft.pinned
       );
     }
     const current = validation();
+    const pinChanged =
+      draft.pinned !== draft.original.pinned ||
+      (draft.pinned && draft.pinAction !== draft.original.pinAction);
     return (
       (current?.name ?? draft.name.trim()) !== draft.original.name ||
       draft.title.trim() !== draft.original.title ||
-      draft.content !== draft.original.content
+      draft.content !== draft.original.content ||
+      pinChanged
     );
   };
 
@@ -164,7 +192,9 @@ export function PromptTemplatesSettings(props: {
     return undefined;
   };
 
-  const updateDraft = (patch: Partial<Pick<TemplateDraft, 'name' | 'title' | 'content'>>) => {
+  const updateDraft = (
+    patch: Partial<Pick<TemplateDraft, 'name' | 'title' | 'content' | 'pinned' | 'pinAction'>>,
+  ) => {
     const draft = editor();
     if (!draft) return;
     saveError.set(null);
@@ -204,6 +234,8 @@ export function PromptTemplatesSettings(props: {
           name: draft.name,
           title: draft.title,
           content: draft.content,
+          pinned: draft.pinned,
+          pinAction: draft.pinAction,
         },
         { id: draft.id, reservedTriggers: props.reservedSlashTriggers() },
       );
@@ -283,6 +315,31 @@ export function PromptTemplatesSettings(props: {
                         ? tr('Conflicts with built-in command')
                         : undefined
                     }
+                    trailing={
+                      <If when={isPromptTemplatePinned(item())}>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 4,
+                            paddingHorizontal: 7,
+                            paddingVertical: 2,
+                            borderRadius: radius(PILL),
+                            backgroundColor: C.cardRaised,
+                            borderWidth: lineWidth(),
+                            borderColor: C.lineSoft,
+                            flexShrink: 0,
+                          }}
+                        >
+                          <Icon name="pin" size={11} color={C.accentText} />
+                          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                            {promptTemplatePinAction(item()) === 'insert'
+                              ? tr('Pinned · Insert')
+                              : tr('Pinned · Send')}
+                          </Text>
+                        </View>
+                      </If>
+                    }
                     accessibilityLabel={tr('Edit /{name}', { name: item().name })}
                     opens
                     onPress={() => openEdit(item())}
@@ -303,7 +360,7 @@ export function PromptTemplatesSettings(props: {
       <If when={editor() !== null}>
         <ModalDialog
           size="editor"
-          height={640}
+          height={680}
           accessibilityLabel={editor()?.id ? tr('Edit template') : tr('New template')}
           onCancel={handleEditorEscape}
         >
@@ -328,7 +385,7 @@ export function PromptTemplatesSettings(props: {
               disabled={saving()}
             />
           </View>
-          <View style={{ flex: 1, minHeight: 160, gap: 8 }}>
+          <View style={{ flex: 1, minHeight: 140, gap: 8 }}>
             <Text
               style={{
                 color: C.secondary,
@@ -346,6 +403,29 @@ export function PromptTemplatesSettings(props: {
               disabled={saving()}
             />
           </View>
+          <SettingsSection>
+            <SettingsSwitch
+              label={tr('Pin to Bot bar')}
+              description={tr('Show as a quick shortcut in the Bot status bar.')}
+              checked={Boolean(editor()?.pinned)}
+              disabled={saving()}
+              onPress={() => updateDraft({ pinned: !(editor()?.pinned ?? false) })}
+            />
+            <If when={Boolean(editor()?.pinned)}>
+              <SettingsSegmented
+                label={tr('Click action')}
+                value={editor()?.pinAction ?? DEFAULT_PROMPT_TEMPLATE_PIN_ACTION}
+                choices={[
+                  { value: 'send', title: tr('Send directly') },
+                  { value: 'insert', title: tr('Insert into input') },
+                ]}
+                disabled={saving()}
+                change={(value) =>
+                  updateDraft({ pinAction: value === 'insert' ? 'insert' : 'send' })
+                }
+              />
+            </If>
+          </SettingsSection>
           <If when={saveError() !== null}>
             <SettingsProblem message={saveError() ?? undefined} />
           </If>

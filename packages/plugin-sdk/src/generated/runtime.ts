@@ -1672,6 +1672,7 @@ export type ProfileAvatar = 'blue' | 'green' | 'rose' | 'amber';
  */
 export type Mode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type ShellPreference = 'auto' | 'git_bash';
+export type PromptTemplatePinAction = 'send' | 'insert';
 export type ProxyProtocol = 'http' | 'https' | 'socks5';
 export type CredentialLocator =
   | {
@@ -7203,6 +7204,8 @@ export interface PromptTemplate {
   title: string;
   content: string;
   updatedAt: number;
+  pinned?: boolean;
+  pinAction?: PromptTemplatePinAction;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;

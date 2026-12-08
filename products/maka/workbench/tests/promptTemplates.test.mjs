@@ -19,18 +19,29 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { DEFAULT_VISIBLE_WORKER_PILLS, shownWorkers } from '../app/botWorkerStatus.ts';
 import {
+  botPinnedPromptTemplates,
   collectReservedSlashTriggers,
   createPendingTemplateInsert,
   deletePromptTemplate,
+  dispatchPinnedPromptTemplate,
+  hasBotStatusPills,
+  insertPromptTemplateDraft,
+  insertPromptTemplateEdit,
+  isPromptTemplatePinned,
   isValidPromptTemplateName,
   matchPendingTemplateInsert,
   matchPromptTemplates,
   matchSlashCommands,
   normalizePromptTemplateName,
+  pinnedPromptTemplates,
   promptTemplateDetail,
   promptTemplateEdit,
+  promptTemplatePillLabel,
+  promptTemplatePinAction,
   promptTemplatePreview,
+  resolvePromptTemplatePinAction,
   resolveSlashCompletionItems,
   upsertPromptTemplate,
   validatePromptTemplateDraft,
@@ -341,4 +352,298 @@ test('ComposerCompletion pendingInsert suppresses re-opening when inserted promp
     }),
     'none',
   );
+});
+
+test('upsertPromptTemplate normalizes pinned and pinAction canonically and preserves legacy defaults', () => {
+  const legacy = makeTemplate({ id: 'legacy-1', name: 'legacy' });
+  assert.equal(isPromptTemplatePinned(legacy), false);
+  assert.equal(promptTemplatePinAction(legacy), 'send');
+
+  const unpinned = upsertPromptTemplate(
+    [],
+    {
+      name: 'notes',
+      title: 'Notes',
+      content: 'Summarize notes.',
+      pinned: false,
+      pinAction: 'insert',
+    },
+    { createId: () => 'id-1', now: 10 },
+  );
+  assert.equal('pinned' in unpinned.saved, false);
+  assert.equal('pinAction' in unpinned.saved, false);
+
+  const pinnedSend = upsertPromptTemplate(
+    unpinned.templates,
+    {
+      name: 'morning',
+      title: 'Morning brief',
+      content: 'Give me today’s summary.',
+      pinned: true,
+      pinAction: 'send',
+    },
+    { createId: () => 'id-2', now: 20 },
+  );
+  assert.equal(pinnedSend.saved.pinned, true);
+  assert.equal('pinAction' in pinnedSend.saved, false);
+  assert.equal(promptTemplatePinAction(pinnedSend.saved), 'send');
+
+  const pinnedInsert = upsertPromptTemplate(
+    pinnedSend.templates,
+    {
+      name: 'review',
+      title: 'Code review',
+      content: 'Review the diff carefully.',
+      pinned: true,
+      pinAction: 'insert',
+    },
+    { createId: () => 'id-3', now: 30 },
+  );
+  assert.equal(pinnedInsert.saved.pinned, true);
+  assert.equal(pinnedInsert.saved.pinAction, 'insert');
+
+  // Unpinning strips both pinned and pinAction.
+  const unpinnedAgain = upsertPromptTemplate(
+    pinnedInsert.templates,
+    {
+      name: 'review',
+      title: 'Code review',
+      content: 'Review the diff carefully.',
+      pinned: false,
+      pinAction: 'insert',
+    },
+    { id: 'id-3', now: 40 },
+  );
+  assert.equal('pinned' in unpinnedAgain.saved, false);
+  assert.equal('pinAction' in unpinnedAgain.saved, false);
+});
+
+test('pinnedPromptTemplates and botPinnedPromptTemplates enforce sorting, Bot-only visibility, persistence without workers, and worker collapse independence', () => {
+  const templates = [
+    makeTemplate({ id: 't-z', name: 'zeta', title: 'Zeta', pinned: true }),
+    makeTemplate({ id: 't-u', name: 'unpinned', title: 'Hidden', pinned: false }),
+    makeTemplate({ id: 't-a', name: 'alpha', title: '', pinned: true, pinAction: 'insert' }),
+    makeTemplate({ id: 't-l', name: 'legacy', title: 'Legacy' }),
+  ];
+
+  const sorted = pinnedPromptTemplates(templates);
+  assert.deepEqual(
+    sorted.map((item) => item.name),
+    ['alpha', 'zeta'],
+  );
+  assert.equal(promptTemplatePillLabel(sorted[0]), '/alpha');
+  assert.equal(promptTemplatePillLabel(sorted[1]), 'Zeta');
+
+  // Visible only in the Bot session.
+  assert.deepEqual(
+    botPinnedPromptTemplates({
+      selectedSessionId: 'bot-1',
+      botSessionId: 'bot-1',
+      templates,
+    }).map((item) => item.name),
+    ['alpha', 'zeta'],
+  );
+  assert.deepEqual(
+    botPinnedPromptTemplates({
+      selectedSessionId: 'session-normal',
+      botSessionId: 'bot-1',
+      templates,
+    }),
+    [],
+  );
+  assert.deepEqual(
+    botPinnedPromptTemplates({
+      selectedSessionId: null,
+      botSessionId: 'bot-1',
+      templates,
+    }),
+    [],
+  );
+  assert.deepEqual(
+    botPinnedPromptTemplates({
+      selectedSessionId: 'bot-1',
+      botSessionId: null,
+      templates,
+    }),
+    [],
+  );
+
+  // Pill bar stays visible when pinned templates exist even with zero workers; hidden when both empty.
+  assert.equal(hasBotStatusPills(sorted, []), true);
+  assert.equal(hasBotStatusPills([], [{ id: 'w-1' }]), true);
+  assert.equal(hasBotStatusPills(sorted, [{ id: 'w-1' }]), true);
+  assert.equal(hasBotStatusPills([], []), false);
+
+  // Pinned templates do not consume the 6-worker collapse budget.
+  const workers = Array.from({ length: DEFAULT_VISIBLE_WORKER_PILLS + 3 }, (_, index) => ({
+    id: `worker-${index + 1}`,
+    title: `Task ${index + 1}`,
+    activity: 'working',
+  }));
+  assert.equal(sorted.length, 2);
+  assert.equal(shownWorkers(workers, false).length, DEFAULT_VISIBLE_WORKER_PILLS);
+  assert.equal(shownWorkers(workers, true).length, workers.length);
+});
+
+test('dispatchPinnedPromptTemplate handles send/insert, Alt/Shift modifier inversion, and sendBlock protection', () => {
+  const sendTpl = makeTemplate({
+    id: 't-send',
+    name: 'daily',
+    content: 'Daily summary',
+    pinned: true,
+  });
+  const insertTpl = makeTemplate({
+    id: 't-insert',
+    name: 'pr',
+    content: 'Review this PR:',
+    pinned: true,
+    pinAction: 'insert',
+  });
+
+  assert.equal(resolvePromptTemplatePinAction(sendTpl), 'send');
+  assert.equal(resolvePromptTemplatePinAction(sendTpl, { alt: true }), 'insert');
+  assert.equal(resolvePromptTemplatePinAction(sendTpl, { shift: true }), 'insert');
+  assert.equal(resolvePromptTemplatePinAction(insertTpl), 'insert');
+  assert.equal(resolvePromptTemplatePinAction(insertTpl, { alt: true }), 'send');
+  assert.equal(resolvePromptTemplatePinAction(insertTpl, { shift: true }), 'send');
+
+  const sent = [];
+  const inserted = [];
+  let blockedCount = 0;
+
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: sendTpl,
+      canSend: true,
+      canInsert: true,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+      onSendBlocked: () => {
+        blockedCount += 1;
+      },
+    }),
+    { kind: 'sent' },
+  );
+  assert.deepEqual(sent, ['Daily summary']);
+
+  // Alt-clicking a send pill inverts it to insert.
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: sendTpl,
+      modifiers: { alt: true },
+      canSend: true,
+      canInsert: true,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+    }),
+    { kind: 'inserted' },
+  );
+  assert.deepEqual(inserted, ['Daily summary']);
+
+  // Shift-clicking an insert pill inverts it to send.
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: insertTpl,
+      modifiers: { shift: true },
+      canSend: true,
+      canInsert: true,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+    }),
+    { kind: 'sent' },
+  );
+  assert.deepEqual(sent, ['Daily summary', 'Review this PR:']);
+
+  // When sendBlock() is active (canSend: false), send is blocked and notifies instead of silently swallowing.
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: sendTpl,
+      canSend: false,
+      canInsert: true,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+      onSendBlocked: () => {
+        blockedCount += 1;
+      },
+    }),
+    { kind: 'blocked', action: 'send' },
+  );
+  assert.equal(blockedCount, 1);
+  assert.deepEqual(sent, ['Daily summary', 'Review this PR:']);
+
+  // Inverted insert -> send is also blocked when canSend is false, while normal insert still works.
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: insertTpl,
+      modifiers: { alt: true },
+      canSend: false,
+      canInsert: true,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+      onSendBlocked: () => {
+        blockedCount += 1;
+      },
+    }),
+    { kind: 'blocked', action: 'send' },
+  );
+  assert.equal(blockedCount, 2);
+
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: insertTpl,
+      canSend: false,
+      canInsert: true,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+    }),
+    { kind: 'inserted' },
+  );
+  assert.deepEqual(inserted, ['Daily summary', 'Review this PR:']);
+
+  // Non-editable session blocks insertion.
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: insertTpl,
+      canSend: false,
+      canInsert: false,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+    }),
+    { kind: 'blocked', action: 'insert' },
+  );
+});
+
+test('insertPromptTemplateDraft and insertPromptTemplateEdit preserve existing user draft cleanly', () => {
+  assert.equal(insertPromptTemplateDraft('', 'Review carefully.'), 'Review carefully.');
+  assert.equal(
+    insertPromptTemplateDraft('Context: PR #12', 'Review carefully.'),
+    'Context: PR #12\nReview carefully.',
+  );
+  assert.equal(
+    insertPromptTemplateDraft('Context: ', 'Review carefully.'),
+    'Context: Review carefully.',
+  );
+  assert.equal(
+    insertPromptTemplateDraft('Context:\n', 'Review carefully.'),
+    'Context:\nReview carefully.',
+  );
+
+  assert.deepEqual(insertPromptTemplateEdit('', { start: 0, end: 0 }, 'Review carefully.'), {
+    start: 0,
+    end: 0,
+    text: 'Review carefully.',
+  });
+  assert.deepEqual(
+    insertPromptTemplateEdit('Draft text', { start: 10, end: 10 }, 'Review carefully.'),
+    {
+      start: 10,
+      end: 10,
+      text: '\nReview carefully.',
+    },
+  );
+  assert.deepEqual(insertPromptTemplateEdit('Replace me here', { start: 8, end: 10 }, 'this'), {
+    start: 8,
+    end: 10,
+    text: 'this',
+  });
 });

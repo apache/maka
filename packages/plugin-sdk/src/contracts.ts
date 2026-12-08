@@ -82396,9 +82396,19 @@ export const contracts: {
                     minimum: 0,
                     maximum: 9007199254740991,
                   },
+                  pinned: {
+                    type: 'boolean',
+                  },
+                  pinAction: {
+                    $ref: '#/$defs/PromptTemplatePinAction',
+                  },
                 },
                 additionalProperties: false,
                 required: ['id', 'name', 'title', 'content', 'updatedAt'],
+              },
+              PromptTemplatePinAction: {
+                type: 'string',
+                enum: ['send', 'insert'],
               },
             },
           },
@@ -88494,9 +88504,19 @@ export const contracts: {
                     minimum: 0,
                     maximum: 9007199254740991,
                   },
+                  pinned: {
+                    type: 'boolean',
+                  },
+                  pinAction: {
+                    $ref: '#/$defs/PromptTemplatePinAction',
+                  },
                 },
                 additionalProperties: false,
                 required: ['id', 'name', 'title', 'content', 'updatedAt'],
+              },
+              PromptTemplatePinAction: {
+                type: 'string',
+                enum: ['send', 'insert'],
               },
             },
           },

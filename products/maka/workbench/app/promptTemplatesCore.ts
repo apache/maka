@@ -24,18 +24,26 @@ import {
 
 export const PROMPT_TEMPLATE_PREVIEW_MAX_LENGTH = 140;
 
+export type PromptTemplatePinAction = 'send' | 'insert';
+
+export const DEFAULT_PROMPT_TEMPLATE_PIN_ACTION: PromptTemplatePinAction = 'send';
+
 export interface PromptTemplate {
   readonly id: string;
   readonly name: string;
   readonly title: string;
   readonly content: string;
   readonly updatedAt: number;
+  readonly pinned?: boolean;
+  readonly pinAction?: PromptTemplatePinAction;
 }
 
 export interface PromptTemplateInput {
   readonly name: string;
   readonly title?: string;
   readonly content: string;
+  readonly pinned?: boolean;
+  readonly pinAction?: PromptTemplatePinAction;
 }
 
 export type PromptTemplateNameIssue = 'empty' | 'invalid' | 'duplicate' | 'reserved';
@@ -353,12 +361,16 @@ export function upsertPromptTemplate(
   }
   const now = options.now ?? Date.now();
   const id = editingId ?? options.createId?.() ?? defaultTemplateId(now, existing);
+  const pinned = Boolean(input.pinned);
+  const pinAction = pinned ? promptTemplatePinAction({ pinAction: input.pinAction }) : undefined;
   const saved: PromptTemplate = {
     id,
     name: validation.name,
     title: (input.title ?? '').trim(),
     content: input.content,
     updatedAt: now,
+    ...(pinned ? { pinned: true } : {}),
+    ...(pinned && pinAction === 'insert' ? { pinAction: 'insert' } : {}),
   };
   const rest = existing.filter((item) => item.id !== id);
   return {
@@ -372,6 +384,108 @@ export function deletePromptTemplate(
   id: string,
 ): PromptTemplate[] {
   return existing.filter((item) => item.id !== id);
+}
+
+export function isPromptTemplatePinned(template: Pick<PromptTemplate, 'pinned'>): boolean {
+  return template.pinned === true;
+}
+
+export function promptTemplatePinAction(
+  template: Pick<PromptTemplate, 'pinAction'>,
+): PromptTemplatePinAction {
+  return template.pinAction === 'insert' ? 'insert' : DEFAULT_PROMPT_TEMPLATE_PIN_ACTION;
+}
+
+export function resolvePromptTemplatePinAction(
+  template: Pick<PromptTemplate, 'pinAction'>,
+  modifiers?: { readonly alt?: boolean; readonly shift?: boolean },
+): PromptTemplatePinAction {
+  const base = promptTemplatePinAction(template);
+  if (modifiers?.alt || modifiers?.shift) {
+    return base === 'send' ? 'insert' : 'send';
+  }
+  return base;
+}
+
+export function pinnedPromptTemplates(templates: readonly PromptTemplate[]): PromptTemplate[] {
+  return sortByName(templates.filter(isPromptTemplatePinned));
+}
+
+export function botPinnedPromptTemplates(options: {
+  readonly selectedSessionId: string | null;
+  readonly botSessionId: string | null | undefined;
+  readonly templates: readonly PromptTemplate[];
+}): PromptTemplate[] {
+  if (!options.botSessionId || options.selectedSessionId !== options.botSessionId) return [];
+  return pinnedPromptTemplates(options.templates);
+}
+
+export function hasBotStatusPills(
+  pinnedTemplates: readonly PromptTemplate[],
+  workers: readonly unknown[],
+): boolean {
+  return pinnedTemplates.length > 0 || workers.length > 0;
+}
+
+export function promptTemplatePillLabel(template: Pick<PromptTemplate, 'name' | 'title'>): string {
+  const title = template.title.trim();
+  return title || `/${template.name}`;
+}
+
+export function insertPromptTemplateDraft(draft: string, content: string): string {
+  if (!draft) return content;
+  if (/\s$/.test(draft) || /^\s/.test(content)) return `${draft}${content}`;
+  return `${draft}\n${content}`;
+}
+
+export function insertPromptTemplateEdit(
+  text: string,
+  selection: Selection,
+  content: string,
+): { start: number; end: number; text: string } {
+  if (!validSelection(text, selection)) {
+    throw new RangeError('Invalid UTF-16 completion range.');
+  }
+  const needsSeparator =
+    selection.start === selection.end &&
+    selection.start > 0 &&
+    !/\s/.test(text[selection.start - 1] ?? '') &&
+    !/^\s/.test(content);
+  return {
+    start: selection.start,
+    end: selection.end,
+    text: needsSeparator ? `\n${content}` : content,
+  };
+}
+
+export type PinnedPromptDispatchResult =
+  | { readonly kind: 'sent' }
+  | { readonly kind: 'inserted' }
+  | { readonly kind: 'blocked'; readonly action: PromptTemplatePinAction };
+
+export function dispatchPinnedPromptTemplate(input: {
+  readonly template: Pick<PromptTemplate, 'content' | 'pinAction'>;
+  readonly modifiers?: { readonly alt?: boolean; readonly shift?: boolean };
+  readonly canSend: boolean;
+  readonly canInsert: boolean;
+  readonly onSend: (text: string) => void;
+  readonly onInsert: (text: string) => void;
+  readonly onSendBlocked?: () => void;
+}): PinnedPromptDispatchResult {
+  const action = resolvePromptTemplatePinAction(input.template, input.modifiers);
+  if (action === 'send') {
+    if (!input.canSend) {
+      input.onSendBlocked?.();
+      return { kind: 'blocked', action };
+    }
+    input.onSend(input.template.content);
+    return { kind: 'sent' };
+  }
+  if (!input.canInsert) {
+    return { kind: 'blocked', action };
+  }
+  input.onInsert(input.template.content);
+  return { kind: 'inserted' };
 }
 
 export function promptTemplateEdit(
