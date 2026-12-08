@@ -33,6 +33,7 @@ use maka_event_log::{
 };
 use proptest::prelude::*;
 use rusqlite::{Connection, params};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 fn setup_db() -> Connection {
@@ -43,6 +44,103 @@ fn setup_db() -> Connection {
 
 fn sha256_ref(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
+fn seed_watch(conn: &Connection, package: &str, key: &str, revision: i64, value: &Value) {
+    conn.execute(
+        "INSERT INTO plugin_data (package_id, scope_id, key, revision, value_json)
+         VALUES (?1, 'profile', ?2, ?3, ?4)",
+        params![package, key, revision, value.to_string()],
+    )
+    .expect("seed plugin data");
+}
+
+fn watch_value(conn: &Connection, package: &str, key: &str) -> (i64, Value) {
+    conn.query_row(
+        "SELECT revision, value_json FROM plugin_data WHERE package_id = ?1 AND key = ?2",
+        params![package, key],
+        |row| {
+            let revision: i64 = row.get(0)?;
+            let value: String = row.get(1)?;
+            Ok((revision, serde_json::from_str(&value).expect("stored JSON")))
+        },
+    )
+    .expect("read plugin data")
+}
+
+#[test]
+fn bot_watches_migrate_to_the_reported_run_only() {
+    let conn = Connection::open_in_memory().expect("open in-memory SQLite");
+    let split = ROOT_MIGRATIONS
+        .iter()
+        .position(|migration| migration.version >= 84)
+        .expect("migration 84 registered");
+    migration::run(&conn, &ROOT_MIGRATIONS[..split]).expect("run migrations before 84");
+
+    let run = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+    let old = json!({
+        "model": {"connectionId": "connection", "modelId": "model"},
+        "thinkingLevel": null,
+        "workspace": {"path": "/tmp/workspace"},
+        "binding": {"workspaceId": "workspace", "epoch": 1},
+        "notified": run,
+    });
+    seed_watch(&conn, "maka.bot", "ma_hash_watch/worker-a", 3, &old);
+    seed_watch(&conn, "maka.bot", "ma_hash_watch/worker-b", 1, &json!({}));
+    seed_watch(
+        &conn,
+        "maka.bot",
+        "ma_hash_watch/worker-c",
+        2,
+        &json!({"notified": "i_0123456789abcdef"}),
+    );
+    seed_watch(
+        &conn,
+        "maka.bot",
+        "ma_hash_watch/worker-d",
+        5,
+        &json!({"notified": 42}),
+    );
+    seed_watch(
+        &conn,
+        "maka.bot",
+        "ma_hash_watch/worker-e",
+        6,
+        &json!({"notified": "00000000-0000-0000-0000-000000000000"}),
+    );
+    seed_watch(&conn, "maka.bot", "bot", 2, &json!({"sessionId": "bot"}));
+    seed_watch(&conn, "maka.agent.agent", "ma_hash_watch/worker-a", 4, &old);
+
+    migration::run(&conn, ROOT_MIGRATIONS).expect("run migration 84");
+
+    assert_eq!(
+        watch_value(&conn, "maka.bot", "ma_hash_watch/worker-a"),
+        (4, json!({"notified": run}))
+    );
+    assert_eq!(
+        watch_value(&conn, "maka.bot", "ma_hash_watch/worker-b"),
+        (2, json!({}))
+    );
+    assert_eq!(
+        watch_value(&conn, "maka.bot", "ma_hash_watch/worker-c"),
+        (3, json!({}))
+    );
+    assert_eq!(
+        watch_value(&conn, "maka.bot", "ma_hash_watch/worker-d"),
+        (6, json!({}))
+    );
+    assert_eq!(
+        watch_value(&conn, "maka.bot", "ma_hash_watch/worker-e"),
+        (7, json!({}))
+    );
+    assert_eq!(
+        watch_value(&conn, "maka.bot", "bot"),
+        (2, json!({"sessionId": "bot"}))
+    );
+    assert_eq!(
+        watch_value(&conn, "maka.agent.agent", "ma_hash_watch/worker-a"),
+        (4, old)
+    );
 }
 
 fn payload_strategy() -> impl Strategy<Value = Vec<u8>> {

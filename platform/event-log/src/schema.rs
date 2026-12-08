@@ -100,7 +100,51 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
         configure: Some(crate::content::register_sql_functions),
         data: Some(crate::applications::migrate_v82::migrate_remove_native_grants),
     },
+    crate::migration::Migration {
+        version: 84,
+        description: "keep only the reported Run in persisted Bot worker watches",
+        sql: include_str!("../migrations/0084_bot_watch_notified.sql"),
+        configure: None,
+        data: Some(migrate_bot_watch_notified),
+    },
 ];
+
+/// Values written before `RunId` are invocation ids, not UUIDs, and cannot decode.
+fn migrate_bot_watch_notified(connection: &SqliteConnection) -> Result<(), StoreError> {
+    let mut select = connection.prepare(
+        "SELECT key, value_json FROM plugin_data
+         WHERE package_id = 'maka.bot' AND scope_id = 'profile'
+           AND key GLOB 'ma_*_watch/*' AND value_json IS NOT NULL",
+    )?;
+    let rows: Vec<(String, String)> = select
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    drop(select);
+    let mut update = connection.prepare(
+        "UPDATE plugin_data SET value_json = ?1
+         WHERE package_id = 'maka.bot' AND scope_id = 'profile' AND key = ?2",
+    )?;
+    for (key, raw) in rows {
+        let value: serde_json::Value = serde_json::from_str(&raw)?;
+        let notified = value
+            .get("notified")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|run| {
+                uuid::Uuid::parse_str(run)
+                    .ok()
+                    .filter(|uuid| !uuid.is_nil())
+                    .map(|uuid| uuid.to_string())
+            });
+        let next = match notified {
+            Some(run) => serde_json::json!({ "notified": run }),
+            None => serde_json::json!({}),
+        };
+        if value != next {
+            update.execute(rusqlite::params![next.to_string(), key])?;
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn initialize_connection(
     connection: &SqliteConnection,

@@ -61,6 +61,9 @@ mod sandbox;
 mod startup;
 mod terminal_shell;
 
+#[path = "../bot_watch.rs"]
+mod bot_watch;
+
 #[cfg(unix)]
 #[path = "../codemode_reopen.rs"]
 mod codemode_reopen;
