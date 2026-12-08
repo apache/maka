@@ -592,7 +592,7 @@ export type BindingCandidate =
       hostEntry?: string | null;
       export: string;
     };
-export type ManagedCardinality =
+export type Cardinality =
   | {
       kind: 'one';
     }
@@ -687,7 +687,7 @@ export type Implementation =
       implementation: string;
     };
 export type Realm = 'shared' | 'dedicated';
-export type Cardinality =
+export type Cardinality2 =
   | {
       kind: 'one';
     }
@@ -6067,7 +6067,7 @@ export interface ManagedImport {
   name: string;
   contract: string;
   version: number;
-  cardinality: ManagedCardinality;
+  cardinality: Cardinality;
 }
 export interface ManagedExport {
   name: string;
@@ -6105,7 +6105,7 @@ export interface EntryDeclaration {
 }
 export interface Import {
   contract: Contract;
-  cardinality: Cardinality;
+  cardinality: Cardinality2;
 }
 export interface UiEntry {
   module: string;

@@ -316,6 +316,7 @@ pub(super) struct Owner {
     updates: watch::Sender<Snapshot>,
     starting: bool,
     startup_error: Option<String>,
+    startup_error_revision: Option<u64>,
     initialization_failures: BTreeSet<InstanceId>,
     cleanup_failures: BTreeMap<InstanceId, String>,
     other_cleanup_error: Option<String>,
@@ -378,6 +379,7 @@ impl Owner {
             updates,
             starting: true,
             startup_error: None,
+            startup_error_revision: None,
             initialization_failures: BTreeSet::new(),
             cleanup_failures: BTreeMap::new(),
             other_cleanup_error: None,
@@ -415,6 +417,7 @@ impl Owner {
                     deployment_id = source.map(|source| tracing::field::display(source.deployment)), source_revision = source.map(|source| source.revision),
                     "Host runtime failure");
                 self.startup_error = Some(error.to_string());
+                self.startup_error_revision = source.map(|source| source.revision);
                 self.stop();
                 None
             }
@@ -483,6 +486,7 @@ impl Owner {
                                 deployment_id = source.map(|source| tracing::field::display(source.deployment)), "Host runtime failure");
                             changes = None;
                             self.startup_error = Some(error.to_string());
+                            self.startup_error_revision = None;
                         }
                     }
                 },
@@ -529,6 +533,7 @@ impl Owner {
                     state_domain = %source.state_domain, deployment_id = %source.deployment, source_revision = source.revision,
                     "Host runtime failure");
                 self.startup_error = Some(error);
+                self.startup_error_revision = Some(source.revision);
             }
         }
     }
@@ -605,6 +610,7 @@ impl Owner {
         self.has_skill_packages = sources.values().any(|p| !p.manifest().skills.is_empty());
         self.sources = sources;
         self.startup_error = None;
+        self.startup_error_revision = None;
         self.initialization_failures.clear();
         self.starting = true;
         self.sync_observers();
@@ -710,8 +716,10 @@ impl Owner {
             .get(&id)
             .map(|instance| instance.path.join("/"))
             .unwrap_or_else(|| format!("{id:?}"));
-        self.startup_error
-            .get_or_insert_with(|| diagnostic(&format!("plugin {path}: {error}")));
+        if self.startup_error.is_none() {
+            self.startup_error = Some(diagnostic(&format!("plugin {path}: {error}")));
+            self.startup_error_revision = source.map(|source| source.revision);
+        }
         self.initialization_failures.insert(id.clone());
         if let Some(activation) = self.activations.get(&id) {
             for retired in self.runtime.retire(activation).expect("owned activation") {
@@ -2424,6 +2432,7 @@ impl Owner {
                 };
                 if let Err(error) = &result {
                     self.startup_error = Some(error.clone());
+                    self.startup_error_revision = source.as_ref().map(|source| source.revision);
                 }
                 self.publish();
                 if let Some(reply) = reply {
@@ -2469,6 +2478,9 @@ impl Owner {
                     }
                     Ok(())
                 });
+                if result.is_ok() || cleanup_unconfirmed {
+                    self.sync_observers();
+                }
                 if let Err(error) = result {
                     if self.closing || was_retiring {
                         // A late successful initializer must still close under
@@ -2685,39 +2697,42 @@ impl Owner {
                             .insert(activation.instance().clone(), error);
                     }
                 }
+                self.sync_observers();
             }
-            Done::CleanupRecovered { activation, result } => match result {
-                Ok(()) => {
-                    let owned = self
-                        .owned
-                        .remove(activation.instance())
-                        .expect("recovering activation has an owner");
-                    self.cleanup_failures.remove(activation.instance());
-                    self.runtime
-                        .complete_resource(&owned.resource, Ok(()))
-                        .expect("owned resource");
+            Done::CleanupRecovered { activation, result } => {
+                match result {
+                    Ok(()) => {
+                        let owned = self
+                            .owned
+                            .remove(activation.instance())
+                            .expect("recovering activation has an owner");
+                        self.cleanup_failures.remove(activation.instance());
+                        self.runtime
+                            .complete_resource(&owned.resource, Ok(()))
+                            .expect("owned resource");
+                    }
+                    Err(error) => {
+                        let owned = self
+                            .owned
+                            .get_mut(activation.instance())
+                            .expect("recovering activation has an owner");
+                        self.runtime
+                            .complete_resource(&owned.resource, Err(error.clone()))
+                            .expect("owned resource");
+                        owned.lifecycle.cleanup_unconfirmed();
+                        self.activation_diagnostic_span(&activation).in_scope(|| {
+                            tracing::error!(target: "maka_host_runtime::application", stage = "activation_cleanup", cause = "cleanup_unconfirmed", "Host runtime failure");
+                        });
+                        self.cleanup_failures
+                            .insert(activation.instance().clone(), error);
+                    }
                 }
-                Err(error) => {
-                    let owned = self
-                        .owned
-                        .get_mut(activation.instance())
-                        .expect("recovering activation has an owner");
-                    self.runtime
-                        .complete_resource(&owned.resource, Err(error.clone()))
-                        .expect("owned resource");
-                    owned.lifecycle.cleanup_unconfirmed();
-                    self.activation_diagnostic_span(&activation).in_scope(|| {
-                        tracing::error!(target: "maka_host_runtime::application", stage = "activation_cleanup", cause = "cleanup_unconfirmed", "Host runtime failure");
-                    });
-                    self.cleanup_failures
-                        .insert(activation.instance().clone(), error);
-                }
-            },
+                self.sync_observers();
+            }
             Done::VmsClosed => {
                 self.shutdown_complete = true;
             }
         }
-        self.sync_observers();
     }
     /// Retiring activations that can never finish cleanup (either directly
     /// stalled or blocked solely by stalled child activations).
@@ -2810,6 +2825,7 @@ impl Owner {
             effective: self.effective.clone(),
             starting: self.starting,
             startup_error: self.startup_error.clone(),
+            startup_error_revision: self.startup_error_revision,
             initialization_failures: self.initialization_failures.clone(),
             closing: self.closing,
             closed: self.is_closed(),

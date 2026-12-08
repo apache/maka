@@ -1670,7 +1670,26 @@ export function QuickLauncher(
       quickPanelView.id,
     );
   const tool = signal<ToolScope | null>(null);
-  const scope = () => tool()?.entry ?? null;
+  const scope = computed<ToolEntry | null>(() => {
+    const current = tool();
+    if (!current) return null;
+    const targetId = toolIdentity(current.entry.tool);
+    return (
+      quick
+        .entries()
+        .find(
+          (candidate) =>
+            toolIdentity(candidate.tool) === targetId &&
+            candidate.entry.id === current.entry.entry.id,
+        ) ?? null
+    );
+  });
+  effect(() => {
+    const current = tool();
+    if (current && (!quick.enabled() || !hasActiveTool(current.entry.tool))) {
+      untracked(() => leave());
+    }
+  });
   type Panel =
     | { editor: QuickTextEditor }
     | { tool: UiContributionRef; viewId: string; params?: unknown };

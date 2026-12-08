@@ -86,7 +86,7 @@ impl Catalog {
         if snapshot.is_empty() {
             return parent;
         }
-        let mut tools = parent.tools.clone();
+        let mut added_registrations = Vec::new();
         let mut added_definitions = Vec::new();
         let mut added_bindings = Vec::new();
         for (registration, definition) in snapshot
@@ -94,23 +94,21 @@ impl Catalog {
             .iter()
             .zip(snapshot.definitions.iter())
         {
-            if tools.contains(&definition.name) {
+            if parent.tools.contains(&definition.name) {
                 continue;
             }
-            if let Ok(next) = tools
-                .clone()
-                .with_additional(std::iter::once(registration.clone()))
-            {
-                tools = next;
-                added_definitions.push(definition.clone());
-                if let Some(binding) = snapshot.internal_bindings.get(&definition.name) {
-                    added_bindings.push((definition.name.clone(), binding.clone()));
-                }
+            added_registrations.push(registration.clone());
+            added_definitions.push(definition.clone());
+            if let Some(binding) = snapshot.internal_bindings.get(&definition.name) {
+                added_bindings.push((definition.name.clone(), binding.clone()));
             }
         }
-        if added_definitions.is_empty() {
+        if added_registrations.is_empty() {
             return parent;
         }
+        let Ok(tools) = parent.tools.clone().with_additional(added_registrations) else {
+            return parent;
+        };
         let mut definitions = (*parent.definitions).clone();
         definitions.extend(added_definitions);
         let mut bindings = (*parent.bindings).clone();

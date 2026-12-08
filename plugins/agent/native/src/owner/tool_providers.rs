@@ -55,6 +55,8 @@ struct ProviderBinding {
     binding: Binding,
     tool_name: String,
     definition: ToolDefinition,
+    nesting: ToolNesting,
+    semantics: ToolSemantics,
     input_projection: Projection,
     presentation: Option<String>,
 }
@@ -271,21 +273,35 @@ impl Registry {
         *self.snapshot.write().expect("tool providers snapshot lock") = next;
     }
 
-    pub(super) fn for_run(
-        self: &Arc<Self>,
-        access: Arc<RunAccess>,
-        tools: maka_tools::ToolCatalog,
-    ) -> Result<maka_tools::ToolCatalog, String> {
-        let snapshot = self.snapshot();
-        let handlers: Vec<_> = snapshot
+    fn select_bindings_for_run<'a>(
+        snapshot: &'a Snapshot,
+        selected_bindings: &BTreeMap<String, Option<String>>,
+        tools: &maka_tools::ToolCatalog,
+    ) -> Vec<&'a ProviderBinding> {
+        snapshot
             .bindings
             .values()
             .filter(|binding| {
-                snapshot
-                    .declarations
-                    .as_catalog()
-                    .contains(&binding.tool_name)
+                !tools.contains(&binding.tool_name)
+                    && selected_bindings.get(&binding.tool_name)
+                        == Some(&Some(binding.provider_identity.clone()))
+                    && snapshot
+                        .declarations
+                        .as_catalog()
+                        .contains(&binding.tool_name)
             })
+            .collect()
+    }
+
+    pub(super) fn for_run(
+        self: &Arc<Self>,
+        access: Arc<RunAccess>,
+        selected_bindings: &BTreeMap<String, Option<String>>,
+        tools: maka_tools::ToolCatalog,
+    ) -> Result<maka_tools::ToolCatalog, String> {
+        let snapshot = self.snapshot();
+        let handlers: Vec<_> = Self::select_bindings_for_run(&snapshot, selected_bindings, &tools)
+            .into_iter()
             .map(|binding| {
                 (
                     binding.tool_name.clone(),
@@ -300,9 +316,7 @@ impl Registry {
         if handlers.is_empty() {
             return Ok(tools);
         }
-        let names: Vec<_> = handlers.iter().map(|(name, _)| name.as_str()).collect();
         tools
-            .excluding(&names)
             .with_rebound_from(snapshot.declarations.as_catalog(), handlers)
             .map_err(|error| error.to_string())
     }
@@ -365,9 +379,7 @@ impl ToolPreparer for RunProviderTool {
                 let Some(current) = snapshot.bindings.get(&frozen.tool_name) else {
                     return Err(ToolRejection::Unavailable);
                 };
-                if current.provider_identity != frozen.provider_identity
-                    || !super::driver::same_tool_contract(&frozen.definition, &current.definition)
-                {
+                if !compatible_provider_binding(&frozen, current) {
                     return Err(ToolRejection::Unavailable);
                 }
                 current.clone()
@@ -403,12 +415,7 @@ impl ToolPreparer for RunProviderTool {
                                 "plugin tool provider is unavailable".into(),
                             ));
                         };
-                        if current.provider_identity != frozen.provider_identity
-                            || !super::driver::same_tool_contract(
-                                &frozen.definition,
-                                &current.definition,
-                            )
-                        {
+                        if !compatible_provider_binding(&frozen, current) {
                             return Err(ToolError::Failed(
                                 "plugin tool contract changed before dispatch".into(),
                             ));
@@ -654,6 +661,190 @@ fn prune_and_diff(
     (removed_any, to_discover)
 }
 
+fn compatible_provider_binding(frozen: &ProviderBinding, current: &ProviderBinding) -> bool {
+    current.provider_identity == frozen.provider_identity
+        && current.nesting == frozen.nesting
+        && current.semantics == frozen.semantics
+        && super::driver::same_tool_contract(&frozen.definition, &current.definition)
+}
+
+async fn discover_one_provider(
+    services: &NativeServices,
+    stop: &CancellationToken,
+    timeout: Duration,
+    order: ProviderOrderKey,
+    epoch: ProviderEpochKey,
+    binding: Binding,
+) -> Option<DiscoveredProvider> {
+    if stop.is_cancelled() {
+        return None;
+    }
+    let cancel = CancellationToken::new();
+    let Ok(request) = services.request(maka_capabilities::call::Identity::Native, cancel.clone())
+    else {
+        return None;
+    };
+    let list_input =
+        serde_json::to_value(ListToolsInput::default()).expect("ListToolsInput serializes");
+    let call = match request.call_binding(
+        binding.clone(),
+        "listTools".into(),
+        list_input,
+        Attachments::default(),
+    ) {
+        Ok(fut) => fut,
+        Err(error) => {
+            tracing::warn!(
+                target: "maka_agent_native::tool_providers",
+                provider = %epoch.identity,
+                %error,
+                "failed to query plugin tool provider"
+            );
+            let _ = request.finish().await;
+            return Some(DiscoveredProvider {
+                order,
+                epoch,
+                tools: Vec::new(),
+            });
+        }
+    };
+    let value = tokio::select! {
+        _ = stop.cancelled() => {
+            cancel.cancel();
+            let _ = request.finish().await;
+            return None;
+        }
+        outcome = tokio::time::timeout(timeout, call) => match outcome {
+            Ok(Ok(value)) => {
+                let _ = request.finish().await;
+                value
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    target: "maka_agent_native::tool_providers",
+                    provider = %epoch.identity,
+                    %error,
+                    "plugin tool provider listTools failed"
+                );
+                let _ = request.finish().await;
+                return Some(DiscoveredProvider {
+                    order,
+                    epoch,
+                    tools: Vec::new(),
+                });
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: "maka_agent_native::tool_providers",
+                    provider = %epoch.identity,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "plugin tool provider listTools timed out; skipping provider"
+                );
+                cancel.cancel();
+                let _ = tokio::time::timeout(DISCOVERY_FINISH_TIMEOUT, request.finish()).await;
+                return Some(DiscoveredProvider {
+                    order,
+                    epoch,
+                    tools: Vec::new(),
+                });
+            }
+        }
+    };
+    let output: ListToolsOutput = match serde_json::from_value(value) {
+        Ok(output) => output,
+        Err(error) => {
+            tracing::warn!(
+                target: "maka_agent_native::tool_providers",
+                provider = %epoch.identity,
+                %error,
+                "invalid ListToolsOutput from plugin tool provider"
+            );
+            return Some(DiscoveredProvider {
+                order,
+                epoch,
+                tools: Vec::new(),
+            });
+        }
+    };
+    let mut tools = Vec::new();
+    for tool in output.tools {
+        if tool.name.trim().is_empty() || tool.description.trim().is_empty() {
+            tracing::warn!(
+                target: "maka_agent_native::tool_providers",
+                provider = %epoch.identity,
+                tool = %tool.name,
+                "skipping plugin tool with empty name or description"
+            );
+            continue;
+        }
+        if !tool.input_schema.is_object() && !tool.input_schema.is_boolean() {
+            tracing::warn!(
+                target: "maka_agent_native::tool_providers",
+                provider = %epoch.identity,
+                tool = %tool.name,
+                "skipping plugin tool with non-object/non-boolean input schema"
+            );
+            continue;
+        }
+        if let Some(key) = tool.presentation.as_deref()
+            && let Err(error) = maka_agent_facts::display::validate_presentation(key)
+        {
+            tracing::warn!(
+                target: "maka_agent_native::tool_providers",
+                provider = %epoch.identity,
+                tool = %tool.name,
+                presentation = %key,
+                %error,
+                "skipping plugin tool with invalid presentation key"
+            );
+            continue;
+        }
+        let (input_projection, input_schema) = Projection::project(tool.input_schema);
+        let nesting = if tool.nestable {
+            ToolNesting::Nestable
+        } else {
+            ToolNesting::DirectOnly
+        };
+        let semantics = if tool.parallel {
+            ToolSemantics::Parallel
+        } else {
+            ToolSemantics::ExclusiveStep
+        };
+        let definition = ToolDefinition {
+            provider: None,
+            name: tool.name.clone(),
+            description: tool.description,
+            input_schema,
+            output_schema: None,
+            freeform: None,
+        };
+        let registration = ToolRegistration {
+            definition: definition.clone(),
+            nesting,
+            semantics,
+            handler: ToolHandler::Declaration(tool.name.clone()),
+        };
+        tools.push(DiscoveredTool {
+            registration,
+            binding: ProviderBinding {
+                provider_identity: epoch.identity.clone(),
+                binding: binding.clone(),
+                tool_name: tool.name,
+                definition,
+                nesting,
+                semantics,
+                input_projection,
+                presentation: tool.presentation,
+            },
+        });
+    }
+    Some(DiscoveredProvider {
+        order,
+        epoch,
+        tools,
+    })
+}
+
 async fn discover_providers(
     services: &NativeServices,
     stop: &CancellationToken,
@@ -661,149 +852,13 @@ async fn discover_providers(
     discovered: &mut BTreeMap<String, DiscoveredProvider>,
     targets: Vec<(ProviderOrderKey, ProviderEpochKey, Binding)>,
 ) {
-    for (order, epoch, binding) in targets {
-        if stop.is_cancelled() {
-            break;
+    let futures = targets.into_iter().map(|(order, epoch, binding)| {
+        discover_one_provider(services, stop, timeout, order, epoch, binding)
+    });
+    for result in futures_util::future::join_all(futures).await {
+        if let Some(provider) = result {
+            discovered.insert(provider.epoch.identity.clone(), provider);
         }
-        let cancel = CancellationToken::new();
-        let Ok(request) =
-            services.request(maka_capabilities::call::Identity::Native, cancel.clone())
-        else {
-            continue;
-        };
-        let list_input =
-            serde_json::to_value(ListToolsInput::default()).expect("ListToolsInput serializes");
-        let call = match request.call_binding(
-            binding.clone(),
-            "listTools".into(),
-            list_input,
-            Attachments::default(),
-        ) {
-            Ok(fut) => fut,
-            Err(error) => {
-                tracing::warn!(
-                    target: "maka_agent_native::tool_providers",
-                    provider = %epoch.identity,
-                    %error,
-                    "failed to query plugin tool provider"
-                );
-                let _ = request.finish().await;
-                continue;
-            }
-        };
-        let value = tokio::select! {
-            _ = stop.cancelled() => {
-                cancel.cancel();
-                let _ = request.finish().await;
-                break;
-            }
-            outcome = tokio::time::timeout(timeout, call) => match outcome {
-                Ok(Ok(value)) => {
-                    let _ = request.finish().await;
-                    value
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        target: "maka_agent_native::tool_providers",
-                        provider = %epoch.identity,
-                        %error,
-                        "plugin tool provider listTools failed"
-                    );
-                    let _ = request.finish().await;
-                    continue;
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        target: "maka_agent_native::tool_providers",
-                        provider = %epoch.identity,
-                        timeout_ms = timeout.as_millis() as u64,
-                        "plugin tool provider listTools timed out; skipping provider"
-                    );
-                    cancel.cancel();
-                    let _ = tokio::time::timeout(DISCOVERY_FINISH_TIMEOUT, request.finish()).await;
-                    continue;
-                }
-            }
-        };
-        let output: ListToolsOutput = match serde_json::from_value(value) {
-            Ok(output) => output,
-            Err(error) => {
-                tracing::warn!(
-                    target: "maka_agent_native::tool_providers",
-                    provider = %epoch.identity,
-                    %error,
-                    "invalid ListToolsOutput from plugin tool provider"
-                );
-                continue;
-            }
-        };
-        let mut tools = Vec::new();
-        for tool in output.tools {
-            if tool.name.trim().is_empty() || tool.description.trim().is_empty() {
-                tracing::warn!(
-                    target: "maka_agent_native::tool_providers",
-                    provider = %epoch.identity,
-                    tool = %tool.name,
-                    "skipping plugin tool with empty name or description"
-                );
-                continue;
-            }
-            if let Some(key) = tool.presentation.as_deref()
-                && let Err(error) = maka_agent_facts::display::validate_presentation(key)
-            {
-                tracing::warn!(
-                    target: "maka_agent_native::tool_providers",
-                    provider = %epoch.identity,
-                    tool = %tool.name,
-                    presentation = %key,
-                    %error,
-                    "skipping plugin tool with invalid presentation key"
-                );
-                continue;
-            }
-            let (input_projection, input_schema) = Projection::project(tool.input_schema);
-            let definition = ToolDefinition {
-                provider: None,
-                name: tool.name.clone(),
-                description: tool.description,
-                input_schema,
-                output_schema: None,
-                freeform: None,
-            };
-            let registration = ToolRegistration {
-                definition: definition.clone(),
-                nesting: if tool.nestable {
-                    ToolNesting::Nestable
-                } else {
-                    ToolNesting::DirectOnly
-                },
-                semantics: if tool.parallel {
-                    ToolSemantics::Parallel
-                } else {
-                    ToolSemantics::ExclusiveStep
-                },
-                handler: ToolHandler::Declaration(tool.name.clone()),
-            };
-            tools.push(DiscoveredTool {
-                registration,
-                binding: ProviderBinding {
-                    provider_identity: epoch.identity.clone(),
-                    binding: binding.clone(),
-                    tool_name: tool.name,
-                    definition,
-                    input_projection,
-                    presentation: tool.presentation,
-                },
-            });
-        }
-        discovered.insert(
-            epoch.identity.clone(),
-            DiscoveredProvider {
-                order,
-                epoch,
-                tools,
-            },
-        );
     }
 }
 
@@ -2088,6 +2143,14 @@ mod tests {
                             }];
                             if prefix == "Alpha" && version >= 2 {
                                 tools.push(ProvidedTool {
+                                    name: "AlphaBadSchema".into(),
+                                    description: "malformed schema must not kill watcher".into(),
+                                    input_schema: json!("not-an-object-or-bool"),
+                                    nestable: true,
+                                    parallel: true,
+                                    presentation: None,
+                                });
+                                tools.push(ProvidedTool {
                                     name: "AlphaExtra".into(),
                                     description: "added in v2".into(),
                                     input_schema: json!({"type": "object"}),
@@ -2435,12 +2498,67 @@ mod tests {
         app.adopt_committed(rev2.clone()).await.unwrap();
         app.ready().await.unwrap();
 
-        let _snap2 = wait_for(Box::new(|snap| {
+        let snap2 = wait_for(Box::new(|snap| {
             snap.bindings.contains_key("AlphaTool")
                 && snap.bindings.contains_key("AlphaExtra")
                 && snap.bindings.contains_key("BetaTool")
         }))
         .await;
+        assert!(
+            !snap2.bindings.contains_key("AlphaBadSchema"),
+            "malformed non-object/non-bool schema must be skipped without killing watcher"
+        );
+        // Colliding MCP tool in base catalog must NOT be overwritten by Registry::for_run.
+        let mcp_def = ToolDefinition {
+            provider: None,
+            name: "AlphaTool".into(),
+            description: "MCP owned AlphaTool".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            freeform: None,
+        };
+        let mcp_catalog = maka_tools::ToolCatalog::new(std::iter::once(ToolRegistration {
+            definition: mcp_def,
+            nesting: ToolNesting::Nestable,
+            semantics: ToolSemantics::Parallel,
+            handler: ToolHandler::Declaration("AlphaTool".into()),
+        }))
+        .unwrap();
+        let mut selected = BTreeMap::new();
+        selected.insert("AlphaTool".into(), Some("mcp:project-server".into()));
+        selected.insert(
+            "AlphaExtra".into(),
+            Some(snap2.bindings["AlphaExtra"].provider_identity.clone()),
+        );
+        let picked = Registry::select_bindings_for_run(&snap2, &selected, &mcp_catalog);
+        assert_eq!(
+            picked
+                .iter()
+                .map(|b| b.tool_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["AlphaExtra"],
+            "for_run must skip MCP-colliding AlphaTool and only select non-colliding AlphaExtra"
+        );
+        let merged = mcp_catalog
+            .with_rebound_from(
+                snap2.declarations.as_catalog(),
+                picked.into_iter().map(|b| {
+                    (
+                        b.tool_name.clone(),
+                        ToolHandler::Declaration(b.tool_name.clone()),
+                    )
+                }),
+            )
+            .unwrap();
+        let alpha_after = merged
+            .definitions()
+            .find(|d| d.name == "AlphaTool")
+            .unwrap();
+        assert_eq!(
+            alpha_after.description, "MCP owned AlphaTool",
+            "for_run must not overwrite an existing MCP tool with a colliding plugin tool"
+        );
+        assert!(merged.contains("AlphaExtra"));
         assert_eq!(
             consumer_opens.load(AtomicOrdering::SeqCst),
             1,

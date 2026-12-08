@@ -110,6 +110,7 @@ function Fixture() {
     waiter?.(next.source);
   };
 
+  let vetoPrepare = false;
   const modules = new Map<string, UiModule<import('nsh').JSX.Element>>();
   const registerDemoModule = (rev: string, label: string, snapshotValue: unknown) => {
     modules.set(`maka-ui-${rev}.js`, {
@@ -121,6 +122,9 @@ function Fixture() {
         return {
           prepareReload: () => {
             record(`prepare:${label}`);
+            if (vetoPrepare) {
+              throw new Error('handoff vetoed');
+            }
             return snapshotValue;
           },
           exports: {
@@ -319,7 +323,16 @@ function Fixture() {
       <Button accessibilityLabel="Churn Demo Once" onPress={churnDemoOnce}>
         <Text>Churn Demo Once</Text>
       </Button>
+      <Button
+        accessibilityLabel="Toggle Veto Prepare"
+        onPress={() => {
+          vetoPrepare = !vetoPrepare;
+        }}
+      >
+        <Text>Toggle Veto Prepare</Text>
+      </Button>
       <Text>{`summary:reloads=${reloadUiCalls()}:roots=${rootActivations()}:stages=${plugins.runtime.stages().length}`}</Text>
+      <Text>{`updateError:${plugins.runtime.updateError() ? 'yes' : 'no'}`}</Text>
       <Text>{`events:${events().join('|')}`}</Text>
     </View>
   );

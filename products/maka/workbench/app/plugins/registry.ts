@@ -131,7 +131,6 @@ const instanceKey = (identity: InstanceIdentity) =>
 const contributionKey = (instance: UiInstance['instance'], id: string) =>
   JSON.stringify([instance, id]);
 const MAX_STALE_UI_REVISIONS = 32;
-const HOT_SWAP_PREPARE_TIMEOUT_MS = 2000;
 
 export function createPlugins(application = nativeHost, local = application === nativeHost) {
   const entries = signal<PluginEntry[]>([]);
@@ -501,24 +500,6 @@ export function createPlugins(application = nativeHost, local = application === 
     }
     return stalePackages >= MAX_STALE_UI_REVISIONS;
   };
-  const prepareHotSwapSnapshot = async (
-    prepareReload: NonNullable<UiActivation<JSX.Element>['prepareReload']>,
-  ): Promise<unknown> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        Promise.resolve().then(() => prepareReload()),
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), HOT_SWAP_PREPARE_TIMEOUT_MS);
-        }),
-      ]);
-    } catch (reason) {
-      console.error(reason);
-      return null;
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
-  };
   const identityFor = (entry: PluginEntry): InstanceIdentity => ({
     instance: entry.instance.instance,
     packageId: entry.instance.package.id,
@@ -556,46 +537,49 @@ export function createPlugins(application = nativeHost, local = application === 
         application.cancelUiReload();
         phase.set({ kind: 'adopting' });
       }
-      const pendingHotSwaps: Array<{
-        entry: PluginEntry;
-        prepareReload: NonNullable<UiActivation<JSX.Element>['prepareReload']>;
-      }> = [];
-      const currentTarget = desired!;
-      const nextByIdentity = new Map(
-        currentTarget.instances.map((instance) => [JSON.stringify(instance.instance), instance]),
-      );
-      for (const entry of entries()) {
-        const state = entry.state();
-        if (state.kind !== 'active' || !state.activation.prepareReload) continue;
-        const replacement = nextByIdentity.get(entry.identity);
-        if (replacement && !sameRuntimeInstance(entry, replacement)) {
-          pendingHotSwaps.push({ entry, prepareReload: state.activation.prepareReload });
-        }
-      }
-      if (pendingHotSwaps.length > 0) {
-        const prepared: Array<{ entry: PluginEntry; state: unknown }> = [];
-        for (const item of pendingHotSwaps) {
-          const snapshot = await prepareHotSwapSnapshot(item.prepareReload);
-          if (!alive) return;
-          prepared.push({ entry: item.entry, state: snapshot });
-        }
-        const latest = desired!;
-        validate(latest);
-        if (local && needsReload(latest)) {
+      const preparedByEntry = new Map<PluginEntry, unknown>();
+      let next = desired!;
+      while (true) {
+        validate(next);
+        if (local && needsReload(next)) {
           // A root UI update arrived during prepareReload; let finally re-enter reconcile.
           return;
         }
-        const latestByIdentity = new Map(
-          latest.instances.map((instance) => [JSON.stringify(instance.instance), instance]),
+        const nextByIdentity = new Map(
+          next.instances.map((instance) => [JSON.stringify(instance.instance), instance]),
         );
-        for (const item of prepared) {
-          const replacement = latestByIdentity.get(item.entry.identity);
-          if (replacement && !sameRuntimeInstance(item.entry, replacement)) {
-            restoredInstances.set(instanceKey(identityFor(item.entry)), item.state);
+        const pendingHotSwaps: Array<{
+          entry: PluginEntry;
+          prepareReload: NonNullable<UiActivation<JSX.Element>['prepareReload']>;
+        }> = [];
+        for (const entry of entries()) {
+          if (preparedByEntry.has(entry)) continue;
+          const state = entry.state();
+          if (state.kind !== 'active' || !state.activation.prepareReload) continue;
+          const replacement = nextByIdentity.get(entry.identity);
+          if (replacement && !sameRuntimeInstance(entry, replacement)) {
+            pendingHotSwaps.push({ entry, prepareReload: state.activation.prepareReload });
           }
         }
+        if (pendingHotSwaps.length === 0) break;
+        for (const item of pendingHotSwaps) {
+          const snapshot = (await item.prepareReload()) ?? null;
+          if (!alive) return;
+          preparedByEntry.set(item.entry, snapshot);
+        }
+        const latest = desired!;
+        if (latest === next) break;
+        next = latest;
       }
-      const next = desired!;
+      const finalByIdentity = new Map(
+        next.instances.map((instance) => [JSON.stringify(instance.instance), instance]),
+      );
+      for (const [entry, state] of preparedByEntry) {
+        const replacement = finalByIdentity.get(entry.identity);
+        if (replacement && !sameRuntimeInstance(entry, replacement)) {
+          restoredInstances.set(instanceKey(identityFor(entry)), state);
+        }
+      }
       desired = null;
       adopt(next);
     } catch (reason) {

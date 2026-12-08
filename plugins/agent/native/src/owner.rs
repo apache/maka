@@ -695,10 +695,11 @@ impl Owner {
                 stop.clone(),
             )),
         };
+        let producers = TaskTracker::new();
         let tool_providers = tool_providers::Registry::start(
             context.services().clone(),
             &tools,
-            &workers,
+            &producers,
             stop.child_token(),
         )
         .await;
@@ -799,7 +800,7 @@ impl Owner {
             titles: title::Registry::default(),
             workers,
             cleanup_workers: TaskTracker::new(),
-            producers: TaskTracker::new(),
+            producers,
             lsp_pool: maka_fs_tools::symbols::LspPool::new(),
             github: github::GitHubHub::default(),
             producer_gate: Arc::default(),

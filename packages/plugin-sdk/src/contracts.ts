@@ -93684,13 +93684,13 @@ export const contracts: {
                     minimum: 0,
                   },
                   cardinality: {
-                    $ref: '#/$defs/ManagedCardinality',
+                    $ref: '#/$defs/Cardinality',
                   },
                 },
                 additionalProperties: false,
                 required: ['name', 'contract', 'version', 'cardinality'],
               },
-              ManagedCardinality: {
+              Cardinality: {
                 oneOf: [
                   {
                     type: 'object',

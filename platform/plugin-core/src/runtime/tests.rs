@@ -1044,8 +1044,11 @@ fn dynamic_import_rebinds_without_retiring_consumer_and_preserves_provider_clean
     let cap_v2 = runtime.bind_dynamic(&consumer, "action").unwrap().remove(0);
     assert_eq!(cap_v2.consumer(), &consumer);
     assert_eq!(*runtime.inspect(&cap_v2).unwrap(), 22);
+    let in_flight_v2 = runtime.admit(&cap_v2).unwrap();
 
-    // Adding/removing dynamic targets does not retire consumer either.
+    // Unbinding a dynamic target while provider stays active must NOT retire either
+    // instance, must immediately revoke new inspect/admit on the old handle, and
+    // must still allow already-admitted in-flight calls to settle.
     fixture
         .input
         .instances
@@ -1057,12 +1060,16 @@ fn dynamic_import_rebinds_without_retiring_consumer_and_preserves_provider_clean
     let retired = runtime.install(plan3);
     assert!(retired.is_empty());
     assert_eq!(runtime.phase(&consumer).unwrap(), Phase::Active);
+    assert_eq!(runtime.phase(&provider_v2).unwrap(), Phase::Active);
     assert!(
         runtime
             .bind_dynamic(&consumer, "action")
             .unwrap()
             .is_empty()
     );
+    assert!(matches!(runtime.inspect(&cap_v2), Err(Error::Retired)));
+    assert!(matches!(runtime.admit(&cap_v2), Err(Error::Retired)));
+    runtime.settle(&in_flight_v2, Ok(())).unwrap();
 
     // Cycles through a dynamic import must still be rejected by Plan::prepare.
     let mut cyclic_provider = entry(true);

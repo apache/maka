@@ -156,3 +156,20 @@ fn evicting_32_stale_ui_revisions_triggers_workbench_reload() {
     app.wait_for("text:summary:reloads=1:roots=1:stages=1")
         .unwrap();
 }
+
+#[test]
+fn prepare_reload_rejection_preserves_active_plugin_without_destroying_it() {
+    let mut app = hot_swap_app();
+    app.wait_for("text:root:1").unwrap();
+    app.press("role:button[Open Demo Stage]").unwrap();
+    app.wait_for("text:stage:v1:restored=null").unwrap();
+
+    // Veto prepareReload (matching SessionSurface refusing swap during unsettled send/draft):
+    // old v1 plugin MUST stay mounted and untouched, updateError MUST surface, 0 reloads.
+    app.press("role:button[Toggle Veto Prepare]").unwrap();
+    app.press("role:button[Upgrade Demo V2]").unwrap();
+    app.wait_for("text:updateError:yes").unwrap();
+    app.wait_for("text:stage:v1:restored=null").unwrap();
+    app.wait_for("text:summary:reloads=0:roots=1:stages=1")
+        .unwrap();
+}

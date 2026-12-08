@@ -96,6 +96,7 @@ pub struct PackageSettingsPage {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "Cardinality")]
 pub enum ManagedCardinality {
     One,
     Optional,
