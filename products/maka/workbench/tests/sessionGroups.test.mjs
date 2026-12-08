@@ -130,3 +130,28 @@ test('custom groups respect the 6-row fold limit, keep unread rows visible, and 
     's-1',
   ]);
 });
+
+test('explicitly grouped unpinned child session appears in its custom group without bubble duplication', () => {
+  const customGroups = [{ id: 'g-1', name: 'Work' }];
+  const parent = makeSession('s-parent');
+  const child = makeSession('s-child', {
+    parentSessionId: 's-parent',
+    pinned: false,
+    groupId: 'g-1',
+  });
+
+  const groups = desktopSidebarGroups([parent, child], [], [child], {
+    mode: 'group',
+    customGroups,
+    withEmpty: true,
+    attachBubbles: true,
+  });
+
+  assert.deepEqual(
+    groups.map((g) => ({ key: g.key, sessions: g.sessions, nested: [...g.nested] })),
+    [
+      { key: 'custom:g-1', sessions: ['s-child'], nested: [] },
+      { key: 'ungrouped', sessions: ['s-parent'], nested: [] },
+    ],
+  );
+});

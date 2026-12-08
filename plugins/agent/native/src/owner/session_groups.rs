@@ -20,7 +20,9 @@
 use super::send::NativeMutation;
 use super::*;
 use maka_agent_facts::durable::UnixMillis;
-use maka_agent_state::session_groups::{SessionGroupRecord, SessionGroupStore};
+use maka_agent_state::session_groups::{
+    AssignSessionOutcome, SessionGroupRecord, SessionGroupStore,
+};
 
 fn normalize_group_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -37,6 +39,10 @@ fn wire_group(record: SessionGroupRecord) -> SessionGroup {
         created_at: record.created_at,
         updated_at: record.updated_at,
     }
+}
+
+fn encode_group_result(result: SessionGroupResult) -> Result<Value, maka_event_log::StoreError> {
+    serde_json::to_value(result).map_err(Into::into)
 }
 
 impl Owner {
@@ -78,61 +84,45 @@ impl Owner {
                     return Ok(NativeMutation::Returned(SessionGroupResult::Invalid));
                 };
                 let id = uuid::Uuid::new_v4().to_string();
-                let change = store.prepare_create(id.clone(), name.clone(), at);
-                Ok(NativeMutation::Commit {
-                    value: SessionGroupResult::Group {
-                        group: SessionGroup {
-                            id,
-                            name,
-                            created_at: now_u64,
-                            updated_at: now_u64,
-                        },
-                    },
-                    change,
-                })
+                let change = store
+                    .prepare_create_result(id, name, at, |record| {
+                        encode_group_result(SessionGroupResult::Group {
+                            group: wire_group(record),
+                        })
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
             }
             SessionGroupChange::Rename { group_id, name } => {
                 let Some(name) = normalize_group_name(&name) else {
                     return Ok(NativeMutation::Returned(SessionGroupResult::Invalid));
                 };
-                let Some(existing) = store
-                    .get(&group_id)
-                    .await
-                    .map_err(|error| error.to_string())?
-                else {
-                    return Ok(NativeMutation::Returned(SessionGroupResult::NotFound));
-                };
-                if existing.name == name {
-                    return Ok(NativeMutation::Returned(SessionGroupResult::Group {
-                        group: wire_group(existing),
-                    }));
-                }
-                let change = store.prepare_rename(group_id.clone(), name.clone(), at);
-                Ok(NativeMutation::Commit {
-                    value: SessionGroupResult::Group {
-                        group: SessionGroup {
-                            id: existing.id,
-                            name,
-                            created_at: existing.created_at,
-                            updated_at: now_u64,
-                        },
-                    },
-                    change,
-                })
+                let change = store
+                    .prepare_rename_result(group_id, name, at, |record| {
+                        encode_group_result(match record {
+                            Some(record) => SessionGroupResult::Group {
+                                group: wire_group(record),
+                            },
+                            None => SessionGroupResult::NotFound,
+                        })
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
             }
             SessionGroupChange::Delete { group_id } => {
-                let Some(_) = store
-                    .get(&group_id)
-                    .await
-                    .map_err(|error| error.to_string())?
-                else {
-                    return Ok(NativeMutation::Returned(SessionGroupResult::NotFound));
-                };
-                let change = store.prepare_delete(group_id.clone());
-                Ok(NativeMutation::Commit {
-                    value: SessionGroupResult::Deleted { group_id },
-                    change,
-                })
+                let id = group_id.clone();
+                let change = store
+                    .prepare_delete_result(group_id, move |deleted| {
+                        encode_group_result(if deleted {
+                            SessionGroupResult::Deleted {
+                                group_id: id.clone(),
+                            }
+                        } else {
+                            SessionGroupResult::NotFound
+                        })
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
             }
             SessionGroupChange::AssignSession {
                 session_id,
@@ -141,35 +131,22 @@ impl Owner {
                 if !self.owns(&session_id) {
                     return Ok(NativeMutation::Returned(SessionGroupResult::NotFound));
                 }
-                let Some(record) = self
-                    .canonical_catalog()?
-                    .record(&session_id)
-                    .await
-                    .map_err(|error| error.to_string())?
-                else {
-                    return Ok(NativeMutation::Returned(SessionGroupResult::NotFound));
-                };
-                if let Some(target_group_id) = &group_id {
-                    if record.metadata.archived {
-                        return Ok(NativeMutation::Returned(SessionGroupResult::Invalid));
-                    }
-                    if store
-                        .get(target_group_id)
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .is_none()
-                    {
-                        return Ok(NativeMutation::Returned(SessionGroupResult::NotFound));
-                    }
-                }
-                let change = store.prepare_assign_session(session_id.clone(), group_id.clone(), at);
-                Ok(NativeMutation::Commit {
-                    value: SessionGroupResult::SessionUpdated {
-                        session_id,
-                        group_id,
-                    },
-                    change,
-                })
+                let sid = session_id.clone();
+                let change = store
+                    .prepare_assign_session_result(session_id, group_id, at, move |outcome| {
+                        encode_group_result(match outcome {
+                            AssignSessionOutcome::Assigned { group_id, .. } => {
+                                SessionGroupResult::SessionUpdated {
+                                    session_id: sid.clone(),
+                                    group_id,
+                                }
+                            }
+                            AssignSessionOutcome::NotFound => SessionGroupResult::NotFound,
+                            AssignSessionOutcome::Invalid => SessionGroupResult::Invalid,
+                        })
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
             }
         }
     }

@@ -387,7 +387,18 @@ export function createConversationUi(
   const bind = (next: ConversationShell) => {
     if (shell() !== next) shell.set(next);
   };
-  const browsing = side?.browsing ?? createBrowsing(host);
+  const browsing = side?.browsing ?? createBrowsing(host, 'agent', { sessionGroups: true });
+  if (!side) {
+    effect(() => {
+      browsing.setGroupedSessionsActive(
+        platform.idiom !== 'terminal' &&
+          browsing.filter() === 'all' &&
+          browsing.scope().kind === 'all' &&
+          sidebarPreferences.sortMode() === 'group',
+      );
+    });
+    cleanup(() => browsing.setGroupedSessionsActive(false));
+  }
   const nativeForeground = createForeground();
   const paneWindow = desktopAvailable && ownTitleBar ? currentWindow() : null;
   const foreground = () =>
@@ -1873,10 +1884,15 @@ export function createConversationUi(
   });
   const visibleWorkspaceSessions = computed(() => {
     const loaded = browsing.sessions();
+    const sortByGroup =
+      platform.idiom !== 'terminal' &&
+      browsing.filter() === 'all' &&
+      browsing.scope().kind === 'all' &&
+      sidebarPreferences.sortMode() === 'group';
     const merged =
       browsing.filter() === 'all' && browsing.scope().kind === 'all'
         ? mergeUnreadSessions(
-            mergeUnreadSessions(loaded, browsing.groupedSessions()),
+            sortByGroup ? mergeUnreadSessions(loaded, browsing.groupedSessions()) : loaded,
             rootUnreadSessions(),
           )
         : loaded;

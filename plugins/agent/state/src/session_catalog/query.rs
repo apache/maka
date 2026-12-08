@@ -119,7 +119,7 @@ const ACTIVE_PARENTS_CTE: &str = ", active_parents AS MATERIALIZED (
    AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=cs.id AND d.remove_session=1)
    AND NOT EXISTS(SELECT 1 FROM agent_interaction_pending p JOIN agent_interaction_requests q ON q.request=p.request WHERE p.session=cs.id AND q.run=w.run)
 )";
-const COLUMNS: &str = "id,revision,created_at,updated_at,archived,configuration,binding_id,workspace_json,permission_epoch,metadata_epoch,control_revision,read_message,lineage,has_unread,tail,message_at,preview,pending_since,run,terminal,stopped,run_blocked,run_unknown,run_cleanup,late_sequence,working,blocked,unknown_effects,cleanup_pending,late_evidence,index_gap,latest_schema,control_schema,source_run,source_unread,is_room,EXISTS(SELECT 1 FROM active_parents ap WHERE ap.parent_id=selected.id) AS has_active_children";
+const COLUMNS: &str = "id,revision,created_at,updated_at,archived,configuration,binding_id,workspace_json,permission_epoch,metadata_epoch,control_revision,read_message,lineage,has_unread,tail,message_at,preview,pending_since,run,terminal,stopped,run_blocked,run_unknown,run_cleanup,late_sequence,working,blocked,unknown_effects,cleanup_pending,late_evidence,index_gap,latest_schema,control_schema,source_run,source_unread,is_room,EXISTS(SELECT 1 FROM active_parents ap WHERE ap.parent_id=selected.id) AS has_active_children,(SELECT gm.group_id FROM agent_session_group_members gm WHERE gm.owner=?1 AND gm.session=selected.id) AS group_id";
 const SELECTION_PARAMS: usize = 17;
 const RECORD_BUCKETS: [usize; 4] = [8, 32, 128, 256];
 
@@ -453,7 +453,6 @@ impl Selection {
             return Err(IndexedReadError::NeedsRebuild(stale));
         }
         populate_ancestors(c, &mut records)?;
-        populate_group_ids(c, &self.catalog, &mut records)?;
         Ok(records)
     }
     fn pending_count(&self, c: &Connection) -> Result<u64, StoreError> {
@@ -462,32 +461,6 @@ impl Selection {
             .query_row(params_from_iter(self.values.iter()), |r| r.get(0))?;
         unsigned_integer(count)
     }
-}
-
-fn populate_group_ids(
-    c: &Connection,
-    catalog: &SessionCatalog,
-    records: &mut [Record],
-) -> Result<(), StoreError> {
-    if records.is_empty() {
-        return Ok(());
-    }
-    let owner = catalog.owner_key()?;
-    let has_any: bool = c
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_session_group_members WHERE owner=?1)")?
-        .query_row([&owner], |r| r.get(0))?;
-    if !has_any {
-        return Ok(());
-    }
-    let mut stmt = c.prepare_cached(
-        "SELECT group_id FROM agent_session_group_members WHERE owner=?1 AND session=?2",
-    )?;
-    for record in records {
-        record.group_id = stmt
-            .query_row(rusqlite::params![&owner, &record.metadata.id], |r| r.get(0))
-            .optional()?;
-    }
-    Ok(())
 }
 
 // Resolve ordered live ancestors and immediate parent title for non-root rows only.
@@ -588,6 +561,7 @@ struct Raw {
     source_unread: bool,
     is_room: bool,
     has_active_children: bool,
+    group_id: Option<String>,
 }
 impl Raw {
     fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -629,6 +603,7 @@ impl Raw {
             source_unread: r.get(34)?,
             is_room: r.get(35)?,
             has_active_children: r.get(36)?,
+            group_id: r.get(37)?,
         })
     }
     fn decode(self) -> Result<Record, StoreError> {
@@ -728,7 +703,7 @@ impl Raw {
             has_active_children: self.has_active_children,
             ancestor_ids: Vec::new(),
             parent_title: None,
-            group_id: None,
+            group_id: self.group_id,
             metadata: SessionRecord {
                 id: self.id,
                 revision,

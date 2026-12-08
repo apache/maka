@@ -21,7 +21,7 @@ use maka_agent_facts::durable::{RunOwner, UnixMillis};
 use maka_agent_state::{
     DriverDomain, Store,
     session_catalog::{Filter, Position, SessionCatalog, SideQuestions},
-    session_groups::SessionGroupStore,
+    session_groups::{AssignSessionOutcome, SessionGroupStore},
 };
 use maka_event_log::{
     RootStore,
@@ -50,19 +50,18 @@ async fn open_test_root(base: &std::path::Path) -> (Arc<RootStore>, Store) {
     (root, store)
 }
 
-async fn create_session(root: &RootStore, id: &str, title: &str) {
-    root.create_session(
-        id,
-        &format!("fp-{id}"),
-        &json!({
-            "title": title,
-            "labels": [],
-            "pinned": false
-        }),
-        1000,
-    )
-    .await
-    .unwrap();
+async fn create_session(root: &RootStore, id: &str, title: &str, parent: Option<&str>) {
+    let mut cfg = json!({
+        "title": title,
+        "labels": [],
+        "pinned": false
+    });
+    if let Some(parent_id) = parent {
+        cfg["parentSessionId"] = json!(parent_id);
+    }
+    root.create_session(id, &format!("fp-{id}"), &cfg, 1000)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -75,11 +74,29 @@ async fn session_groups_crud_1to1_membership_catalog_and_cleanup() {
     let catalog =
         SessionCatalog::new(root.data_writer().unwrap(), owner.clone(), "s_".into()).unwrap();
 
-    create_session(&root, "s_one", "First").await;
-    create_session(&root, "s_two", "Second").await;
+    create_session(&root, "s_one", "First", None).await;
+    create_session(&root, "s_two", "Second", None).await;
+    create_session(&root, "s_child", "Child", Some("s_one")).await;
 
     let initial = groups.list().await.unwrap();
     assert!(initial.groups.is_empty());
+
+    let default_filter = || Filter {
+        base: CatalogFilter {
+            roots_only: true,
+            archived_only: false,
+            include_archived: false,
+        },
+        needs_you_only: false,
+        room: None,
+        side: SideQuestions::Hidden,
+        exclude_incognito: false,
+        grouped_only: false,
+    };
+    let rev_before_create = catalog
+        .revision(CatalogScope::Profile, default_filter())
+        .await
+        .unwrap();
 
     let g1_id = Uuid::new_v4().to_string();
     let g2_id = Uuid::new_v4().to_string();
@@ -113,21 +130,63 @@ async fn session_groups_crud_1to1_membership_catalog_and_cleanup() {
     assert_eq!(renamed.name, "Alpha Renamed");
     assert_eq!(renamed.position, 0);
 
-    groups
-        .assign_session("s_one".into(), Some(g1_id.clone()), UnixMillis(400))
+    // Creating/renaming empty groups must not spuriously advance catalog revision.
+    let rev_after_group_defs = catalog
+        .revision(CatalogScope::Profile, default_filter())
         .await
         .unwrap();
+    assert_eq!(rev_before_create, rev_after_group_defs);
+
+    assert_eq!(
+        groups
+            .assign_session("s_one".into(), Some(g1_id.clone()), UnixMillis(400))
+            .await
+            .unwrap(),
+        AssignSessionOutcome::Assigned {
+            group_id: Some(g1_id.clone()),
+            changed: true,
+        }
+    );
+    // Re-assigning to the same group is a no-op with changed=false.
+    assert_eq!(
+        groups
+            .assign_session("s_one".into(), Some(g1_id.clone()), UnixMillis(405))
+            .await
+            .unwrap(),
+        AssignSessionOutcome::Assigned {
+            group_id: Some(g1_id.clone()),
+            changed: false,
+        }
+    );
     let rec = catalog.record("s_one").await.unwrap().unwrap();
     assert_eq!(rec.group_id.as_deref(), Some(g1_id.as_str()));
 
-    groups
-        .assign_session("s_one".into(), Some(g2_id.clone()), UnixMillis(500))
-        .await
-        .unwrap();
+    assert_eq!(
+        groups
+            .assign_session("s_one".into(), Some(g2_id.clone()), UnixMillis(500))
+            .await
+            .unwrap(),
+        AssignSessionOutcome::Assigned {
+            group_id: Some(g2_id.clone()),
+            changed: true,
+        }
+    );
     let rec = catalog.record("s_one").await.unwrap().unwrap();
     assert_eq!(rec.group_id.as_deref(), Some(g2_id.as_str()));
 
-    let grouped_page = catalog
+    // Assigning an unpinned child session makes it visible to grouped queries with
+    // roots_only=false without leaking it into ordinary roots_only=true views.
+    assert_eq!(
+        groups
+            .assign_session("s_child".into(), Some(g1_id.clone()), UnixMillis(550))
+            .await
+            .unwrap(),
+        AssignSessionOutcome::Assigned {
+            group_id: Some(g1_id.clone()),
+            changed: true,
+        }
+    );
+    let root_only_all = catalog
         .page(
             CatalogScope::Profile,
             None,
@@ -142,77 +201,28 @@ async fn session_groups_crud_1to1_membership_catalog_and_cleanup() {
                 room: None,
                 side: SideQuestions::Hidden,
                 exclude_incognito: false,
-                grouped_only: true,
+                grouped_only: false,
             },
             50,
         )
         .await
         .unwrap();
-    assert_eq!(
-        grouped_page
+    assert!(
+        !root_only_all
             .sessions
             .iter()
-            .map(|r| r.metadata.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["s_one"]
+            .any(|r| r.metadata.id == "s_child")
     );
-
-    assert!(groups.delete(g2_id.clone()).await.unwrap());
-    let rec = catalog.record("s_one").await.unwrap().unwrap();
-    assert_eq!(rec.group_id, None);
-
-    let err = groups
-        .assign_session("s_one".into(), Some(g2_id), UnixMillis(600))
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("session group not found"), "{err}");
-
-    groups
-        .assign_session("s_two".into(), Some(g1_id.clone()), UnixMillis(700))
-        .await
-        .unwrap();
-    assert_eq!(
-        catalog
-            .record("s_two")
-            .await
-            .unwrap()
-            .unwrap()
-            .group_id
-            .as_deref(),
-        Some(g1_id.as_str())
-    );
-    groups
-        .assign_session("s_two".into(), None, UnixMillis(800))
-        .await
-        .unwrap();
-    assert_eq!(
-        catalog.record("s_two").await.unwrap().unwrap().group_id,
-        None
-    );
-
-    groups
-        .assign_session("s_two".into(), Some(g1_id.clone()), UnixMillis(900))
-        .await
-        .unwrap();
-    let rec_before_remove = catalog.record("s_two").await.unwrap().unwrap();
-    root.remove_session_family("s_two", rec_before_remove.metadata.revision)
-        .await
-        .unwrap();
-    store
-        .release_removed_session(owner, "s_two".into())
-        .await
-        .unwrap();
-    assert!(catalog.record("s_two").await.unwrap().is_none());
-    let grouped_after_remove = catalog
+    let grouped_page = catalog
         .page(
             CatalogScope::Profile,
             None,
             Position::Start,
             Filter {
                 base: CatalogFilter {
-                    roots_only: true,
+                    roots_only: false,
                     archived_only: false,
-                    include_archived: true,
+                    include_archived: false,
                 },
                 needs_you_only: false,
                 room: None,
@@ -224,5 +234,112 @@ async fn session_groups_crud_1to1_membership_catalog_and_cleanup() {
         )
         .await
         .unwrap();
-    assert!(grouped_after_remove.sessions.is_empty());
+    let mut grouped_ids: Vec<&str> = grouped_page
+        .sessions
+        .iter()
+        .map(|r| r.metadata.id.as_str())
+        .collect();
+    grouped_ids.sort_unstable();
+    assert_eq!(grouped_ids, vec!["s_child", "s_one"]);
+
+    // Deleting g2 clears s_one's membership and makes subsequent rename/assign return NotFound.
+    assert!(groups.delete(g2_id.clone()).await.unwrap());
+    assert!(!groups.delete(g2_id.clone()).await.unwrap());
+    assert!(
+        groups
+            .rename(g2_id.clone(), "Ghost".into(), UnixMillis(590))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let rec = catalog.record("s_one").await.unwrap().unwrap();
+    assert_eq!(rec.group_id, None);
+    assert_eq!(
+        groups
+            .assign_session("s_one".into(), Some(g2_id), UnixMillis(600))
+            .await
+            .unwrap(),
+        AssignSessionOutcome::NotFound
+    );
+
+    // Assigning to an archived session returns Invalid inside the write transaction.
+    root.set_session_archived::<serde_json::Value>("s_one", true, 650)
+        .await
+        .unwrap();
+    assert_eq!(
+        groups
+            .assign_session("s_one".into(), Some(g1_id.clone()), UnixMillis(660))
+            .await
+            .unwrap(),
+        AssignSessionOutcome::Invalid
+    );
+
+    assert_eq!(
+        groups
+            .assign_session("s_two".into(), Some(g1_id.clone()), UnixMillis(700))
+            .await
+            .unwrap(),
+        AssignSessionOutcome::Assigned {
+            group_id: Some(g1_id.clone()),
+            changed: true,
+        }
+    );
+    assert_eq!(
+        catalog
+            .record("s_two")
+            .await
+            .unwrap()
+            .unwrap()
+            .group_id
+            .as_deref(),
+        Some(g1_id.as_str())
+    );
+    assert_eq!(
+        groups
+            .assign_session("s_two".into(), None, UnixMillis(800))
+            .await
+            .unwrap(),
+        AssignSessionOutcome::Assigned {
+            group_id: None,
+            changed: true,
+        }
+    );
+    assert_eq!(
+        catalog.record("s_two").await.unwrap().unwrap().group_id,
+        None
+    );
+
+    assert_eq!(
+        groups
+            .assign_session("s_two".into(), Some(g1_id.clone()), UnixMillis(900))
+            .await
+            .unwrap(),
+        AssignSessionOutcome::Assigned {
+            group_id: Some(g1_id.clone()),
+            changed: true,
+        }
+    );
+    assert_eq!(
+        groups.member_group_id("s_two").await.unwrap().as_deref(),
+        Some(g1_id.as_str())
+    );
+    let rec_before_remove = catalog.record("s_two").await.unwrap().unwrap();
+    root.remove_session_family("s_two", rec_before_remove.metadata.revision)
+        .await
+        .unwrap();
+    // Assigning a retired session is rejected atomically inside the write transaction.
+    assert_eq!(
+        groups
+            .assign_session("s_two".into(), Some(g1_id.clone()), UnixMillis(910))
+            .await
+            .unwrap(),
+        AssignSessionOutcome::NotFound
+    );
+    store
+        .release_removed_session(owner, "s_two".into())
+        .await
+        .unwrap();
+    assert!(catalog.record("s_two").await.unwrap().is_none());
+    // Directly assert the agent_session_group_members row itself was deleted.
+    assert_eq!(groups.member_group_id("s_two").await.unwrap(), None);
 }

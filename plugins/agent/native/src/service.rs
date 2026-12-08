@@ -695,9 +695,8 @@ impl Handler for Agent {
             "watchSessionGroups" => json_rpc(&mut args, |owner, input, context| async move {
                 let _: SessionGroupsRead = decode(input)?;
                 let mut changes = owner
-                    .durable
-                    .subscribe()
-                    .map_err(|error| error.to_string())?;
+                    .store
+                    .subscribe_topic(maka_event_log::CommitTopic::SessionGroups);
                 let mut revision: Option<String> = None;
                 loop {
                     changes.borrow_and_update();

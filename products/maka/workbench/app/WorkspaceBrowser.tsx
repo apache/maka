@@ -92,7 +92,7 @@ import {
   SessionGroupRenameDialog,
   SessionMoveToGroupDialog,
 } from './SessionGroupActions';
-import { assignSessionToGroup, deleteSessionGroup } from './sessionGroups';
+import { assignSessionToGroup } from './sessionGroups';
 import { evaluateAutoLoad, type AutoLoadRequest } from './scopedRoots';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 
@@ -366,13 +366,26 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       summary.bot !== null || summary.sessions.some((session) => Boolean(session.tailMessageId))
     );
   };
+  const sortMode = (): SidebarSortMode =>
+    platform.idiom !== 'terminal' && browser.filter() === 'all'
+      ? sidebarPreferences.sortMode()
+      : 'project';
+  const sortByTime = () => sortMode() === 'time';
+  const sortByGroup = () => sortMode() === 'group';
+  const showProjectsSection = () =>
+    platform.idiom !== 'terminal' && browser.filter() === 'all' && sortMode() === 'project';
+  const showGroupsSection = () =>
+    platform.idiom !== 'terminal' && browser.filter() === 'all' && sortMode() === 'group';
   const visibleSessions = computed(() => {
     const bot = props.botSession?.() ?? null;
     const loaded = browser.sessions();
     const rootUnread = props.rootUnread?.() ?? [];
     const merged =
       browser.filter() === 'all' && browser.scope().kind === 'all'
-        ? mergeUnreadSessions(mergeUnreadSessions(loaded, browser.groupedSessions()), rootUnread)
+        ? mergeUnreadSessions(
+            sortByGroup() ? mergeUnreadSessions(loaded, browser.groupedSessions()) : loaded,
+            rootUnread,
+          )
         : loaded;
     return workspaceSessions(merged, bot, browser.filter(), platform.idiom !== 'terminal');
   });
@@ -408,16 +421,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const moreFeaturesOpen = signal(false);
   const addingProject = () => Boolean(props.addingProject?.());
   const setMoreFeaturesOpen = (open: boolean) => moreFeaturesOpen.set(open);
-  const sortMode = (): SidebarSortMode =>
-    platform.idiom !== 'terminal' && browser.filter() === 'all'
-      ? sidebarPreferences.sortMode()
-      : 'project';
-  const sortByTime = () => sortMode() === 'time';
-  const sortByGroup = () => sortMode() === 'group';
-  const showProjectsSection = () =>
-    platform.idiom !== 'terminal' && browser.filter() === 'all' && sortMode() === 'project';
-  const showGroupsSection = () =>
-    platform.idiom !== 'terminal' && browser.filter() === 'all' && sortMode() === 'group';
   const groupDialog = signal<
     | { kind: 'create' }
     | { kind: 'rename'; group: BrowserSessionGroup }
@@ -425,7 +428,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     | { kind: 'move'; sessionId: string; currentGroupId: string | null }
     | null
   >(null);
-  const groupBusy = signal(false);
+  const groupBusyCount = signal(0);
+  const groupBusy = () => groupBusyCount() > 0;
   const actions = signal<{
     session: SessionActionTarget;
     origin: string | null;
@@ -603,15 +607,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     unpinFirst: boolean,
   ) => {
     void (async () => {
-      groupBusy.set(true);
+      groupBusyCount.set(groupBusyCount() + 1);
       try {
-        await assignSessionToGroup(host, session.id, groupId);
         if (unpinFirst && session.pinned) {
           await props.changeSession(
             { kind: 'unpin', session: sessionActionTarget(session) },
             props.selected(),
           );
         }
+        await assignSessionToGroup(host, session.id, groupId);
         if (groupId !== null && collapsed().has(`custom:${groupId}`)) {
           const next = new Set(collapsed());
           next.delete(`custom:${groupId}`);
@@ -624,13 +628,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           message: renderText(errorText(reason, 'Could not update the conversation group.')),
         });
       } finally {
-        if (alive) groupBusy.set(false);
+        if (alive) groupBusyCount.set(Math.max(0, groupBusyCount() - 1));
       }
     })();
   };
   const sessionDrop = createDropSession<AgentSession, SessionDropTarget>({
     canDrop: (session, target) => {
-      if (session.archived) return false;
+      if (session.archived || props.connectionLost() || groupBusy()) return false;
       const resolved = resolveDropTarget(target.data);
       if (!resolved) return false;
       if (resolved.kind === 'pin') return !session.pinned;
@@ -716,7 +720,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       }
       if (includeGroupsSection && !group.pinned && !groupsSectionInserted) {
         items.push('section:groups');
-        if (!hasCustomGroups && !browser.loading() && !browser.error()) {
+        if (
+          !hasCustomGroups &&
+          browser.sessionGroupsLoaded() &&
+          !browser.loading() &&
+          !browser.error() &&
+          !browser.sessionGroupsError()
+        ) {
           items.push('empty:groups');
         }
         groupsSectionInserted = true;
@@ -741,7 +751,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     if (includeGroupsSection && !groupsSectionInserted) {
       items.push('section:groups');
-      if (!hasCustomGroups && !browser.loading() && !browser.error()) items.push('empty:groups');
+      if (
+        !hasCustomGroups &&
+        browser.sessionGroupsLoaded() &&
+        !browser.loading() &&
+        !browser.error() &&
+        !browser.sessionGroupsError()
+      )
+        items.push('empty:groups');
     }
     return items;
   });
@@ -1581,13 +1598,21 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         when={
           rowIds().length > 0 &&
           !props.connectionLost() &&
-          Boolean(browser.error() || browser.projectError())
+          Boolean(
+            browser.error() ||
+              browser.projectError() ||
+              (sortByGroup() && browser.sessionGroupsError()),
+          )
         }
       >
         <InlineCallout
           surface="chrome"
           tone="danger"
-          message={String(browser.error() || browser.projectError())}
+          message={String(
+            browser.error() ||
+              browser.projectError() ||
+              (sortByGroup() ? browser.sessionGroupsError() : ''),
+          )}
           action={{ label: tr('Refresh'), onPress: inputAction(refresh, null) }}
         />
       </If>
@@ -1675,7 +1700,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             }}
           >
             <If
-              when={!props.connectionLost() && Boolean(browser.error() || browser.projectError())}
+              when={
+                !props.connectionLost() &&
+                Boolean(
+                  browser.error() ||
+                    browser.projectError() ||
+                    (sortByGroup() && browser.sessionGroupsError()),
+                )
+              }
               else={
                 <If when={!browser.loading()} else={<SidebarListSkeleton />}>
                   <Text style={{ color: C.muted }}>
@@ -1690,7 +1722,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 compact
                 surface="chrome"
                 tone="danger"
-                title={String(browser.error() || browser.projectError())}
+                title={String(
+                  browser.error() ||
+                    browser.projectError() ||
+                    (sortByGroup() ? browser.sessionGroupsError() : ''),
+                )}
                 retry={inputAction(refresh, null)}
                 retryLabel={tr('Refresh browser')}
               />
@@ -2010,6 +2046,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         { kind: 'ungroup' },
                         { label: tr('Ungrouped'), priority: 20, clip: 'list' },
                       )}
+                      onLayout={() => sessionDrop.invalidate()}
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',
@@ -2163,26 +2200,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         onDelete={() => {
                           const target = currentGroupObj();
                           if (!target) return;
-                          if (group().sessions.length === 0) {
-                            void (async () => {
-                              groupBusy.set(true);
-                              try {
-                                await deleteSessionGroup(host, target.id);
-                              } catch (reason) {
-                                toast.show({
-                                  id: 'workbench.session-group-error',
-                                  tone: 'danger',
-                                  message: renderText(
-                                    errorText(reason, 'Could not delete the group.'),
-                                  ),
-                                });
-                              } finally {
-                                if (alive) groupBusy.set(false);
-                              }
-                            })();
-                          } else {
-                            groupDialog.set({ kind: 'delete', group: target });
-                          }
+                          groupDialog.set({ kind: 'delete', group: target });
                         }}
                       />
                     </ContextMenu>
@@ -2243,7 +2261,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const hasMenu = () =>
                   projectRow() && (canCreate() || canMarkRead() || canRename() || canRemove());
                 const dropId = `drop:group:${group().key}`;
-                const groupDropHovered = () => isDropTargetHovered(dropId);
+                const groupDropHovered = () =>
+                  isDropTargetHovered(dropId) ||
+                  (pinned && activeResolvedDropTarget()?.kind === 'pin');
                 const row = (
                   <View
                     ref={sessionDrop.registerTarget(
@@ -2428,7 +2448,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     }
                     markReadDisabled={props.connectionLost() || Boolean(props.markingRead?.())}
                     onMoveToGroup={
-                      platform.idiom !== 'terminal' && !current.archived
+                      platform.idiom !== 'terminal' && !current.archived && !nestedRows().has(key())
                         ? () =>
                             groupDialog.set({
                               kind: 'move',
@@ -2438,7 +2458,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         : undefined
                     }
                     onRemoveFromGroup={
-                      platform.idiom !== 'terminal' && !current.archived && Boolean(current.groupId)
+                      platform.idiom !== 'terminal' &&
+                      !current.archived &&
+                      !nestedRows().has(key()) &&
+                      Boolean(current.groupId)
                         ? () => runGroupAssignment(current, null, false)
                         : undefined
                     }
@@ -2599,6 +2622,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   session()!.archived ||
                                   isBubble() ||
                                   browser.filter() !== 'all' ||
+                                  props.connectionLost() ||
+                                  groupBusy() ||
                                   props.switching(),
                               }),
                             )}

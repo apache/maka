@@ -23,12 +23,14 @@ use maka_agent_facts::{
     durable::{RunOwner, UnixMillis},
 };
 use maka_event_log::{
-    StoreError,
+    CommitTopic, StoreError,
     connection::Query,
     root_store::{DataChange, DataWriter},
     writeback::{Notification, Prepared, Statement},
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionGroupRecord {
@@ -43,6 +45,16 @@ pub struct SessionGroupRecord {
 pub struct SessionGroupsSnapshot {
     pub revision: String,
     pub groups: Vec<SessionGroupRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssignSessionOutcome {
+    Assigned {
+        group_id: Option<String>,
+        changed: bool,
+    },
+    NotFound,
+    Invalid,
 }
 
 #[derive(Clone)]
@@ -131,6 +143,54 @@ fn read_all_groups(c: &Connection, owner: &str) -> Result<SessionGroupsSnapshot,
     Ok(SessionGroupsSnapshot { revision, groups })
 }
 
+struct MappedStatement<S, F> {
+    statement: S,
+    map: F,
+}
+
+impl<S, F> Statement for MappedStatement<S, F>
+where
+    S: Statement,
+    F: Fn(S::Value) -> Result<Value, StoreError> + Send + 'static,
+{
+    type Value = Value;
+    type Output = Value;
+    const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
+
+    fn allows_optimistic_batch(&self) -> bool {
+        self.statement.allows_optimistic_batch()
+    }
+
+    fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
+        self.statement.retain()
+    }
+
+    fn prepare(self) -> Result<Self, StoreError> {
+        Ok(Self {
+            statement: self.statement.prepare()?,
+            map: self.map,
+        })
+    }
+
+    fn execute(&self, c: &Connection) -> Result<Prepared<Value>, StoreError> {
+        let prepared = self.statement.execute(c)?;
+        let value = (self.map)(prepared.value)?;
+        Ok(Prepared {
+            value,
+            changed: prepared.changed,
+            notification: prepared.notification,
+        })
+    }
+
+    fn committed(value: Value) -> Value {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        S::isolated_rejection(error)
+    }
+}
+
 impl SessionGroupStore {
     pub fn new(data: DataWriter, owner: RunOwner) -> Self {
         Self { data, owner }
@@ -151,43 +211,99 @@ impl SessionGroupStore {
             .await
     }
 
-    pub fn prepare_create(&self, id: String, name: String, at: UnixMillis) -> DataChange {
-        self.data.prepare(CreateGroupStatement {
-            owner: self.owner.clone(),
-            id,
-            name,
-            at,
-        })
+    pub async fn member_group_id(&self, session: &str) -> Result<Option<String>, StoreError> {
+        let owner = owner_key(&self.owner)?;
+        self.data
+            .query(GetMemberGroupQuery {
+                owner,
+                session: session.to_owned(),
+            })
+            .await
     }
 
-    pub fn prepare_rename(&self, id: String, name: String, at: UnixMillis) -> DataChange {
-        self.data.prepare(RenameGroupStatement {
-            owner: self.owner.clone(),
-            id,
-            name,
-            at,
-        })
+    pub fn prepare_create_result<F>(
+        &self,
+        id: String,
+        name: String,
+        at: UnixMillis,
+        map: F,
+    ) -> Result<DataChange, StoreError>
+    where
+        F: Fn(SessionGroupRecord) -> Result<Value, StoreError> + Send + 'static,
+    {
+        self.prepare_mapped(
+            CreateGroupStatement {
+                owner: self.owner.clone(),
+                id,
+                name,
+                at,
+            },
+            map,
+        )
     }
 
-    pub fn prepare_delete(&self, id: String) -> DataChange {
-        self.data.prepare(DeleteGroupStatement {
-            owner: self.owner.clone(),
-            id,
-        })
+    pub fn prepare_rename_result<F>(
+        &self,
+        id: String,
+        name: String,
+        at: UnixMillis,
+        map: F,
+    ) -> Result<DataChange, StoreError>
+    where
+        F: Fn(Option<SessionGroupRecord>) -> Result<Value, StoreError> + Send + 'static,
+    {
+        self.prepare_mapped(
+            RenameGroupStatement {
+                owner: self.owner.clone(),
+                id,
+                name,
+                at,
+            },
+            map,
+        )
     }
 
-    pub fn prepare_assign_session(
+    pub fn prepare_delete_result<F>(&self, id: String, map: F) -> Result<DataChange, StoreError>
+    where
+        F: Fn(bool) -> Result<Value, StoreError> + Send + 'static,
+    {
+        self.prepare_mapped(
+            DeleteGroupStatement {
+                owner: self.owner.clone(),
+                id,
+            },
+            map,
+        )
+    }
+
+    pub fn prepare_assign_session_result<F>(
         &self,
         session: String,
         group_id: Option<String>,
         at: UnixMillis,
-    ) -> DataChange {
-        self.data.prepare(AssignSessionStatement {
-            owner: self.owner.clone(),
-            session,
-            group_id,
-            at,
-        })
+        map: F,
+    ) -> Result<DataChange, StoreError>
+    where
+        F: Fn(AssignSessionOutcome) -> Result<Value, StoreError> + Send + 'static,
+    {
+        self.prepare_mapped(
+            AssignSessionStatement {
+                owner: self.owner.clone(),
+                session,
+                group_id,
+                at,
+            },
+            map,
+        )
+    }
+
+    fn prepare_mapped<S, F>(&self, statement: S, map: F) -> Result<DataChange, StoreError>
+    where
+        S: Statement,
+        F: Fn(S::Value) -> Result<Value, StoreError> + Send + 'static,
+    {
+        self.data
+            .prepare_result(|_| Ok(MappedStatement { statement, map }))
     }
 
     pub async fn create(
@@ -236,7 +352,7 @@ impl SessionGroupStore {
         session: String,
         group_id: Option<String>,
         at: UnixMillis,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<AssignSessionOutcome, StoreError> {
         self.data
             .write(AssignSessionStatement {
                 owner: self.owner.clone(),
@@ -266,6 +382,22 @@ impl Query for GetGroupQuery {
     type Output = Option<SessionGroupRecord>;
     fn execute(self, c: &Connection) -> Result<Option<SessionGroupRecord>, StoreError> {
         read_group(c, &self.owner, &self.id)
+    }
+}
+
+struct GetMemberGroupQuery {
+    owner: String,
+    session: String,
+}
+impl Query for GetMemberGroupQuery {
+    type Output = Option<String>;
+    fn execute(self, c: &Connection) -> Result<Option<String>, StoreError> {
+        c.prepare_cached(
+            "SELECT group_id FROM agent_session_group_members WHERE owner=?1 AND session=?2",
+        )?
+        .query_row(params![&self.owner, &self.session], |r| r.get(0))
+        .optional()
+        .map_err(Into::into)
     }
 }
 
@@ -303,7 +435,7 @@ impl Statement for CreateGroupStatement {
         Ok(Prepared {
             value: record,
             changed: true,
-            notification: Notification::METADATA,
+            notification: Notification::NONE.with_topic(CommitTopic::SessionGroups),
         })
     }
 
@@ -356,7 +488,7 @@ impl Statement for RenameGroupStatement {
         Ok(Prepared {
             value: Some(updated),
             changed: true,
-            notification: Notification::METADATA,
+            notification: Notification::NONE.with_topic(CommitTopic::SessionGroups),
         })
     }
 
@@ -380,23 +512,29 @@ impl Statement for DeleteGroupStatement {
 
     fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
         let owner = owner_key(&self.owner)?;
-        // Delete member rows explicitly rather than relying solely on PRAGMA foreign_keys.
-        c.execute(
-            "DELETE FROM agent_session_group_members WHERE owner=?1 AND group_id=?2",
-            params![&owner, &self.id],
+        // SQLite PRAGMA recursive_triggers defaults to OFF, so ON DELETE CASCADE
+        // will not fire AFTER DELETE triggers on agent_session_group_members.
+        // Delete members explicitly via the (group_id, owner) index first so
+        // agent_catalog_revision advances when and only when members are cleared.
+        let removed_members = c.execute(
+            "DELETE FROM agent_session_group_members WHERE group_id=?1 AND owner=?2",
+            params![&self.id, &owner],
         )?;
         let deleted = c.execute(
-            "DELETE FROM agent_session_groups WHERE owner=?1 AND id=?2",
-            params![&owner, &self.id],
+            "DELETE FROM agent_session_groups WHERE id=?1 AND owner=?2",
+            params![&self.id, &owner],
         )? > 0;
+        let notification = if !deleted {
+            Notification::NONE
+        } else if removed_members > 0 {
+            Notification::METADATA.with_topic(CommitTopic::SessionGroups)
+        } else {
+            Notification::NONE.with_topic(CommitTopic::SessionGroups)
+        };
         Ok(Prepared {
             value: deleted,
             changed: deleted,
-            notification: if deleted {
-                Notification::METADATA
-            } else {
-                Notification::NONE
-            },
+            notification,
         })
     }
 
@@ -417,22 +555,64 @@ struct AssignSessionStatement {
 }
 
 impl Statement for AssignSessionStatement {
-    type Value = bool;
-    type Output = bool;
+    type Value = AssignSessionOutcome;
+    type Output = AssignSessionOutcome;
 
-    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+    fn execute(&self, c: &Connection) -> Result<Prepared<AssignSessionOutcome>, StoreError> {
         let owner = owner_key(&self.owner)?;
         let _ = unsigned_integer(self.at.0)?;
         let at = self.at.0;
+        let session_state: Option<(bool, bool)> = c
+            .prepare_cached(
+                "SELECT s.archived,
+                        EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=?1 AND r.session=s.id)
+                 FROM session_control s
+                 JOIN session_creations cr
+                   ON cr.session_id=s.id AND cr.ready=1 AND cr.visible=1
+                 WHERE s.id=?2
+                   AND NOT EXISTS(
+                       SELECT 1 FROM session_retirements d
+                       WHERE d.session_id=s.id AND d.remove_session=1
+                   )",
+            )?
+            .query_row(params![&owner, &self.session], |r| {
+                Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))
+            })
+            .optional()?;
+        let Some((archived, is_room)) = session_state else {
+            return Ok(Prepared {
+                value: AssignSessionOutcome::NotFound,
+                changed: false,
+                notification: Notification::NONE,
+            });
+        };
+        if is_room {
+            return Ok(Prepared {
+                value: AssignSessionOutcome::Invalid,
+                changed: false,
+                notification: Notification::NONE,
+            });
+        }
         let changed = match &self.group_id {
             Some(group_id) => {
+                if archived {
+                    return Ok(Prepared {
+                        value: AssignSessionOutcome::Invalid,
+                        changed: false,
+                        notification: Notification::NONE,
+                    });
+                }
                 let exists: bool = c
                     .prepare_cached(
                         "SELECT EXISTS(SELECT 1 FROM agent_session_groups WHERE owner=?1 AND id=?2)",
                     )?
                     .query_row(params![&owner, group_id], |r| r.get(0))?;
                 if !exists {
-                    return Err(invalid("session group not found"));
+                    return Ok(Prepared {
+                        value: AssignSessionOutcome::NotFound,
+                        changed: false,
+                        notification: Notification::NONE,
+                    });
                 }
                 let current: Option<String> = c
                     .prepare_cached(
@@ -462,7 +642,10 @@ impl Statement for AssignSessionStatement {
             }
         };
         Ok(Prepared {
-            value: true,
+            value: AssignSessionOutcome::Assigned {
+                group_id: self.group_id.clone(),
+                changed,
+            },
             changed,
             notification: if changed {
                 Notification::METADATA.with_sessions([self.session.clone()])
@@ -472,7 +655,7 @@ impl Statement for AssignSessionStatement {
         })
     }
 
-    fn committed(value: bool) -> bool {
+    fn committed(value: AssignSessionOutcome) -> AssignSessionOutcome {
         value
     }
 

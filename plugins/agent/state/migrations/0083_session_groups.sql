@@ -34,17 +34,7 @@ CREATE TABLE agent_session_group_members (
     PRIMARY KEY (owner, session)
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX agent_session_group_members_group
-    ON agent_session_group_members(owner, group_id);
-
-CREATE TRIGGER agent_session_group_insert AFTER INSERT ON agent_session_groups BEGIN
-    UPDATE agent_catalog_revision SET revision=revision+1 WHERE singleton=1;
-END;
-CREATE TRIGGER agent_session_group_update AFTER UPDATE ON agent_session_groups BEGIN
-    UPDATE agent_catalog_revision SET revision=revision+1 WHERE singleton=1;
-END;
-CREATE TRIGGER agent_session_group_delete AFTER DELETE ON agent_session_groups BEGIN
-    UPDATE agent_catalog_revision SET revision=revision+1 WHERE singleton=1;
-END;
+    ON agent_session_group_members(group_id, owner);
 CREATE TRIGGER agent_session_group_member_insert AFTER INSERT ON agent_session_group_members BEGIN
     UPDATE agent_catalog_revision SET revision=revision+1 WHERE singleton=1;
 END;
