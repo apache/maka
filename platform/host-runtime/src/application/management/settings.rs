@@ -34,13 +34,8 @@ impl Manager {
             return Err("foreign managed deployment source".into());
         }
         check_path(&request.path, true)?;
-        let loaded = self
-            .store
-            .load_application_at(&request.source)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("managed source not found")?;
-        let plan = loaded.plan();
+        let snapshot = self.read_snapshot(&request.source).await?;
+        let plan = &snapshot.plan;
         let instance = plan
             .instances()
             .get(&request.instance)

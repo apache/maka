@@ -142,6 +142,7 @@ impl NativePersistence {
 pub struct NativeServices {
     pub(super) activation: Activation,
     pub(super) imports: Arc<BTreeMap<String, Vec<Binding>>>,
+    pub(super) dynamic_imports: tokio::sync::watch::Receiver<Arc<BTreeMap<String, Vec<Binding>>>>,
     pub(super) exports: Arc<BTreeMap<String, Binding>>,
     pub(super) dispatch: Weak<Dispatch>,
     pub(super) issuer: Issuer,
@@ -200,6 +201,20 @@ impl NativeServices {
         self.imports
             .iter()
             .map(|(name, bindings)| (name.as_str(), bindings.as_slice()))
+    }
+    /// Snapshot of currently active bindings for one declared dynamic import.
+    pub fn dynamic_bindings(&self, import: &str) -> Vec<Binding> {
+        self.dynamic_imports
+            .borrow()
+            .get(import)
+            .cloned()
+            .unwrap_or_default()
+    }
+    /// Observe dynamic import rebinds without retiring this native activation.
+    pub fn watch_dynamic_imports(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Arc<BTreeMap<String, Vec<Binding>>>> {
+        self.dynamic_imports.clone()
     }
     /// Select one captured service, including an export published by this owner.
     /// Own exports cannot execute until activation has successfully published them.

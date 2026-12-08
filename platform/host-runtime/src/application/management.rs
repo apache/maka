@@ -54,7 +54,55 @@ impl ManagementTarget {
             source,
             store,
             writes: Arc::new(tokio::sync::Mutex::new(())),
+            read_cache: Arc::new(ReadCache::default()),
         }))
+    }
+}
+
+pub(super) struct ReadSnapshot {
+    pub(super) source: DeploymentRef,
+    pub(super) plan: maka_plugin_core::plan::Plan,
+    presentations: BTreeMap<PackageRef, maka_plugin_core::package::PackagePresentation>,
+    versions: BTreeMap<PackageRef, String>,
+    removable_roots: std::collections::BTreeSet<String>,
+}
+impl ReadSnapshot {
+    pub(super) fn presentation(
+        &self,
+        package: &PackageRef,
+    ) -> maka_plugin_core::package::PackagePresentation {
+        self.presentations.get(package).cloned().unwrap_or_default()
+    }
+    pub(super) fn version(&self, package: &PackageRef) -> Option<String> {
+        self.versions.get(package).cloned()
+    }
+    pub(super) fn is_removable(&self, path: &[String]) -> bool {
+        path.len() == 1 && self.removable_roots.contains(&path[0])
+    }
+}
+
+#[derive(Default)]
+struct ReadCache {
+    slot: std::sync::Mutex<Option<Arc<ReadSnapshot>>>,
+    loads: tokio::sync::Mutex<()>,
+}
+impl ReadCache {
+    fn get(&self, source: &DeploymentRef) -> Option<Arc<ReadSnapshot>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|entry| &entry.source == source)
+            .cloned()
+    }
+    fn store(&self, entry: Arc<ReadSnapshot>) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+    }
+    fn evict(&self, source: &DeploymentRef) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|entry| &entry.source == source) {
+            *slot = None;
+        }
     }
 }
 
@@ -63,6 +111,7 @@ struct Manager {
     source: DeploymentRef,
     store: Arc<RootStore>,
     writes: Arc<tokio::sync::Mutex<()>>,
+    read_cache: Arc<ReadCache>,
 }
 impl Manager {
     async fn metadata(
@@ -74,6 +123,70 @@ impl Manager {
             .map_err(|error| error.to_string())?
             .ok_or("managed deployment not found".into())
     }
+    pub(super) async fn read_snapshot(&self, source: &DeploymentRef) -> Result<Arc<ReadSnapshot>> {
+        if source.state_domain != self.source.state_domain
+            || source.deployment != self.source.deployment
+        {
+            return Err("foreign managed deployment source".into());
+        }
+        // Committed revisions are immutable while retained, but superseded
+        // revisions can be deleted from SQLite; verify retention on cache hits
+        // without holding any lock across SQLite I/O.
+        if let Some(entry) = self.read_cache.get(source) {
+            if self
+                .store
+                .read_application_metadata_at(source)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Ok(entry);
+            }
+            self.read_cache.evict(source);
+            return Err("managed source not found".into());
+        }
+        let _load = self.read_cache.loads.lock().await;
+        if let Some(entry) = self.read_cache.get(source) {
+            return Ok(entry);
+        }
+        let loaded = self
+            .store
+            .load_application_at(source)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("managed source not found")?;
+        let presentations = loaded
+            .packages()
+            .iter()
+            .map(|package| (package.application_ref(), package.manifest().presentation()))
+            .collect();
+        let versions = loaded
+            .packages()
+            .iter()
+            .filter_map(|package| {
+                package
+                    .manifest()
+                    .version
+                    .clone()
+                    .map(|version| (package.application_ref(), version))
+            })
+            .collect();
+        let (loaded_source, _, plan, _) = loaded.into_parts();
+        let removable_roots = if loaded_source.input.base.is_some() {
+            loaded_source.input.instances.keys().cloned().collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let entry = Arc::new(ReadSnapshot {
+            source: source.clone(),
+            plan,
+            presentations,
+            versions,
+            removable_roots,
+        });
+        self.read_cache.store(Arc::clone(&entry));
+        Ok(entry)
+    }
     async fn instances(&self, input: Value) -> Result<Value> {
         let request: DeploymentInstances =
             serde_json::from_value(input).map_err(|e| e.to_string())?;
@@ -81,26 +194,14 @@ impl Manager {
             DeploymentInstances::Start {} => (self.metadata().await?.source.reference, None),
             DeploymentInstances::Continue { source, after } => (source, after),
         };
-        if source.state_domain != self.source.state_domain
-            || source.deployment != self.source.deployment
-        {
-            return Err("foreign managed deployment source".into());
-        }
-        let loaded = self
-            .store
-            .load_application_at(&source)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("managed source not found")?;
-        let plan = loaded.plan();
+        let snapshot = self.read_snapshot(&source).await?;
+        let plan = &snapshot.plan;
         if after
             .as_ref()
             .is_some_and(|after| !plan.instances().contains_key(after))
         {
             return Err("managed instance cursor not found".into());
         }
-        let source_input = &loaded.source().input;
-        let has_baseline = source_input.base.is_some();
         let mut remaining = plan.instances().values().filter(|instance| {
             after
                 .as_ref()
@@ -109,34 +210,24 @@ impl Manager {
         let instances: Vec<_> = remaining
             .by_ref()
             .take(8)
-            .map(|instance| {
-                let package = loaded
-                    .packages()
-                    .iter()
-                    .find(|package| package.application_ref() == instance.package);
-                ManagedInstance {
-                    instance: instance.identity.clone(),
-                    path: instance.path.clone(),
-                    package: instance.package.clone(),
-                    version: package.and_then(|package| package.manifest().version.clone()),
-                    presentation: package
-                        .map(|package| package.manifest().presentation())
-                        .unwrap_or_default(),
-                    use_package: instance.use_package.clone(),
-                    structural: instance.entry.is_none(),
-                    disabled: instance.disabled,
-                    parent_disabled: instance
-                        .parent
-                        .as_ref()
-                        .is_some_and(|parent| plan.instances()[parent].disabled),
-                    removable: has_baseline
-                        && instance.path.len() == 1
-                        && source_input.instances.contains_key(&instance.path[0]),
-                    desktop_capabilities: instance
-                        .ui_entry()
-                        .map(|entry| entry.desktop_capabilities.clone())
-                        .unwrap_or_default(),
-                }
+            .map(|instance| ManagedInstance {
+                instance: instance.identity.clone(),
+                path: instance.path.clone(),
+                package: instance.package.clone(),
+                version: snapshot.version(&instance.package),
+                presentation: snapshot.presentation(&instance.package),
+                use_package: instance.use_package.clone(),
+                structural: instance.entry.is_none(),
+                disabled: instance.disabled,
+                parent_disabled: instance
+                    .parent
+                    .as_ref()
+                    .is_some_and(|parent| plan.instances()[parent].disabled),
+                removable: snapshot.is_removable(&instance.path),
+                desktop_capabilities: instance
+                    .ui_entry()
+                    .map(|entry| entry.desktop_capabilities.clone())
+                    .unwrap_or_default(),
             })
             .collect();
         let next = remaining.next().map(|_| {
@@ -746,6 +837,7 @@ fn provide_manager(
                             source: persistence.source().clone(),
                             store: persistence.store().clone(),
                             writes,
+                            read_cache: Arc::new(ReadCache::default()),
                         },
                     };
                     Ok::<_, String>(Arc::new(manager))
@@ -790,4 +882,157 @@ pub fn native() -> maka_plugin_core::package::NativeDefinition {
             maka_plugin_core::deployment::management::deployment_manager_contract(),
         )],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_event_log::{
+        ROOT_MIGRATIONS,
+        root::{RootNamespaces, RootOwner, private_directory},
+    };
+    use maka_packages::Package;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn released_revision_is_rejected_after_prior_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_path = temp.path().join("root");
+        let ownership = temp.path().join("ownership");
+        let control = temp.path().join("control");
+        private_directory(&ownership).unwrap();
+        private_directory(&control).unwrap();
+        let namespaces = RootNamespaces { ownership, control };
+        maka_event_log::root::initialize(&root_path, &namespaces).unwrap();
+        let owner = RootOwner::open(&root_path, &namespaces).unwrap();
+        let store = Arc::new(
+            RootStore::open(Arc::new(owner), ROOT_MIGRATIONS)
+                .await
+                .unwrap(),
+        );
+        let package = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.cache.pkg",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "native", "implementation": DEPLOYMENT_MANAGER },
+                        "configuration": { "type": "object" },
+                        "exports": {
+                            "Management": {
+                                "contract": deployment_manager_contract(),
+                                "availability": "required"
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+        let deployment = uuid::Uuid::new_v4();
+        let key = uuid::Uuid::new_v4();
+        let input = serde_json::from_value(json!({
+            "instances": {
+                "management": {
+                    "key": key,
+                    "package": { "source": "pinned", "package": package.application_ref() },
+                    "usePackage": "host"
+                }
+            }
+        }))
+        .unwrap();
+        let rev1 = store
+            .commit_application(deployment, 0, input, Vec::new(), vec![package.clone()])
+            .await
+            .unwrap();
+        let manager = ManagementTarget::from_source(store.clone(), rev1.clone())
+            .await
+            .unwrap()
+            .0;
+
+        let page = manager.instances(json!({ "kind": "start" })).await.unwrap();
+        let instance_id = page["instances"][0]["instance"].clone();
+        assert!(!instance_id.is_null());
+        let ui = manager.read_ui(json!({ "source": rev1 })).await.unwrap();
+        assert_eq!(ui["source"], json!(rev1));
+        let settings = manager
+            .read_settings(json!({
+                "source": rev1,
+                "instance": instance_id,
+                "path": [],
+                "after": null,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(settings["source"], json!(rev1));
+
+        let input_v2 = serde_json::from_value(json!({
+            "instances": {
+                "management": {
+                    "key": key,
+                    "package": { "source": "pinned", "package": package.application_ref() },
+                    "usePackage": "host",
+                    "disabled": true
+                }
+            }
+        }))
+        .unwrap();
+        let rev2 = store
+            .commit_application(
+                deployment,
+                rev1.revision,
+                input_v2,
+                Vec::new(),
+                vec![package],
+            )
+            .await
+            .unwrap();
+        store
+            .release_superseded_application_sources(&rev2)
+            .await
+            .unwrap();
+
+        for (label, result) in [
+            (
+                "instances",
+                manager
+                    .instances(json!({
+                        "kind": "continue",
+                        "source": rev1,
+                        "after": instance_id,
+                    }))
+                    .await,
+            ),
+            ("readUi", manager.read_ui(json!({ "source": rev1 })).await),
+            (
+                "readSettings",
+                manager
+                    .read_settings(json!({
+                        "source": rev1,
+                        "instance": instance_id,
+                        "path": [],
+                        "after": null,
+                    }))
+                    .await,
+            ),
+        ] {
+            let err = result
+                .err()
+                .unwrap_or_else(|| panic!("{label} must reject released revision"));
+            assert!(
+                err.to_string().contains("managed source not found"),
+                "{label} returned unexpected error: {err}"
+            );
+        }
+
+        let rev2_page = manager.instances(json!({ "kind": "start" })).await.unwrap();
+        assert_eq!(rev2_page["source"], json!(rev2));
+        assert_eq!(rev2_page["instances"][0]["disabled"], json!(true));
+        let rev2_ui = manager.read_ui(json!({})).await.unwrap();
+        assert_eq!(rev2_ui["source"], json!(rev2));
+
+        store.drain().await;
+    }
 }

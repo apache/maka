@@ -201,7 +201,7 @@ export function renderContribution(
   return (
     <ContributionView
       plugins={plugins}
-      contribution={() => plugins.byKey().get(reference.key)}
+      contribution={() => plugins.resolveContribution(reference)}
       input={input}
     />
   );

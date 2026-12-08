@@ -238,6 +238,7 @@ async fn commit_manager(store: Arc<RootStore>, input: Input, packages: Vec<Packa
         source,
         store,
         writes: Arc::new(tokio::sync::Mutex::new(())),
+        read_cache: Arc::new(ReadCache::default()),
     }
 }
 

@@ -94,13 +94,31 @@ pub struct PackageSettingsPage {
     #[serde(default)]
     pub exports: Vec<ManagedExport>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "Cardinality")]
+pub enum ManagedCardinality {
+    One,
+    Optional,
+    Many { min: usize, max: usize },
+}
+impl From<crate::contract::Cardinality> for ManagedCardinality {
+    fn from(cardinality: crate::contract::Cardinality) -> Self {
+        match cardinality {
+            crate::contract::Cardinality::One => Self::One,
+            crate::contract::Cardinality::Optional => Self::Optional,
+            crate::contract::Cardinality::Many { min, max } => Self::Many { min, max },
+            crate::contract::Cardinality::Dynamic { max } => Self::Many { min: 0, max },
+        }
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedImport {
     pub name: String,
     pub contract: String,
     pub version: u32,
-    pub cardinality: crate::contract::Cardinality,
+    pub cardinality: ManagedCardinality,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

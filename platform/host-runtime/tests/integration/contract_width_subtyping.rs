@@ -564,6 +564,113 @@ async fn width_subtyping_enforces_declared_method_subset_across_native_ui_and_en
 }
 
 #[tokio::test]
+async fn capture_ui_surfaces_revision_adoption_failure_without_hanging() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+        let pkg_v1 = ui_package(
+            "test.ui.cap",
+            json!({
+                "module": "ui.js",
+                "configuration": { "type": "object" },
+                "imports": {},
+                "contributions": {}
+            }),
+        );
+        let pkg_v2_missing_native = host_package(
+            "test.missing.native",
+            json!({
+                "implementation": { "kind": "native", "implementation": "test.unregistered.native" },
+                "configuration": { "type": "object" }
+            }),
+        );
+        let ui_key = Uuid::new_v4();
+        let missing_key = Uuid::new_v4();
+        let input_v1: maka_plugin_core::composition::Input = serde_json::from_value(json!({
+            "instances": {
+                "ui": {
+                    "key": ui_key,
+                    "package": { "source": "pinned", "package": pkg_v1.application_ref() },
+                    "usePackage": "ui"
+                }
+            }
+        }))
+        .unwrap();
+        let deployment = Uuid::new_v4();
+        let rev1 = store
+            .commit_application(deployment, 0, input_v1, vec![], vec![pkg_v1.clone()])
+            .await
+            .unwrap();
+        let loaded = store.load_application(deployment).await.unwrap().unwrap();
+        let policy = Arc::new(maka_host_runtime::application::transport::PeerPolicy::default());
+        let app = maka_host_runtime::application::Application::start_loaded(
+            store.clone(),
+            loaded,
+            NativeRegistry::default(),
+            policy.issuer(),
+            policy,
+            None,
+        )
+        .unwrap();
+        app.ready().await.unwrap();
+
+        // Commit rev2 with an unregistered native implementation so adoption fails while desired stays at rev1.
+        let input_v2: maka_plugin_core::composition::Input = serde_json::from_value(json!({
+            "instances": {
+                "ui": {
+                    "key": ui_key,
+                    "package": { "source": "pinned", "package": pkg_v1.application_ref() },
+                    "usePackage": "ui"
+                },
+                "broken": {
+                    "key": missing_key,
+                    "package": { "source": "pinned", "package": pkg_v2_missing_native.application_ref() },
+                    "usePackage": "host"
+                }
+            }
+        }))
+        .unwrap();
+        let rev2 = store
+            .commit_application(
+                deployment,
+                rev1.revision,
+                input_v2,
+                vec![],
+                vec![pkg_v1, pkg_v2_missing_native],
+            )
+            .await
+            .unwrap();
+        let adopt_err = app.adopt_committed(rev2.clone()).await.unwrap_err();
+        assert!(!adopt_err.is_empty());
+
+        // capture_ui(rev2) MUST return rev2's adoption failure instead of hanging on desired.revision < 2.
+        let ui_err = tokio::time::timeout(
+            Duration::from_secs(3),
+            app.client().capture_ui(rev2, InstanceId(vec![ui_key])),
+        )
+        .await
+        .expect("capture_ui must not hang when rev2 adoption failed")
+        .err()
+        .expect("capture_ui must return rev2 adoption error");
+        assert!(!ui_err.is_empty());
+
+        app.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn unavailable_import_rejects_endpoint_grant_outside_consumer_subset() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let dir = tempfile::tempdir().unwrap();

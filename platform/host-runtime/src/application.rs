@@ -521,6 +521,7 @@ pub struct Snapshot {
     pub effective: Option<DeploymentRef>,
     pub starting: bool,
     pub startup_error: Option<String>,
+    pub(crate) startup_error_revision: Option<u64>,
     /// Failed initializers and their dependent instances in the desired source.
     /// Cleanup may still be pending; only a new source permits another attempt.
     pub initialization_failures: BTreeSet<InstanceId>,
@@ -1162,6 +1163,9 @@ impl Client {
                 }
             }
             if snapshot.loading.is_none()
+                && snapshot
+                    .startup_error_revision
+                    .is_none_or(|revision| revision >= source.revision)
                 && let Some(error) = snapshot.startup_error
             {
                 return Err(error);

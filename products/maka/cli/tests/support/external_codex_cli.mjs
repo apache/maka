@@ -35,6 +35,8 @@ if (!antigravity && args.join(' ') !== 'app-server --listen stdio://')
 if (antigravity && !process.env.FAKE_ACP_WORKER) {
   if (realpathSync(process.cwd()) === realpathSync(process.env.TMPDIR))
     throw Error('Expected the agy front not to start in its per-run temporary directory');
+  if (process.platform === 'win32' && process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== 'true')
+    throw Error('Expected the Windows agy front to disable auto-updates by default');
   const sessions = new Map();
   const send = (frame) => process.stdout.write(JSON.stringify(frame) + '\n');
   for await (const line of createInterface({ input: process.stdin })) {
