@@ -266,6 +266,9 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   const wasApproved = (plan: AgentScheduledDetail | null) =>
     !!plan?.approved || needsRenewedApproval(plan);
   const resolvedWorkerTools = () => discoveryWorkerTools(detail()?.task.effect);
+  // Selecting a plan keeps the previous card until the new one arrives, so the dialog does not
+  // collapse and regrow; nothing in that card may act until it matches the selection.
+  const stale = () => !!detail() && detail()!.task.id !== selected();
   const awaitingApproval = (plan: AgentScheduledSummary) =>
     !plan.approved && (plan.status === 'active' || plan.status === 'paused');
   const zone = localTimeZone();
@@ -366,12 +369,13 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     selected.set(id);
     editing.set(false);
     deleting.set(false);
-    detail.set(null);
     error.set('');
     try {
       await readDetail(id);
     } catch (reason) {
-      if (alive) error.set(errorText(reason, 'Could not load the discovery plan.'));
+      if (!alive) return;
+      if (selected() === id) detail.set(null);
+      error.set(errorText(reason, 'Could not load the discovery plan.'));
     }
   };
   const previewTools = async (
@@ -452,7 +456,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   };
   const edit = async (fresh: boolean, approve = false) => {
     const plan = fresh ? null : detail();
-    if (busy() || (!fresh && !plan)) return;
+    if (busy() || (!fresh && (!plan || stale()))) return;
     const ticket = ++formGeneration;
     draftGroups.clear();
     openedToolPreview = false;
@@ -500,7 +504,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     if (!tasks().length) await edit(true);
   };
   const review = async (id: string) => {
-    if (selected() !== id || !detail()) await select(id);
+    if (selected() !== id || !detail() || stale()) await select(id);
     if (alive && selected() === id && detail()) await edit(false, true);
   };
   const watch = async () => {
@@ -562,7 +566,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   void watch();
   const change = async (action: 'trigger_now' | 'delete') => {
     const current = detail();
-    if (!current || busy()) return;
+    if (!current || busy() || stale()) return;
     const row = tasks().find((task) => task.id === current.task.id);
     if (row && pressedSwitch(row)) return;
     busy.set(true);
@@ -840,17 +844,24 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
             <Each of={visibleTasks()} key={(plan) => plan.id}>
               {(plan) => {
                 const current = () => selected() === plan().id;
+                const hovered = signal(false);
                 const switchable = () =>
                   plan().approved && (plan().status === 'active' || plan().status === 'paused');
                 return (
                   <View
+                    onMouseEnter={() => hovered.set(true)}
+                    onMouseLeave={() => hovered.set(false)}
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 8,
                       paddingRight: 8,
                       borderRadius: radius(8),
-                      ...(current() ? selectedRowStyle() : {}),
+                      ...(current()
+                        ? selectedRowStyle()
+                        : hovered() && !busy()
+                          ? { backgroundColor: stateLayer('hover') }
+                          : {}),
                     }}
                   >
                     <Button
@@ -858,7 +869,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                       selected={current()}
                       disabled={busy()}
                       onPress={() => void select(plan().id)}
-                      surface={current() ? 'bare' : 'subtle'}
+                      surface="bare"
                       focusStyle={quietFocusStyle()}
                       style={{
                         flex: 1,
@@ -925,7 +936,10 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
         </If>
         <If when={!editing() && detail() !== null}>
           <View
-            style={{ padding: 10, borderRadius: radius(8), backgroundColor: C.background, gap: 6 }}
+            style={[
+              { padding: 10, borderRadius: radius(8), backgroundColor: C.background, gap: 6 },
+              { pointerEvents: stale() ? 'none' : 'auto' },
+            ]}
           >
             <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
               {tr(state())}
@@ -1217,7 +1231,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
               label={tr('Run discovery now')}
               tone="primary"
               onPress={() => void change('trigger_now')}
-              disabled={busy() || !!detail()!.pendingFire || !detail()!.approved}
+              disabled={busy() || stale() || !!detail()!.pendingFire || !detail()!.approved}
             />
           </If>
         </If>
