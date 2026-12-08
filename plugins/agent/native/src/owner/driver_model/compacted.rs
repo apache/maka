@@ -449,10 +449,15 @@ impl DriverModel {
                     && no_compaction_request
                     && view.replans.is_empty()
                 {
-                    snapshot
+                    if let Some(wire) = snapshot
                         .prepare_chat_wire(&mut prompt, &settings, &definitions, None, &self.cancellation)
                         .await?
-                        .map(|wire| (wire, snapshot.layout().clone()))
+                        && let Some(logical_root) = snapshot.prefix_identity(wire.messages()).await?
+                    {
+                        Some((wire, logical_root))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -492,7 +497,7 @@ impl DriverModel {
                 let surface_blob = ContentBlob::json(&surface)?;
                 request.adjudications.clear();request.request=body.reference().clone();request.request_contents=frozen.content_refs();request.recovery_contract=recovery.reference().clone();request.provenance=provenance.reference().clone();request.tool_contracts=tool_contracts_blob.as_ref().map(|blob|blob.reference().clone());request.projection=Some(projection.reference().clone());request.effective_source_digest=projection.reference().digest.clone();request.composition.surface=surface_blob.reference().clone();request.composition.max_output_tokens=prepared.request.max_output_tokens;
                 let next_wire = reusable_wire
-                    .map(|(wire, wire_layout)| {
+                    .map(|(wire, logical_root)| {
                         let scope = wire_prefix::Scope::new(
                             view,
                             &capture,
@@ -507,7 +512,7 @@ impl DriverModel {
                             wire,
                             capture.clone(),
                             &request,
-                            &wire_layout,
+                            logical_root,
                         )
                     })
                     .transpose()?;

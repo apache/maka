@@ -995,6 +995,14 @@ impl Compiler {
     pub(super) fn has_deferred_media(&self) -> bool {
         !self.media.is_empty()
     }
+    pub(super) async fn flush_deferred(
+        &mut self,
+        budget: Arc<dyn SourceBudget>,
+    ) -> Result<Vec<SourceItem>, ModelError> {
+        let mut items = Vec::new();
+        self.flush(budget, &mut items).await?;
+        Ok(items)
+    }
     async fn flush(
         &mut self,
         budget: Arc<dyn SourceBudget>,

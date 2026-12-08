@@ -19,7 +19,7 @@
 
 //! Scope a detached Chat wire prefix to the exact predecessor publication.
 use super::{DriverModel, RunError};
-use maka_agent_engine::preparation::{self, FrozenPromptLayout, RequestSource, SharedSnapshot};
+use maka_agent_engine::preparation::{self, RequestSource, SharedSnapshot};
 use maka_agent_facts::{
     accounting::Outcome,
     durable::{ContentRef, ModelAttemptId, RequestSpec, RunId, StepId},
@@ -84,7 +84,7 @@ impl StepWirePrefix {
         wire: ChatWirePrefix,
         source: RequestSource,
         request: &RequestSpec,
-        layout: &FrozenPromptLayout,
+        logical_root: String,
     ) -> Result<Self, RunError> {
         Ok(Self {
             scope,
@@ -92,7 +92,7 @@ impl StepWirePrefix {
             step: request.step,
             publication: ContentBlob::json(request)?.reference().clone(),
             source,
-            logical_root: layout.identity.clone(),
+            logical_root,
         })
     }
 

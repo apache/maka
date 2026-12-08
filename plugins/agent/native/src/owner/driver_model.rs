@@ -108,6 +108,15 @@ pub(super) enum PrepareStepFor {
     Dispatch,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplayFrozenFields {
+    #[serde(default)]
+    notifications: Vec<FrozenNotification>,
+    #[serde(default)]
+    recovered_cells: Vec<FrozenCellKnowledge>,
+}
+
 #[derive(Default)]
 struct ReplayedTail {
     cells: Vec<FrozenCellKnowledge>,
@@ -1164,9 +1173,21 @@ impl DriverModel {
                         Preparation::Initial | Preparation::ToolContinuation { .. }
                     )
                 {
-                    snapshot.prepare_chat_wire(&mut prompt, &settings, &definitions, prior, &self.cancellation)
+                    if let Some(wire) = snapshot
+                        .prepare_chat_wire(
+                            &mut prompt,
+                            &settings,
+                            &definitions,
+                            prior,
+                            &self.cancellation,
+                        )
                         .await?
-                        .map(|wire| (scope, wire))
+                        && let Some(logical_root) = snapshot.prefix_identity(wire.messages()).await?
+                    {
+                        Some((scope, wire, logical_root))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -1410,9 +1431,17 @@ impl DriverModel {
                 protocol: PROTOCOL.into(),
                 protocol_version: VERSION,
             };
-            let next_wire = reusable_wire.map(|(scope, wire)| {
-                wire_prefix::StepWirePrefix::new(scope, wire, source_evidence, &spec, &frozen.layout)
-            }).transpose()?;
+            let next_wire = reusable_wire
+                .map(|(scope, wire, logical_root)| {
+                    wire_prefix::StepWirePrefix::new(
+                        scope,
+                        wire,
+                        source_evidence,
+                        &spec,
+                        logical_root,
+                    )
+                })
+                .transpose()?;
             let step_launch = match (summary, matches!(target, PrepareStepFor::Dispatch), bound_config) {
                 (false, true, Some(config)) => Some(Box::new(PreparedStepLaunch {
                     step: spec.step,
@@ -2853,14 +2882,6 @@ impl DriverModel {
         protocol_version: u32,
         bytes: &[u8],
     ) -> Result<(Vec<FrozenNotification>, Vec<FrozenCellKnowledge>), RunError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ReplayFrozenFields {
-            #[serde(default)]
-            notifications: Vec<FrozenNotification>,
-            #[serde(default)]
-            recovered_cells: Vec<FrozenCellKnowledge>,
-        }
         if protocol != PROTOCOL || protocol_version != VERSION {
             return Err(unsupported("frozen-input-protocol-version"));
         }
@@ -2875,14 +2896,6 @@ impl DriverModel {
         run: RunId,
         request: &RequestSpec,
     ) -> Result<(Vec<FrozenNotification>, Vec<FrozenCellKnowledge>), RunError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ReplayFrozenFields {
-            #[serde(default)]
-            notifications: Vec<FrozenNotification>,
-            #[serde(default)]
-            recovered_cells: Vec<FrozenCellKnowledge>,
-        }
         if request.protocol != PROTOCOL || request.protocol_version != VERSION {
             return Err(unsupported("frozen-input-protocol-version"));
         }
@@ -3927,7 +3940,11 @@ impl DriverModel {
             let mut tool_calls = BTreeMap::new();
             let mut preloaded: Option<Arc<BTreeMap<ContentRef, Arc<[u8]>>>> = None;
             let mut batch_facts: Option<Vec<Arc<RecordedFact>>> = None;
+            let has_warm_history =
+                self.live_replay(reader, view.run) && self.replay_cache.has_history();
             if recorded_after == 0
+                && prefetched.is_none()
+                && !has_warm_history
                 && view.revision > 64
                 && let Some((history, cut)) = reader.as_live()
             {

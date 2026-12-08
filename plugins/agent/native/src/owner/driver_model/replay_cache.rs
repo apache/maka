@@ -98,6 +98,10 @@ impl StepPromptPrefix {
                     * tree_entry_bytes::<maka_agent_facts::durable::ModelAttemptId, StepId>(),
             )
             .saturating_add(
+                recorded.seen_tool_calls.len()
+                    * (tree_entry_bytes::<maka_agent_facts::durable::ToolKey, ()>() + 32),
+            )
+            .saturating_add(
                 allowed_attempts.len()
                     * tree_entry_bytes::<maka_agent_facts::durable::ModelAttemptId, ()>(),
             )
@@ -593,6 +597,15 @@ fn operation_reply_bytes(
 }
 
 impl ReplayCache {
+    pub(super) fn has_history(&self) -> bool {
+        self.history
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|cache| cache.read(|prefix| !prefix.facts.is_empty()))
+            .unwrap_or(false)
+    }
+
     fn extend_history(
         &self,
         resources: &maka_model::ModelPreparationResources,

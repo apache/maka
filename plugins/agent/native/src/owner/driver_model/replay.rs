@@ -224,6 +224,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                     notifications: notification_facts,
                     step_purposes,
                     attempt_steps,
+                    seen_tool_calls: _,
                 },
             step_cache,
             tool_calls,

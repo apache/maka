@@ -198,6 +198,7 @@ impl ChatWirePrefix {
             _ => None,
         };
         let mut tail = Log::default();
+        let mut ephemeral: Option<Arc<EphemeralTail>> = None;
         let mut next_recipe = cursor.next().await.map_err(error)?;
         for message in prefix.messages..recipes.len() {
             tokio::task::coop::consume_budget().await;
@@ -208,15 +209,19 @@ impl ChatWirePrefix {
             } else {
                 None
             };
-            if !tail.messages.reserve(&resources, 1) {
-                return Ok(None);
-            }
-            let start = prefix.items + tail.items.values.len();
+            let is_last_message = message + 1 == recipes.len();
+            let before_hash = (is_last_message
+                && matches!(encoding.options.as_ref(), WireOptions::Chat(_)))
+            .then(|| prefix.hash.clone());
+            let before_tail_items = tail.items.values.len();
+            let start = prefix.items + before_tail_items;
             prefix.hash.update([MESSAGE_BEGIN]);
             match encoding.options.as_ref() {
                 WireOptions::Chat(_) => {
                     // A Tool message followed by a non-Tool message is permanently closed in
-                    // append-only prefixes; otherwise defer and bail if media is buffered.
+                    // append-only prefixes. If the final message defers Tool media, flush it
+                    // into a step-local ephemeral tail so the committed prefix stays reusable
+                    // across consecutive image tool steps without re-hashing prior images.
                     let last_tool = next_recipe
                         .as_ref()
                         .is_some_and(|next| !matches!(next, MessageRecipe::Tool { .. }));
@@ -239,7 +244,49 @@ impl ChatWirePrefix {
                     }
                     drop(encoded);
                     if compiler.has_deferred_media() {
-                        return Ok(None);
+                        if !is_last_message {
+                            return Ok(None);
+                        }
+                        for item in compiler.flush_deferred(budget.clone()).await? {
+                            if !push_item(
+                                &mut tail,
+                                &mut prefix.hash,
+                                &resources,
+                                &budget,
+                                message,
+                                item,
+                                false,
+                            )
+                            .await?
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        prefix.hash.update([MESSAGE_END]);
+                        let wire_root: [u8; 32] = prefix.hash.clone().finalize().into();
+                        prefix.hash = before_hash.expect("saved before final Chat message");
+                        let count = tail.items.values.len() - before_tail_items;
+                        let mut eph_items = ResidentVec::default();
+                        if !eph_items.reserve(&resources, count) {
+                            return Ok(None);
+                        }
+                        eph_items
+                            .values
+                            .extend(tail.items.values.drain(before_tail_items..));
+                        let Some(eph_owner) =
+                            resources.try_retain_resident(arc_bytes::<EphemeralTail>())
+                        else {
+                            return Ok(None);
+                        };
+                        ephemeral = Some(Arc::new(EphemeralTail {
+                            items: eph_items,
+                            message: MessageEnd {
+                                start,
+                                root: wire_root,
+                            },
+                            _owner: eph_owner,
+                        }));
+                        break;
                     }
                     if start == prefix.items + tail.items.values.len() {
                         if !tail.items.reserve(&resources, 1) {
@@ -313,6 +360,9 @@ impl ChatWirePrefix {
                     }
                 }
             }
+            if !tail.messages.reserve(&resources, 1) {
+                return Ok(None);
+            }
             prefix.hash.update([MESSAGE_END]);
             tail.messages.values.push(MessageEnd {
                 start,
@@ -365,11 +415,24 @@ impl ChatWirePrefix {
                 None
             }
         };
-        let identity = hex_digest(prefix.hash.clone().finalize().into());
+        let (wire_messages, wire_items, identity) = match &ephemeral {
+            Some(eph) => (
+                prefix.messages + 1,
+                prefix.items + eph.items.values.len(),
+                hex_digest(eph.message.root),
+            ),
+            None => (
+                prefix.messages,
+                prefix.items,
+                hex_digest(prefix.hash.clone().finalize().into()),
+            ),
+        };
         let source = Arc::new(ChatWire {
             store: prefix.store.clone(),
-            messages: prefix.messages,
-            items: prefix.items,
+            messages: wire_messages,
+            items: wire_items,
+            committed_items: prefix.items,
+            ephemeral,
             recipes,
             resources,
             source_identities,
@@ -480,10 +543,18 @@ async fn push_item(
     Ok(true)
 }
 
+struct EphemeralTail {
+    items: ResidentVec<Item>,
+    message: MessageEnd,
+    _owner: OwnedSemaphorePermit,
+}
+
 struct ChatWire {
     store: Arc<Store>,
     messages: usize,
     items: usize,
+    committed_items: usize,
+    ephemeral: Option<Arc<EphemeralTail>>,
     recipes: Arc<dyn MessageSource>,
     resources: ModelPreparationResources,
     source_identities: Option<Arc<dyn wire::SourceIdentityLookup>>,
@@ -495,12 +566,19 @@ impl ChatWire {
         if message >= self.messages {
             return self.items;
         }
+        if let Some(eph) = &self.ephemeral
+            && message == self.messages - 1
+        {
+            return eph.message.start;
+        }
         self.store.log.lock().unwrap().messages.values[message].start
     }
 
     fn cursor(&self, item: usize, metadata_start: usize) -> Box<dyn wire::WireCursor> {
         Box::new(Cursor {
             store: self.store.clone(),
+            committed_items: self.committed_items,
+            ephemeral: self.ephemeral.clone(),
             resources: self.resources.clone(),
             work: None,
             budget: None,
@@ -550,6 +628,10 @@ impl wire::WireSource for ChatWire {
         Box::pin(async move {
             Ok(if messages == 0 {
                 Some(hex_digest(self.store.initial_root))
+            } else if let Some(eph) = &self.ephemeral
+                && messages == self.messages
+            {
+                Some(hex_digest(eph.message.root))
             } else if messages <= self.messages {
                 Some(hex_digest(
                     self.store.log.lock().unwrap().messages.values[messages - 1].root,
@@ -623,6 +705,8 @@ impl wire::WireMetadataCursor for AnthropicMetadata {
 
 struct Cursor {
     store: Arc<Store>,
+    committed_items: usize,
+    ephemeral: Option<Arc<EphemeralTail>>,
     resources: ModelPreparationResources,
     work: Option<maka_capabilities::model_preparation::WorkLease>,
     budget: Option<Arc<dyn SourceBudget>>,
@@ -649,23 +733,39 @@ impl wire::WireCursor for Cursor {
                 self.budget = Some(work.budget());
                 self.work = Some(work);
             }
-            let (bytes, end, item_end, message_index, first, item_metadata) = {
-                let log = self.store.log.lock().unwrap();
-                let entry = &log.items.values[self.item];
-                let end = (self.offset + SLICE_BYTES).min(entry.body.len());
-                (
-                    entry.body.slice(self.offset..end),
-                    end,
-                    end == entry.body.len(),
-                    entry.message,
-                    log.messages.values[entry.message].start == self.item,
-                    if self.store.anthropic && self.offset == 0 {
-                        entry.metadata.clone()
-                    } else {
-                        None
-                    },
-                )
-            };
+            let (bytes, end, item_end, message_index, first, item_metadata) =
+                if self.item >= self.committed_items {
+                    let eph = self
+                        .ephemeral
+                        .as_ref()
+                        .expect("ephemeral tail present beyond committed items");
+                    let entry = &eph.items.values[self.item - self.committed_items];
+                    let end = (self.offset + SLICE_BYTES).min(entry.body.len());
+                    (
+                        entry.body.slice(self.offset..end),
+                        end,
+                        end == entry.body.len(),
+                        entry.message,
+                        eph.message.start == self.item,
+                        None,
+                    )
+                } else {
+                    let log = self.store.log.lock().unwrap();
+                    let entry = &log.items.values[self.item];
+                    let end = (self.offset + SLICE_BYTES).min(entry.body.len());
+                    (
+                        entry.body.slice(self.offset..end),
+                        end,
+                        end == entry.body.len(),
+                        entry.message,
+                        log.messages.values[entry.message].start == self.item,
+                        if self.store.anthropic && self.offset == 0 {
+                            entry.metadata.clone()
+                        } else {
+                            None
+                        },
+                    )
+                };
             let item_start = self.offset == 0;
             let metadata = if self.store.anthropic {
                 item_metadata

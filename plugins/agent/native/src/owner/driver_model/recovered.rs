@@ -34,6 +34,91 @@ pub(super) struct RecordedInputs {
     pub notifications: BTreeSet<(RunId, FactId)>,
     pub step_purposes: BTreeMap<StepId, ModelPurpose>,
     pub attempt_steps: BTreeMap<ModelAttemptId, StepId>,
+    pub seen_tool_calls: BTreeSet<ToolKey>,
+}
+
+pub(super) fn fold_recorded_fact(
+    fact: &maka_agent_facts::durable::RecordedFact,
+    original: &mut RecordedInputs,
+    recovered: &mut BTreeMap<CellId, FrozenCellKnowledge>,
+    tool_calls: &mut BTreeMap<ToolKey, maka_agent_facts::model::ModelToolCall>,
+) -> Result<bool, RunError> {
+    match &fact.fact {
+        Fact::ModelObserved {
+            attempt,
+            part: ModelPart::ToolCall { call },
+            ..
+        } => {
+            let key = ToolKey {
+                attempt: *attempt,
+                call: call.id.clone(),
+            };
+            if !original.seen_tool_calls.insert(key.clone()) {
+                tool_calls.remove(&key);
+            } else {
+                tool_calls
+                    .entry(key.clone())
+                    .or_insert_with(|| call.clone());
+            }
+            if call.provider_executed {
+                original.unfinished_provider_calls.insert(key);
+            }
+        }
+        Fact::ModelObserved {
+            attempt,
+            part: ModelPart::ToolResult { id, .. },
+            ..
+        } => {
+            original.unfinished_provider_calls.remove(&ToolKey {
+                attempt: *attempt,
+                call: id.clone(),
+            });
+        }
+        Fact::Cell { event } => {
+            let cell = event.cell();
+            if recovered.contains_key(&cell) || original.cells.contains_key(&cell) {
+                return Ok(false);
+            }
+            if matches!(event, CellEvent::Started { .. }) {
+                let source = CellView::started(event)
+                    .map_err(|error| RunError::ReconciliationRequired(error.to_string()))?;
+                original.active_cells.insert(cell, source);
+            } else {
+                original
+                    .active_cells
+                    .get_mut(&cell)
+                    .ok_or_else(|| {
+                        RunError::ReconciliationRequired(
+                            "Cell knowledge lost its original start".into(),
+                        )
+                    })?
+                    .apply(event)
+                    .map_err(|error| RunError::ReconciliationRequired(error.to_string()))?;
+            }
+        }
+        Fact::ToolResultAccepted {
+            outcome: AcceptedResult::CellRecovered { cell },
+            ..
+        } => {
+            if let std::collections::btree_map::Entry::Vacant(entry) = recovered.entry(*cell)
+                && !original.cells.contains_key(cell)
+            {
+                let source = original.active_cells.remove(cell).ok_or_else(|| {
+                    RunError::ReconciliationRequired(
+                        "Cell knowledge is absent from the original tool acceptance".into(),
+                    )
+                })?;
+                // Later cleanup can advance the Run without changing this accepted result.
+                entry.insert(FrozenCellKnowledge {
+                    cell: *cell,
+                    through: fact.revision,
+                    children: source.children,
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(true)
 }
 
 impl DriverModel {
@@ -66,81 +151,8 @@ impl DriverModel {
             }
             for fact in page {
                 after = fact.revision;
-                match &fact.fact {
-                    Fact::ModelObserved {
-                        attempt,
-                        part: ModelPart::ToolCall { call },
-                        ..
-                    } => {
-                        let key = ToolKey {
-                            attempt: *attempt,
-                            call: call.id.clone(),
-                        };
-                        tool_calls
-                            .entry(key.clone())
-                            .or_insert_with(|| call.clone());
-                        if call.provider_executed {
-                            original.unfinished_provider_calls.insert(key);
-                        }
-                    }
-                    Fact::ModelObserved {
-                        attempt,
-                        part: ModelPart::ToolResult { id, .. },
-                        ..
-                    } => {
-                        original.unfinished_provider_calls.remove(&ToolKey {
-                            attempt: *attempt,
-                            call: id.clone(),
-                        });
-                    }
-                    Fact::Cell { event } => {
-                        let cell = event.cell();
-                        if recovered.contains_key(&cell) || original.cells.contains_key(&cell) {
-                            continue;
-                        }
-                        if matches!(event, CellEvent::Started { .. }) {
-                            let source = CellView::started(event).map_err(|error| {
-                                RunError::ReconciliationRequired(error.to_string())
-                            })?;
-                            original.active_cells.insert(cell, source);
-                        } else {
-                            original
-                                .active_cells
-                                .get_mut(&cell)
-                                .ok_or_else(|| {
-                                    RunError::ReconciliationRequired(
-                                        "Cell knowledge lost its original start".into(),
-                                    )
-                                })?
-                                .apply(event)
-                                .map_err(|error| {
-                                    RunError::ReconciliationRequired(error.to_string())
-                                })?;
-                        }
-                    }
-                    Fact::ToolResultAccepted {
-                        outcome: AcceptedResult::CellRecovered { cell },
-                        ..
-                    } => {
-                        if let std::collections::btree_map::Entry::Vacant(entry) =
-                            recovered.entry(*cell)
-                            && !original.cells.contains_key(cell)
-                        {
-                            let source = original.active_cells.remove(cell).ok_or_else(|| {
-                                RunError::ReconciliationRequired(
-                                    "Cell knowledge is absent from the original tool acceptance"
-                                        .into(),
-                                )
-                            })?;
-                            // Later cleanup can advance the Run without changing this accepted result.
-                            entry.insert(FrozenCellKnowledge {
-                                cell: *cell,
-                                through: fact.revision,
-                                children: source.children,
-                            });
-                        }
-                    }
-                    _ => {}
+                if !fold_recorded_fact(&fact, &mut original, &mut recovered, tool_calls)? {
+                    continue;
                 }
                 if let Fact::ModelAttemptPrepared { attempt, step } = &fact.fact {
                     original.attempt_steps.insert(*attempt, *step);

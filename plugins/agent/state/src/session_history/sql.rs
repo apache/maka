@@ -2777,8 +2777,11 @@ pub(super) fn runs_replay_batch(
     let (owner, Some(ns_id)) = check_cut(c, history, cut)? else {
         return Ok(Vec::new());
     };
+    const REPLAY_INLINE_LIMIT: u64 = 8 * 1024;
+    const BATCH_INLINE_BUDGET: usize = 4 * 1024 * 1024;
     let through_seq = bind_u64(cut.through_sequence)?;
     let mut entries = Vec::with_capacity(runs.len());
+    let mut batch_inline_bytes: usize = 0;
 
     for &(admission, run, through_rev) in runs {
         let after = match covered {
@@ -2815,6 +2818,7 @@ pub(super) fn runs_replay_batch(
         let mut view = crate::fold::RunView::admitted(run, source.spec.clone())?;
         let mut facts = Vec::new();
         let mut tool_calls = std::collections::BTreeMap::new();
+        let mut seen_tool_calls = std::collections::BTreeSet::new();
         let mut step_requests = Vec::new();
         let mut attempt_steps = std::collections::HashMap::<ModelAttemptId, StepId>::new();
         let mut thinking_steps = std::collections::HashSet::<StepId>::new();
@@ -2847,13 +2851,15 @@ pub(super) fn runs_replay_batch(
                         part: maka_agent_facts::model::ModelPart::ToolCall { call },
                         ..
                     } => {
-                        tool_calls.insert(
-                            ToolKey {
-                                attempt: *attempt,
-                                call: call.id.clone(),
-                            },
-                            call.clone(),
-                        );
+                        let key = ToolKey {
+                            attempt: *attempt,
+                            call: call.id.clone(),
+                        };
+                        if !seen_tool_calls.insert(key.clone()) {
+                            tool_calls.remove(&key);
+                        } else {
+                            tool_calls.insert(key, call.clone());
+                        }
                     }
                     Fact::ModelObserved {
                         attempt,
@@ -2915,7 +2921,6 @@ pub(super) fn runs_replay_batch(
                 },
             );
         }
-        const REPLAY_INLINE_LIMIT: u64 = 8 * 1024;
         let mut inline_contents =
             std::collections::BTreeMap::<ContentRef, std::sync::Arc<[u8]>>::new();
         for fact in &facts {
@@ -2924,6 +2929,7 @@ pub(super) fn runs_replay_batch(
             }
             if let Fact::ToolResultAccepted { result, .. } = &fact.fact
                 && result.bytes <= REPLAY_INLINE_LIMIT
+                && batch_inline_bytes.saturating_add(result.bytes as usize) <= BATCH_INLINE_BUDGET
                 && !inline_contents.contains_key(result)
                 && let Ok(bytes) = content.read_bytes(result)
             {
@@ -2955,12 +2961,16 @@ pub(super) fn runs_replay_batch(
                         } => Some(report),
                         _ => None,
                     });
+                batch_inline_bytes = batch_inline_bytes.saturating_add(bytes.len());
                 inline_contents.insert(result.clone(), std::sync::Arc::from(bytes));
                 if let Some(inner) = inner_ref
                     && inner.bytes <= REPLAY_INLINE_LIMIT
+                    && batch_inline_bytes.saturating_add(inner.bytes as usize)
+                        <= BATCH_INLINE_BUDGET
                     && !inline_contents.contains_key(&inner)
                     && let Ok(inner_bytes) = content.read_bytes(&inner)
                 {
+                    batch_inline_bytes = batch_inline_bytes.saturating_add(inner_bytes.len());
                     inline_contents.insert(inner, std::sync::Arc::from(inner_bytes));
                 }
             }
