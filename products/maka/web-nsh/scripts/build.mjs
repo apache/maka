@@ -35,6 +35,7 @@ const scriptDir = dirname(fileURLToPath(import.meta.url));
 const appDir = resolve(scriptDir, '..');
 const repoRoot = resolve(appDir, '..', '..', '..');
 const nshRoot = join(repoRoot, 'third-party', 'nsh');
+const rustc = process.env.RUSTC || 'rustc';
 
 const args = process.argv.slice(2);
 function flagValue(name) {
@@ -46,10 +47,29 @@ const outDir = flagValue('--outDir') ?? join(appDir, 'dist');
 const inputsOut = flagValue('--inputsOut');
 const watchOut = flagValue('--watchOut');
 
+function assertWasmTargetInstalled() {
+  let wasmLibDir;
+  try {
+    wasmLibDir = execFileSync(
+      rustc,
+      ['--print', 'target-libdir', '--target', 'wasm32-unknown-unknown'],
+      { encoding: 'utf8' },
+    ).trim();
+  } catch {
+    return;
+  }
+  if (wasmLibDir && !existsSync(wasmLibDir)) {
+    console.error(
+      `Missing Rust target wasm32-unknown-unknown (${wasmLibDir}). Run: rustup target add wasm32-unknown-unknown`,
+    );
+    process.exit(1);
+  }
+}
+
 function rustupLlvmBinDir() {
   try {
-    const sysroot = execFileSync('rustc', ['--print', 'sysroot'], { encoding: 'utf8' }).trim();
-    const hostTuple = execFileSync('rustc', ['-vV'], { encoding: 'utf8' }).match(
+    const sysroot = execFileSync(rustc, ['--print', 'sysroot'], { encoding: 'utf8' }).trim();
+    const hostTuple = execFileSync(rustc, ['-vV'], { encoding: 'utf8' }).match(
       /^host:\s*(\S+)/m,
     )?.[1];
     if (!hostTuple) return null;
@@ -58,6 +78,10 @@ function rustupLlvmBinDir() {
   } catch {
     return null;
   }
+}
+
+if (!process.env.NSH_BIN && !process.env.NSH_RUNTIME) {
+  assertWasmTargetInstalled();
 }
 
 const env = { ...process.env };
@@ -132,10 +156,16 @@ if (!process.env.NSH_BIN) {
 const rawInputsPath = inputsOut ?? join(outDir, '.nsh-bundle-inputs.json');
 env.NSH_BUNDLE_INPUTS_OUT = rawInputsPath;
 
-const pkg = spawnSync(nshBin, ['package', appDir, '--target', 'web', '-o', outDir], {
-  stdio: 'inherit',
-  env,
-});
+// products/maka/web/build.rs embeds only .gz sidecars and discards .br;
+// skip Brotli 11 precompression here to avoid >1 minute of unused work per build.
+const pkg = spawnSync(
+  nshBin,
+  ['package', appDir, '--target', 'web', '--precompress', 'gzip', '-o', outDir],
+  {
+    stdio: 'inherit',
+    env,
+  },
+);
 if (pkg.status !== 0) process.exit(pkg.status ?? 1);
 
 let bundledInputs = [];
