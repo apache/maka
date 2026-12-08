@@ -17,6 +17,24 @@
  * under the License.
  */
 
+import type {
+  DeploymentRef,
+  InstanceId,
+  InstanceSetEnabled,
+  ManagedInstance,
+  ManagementResultForDeploymentRef,
+  UiContribution,
+} from '../../../../packages/plugin-sdk/src/index.js';
+import {
+  groupEnabledState,
+  groupManagedInstances,
+  type PluginEntryGroup,
+} from './pluginGrouping.ts';
+
+export const QUICK_TOOL_VIEW_CONTRACT = 'maka.quick-launcher.tool';
+export const QUICK_PANEL_VIEW_CONTRACT = 'maka.quick-launcher.panel';
+export const LEGACY_DISABLED_PLUGINS_KEY = 'maka.quick-launcher.disabled-plugins';
+
 const LEGACY_CONVERSATIONS_PLUGIN_KEY = JSON.stringify(['conversations-ui']);
 const CURRENT_QUICK_CHAT_PLUGIN_KEY = JSON.stringify(['quick-chat-ui']);
 const LEGACY_LIBRARY_INSTANCE_KEY = JSON.stringify(['quick-library-ui']);
@@ -55,7 +73,7 @@ export interface QuickContributionLike {
   };
 }
 
-function sameStringArray(left: readonly string[], right: readonly string[]): boolean {
+export function sameStringArray(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
@@ -105,4 +123,197 @@ export function groupQuickTools<
     primary: members[0]!,
     tools: members,
   }));
+}
+
+function contributionValues(
+  contributions: Readonly<Record<string, UiContribution | undefined>> | undefined,
+): UiContribution[] {
+  if (!contributions) return [];
+  return Object.values(contributions).filter((item): item is UiContribution => item !== undefined);
+}
+
+export function isQuickToolInstance(instance: Pick<ManagedInstance, 'contributions'>): boolean {
+  return contributionValues(instance.contributions).some(
+    (item) => item.kind === 'view' && item.contract === QUICK_TOOL_VIEW_CONTRACT,
+  );
+}
+
+function hasRootContribution(instance: Pick<ManagedInstance, 'contributions'>): boolean {
+  return contributionValues(instance.contributions).some((item) => item.kind === 'root');
+}
+
+function isQuickToolOnlyContribution(item: UiContribution): boolean {
+  if (item.kind === 'settings') return true;
+  return (
+    item.kind === 'view' &&
+    (item.contract === QUICK_TOOL_VIEW_CONTRACT || item.contract === QUICK_PANEL_VIEW_CONTRACT)
+  );
+}
+
+export function isPureQuickToolUiInstance(instance: {
+  readonly contributions?: Readonly<Record<string, UiContribution | undefined>> | undefined;
+}): boolean {
+  const items = contributionValues(instance.contributions);
+  return (
+    items.some((item) => item.kind === 'view' && item.contract === QUICK_TOOL_VIEW_CONTRACT) &&
+    items.every(isQuickToolOnlyContribution)
+  );
+}
+
+export function quickToolGroups(instances: readonly ManagedInstance[]): PluginEntryGroup[] {
+  return groupManagedInstances(instances).filter((group) =>
+    group.members.some((member) => isQuickToolInstance(member)),
+  );
+}
+
+export function quickToolToggleTargets(
+  group: PluginEntryGroup,
+  nextEnabled: boolean,
+): ManagedInstance[] {
+  const uiMembers = group.members.filter((member) => member.usePackage === 'ui');
+  const dedicatedQuickPlugin =
+    uiMembers.length > 0 && uiMembers.every((member) => isPureQuickToolUiInstance(member));
+  const eligible = dedicatedQuickPlugin
+    ? group.members.filter((member) => !hasRootContribution(member))
+    : group.members.filter((member) => isPureQuickToolUiInstance(member));
+  return nextEnabled
+    ? eligible.filter((member) => member.disabled && !member.parentDisabled)
+    : eligible.filter((member) => !member.disabled);
+}
+
+export function quickToolGroupEnabled(group: PluginEntryGroup): boolean {
+  const uiMember = group.members.find((member) => isQuickToolInstance(member));
+  if (uiMember) return !uiMember.disabled && !uiMember.parentDisabled;
+  const state = groupEnabledState(group.members);
+  return !state.allDisabled && !state.allParentDisabled;
+}
+
+export function disabledQuickToolPrefixes(instances: readonly ManagedInstance[]): string[] {
+  const prefixes: string[] = [];
+  for (const instance of instances) {
+    if (!instance.disabled && !instance.parentDisabled) continue;
+    const basePath = instance.path.join('/');
+    for (const [id, declaration] of Object.entries(instance.contributions ?? {})) {
+      if (declaration?.kind === 'view' && declaration.contract === QUICK_TOOL_VIEW_CONTRACT) {
+        prefixes.push(`${basePath}/${id}/`);
+      }
+    }
+  }
+  return prefixes;
+}
+
+export function planLegacyDisabledMigration(
+  rawKeys: readonly string[],
+  instances: readonly ManagedInstance[],
+): { targetsToDisable: InstanceId[] } {
+  const { value: normalized } = migrateDisabledPlugins(rawKeys);
+  const paths: string[][] = [];
+  for (const entry of normalized) {
+    try {
+      const parsed: unknown = JSON.parse(entry);
+      if (
+        Array.isArray(parsed) &&
+        parsed.every((part): part is string => typeof part === 'string')
+      ) {
+        paths.push(parsed);
+      }
+    } catch {
+      // Ignore malformed individual entries; structural array validation happens at load boundary.
+    }
+  }
+  if (paths.length === 0) return { targetsToDisable: [] };
+
+  const seen = new Set<string>();
+  const targetsToDisable: InstanceId[] = [];
+  for (const group of quickToolGroups(instances)) {
+    const matched = group.members.some((member) =>
+      paths.some((path) => sameStringArray(member.path, path)),
+    );
+    if (!matched) continue;
+    for (const target of quickToolToggleTargets(group, false)) {
+      const key = JSON.stringify(target.instance);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      targetsToDisable.push(target.instance);
+    }
+  }
+  return { targetsToDisable };
+}
+
+export interface QuickToolsInventory {
+  readonly source: DeploymentRef;
+  readonly instances: readonly ManagedInstance[];
+}
+
+export interface QuickToolsDeployment {
+  instances(): Promise<QuickToolsInventory>;
+  setEnabled(input: InstanceSetEnabled): Promise<ManagementResultForDeploymentRef>;
+  watch?(
+    source: DeploymentRef,
+  ): Promise<{ next(): Promise<DeploymentRef | null>; close(): Promise<void> }>;
+  busy?(): boolean;
+  whenIdle?(): Promise<void>;
+  onRecovered?(listener: () => void): () => void;
+  onRecoveryError?(listener: (reason: unknown) => void): () => void;
+}
+
+export interface LegacyDisabledStorage {
+  getItem(key: string): Promise<string | null>;
+  removeItem(key: string): Promise<void>;
+}
+
+const MAX_MIGRATION_ATTEMPTS = 3;
+
+function parseLegacyDisabledKeys(raw: string): string[] | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      !Array.isArray(parsed) ||
+      !parsed.every((item): item is string => typeof item === 'string')
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export async function migrateLegacyDisabledPlugins(
+  storage: LegacyDisabledStorage,
+  deployment: QuickToolsDeployment,
+): Promise<{ inventory: QuickToolsInventory; migrated: boolean }> {
+  let inventory = await deployment.instances();
+  const raw = await storage.getItem(LEGACY_DISABLED_PLUGINS_KEY);
+  if (raw === null) return { inventory, migrated: false };
+  const parsed = parseLegacyDisabledKeys(raw);
+  if (parsed === null) {
+    // Drop corrupted legacy JSON so startup converges instead of wedging every launch.
+    await storage.removeItem(LEGACY_DISABLED_PLUGINS_KEY);
+    return { inventory, migrated: true };
+  }
+  for (let attempt = 0; attempt < MAX_MIGRATION_ATTEMPTS; attempt += 1) {
+    const { targetsToDisable } = planLegacyDisabledMigration(parsed, inventory.instances);
+    if (targetsToDisable.length === 0) {
+      await storage.removeItem(LEGACY_DISABLED_PLUGINS_KEY);
+      return { inventory, migrated: true };
+    }
+    const [primary, ...related] = targetsToDisable;
+    const result = await deployment.setEnabled({
+      expectedRevision: inventory.source.revision,
+      instance: primary!,
+      enabled: false,
+      ...(related.length > 0 ? { related } : {}),
+    });
+    if (result.status === 'conflict') {
+      inventory = await deployment.instances();
+      continue;
+    }
+    if (result.status === 'rejected') {
+      throw new Error(result.diagnostic ?? result.reason ?? 'rejected');
+    }
+    await storage.removeItem(LEGACY_DISABLED_PLUGINS_KEY);
+    return { inventory: await deployment.instances(), migrated: true };
+  }
+  throw new Error('Plugin configuration changed elsewhere.');
 }

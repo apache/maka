@@ -30,7 +30,6 @@ import { useHost } from './host';
 import { tr } from './locale';
 import { createSettingsOperations } from './settingsOperations';
 import { UiError } from './text';
-import { createPendingRecovery } from './pendingRecovery';
 import {
   ActionButton,
   Button,
@@ -116,16 +115,11 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
         }),
       );
     });
-  const recover = () =>
-    operations.recover((original, value) => {
-      if (original.endpoint === 'settings' && original.method === 'updateWorkspaceLocations')
-        accept(value);
-    });
-  createPendingRecovery({
-    pending: () => !operations.pendingKnown() || operations.pending().length > 0,
-    blocked: locked,
-    recover,
+  operations.onRecovered((original, value) => {
+    if (original.endpoint === 'settings' && original.method === 'updateWorkspaceLocations')
+      accept(value);
   });
+  operations.startPendingRecovery({ blocked: locked });
   const button = () => ({
     style: controlStyle(),
     get focusStyle() {

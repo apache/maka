@@ -5929,6 +5929,9 @@ export interface ManagedInstance {
   disabled: boolean;
   parentDisabled: boolean;
   desktopCapabilities?: DesktopCapability[];
+  contributions?: {
+    [k: string]: UiContribution | undefined;
+  };
 }
 export interface InstanceSetEnabled {
   expectedRevision: number;

@@ -104,7 +104,13 @@ type State =
   | { kind: 'idle' }
   | ({ kind: 'loading' } & Pending)
   | ({ kind: 'loaded'; module: Loaded; bindings: Bindings } & Pending)
-  | { kind: 'active'; module: Loaded; activation: UiActivation<JSX.Element>; context: Context }
+  | {
+      kind: 'active';
+      module: Loaded;
+      activation: UiActivation<JSX.Element>;
+      context: Context;
+      closeBindings(): void;
+    }
   | { kind: 'failed'; reason: unknown };
 
 export type Contribution = UiContributionRef & { entry: PluginEntry };
@@ -420,6 +426,7 @@ export function createPlugins(application = nativeHost, local = application === 
     if (state.kind === 'loading' || state.kind === 'loaded')
       state.reject(new UiError('Plugin was disabled or replaced.'));
     if (state.kind === 'loaded') closeBindings(state.bindings);
+    if (state.kind === 'active') state.closeBindings();
   };
   const sameRuntimeInstance = (existing: PluginEntry, next: UiInstance) =>
     existing.instance.definitionBasis === next.definitionBasis &&
@@ -845,10 +852,16 @@ export function createPlugins(application = nativeHost, local = application === 
     const pending = entry.state();
     if (reloading() || !entry.live || pending.kind !== 'loaded' || pending.module !== module)
       return;
+    let bindingsClosed = false;
+    const closeOnce = () => {
+      if (bindingsClosed) return;
+      bindingsClosed = true;
+      closeBindings(pending.bindings);
+    };
     cleanup(() => {
       disposeStatusItems(entry.key);
       disposeDesktopLeases(entry.key);
-      closeBindings(pending.bindings);
+      closeOnce();
       const state = entry.state();
       if (entry.live && state.kind === 'active' && state.module === module)
         entry.state.set({ kind: 'idle' });
@@ -892,7 +905,7 @@ export function createPlugins(application = nativeHost, local = application === 
           throw new UiError('Plugin returned an undeclared contribution: {contribution}', {
             contribution: id,
           });
-      entry.state.set({ kind: 'active', module, activation, context });
+      entry.state.set({ kind: 'active', module, activation, context, closeBindings: closeOnce });
       pending.resolve(exports);
     } catch (reason) {
       fail(entry, reason);
