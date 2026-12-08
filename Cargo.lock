@@ -7347,6 +7347,7 @@ dependencies = [
  "maka-plugin-core",
  "maka-remote-pairing",
  "rusqlite",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "sha2 0.11.2",
@@ -8372,6 +8373,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

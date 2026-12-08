@@ -19,6 +19,7 @@
 
 //! Root-owned settings as an ordinary compiled capability, activated only by composition.
 mod catalog_models;
+pub(crate) mod channels;
 mod connections;
 pub mod contract;
 mod credential;
@@ -51,6 +52,7 @@ fn configuration_schema() -> serde_json::Value {
 
 pub const IMPLEMENTATION: &str = "maka.settings";
 pub const EXPORT: &str = "Settings";
+pub const CHANNEL_RUNTIME_EXPORT: &str = "ChannelRuntime";
 pub fn provide(
     registry: &mut NativeRegistry,
     catalog: Arc<maka_providers::catalog::Catalog>,
@@ -116,17 +118,30 @@ pub fn provide_with_configuration_root(
                     }
                     .await;
                     match opened {
-                        Ok(owner) => NativeActivation {
-                            exports: Ok(std::collections::BTreeMap::from([(
+                        Ok(owner) => {
+                            let mut exports = std::collections::BTreeMap::from([(
                                 export.into(),
                                 maka_plugin_core::runtime::Published {
                                     contract,
                                     value: owner.clone()
                                         as Arc<dyn maka_host_runtime::application::Handler>,
                                 },
-                            )])),
-                            owner,
-                        },
+                            )]);
+                            if implementation == IMPLEMENTATION {
+                                exports.insert(
+                                    CHANNEL_RUNTIME_EXPORT.into(),
+                                    maka_plugin_core::runtime::Published {
+                                        contract: contract::channel_runtime_contract(),
+                                        value: Arc::new(service::ChannelRuntime(owner.clone()))
+                                            as Arc<dyn maka_host_runtime::application::Handler>,
+                                    },
+                                );
+                            }
+                            NativeActivation {
+                                exports: Ok(exports),
+                                owner,
+                            }
+                        }
                         Err(error) => NativeActivation {
                             exports: Err(error),
                             owner: Arc::new(Uninitialized),
@@ -154,7 +169,10 @@ pub fn native() -> maka_plugin_core::package::NativeDefinition {
     maka_plugin_core::package::NativeDefinition::new(
         IMPLEMENTATION,
         configuration_schema(),
-        [(EXPORT, contract::contract())],
+        [
+            (EXPORT, contract::contract()),
+            (CHANNEL_RUNTIME_EXPORT, contract::channel_runtime_contract()),
+        ],
     )
 }
 

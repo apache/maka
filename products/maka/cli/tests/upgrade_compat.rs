@@ -3234,6 +3234,17 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         .await;
         assert_eq!(decisions_status, json!({ "available": false }), "{decisions_status}");
 
+        let channels_snapshot = call(
+            &client,
+            "settings",
+            "channelQuery",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert!(channels_snapshot["channels"].is_array(), "{channels_snapshot}");
+        assert!(channels_snapshot["installations"].is_array(), "{channels_snapshot}");
+
         let enabled = call(
             &client,
             "settings",
@@ -4291,6 +4302,116 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             upgraded_migrations["configuration-rust.sqlite"].contains(&7),
             "cold startup must apply the unified Settings migration",
         );
+        assert!(
+            upgraded_migrations["configuration-rust.sqlite"].contains(&10),
+            "cold startup must apply the channels migration (0010)",
+        );
+        {
+            use maka_config::channels::{
+                Admission, BumpGeneration, CredentialAction, CredentialReadResult,
+                FeedbackStage, Incoming, OutboxAckOutcome, OutboxAckResult, OutboxPullResult,
+                Pair, PairingDecision, Remove, Save, Updated,
+            };
+            use maka_plugin_core::composition::InstanceId;
+            let compat_settings = open_compat_settings(&dirs.root).await;
+            let dep = Uuid::from_u128(0x83d98f4ceb2f4df8a92f97a687e481c4);
+            let ch_id = Uuid::from_u128(0x33c1848b7641404fa448405695207ad4);
+            assert_eq!(
+                compat_settings
+                    .save_channel(
+                        dep,
+                        Save {
+                            id: ch_id,
+                            expected_revision: 0,
+                            installation_id: InstanceId(vec![dep]),
+                            channel_kind: "compat_loopback".into(),
+                            enabled: true,
+                            config: json!({"mode": "compat"}),
+                            credential: CredentialAction::Replace,
+                            reset_generation: false,
+                            reset_pairings: false,
+                        },
+                        Some("compat-vault-secret".into()),
+                    )
+                    .await
+                    .unwrap(),
+                Updated::Applied { revision: 1, generation: 1 }
+            );
+            assert_eq!(
+                compat_settings
+                    .pair_channel(
+                        dep,
+                        Pair {
+                            id: ch_id,
+                            expected_revision: 1,
+                            conversation_id: "compat-conv".into(),
+                            sender_id: "compat-sender".into(),
+                            decision: PairingDecision::Approved,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                Updated::Applied { revision: 2, generation: 1 }
+            );
+            let seq = match compat_settings
+                .channel_admit(
+                    ch_id,
+                    1,
+                    2,
+                    Incoming {
+                        conversation_id: "compat-conv".into(),
+                        sender_id: "compat-sender".into(),
+                        external_message_id: "compat-msg-1".into(),
+                        text: "hello".into(),
+                        reply_target: json!({"chat": "compat-conv"}),
+                    },
+                )
+                .await
+                .unwrap()
+            {
+                Admission::Accepted { sequence, feedback_stage: FeedbackStage::Accepted } => sequence,
+                other => panic!("expected accepted admission, got {other:?}"),
+            };
+            assert!(
+                compat_settings
+                    .channel_outbox_enqueue(ch_id, 1, seq, 1, "reply".into())
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                compat_settings
+                    .bump_channel_generation(dep, BumpGeneration { id: ch_id, expected_revision: 2 })
+                    .await
+                    .unwrap(),
+                Updated::Applied { revision: 3, generation: 2 }
+            );
+            assert_eq!(
+                compat_settings.channel_credential_read(ch_id, 1, 3).await.unwrap(),
+                CredentialReadResult::StaleGeneration
+            );
+            let outbox_id = match compat_settings.channel_outbox_pull(ch_id, 2, 10).await.unwrap() {
+                OutboxPullResult::Ready { items, .. } => {
+                    assert_eq!(items.len(), 1);
+                    items[0].id
+                }
+                other => panic!("expected outbox item after generation bump, got {other:?}"),
+            };
+            assert!(matches!(
+                compat_settings
+                    .channel_outbox_ack(ch_id, 2, outbox_id, OutboxAckOutcome::Delivered, None, None)
+                    .await
+                    .unwrap(),
+                OutboxAckResult::Updated { status, .. } if status == "delivered"
+            ));
+            assert_eq!(
+                compat_settings
+                    .remove_channel(dep, Remove { id: ch_id, expected_revision: 3 })
+                    .await
+                    .unwrap(),
+                Updated::Applied { revision: 4, generation: 3 }
+            );
+            compat_settings.close().await.unwrap();
+        }
         for (db, prev_versions) in &manifest.migrations {
             let now_versions = upgraded_migrations
                 .get(db)

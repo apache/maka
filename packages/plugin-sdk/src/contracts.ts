@@ -141,6 +141,12 @@ export const contracts: {
     transport: 'remote';
     interface: Extract<Contract['interface'], { kind: 'service' }>;
   };
+  channelRuntime: Contract & {
+    name: 'maka.settings.ChannelRuntime';
+    version: 1;
+    transport: 'local';
+    interface: Extract<Contract['interface'], { kind: 'service' }>;
+  };
   settingsSetup: Contract & {
     name: 'maka.settings.Setup';
     version: 1;
@@ -82138,6 +82144,509 @@ export const contracts: {
           },
           resources: {},
         },
+        channelBumpGeneration: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsChannelBumpGeneration',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              expectedRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['id', 'expectedRevision'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsChannelUpdated',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'applied',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  generation: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['kind', 'revision', 'generation'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'conflict',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'rejected',
+                  },
+                },
+                required: ['kind'],
+              },
+            ],
+          },
+          resources: {},
+        },
+        channelPair: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsChannelPair',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              expectedRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              conversationId: {
+                type: 'string',
+              },
+              senderId: {
+                type: 'string',
+              },
+              decision: {
+                $ref: '#/$defs/SettingsChannelPairingDecision',
+              },
+            },
+            additionalProperties: false,
+            required: ['id', 'expectedRevision', 'conversationId', 'senderId', 'decision'],
+            $defs: {
+              SettingsChannelPairingDecision: {
+                type: 'string',
+                enum: ['pending', 'approved', 'denied'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsChannelUpdated',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'applied',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  generation: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['kind', 'revision', 'generation'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'conflict',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'rejected',
+                  },
+                },
+                required: ['kind'],
+              },
+            ],
+          },
+          resources: {},
+        },
+        channelQuery: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsChannelsRead',
+            type: 'object',
+            properties: {
+              channelKind: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsChannelsSnapshot',
+            type: 'object',
+            properties: {
+              channels: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsChannel',
+                },
+              },
+              installations: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsChannelInstallation',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['channels', 'installations'],
+            $defs: {
+              SettingsChannel: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  generation: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  installationId: {
+                    $ref: '#/$defs/InstanceId',
+                  },
+                  channelKind: {
+                    type: 'string',
+                  },
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  config: true,
+                  credentialConfigured: {
+                    type: 'boolean',
+                  },
+                  status: {
+                    type: 'string',
+                  },
+                  statusDetail: {
+                    type: ['string', 'null'],
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  pairings: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/SettingsChannelPairing',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'revision',
+                  'generation',
+                  'installationId',
+                  'channelKind',
+                  'enabled',
+                  'config',
+                  'credentialConfigured',
+                  'status',
+                  'updatedAt',
+                  'pairings',
+                ],
+              },
+              InstanceId: {
+                description:
+                  'Hierarchical, stable source keys. Display aliases never become data identities.',
+                type: 'array',
+                items: {
+                  type: 'string',
+                  format: 'uuid',
+                },
+              },
+              SettingsChannelPairing: {
+                type: 'object',
+                properties: {
+                  conversationId: {
+                    type: 'string',
+                  },
+                  senderId: {
+                    type: 'string',
+                  },
+                  decision: {
+                    $ref: '#/$defs/SettingsChannelPairingDecision',
+                  },
+                  generation: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  replyDelivered: {
+                    type: 'boolean',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'conversationId',
+                  'senderId',
+                  'decision',
+                  'generation',
+                  'replyDelivered',
+                  'updatedAt',
+                ],
+              },
+              SettingsChannelPairingDecision: {
+                type: 'string',
+                enum: ['pending', 'approved', 'denied'],
+              },
+              SettingsChannelInstallation: {
+                type: 'object',
+                properties: {
+                  id: {
+                    $ref: '#/$defs/InstanceId',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'name'],
+              },
+            },
+          },
+          resources: {},
+        },
+        channelRemove: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsChannelRemove',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              expectedRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['id', 'expectedRevision'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsChannelUpdated',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'applied',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  generation: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['kind', 'revision', 'generation'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'conflict',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'rejected',
+                  },
+                },
+                required: ['kind'],
+              },
+            ],
+          },
+          resources: {},
+        },
+        channelSave: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsChannelSave',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              expectedRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              installationId: {
+                $ref: '#/$defs/InstanceId',
+              },
+              channelKind: {
+                type: 'string',
+              },
+              enabled: {
+                type: 'boolean',
+              },
+              config: true,
+              credential: {
+                $ref: '#/$defs/SettingsChannelCredentialAction',
+              },
+              resetGeneration: {
+                type: 'boolean',
+                default: false,
+              },
+              resetPairings: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'id',
+              'expectedRevision',
+              'installationId',
+              'channelKind',
+              'enabled',
+              'config',
+              'credential',
+            ],
+            $defs: {
+              InstanceId: {
+                description:
+                  'Hierarchical, stable source keys. Display aliases never become data identities.',
+                type: 'array',
+                items: {
+                  type: 'string',
+                  format: 'uuid',
+                },
+              },
+              SettingsChannelCredentialAction: {
+                type: 'string',
+                enum: ['keep', 'replace', 'delete'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsChannelUpdated',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'applied',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  generation: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['kind', 'revision', 'generation'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'conflict',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'rejected',
+                  },
+                },
+                required: ['kind'],
+              },
+            ],
+          },
+          resources: {
+            secret: {
+              type: {
+                name: 'maka.text.utf8',
+                version: 1,
+              },
+              optional: true,
+            },
+          },
+        },
         connection: {
           mode: 'query',
           input: {
@@ -102529,6 +103038,734 @@ export const contracts: {
               ComputerStageTargetKind: {
                 type: 'string',
                 enum: ['app', 'browser'],
+              },
+            },
+          },
+          resources: {},
+        },
+      },
+    },
+  },
+  channelRuntime: {
+    name: 'maka.settings.ChannelRuntime',
+    version: 1,
+    transport: 'local',
+    interface: {
+      kind: 'service',
+      methods: {
+        channelCredentialRead: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelCredentialRead',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              generation: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              expectedRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['id', 'generation', 'expectedRevision'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelCredentialReadResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'found',
+                  },
+                  secret: {
+                    type: ['string', 'null'],
+                  },
+                  generation: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['kind', 'generation'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'stale_generation',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'revoked',
+                  },
+                },
+                required: ['kind'],
+              },
+            ],
+          },
+          resources: {},
+        },
+        channelCredentialWrite: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelCredentialWrite',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              generation: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              expectedRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              clear: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            additionalProperties: false,
+            required: ['id', 'generation', 'expectedRevision'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelRuntimeFenceResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'applied',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'stale_generation',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'revoked',
+                  },
+                },
+                required: ['kind'],
+              },
+            ],
+          },
+          resources: {
+            secret: {
+              type: {
+                name: 'maka.text.utf8',
+                version: 1,
+              },
+              optional: true,
+            },
+          },
+        },
+        channelInboundSubmit: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelInboundSubmit',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              generation: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              expectedRevision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              conversationId: {
+                type: 'string',
+              },
+              senderId: {
+                type: 'string',
+              },
+              externalMessageId: {
+                type: 'string',
+              },
+              text: {
+                type: 'string',
+              },
+              replyTarget: true,
+            },
+            additionalProperties: false,
+            required: [
+              'id',
+              'generation',
+              'expectedRevision',
+              'conversationId',
+              'senderId',
+              'externalMessageId',
+              'text',
+              'replyTarget',
+            ],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelAdmission',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  outcome: {
+                    type: 'string',
+                    const: 'accepted',
+                  },
+                  sequence: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  feedback_stage: {
+                    $ref: '#/$defs/ChannelFeedbackStage',
+                  },
+                },
+                required: ['outcome', 'sequence', 'feedback_stage'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  outcome: {
+                    type: 'string',
+                    const: 'duplicate',
+                  },
+                },
+                required: ['outcome'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  outcome: {
+                    type: 'string',
+                    const: 'pairing_required',
+                  },
+                },
+                required: ['outcome'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  outcome: {
+                    type: 'string',
+                    const: 'denied',
+                  },
+                },
+                required: ['outcome'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  outcome: {
+                    type: 'string',
+                    const: 'backpressure',
+                  },
+                },
+                required: ['outcome'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  outcome: {
+                    type: 'string',
+                    const: 'revoked',
+                  },
+                },
+                required: ['outcome'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  outcome: {
+                    type: 'string',
+                    const: 'stale_generation',
+                  },
+                },
+                required: ['outcome'],
+              },
+            ],
+            $defs: {
+              ChannelFeedbackStage: {
+                type: 'string',
+                enum: ['accepted', 'typing', 'completed', 'failed'],
+              },
+            },
+          },
+          resources: {},
+        },
+        channelOutboxAck: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelOutboxAck',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              generation: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              outboxId: {
+                type: 'integer',
+                format: 'int64',
+              },
+              outcome: {
+                $ref: '#/$defs/ChannelOutboxAckOutcome',
+              },
+              error: {
+                type: ['string', 'null'],
+                default: null,
+              },
+              nextReplyTarget: {
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['id', 'generation', 'outboxId', 'outcome'],
+            $defs: {
+              ChannelOutboxAckOutcome: {
+                type: 'string',
+                enum: ['delivered', 'retryable_failure', 'terminal_failure'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelOutboxAckResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'updated',
+                  },
+                  status: {
+                    type: 'string',
+                  },
+                  attempts: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                required: ['kind', 'status', 'attempts'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'not_found',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'stale_generation',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'revoked',
+                  },
+                },
+                required: ['kind'],
+              },
+            ],
+          },
+          resources: {},
+        },
+        channelOutboxPull: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelOutboxPull',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              generation: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              limit: {
+                type: ['integer', 'null'],
+                format: 'uint32',
+                minimum: 0,
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['id', 'generation'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelOutboxPullResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'ready',
+                  },
+                  items: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/ChannelOutboxItem',
+                    },
+                  },
+                  feedback: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/ChannelFeedbackSnapshot',
+                    },
+                  },
+                },
+                required: ['kind', 'items', 'feedback'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'stale_generation',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'revoked',
+                  },
+                },
+                required: ['kind'],
+              },
+            ],
+            $defs: {
+              ChannelOutboxItem: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  accountId: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  generation: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  inboxSequence: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  botOutboxSequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  conversationId: {
+                    type: 'string',
+                  },
+                  senderId: {
+                    type: 'string',
+                  },
+                  replyTarget: true,
+                  text: {
+                    type: 'string',
+                  },
+                  attempts: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  lastError: {
+                    type: ['string', 'null'],
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'accountId',
+                  'generation',
+                  'inboxSequence',
+                  'botOutboxSequence',
+                  'conversationId',
+                  'senderId',
+                  'replyTarget',
+                  'text',
+                  'attempts',
+                  'updatedAt',
+                ],
+              },
+              ChannelFeedbackSnapshot: {
+                type: 'object',
+                properties: {
+                  sequence: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  conversationId: {
+                    type: 'string',
+                  },
+                  senderId: {
+                    type: 'string',
+                  },
+                  replyTarget: true,
+                  stage: {
+                    $ref: '#/$defs/ChannelFeedbackStage',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'sequence',
+                  'conversationId',
+                  'senderId',
+                  'replyTarget',
+                  'stage',
+                  'updatedAt',
+                ],
+              },
+              ChannelFeedbackStage: {
+                type: 'string',
+                enum: ['accepted', 'typing', 'completed', 'failed'],
+              },
+            },
+          },
+          resources: {},
+        },
+        channelStatusReport: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelStatusReport',
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              generation: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              status: {
+                type: 'string',
+              },
+              detail: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['id', 'generation', 'status'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelRuntimeFenceResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'applied',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'stale_generation',
+                  },
+                },
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'revoked',
+                  },
+                },
+                required: ['kind'],
+              },
+            ],
+          },
+          resources: {},
+        },
+        channelWorkerAccounts: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelWorkerAccountsRead',
+            type: 'object',
+            properties: {
+              channelKind: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ChannelWorkerAccountsSnapshot',
+            type: 'object',
+            properties: {
+              accounts: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/ChannelWorkerAccount',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['accounts'],
+            $defs: {
+              ChannelWorkerAccount: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  generation: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  installationId: {
+                    $ref: '#/$defs/InstanceId',
+                  },
+                  channelKind: {
+                    type: 'string',
+                  },
+                  config: true,
+                  credentialConfigured: {
+                    type: 'boolean',
+                  },
+                  status: {
+                    type: 'string',
+                  },
+                  statusDetail: {
+                    type: ['string', 'null'],
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'revision',
+                  'generation',
+                  'installationId',
+                  'channelKind',
+                  'config',
+                  'credentialConfigured',
+                  'status',
+                  'updatedAt',
+                ],
+              },
+              InstanceId: {
+                description:
+                  'Hierarchical, stable source keys. Display aliases never become data identities.',
+                type: 'array',
+                items: {
+                  type: 'string',
+                  format: 'uuid',
+                },
               },
             },
           },

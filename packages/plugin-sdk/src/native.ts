@@ -219,7 +219,10 @@ export const nativeImplementations = /* @__PURE__ */ ((): {
         };
       };
     };
-    exports: { Settings: typeof contracts.settings };
+    exports: {
+      ChannelRuntime: typeof contracts.channelRuntime;
+      Settings: typeof contracts.settings;
+    };
   };
   settingsAuthentication: {
     implementation: string;
@@ -483,7 +486,7 @@ export const nativeImplementations = /* @__PURE__ */ ((): {
         },
       },
     },
-    exports: { Settings: contracts.settings },
+    exports: { ChannelRuntime: contracts.channelRuntime, Settings: contracts.settings },
   },
   settingsAuthentication: {
     implementation: 'maka.settings.authentication',

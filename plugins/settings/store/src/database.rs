@@ -87,6 +87,11 @@ static MIGRATIONS: &[Migration] = &[
         "decisions policy",
         include_str!("../migrations/0009_decisions_policy.sql"),
     ),
+    Migration::sql(
+        10,
+        "channels",
+        include_str!("../migrations/0010_channels.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {

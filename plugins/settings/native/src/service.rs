@@ -313,6 +313,13 @@ impl Handler for Settings {
                     )
                     .await
                 }
+                "channelQuery" => super::channels::read(&store, &log, &source, input).await,
+                "channelSave" => super::channels::save(&store, &log, &source, input, context).await,
+                "channelRemove" => super::channels::remove(&store, &source, input, context).await,
+                "channelPair" => super::channels::pair(&store, &source, input, context).await,
+                "channelBumpGeneration" => {
+                    super::channels::bump_generation(&store, &source, input, context).await
+                }
                 "network" => super::network::read(&store, &log, input).await,
                 "updateNetwork" => super::network::update(&store, input, context).await,
                 "storageOverview" => super::storage::overview_arc(&log, input).await,
@@ -730,6 +737,44 @@ impl Handler for Settings {
         })
     }
 }
+pub(crate) struct ChannelRuntime(pub(crate) Arc<Settings>);
+
+impl Handler for ChannelRuntime {
+    fn call(
+        &self,
+        method: String,
+        input: Value,
+        context: Context,
+    ) -> BoxFuture<'static, HandlerResult> {
+        let store = self.0.configuration.clone();
+        let source = self.0.source.clone();
+        let result = async move {
+            match method.as_str() {
+                "channelWorkerAccounts" => {
+                    super::channels::worker_accounts(&store, &source, input).await
+                }
+                "channelCredentialRead" => super::channels::credential_read(&store, input).await,
+                "channelCredentialWrite" => {
+                    super::channels::credential_write(&store, input, context).await
+                }
+                "channelStatusReport" => {
+                    super::channels::status_report(&store, input, context).await
+                }
+                "channelInboundSubmit" => {
+                    super::channels::inbound_submit(&store, input, context).await
+                }
+                "channelOutboxPull" => super::channels::outbox_pull(&store, input).await,
+                "channelOutboxAck" => super::channels::outbox_ack(&store, input, context).await,
+                _ => Err("settings_method_unknown".into()),
+            }
+        };
+        Box::pin(async move {
+            let result: std::result::Result<Value, String> = result.await;
+            result.map(HandlerValue::Json).map_err(HandlerError::from)
+        })
+    }
+}
+
 impl NativeOwner for Settings {
     fn prepare_retirement(
         &self,

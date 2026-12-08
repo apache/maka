@@ -52,6 +52,7 @@ impl Owner {
             self.start_goals();
             self.start_schedules();
             self.start_bot_wake();
+            self.start_channels();
             self.start_completion_notifications();
             self.start_automatic_memory();
             self.start_root_delivery();
