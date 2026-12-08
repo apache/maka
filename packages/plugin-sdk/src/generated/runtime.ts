@@ -1751,6 +1751,10 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'decisions';
       value: DecisionPolicy;
+    }
+  | {
+      kind: 'prompt_templates';
+      templates: PromptTemplate[];
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -7162,6 +7166,7 @@ export interface SettingsAssistantPreferences {
   defaultSandboxMode: Mode;
   shell: ShellPolicy;
   decisions: DecisionPolicy;
+  promptTemplates: PromptTemplate[];
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -7185,6 +7190,13 @@ export interface ShellPolicy {
 export interface DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
+}
+export interface PromptTemplate {
+  id: string;
+  name: string;
+  title: string;
+  content: string;
+  updatedAt: number;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;

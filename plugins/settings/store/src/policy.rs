@@ -201,6 +201,29 @@ impl ConfigurationStore {
             .await
     }
 
+    pub async fn set_prompt_templates(
+        &self,
+        expected_revision: u64,
+        value: Vec<maka_agent_facts::configuration::policy::PromptTemplate>,
+    ) -> Result<RuntimePolicyMutationResult> {
+        let input =
+            maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
+                "expectedRevision": expected_revision,
+                "operation": { "kind": "set_prompt_templates", "value": value }
+            }))
+            .map_err(ConfigError::Invalid)?;
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetPromptTemplates {
+            value,
+        } = input.operation
+        else {
+            unreachable!("normalized set_prompt_templates operation")
+        };
+        self.update_policy(expected_revision, move |policy| {
+            policy.prompt_templates = value
+        })
+        .await
+    }
+
     pub async fn set_shell(
         &self,
         expected_revision: u64,

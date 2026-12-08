@@ -94,6 +94,17 @@ pub struct ShellPolicy {
     pub executable: String,
     pub titles: bool,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "PromptTemplate")]
+pub struct PromptTemplate {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub content: String,
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub updated_at: u64,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

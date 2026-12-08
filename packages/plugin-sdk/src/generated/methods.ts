@@ -6486,6 +6486,7 @@ export interface ServiceMethods {
         defaultSandboxMode: SettingsAssistantPreferencesOutput_Mode;
         shell: SettingsAssistantPreferencesOutput_ShellPolicy;
         decisions: SettingsAssistantPreferencesOutput_DecisionPolicy;
+        promptTemplates: SettingsAssistantPreferencesOutput_PromptTemplate[];
       };
     };
     catalogModels: {
@@ -9998,6 +9999,13 @@ export interface SettingsAssistantPreferencesOutput_ShellPolicy {
 export interface SettingsAssistantPreferencesOutput_DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
+}
+export interface SettingsAssistantPreferencesOutput_PromptTemplate {
+  id: string;
+  name: string;
+  title: string;
+  content: string;
+  updatedAt: number;
 }
 export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
   reference: SettingsCatalogModelsOutput_CatalogModelReference;
