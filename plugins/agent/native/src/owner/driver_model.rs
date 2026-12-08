@@ -3509,19 +3509,7 @@ impl DriverModel {
                 let single_current_run = frames.is_empty()
                     && compacted_baseline.is_some()
                     && order.values().all(|(run, _)| *run == self.execution.run_id);
-                let batch_budget = self
-                    .resources
-                    .policy()
-                    .staging_bytes
-                    .min(REPLAY_BATCH_BUDGET);
-                let batch_lease =
-                    if reader.as_live().is_some() && !order.is_empty() && batch_budget > 0 {
-                        self.resources.try_reserve_staging(batch_budget)?
-                    } else {
-                        None
-                    };
-                if let (Some((history, cut)), Some(_batch_lease)) = (reader.as_live(), batch_lease)
-                {
+                if let Some((history, cut)) = reader.as_live() {
                     const REPLAY_BATCH_RUNS: usize = 16;
                     let ordered: Vec<(u64, RunId, u64)> = order
                         .into_iter()
@@ -3535,7 +3523,7 @@ impl DriverModel {
                                 cut,
                                 covered,
                                 ordered[idx..end].to_vec(),
-                                batch_budget,
+                                REPLAY_BATCH_BUDGET,
                             )
                             .await?;
                         idx += batch.consumed.max(1);
@@ -4024,25 +4012,21 @@ impl DriverModel {
             let mut tool_calls = BTreeMap::new();
             let mut preloaded: Option<Arc<BTreeMap<ContentRef, Arc<[u8]>>>> = None;
             let mut batch_facts: Option<Vec<Arc<RecordedFact>>> = None;
-            let mut batch_lease = None;
             let has_warm_history =
                 self.live_replay(reader, view.run) && self.replay_cache.has_history();
-            let batch_budget = self
-                .resources
-                .policy()
-                .staging_bytes
-                .min(REPLAY_BATCH_BUDGET);
             if recorded_after == 0
                 && prefetched.is_none()
                 && !has_warm_history
                 && view.revision > 64
-                && batch_budget > 0
                 && let Some((history, cut)) = reader.as_live()
-                && let Some(lease) = self.resources.try_reserve_staging(batch_budget)?
             {
-                batch_lease = Some(lease);
                 let mut batch = history
-                    .runs_replay_batch(cut, None, vec![(0, view.run, view.revision)], batch_budget)
+                    .runs_replay_batch(
+                        cut,
+                        None,
+                        vec![(0, view.run, view.revision)],
+                        REPLAY_BATCH_BUDGET,
+                    )
                     .await?;
                 if let Some(entry) = batch.entries.pop() {
                     step_cache = Self::decode_batched_steps(entry.steps).await?;
@@ -4064,30 +4048,27 @@ impl DriverModel {
                 Some(facts) => Some((0, facts)),
                 None => prefetched,
             };
-            let outcome = self
-                .semantic_tail_with_caches(
-                    target,
-                    reader,
-                    view,
-                    prefix_attempt,
-                    vision,
-                    system,
-                    messages,
-                    covered_through,
-                    recorded_after,
-                    start_after,
-                    base_recorded,
-                    last_emitted_attempt,
-                    allowed_attempts,
-                    failure_note,
-                    effective_prefetched,
-                    &mut step_cache,
-                    &mut tool_calls,
-                    preloaded.as_ref(),
-                )
-                .await;
-            drop(batch_lease);
-            outcome
+            self.semantic_tail_with_caches(
+                target,
+                reader,
+                view,
+                prefix_attempt,
+                vision,
+                system,
+                messages,
+                covered_through,
+                recorded_after,
+                start_after,
+                base_recorded,
+                last_emitted_attempt,
+                allowed_attempts,
+                failure_note,
+                effective_prefetched,
+                &mut step_cache,
+                &mut tool_calls,
+                preloaded.as_ref(),
+            )
+            .await
         })
     }
 
