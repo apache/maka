@@ -38,6 +38,19 @@ pub struct HostObservation {
     pub operation: Option<maka_plugin_core::operation::RecoveryRef>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InlineTextAttachment {
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum HostAttachment {
+    Forward(String),
+    Text(InlineTextAttachment),
+}
+
 /// Operations invokable through a plugin's `context.invoke` (per-request) or
 /// `host.invoke` (instance-lifetime, passed to `activate(configuration, host)`).
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -68,7 +81,7 @@ pub enum HostRequest {
         method: String,
         input: Value,
         #[serde(default)]
-        attachments: BTreeMap<String, String>,
+        attachments: BTreeMap<String, HostAttachment>,
     },
     Mutate {
         import: String,
@@ -81,7 +94,7 @@ pub enum HostRequest {
         #[serde(default)]
         recovery: Value,
         #[serde(default)]
-        attachments: BTreeMap<String, String>,
+        attachments: BTreeMap<String, HostAttachment>,
     },
     Subscribe {
         import: String,
@@ -90,7 +103,7 @@ pub enum HostRequest {
         method: String,
         input: Value,
         #[serde(default)]
-        attachments: BTreeMap<String, String>,
+        attachments: BTreeMap<String, HostAttachment>,
     },
     SubscriptionNext {
         #[serde(rename = "subscriptionId")]
@@ -111,7 +124,7 @@ pub enum HostRequest {
         #[serde(default)]
         recovery: Value,
         #[serde(default)]
-        attachments: BTreeMap<String, String>,
+        attachments: BTreeMap<String, HostAttachment>,
     },
     MutationNext {
         #[serde(rename = "mutationId")]

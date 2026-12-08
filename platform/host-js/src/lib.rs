@@ -27,11 +27,12 @@ use futures_util::future::BoxFuture;
 use io::IoState;
 use maka_host_runtime::{
     application::{
-        Attachments, Context, Handler, HandlerError, HandlerResult, HandlerValue, Mutation,
-        NativeRequest, NativeServices, Result, Subscription,
+        Context, Handler, HandlerError, HandlerResult, HandlerValue, Mutation, NativeRequest,
+        NativeServices, Result, Subscription,
         abi::{HostActivation, HostObservation, HostRequest},
         backend::{self, HostInstanceContext},
         operations::receipt_value,
+        requests::materialize_instance_attachments,
     },
     storage::{StateChange, Storage},
 };
@@ -286,12 +287,9 @@ impl ActivationRuntime {
                     let fut = ctx.subscribe(&import, provider, method, input, forwarded)?;
                     (fut, None, None)
                 } else {
-                    if !attachments.is_empty() {
-                        return Err("instance host calls do not have request attachments".into());
-                    }
+                    let resolved = materialize_instance_attachments(attachments)?;
                     let (req, _, guard) = self.new_instance_request()?;
-                    let fut =
-                        req.subscribe(&import, provider, method, input, Attachments::default())?;
+                    let fut = req.subscribe(&import, provider, method, input, resolved)?;
                     (fut, Some(req), Some(guard))
                 };
                 Ok(Box::pin(async move {
@@ -426,36 +424,33 @@ impl ActivationRuntime {
             } => {
                 let runtime = self.clone();
                 let req_streams = request_context.map(|(_, s)| s.clone());
-                let (mut_future, owned_request, mut_cancel, inflight) = if let Some((ctx, _)) =
-                    request_context
-                {
-                    let forwarded = ctx.forward_attachments(attachments)?;
-                    let (mut_cancel, fut) = ctx.begin_mutation_with_cancel(
-                        &import,
-                        provider,
-                        method,
-                        input,
-                        operation_id,
-                        recovery,
-                        forwarded,
-                    )?;
-                    (fut, None, mut_cancel, None)
-                } else {
-                    if !attachments.is_empty() {
-                        return Err("instance host calls do not have request attachments".into());
-                    }
-                    let (req, mut_cancel, guard) = self.new_instance_request()?;
-                    let fut = req.begin_mutation(
-                        &import,
-                        provider,
-                        method,
-                        input,
-                        operation_id,
-                        recovery,
-                        Attachments::default(),
-                    )?;
-                    (fut, Some(req), mut_cancel, Some(guard))
-                };
+                let (mut_future, owned_request, mut_cancel, inflight) =
+                    if let Some((ctx, _)) = request_context {
+                        let forwarded = ctx.forward_attachments(attachments)?;
+                        let (mut_cancel, fut) = ctx.begin_mutation_with_cancel(
+                            &import,
+                            provider,
+                            method,
+                            input,
+                            operation_id,
+                            recovery,
+                            forwarded,
+                        )?;
+                        (fut, None, mut_cancel, None)
+                    } else {
+                        let resolved = materialize_instance_attachments(attachments)?;
+                        let (req, mut_cancel, guard) = self.new_instance_request()?;
+                        let fut = req.begin_mutation(
+                            &import,
+                            provider,
+                            method,
+                            input,
+                            operation_id,
+                            recovery,
+                            resolved,
+                        )?;
+                        (fut, Some(req), mut_cancel, Some(guard))
+                    };
                 Ok(Box::pin(async move {
                     let _inflight = inflight;
                     let mutation = match mut_future.await {
@@ -703,11 +698,9 @@ impl ActivationRuntime {
                 input,
                 attachments,
             } => {
-                if !attachments.is_empty() {
-                    return Err("instance host calls do not have request attachments".into());
-                }
+                let resolved = materialize_instance_attachments(attachments)?;
                 let (req, _, guard) = self.new_instance_request()?;
-                let fut = req.call(&import, provider, method, input, Attachments::default())?;
+                let fut = req.call(&import, provider, method, input, resolved)?;
                 Ok(Box::pin(async move {
                     let _guard = guard;
                     let res = fut.await;
@@ -724,9 +717,7 @@ impl ActivationRuntime {
                 recovery,
                 attachments,
             } => {
-                if !attachments.is_empty() {
-                    return Err("instance host calls do not have request attachments".into());
-                }
+                let resolved = materialize_instance_attachments(attachments)?;
                 let (req, _, guard) = self.new_instance_request()?;
                 let fut = req.mutate(
                     &import,
@@ -735,7 +726,7 @@ impl ActivationRuntime {
                     input,
                     operation_id,
                     recovery,
-                    Attachments::default(),
+                    resolved,
                 )?;
                 Ok(Box::pin(async move {
                     let _guard = guard;

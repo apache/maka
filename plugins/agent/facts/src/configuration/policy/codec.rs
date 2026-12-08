@@ -316,15 +316,95 @@ mod tests {
             title: "Code review".into(),
             content: "Review carefully.".into(),
             updated_at: 42,
+            pin_action: None,
         });
         let with_templates = serde_json::to_value(&snapshot).unwrap();
-        assert_eq!(
-            with_templates["policy"]["promptTemplates"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        let entry = &with_templates["policy"]["promptTemplates"][0];
+        assert!(entry.get("pinAction").is_none());
         assert_eq!(decode_canonical_snapshot(with_templates).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn prompt_templates_pin_action_defaults_and_roundtrips() {
+        let legacy: PromptTemplate = serde_json::from_value(json!({
+            "id": "tpl-legacy",
+            "name": "legacy",
+            "title": "Legacy",
+            "content": "Check git status.",
+            "updatedAt": 100
+        }))
+        .unwrap();
+        assert_eq!(legacy.pin_action, None);
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("pinAction").is_none());
+
+        let input = normalize_mutation(json!({
+            "expectedRevision": 1,
+            "operation": {
+                "kind": "set_prompt_templates",
+                "value": [
+                    {
+                        "id": "tpl-a",
+                        "name": "alpha",
+                        "title": "Alpha",
+                        "content": "Run alpha.",
+                        "updatedAt": 10,
+                        "pinAction": "send"
+                    },
+                    {
+                        "id": "tpl-b",
+                        "name": "beta",
+                        "title": "Beta",
+                        "content": "Run beta.",
+                        "updatedAt": 20,
+                        "pinAction": "insert"
+                    },
+                    {
+                        "id": "tpl-c",
+                        "name": "gamma",
+                        "title": "Gamma",
+                        "content": "Run gamma.",
+                        "updatedAt": 30
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let RuntimePolicyMutation::SetPromptTemplates { value } = input.operation else {
+            panic!("expected set_prompt_templates");
+        };
+        assert_eq!(value.len(), 3);
+        assert_eq!(value[0].pin_action, Some(PromptTemplatePinAction::Send));
+        assert_eq!(value[1].pin_action, Some(PromptTemplatePinAction::Insert));
+        assert_eq!(value[2].pin_action, None);
+
+        let mut snapshot = RuntimePolicySnapshot {
+            revision: 2,
+            policy: RuntimePolicy::default(),
+        };
+        snapshot.policy.prompt_templates = value;
+        let encoded = serde_json::to_value(&snapshot).unwrap();
+        let items = encoded["policy"]["promptTemplates"].as_array().unwrap();
+        assert_eq!(items[0].get("pinAction"), Some(&json!("send")));
+        assert_eq!(items[1].get("pinAction"), Some(&json!("insert")));
+        assert!(items[2].get("pinAction").is_none());
+        assert_eq!(decode_canonical_snapshot(encoded).unwrap(), snapshot);
+
+        let invalid = normalize_mutation(json!({
+            "expectedRevision": 1,
+            "operation": {
+                "kind": "set_prompt_templates",
+                "value": [{
+                    "id": "tpl-bad",
+                    "name": "bad",
+                    "title": "Bad",
+                    "content": "Body",
+                    "updatedAt": 1,
+                    "pinAction": "run"
+                }]
+            }
+        }));
+        assert!(invalid.is_err());
     }
 }

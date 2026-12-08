@@ -31,6 +31,7 @@ pub(crate) struct Settings {
     pub catalog: Arc<maka_providers::catalog::Catalog>,
     pub configuration: Arc<maka_config::ConfigurationStore>,
     pub log: Arc<maka_event_log::root_store::RootStore>,
+    pub channel_deployment: Arc<super::channels::DeploymentCache>,
     pub configured_locale: maka_agent_facts::language::LanguagePreference,
     pub native_language: maka_agent_facts::language::Language,
 }
@@ -288,6 +289,7 @@ impl Handler for Settings {
         let store = self.configuration.clone();
         let public_catalog = self.catalog.clone();
         let log = self.log.clone();
+        let channel_deployment = self.channel_deployment.clone();
         let configured_locale = self.configured_locale.clone();
         let native_language = self.native_language;
         let source = self.source.clone();
@@ -312,6 +314,33 @@ impl Handler for Settings {
                         input,
                     )
                     .await
+                }
+                "channelQuery" => {
+                    super::channels::read(
+                        &store,
+                        &log,
+                        &source,
+                        &channel_deployment,
+                        input,
+                        context,
+                    )
+                    .await
+                }
+                "channelSave" => {
+                    super::channels::save(
+                        &store,
+                        &log,
+                        &source,
+                        &channel_deployment,
+                        input,
+                        context,
+                    )
+                    .await
+                }
+                "channelRemove" => super::channels::remove(&store, &source, input, context).await,
+                "channelPair" => super::channels::pair(&store, &source, input, context).await,
+                "channelBumpGeneration" => {
+                    super::channels::bump_generation(&store, &source, input, context).await
                 }
                 "network" => super::network::read(&store, &log, input).await,
                 "updateNetwork" => super::network::update(&store, input, context).await,
@@ -740,6 +769,105 @@ impl Handler for Settings {
         })
     }
 }
+pub(crate) struct ChannelRuntime(pub(crate) Arc<Settings>);
+
+impl Handler for ChannelRuntime {
+    fn call(
+        &self,
+        method: String,
+        input: Value,
+        context: Context,
+    ) -> BoxFuture<'static, HandlerResult> {
+        let store = self.0.configuration.clone();
+        let log = self.0.log.clone();
+        let source = self.0.source.clone();
+        let deployment = self.0.channel_deployment.clone();
+        let result = async move {
+            match method.as_str() {
+                "channelWorkerAccounts" => {
+                    super::channels::worker_accounts(
+                        &store,
+                        &log,
+                        &source,
+                        &deployment,
+                        input,
+                        context,
+                    )
+                    .await
+                }
+                "channelCredentialRead" => {
+                    super::channels::credential_read(
+                        &store,
+                        &log,
+                        &source,
+                        &deployment,
+                        input,
+                        context,
+                    )
+                    .await
+                }
+                "channelCredentialWrite" => {
+                    super::channels::credential_write(
+                        &store,
+                        &log,
+                        &source,
+                        &deployment,
+                        input,
+                        context,
+                    )
+                    .await
+                }
+                "channelStatusReport" => {
+                    super::channels::status_report(
+                        &store,
+                        &log,
+                        &source,
+                        &deployment,
+                        input,
+                        context,
+                    )
+                    .await
+                }
+                "channelInboundSubmit" => {
+                    super::channels::inbound_submit(
+                        &store,
+                        &log,
+                        &source,
+                        &deployment,
+                        input,
+                        context,
+                    )
+                    .await
+                }
+                "channelOutboxPull" => {
+                    super::channels::outbox_pull(&store, &log, &source, &deployment, input, context)
+                        .await
+                }
+                "channelOutboxAck" => {
+                    super::channels::outbox_ack(&store, &log, &source, &deployment, input, context)
+                        .await
+                }
+                "channelFeedbackAck" => {
+                    super::channels::feedback_ack(
+                        &store,
+                        &log,
+                        &source,
+                        &deployment,
+                        input,
+                        context,
+                    )
+                    .await
+                }
+                _ => Err("settings_method_unknown".into()),
+            }
+        };
+        Box::pin(async move {
+            let result: std::result::Result<Value, String> = result.await;
+            result.map(HandlerValue::Json).map_err(HandlerError::from)
+        })
+    }
+}
+
 impl NativeOwner for Settings {
     fn prepare_retirement(
         &self,

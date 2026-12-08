@@ -1672,6 +1672,7 @@ export type ProfileAvatar = 'blue' | 'green' | 'rose' | 'amber';
  */
 export type Mode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type ShellPreference = 'auto' | 'git_bash';
+export type PromptTemplatePinAction = 'send' | 'insert';
 export type ProxyProtocol = 'http' | 'https' | 'socks5';
 export type CredentialLocator =
   | {
@@ -5354,7 +5355,7 @@ export type HostRequest =
       method: string;
       input: unknown;
       attachments?: {
-        [k: string]: string | undefined;
+        [k: string]: HostAttachment | undefined;
       };
     }
   | {
@@ -5368,7 +5369,7 @@ export type HostRequest =
         [k: string]: unknown | undefined;
       };
       attachments?: {
-        [k: string]: string | undefined;
+        [k: string]: HostAttachment | undefined;
       };
     }
   | {
@@ -5378,7 +5379,7 @@ export type HostRequest =
       method: string;
       input: unknown;
       attachments?: {
-        [k: string]: string | undefined;
+        [k: string]: HostAttachment | undefined;
       };
     }
   | {
@@ -5400,7 +5401,7 @@ export type HostRequest =
         [k: string]: unknown | undefined;
       };
       attachments?: {
-        [k: string]: string | undefined;
+        [k: string]: HostAttachment | undefined;
       };
     }
   | {
@@ -5496,6 +5497,7 @@ export type Data =
   | {
       kind: 'deleted';
     };
+export type HostAttachment = string | InlineTextAttachment;
 export type Identity2 =
   | {
       kind: 'native';
@@ -7203,6 +7205,7 @@ export interface PromptTemplate {
   title: string;
   content: string;
   updatedAt: number;
+  pinAction?: PromptTemplatePinAction | null;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;
@@ -9673,6 +9676,9 @@ export interface Mutation {
   key: string;
   expectedRevision?: number | null;
   data: Data;
+}
+export interface InlineTextAttachment {
+  text: string;
 }
 export interface HostObservation {
   source: Identity2;

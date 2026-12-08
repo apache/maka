@@ -1030,6 +1030,50 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     );
                 }
             }
+            if versions.contains(&84) {
+                let has_watch_store: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master
+                         WHERE type = 'table' AND name = 'plugin_data'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if has_watch_store > 0 {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT key, value_json FROM plugin_data
+                             WHERE package_id = 'maka.bot' AND scope_id = 'profile'
+                               AND key GLOB 'ma_*_watch/*' AND value_json IS NOT NULL",
+                        )
+                        .unwrap();
+                    let mut rows = stmt.query([]).unwrap();
+                    while let Some(row) = rows.next().unwrap() {
+                        let key: String = row.get(0).unwrap();
+                        let raw: String = row.get(1).unwrap();
+                        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                        let object = parsed.as_object().unwrap_or_else(|| {
+                            panic!("migration 84 left invalid Bot watch {key} on {rel}: {raw}")
+                        });
+                        assert!(
+                            ["model", "thinkingLevel", "workspace", "binding"]
+                                .iter()
+                                .all(|field| object.get(*field).is_none()),
+                            "migration 84 left a cached route in Bot watch {key} on {rel}: {raw}"
+                        );
+                        match object.get("notified") {
+                            None | Some(Value::Null) => {}
+                            Some(Value::String(run)) => assert!(
+                                Uuid::parse_str(run).is_ok_and(|uuid| !uuid.is_nil()),
+                                "migration 84 left a non-Run identifier in Bot watch {key} on {rel}: {raw}"
+                            ),
+                            Some(other) => panic!(
+                                "migration 84 left a non-string Run in Bot watch {key} on {rel}: {other}"
+                            ),
+                        }
+                    }
+                }
+            }
             if has_runs > 0 && versions.contains(&57) {
                 let body_text = if has_encoding {
                     "maka_content_text(b.payload, b.encoding)"
@@ -3200,13 +3244,31 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 "expectedRevision": prefs_decisions["revision"],
                 "mutation": {
                     "kind": "prompt_templates",
-                    "templates": [{
-                        "id": "compat-tpl-1",
-                        "name": "/Review_PR",
-                        "title": "Code review",
-                        "content": "Review the diff carefully.",
-                        "updatedAt": 1_700_000_000_000u64
-                    }]
+                    "templates": [
+                        {
+                            "id": "compat-tpl-1",
+                            "name": "/Review_PR",
+                            "title": "Code review",
+                            "content": "Review the diff carefully.",
+                            "updatedAt": 1_700_000_000_000u64
+                        },
+                        {
+                            "id": "compat-tpl-2",
+                            "name": "daily-brief",
+                            "title": "Daily brief",
+                            "content": "Summarize today's progress.",
+                            "updatedAt": 1_700_000_000_001u64,
+                            "pinAction": "send"
+                        },
+                        {
+                            "id": "compat-tpl-3",
+                            "name": "translate_zh",
+                            "title": "Translate",
+                            "content": "Translate into Simplified Chinese.",
+                            "updatedAt": 1_700_000_000_002u64,
+                            "pinAction": "insert"
+                        }
+                    ]
                 }
             }),
             Attachments::new(),
@@ -3226,13 +3288,31 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         .await;
         assert_eq!(
             prefs_prompt_templates["promptTemplates"],
-            json!([{
-                "id": "compat-tpl-1",
-                "name": "review_pr",
-                "title": "Code review",
-                "content": "Review the diff carefully.",
-                "updatedAt": 1_700_000_000_000u64
-            }]),
+            json!([
+                {
+                    "id": "compat-tpl-2",
+                    "name": "daily-brief",
+                    "title": "Daily brief",
+                    "content": "Summarize today's progress.",
+                    "updatedAt": 1_700_000_000_001u64,
+                    "pinAction": "send"
+                },
+                {
+                    "id": "compat-tpl-1",
+                    "name": "review_pr",
+                    "title": "Code review",
+                    "content": "Review the diff carefully.",
+                    "updatedAt": 1_700_000_000_000u64
+                },
+                {
+                    "id": "compat-tpl-3",
+                    "name": "translate_zh",
+                    "title": "Translate",
+                    "content": "Translate into Simplified Chinese.",
+                    "updatedAt": 1_700_000_000_002u64,
+                    "pinAction": "insert"
+                }
+            ]),
             "{prefs_prompt_templates}"
         );
 
@@ -3263,6 +3343,17 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         )
         .await;
         assert_eq!(decisions_status, json!({ "available": false }), "{decisions_status}");
+
+        let channels_snapshot = call(
+            &client,
+            "settings",
+            "channelQuery",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        assert!(channels_snapshot["channels"].is_array(), "{channels_snapshot}");
+        assert!(channels_snapshot["installations"].is_array(), "{channels_snapshot}");
 
         let enabled = call(
             &client,
@@ -4409,6 +4500,147 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             upgraded_migrations["configuration-rust.sqlite"].contains(&7),
             "cold startup must apply the unified Settings migration",
         );
+        assert!(
+            upgraded_migrations["configuration-rust.sqlite"].contains(&10),
+            "cold startup must apply the channels migration (0010)",
+        );
+        {
+            use maka_config::channels::{
+                Admission, BumpGeneration, CredentialAction, CredentialReadResult,
+                FeedbackStage, FenceResult, InboxFinalStatus, Incoming, OutboxAckOutcome,
+                OutboxAckResult, OutboxPullResult, Pair, PairingDecision, Remove, Save, Updated,
+            };
+            use maka_plugin_core::composition::InstanceId;
+            let compat_settings = open_compat_settings(&dirs.root).await;
+            let dep = Uuid::from_u128(0x83d98f4ceb2f4df8a92f97a687e481c4);
+            let ch_id = Uuid::from_u128(0x33c1848b7641404fa448405695207ad4);
+            let provider = "compat.channel.loopback".to_string();
+            assert_eq!(
+                compat_settings
+                    .save_channel(
+                        dep,
+                        Save {
+                            id: ch_id,
+                            expected_revision: 0,
+                            installation_id: InstanceId(vec![dep]),
+                            provider_package: provider.clone(),
+                            channel_kind: "compat_loopback".into(),
+                            enabled: true,
+                            config: json!({"mode": "compat"}),
+                            credential: CredentialAction::Replace,
+                            reset_generation: false,
+                            reset_pairings: false,
+                        },
+                        Some("compat-vault-secret".into()),
+                    )
+                    .await
+                    .unwrap(),
+                Updated::Applied { revision: 1, generation: 1 }
+            );
+            assert_eq!(
+                compat_settings
+                    .pair_channel(
+                        dep,
+                        Pair {
+                            id: ch_id,
+                            expected_revision: 1,
+                            conversation_id: "compat-conv".into(),
+                            sender_id: "compat-sender".into(),
+                            decision: PairingDecision::Approved,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                Updated::Applied { revision: 2, generation: 1 }
+            );
+            let seq = match compat_settings
+                .channel_admit(
+                    dep,
+                    provider.clone(),
+                    ch_id,
+                    1,
+                    Incoming {
+                        conversation_id: "compat-conv".into(),
+                        sender_id: "compat-sender".into(),
+                        external_message_id: "compat-msg-1".into(),
+                        text: "hello".into(),
+                        reply_target: json!({"chat": "compat-conv"}),
+                    },
+                )
+                .await
+                .unwrap()
+            {
+                Admission::Accepted { sequence, feedback_stage: FeedbackStage::Accepted } => sequence,
+                other => panic!("expected accepted admission, got {other:?}"),
+            };
+            assert!(
+                compat_settings
+                    .channel_outbox_enqueue(dep, ch_id, 1, seq, 1, "reply".into())
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                compat_settings
+                    .channel_inbox_advance(dep, ch_id, 1, seq, 1, Some(InboxFinalStatus::Completed))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                compat_settings
+                    .bump_channel_generation(dep, BumpGeneration { id: ch_id, expected_revision: 2 })
+                    .await
+                    .unwrap(),
+                Updated::Applied { revision: 3, generation: 2 }
+            );
+            assert_eq!(
+                compat_settings.channel_credential_read(dep, provider.clone(), ch_id, 1).await.unwrap(),
+                CredentialReadResult::StaleGeneration
+            );
+            let outbox_id = match compat_settings
+                .channel_outbox_pull(dep, provider.clone(), ch_id, 2, 10)
+                .await
+                .unwrap()
+            {
+                OutboxPullResult::Ready { items, feedback } => {
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(feedback.len(), 1);
+                    assert_eq!(feedback[0].stage, FeedbackStage::Completed);
+                    items[0].id
+                }
+                other => panic!("expected outbox item after generation bump, got {other:?}"),
+            };
+            assert_eq!(
+                compat_settings
+                    .channel_feedback_ack(dep, provider.clone(), ch_id, 2, seq)
+                    .await
+                    .unwrap(),
+                FenceResult::Applied
+            );
+            assert!(matches!(
+                compat_settings
+                    .channel_outbox_ack(
+                        dep,
+                        provider,
+                        ch_id,
+                        2,
+                        outbox_id,
+                        OutboxAckOutcome::Delivered,
+                        None,
+                        None
+                    )
+                    .await
+                    .unwrap(),
+                OutboxAckResult::Updated { status, .. } if status == "delivered"
+            ));
+            assert_eq!(
+                compat_settings
+                    .remove_channel(dep, Remove { id: ch_id, expected_revision: 3 })
+                    .await
+                    .unwrap(),
+                Updated::Applied { revision: 4, generation: 3 }
+            );
+            compat_settings.close().await.unwrap();
+        }
         for (db, prev_versions) in &manifest.migrations {
             let now_versions = upgraded_migrations
                 .get(db)

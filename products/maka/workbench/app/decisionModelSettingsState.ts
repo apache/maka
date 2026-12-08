@@ -53,14 +53,14 @@ export const DECISION_PROTOCOL_PRESETS: readonly DecisionProtocolPreset[] = [
     protocol: 'openai_decisions',
     label: 'OpenAI Decisions',
     defaultUrl: 'https://api.openai.com/v1/decisions',
-    defaultModel: 'gpt-5-mini',
+    defaultModel: 'gpt-6-luna',
     apiKeyUrl: 'https://platform.openai.com/api-keys',
   },
   {
     protocol: 'gemini_decisions',
     label: 'Gemini Decisions',
     defaultUrl: 'https://generativelanguage.googleapis.com/v1beta/decisions',
-    defaultModel: 'gemini-2.5-flash',
+    defaultModel: 'gemini-decision-1',
     apiKeyUrl: 'https://aistudio.google.com/apikey',
   },
 ];

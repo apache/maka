@@ -195,7 +195,7 @@ impl RootOwner {
     pub fn capability_source_changed(&self) {
         self.capability_changes.send_modify(|_| {});
     }
-    pub(crate) fn control_changes(&self) -> tokio::sync::watch::Receiver<()> {
+    pub fn control_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.control_changes.subscribe()
     }
     /// Invalidate readers of Root authority and bindings. Physical capacity

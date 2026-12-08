@@ -24,18 +24,24 @@ import {
 
 export const PROMPT_TEMPLATE_PREVIEW_MAX_LENGTH = 140;
 
+export type PromptTemplatePinAction = 'send' | 'insert';
+
+export const DEFAULT_PROMPT_TEMPLATE_PIN_ACTION: PromptTemplatePinAction = 'send';
+
 export interface PromptTemplate {
   readonly id: string;
   readonly name: string;
   readonly title: string;
   readonly content: string;
   readonly updatedAt: number;
+  readonly pinAction?: PromptTemplatePinAction | null;
 }
 
 export interface PromptTemplateInput {
   readonly name: string;
   readonly title?: string;
   readonly content: string;
+  readonly pinAction?: PromptTemplatePinAction | null;
 }
 
 export type PromptTemplateNameIssue = 'empty' | 'invalid' | 'duplicate' | 'reserved';
@@ -353,12 +359,14 @@ export function upsertPromptTemplate(
   }
   const now = options.now ?? Date.now();
   const id = editingId ?? options.createId?.() ?? defaultTemplateId(now, existing);
+  const pinAction = input.pinAction ?? undefined;
   const saved: PromptTemplate = {
     id,
     name: validation.name,
     title: (input.title ?? '').trim(),
     content: input.content,
     updatedAt: now,
+    ...(pinAction ? { pinAction } : {}),
   };
   const rest = existing.filter((item) => item.id !== id);
   return {
@@ -372,6 +380,156 @@ export function deletePromptTemplate(
   id: string,
 ): PromptTemplate[] {
   return existing.filter((item) => item.id !== id);
+}
+
+export function resolvePromptTemplatePinAction(
+  template: Pick<PromptTemplate, 'pinAction'>,
+  modifiers?: { readonly alt?: boolean; readonly shift?: boolean },
+): PromptTemplatePinAction {
+  const base: PromptTemplatePinAction =
+    template.pinAction === 'insert' ? 'insert' : DEFAULT_PROMPT_TEMPLATE_PIN_ACTION;
+  if (modifiers?.alt || modifiers?.shift) {
+    return base === 'send' ? 'insert' : 'send';
+  }
+  return base;
+}
+
+export function pinnedPromptTemplates(templates: readonly PromptTemplate[]): PromptTemplate[] {
+  return sortByName(templates.filter((template) => template.pinAction != null));
+}
+
+export function promptTemplatePillLabel(template: Pick<PromptTemplate, 'name' | 'title'>): string {
+  const title = template.title.trim();
+  return title || `/${template.name}`;
+}
+
+export function insertPromptTemplateDraft(draft: string, content: string): string {
+  if (!content) return draft;
+  if (!draft) return content;
+  if (/\s$/.test(draft) || /^\s/.test(content)) return `${draft}${content}`;
+  return `${draft}\n${content}`;
+}
+
+export function insertPromptTemplateEdit(
+  text: string,
+  selection: Selection,
+  content: string,
+): { start: number; end: number; text: string } {
+  if (!validSelection(text, selection)) {
+    throw new RangeError('Invalid UTF-16 completion range.');
+  }
+  if (!content) {
+    return {
+      start: selection.start,
+      end: selection.end,
+      text: '',
+    };
+  }
+  const collapsed = selection.start === selection.end;
+  const needsLeading =
+    collapsed &&
+    selection.start > 0 &&
+    !/\s/.test(text[selection.start - 1] ?? '') &&
+    !/^\s/.test(content);
+  const needsTrailing =
+    collapsed &&
+    selection.end < text.length &&
+    !/\s/.test(text[selection.end] ?? '') &&
+    !/\s$/.test(content);
+  return {
+    start: selection.start,
+    end: selection.end,
+    text: `${needsLeading ? '\n' : ''}${content}${needsTrailing ? '\n' : ''}`,
+  };
+}
+
+export type PinnedPromptPillTooltipHint =
+  | 'send_or_insert'
+  | 'insert_or_send'
+  | 'insert_only'
+  | 'alt_insert'
+  | null;
+
+export interface PinnedPromptPillState {
+  readonly defaultAction: PromptTemplatePinAction;
+  readonly disabled: boolean;
+  readonly sendBlocked: boolean;
+  readonly blockMessage: string | null;
+  readonly actionHint: PinnedPromptPillTooltipHint;
+}
+
+export function pinnedPromptPillState(input: {
+  readonly template: Pick<PromptTemplate, 'pinAction'>;
+  readonly canSend: boolean;
+  readonly canInsert: boolean;
+  readonly sendBlockMessage: string | null;
+}): PinnedPromptPillState {
+  const defaultAction = resolvePromptTemplatePinAction(input.template);
+  const disabled = !input.canInsert;
+  if (disabled) {
+    return {
+      defaultAction,
+      disabled: true,
+      sendBlocked: false,
+      blockMessage: input.sendBlockMessage,
+      actionHint: null,
+    };
+  }
+  if (!input.canSend) {
+    return {
+      defaultAction,
+      disabled: false,
+      sendBlocked: defaultAction === 'send',
+      blockMessage: input.sendBlockMessage,
+      actionHint: defaultAction === 'send' ? 'alt_insert' : 'insert_only',
+    };
+  }
+  return {
+    defaultAction,
+    disabled: false,
+    sendBlocked: false,
+    blockMessage: null,
+    actionHint: defaultAction === 'send' ? 'send_or_insert' : 'insert_or_send',
+  };
+}
+
+export type PinnedPromptSendOutcome = 'sent' | 'blocked' | 'reported';
+
+export type PinnedPromptDispatchResult =
+  | { readonly kind: 'sent' }
+  | { readonly kind: 'inserted' }
+  | { readonly kind: 'blocked'; readonly action: PromptTemplatePinAction };
+
+export function dispatchPinnedPromptTemplate(input: {
+  readonly template: Pick<PromptTemplate, 'content' | 'pinAction'>;
+  readonly modifiers?: { readonly alt?: boolean; readonly shift?: boolean };
+  readonly canSend: boolean;
+  readonly canInsert: boolean;
+  readonly onSend: (text: string) => PinnedPromptSendOutcome | boolean | void;
+  readonly onInsert: (text: string) => void;
+  readonly onSendBlocked?: () => void;
+}): PinnedPromptDispatchResult {
+  const action = resolvePromptTemplatePinAction(input.template, input.modifiers);
+  if (action === 'send') {
+    if (!input.canSend) {
+      input.onSendBlocked?.();
+      return { kind: 'blocked', action };
+    }
+    const outcome = input.onSend(input.template.content);
+    if (outcome === 'reported') {
+      return { kind: 'blocked', action };
+    }
+    if (outcome === false || outcome === 'blocked') {
+      input.onSendBlocked?.();
+      return { kind: 'blocked', action };
+    }
+    return { kind: 'sent' };
+  }
+  if (!input.canInsert) {
+    return { kind: 'blocked', action };
+  }
+  input.onInsert(input.template.content);
+  return { kind: 'inserted' };
 }
 
 export function promptTemplateEdit(

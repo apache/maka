@@ -33,6 +33,7 @@ import {
   textTooltip,
 } from '../../../../products/maka/workbench/app/ui';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
+import { insertPromptTemplateEdit } from '../../../../products/maka/workbench/app/promptTemplatesCore';
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import { sendBlockNotice } from './sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
@@ -90,7 +91,7 @@ import {
 import { FileDropHint } from '../../../../products/maka/workbench/app/FileDropHint';
 import { DraftQuotes } from './DraftQuotes';
 import { ComposerCompletion, createComposerCompletion } from './ComposerCompletion';
-import { referenceEdit, validSelection } from './composerCompletionSyntax';
+import { referenceEdit, validSelection, type Selection } from './composerCompletionSyntax';
 import {
   dictationPreferences,
   supportsDictation,
@@ -753,7 +754,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         </View>
       </If>
       {props.request}
-      <If when={!hero()}>{props.aboveTray}</If>
+      <If when={props.session() !== null}>{props.aboveTray}</If>
       <View style={{ flexShrink: 0, ...composerTrayStyle(24) }}>
         <If when={props.session() === null && shelfStatuses().length > 0}>
           <ComposerShelf inset={24}>
@@ -993,45 +994,56 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                         ref={(node) => {
                           editor.set(node);
                           const target = owner ?? local;
+                          const applyEditorInsert = async (
+                            computeEdit: (
+                              text: string,
+                              currentSelection: Selection,
+                            ) => { start: number; end: number; text: string },
+                          ): Promise<ComposerReferenceInsertResult> => {
+                            if (
+                              !target ||
+                              (props.session() ?? pending()) !== target ||
+                              (owner && !owner.editable()) ||
+                              (local && local.sending())
+                            ) {
+                              return 'rejected';
+                            }
+                            if (node.composing() || completion.composing()) return 'composing';
+                            const text = target.draft();
+                            const currentSelection = selection();
+                            if (!validSelection(text, currentSelection)) return 'rejected';
+                            const edit = computeEdit(text, currentSelection);
+                            completion.close();
+                            let applied: boolean;
+                            try {
+                              applied = await node.replaceRange({
+                                ...edit,
+                                expectedText: text,
+                                expectedSelection: currentSelection,
+                              });
+                            } catch {
+                              return 'rejected';
+                            }
+                            if ((props.session() ?? pending()) !== target) return 'rejected';
+                            if (!applied) {
+                              return node.composing() || completion.composing()
+                                ? 'composing'
+                                : 'rejected';
+                            }
+                            node.focus();
+                            return 'applied';
+                          };
                           props.attach({
                             focus: () => node.focus(),
                             bindKey: (key, action, options) => node.bindKey(key, action, options),
-                            insertReference: async (
-                              token: string,
-                            ): Promise<ComposerReferenceInsertResult> => {
-                              if (
-                                !target ||
-                                (props.session() ?? pending()) !== target ||
-                                (owner && !owner.editable()) ||
-                                (local && local.sending())
-                              ) {
-                                return 'rejected';
-                              }
-                              if (node.composing() || completion.composing()) return 'composing';
-                              const text = target.draft();
-                              const currentSelection = selection();
-                              if (!validSelection(text, currentSelection)) return 'rejected';
-                              const edit = referenceEdit(text, currentSelection, null, token);
-                              completion.close();
-                              let applied: boolean;
-                              try {
-                                applied = await node.replaceRange({
-                                  ...edit,
-                                  expectedText: text,
-                                  expectedSelection: currentSelection,
-                                });
-                              } catch {
-                                return 'rejected';
-                              }
-                              if ((props.session() ?? pending()) !== target) return 'rejected';
-                              if (!applied) {
-                                return node.composing() || completion.composing()
-                                  ? 'composing'
-                                  : 'rejected';
-                              }
-                              node.focus();
-                              return 'applied';
-                            },
+                            insertReference: (token: string) =>
+                              applyEditorInsert((text, currentSelection) =>
+                                referenceEdit(text, currentSelection, null, token),
+                              ),
+                            insertText: (content: string) =>
+                              applyEditorInsert((text, currentSelection) =>
+                                insertPromptTemplateEdit(text, currentSelection, content),
+                              ),
                           });
                           node.bindKey('mod+u', toggleAttachments);
                           completion.attach(owner?.sessionId ?? null, node);

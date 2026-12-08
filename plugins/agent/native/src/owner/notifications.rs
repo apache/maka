@@ -19,7 +19,7 @@
 
 //! Background follow-ups use the original Agent admission gate and durable queue.
 use super::*;
-use maka_agent_facts::durable::{ExecutionIdentity, FactId, UnixMillis};
+use maka_agent_facts::durable::{ExecutionIdentity, FactId, RunId, UnixMillis};
 use maka_agent_facts::message::MessageOrigin;
 use maka_agent_state::{
     ContentBlob,
@@ -63,6 +63,29 @@ impl NotificationBackend {
             Self::Executor { selection } => BackendPreference::Executor {
                 selection: selection.clone(),
             },
+        }
+    }
+    pub(super) fn from_preference(preference: &BackendPreference) -> Result<Self, String> {
+        match preference {
+            BackendPreference::Model {
+                connection_id,
+                model_id,
+                service_tier,
+                thinking_level,
+            } => Ok(Self::Model {
+                model: ModelSelection {
+                    connection_id: connection_id.clone(),
+                    model_id: model_id.clone(),
+                    service_tier: service_tier.clone(),
+                },
+                thinking_level: *thinking_level,
+            }),
+            BackendPreference::Executor { selection } if selection.executor == "external" => {
+                Ok(Self::Executor {
+                    selection: selection.clone(),
+                })
+            }
+            BackendPreference::Executor { .. } => Err("notification_backend_unavailable".into()),
         }
     }
 }
@@ -121,30 +144,48 @@ impl Owner {
         {
             return Err("notification_source_changed".into());
         }
-        use maka_agent_facts::durable::BackendSpec;
         let workspace = session.configuration.workspace;
         let binding = view.spec.permission_basis.binding;
-        match &view.spec.backend {
+        let (backend, model) = self
+            .notification_target(source.run_id, &view.spec.backend)
+            .await?;
+        Ok(ReturnRoute {
+            backend,
+            model,
+            workspace,
+            binding,
+        })
+    }
+
+    pub(super) async fn notification_target(
+        &self,
+        run: RunId,
+        backend: &maka_agent_facts::durable::BackendSpec,
+    ) -> Result<(NotificationBackend, Option<crate::model::AcceptedModel>), String> {
+        use maka_agent_facts::durable::BackendSpec;
+        match backend {
             BackendSpec::Model { descriptor, .. } => {
                 let bytes = self
                     .durable
-                    .content(source.run_id, descriptor.clone())
+                    .content(run, descriptor.clone())
                     .await
                     .map_err(|error| error.to_string())?;
-                let model = crate::model::AcceptedModel::from_backend(&view.spec.backend, &bytes)
+                let model = crate::model::AcceptedModel::from_backend(backend, &bytes)
                     .map_err(public_error)?;
-                Ok(ReturnRoute::new(model, workspace, binding))
-            }
-            BackendSpec::Executor { selection, .. } if selection.executor == "external" => {
-                Ok(ReturnRoute {
-                    backend: NotificationBackend::Executor {
-                        selection: selection.clone(),
+                Ok((
+                    NotificationBackend::Model {
+                        model: model.selection(),
+                        thinking_level: model.thinking_level,
                     },
-                    model: None,
-                    workspace,
-                    binding,
-                })
+                    Some(model),
+                ))
             }
+            BackendSpec::Executor { selection, .. } if selection.executor == "external" => Ok((
+                NotificationBackend::Executor {
+                    selection: selection.clone(),
+                },
+                None,
+            )),
             _ => Err("notification_backend_unavailable".into()),
         }
     }

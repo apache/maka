@@ -43,7 +43,7 @@ pub use native_context::{
 pub use resource_ingress::{
     CallResources, RESOURCE_CHUNK_LIMIT, ResourceCapture, ResourceCapturer, ResourceDescriptor,
 };
-mod requests;
+pub mod requests;
 mod subscriptions;
 pub use maka_plugin_core::contract::ServiceTarget;
 pub use subscriptions::Subscription;
