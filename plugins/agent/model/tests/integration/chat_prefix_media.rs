@@ -22,7 +22,10 @@ use maka_agent_facts::{
     model::{
         ToolInput,
         prompt::{AssistantPart, ContentPart, FileData, Message, ToolOutput},
-        prompt_source::{WireSource, source::generated::GeneratedMessages},
+        prompt_source::{
+            WireSource,
+            source::{RecipeSource, generated::GeneratedMessages},
+        },
     },
 };
 use maka_model::{
@@ -32,15 +35,29 @@ use maka_model::{
 use serde_json::json;
 use std::sync::Arc;
 
-const TINY_PNG_B64_A: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-const TINY_PNG_B64_B: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+/// Generates a deterministic multi-slice base64 payload (> 90 KiB) so items span
+/// multiple 64 KiB wire slices in both committed log storage and EphemeralTail.
+fn large_image_b64(tag: u8) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(96 * 1024);
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ u64::from(tag).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    for _ in 0..(24 * 1024) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push(TABLE[(state & 63) as usize] as char);
+        out.push(TABLE[((state >> 6) & 63) as usize] as char);
+        out.push(TABLE[((state >> 12) & 63) as usize] as char);
+        out.push(TABLE[((state >> 18) & 63) as usize] as char);
+    }
+    out
+}
 
 fn resources() -> ModelPreparationResources {
     ModelPreparationResources::new(PreparationPolicy {
-        staging_bytes: 8 * 1024 * 1024,
-        resident_bytes: 8 * 1024 * 1024,
-        progress_bytes: 256 * 1024,
+        staging_bytes: 16 * 1024 * 1024,
+        resident_bytes: 16 * 1024 * 1024,
+        progress_bytes: 512 * 1024,
         work_bytes: 256 * 1024,
     })
     .unwrap()
@@ -63,33 +80,40 @@ fn chat_encoding() -> WireEncoding {
     WireEncoding::new(Language::EN, &provider, &json!({}), &[]).unwrap()
 }
 
-async fn collect_wire_items(source: &dyn WireSource) -> Vec<(usize, Vec<u8>)> {
+async fn collect_wire_items(source: &dyn WireSource) -> (Vec<(usize, Vec<u8>)>, usize) {
     let mut cursor = source.open(0);
     let mut items = Vec::new();
-    let mut current: Option<(usize, Vec<u8>)> = None;
+    let mut current: Option<(usize, Vec<u8>, usize)> = None;
+    let mut max_chunks = 0usize;
     while let Some(chunk) = cursor.next().await.unwrap() {
         if chunk.item_start {
-            current = Some((chunk.message_index, Vec::new()));
+            current = Some((chunk.message_index, Vec::new(), 0));
         }
-        if let Some((_, bytes)) = current.as_mut() {
+        if let Some((_, bytes, chunks)) = current.as_mut() {
             bytes.extend_from_slice(&chunk.bytes);
+            *chunks += 1;
         }
         if chunk.item_end {
-            items.push(current.take().unwrap());
+            let (msg_idx, bytes, chunks) = current.take().unwrap();
+            max_chunks = max_chunks.max(chunks);
+            items.push((msg_idx, bytes));
         }
     }
-    items
+    (items, max_chunks)
 }
 
-fn assistant_call(id: &str) -> Message {
+fn assistant_calls(ids: &[&str]) -> Message {
     Message::Assistant {
-        content: vec![AssistantPart::ToolCall {
-            tool_call_id: id.into(),
-            tool_name: "read".into(),
-            input: ToolInput::Json(json!({"path": format!("{id}.png")})),
-            provider_executed: None,
-            provider_options: None,
-        }],
+        content: ids
+            .iter()
+            .map(|id| AssistantPart::ToolCall {
+                tool_call_id: (*id).into(),
+                tool_name: "read".into(),
+                input: ToolInput::Json(json!({"path": format!("{id}.png")})),
+                provider_executed: None,
+                provider_options: None,
+            })
+            .collect(),
         provider_options: None,
     }
 }
@@ -109,10 +133,44 @@ fn tool_image(id: &str, png_b64: &str) -> Message {
     )
 }
 
+async fn assert_wire_matches_reference(
+    encoding: &WireEncoding,
+    res: &ModelPreparationResources,
+    recipes: Arc<GeneratedMessages>,
+    wire: &maka_model::FrozenWire,
+    label: &str,
+) {
+    let reference = encoding
+        .prepare_source(recipes.clone(), res.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        wire.identity, reference.identity,
+        "identity mismatch at {label}"
+    );
+    let (actual_items, max_chunks) = collect_wire_items(wire.source.as_ref()).await;
+    let (ref_items, _) = collect_wire_items(reference.source.as_ref()).await;
+    assert_eq!(actual_items, ref_items, "wire items mismatch at {label}");
+    assert!(
+        max_chunks > 1,
+        "expected multi-slice image item at {label}, got max_chunks={max_chunks}"
+    );
+    for count in 0..=recipes.len() {
+        assert_eq!(
+            wire.source.prefix_identity(count).await.unwrap(),
+            reference.source.prefix_identity(count).await.unwrap(),
+            "prefix_identity mismatch at count={count} {label}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn chat_wire_prefix_reuses_committed_prefix_across_consecutive_tool_images() {
     let encoding = chat_encoding();
     let res = resources();
+    let img_a = large_image_b64(1);
+    let img_b = large_image_b64(2);
+    let img_c = large_image_b64(3);
 
     let mut messages = vec![
         Message::System {
@@ -131,17 +189,13 @@ async fn chat_wire_prefix_reuses_committed_prefix_across_consecutive_tool_images
     let reference = encoding.prepare_source(recipes, res.clone()).await.unwrap();
     assert_eq!(wire.identity, reference.identity);
     assert_eq!(
-        collect_wire_items(wire.source.as_ref()).await,
-        collect_wire_items(reference.source.as_ref()).await
+        collect_wire_items(wire.source.as_ref()).await.0,
+        collect_wire_items(reference.source.as_ref()).await.0
     );
 
-    // Three consecutive tool steps where every step ends with a Tool image.
-    for (step, img) in [
-        ("c1", TINY_PNG_B64_A),
-        ("c2", TINY_PNG_B64_B),
-        ("c3", TINY_PNG_B64_A),
-    ] {
-        messages.push(assistant_call(step));
+    // Three consecutive tool steps where every step ends with a multi-slice Tool image.
+    for (step, img) in [("c1", &img_a), ("c2", &img_b), ("c3", &img_c)] {
+        messages.push(assistant_calls(&[step]));
         messages.push(tool_image(step, img));
 
         let recipes = Arc::new(GeneratedMessages::new(&messages));
@@ -151,27 +205,14 @@ async fn chat_wire_prefix_reuses_committed_prefix_across_consecutive_tool_images
                 .unwrap()
                 .expect("consecutive tool-image step must retain and extend wire prefix");
 
-        // Final Tool image stays in the step-local ephemeral tail while all prior messages commit.
+        // Final Tool image stays in EphemeralTail while all prior messages permanently commit.
         assert_eq!(next_prefix.messages(), messages.len() - 1);
-
-        let reference = encoding.prepare_source(recipes, res.clone()).await.unwrap();
-        assert_eq!(wire.identity, reference.identity);
-        assert_eq!(
-            collect_wire_items(wire.source.as_ref()).await,
-            collect_wire_items(reference.source.as_ref()).await
-        );
-        for count in 0..=messages.len() {
-            assert_eq!(
-                wire.source.prefix_identity(count).await.unwrap(),
-                reference.source.prefix_identity(count).await.unwrap(),
-                "prefix_identity mismatch at count={count} step={step}"
-            );
-        }
+        assert_wire_matches_reference(&encoding, &res, recipes, &wire, step).await;
         prefix = next_prefix;
     }
 
     // A subsequent text-only tool step closes the last image permanently into the prefix.
-    messages.push(assistant_call("c4"));
+    messages.push(assistant_calls(&["c4"]));
     messages.push(Message::tool("c4", "read", ToolOutput::Text("ok".into())));
     let recipes = Arc::new(GeneratedMessages::new(&messages));
     let (next_prefix, wire) =
@@ -180,41 +221,93 @@ async fn chat_wire_prefix_reuses_committed_prefix_across_consecutive_tool_images
             .unwrap()
             .expect("trailing text tool step should commit all messages");
     assert_eq!(next_prefix.messages(), messages.len());
-    let reference = encoding.prepare_source(recipes, res.clone()).await.unwrap();
-    assert_eq!(wire.identity, reference.identity);
-    assert_eq!(
-        collect_wire_items(wire.source.as_ref()).await,
-        collect_wire_items(reference.source.as_ref()).await
-    );
+    assert_wire_matches_reference(&encoding, &res, recipes, &wire, "c4-text").await;
 }
 
 #[tokio::test]
-async fn chat_wire_prefix_bails_safely_on_adjacent_tool_messages_with_media() {
+async fn chat_wire_prefix_reuses_committed_prefix_across_parallel_tool_images_and_mixed_results() {
     let encoding = chat_encoding();
     let res = resources();
-    let messages = vec![
+    let img_a = large_image_b64(11);
+    let img_b = large_image_b64(12);
+    let img_c = large_image_b64(13);
+
+    let mut messages = vec![
         Message::System {
             content: "sys".into(),
             provider_options: None,
         },
-        Message::user("go"),
-        assistant_call("c1"),
-        tool_image("c1", TINY_PNG_B64_A),
-        Message::tool("c2", "read", ToolOutput::Text("second tool".into())),
-        Message::Assistant {
-            content: vec![AssistantPart::Text {
-                text: "done".into(),
-                provider_options: None,
-            }],
-            provider_options: None,
-        },
+        Message::user("parallel read"),
     ];
     let recipes = Arc::new(GeneratedMessages::new(&messages));
-    let result = ChatWirePrefix::prepare(&encoding, recipes, res, None)
+    let (mut prefix, _) = ChatWirePrefix::prepare(&encoding, recipes, res.clone(), None)
         .await
-        .unwrap();
-    assert!(
-        result.is_none(),
-        "adjacent Tool messages with deferred media must bail out to full wire compilation"
-    );
+        .unwrap()
+        .expect("initial prefix");
+    assert_eq!(prefix.messages(), 2);
+
+    // Step 1: two parallel Tool calls that BOTH return multi-slice images.
+    messages.push(assistant_calls(&["p1", "p2"]));
+    messages.push(tool_image("p1", &img_a));
+    messages.push(tool_image("p2", &img_b));
+    let recipes = Arc::new(GeneratedMessages::new(&messages));
+    let (next_prefix, wire) =
+        ChatWirePrefix::prepare(&encoding, recipes.clone(), res.clone(), Some(prefix))
+            .await
+            .unwrap()
+            .expect("parallel tool images must retain prefix via EphemeralTail");
+    // Both trailing Tool messages stay in EphemeralTail; Assistant at index 2 is committed.
+    assert_eq!(next_prefix.messages(), 3);
+    assert_wire_matches_reference(&encoding, &res, recipes, &wire, "parallel-2-images").await;
+    prefix = next_prefix;
+
+    // Step 2: image Tool followed by text Tool — prior parallel pair must permanently commit!
+    messages.push(assistant_calls(&["p3", "p4"]));
+    messages.push(tool_image("p3", &img_c));
+    messages.push(Message::tool(
+        "p4",
+        "read",
+        ToolOutput::Text("text-after-image".into()),
+    ));
+    let recipes = Arc::new(GeneratedMessages::new(&messages));
+    let (next_prefix, wire) =
+        ChatWirePrefix::prepare(&encoding, recipes.clone(), res.clone(), Some(prefix))
+            .await
+            .unwrap()
+            .expect("image-then-text parallel pair must retain prefix");
+    // Indices 0..6 (including p1, p2, and Assistant([p3,p4])) are permanently committed;
+    // indices 6..8 (p3 image + p4 text) stay in EphemeralTail until a non-Tool message follows.
+    assert_eq!(next_prefix.messages(), 6);
+    assert_wire_matches_reference(&encoding, &res, recipes, &wire, "image-then-text").await;
+    prefix = next_prefix;
+
+    // Step 3: text Tool followed by image Tool — text Tool commits permanently; only trailing image is ephemeral.
+    messages.push(assistant_calls(&["p5", "p6"]));
+    messages.push(Message::tool(
+        "p5",
+        "read",
+        ToolOutput::Text("text-before-image".into()),
+    ));
+    messages.push(tool_image("p6", &img_a));
+    let recipes = Arc::new(GeneratedMessages::new(&messages));
+    let (next_prefix, wire) =
+        ChatWirePrefix::prepare(&encoding, recipes.clone(), res.clone(), Some(prefix))
+            .await
+            .unwrap()
+            .expect("text-then-image parallel pair must retain prefix");
+    assert_eq!(next_prefix.messages(), 10);
+    assert_wire_matches_reference(&encoding, &res, recipes, &wire, "text-then-image").await;
+    prefix = next_prefix;
+
+    // Step 4: trailing non-media turn commits everything permanently.
+    messages.push(assistant_calls(&["p7"]));
+    messages.push(Message::tool("p7", "read", ToolOutput::Text("done".into())));
+    let recipes = Arc::new(GeneratedMessages::new(&messages));
+    let (next_prefix, wire) =
+        ChatWirePrefix::prepare(&encoding, recipes.clone(), res.clone(), Some(prefix))
+            .await
+            .unwrap()
+            .expect("final text turn commits all messages");
+    assert_eq!(next_prefix.messages(), messages.len());
+    assert_wire_matches_reference(&encoding, &res, recipes, &wire, "final-commit").await;
 }

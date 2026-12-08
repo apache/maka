@@ -488,7 +488,7 @@ async fn project_base_plan_matches_reference_scan_and_verifies_tail_and_ambiguou
                 hist_input.reference().clone(),
             ),
             UnixMillis(30),
-            vec![dummy.clone(), hist_input],
+            vec![dummy.clone(), hist_input.clone()],
         ))
         .await
         .unwrap();
@@ -659,14 +659,20 @@ async fn project_base_plan_matches_reference_scan_and_verifies_tail_and_ambiguou
                 dummy_ref.clone(),
             ),
             UnixMillis(50),
-            vec![dummy],
+            vec![dummy.clone()],
         ))
         .await
         .unwrap();
     let claim5 = store.claim(run5).await.unwrap();
     let step5 = StepId::new();
     let attempt5 = ModelAttemptId::new();
-    let req5 = ContentBlob::json(&request_spec(step5, surface_ref, dummy_ref, vec![])).unwrap();
+    let req5 = ContentBlob::json(&request_spec(
+        step5,
+        surface_ref.clone(),
+        dummy_ref.clone(),
+        vec![],
+    ))
+    .unwrap();
     let dup_call = ModelToolCall {
         id: "dup-1".into(),
         name: "shell".into(),
@@ -740,7 +746,7 @@ async fn project_base_plan_matches_reference_scan_and_verifies_tail_and_ambiguou
                     UnixMillis(56),
                 ),
             ],
-            vec![surface_blob, req5],
+            vec![surface_blob.clone(), req5],
         )
         .await
         .unwrap();
@@ -752,11 +758,12 @@ async fn project_base_plan_matches_reference_scan_and_verifies_tail_and_ambiguou
     let (&adm5, &(r5, rev5)) = plan5.order.iter().next_back().unwrap();
     assert_eq!(r5, run5);
     let batch = history
-        .runs_replay_batch(&cut5, None, vec![(adm5, r5, rev5)])
+        .runs_replay_batch(&cut5, None, vec![(adm5, r5, rev5)], 4 * 1024 * 1024)
         .await
         .unwrap();
-    assert_eq!(batch.len(), 1);
-    let entry = &batch[0];
+    assert_eq!(batch.entries.len(), 1);
+    assert_eq!(batch.consumed, 1);
+    let entry = &batch.entries[0];
     let dup_key = ToolKey {
         attempt: attempt5,
         call: "dup-1".into(),
@@ -773,5 +780,191 @@ async fn project_base_plan_matches_reference_scan_and_verifies_tail_and_ambiguou
     assert!(
         history.tool_call(&cut5, run5, &dup_key).await.is_err(),
         "canonical sql::tool_call rejects ambiguous duplicate"
+    );
+
+    // Byte-budget enforcement: a tight budget stops after 1 materialized run and reports consumed.
+    let all_ordered: Vec<(u64, RunId, u64)> = plan5
+        .order
+        .iter()
+        .map(|(&adm, &(r, rev))| (adm, r, rev))
+        .collect();
+    let tight_batch = history
+        .runs_replay_batch(&cut5, None, all_ordered.clone(), 1)
+        .await
+        .unwrap();
+    assert_eq!(tight_batch.entries.len(), 1);
+    assert!(
+        tight_batch.entries[0].steps.is_empty(),
+        "step blobs exceeding byte_budget must be omitted for on-demand fallback"
+    );
+    assert!(
+        tight_batch.consumed < all_ordered.len() || all_ordered.len() == 1,
+        "byte_budget must stop before materializing remaining runs"
+    );
+
+    // Run 6: newer Request base ABOVE older Compacted base (Run 4) -> Request must win!
+    let run6 = RunId::new();
+    let c6 = store
+        .admit(Admission::with_identity(
+            run6,
+            run_spec(
+                owner.clone(),
+                session,
+                local_backend(dummy_ref.clone()),
+                RunOrigin::Local,
+                dummy_ref.clone(),
+            ),
+            UnixMillis(60),
+            vec![dummy.clone()],
+        ))
+        .await
+        .unwrap();
+    let claim6 = store.claim(run6).await.unwrap();
+    let step6_base = StepId::new();
+    let attempt6_base = ModelAttemptId::new();
+    let blocker6 = BlockerId::new();
+    let step6 = StepId::new();
+    let req6_base = ContentBlob::json(&request_spec(
+        step6_base,
+        surface_ref.clone(),
+        dummy_ref.clone(),
+        vec![],
+    ))
+    .unwrap();
+    let req6 = ContentBlob::json(&request_spec(
+        step6,
+        surface_ref.clone(),
+        dummy_ref.clone(),
+        vec![AdjudicationBasis {
+            blocker: blocker6,
+            evidence: dummy_ref.clone(),
+        }],
+    ))
+    .unwrap();
+    store
+        .append(
+            &claim6,
+            c6.head,
+            vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step: step6_base,
+                        request: req6_base.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    UnixMillis(61),
+                ),
+                Change::new(
+                    Fact::ModelAttemptPrepared {
+                        attempt: attempt6_base,
+                        step: step6_base,
+                    },
+                    UnixMillis(62),
+                ),
+                Change::new(
+                    Fact::Blocked {
+                        blocker: blocker6,
+                        reason: BlockerKind::CurrentAuthorityUnavailable {
+                            stage: AuthorityStage::CurrentSession,
+                            diagnostic: "replan above compacted".into(),
+                        },
+                    },
+                    UnixMillis(63),
+                ),
+                Change::new(
+                    Fact::RiskAdjudicated {
+                        blocker: blocker6,
+                        decision: RiskDecision::AuthorizeReplan {
+                            evidence: dummy_ref.clone(),
+                        },
+                        scope: RiskActionScope::ModelReplan {
+                            attempt: attempt6_base,
+                            base_step: step6_base,
+                        },
+                    },
+                    UnixMillis(64),
+                ),
+                Change::new(
+                    Fact::StepPrepared {
+                        step: step6,
+                        request: req6.reference().clone(),
+                        adjudications: vec![blocker6],
+                    },
+                    UnixMillis(65),
+                ),
+            ],
+            vec![surface_blob.clone(), req6_base, req6],
+        )
+        .await
+        .unwrap();
+    let cut6 = history.capture().await.unwrap();
+    let plan6 = history.project_base_plan(&cut6).await.unwrap();
+    let (ref_base6, ref_order6) = reference_base_plan(&history, &cut6).await;
+    assert_eq!(tag_base(&plan6.base), ref_base6);
+    assert_eq!(plan6.order, ref_order6);
+    assert_eq!(
+        tag_base(&plan6.base).unwrap().0,
+        "request",
+        "newer Request base must override older Compacted base"
+    );
+
+    // Run 7: newer Snapshot base ABOVE older Request (Run 6) and Compacted (Run 4) -> Snapshot wins!
+    let run7 = RunId::new();
+    let _c7 = store
+        .admit(Admission::with_identity(
+            run7,
+            run_spec(
+                owner.clone(),
+                session,
+                BackendSpec::Historical {},
+                RunOrigin::Imported {
+                    source: dummy_ref.clone(),
+                },
+                hist_input.reference().clone(),
+            ),
+            UnixMillis(70),
+            vec![dummy.clone(), hist_input.clone()],
+        ))
+        .await
+        .unwrap();
+    let cut7 = history.capture().await.unwrap();
+    let plan7 = history.project_base_plan(&cut7).await.unwrap();
+    let (ref_base7, ref_order7) = reference_base_plan(&history, &cut7).await;
+    assert_eq!(tag_base(&plan7.base), ref_base7);
+    assert_eq!(plan7.order, ref_order7);
+    assert_eq!(
+        tag_base(&plan7.base).unwrap().0,
+        "snapshot",
+        "newer Snapshot base must override older Request and Compacted bases"
+    );
+
+    // Run 8: non-local RunOrigin with non-Historical backend -> ProjectBase::UnsupportedNonLocal.
+    let run8 = RunId::new();
+    let _c8 = store
+        .admit(Admission::with_identity(
+            run8,
+            run_spec(
+                owner,
+                session,
+                local_backend(dummy_ref.clone()),
+                RunOrigin::Imported {
+                    source: dummy_ref.clone(),
+                },
+                dummy_ref,
+            ),
+            UnixMillis(80),
+            vec![dummy],
+        ))
+        .await
+        .unwrap();
+    let cut8 = history.capture().await.unwrap();
+    let plan8 = history.project_base_plan(&cut8).await.unwrap();
+    let (ref_base8, ref_order8) = reference_base_plan(&history, &cut8).await;
+    assert_eq!(tag_base(&plan8.base), ref_base8);
+    assert_eq!(plan8.order, ref_order8);
+    assert_eq!(
+        tag_base(&plan8.base).unwrap().0,
+        "non_local",
+        "non-local Run with non-Historical backend must return UnsupportedNonLocal"
     );
 }

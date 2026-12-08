@@ -408,3 +408,117 @@ async fn media_capture_prefix_preserves_offsets_dedups_and_restores_verbatim() {
     restored.close().await.unwrap();
     work_lease.finish();
 }
+
+#[tokio::test]
+async fn media_capture_prefix_closes_arenas_and_releases_permits_on_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let ns = RootNamespaces {
+        ownership: temp.path().join("owners"),
+        control: temp.path().join("control"),
+    };
+    let owner_root = Arc::new(RootOwner::create(&temp.path().join("root"), &ns).unwrap());
+    let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .copied()
+        .collect();
+    let root = Arc::new(RootStore::open(owner_root, &catalog).await.unwrap());
+    let session = root
+        .create_session("media-error-path-test", "fp-2", &json!({}), 1)
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (work_lease, _effects) = session
+        .work_scope(None)
+        .await
+        .unwrap()
+        .accept(cancel.clone());
+    let io = PreparationIo::new(&work_lease.store()).unwrap();
+    let res = resources();
+
+    // Build a PromptPrefixState with 64 distinct media entries so MediaCapture::from_prefix
+    // exceeds a tight staging directory budget after both arenas have been opened.
+    let mut seed_builder = PromptBuilder::new(io.clone(), res.clone(), &cancel)
+        .await
+        .unwrap();
+    seed_builder
+        .append(Message::user("carry media"))
+        .await
+        .unwrap();
+    for idx in 0..64u8 {
+        let mut payload = vec![b'A' + (idx % 26); 1024];
+        payload[0] = b'0' + (idx / 10);
+        payload[1] = b'0' + (idx % 10);
+        let payload_b64 = String::from_utf8(payload).unwrap();
+        seed_builder
+            .append(Message::tool(
+                format!("c-{idx}"),
+                "read",
+                ToolOutput::Content(vec![ContentPart::File {
+                    data: FileData::Data(payload_b64),
+                    media_type: "image/png".into(),
+                    provider_options: None,
+                }]),
+            ))
+            .await
+            .unwrap();
+    }
+    let prefix = seed_builder
+        .snapshot_prefix()
+        .await
+        .unwrap()
+        .expect("media prefix snapshot");
+    assert!(
+        prefix.heap_bytes() > 64 * 1024,
+        "prefix snapshot should include the 64 media entries"
+    );
+    seed_builder.close().await.unwrap();
+
+    // Tight staging policy: enough for initial_staging_bytes() + optional arena reservations,
+    // but too small for all 64 MediaCapture directory index entries inside from_prefix.
+    let staging_cap = 10 * 1024;
+    let tight = ModelPreparationResources::new(PreparationPolicy {
+        staging_bytes: staging_cap,
+        resident_bytes: 512 * 1024,
+        progress_bytes: 256 * 1024,
+        work_bytes: 128 * 1024,
+    })
+    .unwrap();
+    let err = PromptBuilder::try_from_prefix(io.clone(), tight.clone(), &cancel, &prefix).await;
+    assert!(
+        err.is_err(),
+        "try_from_prefix must fail when MediaCapture::from_prefix exhausts staging directory budget"
+    );
+    assert!(
+        tight.try_reserve_staging(staging_cap).unwrap().is_some(),
+        "failed try_from_prefix leaked staging permits"
+    );
+    assert!(
+        tight.try_retain_resident(512 * 1024).is_some(),
+        "failed try_from_prefix leaked resident permits"
+    );
+
+    // When both arenas fit, closing PromptBuilder releases all staging and resident permits.
+    let ample = ModelPreparationResources::new(PreparationPolicy {
+        staging_bytes: 1024 * 1024,
+        resident_bytes: 1024 * 1024,
+        progress_bytes: 256 * 1024,
+        work_bytes: 128 * 1024,
+    })
+    .unwrap();
+    let restored_builder = PromptBuilder::try_from_prefix(io, ample.clone(), &cancel, &prefix)
+        .await
+        .unwrap()
+        .expect("try_from_prefix succeeds with ample budget");
+    restored_builder.close().await.unwrap();
+    drop(restored_builder);
+    assert!(
+        ample.try_reserve_staging(1024 * 1024).unwrap().is_some(),
+        "PromptBuilder::close must release staging permits from both arenas"
+    );
+    assert!(
+        ample.try_retain_resident(1024 * 1024).is_some(),
+        "PromptBuilder::close must release resident permits from both arenas"
+    );
+    work_lease.finish();
+}
