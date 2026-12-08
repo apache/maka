@@ -425,6 +425,7 @@ mod tests {
                     title: "Code review".into(),
                     content: "Review the diff.".into(),
                     updated_at: 100,
+                    pin_action: None,
                 }],
             )
             .await

@@ -1783,6 +1783,7 @@ mod tests {
             title: "Code review".into(),
             content: "Review the diff carefully.".into(),
             updated_at: 42,
+            pin_action: None,
         }];
         let expected_shell_pref = seeded.shell.preference;
         let expected_shell_exec = seeded.shell.executable.clone();
