@@ -3993,7 +3993,7 @@ export function createConversationUi(
                     }
                     filesOpener={(node) => resources.attachOpener(id(), node)}
                     activeStageContext={() =>
-                      previewHandle.shown() ? (workspace()?.activeContext?.() ?? null) : null
+                      previewHandle.shown() ? (workspace()?.activeContext?.(id()) ?? null) : null
                     }
                     previewImage={previewImage}
                     previewTerminal={(ref, restoreFocus) =>

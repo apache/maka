@@ -838,16 +838,21 @@ impl Owner {
                 (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
                 _ => ActiveDelivery::Queue,
             };
+            let demoted_interrupt = active.as_ref().is_some_and(|view| {
+                (handoff.is_some() || matches!(active_delivery, ActiveDelivery::InterruptResume))
+                    && matches!(&view.spec.backend, BackendSpec::Executor { .. })
+                    && initial_interrupt_target != Some(view.run)
+            });
+            if demoted_interrupt && active.as_ref().is_some_and(|view| view.stopped) {
+                active = None;
+            }
             followup = match active.as_ref() {
                 Some(view)
-                    if handoff.is_some()
-                        || matches!(active_delivery, ActiveDelivery::InterruptResume) =>
+                    if !demoted_interrupt
+                        && (handoff.is_some()
+                            || matches!(active_delivery, ActiveDelivery::InterruptResume)) =>
                 {
-                    if matches!(&view.spec.backend, BackendSpec::Executor { .. })
-                        && initial_interrupt_target != Some(view.run)
-                    {
-                        Some(Followup::Queued(view.run))
-                    } else if let Some(handoff) = handoff {
+                    if let Some(handoff) = handoff {
                         Some(Followup::Resume(handoff))
                     } else {
                         Some(Followup::Interrupt {

@@ -3891,8 +3891,9 @@ export function Conversation(props: ConversationProps) {
     }
   };
 
+  const targetRunId = () => (stopping() ? null : runId());
   const nativeSteer = (delivery: 'steer' | 'queue') =>
-    delivery === 'steer' && runId() !== null && runBackend() === 'model';
+    delivery === 'steer' && targetRunId() !== null && runBackend() === 'model';
   const modelLoading = (delivery: 'steer' | 'queue' = 'steer') =>
     !nativeSteer(delivery) && backend() !== null && modelDetails().kind === 'loading';
   const autoSending = () => {
@@ -3900,7 +3901,7 @@ export function Conversation(props: ConversationProps) {
     return pending !== null && (!!pending.first || draft() === pending.text);
   };
   const sendSelection = (delivery: 'steer' | 'queue', expectedBackend?: BackendIdentity) => {
-    const expectedRunId = runId() ?? undefined;
+    const expectedRunId = targetRunId() ?? undefined;
     if (expectedRunId !== undefined && runBackend() === null)
       throw new UiError('Loading session history… Your draft is kept.');
     if (nativeSteer(delivery)) return { delivery, expectedRunId };

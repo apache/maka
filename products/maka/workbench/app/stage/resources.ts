@@ -776,12 +776,13 @@ export function createResources(
     return dismiss;
   };
 
-  const activeStageContext = computed<StageActiveContext | null>(() => {
+  const activeStageContext = (sessionId?: string): StageActiveContext | null => {
     if (!shown()) return null;
     const current = activeTab();
-    if (current?.kind === 'stage') return current.activeContext();
-    return null;
-  });
+    if (current?.kind !== 'stage') return null;
+    if (sessionId !== undefined && current.sessionId !== sessionId) return null;
+    return current.activeContext();
+  };
 
   effect(() => {
     const rt = options.runtime;

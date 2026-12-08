@@ -663,15 +663,6 @@ impl Owner {
                 {
                     model.hand_off_prompt_prefix();
                 }
-                {
-                    let mut runs = self.runs.state().await;
-                    if runs.controls.get(&view.spec.session_id).is_some_and(|control| control.execution.run_id == view.run) {
-                        runs.controls.remove(&view.spec.session_id);
-                    }
-                }
-                if matches!(&driven, Ok(DriverExit::Terminal { .. })) {
-                    self.wake_notify.notify_one();
-                }
                 let cleaned = driver.finish().await;
                 cleanup_confirmed = cleaned.is_ok();
                 if let Err(error) = &cleaned {
