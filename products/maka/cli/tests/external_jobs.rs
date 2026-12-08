@@ -3713,3 +3713,137 @@ async fn antigravity_recovers_after_front_supervisor_sigkill_without_closure_rec
         Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_recovery_survives_unrelated_agent_configuration_change() {
+    use maka_event_log::root::{RootNamespaces, RootOwner};
+
+    let mut rig = Rig::new()
+        .await
+        .expect("isolated Host and external fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
+        let deployment = phase(
+            "enable codex runtime",
+            rig.configure(&mut anchor, &bootstrap, "codex"),
+        )
+        .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let external = query(&sdk, "agent", "externalAgents", json!({"inspect":true})).await?;
+        let target = external["target"].clone();
+        let title = format!("external-unrelated-config-{}", Uuid::new_v4().simple());
+        let (session, run) = phase(
+            "launch original external task",
+            launch(&sdk, &rig.sandbox.workspace, "C", &title, true, "codex"),
+        )
+        .await?;
+        let ready = phase("original turn ready", rig.controller.event("C", "ready")).await?;
+        let pid = ready["pid"].as_u64().ok_or("original PID missing")?;
+        let before = phase(
+            "canonical bound-task output prefix",
+            checkpoint(&sdk, &session, &run, &ready["checkpoint"]),
+        )
+        .await?;
+        sdk.close().await?;
+        rig.clients.pop();
+        phase("SIGKILL original Host", rig.hosts[0].sigkill()).await?;
+        rig.controller.send(
+            pid,
+            json!({"action":"root_reaped","pid":rig.root_pid.ok_or("original Root PID missing")?}),
+        )?;
+        phase("original process observes Root death", rig.controller.event("C", "root_gone")).await?;
+        let _ = phase("original helper closed", rig.transcript(pid)).await?;
+
+        let directory = rig.sandbox.directory.path();
+        let owner = RootOwner::open(
+            &rig.sandbox.root,
+            &RootNamespaces {
+                ownership: directory.join("unrelated-config-owners"),
+                control: directory.join("unrelated-config-control"),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let store =
+            maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
+                .await
+                .map_err(|e| e.to_string())?;
+        let loaded = store
+            .load_application_at(&deployment)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("deployment missing")?;
+        let (mut source, packages, plan, _) = loaded.into_parts();
+        let namespace = serde_json::from_value(target["source"]["namespace"].clone())
+            .map_err(|e| e.to_string())?;
+        let instance = plan
+            .instances()
+            .get(&namespace)
+            .ok_or("agent instance missing")?;
+        source
+            .input
+            .configure(
+                &instance.path,
+                vec![ConfigurationField {
+                    path: vec!["locale".into()],
+                    value: Some(json!("zh-CN")),
+                }],
+            )
+            .map_err(|e| e.to_string())?;
+        store
+            .commit_application(
+                deployment.deployment,
+                deployment.revision,
+                source.input,
+                source.remote_exports,
+                packages,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        store.shutdown().await.map_err(|e| e.to_string())?;
+        drop(store);
+
+        let (mut reopened, recovery) = phase("reopen Host with unrelated agent config", rig.start()).await?;
+        phase(
+            "original run settles without executor-changed retirement",
+            terminal_state(&recovery, &session, &run, "cancelled"),
+        )
+        .await?;
+        let after = phase(
+            "same canonical output prefix after unrelated config change",
+            checkpoint(&recovery, &session, &run, &ready["checkpoint"]),
+        )
+        .await?;
+        assert_eq!(after["prefix"], before["prefix"]);
+        rig.controller.assert_submissions(1, 0);
+        recovery.close().await?;
+        rig.clients.pop();
+        phase("quit reopened Host", rig.hosts[1].quit(&mut reopened)).await?;
+
+        let recovered = phase("inspect reconciled facts", rig.inspect(&session, &run)).await?;
+        assert!(
+            recovered
+                .iter()
+                .any(|f| f["kind"] == "external_task_closed" && f["outcome"] == "cancelled"),
+            "expected normal replay closure, got: {recovered:?}"
+        );
+        assert!(
+            !recovered.iter().any(|f| {
+                f["diagnostic"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("external executor changed"))
+            }),
+            "unrelated agent configuration must not trigger replaced-executor retirement: {recovered:?}"
+        );
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
