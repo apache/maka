@@ -461,8 +461,6 @@ export interface UiKeyMappingStatus {
   readonly ruleCount: number;
   readonly activeLeaseId: string | null;
   readonly error?: string;
-  /** Set to true when rules require CapsLock HID remapping and IOKit could not map any keyboard. */
-  readonly hidMappingUnavailable?: boolean;
 }
 
 /**

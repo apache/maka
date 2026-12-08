@@ -201,6 +201,7 @@ pub(crate) struct KeyMappingEngine {
     active: [Option<ActiveKeyState>; KEY_COUNT],
     virtual_side_refcount: [u8; MOD_SIDE_COUNT],
     suppressed_physical_sides: u8,
+    tracked_physical_sides: u8,
 }
 
 impl Default for KeyMappingEngine {
@@ -210,6 +211,7 @@ impl Default for KeyMappingEngine {
             active: std::array::from_fn(|_| None),
             virtual_side_refcount: [0; MOD_SIDE_COUNT],
             suppressed_physical_sides: 0,
+            tracked_physical_sides: 0,
         }
     }
 }
@@ -301,6 +303,7 @@ impl KeyMappingEngine {
 
         let mut events = key_ups;
         self.suppressed_physical_sides = 0;
+        self.tracked_physical_sides = 0;
 
         for side_idx in sides_to_release {
             self.release_virtual_side(side_idx, PhysicalModifiers::default(), &mut events);
@@ -334,25 +337,33 @@ impl KeyMappingEngine {
                 physical_mods,
                 is_autorepeat,
                 timestamp_ms,
-            } => self.handle_press(
-                key,
-                physical_mods,
-                false,
-                is_autorepeat,
-                timestamp_ms,
-                frontmost_bundle_id,
-            ),
+            } => {
+                let physical_mods = self.reconcile_physical_modifiers(physical_mods, None);
+                self.handle_press(
+                    key,
+                    physical_mods,
+                    false,
+                    is_autorepeat,
+                    timestamp_ms,
+                    frontmost_bundle_id,
+                )
+            }
             InputEvent::KeyUp {
                 key,
                 physical_mods,
                 timestamp_ms,
-            } => self.handle_release(key, physical_mods, timestamp_ms),
+            } => {
+                let physical_mods = self.reconcile_physical_modifiers(physical_mods, None);
+                self.handle_release(key, physical_mods, timestamp_ms)
+            }
             InputEvent::FlagsChanged {
                 key,
                 pressed,
                 physical_mods,
                 timestamp_ms,
             } => {
+                let physical_mods =
+                    self.reconcile_physical_modifiers(physical_mods, Some((key, pressed)));
                 if pressed {
                     self.handle_press(
                         key,
@@ -367,6 +378,61 @@ impl KeyMappingEngine {
                 }
             }
         }
+    }
+
+    // WindowServer's CombinedSessionState can feed synthetic virtual modifiers back into
+    // subsequent CGEventGetFlags snapshots; subtract virtual-only sides against tracked physical
+    // presses before mutating refcounts while preserving remote/non-HID modifiers in other bits.
+    fn reconcile_physical_modifiers(
+        &mut self,
+        raw: PhysicalModifiers,
+        flag_change: Option<(u16, bool)>,
+    ) -> PhysicalModifiers {
+        let pre_virtual_sides = self.active_virtual_sides();
+
+        if let Some((key, pressed)) = flag_change {
+            let side_bit = side_mask_for_key(key);
+            if side_bit != 0 {
+                if pressed {
+                    self.tracked_physical_sides |= side_bit;
+                } else {
+                    self.tracked_physical_sides &= !side_bit;
+                }
+            }
+        }
+
+        let unshadowed = !pre_virtual_sides;
+        self.tracked_physical_sides |= raw.sides & unshadowed;
+        for (bit, &family_mask) in FAMILY_SIDE_MASKS.iter().enumerate() {
+            if (raw.generic & (1u8 << bit)) == 0 {
+                self.tracked_physical_sides &= !family_mask;
+            } else if (raw.sides & family_mask) != 0 {
+                let clear_mask = (family_mask & unshadowed) & !raw.sides;
+                self.tracked_physical_sides &= !clear_mask;
+            }
+        }
+
+        let virtual_only_sides = pre_virtual_sides & !self.tracked_physical_sides;
+        let clean_sides = raw.sides & !virtual_only_sides;
+
+        let mut clean_generic = raw.generic;
+        for (bit, &family_mask) in FAMILY_SIDE_MASKS.iter().enumerate() {
+            let generic_bit = 1u8 << bit;
+            if (clean_generic & generic_bit) == 0 {
+                continue;
+            }
+            if (raw.sides & family_mask) != 0 {
+                if (clean_sides & family_mask) == 0 {
+                    clean_generic &= !generic_bit;
+                }
+            } else if (virtual_only_sides & family_mask) != 0
+                && (self.tracked_physical_sides & family_mask) == 0
+            {
+                clean_generic &= !generic_bit;
+            }
+        }
+
+        PhysicalModifiers::new(clean_sides, clean_generic)
     }
 
     fn effective_modifiers(&self, physical: PhysicalModifiers) -> EffectiveModifiers {
@@ -1216,5 +1282,405 @@ mod tests {
         }
         assert_eq!(emitted_virtual_sides, 0);
         assert!(!engine.has_active_keys());
+    }
+
+    #[test]
+    fn combined_session_state_feedback_does_not_stick_virtual_modifier_or_pollute_to_if_alone() {
+        let compiled = CompiledRuleSet::compile_v2(
+            Vec::new(),
+            Vec::new(),
+            vec![
+                tap_hold(
+                    KEY_CAPS_LOCK,
+                    Some(KeyAction {
+                        key: KEY_ESCAPE,
+                        modifiers: 0,
+                    }),
+                    Some(MOD_CONTROL),
+                    None,
+                    Some(200),
+                ),
+                tap_hold(
+                    KEY_RIGHT_CONTROL,
+                    Some(KeyAction {
+                        key: KEY_ESCAPE,
+                        modifiers: 0,
+                    }),
+                    None,
+                    Some(vec![KEY_RIGHT_CONTROL]),
+                    Some(200),
+                ),
+            ],
+        )
+        .unwrap();
+        let mut engine = KeyMappingEngine::default();
+        engine.replace_rules(compiled);
+
+        // Device-mask + generic feedback on CapsLock KeyUp must release virtual LeftControl
+        // cleanly and emit un-modified Escape.
+        engine.handle_event(
+            InputEvent::KeyDown {
+                key: KEY_CAPS_LOCK,
+                physical_mods: PhysicalModifiers::default(),
+                is_autorepeat: false,
+                timestamp_ms: 10,
+            },
+            None,
+        );
+        assert_eq!(
+            engine.handle_event(
+                InputEvent::KeyUp {
+                    key: KEY_CAPS_LOCK,
+                    physical_mods: PhysicalModifiers::from_sides(SIDE_LEFT_CONTROL),
+                    timestamp_ms: 60,
+                },
+                None,
+            ),
+            EngineDecision::Replace(vec![
+                OutputEvent::FlagsChanged {
+                    key: KEY_LEFT_CONTROL,
+                    pressed: false,
+                    modifiers: EffectiveModifiers::default(),
+                },
+                OutputEvent::KeyDown {
+                    key: KEY_ESCAPE,
+                    modifiers: EffectiveModifiers::default(),
+                    is_repeat: false,
+                },
+                OutputEvent::KeyUp {
+                    key: KEY_ESCAPE,
+                    modifiers: EffectiveModifiers::default(),
+                },
+            ])
+        );
+        assert_eq!(engine.active_virtual_sides(), 0);
+        assert!(!engine.has_active_keys());
+
+        // Generic-only feedback on CapsLock KeyUp must behave identically.
+        engine.handle_event(
+            InputEvent::KeyDown {
+                key: KEY_CAPS_LOCK,
+                physical_mods: PhysicalModifiers::default(),
+                is_autorepeat: false,
+                timestamp_ms: 100,
+            },
+            None,
+        );
+        assert_eq!(
+            engine.handle_event(
+                InputEvent::KeyUp {
+                    key: KEY_CAPS_LOCK,
+                    physical_mods: PhysicalModifiers::from_generic(MOD_CONTROL),
+                    timestamp_ms: 140,
+                },
+                None,
+            ),
+            EngineDecision::Replace(vec![
+                OutputEvent::FlagsChanged {
+                    key: KEY_LEFT_CONTROL,
+                    pressed: false,
+                    modifiers: EffectiveModifiers::default(),
+                },
+                OutputEvent::KeyDown {
+                    key: KEY_ESCAPE,
+                    modifiers: EffectiveModifiers::default(),
+                    is_repeat: false,
+                },
+                OutputEvent::KeyUp {
+                    key: KEY_ESCAPE,
+                    modifiers: EffectiveModifiers::default(),
+                },
+            ])
+        );
+
+        // Feedback on RightControl Tap-Hold release must still clear virtual RightControl.
+        engine.handle_event(
+            InputEvent::FlagsChanged {
+                key: KEY_RIGHT_CONTROL,
+                pressed: true,
+                physical_mods: PhysicalModifiers::from_sides(SIDE_RIGHT_CONTROL),
+                timestamp_ms: 200,
+            },
+            None,
+        );
+        assert_eq!(
+            engine.handle_event(
+                InputEvent::FlagsChanged {
+                    key: KEY_RIGHT_CONTROL,
+                    pressed: false,
+                    physical_mods: PhysicalModifiers::from_sides(SIDE_RIGHT_CONTROL),
+                    timestamp_ms: 230,
+                },
+                None,
+            ),
+            EngineDecision::Replace(vec![
+                OutputEvent::FlagsChanged {
+                    key: KEY_RIGHT_CONTROL,
+                    pressed: false,
+                    modifiers: EffectiveModifiers::default(),
+                },
+                OutputEvent::KeyDown {
+                    key: KEY_ESCAPE,
+                    modifiers: EffectiveModifiers::default(),
+                    is_repeat: false,
+                },
+                OutputEvent::KeyUp {
+                    key: KEY_ESCAPE,
+                    modifiers: EffectiveModifiers::default(),
+                },
+            ])
+        );
+
+        // Physical RightControl held alongside CapsLock virtual LeftControl survives feedback
+        // reconciliation when CapsLock releases.
+        let caps_only = CompiledRuleSet::compile_v2(
+            Vec::new(),
+            Vec::new(),
+            vec![tap_hold(
+                KEY_CAPS_LOCK,
+                Some(KeyAction {
+                    key: KEY_ESCAPE,
+                    modifiers: 0,
+                }),
+                Some(MOD_CONTROL),
+                None,
+                Some(200),
+            )],
+        )
+        .unwrap();
+        engine.replace_rules(caps_only);
+        engine.handle_event(
+            InputEvent::KeyDown {
+                key: KEY_CAPS_LOCK,
+                physical_mods: PhysicalModifiers::default(),
+                is_autorepeat: false,
+                timestamp_ms: 300,
+            },
+            None,
+        );
+        engine.handle_event(
+            InputEvent::FlagsChanged {
+                key: KEY_RIGHT_CONTROL,
+                pressed: true,
+                physical_mods: PhysicalModifiers::from_sides(
+                    SIDE_LEFT_CONTROL | SIDE_RIGHT_CONTROL,
+                ),
+                timestamp_ms: 310,
+            },
+            None,
+        );
+        assert_eq!(
+            engine.handle_event(
+                InputEvent::KeyUp {
+                    key: KEY_CAPS_LOCK,
+                    physical_mods: PhysicalModifiers::from_sides(
+                        SIDE_LEFT_CONTROL | SIDE_RIGHT_CONTROL,
+                    ),
+                    timestamp_ms: 320,
+                },
+                None,
+            ),
+            EngineDecision::Replace(vec![OutputEvent::FlagsChanged {
+                key: KEY_LEFT_CONTROL,
+                pressed: false,
+                modifiers: EffectiveModifiers {
+                    generic: MOD_CONTROL,
+                    sides: SIDE_RIGHT_CONTROL,
+                },
+            }])
+        );
+    }
+
+    #[test]
+    fn remote_non_hid_modifiers_trigger_chords_and_survive_virtual_modifier_rewrite() {
+        let compiled = CompiledRuleSet::compile_v2(
+            vec![
+                chord(KEY_A, MOD_OPTION, KEY_C, MOD_COMMAND, &[]),
+                chord(KEY_J, MOD_CONTROL | MOD_OPTION, KEY_DOWN_ARROW, 0, &[]),
+            ],
+            Vec::new(),
+            vec![tap_hold(
+                KEY_CAPS_LOCK,
+                Some(KeyAction {
+                    key: KEY_ESCAPE,
+                    modifiers: 0,
+                }),
+                Some(MOD_CONTROL),
+                None,
+                Some(200),
+            )],
+        )
+        .unwrap();
+        let mut engine = KeyMappingEngine::default();
+        engine.replace_rules(compiled);
+
+        // Remote/VNC/Universal Control event carrying generic Option without prior FlagsChanged.
+        assert_eq!(
+            engine.handle_event(
+                InputEvent::KeyDown {
+                    key: KEY_A,
+                    physical_mods: PhysicalModifiers::from_generic(MOD_OPTION),
+                    is_autorepeat: false,
+                    timestamp_ms: 10,
+                },
+                None,
+            ),
+            EngineDecision::Replace(vec![OutputEvent::KeyDown {
+                key: KEY_C,
+                modifiers: EffectiveModifiers {
+                    generic: MOD_COMMAND,
+                    sides: SIDE_LEFT_COMMAND,
+                },
+                is_repeat: false,
+            }])
+        );
+        engine.handle_event(
+            InputEvent::KeyUp {
+                key: KEY_A,
+                physical_mods: PhysicalModifiers::from_generic(MOD_OPTION),
+                timestamp_ms: 20,
+            },
+            None,
+        );
+
+        // While virtual Control is active, remote Shift is preserved in ModifyFlags even when
+        // input_flags also echoes virtual Control.
+        engine.handle_event(
+            InputEvent::KeyDown {
+                key: KEY_CAPS_LOCK,
+                physical_mods: PhysicalModifiers::default(),
+                is_autorepeat: false,
+                timestamp_ms: 30,
+            },
+            None,
+        );
+        assert_eq!(
+            engine.handle_event(
+                InputEvent::KeyDown {
+                    key: KEY_A,
+                    physical_mods: PhysicalModifiers::new(
+                        SIDE_LEFT_CONTROL,
+                        MOD_CONTROL | MOD_SHIFT,
+                    ),
+                    is_autorepeat: false,
+                    timestamp_ms: 40,
+                },
+                None,
+            ),
+            EngineDecision::ModifyFlags(EffectiveModifiers {
+                generic: MOD_CONTROL | MOD_SHIFT,
+                sides: SIDE_LEFT_CONTROL,
+            })
+        );
+        // Virtual Control composes with remote Option to match Ctrl+Opt+J.
+        assert_eq!(
+            engine.handle_event(
+                InputEvent::KeyDown {
+                    key: KEY_J,
+                    physical_mods: PhysicalModifiers::from_generic(MOD_OPTION),
+                    is_autorepeat: false,
+                    timestamp_ms: 50,
+                },
+                None,
+            ),
+            EngineDecision::Replace(vec![OutputEvent::KeyDown {
+                key: KEY_DOWN_ARROW,
+                modifiers: EffectiveModifiers::default(),
+                is_repeat: false,
+            }])
+        );
+    }
+
+    #[test]
+    fn rapid_modifier_tap_and_double_tap_preserve_every_transition() {
+        let compiled = CompiledRuleSet::compile_v2(
+            vec![chord(KEY_A, MOD_SHIFT, KEY_C, MOD_COMMAND, &[])],
+            Vec::new(),
+            vec![tap_hold(
+                KEY_RIGHT_CONTROL,
+                Some(KeyAction {
+                    key: KEY_ESCAPE,
+                    modifiers: 0,
+                }),
+                None,
+                Some(vec![KEY_RIGHT_CONTROL]),
+                Some(200),
+            )],
+        )
+        .unwrap();
+        let mut engine = KeyMappingEngine::default();
+        engine.replace_rules(compiled);
+
+        // Back-to-back 5ms double-tap on RightControl emits two full Escape taps.
+        for base in [10u64, 20u64] {
+            assert_eq!(
+                engine.handle_event(
+                    InputEvent::FlagsChanged {
+                        key: KEY_RIGHT_CONTROL,
+                        pressed: true,
+                        physical_mods: PhysicalModifiers::from_sides(SIDE_RIGHT_CONTROL),
+                        timestamp_ms: base,
+                    },
+                    None,
+                ),
+                EngineDecision::Replace(vec![OutputEvent::FlagsChanged {
+                    key: KEY_RIGHT_CONTROL,
+                    pressed: true,
+                    modifiers: EffectiveModifiers {
+                        generic: MOD_CONTROL,
+                        sides: SIDE_RIGHT_CONTROL,
+                    },
+                }])
+            );
+            assert_eq!(
+                engine.handle_event(
+                    InputEvent::FlagsChanged {
+                        key: KEY_RIGHT_CONTROL,
+                        pressed: false,
+                        physical_mods: PhysicalModifiers::default(),
+                        timestamp_ms: base + 5,
+                    },
+                    None,
+                ),
+                EngineDecision::Replace(vec![
+                    OutputEvent::FlagsChanged {
+                        key: KEY_RIGHT_CONTROL,
+                        pressed: false,
+                        modifiers: EffectiveModifiers::default(),
+                    },
+                    OutputEvent::KeyDown {
+                        key: KEY_ESCAPE,
+                        modifiers: EffectiveModifiers::default(),
+                        is_repeat: false,
+                    },
+                    OutputEvent::KeyUp {
+                        key: KEY_ESCAPE,
+                        modifiers: EffectiveModifiers::default(),
+                    },
+                ])
+            );
+        }
+
+        // Fast Shift+A where Shift is already released after KeyDown(A) was queued still matches
+        // because KeyDown carries the event-time Shift snapshot.
+        assert_eq!(
+            engine.handle_event(
+                InputEvent::KeyDown {
+                    key: KEY_A,
+                    physical_mods: PhysicalModifiers::from_sides(SIDE_LEFT_SHIFT),
+                    is_autorepeat: false,
+                    timestamp_ms: 40,
+                },
+                None,
+            ),
+            EngineDecision::Replace(vec![OutputEvent::KeyDown {
+                key: KEY_C,
+                modifiers: EffectiveModifiers {
+                    generic: MOD_COMMAND,
+                    sides: SIDE_LEFT_COMMAND,
+                },
+                is_repeat: false,
+            }])
+        );
     }
 }

@@ -249,8 +249,6 @@ pub(crate) struct StatusSnapshot {
     pub(crate) active_lease_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) hid_mapping_unavailable: Option<bool>,
 }
 
 impl StatusSnapshot {
@@ -262,7 +260,6 @@ impl StatusSnapshot {
             rule_count: 0,
             active_lease_id: None,
             error: None,
-            hid_mapping_unavailable: None,
         }
     }
 }
@@ -1107,11 +1104,10 @@ mod tests {
             rule_count: 1,
             active_lease_id: Some("l2".to_owned()),
             error: Some("no HID keyboard devices found".to_owned()),
-            hid_mapping_unavailable: Some(true),
         })
         .unwrap();
         assert_eq!(hid_err["status"], "hidMappingUnavailable");
-        assert_eq!(hid_err["hidMappingUnavailable"], true);
+        assert!(hid_err.get("hidMappingUnavailable").is_none());
         assert_eq!(hid_err["error"], "no HID keyboard devices found");
     }
 

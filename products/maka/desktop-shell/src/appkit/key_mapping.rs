@@ -48,12 +48,12 @@ use crate::{
     key_mapping::{
         CompiledRuleSet, KEY_CAPS_LOCK, KEY_COUNT, KEY_LEFT_COMMAND, KEY_LEFT_CONTROL,
         KEY_LEFT_OPTION, KEY_LEFT_SHIFT, KEY_RIGHT_COMMAND, KEY_RIGHT_CONTROL, KEY_RIGHT_OPTION,
-        KEY_RIGHT_SHIFT, StatusCode, StatusSnapshot, is_modifier_key,
+        KEY_RIGHT_SHIFT, StatusCode, StatusSnapshot,
         state_machine::{
             EffectiveModifiers, EngineDecision, InputEvent, KeyMappingEngine, OutputEvent,
             PhysicalModifiers, SIDE_LEFT_COMMAND, SIDE_LEFT_CONTROL, SIDE_LEFT_OPTION,
             SIDE_LEFT_SHIFT, SIDE_RIGHT_COMMAND, SIDE_RIGHT_CONTROL, SIDE_RIGHT_OPTION,
-            SIDE_RIGHT_SHIFT, side_mask_for_key,
+            SIDE_RIGHT_SHIFT,
         },
     },
     leases::{
@@ -68,7 +68,6 @@ const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
 
 const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
-const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 
 const K_CG_EVENT_KEY_DOWN: u32 = 10;
 const K_CG_EVENT_KEY_UP: u32 = 11;
@@ -116,37 +115,6 @@ const MODIFIER_FLAGS: [u64; 4] = [
     K_CG_EVENT_FLAG_MASK_CONTROL,
     K_CG_EVENT_FLAG_MASK_ALTERNATE,
     K_CG_EVENT_FLAG_MASK_COMMAND,
-];
-
-const MODIFIER_FAMILY_KEYS: [(u64, u16, u8, u16, u8); 4] = [
-    (
-        K_CG_EVENT_FLAG_MASK_SHIFT,
-        KEY_LEFT_SHIFT,
-        SIDE_LEFT_SHIFT,
-        KEY_RIGHT_SHIFT,
-        SIDE_RIGHT_SHIFT,
-    ),
-    (
-        K_CG_EVENT_FLAG_MASK_CONTROL,
-        KEY_LEFT_CONTROL,
-        SIDE_LEFT_CONTROL,
-        KEY_RIGHT_CONTROL,
-        SIDE_RIGHT_CONTROL,
-    ),
-    (
-        K_CG_EVENT_FLAG_MASK_ALTERNATE,
-        KEY_LEFT_OPTION,
-        SIDE_LEFT_OPTION,
-        KEY_RIGHT_OPTION,
-        SIDE_RIGHT_OPTION,
-    ),
-    (
-        K_CG_EVENT_FLAG_MASK_COMMAND,
-        KEY_LEFT_COMMAND,
-        SIDE_LEFT_COMMAND,
-        KEY_RIGHT_COMMAND,
-        SIDE_RIGHT_COMMAND,
-    ),
 ];
 
 const SIDE_DEVICE_FLAGS: [(u8, u64, u64); 8] = [
@@ -283,8 +251,6 @@ unsafe extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
-    fn CGEventSourceFlagsState(state_id: i32) -> u64;
-    fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -554,34 +520,140 @@ fn sanitize_previous_mapping(
     previous: Option<&OwnedCf>,
     src_key: &OwnedCf,
     dst_key: &OwnedCf,
-) -> Option<OwnedCf> {
-    let prev = previous?;
+) -> (Option<OwnedCf>, bool) {
+    let Some(prev) = previous else {
+        return (None, false);
+    };
     // SAFETY: verifying CFArray type before iterating entries.
     unsafe {
         if CFGetTypeID(prev.as_const_ptr()) != CFArrayGetTypeID() {
-            return None;
+            return (None, false);
         }
         let count = CFArrayGetCount(prev.as_const_ptr());
         if count <= 0 {
-            return None;
+            return (None, false);
         }
-        let cleaned = OwnedCf::from_create(CFArrayCreateMutable(
+        let Some(cleaned) = OwnedCf::from_create(CFArrayCreateMutable(
             ptr::null(),
             count,
             &raw const kCFTypeArrayCallBacks,
-        ))?;
+        )) else {
+            return (None, false);
+        };
+        let mut stripped_self_residue = false;
         for idx in 0..count {
             let entry = CFArrayGetValueAtIndex(prev.as_const_ptr(), idx);
-            if entry.is_null() || is_self_carrier_mapping_entry(entry, src_key, dst_key) {
+            if entry.is_null() {
+                continue;
+            }
+            if is_self_carrier_mapping_entry(entry, src_key, dst_key) {
+                stripped_self_residue = true;
                 continue;
             }
             CFArrayAppendValue(cleaned.as_ptr(), entry);
         }
         if CFArrayGetCount(cleaned.as_const_ptr()) == 0 {
-            None
+            (None, stripped_self_residue)
         } else {
-            Some(cleaned)
+            (Some(cleaned), stripped_self_residue)
         }
+    }
+}
+
+fn has_custom_caps_lock_mapping(previous: Option<&OwnedCf>, src_key: &OwnedCf) -> bool {
+    let Some(prev) = previous else {
+        return false;
+    };
+    // SAFETY: verifying CFArray / CFDictionary types before inspecting Src usage entries.
+    unsafe {
+        if CFGetTypeID(prev.as_const_ptr()) != CFArrayGetTypeID() {
+            return false;
+        }
+        let count = CFArrayGetCount(prev.as_const_ptr());
+        for idx in 0..count {
+            let entry = CFArrayGetValueAtIndex(prev.as_const_ptr(), idx);
+            if entry.is_null() || CFGetTypeID(entry) != CFDictionaryGetTypeID() {
+                continue;
+            }
+            let src = CFDictionaryGetValue(entry, src_key.as_const_ptr());
+            if cf_number_as_i64(src) == Some(HID_USAGE_CAPS_LOCK) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_carrier_mapping(
+    previous_mapping: Option<&OwnedCf>,
+    src_key: &OwnedCf,
+    dst_key: &OwnedCf,
+    src_val: &OwnedCf,
+    dst_val: &OwnedCf,
+) -> Option<OwnedCf> {
+    let updated = OwnedCf::from_create(unsafe {
+        CFArrayCreateMutable(ptr::null(), 0, &raw const kCFTypeArrayCallBacks)
+    })?;
+    if let Some(prev) = previous_mapping
+        && unsafe { CFGetTypeID(prev.as_const_ptr()) == CFArrayGetTypeID() }
+    {
+        let prev_count = unsafe { CFArrayGetCount(prev.as_const_ptr()) };
+        for j in 0..prev_count {
+            let entry = unsafe { CFArrayGetValueAtIndex(prev.as_const_ptr(), j) };
+            if entry.is_null() {
+                continue;
+            }
+            let is_existing_capslock = unsafe {
+                if CFGetTypeID(entry) == CFDictionaryGetTypeID() {
+                    let existing_src = CFDictionaryGetValue(entry, src_key.as_const_ptr());
+                    cf_number_as_i64(existing_src) == Some(HID_USAGE_CAPS_LOCK)
+                } else {
+                    false
+                }
+            };
+            if !is_existing_capslock {
+                unsafe { CFArrayAppendValue(updated.as_ptr(), entry) };
+            }
+        }
+    }
+
+    let mapping_dict = OwnedCf::from_create(unsafe {
+        CFDictionaryCreateMutable(
+            ptr::null(),
+            2,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        )
+    })?;
+    unsafe {
+        CFDictionarySetValue(
+            mapping_dict.as_ptr(),
+            src_key.as_const_ptr(),
+            src_val.as_const_ptr(),
+        );
+        CFDictionarySetValue(
+            mapping_dict.as_ptr(),
+            dst_key.as_const_ptr(),
+            dst_val.as_const_ptr(),
+        );
+        CFArrayAppendValue(updated.as_ptr(), mapping_dict.as_const_ptr());
+    }
+    Some(updated)
+}
+
+fn restore_snapshot_mapping(
+    service: *mut c_void,
+    previous_mapping: Option<&OwnedCf>,
+    prop_key: &OwnedCf,
+    empty_array: Option<&OwnedCf>,
+) -> bool {
+    let restore_value = previous_mapping
+        .map(OwnedCf::as_const_ptr)
+        .or_else(|| empty_array.map(OwnedCf::as_const_ptr));
+    if let Some(val) = restore_value {
+        unsafe { IOHIDServiceClientSetProperty(service, prop_key.as_const_ptr(), val) != 0 }
+    } else {
+        false
     }
 }
 
@@ -666,6 +738,8 @@ struct ServiceSnapshot {
     registry_id: Option<i64>,
     service: OwnedCf,
     previous_mapping: Option<OwnedCf>,
+    has_custom_caps_lock_mapping: bool,
+    carrier_applied: bool,
 }
 
 /// Manages macOS IOKit `UserKeyMapping` (`CapsLock -> F20`) across the tap lifetime.
@@ -684,6 +758,16 @@ struct CapsLockHidGuard {
 impl CapsLockHidGuard {
     fn is_active(&self) -> bool {
         !self.snapshots.is_empty()
+    }
+
+    fn has_carrier_applied(&self) -> bool {
+        self.snapshots.iter().any(|snap| snap.carrier_applied)
+    }
+
+    fn custom_mappings_need_sync(&self, app_uses_caps: bool) -> bool {
+        self.snapshots
+            .iter()
+            .any(|snap| snap.has_custom_caps_lock_mapping && snap.carrier_applied != app_uses_caps)
     }
 
     fn failure_detail(&self) -> Option<&str> {
@@ -707,7 +791,7 @@ impl CapsLockHidGuard {
         }
     }
 
-    fn engage_or_refresh(&mut self) {
+    fn engage_or_refresh(&mut self, app_uses_caps: bool) {
         if self.client.is_none() {
             let Some(client) = OwnedCf::from_create(unsafe {
                 IOHIDEventSystemClientCreateSimpleClient(ptr::null())
@@ -740,6 +824,9 @@ impl CapsLockHidGuard {
             self.set_failure_if_empty("failed to allocate CoreFoundation HID mapping properties");
             return;
         };
+        let empty_array = OwnedCf::from_create(unsafe {
+            CFArrayCreateMutable(ptr::null(), 0, &raw const kCFTypeArrayCallBacks)
+        });
 
         // SAFETY: `services` is an owned CFArrayRef of IOHIDServiceClientRef tied to `self.client`.
         let count = unsafe { CFArrayGetCount(services.as_const_ptr()) };
@@ -773,89 +860,99 @@ impl CapsLockHidGuard {
 
         let saw_keyboards = !live_keyboards.is_empty();
         for (svc_raw, registry_id) in live_keyboards {
-            let already_tracked =
+            if let Some(existing_idx) =
                 self.snapshots
                     .iter()
-                    .any(|snap| match (snap.registry_id, registry_id) {
+                    .position(|snap| match (snap.registry_id, registry_id) {
                         (Some(a), Some(b)) => a == b,
                         _ => snap.service.as_ptr() == svc_raw,
-                    });
-            if already_tracked {
+                    })
+            {
+                let snap = &mut self.snapshots[existing_idx];
+                let want_carrier = app_uses_caps || !snap.has_custom_caps_lock_mapping;
+                if snap.carrier_applied != want_carrier {
+                    if want_carrier {
+                        if let Some(updated) = build_carrier_mapping(
+                            snap.previous_mapping.as_ref(),
+                            &src_key,
+                            &dst_key,
+                            &src_val,
+                            &dst_val,
+                        ) && unsafe {
+                            IOHIDServiceClientSetProperty(
+                                snap.service.as_ptr(),
+                                prop_key.as_const_ptr(),
+                                updated.as_const_ptr(),
+                            ) != 0
+                        } {
+                            snap.carrier_applied = true;
+                        } else {
+                            self.snapshots.remove(existing_idx);
+                        }
+                    } else if restore_snapshot_mapping(
+                        snap.service.as_ptr(),
+                        snap.previous_mapping.as_ref(),
+                        &prop_key,
+                        empty_array.as_ref(),
+                    ) {
+                        snap.carrier_applied = false;
+                    }
+                }
                 continue;
             }
+
             let Some(retained_svc) = OwnedCf::from_retain(svc_raw.cast_const()) else {
                 continue;
             };
             let raw_previous = OwnedCf::from_create(unsafe {
                 IOHIDServiceClientCopyProperty(retained_svc.as_ptr(), prop_key.as_const_ptr())
             });
-            let previous_mapping =
+            let (previous_mapping, had_self_residue) =
                 sanitize_previous_mapping(raw_previous.as_ref(), &src_key, &dst_key);
+            let has_custom = has_custom_caps_lock_mapping(previous_mapping.as_ref(), &src_key);
+            let want_carrier = app_uses_caps || !has_custom;
 
-            let Some(updated) = OwnedCf::from_create(unsafe {
-                CFArrayCreateMutable(ptr::null(), 0, &raw const kCFTypeArrayCallBacks)
-            }) else {
-                continue;
-            };
-            if let Some(ref prev) = previous_mapping
-                && unsafe { CFGetTypeID(prev.as_const_ptr()) == CFArrayGetTypeID() }
-            {
-                let prev_count = unsafe { CFArrayGetCount(prev.as_const_ptr()) };
-                for j in 0..prev_count {
-                    let entry = unsafe { CFArrayGetValueAtIndex(prev.as_const_ptr(), j) };
-                    if entry.is_null() {
-                        continue;
-                    }
-                    let is_existing_capslock = unsafe {
-                        if CFGetTypeID(entry) == CFDictionaryGetTypeID() {
-                            let existing_src = CFDictionaryGetValue(entry, src_key.as_const_ptr());
-                            cf_number_as_i64(existing_src) == Some(HID_USAGE_CAPS_LOCK)
-                        } else {
-                            false
-                        }
-                    };
-                    if !is_existing_capslock {
-                        unsafe { CFArrayAppendValue(updated.as_ptr(), entry) };
-                    }
+            if want_carrier {
+                let Some(updated) = build_carrier_mapping(
+                    previous_mapping.as_ref(),
+                    &src_key,
+                    &dst_key,
+                    &src_val,
+                    &dst_val,
+                ) else {
+                    continue;
+                };
+                let ok = unsafe {
+                    IOHIDServiceClientSetProperty(
+                        retained_svc.as_ptr(),
+                        prop_key.as_const_ptr(),
+                        updated.as_const_ptr(),
+                    ) != 0
+                };
+                if ok {
+                    self.snapshots.push(ServiceSnapshot {
+                        registry_id,
+                        service: retained_svc,
+                        previous_mapping,
+                        has_custom_caps_lock_mapping: has_custom,
+                        carrier_applied: true,
+                    });
                 }
-            }
-
-            let Some(mapping_dict) = OwnedCf::from_create(unsafe {
-                CFDictionaryCreateMutable(
-                    ptr::null(),
-                    2,
-                    &raw const kCFTypeDictionaryKeyCallBacks,
-                    &raw const kCFTypeDictionaryValueCallBacks,
-                )
-            }) else {
-                continue;
-            };
-            unsafe {
-                CFDictionarySetValue(
-                    mapping_dict.as_ptr(),
-                    src_key.as_const_ptr(),
-                    src_val.as_const_ptr(),
-                );
-                CFDictionarySetValue(
-                    mapping_dict.as_ptr(),
-                    dst_key.as_const_ptr(),
-                    dst_val.as_const_ptr(),
-                );
-                CFArrayAppendValue(updated.as_ptr(), mapping_dict.as_const_ptr());
-            }
-
-            let ok = unsafe {
-                IOHIDServiceClientSetProperty(
-                    retained_svc.as_ptr(),
-                    prop_key.as_const_ptr(),
-                    updated.as_const_ptr(),
-                ) != 0
-            };
-            if ok {
+            } else {
+                if had_self_residue {
+                    let _ = restore_snapshot_mapping(
+                        retained_svc.as_ptr(),
+                        previous_mapping.as_ref(),
+                        &prop_key,
+                        empty_array.as_ref(),
+                    );
+                }
                 self.snapshots.push(ServiceSnapshot {
                     registry_id,
                     service: retained_svc,
                     previous_mapping,
+                    has_custom_caps_lock_mapping: true,
+                    carrier_applied: false,
                 });
             }
         }
@@ -873,6 +970,86 @@ impl CapsLockHidGuard {
         }
     }
 
+    fn sync_custom_mappings_for_frontmost(&mut self, apply_carrier: bool) {
+        let Some(prop_key) = cf_string("UserKeyMapping") else {
+            return;
+        };
+        let mut any_failed = false;
+
+        if apply_carrier {
+            let (Some(src_key), Some(dst_key), Some(src_val), Some(dst_val)) = (
+                cf_string("HIDKeyboardModifierMappingSrc"),
+                cf_string("HIDKeyboardModifierMappingDst"),
+                cf_number_i64(HID_USAGE_CAPS_LOCK),
+                cf_number_i64(HID_USAGE_F20_CARRIER),
+            ) else {
+                return;
+            };
+            for snap in &mut self.snapshots {
+                if !snap.has_custom_caps_lock_mapping || snap.carrier_applied {
+                    continue;
+                }
+                let Some(updated) = build_carrier_mapping(
+                    snap.previous_mapping.as_ref(),
+                    &src_key,
+                    &dst_key,
+                    &src_val,
+                    &dst_val,
+                ) else {
+                    any_failed = true;
+                    continue;
+                };
+                let ok = unsafe {
+                    IOHIDServiceClientSetProperty(
+                        snap.service.as_ptr(),
+                        prop_key.as_const_ptr(),
+                        updated.as_const_ptr(),
+                    ) != 0
+                };
+                if ok {
+                    snap.carrier_applied = true;
+                } else {
+                    any_failed = true;
+                }
+            }
+        } else {
+            let empty_array = OwnedCf::from_create(unsafe {
+                CFArrayCreateMutable(ptr::null(), 0, &raw const kCFTypeArrayCallBacks)
+            });
+            let mut failed_restores: Vec<(i64, Option<OwnedCf>)> = Vec::new();
+            for snap in &mut self.snapshots {
+                if !snap.has_custom_caps_lock_mapping || !snap.carrier_applied {
+                    continue;
+                }
+                let ok = restore_snapshot_mapping(
+                    snap.service.as_ptr(),
+                    snap.previous_mapping.as_ref(),
+                    &prop_key,
+                    empty_array.as_ref(),
+                );
+                if ok {
+                    snap.carrier_applied = false;
+                } else {
+                    any_failed = true;
+                    if let Some(reg_id) = snap.registry_id {
+                        let prev_clone = snap
+                            .previous_mapping
+                            .as_ref()
+                            .and_then(|p| OwnedCf::from_retain(p.as_const_ptr()));
+                        failed_restores.push((reg_id, prev_clone));
+                    }
+                }
+            }
+            if !failed_restores.is_empty() {
+                restore_failed_by_registry_id(&failed_restores, &prop_key, empty_array.as_ref());
+            }
+        }
+
+        if any_failed {
+            self.engage_or_refresh(apply_carrier);
+        }
+    }
+
     fn restore_mappings_keep_client(&mut self) {
         self.last_error = None;
         let snapshots = std::mem::take(&mut self.snapshots);
@@ -887,27 +1064,23 @@ impl CapsLockHidGuard {
         let mut failed_restores: Vec<(i64, Option<OwnedCf>)> = Vec::new();
         if let Some(ref prop_key) = prop_key {
             for snap in snapshots {
-                let restore_value = snap
-                    .previous_mapping
-                    .as_ref()
-                    .map(OwnedCf::as_const_ptr)
-                    .or_else(|| empty_array.as_ref().map(OwnedCf::as_const_ptr));
-                let ok = if let Some(val) = restore_value {
-                    unsafe {
-                        IOHIDServiceClientSetProperty(
-                            snap.service.as_ptr(),
-                            prop_key.as_const_ptr(),
-                            val,
-                        ) != 0
-                    }
-                } else {
-                    false
-                };
                 let ServiceSnapshot {
                     registry_id,
                     service,
                     previous_mapping,
+                    carrier_applied,
+                    ..
                 } = snap;
+                if !carrier_applied {
+                    drop(service);
+                    continue;
+                }
+                let ok = restore_snapshot_mapping(
+                    service.as_ptr(),
+                    previous_mapping.as_ref(),
+                    prop_key,
+                    empty_array.as_ref(),
+                );
                 drop(service);
                 if !ok && let Some(reg_id) = registry_id {
                     failed_restores.push((reg_id, previous_mapping));
@@ -1102,54 +1275,84 @@ thread_local! {
     static STATE: RefCell<TapState> = RefCell::new(TapState::new());
 }
 
-fn physical_modifiers_from_hid(
-    hid_flags: u64,
-    key_down: impl Fn(u16) -> bool,
-) -> PhysicalModifiers {
+fn physical_modifiers_from_flags(flags: u64) -> PhysicalModifiers {
     let mut generic = 0u8;
-    let mut sides = 0u8;
-    for (bit, &(family_flag, left_key, left_side, right_key, right_side)) in
-        MODIFIER_FAMILY_KEYS.iter().enumerate()
-    {
-        if (hid_flags & family_flag) != 0 {
+    for (bit, &mask) in MODIFIER_FLAGS.iter().enumerate() {
+        if (flags & mask) != 0 {
             generic |= 1u8 << bit;
-            if key_down(left_key) {
-                sides |= left_side;
-            }
-            if key_down(right_key) {
-                sides |= right_side;
-            }
+        }
+    }
+    let mut sides = 0u8;
+    for &(side_bit, device_mask, _) in &SIDE_DEVICE_FLAGS {
+        if (flags & device_mask) != 0 {
+            sides |= side_bit;
         }
     }
     PhysicalModifiers::new(sides, generic)
 }
 
-fn reconcile_physical_mods_for_flag_key(
-    mut physical_mods: PhysicalModifiers,
-    key: u16,
-    pressed: bool,
-) -> PhysicalModifiers {
-    let side_bit = side_mask_for_key(key);
-    if side_bit == 0 {
-        return physical_mods;
-    }
-    if pressed {
-        physical_mods.sides |= side_bit;
+fn side_or_generic_pressed(flags: u64, this_side: u64, both_sides: u64, generic_mask: u64) -> bool {
+    if (flags & this_side) != 0 {
+        true
+    } else if (flags & both_sides) == 0 {
+        (flags & generic_mask) != 0
     } else {
-        physical_mods.sides &= !side_bit;
+        false
     }
-    let mut generic = physical_mods.generic;
-    for (bit, &(_, _, left_side, _, right_side)) in MODIFIER_FAMILY_KEYS.iter().enumerate() {
-        let family_sides = left_side | right_side;
-        if (side_bit & family_sides) != 0 {
-            if (physical_mods.sides & family_sides) != 0 {
-                generic |= 1u8 << bit;
-            } else {
-                generic &= !(1u8 << bit);
-            }
-        }
+}
+
+fn modifier_pressed_from_flags(key: u16, flags: u64) -> Option<bool> {
+    match key {
+        KEY_LEFT_SHIFT => Some(side_or_generic_pressed(
+            flags,
+            NX_DEVICELSHIFTKEYMASK,
+            NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
+            K_CG_EVENT_FLAG_MASK_SHIFT,
+        )),
+        KEY_RIGHT_SHIFT => Some(side_or_generic_pressed(
+            flags,
+            NX_DEVICERSHIFTKEYMASK,
+            NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
+            K_CG_EVENT_FLAG_MASK_SHIFT,
+        )),
+        KEY_LEFT_CONTROL => Some(side_or_generic_pressed(
+            flags,
+            NX_DEVICELCTLKEYMASK,
+            NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
+            K_CG_EVENT_FLAG_MASK_CONTROL,
+        )),
+        KEY_RIGHT_CONTROL => Some(side_or_generic_pressed(
+            flags,
+            NX_DEVICERCTLKEYMASK,
+            NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
+            K_CG_EVENT_FLAG_MASK_CONTROL,
+        )),
+        KEY_LEFT_OPTION => Some(side_or_generic_pressed(
+            flags,
+            NX_DEVICELALTKEYMASK,
+            NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK,
+            K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        )),
+        KEY_RIGHT_OPTION => Some(side_or_generic_pressed(
+            flags,
+            NX_DEVICERALTKEYMASK,
+            NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK,
+            K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        )),
+        KEY_LEFT_COMMAND => Some(side_or_generic_pressed(
+            flags,
+            NX_DEVICELCMDKEYMASK,
+            NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK,
+            K_CG_EVENT_FLAG_MASK_COMMAND,
+        )),
+        KEY_RIGHT_COMMAND => Some(side_or_generic_pressed(
+            flags,
+            NX_DEVICERCMDKEYMASK,
+            NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK,
+            K_CG_EVENT_FLAG_MASK_COMMAND,
+        )),
+        _ => None,
     }
-    PhysicalModifiers::new(physical_mods.sides, generic)
 }
 
 fn flags_from_effective(alpha_shift_flag: u64, effective: EffectiveModifiers) -> u64 {
@@ -1508,7 +1711,14 @@ enum HidSyncDecision {
     None,
     ReleaseAll,
     PauseKeepClient,
-    Engage { clear_caps_lock: bool },
+    Engage {
+        clear_caps_lock: bool,
+        app_uses_caps: bool,
+    },
+    SyncCustomMappings {
+        apply_carrier: bool,
+        clear_caps_lock: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1520,6 +1730,7 @@ struct HidSyncInput {
     has_resources: bool,
     is_active: bool,
     has_failure: bool,
+    custom_mappings_need_sync: bool,
     force_refresh: bool,
 }
 
@@ -1541,6 +1752,12 @@ fn decide_hid_sync(input: HidSyncInput) -> HidSyncDecision {
     if (!input.is_active && !input.has_failure) || input.force_refresh {
         HidSyncDecision::Engage {
             clear_caps_lock: input.uses_caps_lock_for_frontmost,
+            app_uses_caps: input.uses_caps_lock_for_frontmost,
+        }
+    } else if input.custom_mappings_need_sync {
+        HidSyncDecision::SyncCustomMappings {
+            apply_carrier: input.uses_caps_lock_for_frontmost,
+            clear_caps_lock: input.uses_caps_lock_for_frontmost,
         }
     } else {
         HidSyncDecision::None
@@ -1549,6 +1766,12 @@ fn decide_hid_sync(input: HidSyncInput) -> HidSyncDecision {
 
 enum HidSyncAction {
     Engage {
+        clear_caps_lock: bool,
+        app_uses_caps: bool,
+        guard: CapsLockHidGuard,
+    },
+    SyncCustomMappings {
+        apply_carrier: bool,
         clear_caps_lock: bool,
         guard: CapsLockHidGuard,
     },
@@ -1559,16 +1782,18 @@ enum HidSyncAction {
 fn sync_caps_lock_hid_on_main(secure_input: bool, force_refresh: bool) {
     let action = STATE.with(|cell| {
         let mut state = cell.borrow_mut();
+        let app_uses_caps = state
+            .engine
+            .uses_caps_lock_for_app(state.frontmost_bundle_id.as_deref());
         let decision = decide_hid_sync(HidSyncInput {
             running: state.is_running(),
             uses_caps_lock: state.engine.uses_caps_lock(),
-            uses_caps_lock_for_frontmost: state
-                .engine
-                .uses_caps_lock_for_app(state.frontmost_bundle_id.as_deref()),
+            uses_caps_lock_for_frontmost: app_uses_caps,
             secure_input,
             has_resources: state.caps_lock_hid.has_resources(),
             is_active: state.caps_lock_hid.is_active(),
             has_failure: state.caps_lock_hid.failure_detail().is_some(),
+            custom_mappings_need_sync: state.caps_lock_hid.custom_mappings_need_sync(app_uses_caps),
             force_refresh,
         });
         match decision {
@@ -1579,13 +1804,26 @@ fn sync_caps_lock_hid_on_main(secure_input: bool, force_refresh: bool) {
             HidSyncDecision::PauseKeepClient => Some(HidSyncAction::PauseKeepClient(
                 std::mem::take(&mut state.caps_lock_hid),
             )),
-            HidSyncDecision::Engage { clear_caps_lock } => Some(HidSyncAction::Engage {
+            HidSyncDecision::Engage {
+                clear_caps_lock,
+                app_uses_caps,
+            } => Some(HidSyncAction::Engage {
+                clear_caps_lock,
+                app_uses_caps,
+                guard: std::mem::take(&mut state.caps_lock_hid),
+            }),
+            HidSyncDecision::SyncCustomMappings {
+                apply_carrier,
+                clear_caps_lock,
+            } => Some(HidSyncAction::SyncCustomMappings {
+                apply_carrier,
                 clear_caps_lock,
                 guard: std::mem::take(&mut state.caps_lock_hid),
             }),
         }
     });
 
+    let mut reschedule_sync = false;
     match action {
         None => {}
         Some(HidSyncAction::ReleaseAll(mut guard)) => {
@@ -1611,19 +1849,53 @@ fn sync_caps_lock_hid_on_main(secure_input: bool, force_refresh: bool) {
         }
         Some(HidSyncAction::Engage {
             clear_caps_lock,
+            app_uses_caps,
             mut guard,
         }) => {
             // Clear latched CapsLock lock state before UserKeyMapping intercepts physical CapsLock.
             if clear_caps_lock {
                 clear_caps_lock_state_if_on_on_main();
             }
-            guard.engage_or_refresh();
+            guard.engage_or_refresh(app_uses_caps);
             let latest_secure = is_secure_event_input_enabled();
             let rejected = STATE.with(|cell| {
                 let mut state = cell.borrow_mut();
                 let still_wanted =
                     state.is_running() && !latest_secure && state.engine.uses_caps_lock();
                 if still_wanted && !state.caps_lock_hid.has_resources() {
+                    let latest_app_uses = state
+                        .engine
+                        .uses_caps_lock_for_app(state.frontmost_bundle_id.as_deref());
+                    reschedule_sync = guard.custom_mappings_need_sync(latest_app_uses);
+                    state.caps_lock_hid = guard;
+                    None
+                } else {
+                    Some(guard)
+                }
+            });
+            if let Some(mut stale) = rejected {
+                stale.restore_all();
+            }
+        }
+        Some(HidSyncAction::SyncCustomMappings {
+            apply_carrier,
+            clear_caps_lock,
+            mut guard,
+        }) => {
+            if clear_caps_lock {
+                clear_caps_lock_state_if_on_on_main();
+            }
+            guard.sync_custom_mappings_for_frontmost(apply_carrier);
+            let latest_secure = is_secure_event_input_enabled();
+            let rejected = STATE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                let still_wanted =
+                    state.is_running() && !latest_secure && state.engine.uses_caps_lock();
+                if still_wanted && !state.caps_lock_hid.has_resources() {
+                    let latest_app_uses = state
+                        .engine
+                        .uses_caps_lock_for_app(state.frontmost_bundle_id.as_deref());
+                    reschedule_sync = guard.custom_mappings_need_sync(latest_app_uses);
                     state.caps_lock_hid = guard;
                     None
                 } else {
@@ -1635,27 +1907,37 @@ fn sync_caps_lock_hid_on_main(secure_input: bool, force_refresh: bool) {
             }
         }
     }
+    if reschedule_sync {
+        schedule_caps_lock_hid_sync(false);
+    }
 }
 
 fn handle_frontmost_app_changed_on_main(bundle_id: Option<String>) {
     let secure_input = is_secure_event_input_enabled();
-    let (release_caps_lock, clear_caps_lock) = STATE.with(|cell| {
+    let (release_caps_lock, clear_caps_lock, needs_custom_hid_sync) = STATE.with(|cell| {
         let mut state = cell.borrow_mut();
         state.frontmost_bundle_id = bundle_id;
         if !state.is_running() {
-            return (false, false);
+            return (false, false, false);
         }
         let app_uses_caps = state
             .engine
             .uses_caps_lock_for_app(state.frontmost_bundle_id.as_deref());
         let release_caps = !app_uses_caps && state.engine.is_key_active(KEY_CAPS_LOCK);
-        let clear_caps = !secure_input && app_uses_caps && state.caps_lock_hid.is_active();
-        (release_caps, clear_caps)
+        let needs_custom_sync =
+            !secure_input && state.caps_lock_hid.custom_mappings_need_sync(app_uses_caps);
+        let clear_caps = !needs_custom_sync
+            && !secure_input
+            && app_uses_caps
+            && state.caps_lock_hid.has_carrier_applied();
+        (release_caps, clear_caps, needs_custom_sync)
     });
     if release_caps_lock {
         release_all_on_main();
     }
-    if clear_caps_lock {
+    if needs_custom_hid_sync {
+        schedule_caps_lock_hid_sync(false);
+    } else if clear_caps_lock {
         clear_caps_lock_state_if_on_on_main();
     }
 }
@@ -1718,14 +2000,8 @@ fn translate_event(proxy: *mut c_void, event_type: u32, event: *mut c_void) -> *
     let timestamp = unsafe { CGEventGetTimestamp(event) };
     let timestamp_ms = timestamp / 1_000_000;
     let input_flags = unsafe { CGEventGetFlags(event) };
-
-    // Read physical modifiers from HIDSystemState so WindowServer's CombinedSessionState
-    // never feeds our own synthetic virtual modifiers back into subsequent hardware events.
-    let hid_flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
-    let alpha_shift_flag = hid_flags & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT;
-    let base_physical_mods = physical_modifiers_from_hid(hid_flags, |key| unsafe {
-        CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, key)
-    });
+    let alpha_shift_flag = input_flags & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT;
+    let physical_mods = physical_modifiers_from_flags(input_flags);
 
     let (
         is_carrier_event,
@@ -1742,7 +2018,7 @@ fn translate_event(proxy: *mut c_void, event_type: u32, event: *mut c_void) -> *
             needs_sync = state.engine.uses_caps_lock() && !state.caps_lock_hid.is_active();
         }
 
-        let is_carrier = state.caps_lock_hid.is_active()
+        let is_carrier = state.caps_lock_hid.has_carrier_applied()
             && raw_key == KEY_CAPSLOCK_CARRIER
             && (event_type == K_CG_EVENT_KEY_DOWN || event_type == K_CG_EVENT_KEY_UP);
         let logical_key = if is_carrier { KEY_CAPS_LOCK } else { raw_key };
@@ -1750,7 +2026,11 @@ fn translate_event(proxy: *mut c_void, event_type: u32, event: *mut c_void) -> *
         if event_type == K_CG_EVENT_FLAGS_CHANGED && logical_key == KEY_CAPS_LOCK {
             // Native macOS CapsLock FlagsChanged uses latched ALPHA_SHIFT semantics without
             // key-up; pass through and trigger async HID refresh for newly attached keyboards.
-            let needs_refresh = state.engine.uses_caps_lock();
+            let needs_refresh = state.engine.uses_caps_lock()
+                && (!state.caps_lock_hid.is_active()
+                    || state
+                        .engine
+                        .uses_caps_lock_for_app(state.frontmost_bundle_id.as_deref()));
             return (
                 false,
                 false,
@@ -1769,18 +2049,18 @@ fn translate_event(proxy: *mut c_void, event_type: u32, event: *mut c_void) -> *
                 };
                 InputEvent::KeyDown {
                     key: logical_key,
-                    physical_mods: base_physical_mods,
+                    physical_mods,
                     is_autorepeat: autorepeat,
                     timestamp_ms,
                 }
             }
             K_CG_EVENT_KEY_UP => InputEvent::KeyUp {
                 key: logical_key,
-                physical_mods: base_physical_mods,
+                physical_mods,
                 timestamp_ms,
             },
             K_CG_EVENT_FLAGS_CHANGED => {
-                if !is_modifier_key(logical_key) {
+                let Some(pressed) = modifier_pressed_from_flags(logical_key, input_flags) else {
                     return (
                         false,
                         false,
@@ -1789,12 +2069,7 @@ fn translate_event(proxy: *mut c_void, event_type: u32, event: *mut c_void) -> *
                         None,
                         EngineDecision::PassThrough,
                     );
-                }
-                let pressed = unsafe {
-                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, logical_key)
                 };
-                let physical_mods =
-                    reconcile_physical_mods_for_flag_key(base_physical_mods, logical_key, pressed);
                 InputEvent::FlagsChanged {
                     key: logical_key,
                     pressed,
@@ -2000,7 +2275,6 @@ fn running_status_snapshot(
             rule_count,
             active_lease_id,
             error: None,
-            hid_mapping_unavailable: None,
         };
     }
     if uses_caps_lock && !hid_active {
@@ -2014,7 +2288,6 @@ fn running_status_snapshot(
                     .unwrap_or("CapsLock HID UserKeyMapping is unavailable")
                     .to_owned(),
             ),
-            hid_mapping_unavailable: Some(true),
         };
     }
     StatusSnapshot {
@@ -2023,7 +2296,6 @@ fn running_status_snapshot(
         rule_count,
         active_lease_id,
         error: None,
-        hid_mapping_unavailable: None,
     }
 }
 
@@ -2039,7 +2311,6 @@ fn active_status_snapshot(
             rule_count: 0,
             active_lease_id: None,
             error: None,
-            hid_mapping_unavailable: None,
         };
     }
     running_status_snapshot(
@@ -2066,7 +2337,6 @@ fn observe_status_on_main(caller_owner: Option<&str>) -> StatusSnapshot {
             rule_count: 0,
             active_lease_id: None,
             error: None,
-            hid_mapping_unavailable: None,
         };
     }
 
@@ -2078,7 +2348,6 @@ fn observe_status_on_main(caller_owner: Option<&str>) -> StatusSnapshot {
             rule_count: 0,
             active_lease_id: None,
             error: None,
-            hid_mapping_unavailable: None,
         };
     }
 
@@ -2140,7 +2409,6 @@ pub(crate) fn apply_async(
                     rule_count: 0,
                     active_lease_id: None,
                     error: None,
-                    hid_mapping_unavailable: None,
                 },
             );
             return;
@@ -2160,7 +2428,6 @@ pub(crate) fn apply_async(
                     rule_count: 0,
                     active_lease_id: None,
                     error: None,
-                    hid_mapping_unavailable: None,
                 },
             );
             return;
@@ -2210,7 +2477,6 @@ pub(crate) fn invalid_rules_async(owner: String, error: String, call: HostCall) 
                 },
                 active_lease_id: visible_lease_for(&state, Some(&owner)),
                 error: Some(error),
-                hid_mapping_unavailable: None,
             }
         });
         resolve_snapshot(call, current);
@@ -2300,30 +2566,43 @@ mod tests {
     }
 
     #[test]
-    fn hid_physical_modifiers_decouple_from_combined_session_state_and_preserve_non_modifiers() {
-        // Blocking #2 regression: when HIDSystemState has no modifiers held, even if
-        // CombinedSessionState had synthetic Control, physical_modifiers_from_hid returns 0.
+    fn event_snapshot_flag_parsing_handles_device_sides_remote_generic_and_non_modifiers() {
         assert_eq!(
-            physical_modifiers_from_hid(0, |_| false),
+            physical_modifiers_from_flags(0),
             PhysicalModifiers::new(0, 0)
         );
         assert_eq!(
-            physical_modifiers_from_hid(K_CG_EVENT_FLAG_MASK_CONTROL, |k| k == KEY_RIGHT_CONTROL),
+            physical_modifiers_from_flags(K_CG_EVENT_FLAG_MASK_CONTROL | NX_DEVICERCTLKEYMASK),
             PhysicalModifiers::new(SIDE_RIGHT_CONTROL, MOD_CONTROL)
         );
-        // Generic-only fallback when HID flags set Control without side key state.
+        // Remote/non-HID events may carry generic modifier flags without NX_DEVICE* side bits.
         assert_eq!(
-            physical_modifiers_from_hid(K_CG_EVENT_FLAG_MASK_CONTROL, |_| false),
+            physical_modifiers_from_flags(K_CG_EVENT_FLAG_MASK_CONTROL),
             PhysicalModifiers::new(0, MOD_CONTROL)
         );
         assert_eq!(
-            reconcile_physical_mods_for_flag_key(
-                PhysicalModifiers::new(SIDE_RIGHT_CONTROL, MOD_CONTROL),
+            modifier_pressed_from_flags(
                 KEY_RIGHT_CONTROL,
-                false,
+                K_CG_EVENT_FLAG_MASK_CONTROL | NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
             ),
-            PhysicalModifiers::new(0, 0)
+            Some(true)
         );
+        assert_eq!(
+            modifier_pressed_from_flags(
+                KEY_RIGHT_CONTROL,
+                K_CG_EVENT_FLAG_MASK_CONTROL | NX_DEVICELCTLKEYMASK,
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            modifier_pressed_from_flags(KEY_LEFT_CONTROL, K_CG_EVENT_FLAG_MASK_CONTROL),
+            Some(true)
+        );
+        assert_eq!(
+            modifier_pressed_from_flags(KEY_LEFT_CONTROL, 0),
+            Some(false)
+        );
+        assert_eq!(modifier_pressed_from_flags(KEY_CAPS_LOCK, 0), None);
 
         let preserved = K_CG_EVENT_FLAG_MASK_NUMERIC_PAD
             | K_CG_EVENT_FLAG_MASK_SECONDARY_FN
@@ -2418,7 +2697,6 @@ mod tests {
             state.caps_lock_hid.failure_detail(),
         );
         assert_eq!(degraded.status, StatusCode::HidMappingUnavailable);
-        assert_eq!(degraded.hid_mapping_unavailable, Some(true));
         assert_eq!(
             degraded.error.as_deref(),
             Some("no HID keyboard devices found")
@@ -2428,7 +2706,6 @@ mod tests {
         let healthy =
             running_status_snapshot(1, Some("lease-1".to_owned()), false, true, true, None);
         assert_eq!(healthy.status, StatusCode::Active);
-        assert_eq!(healthy.hid_mapping_unavailable, None);
         assert_eq!(healthy.error, None);
 
         // Watchdog ticks must not re-poll IOKit after HID mapping failed, while explicit refresh
@@ -2441,6 +2718,7 @@ mod tests {
             has_resources: true,
             is_active: false,
             has_failure: true,
+            custom_mappings_need_sync: false,
             force_refresh: false,
         };
         assert_eq!(decide_hid_sync(failed_base), HidSyncDecision::None);
@@ -2451,6 +2729,7 @@ mod tests {
             }),
             HidSyncDecision::Engage {
                 clear_caps_lock: true,
+                app_uses_caps: true,
             }
         );
         assert_eq!(
@@ -2460,6 +2739,7 @@ mod tests {
             }),
             HidSyncDecision::Engage {
                 clear_caps_lock: true,
+                app_uses_caps: true,
             }
         );
 
@@ -2480,6 +2760,7 @@ mod tests {
             }),
             HidSyncDecision::Engage {
                 clear_caps_lock: true,
+                app_uses_caps: true,
             }
         );
         assert_eq!(
@@ -2490,14 +2771,51 @@ mod tests {
             }),
             HidSyncDecision::Engage {
                 clear_caps_lock: false,
+                app_uses_caps: false,
+            }
+        );
+
+        // Switching apps with no custom CapsLock mapping stays zero-overhead (None);
+        // when a keyboard has a custom CapsLock mapping, switching out restores it and
+        // switching back re-applies the F20 carrier and clears latched CapsLock.
+        assert_eq!(
+            decide_hid_sync(HidSyncInput {
+                uses_caps_lock_for_frontmost: false,
+                custom_mappings_need_sync: false,
+                ..active_base
+            }),
+            HidSyncDecision::None
+        );
+        assert_eq!(
+            decide_hid_sync(HidSyncInput {
+                uses_caps_lock_for_frontmost: false,
+                custom_mappings_need_sync: true,
+                ..active_base
+            }),
+            HidSyncDecision::SyncCustomMappings {
+                apply_carrier: false,
+                clear_caps_lock: false,
+            }
+        );
+        assert_eq!(
+            decide_hid_sync(HidSyncInput {
+                uses_caps_lock_for_frontmost: true,
+                custom_mappings_need_sync: true,
+                ..active_base
+            }),
+            HidSyncDecision::SyncCustomMappings {
+                apply_carrier: true,
+                clear_caps_lock: true,
             }
         );
     }
 
     #[test]
-    fn sanitize_previous_mapping_strips_sigkill_capslock_f20_residue_only() {
+    fn sanitize_and_detect_custom_caps_lock_mappings() {
         let src_key = cf_string("HIDKeyboardModifierMappingSrc").unwrap();
         let dst_key = cf_string("HIDKeyboardModifierMappingDst").unwrap();
+
+        assert!(!has_custom_caps_lock_mapping(None, &src_key));
 
         let only_residue = OwnedCf::from_create(unsafe {
             CFArrayCreateMutable(ptr::null(), 1, &raw const kCFTypeArrayCallBacks)
@@ -2510,7 +2828,28 @@ mod tests {
             HID_USAGE_F20_CARRIER,
         );
         unsafe { CFArrayAppendValue(only_residue.as_ptr(), residue.as_const_ptr()) };
-        assert!(sanitize_previous_mapping(Some(&only_residue), &src_key, &dst_key).is_none());
+        let (cleaned_residue, had_residue) =
+            sanitize_previous_mapping(Some(&only_residue), &src_key, &dst_key);
+        assert!(cleaned_residue.is_none());
+        assert!(had_residue);
+        assert!(!has_custom_caps_lock_mapping(
+            cleaned_residue.as_ref(),
+            &src_key
+        ));
+
+        let other_only = OwnedCf::from_create(unsafe {
+            CFArrayCreateMutable(ptr::null(), 1, &raw const kCFTypeArrayCallBacks)
+        })
+        .unwrap();
+        let opt_to_cmd = make_mapping_entry(&src_key, &dst_key, 0x0007_0000_00E2, 0x0007_0000_00E3);
+        unsafe { CFArrayAppendValue(other_only.as_ptr(), opt_to_cmd.as_const_ptr()) };
+        let (cleaned_other, had_other_residue) =
+            sanitize_previous_mapping(Some(&other_only), &src_key, &dst_key);
+        assert!(!had_other_residue);
+        assert!(!has_custom_caps_lock_mapping(
+            cleaned_other.as_ref(),
+            &src_key
+        ));
 
         let mixed = OwnedCf::from_create(unsafe {
             CFArrayCreateMutable(ptr::null(), 2, &raw const kCFTypeArrayCallBacks)
@@ -2522,8 +2861,12 @@ mod tests {
             CFArrayAppendValue(mixed.as_ptr(), residue.as_const_ptr());
             CFArrayAppendValue(mixed.as_ptr(), user_caps_esc.as_const_ptr());
         }
-        let cleaned = sanitize_previous_mapping(Some(&mixed), &src_key, &dst_key).unwrap();
-        assert_eq!(unsafe { CFArrayGetCount(cleaned.as_const_ptr()) }, 1);
+        let (cleaned_mixed, had_mixed_residue) =
+            sanitize_previous_mapping(Some(&mixed), &src_key, &dst_key);
+        assert!(had_mixed_residue);
+        let cleaned_mixed = cleaned_mixed.unwrap();
+        assert_eq!(unsafe { CFArrayGetCount(cleaned_mixed.as_const_ptr()) }, 1);
+        assert!(has_custom_caps_lock_mapping(Some(&cleaned_mixed), &src_key));
     }
 
     #[test]
