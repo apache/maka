@@ -286,6 +286,7 @@ export function renderInnoSetupScript({
   setupBaseName,
   version,
   iconPath,
+  wizardSmallImagePath = null,
   channel = 'nightly',
 }) {
   assertChannel(channel, version);
@@ -317,12 +318,20 @@ export function renderInnoSetupScript({
     'OutputBaseFilename=' + esc(setupBaseName),
     'Compression=lzma2',
     'SolidCompression=yes',
-    'WizardStyle=modern',
+    'WizardStyle=modern dynamic',
     'CloseApplications=force',
     'ChangesEnvironment=yes',
     'UninstallDisplayIcon={app}\\maka-desktop-shell.exe',
     isRelease ? 'UninstallDisplayName=Maka' : 'UninstallDisplayName=Maka (Nightly)',
     ...(iconPath ? ['SetupIconFile=' + esc(iconPath)] : []),
+    ...(wizardSmallImagePath
+      ? [
+          'WizardSmallImageFile=' + esc(wizardSmallImagePath),
+          'WizardSmallImageFileDynamicDark=' + esc(wizardSmallImagePath),
+          'WizardSmallImageBackColor=clNone',
+          'WizardSmallImageBackColorDynamicDark=clNone',
+        ]
+      : []),
     '',
     '[Tasks]',
     'Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked',
@@ -366,6 +375,18 @@ export function renderInnoSetupScript({
     "  if (Length(Paths) > 0) and (Paths[1] = ';') then Delete(Paths, 1, 1);",
     "  if (Length(Paths) > 0) and (Paths[Length(Paths)] = ';') then Delete(Paths, Length(Paths), 1);",
     "  RegWriteExpandStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Paths);",
+    'end;',
+    '',
+    'procedure InitializeWizard();',
+    'var ExtraOffset: Integer;',
+    'begin',
+    '  { TNewCheckListBox derives checkbox indent from the unscaled 13px OBM_CHECKBOXES bitmap,',
+    '    while native UXTheme paints DPI-scaled checkboxes; compensate Offset at >100% DPI. }',
+    '  ExtraOffset := ScaleX(13) - 13;',
+    '  if ExtraOffset > 0 then begin',
+    '    WizardForm.TasksList.Offset := WizardForm.TasksList.Offset + ExtraOffset;',
+    '    WizardForm.RunList.Offset := WizardForm.RunList.Offset + ExtraOffset;',
+    '  end;',
     'end;',
     '',
     'procedure CurStepChanged(CurStep: TSetupStep);',
@@ -576,6 +597,7 @@ export async function packageNightly({
 
       const issPath = join(stage, 'Maka.iss');
       const iconPath = join(repositoryRoot, 'products/maka/desktop-shell/maka.ico');
+      const wizardSmallImagePath = join(repositoryRoot, 'assets/logo.png');
       const setupBaseName = installerName.replace(/\.exe$/iu, '');
       await writeFile(
         issPath,
@@ -585,6 +607,7 @@ export async function packageNightly({
           setupBaseName,
           version,
           iconPath: existsSync(iconPath) ? iconPath : null,
+          wizardSmallImagePath,
           channel,
         }),
         'utf8',

@@ -76,11 +76,20 @@ test('renderInnoSetupScript configures per-user install and user PATH without el
     setupBaseName: 'Maka-nightly-windows-x64-setup',
     version: '0.2.0-nightly.20261121.7',
     iconPath: 'C:\\build\\maka.ico',
+    wizardSmallImagePath: 'C:\\build\\logo.png',
   });
   assert.match(script, /PrivilegesRequired=lowest/);
   assert.match(script, /DefaultDirName=\{localappdata\}\\Programs\\Maka/);
   assert.match(script, /UninstallFilesDir=\{localappdata\}\\Programs\\Maka-Uninstall/);
+  assert.match(script, /WizardStyle=modern dynamic/);
+  assert.match(script, /WizardSmallImageFile=C:\\build\\logo\.png/);
+  assert.match(script, /WizardSmallImageFileDynamicDark=C:\\build\\logo\.png/);
+  assert.match(script, /WizardSmallImageBackColor=clNone/);
+  assert.match(script, /WizardSmallImageBackColorDynamicDark=clNone/);
   assert.match(script, /AppUserModelID: "org\.apache\.maka\.desktop"/);
+  assert.match(script, /InitializeWizard\(\)/);
+  assert.match(script, /WizardForm\.TasksList\.Offset/);
+  assert.match(script, /WizardForm\.RunList\.Offset/);
   assert.match(script, /AddDirToUserPath/);
 });
 
