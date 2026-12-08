@@ -32,8 +32,6 @@ fn eligible_input(
     kind: &str,
     original: bool,
     queue: Option<&QueueEntry>,
-    digest: &str,
-    indexed: Option<&str>,
     basis: Option<PermissionBasis>,
 ) -> bool {
     use maka_agent_facts::memory::MemoryAdmission::{Disabled, Enabled};
@@ -46,7 +44,7 @@ fn eligible_input(
         return false;
     }
     let Some(entry) = queue else {
-        return original && admitted && spec.input.digest == digest;
+        return original && admitted;
     };
     let queued = &entry.request.spec;
     let bound = basis == Some(spec.permission_basis)
@@ -54,9 +52,7 @@ fn eligible_input(
         && spec.workspace == queued.workspace
         && spec.allowed_tools.is_none()
         && queued.allowed_tools.is_none();
-    matches!(queued.memory_admission, Enabled | Disabled)
-        && (original || steering && bound)
-        && (indexed == Some(digest) || admitted && indexed == Some(spec.input.digest.as_str()))
+    matches!(queued.memory_admission, Enabled | Disabled) && (original || steering && bound)
 }
 
 // Ignore attachments, quotes and preparation receipts when reading the original text.
@@ -115,6 +111,7 @@ pub struct Guard {
 pub struct AutomaticSource {
     pub(super) permission_basis: PermissionBasis,
     pub(super) epoch: u64,
+    pub(super) checkpoint: Option<super::automatic::Checkpoint>,
 }
 
 impl AutomaticSource {
@@ -161,9 +158,44 @@ pub(super) fn eligible_session(
     })
 }
 
+pub const AUTOMATIC_SOURCE_UNAVAILABLE: &str =
+    "automatic memory original user evidence is unavailable";
+
+pub fn automatic_source_cause(error: &StoreError) -> Option<&StoreError> {
+    match error.underlying() {
+        StoreError::StatementRejected { diagnostic, cause }
+            if diagnostic == AUTOMATIC_SOURCE_UNAVAILABLE =>
+        {
+            Some(cause.as_ref())
+        }
+        _ => None,
+    }
+}
+
 impl Guard {
+    fn source_error(&self, cause: StoreError) -> StoreError {
+        if self.automatic.is_some() {
+            StoreError::StatementRejected {
+                diagnostic: AUTOMATIC_SOURCE_UNAVAILABLE.into(),
+                cause: cause.into(),
+            }
+        } else {
+            cause
+        }
+    }
+
     pub fn check(&self, c: &Connection) -> Result<(), StoreError> {
-        crate::recall::checked_source_range(c, &self.cut.owner, &self.cut, self.after)?;
+        if let Some(checkpoint) = self
+            .automatic
+            .as_ref()
+            .and_then(|source| source.checkpoint.as_ref())
+        {
+            checkpoint
+                .check(c, &self.cut)
+                .map_err(|e| self.source_error(e))?;
+        }
+        crate::recall::checked_source_range(c, &self.cut.owner, &self.cut, self.after)
+            .map_err(|e| self.source_error(e))?;
         if !eligible_session(c, &self.cut.owner, &self.cut.session)?
             || self.after > self.cut.through_sequence
         {
@@ -186,16 +218,18 @@ impl Guard {
     ) -> Result<i64, StoreError> {
         if self.contains(r)
             && let Some(source) = self
-                .sources(c, &[(r.sequence, r.item_index)], None, usize::MAX)?
+                .sources(c, &[(r.sequence, r.item_index)], None, usize::MAX)
+                .map_err(|e| self.source_error(e))?
                 .sources
                 .pop()
             && source.reference(&self.cut.session, &r.quote).as_ref() == Some(r)
         {
-            return evidence_time(c, &r.session_id, source.request.as_deref(), source.at);
+            return evidence_time(c, &r.session_id, source.request.as_deref(), source.at)
+                .map_err(|e| self.source_error(e));
         }
-        Err(invalid(
+        Err(self.source_error(invalid(
             "memory extraction evidence does not match the authorized user text",
-        ))
+        )))
     }
 
     fn sources(
@@ -220,15 +254,15 @@ impl Guard {
             "SELECT d.body,h.fact_id,d.at,d.fields_json->>'$[0].end',d.sequence,d.ordinal,
                     d.message,q.request,d.body_ref_sequence,d.body_ref_start,d.body_ref_end,
                     h.kind,run.original_user_run,maka_content_bytes(spec.payload,spec.encoding),
-                    q.entry_json,d.references_json->>'$[0].digest'
+                    q.entry_json,d.references_json->>'$[0].digest',
+                    q.state='delivered' AND q.owner=run.owner AND q.accepted_run=h.run
              FROM json_each(?3) k CROSS JOIN agent_recall_messages d
              JOIN agent_session_history h ON h.sequence=d.sequence AND h.namespace_id=d.namespace_id AND h.run=d.run
              JOIN agent_run_specs run ON run.run=h.run JOIN contents spec ON spec.id=run.spec_content_id
              LEFT JOIN agent_queue_items q ON q.session=?2 AND q.message=d.message
              WHERE d.namespace_id=?1 AND d.sequence=k.value->>0 AND d.ordinal=k.value->>1
              AND h.historical=0 AND h.kind IN ('run_admitted','step_prepared','external_task_prepared')
-             AND d.role='\"user\"' AND d.origin_json IS NULL AND d.internal=0
-             AND (q.request IS NULL OR q.state='delivered' AND q.owner=run.owner AND q.accepted_run=h.run)")?;
+             AND d.role='\"user\"' AND d.origin_json IS NULL AND d.internal=0")?;
         let ns_id = crate::namespace::find_owner_id(c, &self.cut.owner, &self.cut.session)?
             .ok_or_else(|| invalid("memory extraction namespace missing"))?;
         let mut rows = stmt.query(params![
@@ -237,7 +271,9 @@ impl Guard {
             serde_json::to_string(positions)?
         ])?;
         let mut content = c.prepare_cached(
-            "SELECT maka_content_bytes(payload,encoding) FROM contents WHERE content_sha256=?",
+            "SELECT maka_content_bytes(b.payload,b.encoding) FROM contents b WHERE b.content_sha256=?1
+             AND (?2 IS NULL OR EXISTS(SELECT 1 FROM agent_queue_content_pins p
+                 WHERE p.session=?3 AND p.request=?2 AND p.content_id=b.id))",
         )?;
         while let Some(row) = rows.next()? {
             let kind: String = row.get(11)?;
@@ -249,6 +285,21 @@ impl Guard {
                 .map_err(rusqlite::Error::from)?
                 .map(serde_json::from_str)
                 .transpose()?;
+            if self.automatic.is_some()
+                && queue.is_none()
+                && c.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM agent_queue_events WHERE session=? AND id=?)",
+                )?
+                .query_row(
+                    params![
+                        self.cut.session,
+                        row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?
+                    ],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Err(invalid("automatic memory consumed message is unavailable"));
+            }
             if self
                 .automatic
                 .as_ref()
@@ -256,26 +307,38 @@ impl Guard {
             {
                 continue;
             }
-            let indexed_digest = row
-                .get_ref(15)?
-                .as_str_or_null()
-                .map_err(rusqlite::Error::from)?;
-            let Some(digest) = queue
-                .as_ref()
-                .map(|entry| entry.request.source.digest.as_str())
-                .or(indexed_digest)
-            else {
+            if queue.is_some() && !row.get::<_, bool>(16)? {
+                if self.automatic.is_some() {
+                    return Err(invalid(
+                        "automatic memory consumed message no longer matches its Run",
+                    ));
+                }
                 continue;
-            };
+            }
             if !eligible_input(
                 &spec,
                 &kind,
                 row.get(12)?,
                 queue.as_ref(),
-                digest,
-                indexed_digest,
                 self.background_steering_basis,
             ) {
+                continue;
+            }
+            let digest = queue.as_ref().map_or(spec.input.digest.as_str(), |entry| {
+                entry.request.source.digest.as_str()
+            });
+            let indexed = row
+                .get_ref(15)?
+                .as_str_or_null()
+                .map_err(rusqlite::Error::from)?;
+            if indexed != Some(digest)
+                && !(kind == "run_admitted" && indexed == Some(&spec.input.digest))
+            {
+                if self.automatic.is_some() {
+                    return Err(invalid(
+                        "automatic memory original source reference is unavailable",
+                    ));
+                }
                 continue;
             }
             let end = usize::try_from(row.get::<_, i64>(3)?)
@@ -285,21 +348,33 @@ impl Guard {
                 continue;
             }
             let ordinal = unsigned(row.get(5)?)?;
-            let mut payload = content.query([digest])?;
+            let retained_request = self
+                .automatic
+                .as_ref()
+                .and(queue.as_ref())
+                .map(|entry| entry.request.id.0.as_str());
+            let mut payload = content.query(params![digest, retained_request, self.cut.session])?;
             let row_content = payload
                 .next()?
                 .ok_or_else(|| invalid("memory extraction evidence content missing"))?;
-            let envelope: InputEnvelope = serde_json::from_slice(
-                row_content
-                    .get_ref(0)?
-                    .as_blob()
-                    .map_err(rusqlite::Error::from)?,
-            )?;
+            let bytes = row_content
+                .get_ref(0)?
+                .as_blob()
+                .map_err(rusqlite::Error::from)?;
+            if self.automatic.is_some() {
+                crate::session_history::check_bytes(bytes, digest)?;
+            }
+            let envelope: InputEnvelope = serde_json::from_slice(bytes)?;
             let Some(original) = envelope.user_text(
                 queue.is_some(),
                 row.get_ref(6)?.as_str().map_err(rusqlite::Error::from)?,
                 ordinal,
             ) else {
+                if self.automatic.is_some() {
+                    return Err(invalid(
+                        "automatic memory original user message is unavailable",
+                    ));
+                }
                 continue;
             };
             let sequence = unsigned(row.get(4)?)?;

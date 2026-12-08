@@ -29,6 +29,27 @@ use maka_capabilities::call::{Identity, Scope};
 use maka_plugin_core::operation::RecoveryRef;
 use workflow::{ExtractionAuthority, ExtractionStage};
 
+use maka_event_log::{StoreError, connection::BoxFuture};
+use stored::automatic::{CheckpointMemoryAuthority, CheckpointMemoryPolicy};
+
+pub(super) struct CheckpointPolicy(pub(super) Arc<maka_config::ConfigurationStore>);
+
+impl CheckpointMemoryPolicy for CheckpointPolicy {
+    fn acquire(&self) -> BoxFuture<'_, Result<CheckpointMemoryAuthority, StoreError>> {
+        Box::pin(async {
+            let authority = self
+                .0
+                .memory_authority()
+                .await
+                .map_err(std::io::Error::other)?;
+            Ok(CheckpointMemoryAuthority {
+                enabled_epoch: authority.enabled.then_some(authority.epoch),
+                guard: Arc::new(authority),
+            })
+        })
+    }
+}
+
 fn management(scope: &Scope) -> Result<(), String> {
     if !matches!(scope.identity, Identity::Native | Identity::Remote { .. }) {
         return Err("agent_memory_user_management_required".into());
@@ -978,6 +999,8 @@ impl Owner {
                                 "Auxiliary generation cancelled; read its original receipt".into(),
                             )))
                         }
+                        Err(auxiliary::Error::Model(maka_model::ModelError::LocalAuthorization(cause)))
+                            if cause == stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE => Err(failed(cause).into()),
                         Err(auxiliary::Error::Model(error)) if !error.cleanup_unconfirmed() => {
                             match error.failure_cause() {
                                 Some(cause) => {
@@ -1052,7 +1075,14 @@ impl Owner {
         owned.finish().await.map_err(|e| e.to_string())?;
         let generation = result
             .map_err(|_| "memory semantic resolution timed out")?
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| match error {
+                ToolError::Failed(cause)
+                    if cause == stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE =>
+                {
+                    cause
+                }
+                error => error.to_string(),
+            })?;
         if generation.finish_reason != maka_agent_facts::model::ModelFinishReason::Stop {
             return Err("memory semantic resolution incomplete".into());
         }

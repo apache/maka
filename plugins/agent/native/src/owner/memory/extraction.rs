@@ -95,6 +95,19 @@ pub(super) fn proposal_window(
         })
 }
 
+pub(super) fn source_read_error(
+    session: &str,
+    automatic: bool,
+    error: maka_event_log::StoreError,
+) -> String {
+    if automatic {
+        tracing::warn!(session, %error, "Automatic memory original user evidence could not be read");
+        stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE.into()
+    } else {
+        error.to_string()
+    }
+}
+
 pub(super) const RANGE_WINDOW_EXCEEDED: &str =
     "memory extraction range exceeds the selected model input window; select a smaller range";
 
@@ -259,13 +272,15 @@ impl Generation<'_> {
                 before,
             })
         };
+        let read_error =
+            |error| source_read_error(&input.session_id, guard.automatic.is_some(), error);
         let organize = matches!(input.intent, MemoryExtractionIntent::Organize);
         let mut sources = Vec::new();
         let mut bytes = 0;
         let mut before = None;
         let mut more = false;
         for _ in 0..MAX_PAGES {
-            let rows = page(before).await.map_err(|e| e.to_string())?;
+            let rows = page(before).await.map_err(read_error)?;
             before = rows.next;
             if organize && !rows.excluded_sequences.is_empty() {
                 return Err(oversized.into());
@@ -317,7 +332,7 @@ impl Generation<'_> {
             let mut cursor = locator_start;
             let mut skipped = false;
             for _ in 0..MAX_PAGES {
-                let rows = page(cursor).await.map_err(|e| e.to_string())?;
+                let rows = page(cursor).await.map_err(read_error)?;
                 cursor = rows.next;
                 skipped |= !rows.excluded_sequences.is_empty();
                 for source in rows.sources {

@@ -47,7 +47,9 @@ impl Owner {
             }
         };
         let owner = self.run_owner();
-        let mut completed = self.store.subscribe_topic(CommitTopic::RunFinished);
+        let mut ready = self
+            .store
+            .subscribe_topic(CommitTopic::AutomaticMemoryReady);
         let usage = maka_agent_state::usage::UsageStore::new(writer.clone());
         while let Err(error) = usage
             .recover_automatic_memory_usage(
@@ -80,7 +82,7 @@ impl Owner {
             let available = !recover && tasks.len() < MAX_ACTIVE_CLAIMS;
             let mut delay = None;
             if available {
-                completed.borrow_and_update();
+                ready.borrow_and_update();
                 let at = now();
                 match writer
                     .query(Ready {
@@ -134,7 +136,7 @@ impl Owner {
                         recover = true;
                     }
                 }
-                change = completed.changed(), if available => {
+                change = ready.changed(), if available => {
                     if change.is_err() { return; }
                     if tasks.is_empty() {
                         tokio::select! {
@@ -250,15 +252,6 @@ impl Owner {
             window,
             Some(workflow::AUTOMATIC_INPUT_TOKENS),
         );
-        maka_agent_state::recall::ensure_session_caught_up_through(
-            writer,
-            &self.run_owner(),
-            session,
-            Some(through),
-            Some(&self.stop),
-        )
-        .await
-        .map_err(infrastructure_failure)?;
         let current = self
             .session(session)
             .await
@@ -276,16 +269,30 @@ impl Owner {
             .has_bot_history(session)
             .await
             .map_err(infrastructure_failure)?;
-        plan.through = Some(
+        let fitted = async {
+            maka_agent_state::recall::ensure_session_caught_up_through(
+                writer,
+                &self.run_owner(),
+                session,
+                Some(through),
+                Some(&self.stop),
+            )
+            .await?;
             writer
                 .query(plan.fit(through, source_bytes, ordinary_steering))
                 .await
-                .map_err(|error| {
-                    tracing::warn!(session, %error, "Automatic memory range could not be read");
-                    infrastructure_failure(error)
-                })?
-                .ok_or_else(workspace_changed)?,
-        );
+        }
+        .await;
+        match fitted {
+            Ok(boundary) => plan.through = Some(boundary.ok_or_else(workspace_changed)?),
+            Err(error) => {
+                let reason = extraction::source_read_error(session, true, error);
+                plan.limit_to_first_source();
+                if plan.through == Some(through) {
+                    return Err(failed(reason));
+                }
+            }
+        }
         Ok(route)
     }
 
@@ -358,6 +365,13 @@ impl Owner {
                 })
                 .await
                 .map_err(|error| match error {
+                    error if stored::extraction::automatic_source_cause(&error).is_some() => {
+                        failed(extraction::source_read_error(
+                            &work.cut.session,
+                            true,
+                            error,
+                        ))
+                    }
                     StoreError::InvalidTransition(_) => {
                         failed("automatic memory evidence changed during commit")
                     }
@@ -516,6 +530,9 @@ fn workspace_changed() -> FinishOutcome {
 
 fn classify_extraction_failure(error: &str) -> FinishOutcome {
     match error {
+        stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE => {
+            failed(stored::extraction::AUTOMATIC_SOURCE_UNAVAILABLE)
+        }
         "agent_memory_ordinary_session_required" => {
             FinishOutcome::Skipped("automatic memory requires an ordinary Session".into())
         }
@@ -553,7 +570,7 @@ fn classify_extraction_failure(error: &str) -> FinishOutcome {
     }
 }
 
-fn failed(reason: &'static str) -> FinishOutcome {
+fn failed(reason: impl Into<String>) -> FinishOutcome {
     FinishOutcome::Failed {
         reason: reason.into(),
         retry_at: now().saturating_add(RECHECK.as_millis() as u64),

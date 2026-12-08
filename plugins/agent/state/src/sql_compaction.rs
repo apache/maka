@@ -20,11 +20,12 @@
 use maka_agent_facts::{
     accounting::Outcome,
     context::{
-        CheckpointContent, CompactedContext, CompactionOptions, ModelClosureProtocol,
-        ModelOperation, ModelPurpose, RequestContextEvidence, SummaryOrigin, SummaryResult,
+        CheckpointContent, CheckpointMode, CompactedContext, CompactionOptions,
+        ModelClosureProtocol, ModelOperation, ModelPurpose, RequestContextEvidence, SummaryOrigin,
+        SummaryResult,
     },
     durable::*,
-    history_snapshot::RequestSource,
+    history_snapshot::{HistoryCut, RequestSource},
     model::ModelFinishReason,
 };
 use maka_event_log::{StoreError, connection::Query};
@@ -378,13 +379,50 @@ fn proactive_summary(
     Ok(Some((producer, summary, attempt)))
 }
 
+pub(super) struct CheckpointSource {
+    producer: RunId,
+    cut: HistoryCut,
+    adopting_main: Option<StepId>,
+}
+
+impl CheckpointSource {
+    pub(super) fn enqueue(
+        self,
+        c: &Connection,
+        view: &RunView,
+        checkpoint: FactId,
+        at: UnixMillis,
+        master_epoch: u64,
+    ) -> Result<bool, StoreError> {
+        if let Some(step) = self.adopting_main {
+            let main = request(c, view.run, step)?;
+            let context: RequestContextEvidence = original(c, view.run, &main.provenance)?;
+            if context.compaction_request.is_some() {
+                return Ok(false);
+            }
+        }
+        crate::memory::automatic::checkpoint(
+            c,
+            view.run,
+            &view.spec,
+            self.producer,
+            crate::memory::automatic::Checkpoint {
+                id: checkpoint,
+                cut: self.cut,
+            },
+            master_epoch,
+            at,
+        )
+    }
+}
+
 pub(super) fn validate(
     c: &Connection,
     view: &RunView,
     reference: &ContentRef,
     at: UnixMillis,
     saving_for_next_run: bool,
-) -> Result<(), StoreError> {
+) -> Result<Option<CheckpointSource>, StoreError> {
     if view.stopped && !saving_for_next_run {
         return Err(invalid(
             "stopped Run can only save compaction for the next Run",
@@ -557,7 +595,16 @@ pub(super) fn validate(
         }
     }
     pin(c, view.run, &material.source_capture)?;
-    Ok(())
+    let automatic = checkpoint.mode != CheckpointMode::Standalone
+        && provenance.compaction_request.is_none()
+        && crate::memory::automatic::checkpoint_run(&view.spec);
+    Ok(automatic.then_some(CheckpointSource {
+        producer,
+        cut: source.current,
+        adopting_main: view
+            .current_step
+            .filter(|step| *step != checkpoint.summary_step_id),
+    }))
 }
 
 // A second pre-turn compaction consumes the installed first result without

@@ -92,7 +92,7 @@ impl Store {
                     changes: vec![original],
                     contents,
                     steering: None,
-                    mode: Mode::Driver(claim.clone()),
+                    mode: Mode::Driver(claim.clone(), None),
                     artifacts: crate::artifacts::ArtifactBatch::new(normalized_artifacts),
                     precomputed_facts: Vec::new(),
                 },

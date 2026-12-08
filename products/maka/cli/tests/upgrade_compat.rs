@@ -100,6 +100,10 @@ const COMPACTION_PROMPT: &str = "Preserve upgrade compatibility markers across r
 const SESSION_SYSTEM_PROMPT: &str = "Preserve session system prompt markers across restarts.";
 const AUTOMATIC_MEMORY_PROMPT: &str = "Compatibility fixture for automatic memory.";
 const AUTOMATIC_USAGE_PROMPT: &str = "Record this preference for the upgrade usage check.";
+const COMPACT_MEMORY_INPUT: &str = "Use cobalt for this project's diagrams.";
+const MANUAL_COMPACT_PROMPT: &str = "Produce the manual compatibility checkpoint.";
+const AUTOMATIC_COMPACT_PROMPT: &str = "PR7-CUT";
+const AUTOMATIC_CHECKPOINT: &str = "The model summary of the overflow compatibility checkpoint.";
 const PRESET_NAME: &str = "Compat Reviewer";
 const COMPAT_PEER_GRANT: &str = "compat-host-publication";
 const COMPAT_PAIRING_HASH: [u8; 32] = [31; 32];
@@ -394,12 +398,20 @@ async fn call(
 }
 
 async fn wait_run_completed(client: &Client, session: &str, message_id: &str) -> Value {
-    let target = json!({"kind": "message", "messageId": message_id});
+    wait_work_completed(
+        client,
+        session,
+        json!({"kind": "message", "messageId": message_id}),
+    )
+    .await
+}
+
+async fn wait_work_completed(client: &Client, session: &str, target: Value) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let run_id = loop {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timeout waiting for run completion on {session}/{message_id}"
+            "timeout waiting for run completion on {session}/{target}"
         );
         let w = call(
             client,
@@ -443,6 +455,59 @@ async fn wait_run_completed(client: &Client, session: &str, message_id: &str) ->
             "pending" => tokio::time::sleep(Duration::from_millis(25)).await,
             other => panic!("unexpected workReadiness {other}: {readiness}"),
         }
+    }
+}
+
+async fn seed_automatic_memory(
+    client: &Client,
+    workspace: &Path,
+    connection_id: &str,
+) -> AutomaticMemoryCapsule {
+    let automatic_session = call(
+            client,
+            "agent",
+            "create",
+            json!({
+                "title": "Compat automatic memory", "automaticTitle": false, "labels": [],
+                "workspace": {"kind": "directory", "path": workspace},
+                "backend": {"kind":"model", "connectionId":connection_id, "modelId":"gpt-4.1", "thinkingLevel":null}
+            }),
+            Attachments::new(),
+        ).await;
+    assert_eq!(automatic_session["kind"], "created", "{automatic_session}");
+    let session_id = automatic_session["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let seeded = call(
+        client,
+        "agent",
+        "submitMessage",
+        json!({"sessionId": session_id, "message": AUTOMATIC_MEMORY_PROMPT}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(seeded["kind"], "queued", "{seeded}");
+    wait_run_completed(client, &session_id, seeded["messageId"].as_str().unwrap()).await;
+    let (status, authorization) = call_with_ref(
+        client,
+        "agent",
+        "setAutomaticMemory",
+        json!({"sessionId": session_id, "enabled": true}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(status["enabled"], true, "{status}");
+    assert!(status["settledThrough"].as_u64().unwrap() > 0, "{status}");
+    assert!(status["pendingThrough"].is_null(), "{status}");
+    assert_eq!(
+        status["receipts"][0]["outcome"]["kind"], "skipped",
+        "{status}"
+    );
+    AutomaticMemoryCapsule {
+        session_id,
+        status,
+        authorization: authorization.unwrap(),
     }
 }
 
@@ -534,6 +599,66 @@ fn handle_model_request(body: &Value, mode: &MockMode) -> TurnPlan {
         .iter()
         .rev()
         .find(|message| message["role"] == "user");
+    if messages
+        .iter()
+        .any(|m| m["content"].to_string().contains(MANUAL_COMPACT_PROMPT))
+    {
+        return TurnPlan::new()
+            .push_text("Manual compatibility summary.")
+            .finish(FinishReason::Stop);
+    }
+    if body["tools"].as_array().is_none_or(Vec::is_empty)
+        && messages
+            .iter()
+            .any(|m| m["content"].to_string().contains(AUTOMATIC_COMPACT_PROMPT))
+    {
+        return TurnPlan::new()
+            .push_text(AUTOMATIC_CHECKPOINT)
+            .finish(FinishReason::Stop);
+    }
+    if messages
+        .iter()
+        .any(|m| m["content"].to_string().contains(AUTOMATIC_CHECKPOINT))
+    {
+        return TurnPlan::new()
+            .push_text("Continued after the automatic checkpoint.")
+            .finish(FinishReason::Stop);
+    }
+    if let Some(message) =
+        last_user.filter(|m| m["content"].to_string().contains(COMPACT_MEMORY_INPUT))
+    {
+        if body["tools"].as_array().is_none_or(Vec::is_empty) {
+            let proposal: Value =
+                serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                proposal["sources"],
+                json!([COMPACT_MEMORY_INPUT]),
+                "{proposal}"
+            );
+            return TurnPlan::new()
+                .push_text(r#"{"candidates":[]}"#)
+                .finish(FinishReason::Stop);
+        }
+        if messages
+            .iter()
+            .any(|m| m["tool_call_id"] == "compat-before-overflow")
+        {
+            return TurnPlan::http_error(maka_mock_ai::context_overflow_error(
+                Protocol::OpenaiChatCompletions,
+                400_000,
+                240_000,
+            ));
+        }
+        return TurnPlan::new()
+            .push_tool_call(
+                "compat-before-overflow",
+                "exec",
+                json!({
+                    "code":"text('ready');","yield_time_ms":15000,"max_output_tokens":1000
+                }),
+            )
+            .finish(FinishReason::ToolCalls);
+    }
     if let Some(message) = last_user.filter(|message| {
         message["content"]
             .to_string()
@@ -657,6 +782,16 @@ text("pre-cell-ok:{nonce}");
             saw_pre_context,
             saw_session_data,
         } => {
+            let continuation = format!("Continue upgraded session {post_nonce}.");
+            let is_continuation = messages
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"].to_string().contains(&continuation));
+            assert!(
+                is_continuation,
+                "unmatched upgrade fixture request, post_nonce_present={}, latest_user={:?}",
+                last_user_text.contains(post_nonce),
+                last_user_text.chars().take(220).collect::<String>()
+            );
             let call_id = format!("compat-post-{post_nonce}");
             // Verify pre-upgrade conversation context strictly on the FIRST
             // post-upgrade request, before this mock emits any post-upgrade tool
@@ -679,7 +814,9 @@ text("pre-cell-ok:{nonce}");
                 let content = tool_msg["content"].to_string();
                 assert!(
                     content.contains(&format!("post-session-data-ok:{pre_nonce}")),
-                    "Code Mode failed to load pre-upgrade SessionData after upgrade: {content}"
+                    "Code Mode failed to load pre-upgrade SessionData after upgrade (post_nonce_present={}, latest_user={:?}): {content}",
+                    last_user_text.contains(post_nonce),
+                    last_user_text.chars().take(220).collect::<String>()
                 );
                 saw_session_data.store(true, Ordering::SeqCst);
                 return TurnPlan::new()
@@ -2033,40 +2170,7 @@ async fn produce_capsule(
             Attachments::new(),
         ).await;
         assert_eq!(memory_enabled["kind"], "committed", "{memory_enabled}");
-        let automatic_session = call(
-            &client,
-            "agent",
-            "create",
-            json!({
-                "title": "Compat automatic memory", "automaticTitle": false, "labels": [],
-                "workspace": {"kind": "directory", "path": dirs.workspace},
-                "backend": {"kind":"model", "connectionId":connection_id, "modelId":"gpt-4.1", "thinkingLevel":null}
-            }),
-            Attachments::new(),
-        ).await;
-        assert_eq!(automatic_session["kind"], "created", "{automatic_session}");
-        let session_id = automatic_session["session"]["id"].as_str().unwrap().to_owned();
-        let seeded = call(
-            &client, "agent", "submitMessage",
-            json!({"sessionId": session_id, "message": AUTOMATIC_MEMORY_PROMPT}),
-            Attachments::new(),
-        ).await;
-        assert_eq!(seeded["kind"], "queued", "{seeded}");
-        wait_run_completed(&client, &session_id, seeded["messageId"].as_str().unwrap()).await;
-        let (status, authorization) = call_with_ref(
-            &client, "agent", "setAutomaticMemory",
-            json!({"sessionId": session_id, "enabled": true}),
-            Attachments::new(),
-        ).await;
-        assert_eq!(status["enabled"], true, "{status}");
-        assert!(status["settledThrough"].as_u64().unwrap() > 0, "{status}");
-        assert!(status["pendingThrough"].is_null(), "{status}");
-        assert_eq!(status["receipts"][0]["outcome"]["kind"], "skipped", "{status}");
-        let automatic_memory = Some(AutomaticMemoryCapsule {
-            session_id,
-            status,
-            authorization: authorization.unwrap(),
-        });
+        let automatic_memory = Some(seed_automatic_memory(&client, &dirs.workspace, &connection_id).await);
 
         // 7. Workspace Checkpoint + Portable archive export.
         let preview = call(
@@ -3209,7 +3313,11 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert_eq!(legacy_automatic["enabled"], false);
         assert!(legacy_automatic["pendingThrough"].is_null());
         assert_eq!(legacy_automatic["receipts"], json!([]));
-        if let Some(automatic) = &manifest.automatic_memory {
+        {
+            let automatic = match &manifest.automatic_memory {
+                Some(automatic) => automatic.clone(),
+                None => seed_automatic_memory(&client, &dirs.workspace, &manifest.connection_id).await,
+            };
             let continued = call(
                 &client, "agent", "submitMessage",
                 json!({"sessionId": automatic.session_id, "message": format!("{AUTOMATIC_MEMORY_PROMPT} Continue after upgrade.")}),
@@ -3224,6 +3332,15 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             ).await;
             assert_eq!(after_continuation["settledThrough"], automatic.status["settledThrough"]);
             assert!(after_continuation["pendingThrough"].is_null());
+            let manual = call(&client, "agent", "compact", json!({
+                "sessionId":automatic.session_id,
+                "model":{"connectionId":manifest.connection_id,"modelId":"gpt-4.1"},
+                "prompt":MANUAL_COMPACT_PROMPT
+            }), Attachments::new()).await;
+            assert_eq!(manual["kind"], "started", "{manual}");
+            wait_work_completed(&client, &automatic.session_id, json!({"kind":"run","runId":manual["execution"]["runId"]})).await;
+            let after_manual = call(&client, "agent", "automaticMemory", json!({"sessionId":automatic.session_id}), Attachments::new()).await;
+            assert_eq!(after_manual, after_continuation, "manual compaction changed automatic coverage");
             let marked = call(
                 &client, "agent", "submitMessage",
                 json!({"sessionId": automatic.session_id, "message": AUTOMATIC_USAGE_PROMPT}), Attachments::new(),
@@ -3253,6 +3370,29 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 "range":range, "group":"byModel", "cursor":null
             }), Attachments::new()).await;
             assert_eq!(report["summary"]["pending"]["models"], 0, "{report}");
+            let preference = call(&client, "agent", "compactionPrompt", json!({"sessionId":automatic.session_id}), Attachments::new()).await;
+            let updated = call(&client, "agent", "setCompactionPrompt", json!({
+                "sessionId":automatic.session_id,"expectedRevision":preference["revision"],"prompt":AUTOMATIC_COMPACT_PROMPT
+            }), Attachments::new()).await;
+            assert_eq!(updated["kind"], "committed", "{updated}");
+            let unmarked = call(&client, "agent", "submitMessage", json!({
+                "sessionId":automatic.session_id,"message":COMPACT_MEMORY_INPUT
+            }), Attachments::new()).await;
+            assert_eq!(unmarked["kind"], "queued", "{unmarked}");
+            wait_run_completed(&client, &automatic.session_id, unmarked["messageId"].as_str().unwrap()).await;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let state = call(&client, "agent", "automaticMemory", json!({"sessionId":automatic.session_id}), Attachments::new()).await;
+                    if let Some(row) = state["receipts"].as_array().unwrap().iter().find(|r| r["afterSequence"] == receipt["throughSequence"]) {
+                        assert_eq!(row["outcome"]["kind"], "empty", "{state}");
+                        assert!(row["operationId"].is_string(), "{state}");
+                        assert_eq!(state["settledThrough"], row["throughSequence"], "{state}");
+                        assert!(state["pendingThrough"].is_null(), "{state}");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.expect("the unmarked overflow checkpoint did not extend automatic coverage");
             let disabled = call(
                 &client, "agent", "setAutomaticMemory",
                 json!({"sessionId": automatic.session_id, "enabled": false}),
