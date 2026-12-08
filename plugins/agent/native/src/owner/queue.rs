@@ -38,6 +38,7 @@ impl Owner {
     pub fn activated(self: &Arc<Self>) {
         if self.store.checkpoint_execution().is_none() {
             self.recover_removed_sessions();
+            self.reconcile_removed_goals();
         }
         self.scheduler.bind(self);
         self.todo.bind(self);

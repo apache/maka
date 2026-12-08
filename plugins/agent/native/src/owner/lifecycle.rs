@@ -187,7 +187,11 @@ impl Owner {
                 .await
                 .map_err(|error| error.to_string())?
             {
-                Some(SessionRetirement::Removed) | None => return Ok(()),
+                Some(SessionRetirement::Removed) => {
+                    self.retire_goal(session).await?;
+                    return Ok(());
+                }
+                None => return Ok(()),
                 Some(SessionRetirement::Removing) => {}
                 _ => return Err("agent_session_retirement_changed".into()),
             }
@@ -222,6 +226,7 @@ impl Owner {
                         .release_removed_session(self.run_owner(), session.to_owned())
                         .await
                         .map_err(|error| error.to_string())?;
+                    self.retire_goal(session).await?;
                     match self.store.finish_session_retirement(session).await {
                         Ok(SessionRetirement::Removed) => return Ok(()),
                         Ok(SessionRetirement::Removing) | Err(StoreError::SessionBusy) => {}
@@ -269,6 +274,44 @@ impl Owner {
                 after = sessions.last().cloned();
             }
         });
+    }
+    pub(super) fn reconcile_removed_goals(self: &Arc<Self>) {
+        let owner = self.clone();
+        self.workers.spawn(async move {
+            if let Err(error) = owner.reconcile_removed_goals_inner().await {
+                tracing::error!(%error, "Goal reconciliation is unavailable");
+            }
+        });
+    }
+    pub(super) async fn reconcile_removed_goals_inner(&self) -> Result<(), String> {
+        let sessions = {
+            let _gate = self.goals.gate.lock().await;
+            self.goals
+                .repository
+                .schedule()
+                .await
+                .map_err(|error| error.to_string())?
+                .sessions
+                .into_keys()
+                .collect::<Vec<_>>()
+        };
+        for session in sessions {
+            if self.stop.is_cancelled() {
+                return Ok(());
+            }
+            match self.store.session_retirement(&session).await {
+                Ok(Some(SessionRetirement::Removed)) => {
+                    if let Err(error) = self.retire_goal(&session).await {
+                        tracing::error!(%session, %error, "Removed Session Goal remains unsettled");
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!(%session, %error, "Session retirement is unreadable");
+                }
+            }
+        }
+        Ok(())
     }
 }
 struct SessionLifecycle {
