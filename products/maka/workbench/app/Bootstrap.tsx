@@ -29,7 +29,7 @@ import {
   View,
 } from 'nsh';
 import { Window } from 'nsh/desktop';
-import { WINDOW_MIN_SIZE, windowTitleBarHeight } from './chrome';
+import { WINDOW_CONTROLS_OFFSET, WINDOW_MIN_SIZE, windowTitleBarHeight } from './chrome';
 import { delayed } from './delayed';
 import { createPlugins } from './plugins/registry';
 import { PluginInstances, renderContribution } from './plugins/RuntimeView';
@@ -166,7 +166,11 @@ mount(() => (
   <Window
     id="main"
     title="Maka"
-    titleBar={{ style: 'hidden', height: windowTitleBarHeight }}
+    titleBar={{
+      style: 'hidden',
+      height: windowTitleBarHeight,
+      controlsOffset: WINDOW_CONTROLS_OFFSET,
+    }}
     minSize={WINDOW_MIN_SIZE}
     restoreBounds
     closeOnPress={false}

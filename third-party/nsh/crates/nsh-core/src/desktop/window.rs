@@ -173,6 +173,25 @@ pub struct WindowProgress {
     pub state: ProgressState,
 }
 
+/// Where a window's controls go in a hidden title bar (`controlsOffset`).
+#[derive(Debug, Clone, Copy, PartialEq, Default, JsObject)]
+pub struct ControlsOffset {
+    /// Distance from the window's left edge to the close button's left edge, in points.
+    pub x: Points,
+    /// Distance from the window's top edge to the close button's top edge, in points;
+    /// omit to keep the controls vertically centered in the bar.
+    pub y: Option<Points>,
+}
+
+impl From<Point<Points>> for ControlsOffset {
+    fn from(point: Point<Points>) -> Self {
+        Self {
+            x: point.x,
+            y: Some(point.y),
+        }
+    }
+}
+
 /// The title bar a window has (`titleBar`).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Default, JsObject)]
@@ -185,11 +204,12 @@ pub struct TitleBarOptions {
     /// centered in it; the platform's own without it.
     pub height: Option<Points>,
     /// Where the system's window controls go in a hidden title bar, from the
-    /// window's top left corner. macOS only (the traffic lights): Windows
-    /// keeps its caption buttons at the top right and GTK places its window
-    /// buttons by the desktop's decoration layout, so elsewhere it has no
-    /// effect.
-    pub controls_offset: Option<Point<Points>>,
+    /// window's top left corner. Omitting `y` keeps them vertically centered
+    /// in `height` (or AppKit's natural bar without one). macOS only (the
+    /// traffic lights): Windows keeps its caption buttons at the top right and
+    /// GTK places its window buttons by the desktop's decoration layout, so
+    /// elsewhere it has no effect.
+    pub controls_offset: Option<ControlsOffset>,
 }
 
 /// How a window follows its content's laid-out size (`sizeToContent`).
