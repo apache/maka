@@ -1503,6 +1503,50 @@ fn toggle_caps_lock_state_async() {
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HidSyncDecision {
+    None,
+    ReleaseAll,
+    PauseKeepClient,
+    Engage { clear_caps_lock: bool },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HidSyncInput {
+    running: bool,
+    uses_caps_lock: bool,
+    uses_caps_lock_for_frontmost: bool,
+    secure_input: bool,
+    has_resources: bool,
+    is_active: bool,
+    has_failure: bool,
+    force_refresh: bool,
+}
+
+fn decide_hid_sync(input: HidSyncInput) -> HidSyncDecision {
+    if !input.running || !input.uses_caps_lock {
+        return if input.has_resources {
+            HidSyncDecision::ReleaseAll
+        } else {
+            HidSyncDecision::None
+        };
+    }
+    if input.secure_input {
+        return if input.is_active {
+            HidSyncDecision::PauseKeepClient
+        } else {
+            HidSyncDecision::None
+        };
+    }
+    if (!input.is_active && !input.has_failure) || input.force_refresh {
+        HidSyncDecision::Engage {
+            clear_caps_lock: input.uses_caps_lock_for_frontmost,
+        }
+    } else {
+        HidSyncDecision::None
+    }
+}
+
 enum HidSyncAction {
     Engage {
         clear_caps_lock: bool,
@@ -1515,28 +1559,30 @@ enum HidSyncAction {
 fn sync_caps_lock_hid_on_main(secure_input: bool, force_refresh: bool) {
     let action = STATE.with(|cell| {
         let mut state = cell.borrow_mut();
-        if !state.is_running() || !state.engine.uses_caps_lock() {
-            return state
-                .caps_lock_hid
-                .has_resources()
-                .then(|| HidSyncAction::ReleaseAll(std::mem::take(&mut state.caps_lock_hid)));
-        }
-        if secure_input {
-            return state
-                .caps_lock_hid
-                .is_active()
-                .then(|| HidSyncAction::PauseKeepClient(std::mem::take(&mut state.caps_lock_hid)));
-        }
-        if !state.caps_lock_hid.is_active() || force_refresh {
-            let clear_caps_lock = state
+        let decision = decide_hid_sync(HidSyncInput {
+            running: state.is_running(),
+            uses_caps_lock: state.engine.uses_caps_lock(),
+            uses_caps_lock_for_frontmost: state
                 .engine
-                .uses_caps_lock_for_app(state.frontmost_bundle_id.as_deref());
-            Some(HidSyncAction::Engage {
+                .uses_caps_lock_for_app(state.frontmost_bundle_id.as_deref()),
+            secure_input,
+            has_resources: state.caps_lock_hid.has_resources(),
+            is_active: state.caps_lock_hid.is_active(),
+            has_failure: state.caps_lock_hid.failure_detail().is_some(),
+            force_refresh,
+        });
+        match decision {
+            HidSyncDecision::None => None,
+            HidSyncDecision::ReleaseAll => Some(HidSyncAction::ReleaseAll(std::mem::take(
+                &mut state.caps_lock_hid,
+            ))),
+            HidSyncDecision::PauseKeepClient => Some(HidSyncAction::PauseKeepClient(
+                std::mem::take(&mut state.caps_lock_hid),
+            )),
+            HidSyncDecision::Engage { clear_caps_lock } => Some(HidSyncAction::Engage {
                 clear_caps_lock,
                 guard: std::mem::take(&mut state.caps_lock_hid),
-            })
-        } else {
-            None
+            }),
         }
     });
 
@@ -1603,7 +1649,7 @@ fn handle_frontmost_app_changed_on_main(bundle_id: Option<String>) {
             .engine
             .uses_caps_lock_for_app(state.frontmost_bundle_id.as_deref());
         let release_caps = !app_uses_caps && state.engine.is_key_active(KEY_CAPS_LOCK);
-        let clear_caps = !secure_input && app_uses_caps;
+        let clear_caps = !secure_input && app_uses_caps && state.caps_lock_hid.is_active();
         (release_caps, clear_caps)
     });
     if release_caps_lock {
@@ -2138,7 +2184,7 @@ pub(crate) fn apply_async(
             (src, releases)
         });
         post_output_events_global(synthetic_source.as_ref(), &releases);
-        sync_caps_lock_hid_on_main(secure_input, false);
+        sync_caps_lock_hid_on_main(secure_input, true);
 
         let snapshot =
             STATE.with(|cell| active_status_snapshot(&cell.borrow(), Some(&owner), secure_input));
@@ -2384,6 +2430,68 @@ mod tests {
         assert_eq!(healthy.status, StatusCode::Active);
         assert_eq!(healthy.hid_mapping_unavailable, None);
         assert_eq!(healthy.error, None);
+
+        // Watchdog ticks must not re-poll IOKit after HID mapping failed, while explicit refresh
+        // (hotplug / apply / native CapsLock) and post-Secure-Input resume still re-engage.
+        let failed_base = HidSyncInput {
+            running: true,
+            uses_caps_lock: true,
+            uses_caps_lock_for_frontmost: true,
+            secure_input: false,
+            has_resources: true,
+            is_active: false,
+            has_failure: true,
+            force_refresh: false,
+        };
+        assert_eq!(decide_hid_sync(failed_base), HidSyncDecision::None);
+        assert_eq!(
+            decide_hid_sync(HidSyncInput {
+                force_refresh: true,
+                ..failed_base
+            }),
+            HidSyncDecision::Engage {
+                clear_caps_lock: true,
+            }
+        );
+        assert_eq!(
+            decide_hid_sync(HidSyncInput {
+                has_failure: false,
+                ..failed_base
+            }),
+            HidSyncDecision::Engage {
+                clear_caps_lock: true,
+            }
+        );
+
+        // Hot-updating rules via apply (force_refresh = true) while HID guard is already active
+        // must still clear latched CapsLock iff the new rule set covers the frontmost app.
+        let active_base = HidSyncInput {
+            is_active: true,
+            has_failure: false,
+            force_refresh: false,
+            ..failed_base
+        };
+        assert_eq!(decide_hid_sync(active_base), HidSyncDecision::None);
+        assert_eq!(
+            decide_hid_sync(HidSyncInput {
+                force_refresh: true,
+                uses_caps_lock_for_frontmost: true,
+                ..active_base
+            }),
+            HidSyncDecision::Engage {
+                clear_caps_lock: true,
+            }
+        );
+        assert_eq!(
+            decide_hid_sync(HidSyncInput {
+                force_refresh: true,
+                uses_caps_lock_for_frontmost: false,
+                ..active_base
+            }),
+            HidSyncDecision::Engage {
+                clear_caps_lock: false,
+            }
+        );
     }
 
     #[test]
