@@ -131,6 +131,8 @@ jobs:
             echo "Source ref: \`${GITHUB_REF}\`"
             echo "Source commit: \`${commit}\`"
             echo "Source archive: \`${archive}\`"
+            echo "Git: \`$(git --version)\`"
+            echo "Gzip: \`$(gzip --version | head -n 1)\`"
             echo
             echo '```'
             cat "${RUNNER_TEMP}/source/${archive}.sha512"

@@ -95,30 +95,37 @@ requires independent verification on **trusted personal hardware** (not GitHub
 Actions) before calling the vote—CI's `reproduceSourceCandidate` only checks
 uncompressed tar payloads and does not satisfy this step:
 
-```sh
-VERIFY_DIR="$(mktemp -d)"
-# Download apache-maka-${VERSION}-incubating-src.tar.gz (.asc, .sha512) from ATR into "${VERIFY_DIR}/atr"
-# Verify signature against KEYS and checksum:
-node scripts/asf-source-release.mjs verify \
-  --artifact "${VERIFY_DIR}/atr/apache-maka-${VERSION}-incubating-src.tar.gz" \
-  --keys /path/to/KEYS
+Match the `Git` and GNU `gzip` versions recorded in the `compose` workflow
+summary—macOS Apple `gzip` produces different compressed bytes than GNU `gzip`
+for the exact same tar payload (on macOS, run the rebuild in a Linux VM or
+container you control with the matching GNU `gzip`). Keep the bit-for-bit
+comparison on the signed `.tar.gz` itself rather than falling back to
+uncompressed tar bytes:
 
-# Independently rebuild the .tar.gz from the signed RC tag commit and require bit-for-bit equality:
-git verify-tag "${RC_TAG}"
-test "$(git rev-parse "${RC_TAG}^{commit}")" = "${RELEASE_COMMIT}"
-node scripts/asf-source-release.mjs create \
-  --version "${VERSION}" \
-  --revision "${RELEASE_COMMIT}" \
-  --output "${VERIFY_DIR}/local"
-cmp "${VERIFY_DIR}/atr/apache-maka-${VERSION}-incubating-src.tar.gz" \
-    "${VERIFY_DIR}/local/apache-maka-${VERSION}-incubating-src.tar.gz"
-shasum -a 512 \
-  "${VERIFY_DIR}/atr/apache-maka-${VERSION}-incubating-src.tar.gz" \
-  "${VERIFY_DIR}/local/apache-maka-${VERSION}-incubating-src.tar.gz"
+```sh
+(
+  set -euo pipefail
+  # Precondition: apache-maka-${VERSION}-incubating-src.tar.gz (.asc, .sha512)
+  # has been downloaded from ATR into "${VERIFY_DIR}/atr".
+  ARCHIVE="apache-maka-${VERSION}-incubating-src.tar.gz"
+  node scripts/asf-source-release.mjs verify \
+    --artifact "${VERIFY_DIR}/atr/${ARCHIVE}" \
+    --keys /path/to/KEYS
+
+  git verify-tag "${RC_TAG}"
+  test "$(git rev-parse "${RC_TAG}^{commit}")" = "${RELEASE_COMMIT}"
+  node scripts/asf-source-release.mjs create \
+    --version "${VERSION}" \
+    --revision "${RELEASE_COMMIT}" \
+    --output "${VERIFY_DIR}/local"
+  cmp "${VERIFY_DIR}/atr/${ARCHIVE}" "${VERIFY_DIR}/local/${ARCHIVE}"
+  shasum -a 512 "${VERIFY_DIR}/atr/${ARCHIVE}"
+)
 ```
 
-Do not start the vote or publish if the downloaded `.tar.gz` bytes differ from
-the local rebuild. Record the verified SHA-512 in the vote record.
+Do not start the vote or publish if any assertion above fails or the downloaded
+`.tar.gz` bytes differ from the local rebuild. Record the printed SHA-512 in
+the vote record.
 
 Then run both Incubator vote rounds on ATR (each round is tallied independently;
 votes from round 1 do not carry over to round 2, so members of both PPMC and
