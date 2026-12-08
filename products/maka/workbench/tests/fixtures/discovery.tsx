@@ -57,7 +57,17 @@ mount(() => {
   const page = () => ({
     kind: 'page',
     revision,
-    tasks: detail ? [{ ...detail.task, revision: detail.revision, approved: detail.approved }] : [],
+    tasks: detail
+      ? [
+          {
+            ...detail.task,
+            revision: detail.revision,
+            approved: detail.approved,
+            timezone: detail.timezone,
+            pendingFire: detail.pendingFire,
+          },
+        ]
+      : [],
     nextCursor: null,
   });
   const catalog = (profile: string) => {

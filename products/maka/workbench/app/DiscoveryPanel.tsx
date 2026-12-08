@@ -374,7 +374,8 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
       await readDetail(id);
     } catch (reason) {
       if (!alive) return;
-      if (selected() === id) detail.set(null);
+      if (selected() !== id) return;
+      detail.set(null);
       error.set(errorText(reason, 'Could not load the discovery plan.'));
     }
   };
@@ -457,6 +458,8 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   const edit = async (fresh: boolean, approve = false) => {
     const plan = fresh ? null : detail();
     if (busy() || (!fresh && (!plan || stale()))) return;
+    const row = plan && tasks().find((task) => task.id === plan.task.id);
+    if (row && pressedSwitch(row)) return;
     const ticket = ++formGeneration;
     draftGroups.clear();
     openedToolPreview = false;
@@ -603,10 +606,13 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     const pressed = switching().get(plan.id);
     return pressed?.revision === plan.revision ? pressed : null;
   };
-  const releaseSwitch = (id: string) => {
+  // Returns false when a newer press owns the row, so a late reply must stay silent.
+  const releaseSwitch = (plan: AgentScheduledSummary) => {
+    if (switching().get(plan.id)?.revision !== plan.revision) return false;
     const next = new Map(switching());
-    next.delete(id);
+    next.delete(plan.id);
     switching.set(next);
+    return true;
   };
   const toggle = async (plan: AgentScheduledSummary) => {
     if (busy() || pressedSwitch(plan)) return;
@@ -621,8 +627,11 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
       });
       if (result.kind === 'conflict') throw new UiError('Discovery plan changed');
       if (result.kind === 'rejected') {
+        // Open the approval form only when it would not pull the user out of another form.
         if (
           active &&
+          !editing() &&
+          !busy() &&
           [
             'scheduler_authorization_changed',
             'background_model_route_changed',
@@ -632,16 +641,16 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
             'agent_workspace_unavailable',
           ].includes(result.reason)
         ) {
-          if (!alive) return;
-          releaseSwitch(plan.id);
+          if (!alive || !releaseSwitch(plan)) return;
           await review(plan.id);
           return;
         }
         throw new Error(result.reason);
       }
+      // Without the watch stream no newer revision arrives to release the switch.
+      if (alive && !watching()) void watch();
     } catch (reason) {
-      if (!alive) return;
-      releaseSwitch(plan.id);
+      if (!alive || !releaseSwitch(plan)) return;
       error.set(errorText(reason, 'Could not update the discovery plan.'));
     }
   };
