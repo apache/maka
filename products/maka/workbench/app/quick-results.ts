@@ -251,13 +251,17 @@ export function migrateUsage(
   return { value: next ?? usage, migrated };
 }
 
+function usedEntry(usage: Usage, key: string): Used | undefined {
+  return Object.hasOwn(usage, key) ? usage[key] : undefined;
+}
+
 export function recordUse(
   usage: Usage,
   key: string,
   at: number,
   context?: Pick<UsageContext, 'app' | 'bucket'>,
 ): Usage {
-  const previous = Object.hasOwn(usage, key) ? usage[key] : undefined;
+  const previous = usedEntry(usage, key);
   const bucket = context?.bucket ?? timeBucketFor(at);
   const nextBuckets: Partial<Record<TimeBucket, number>> = { ...(previous?.buckets ?? {}) };
   nextBuckets[bucket] = positiveCount(nextBuckets[bucket]) + 1;
@@ -309,7 +313,8 @@ export function ranked<T extends { key: string; match: number }>(
     .sort(
       (left, right) =>
         left.match - right.match ||
-        contextualWeight(usage[right.key], context) - contextualWeight(usage[left.key], context),
+        contextualWeight(usedEntry(usage, right.key), context) -
+          contextualWeight(usedEntry(usage, left.key), context),
     )
     .slice(0, limit);
 }
@@ -333,13 +338,14 @@ export function recommended<
     .filter(
       (candidate) =>
         candidate.recommendedAt !== undefined ||
-        (candidate.remembered && usage[candidate.key] !== undefined),
+        (candidate.remembered && usedEntry(usage, candidate.key) !== undefined),
     )
     .sort((left, right) => {
       if (left.recommendedAt !== undefined || right.recommendedAt !== undefined)
         return (right.recommendedAt ?? -Infinity) - (left.recommendedAt ?? -Infinity);
       return (
-        contextualWeight(usage[right.key], context) - contextualWeight(usage[left.key], context)
+        contextualWeight(usedEntry(usage, right.key), context) -
+        contextualWeight(usedEntry(usage, left.key), context)
       );
     })
     .slice(0, limit);
@@ -357,73 +363,110 @@ export const STARTER_COMMANDS: readonly string[] = [
   'maka.symbols/symbols',
 ];
 
-function starterRows<Row, Tool extends Row>(
-  tools: readonly Tool[],
-  commandId: (tool: Tool) => string,
-  preferred: readonly string[],
-  limit: number,
-): Row[] {
-  const byId = new Map(tools.map((tool) => [commandId(tool), tool]));
-  const starters: Row[] = [];
-  for (const id of preferred) {
-    const match = byId.get(id);
-    if (match !== undefined) {
-      starters.push(match);
-      if (starters.length === limit) break;
-    }
-  }
-  return starters;
-}
-
-export function homeRecommendations<Row, Tool extends Row>(
+export function homeRecommendations<Row extends { key: string }, Tool extends Row>(
   personalized: readonly Row[],
   tools: readonly Tool[],
   commandId: (tool: Tool) => string,
   usageLoaded: boolean,
   preferred: readonly string[] = STARTER_COMMANDS,
+  limit = MAX_RECOMMENDED,
 ): readonly Row[] {
-  if (personalized.length > 0) return personalized;
-  if (!usageLoaded || tools.length <= MAX_RECOMMENDED) return [];
-  return starterRows(tools, commandId, preferred, MAX_RECOMMENDED);
+  if (limit <= 0) return [];
+  const rows: Row[] = personalized.slice(0, limit);
+  if (rows.length >= limit || !usageLoaded || tools.length <= limit) return rows;
+  const seen = new Set(rows.map((row) => row.key));
+  const byId = new Map(tools.map((tool) => [commandId(tool), tool]));
+  for (const id of preferred) {
+    const match = byId.get(id);
+    if (match === undefined || seen.has(match.key)) continue;
+    seen.add(match.key);
+    rows.push(match);
+    if (rows.length === limit) break;
+  }
+  return rows;
 }
 
-export function composeHomeRecommendations<
-  Row extends { recommendedAt?: number | undefined },
-  Tool extends Row,
->(options: {
-  personalized: readonly Row[];
-  contextRow: Row | null;
-  tools: readonly Tool[];
-  commandId: (tool: Tool) => string;
-  usageLoaded: boolean;
-  preferred?: readonly string[] | undefined;
-  limit?: number | undefined;
-}): readonly Row[] {
-  const limit = options.limit ?? MAX_RECOMMENDED;
-  if (limit <= 0) return [];
-  const unread = options.personalized.filter((row) => row.recommendedAt !== undefined);
-  const frequent = options.personalized.filter((row) => row.recommendedAt === undefined);
-  const result: Row[] = unread.slice(0, limit);
-  if (options.contextRow !== null && result.length < limit) {
-    result.push(options.contextRow);
-  }
-  const remaining = limit - result.length;
-  if (remaining <= 0) return result;
-  if (frequent.length > 0) {
-    result.push(...frequent.slice(0, remaining));
-    return result;
-  }
-  if (unread.length === 0 && options.usageLoaded && options.tools.length > limit) {
-    result.push(
-      ...starterRows<Row, Tool>(
-        options.tools,
-        options.commandId,
-        options.preferred ?? STARTER_COMMANDS,
-        remaining,
-      ),
-    );
-  }
-  return result;
+export interface FrontmostHost {
+  frontmostApplication(): Promise<string | null | undefined>;
+}
+
+export interface FrontmostTrackerOptions {
+  host: FrontmostHost;
+  setApp(app: string | null): void;
+  setOpenAt?(at: number): void;
+  isActive(): boolean;
+  now?: () => number;
+}
+
+export function createFrontmostTracker(options: FrontmostTrackerOptions) {
+  const now = options.now ?? Date.now;
+  let ticket = 0;
+  let activeTicket: number | null = null;
+  let currentApp: string | null = null;
+  let hasResult = false;
+  let inFlight: Promise<string | null> | null = null;
+
+  const capture = async (): Promise<string | null> => {
+    try {
+      return normalizeAppId(await options.host.frontmostApplication());
+    } catch {
+      return null;
+    }
+  };
+
+  const clear = () => {
+    ticket += 1;
+    activeTicket = null;
+    currentApp = null;
+    hasResult = false;
+    inFlight = null;
+    options.setApp(null);
+  };
+
+  const refresh = (): Promise<string | null> => {
+    const current = ++ticket;
+    activeTicket = current;
+    currentApp = null;
+    hasResult = false;
+    options.setOpenAt?.(now());
+    options.setApp(null);
+    const pending = capture();
+    inFlight = pending;
+    void pending.then((app) => {
+      if (inFlight === pending) inFlight = null;
+      if (current === ticket && options.isActive()) {
+        currentApp = app;
+        hasResult = true;
+        options.setApp(app);
+      }
+    });
+    return pending;
+  };
+
+  const sync = (opened: boolean, enabled: boolean) => {
+    if (!enabled || !opened) {
+      clear();
+      return;
+    }
+    if (activeTicket === ticket) return;
+    void refresh();
+  };
+
+  const currentOrCapture = (): Promise<string | null> => {
+    if (activeTicket === ticket) {
+      if (inFlight !== null) return inFlight;
+      if (hasResult) return Promise.resolve(currentApp);
+    }
+    return capture();
+  };
+
+  return {
+    capture,
+    refresh,
+    sync,
+    clear,
+    currentOrCapture,
+  };
 }
 
 export type RowSelection = { key: string; index: number } | null;

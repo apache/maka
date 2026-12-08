@@ -32,8 +32,6 @@ const MAX_SEARCH_OUTPUT: u64 = 256 * 1024;
 const MAX_SEARCH_RESULTS: usize = 6;
 #[cfg(any(target_os = "macos", windows))]
 const MAX_CLIPBOARD_TEXT: usize = 100_000;
-#[cfg(any(target_os = "macos", windows, test))]
-const MAX_CLIPBOARD_INTENT_TEXT: usize = 8 * 1024;
 /// Sharp at the 20-point size the launcher draws on a 2x display.
 #[cfg(target_os = "macos")]
 const APPLICATION_ICON_PIXELS: isize = 40;
@@ -273,95 +271,44 @@ pub async fn search_file_names(query: String) -> Result<Vec<String>, String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn is_private_clipboard_type(kind: &str) -> bool {
-    PRIVATE_CLIPBOARD_TYPES.contains(&kind)
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn is_private_clipboard<S: AsRef<str>>(types: &[S]) -> bool {
+fn is_private_clipboard(types: &[String]) -> bool {
     types
         .iter()
-        .any(|kind| is_private_clipboard_type(kind.as_ref()))
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn has_private_pasteboard_item<I, T, S>(items: I) -> bool
-where
-    I: IntoIterator<Item = T>,
-    T: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    items.into_iter().any(|item_types| {
-        item_types
-            .into_iter()
-            .any(|kind| is_private_clipboard_type(kind.as_ref()))
-    })
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn fits_clipboard_utf16_budget(utf16_len: usize, max_utf8_bytes: usize) -> bool {
-    utf16_len <= max_utf8_bytes
-}
-
-#[cfg(any(target_os = "macos", windows, test))]
-fn is_external_process_id(pid: u32, self_pid: u32) -> bool {
-    pid != 0 && pid != self_pid
+        .any(|kind| PRIVATE_CLIPBOARD_TYPES.contains(&kind.as_str()))
 }
 
 #[cfg(target_os = "macos")]
-fn read_clipboard_change(seen: Option<f64>) -> Result<ClipboardChange, String> {
+fn read_clipboard_change(seen: Option<f64>) -> ClipboardChange {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 
-    Ok(objc2::rc::autoreleasepool(|_| {
-        let board = NSPasteboard::generalPasteboard();
-        let change = board.changeCount() as f64;
-        if seen == Some(change) {
-            return ClipboardChange { change, text: None };
-        }
-        let types: Vec<String> = board
-            .types()
-            .map(|types| types.iter().map(|kind| kind.to_string()).collect())
-            .unwrap_or_default();
-        let item_private = board.pasteboardItems().is_some_and(|items| {
-            has_private_pasteboard_item(items.iter().map(|item| {
-                item.types()
-                    .iter()
-                    .map(|kind| kind.to_string())
-                    .collect::<Vec<_>>()
-            }))
-        });
-        let has_files = types.iter().any(|kind| kind == "public.file-url");
-        let text = if is_private_clipboard(&types) || item_private || has_files {
-            None
-        } else {
-            // SAFETY: AppKit's constant is initialized before any Objective-C code can run here.
-            unsafe { board.stringForType(NSPasteboardTypeString) }
-                .filter(|text| {
-                    fits_clipboard_utf16_budget(text.length(), MAX_CLIPBOARD_INTENT_TEXT)
-                })
-                .map(|text| text.to_string())
-                .filter(|text| !text.trim().is_empty() && text.len() <= MAX_CLIPBOARD_INTENT_TEXT)
-        };
-        ClipboardChange { change, text }
-    }))
+    let board = NSPasteboard::generalPasteboard();
+    let change = board.changeCount() as f64;
+    if seen == Some(change) {
+        return ClipboardChange { change, text: None };
+    }
+    let types: Vec<String> = board
+        .types()
+        .map(|types| types.iter().map(|kind| kind.to_string()).collect())
+        .unwrap_or_default();
+    let text = if is_private_clipboard(&types) {
+        None
+    } else {
+        // SAFETY: AppKit's constant is initialized before any Objective-C code can run here.
+        unsafe { board.stringForType(NSPasteboardTypeString) }
+            .map(|text| text.to_string())
+            .filter(|text| !text.trim().is_empty() && text.len() <= MAX_CLIPBOARD_TEXT)
+    };
+    ClipboardChange { change, text }
 }
 
-#[cfg(windows)]
-fn read_clipboard_change(seen: Option<f64>) -> Result<ClipboardChange, String> {
-    windows_history::read_text(seen)
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn read_clipboard_change(_seen: Option<f64>) -> Result<ClipboardChange, String> {
-    Ok(ClipboardChange {
-        change: 0.0,
-        text: None,
-    })
+#[cfg(not(target_os = "macos"))]
+fn read_clipboard_change(_seen: Option<f64>) -> ClipboardChange {
+    unreachable!("the clipboard history tool only runs on macOS")
 }
 
 pub async fn clipboard_text_change(seen: Option<f64>) -> Result<ClipboardChange, String> {
     // Another app may render its pasteboard promise during the read.
-    blocking(move || read_clipboard_change(seen)).await?
+    blocking(move || read_clipboard_change(seen)).await
 }
 
 #[cfg(windows)]
@@ -383,11 +330,12 @@ fn windows_frontmost_application() -> Option<String> {
     let mut pid = 0u32;
     // SAFETY: pid is a valid writable u32 pointer.
     unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-    if !is_external_process_id(pid, std::process::id()) {
+    if pid == 0 || pid == std::process::id() {
         return None;
     }
     // SAFETY: OpenProcess returns a process handle owned by the caller when Ok.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    // SAFETY: handle is a valid owned process handle just returned by OpenProcess.
     let handle = unsafe { Owned::new(handle) };
     let mut buffer = vec![0u16; 1024];
     let mut len = buffer.len() as u32;
@@ -419,7 +367,7 @@ pub async fn frontmost_application() -> Result<Option<String>, String> {
             objc2::rc::autoreleasepool(|_| {
                 let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
                 let pid = u32::try_from(app.processIdentifier()).ok()?;
-                if !is_external_process_id(pid, std::process::id()) {
+                if pid == 0 || pid == std::process::id() {
                     return None;
                 }
                 app.bundleIdentifier()
@@ -596,11 +544,7 @@ mod pasteboard_history {
             }
             return Some(entry);
         }
-        let raw = board.stringForType(&NSString::from_str(TEXT))?;
-        if !fits_clipboard_utf16_budget(raw.length(), MAX_CLIPBOARD_TEXT) {
-            return None;
-        }
-        let data = raw.to_string();
+        let data = board.stringForType(&NSString::from_str(TEXT))?.to_string();
         (!data.trim().is_empty() && data.len() <= MAX_CLIPBOARD_TEXT).then(|| ClipboardEntry {
             thumbnail: None,
             preview: None,
@@ -817,53 +761,5 @@ pub async fn application_action(path: String, pid: i32, action: String) -> Resul
     {
         let _ = (path, pid, action);
         Err("Application actions require macOS".into())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_private_clipboard_markers_on_pasteboard_and_items() {
-        for marker in PRIVATE_CLIPBOARD_TYPES {
-            assert!(is_private_clipboard(&[
-                "public.utf8-plain-text".to_owned(),
-                marker.to_owned(),
-            ]));
-            assert!(has_private_pasteboard_item([
-                vec!["public.utf8-plain-text"],
-                vec!["public.utf8-plain-text", marker],
-            ]));
-        }
-        assert!(!is_private_clipboard(&[
-            "public.utf8-plain-text",
-            "public.html",
-        ]));
-        assert!(!has_private_pasteboard_item([
-            vec!["public.utf8-plain-text"],
-            vec!["public.html"],
-        ]));
-    }
-
-    #[test]
-    fn filters_zero_and_self_process_ids_for_foreground_capture() {
-        let own_pid = 4242;
-        assert!(!is_external_process_id(0, own_pid));
-        assert!(!is_external_process_id(own_pid, own_pid));
-        assert!(is_external_process_id(own_pid + 1, own_pid));
-    }
-
-    #[test]
-    fn utf16_budget_rejects_oversized_clipboard_text_before_copy() {
-        assert!(fits_clipboard_utf16_budget(0, MAX_CLIPBOARD_INTENT_TEXT));
-        assert!(fits_clipboard_utf16_budget(
-            MAX_CLIPBOARD_INTENT_TEXT,
-            MAX_CLIPBOARD_INTENT_TEXT
-        ));
-        assert!(!fits_clipboard_utf16_budget(
-            MAX_CLIPBOARD_INTENT_TEXT + 1,
-            MAX_CLIPBOARD_INTENT_TEXT
-        ));
     }
 }

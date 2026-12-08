@@ -20,13 +20,11 @@
 import { host } from 'maka/host';
 import {
   batch,
-  Clipboard,
   cleanup,
   computed,
   effect,
   Image,
   keymap,
-  openUrl,
   host as shell,
   platform,
   Scroll,
@@ -101,14 +99,9 @@ import {
   type QuickTools,
 } from './QuickTools';
 import {
-  clipboardFingerprint,
-  createQuickContextSession,
-  findBarFallback,
-  type ClipboardIntent,
-} from './quick-context';
-import {
-  composeHomeRecommendations,
+  createFrontmostTracker,
   hasLegacyLibraryItemUsage,
+  homeRecommendations,
   LEGACY_LIBRARY_ITEMS_KEY,
   selectedRowIndex,
   type RowSelection,
@@ -243,7 +236,6 @@ type Row = {
   detail?: string | undefined;
   trailing?: string | undefined;
   badge?: string | undefined;
-  recommendedAt?: number | undefined;
   unread?: boolean;
   action: string;
   /** The tool behind the row, whose settings the row opens. */
@@ -507,9 +499,6 @@ export function Launcher(props: {
   enter(item: ToolEntry, text: string): void;
   leave(): void;
   context?: (() => UsageContext) | undefined;
-  clipboardIntent?: (() => ClipboardIntent | null) | undefined;
-  dismissClipboard?: ((fingerprints: readonly string[]) => void) | undefined;
-  close?: (() => void) | undefined;
 }) {
   const popup = desktopAvailable ? currentWindow() : null;
   const shortcut = (index: number) =>
@@ -610,139 +599,6 @@ export function Launcher(props: {
   const modEnterFallback = computed(() =>
     fallbacks().find(({ fallback }) => fallback.shortcut === 'mod+enter'),
   );
-  const copyClipboardOutput = (text: string, fingerprints: readonly string[]) => {
-    void Clipboard.writeText(text).then(
-      () => {
-        props.dismissClipboard?.(fingerprints);
-        props.close?.();
-      },
-      (reason) => failure.set(errorText(reason, 'Could not copy to the clipboard.')),
-    );
-  };
-  const clipboardRow = computed((): Row | null => {
-    if (!home()) return null;
-    const intent = props.clipboardIntent?.() ?? null;
-    if (intent === null) return null;
-    const dismissAction: QuickAction = {
-      icon: 'close',
-      title: tr('Dismiss suggestion'),
-      startsGroup: true,
-      run: () => props.dismissClipboard?.([intent.fingerprint]),
-    };
-    switch (intent.kind) {
-      case 'url': {
-        const summaryPrompt = tr('Summarize this webpage: {url}', { url: intent.url });
-        const summaryFallback = findBarFallback(quick.attached(), summaryPrompt);
-        return {
-          key: `clipboard-intent/url/${intent.fingerprint}`,
-          icon: 'link',
-          title: tr('Open copied link'),
-          detail: `${intent.displayHost}${intent.displayPath}`,
-          trailing: tr('Clipboard'),
-          action: tr('Open URL'),
-          actions: async () => [
-            ...(summaryFallback
-              ? [
-                  {
-                    icon: 'command' as const,
-                    title: tr('Summarize URL'),
-                    run: () => {
-                      props.dismissClipboard?.([intent.fingerprint]);
-                      summaryFallback.fallback.run(summaryPrompt);
-                    },
-                  },
-                ]
-              : []),
-            {
-              icon: 'copy',
-              title: tr('Copy URL'),
-              run: () => copyClipboardOutput(intent.url, [intent.fingerprint]),
-            },
-            dismissAction,
-          ],
-          run: () => {
-            props.dismissClipboard?.([intent.fingerprint]);
-            void openUrl(intent.url).then(
-              ({ opened }) => {
-                if (opened) props.close?.();
-                else failure.set(errorText(null, 'The link could not be opened'));
-              },
-              (reason) => failure.set(errorText(reason, 'The link could not be opened')),
-            );
-          },
-        };
-      }
-      case 'json': {
-        const detail =
-          intent.rootType === 'array'
-            ? tr('{count} items · Copy formatted JSON', { count: intent.entryCount })
-            : tr('{count} keys · Copy formatted JSON', { count: intent.entryCount });
-        return {
-          key: `clipboard-intent/json/${intent.fingerprint}`,
-          icon: 'snippet',
-          title: tr('Format JSON from clipboard'),
-          detail,
-          trailing: tr('Clipboard'),
-          action: tr('Copy formatted'),
-          actions: async () => [
-            {
-              icon: 'copy',
-              title: tr('Copy minified JSON'),
-              run: () =>
-                copyClipboardOutput(intent.minified, [
-                  intent.fingerprint,
-                  clipboardFingerprint(intent.minified),
-                ]),
-            },
-            dismissAction,
-          ],
-          run: () =>
-            copyClipboardOutput(intent.formatted, [
-              intent.fingerprint,
-              clipboardFingerprint(intent.formatted),
-            ]),
-        };
-      }
-      case 'timestamp':
-        return {
-          key: `clipboard-intent/timestamp/${intent.fingerprint}`,
-          icon: 'calculator',
-          title: tr('Convert timestamp'),
-          detail: `${intent.local} · ${intent.iso}`,
-          trailing: tr('Clipboard'),
-          action: tr('Copy ISO time'),
-          actions: async () => [
-            {
-              icon: 'copy',
-              title: tr('Copy local time'),
-              run: () => copyClipboardOutput(intent.local, [intent.fingerprint]),
-            },
-            dismissAction,
-          ],
-          run: () => copyClipboardOutput(intent.iso, [intent.fingerprint]),
-        };
-      case 'error': {
-        const prompt = tr('Explain this error and suggest how to fix it:\n\n{error}', {
-          error: intent.text,
-        });
-        const barFallback = findBarFallback(quick.attached(), prompt);
-        if (barFallback === null) return null;
-        return {
-          key: `clipboard-intent/error/${intent.fingerprint}`,
-          icon: 'maka',
-          title: tr('Explain copied error'),
-          detail: intent.summary,
-          trailing: tr('Clipboard'),
-          action: barFallback.fallback.title,
-          actions: async () => [dismissAction],
-          run: () => {
-            props.dismissClipboard?.([intent.fingerprint]);
-            barFallback.fallback.run(prompt);
-          },
-        };
-      }
-    }
-  });
   const results = (): Row[] => {
     const text = query();
     // Inside an entered tool only its results are offered.
@@ -770,15 +626,18 @@ export function Launcher(props: {
         recommendedAt: undefined as number | undefined,
       })),
     ];
-    return recommended(pool, usage, props.context?.()).map((row) => ({
-      ...row,
-      detail:
-        row.recommendedAt !== undefined || row.unread
-          ? row.detail
-          : isFrequent(usage[row.key]!)
-            ? tr('Frequently used')
-            : undefined,
-    }));
+    return recommended(pool, usage, props.context?.()).map((row) => {
+      const used = Object.hasOwn(usage, row.key) ? usage[row.key] : undefined;
+      return {
+        ...row,
+        detail:
+          row.recommendedAt !== undefined || row.unread
+            ? row.detail
+            : used !== undefined && isFrequent(used)
+              ? tr('Frequently used')
+              : undefined,
+      };
+    });
   };
   const sections = computed(() => {
     const groups: {
@@ -790,13 +649,12 @@ export function Launcher(props: {
           {
             key: 'recommended',
             title: tr('Recommended'),
-            rows: composeHomeRecommendations({
-              personalized: recommendations(),
-              contextRow: clipboardRow(),
-              tools: entries(),
-              commandId: (row) => `${row.tool.instance.package.id}/${row.entry.id}`,
-              usageLoaded: props.usage.loaded(),
-            }),
+            rows: homeRecommendations(
+              recommendations(),
+              entries(),
+              (row) => `${row.tool.instance.package.id}/${row.entry.id}`,
+              props.usage.loaded(),
+            ),
           },
           { key: 'tools', title: tr('Tools'), rows: entries() },
         ]
@@ -1302,6 +1160,7 @@ export function Launcher(props: {
                       syncedValue.set(value);
                       syncedValue.set(null);
                     }
+                    props.usage.record(row.key, props.context?.());
                     props.enter(row.item, rest);
                     return;
                   }
@@ -1794,26 +1653,6 @@ export function QuickLauncher(
   const launcherOverlay = signal(false);
   const frontmostApp = signal<string | null>(null);
   const openAt = signal(Date.now());
-  const rawClipboardIntent = signal<ClipboardIntent | null>(null);
-  const dismissedClipboard = signal<readonly string[]>([]);
-  const clipboardIntent = computed(() => {
-    const intent = rawClipboardIntent();
-    return intent && !dismissedClipboard().includes(intent.fingerprint) ? intent : null;
-  });
-  const dismissClipboard = (fingerprints: readonly string[]) => {
-    const merged = [...new Set([...dismissedClipboard(), ...fingerprints])];
-    dismissedClipboard.set(merged.slice(-32));
-  };
-  const contextSession = createQuickContextSession({
-    host,
-    setApp: (app) => frontmostApp.set(app),
-    setIntent: (intent) => rawClipboardIntent.set(intent),
-    setOpenAt: (at) => openAt.set(at),
-    isEnabled: () => untracked(quick.enabled),
-    isOpened: () => untracked(props.opened),
-    batch,
-  });
-  cleanup(contextSession.reset);
   let creating = false;
   const inputs = signal<string[]>([]);
   const historyKey = 'maka.quick-launcher.search-history';
@@ -1840,6 +1679,13 @@ export function QuickLauncher(
   const page = signal<UiContributionRef | null>(null);
   const query = signal('');
   const panelBlurred = signal(false);
+  const frontmost = createFrontmostTracker({
+    host,
+    setApp: (app) => frontmostApp.set(app),
+    setOpenAt: (at) => openAt.set(at),
+    isActive: () => untracked(props.opened) && untracked(quick.enabled) && !untracked(panelBlurred),
+  });
+  cleanup(frontmost.clear);
   const listenOnOpen = signal<VoiceRequest>(null);
   const selection = signal<RowSelection>(null);
 
@@ -2072,7 +1918,8 @@ export function QuickLauncher(
       attach: (handle) => handles.set(new Map(handles()).set(tool.key, handle)),
     });
   };
-  const show = (entered: ToolEntry | null, listen: VoiceRequest = null) =>
+  const show = (entered: ToolEntry | null, listen: VoiceRequest = null) => {
+    if (!untracked(props.opened)) void frontmost.refresh();
     batch(() => {
       panelBlurred.set(false);
       listenOnOpen.set(listen);
@@ -2085,34 +1932,26 @@ export function QuickLauncher(
       if (entered !== null) enter(entered, '');
       props.opened.set(true);
     });
+  };
   const toggle = () => {
     if (props.opened()) void props.close();
-    else if (contextSession.isPendingOpen()) contextSession.reset();
-    else void contextSession.openBeforeFocus(() => show(null, 'automatic'));
+    else show(null, 'automatic');
   };
   effect(() => {
-    contextSession.sync(props.opened(), quick.enabled());
+    frontmost.sync(props.opened(), quick.enabled());
   });
   /** A command's shortcut: runs it, or opens the launcher inside its tool. */
   const launch = (key: string) => {
     const found = untracked(quick.entries).find((item) => item.key === key);
     if (!found) return;
-    const capture = untracked(props.opened)
-      ? Promise.resolve(untracked(frontmostApp))
-      : contextSession.captureFrontmost();
-    void capture.then((app) => {
-      if (!untracked(quick.enabled)) return;
-      const latest = untracked(quick.entries).find((item) => item.key === key);
-      if (!latest) return;
-      usage.record(key, { app });
-      if (latest.entry.run) {
-        latest.entry.run();
-      } else if (untracked(props.opened)) {
-        show(latest);
-      } else {
-        void contextSession.openBeforeFocus(() => show(latest), app);
-      }
-    });
+    if (found.entry.run) {
+      const capture = untracked(props.opened) ? frontmost.currentOrCapture() : frontmost.capture();
+      found.entry.run();
+      void capture.then((app) => usage.record(key, { app }));
+      return;
+    }
+    show(found);
+    void frontmost.currentOrCapture().then((app) => usage.record(key, { app }));
   };
   const register = (shortcut: string, onPress: () => void) => {
     let active = true;
@@ -2182,6 +2021,7 @@ export function QuickLauncher(
         closeOnBlur={!props.conversing() && page() === null}
         onFocusChange={({ focused }) => {
           panelBlurred.set(!focused);
+          if (!focused) frontmost.clear();
           // Keep the conversation mounted until its pending draft has been saved.
           if (!focused && props.opened() && props.conversing()) void props.close();
         }}
@@ -2190,6 +2030,7 @@ export function QuickLauncher(
         open={props.opened() && quick.enabled()}
         onOpenChange={({ open }) => {
           if (open) return;
+          frontmost.clear();
           listenOnOpen.set(null);
           panelBlurred.set(true);
           back();
@@ -2222,9 +2063,6 @@ export function QuickLauncher(
                     enter={enter}
                     leave={leave}
                     context={() => ({ app: frontmostApp(), now: openAt() })}
-                    clipboardIntent={clipboardIntent}
-                    dismissClipboard={dismissClipboard}
-                    close={() => void props.close()}
                   />
                 }
               >
