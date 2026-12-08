@@ -27,8 +27,6 @@ import { randomUUID } from 'node:crypto';
 
 const args = process.argv.slice(2);
 if (args.length === 1 && args[0] === 'update') {
-  if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE === 'true')
-    throw Error('Expected background agy update not to run when auto-update is disabled');
   if (process.env.FAKE_AGY_UPDATE_LOG)
     await writeFile(process.env.FAKE_AGY_UPDATE_LOG, 'update\n', { flag: 'a' });
   process.exit(0);

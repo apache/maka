@@ -774,10 +774,23 @@ impl External {
         if self.stop.is_cancelled() {
             return;
         }
-        let Some(config) = self.commands.get(&NativeRuntime::Antigravity).cloned() else {
+        let Some(config) = self.commands.get(&NativeRuntime::Antigravity) else {
             return;
         };
-        if agy::auto_update_disabled(&config) {
+        {
+            let state = self
+                .agy_update
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.in_flight
+                || state
+                    .last_attempt
+                    .is_some_and(|at| at.elapsed() < agy::UPDATE_INTERVAL)
+            {
+                return;
+            }
+        }
+        if agy::auto_update_disabled(config) {
             return;
         }
         let Ok(mut ticket) = self.queries.reserve() else {
@@ -797,6 +810,7 @@ impl External {
             }
             state.in_flight = true;
         }
+        let config = config.clone();
         let owner = self.clone();
         let cwd = cwd.to_owned();
         tokio::spawn(async move {
@@ -1228,6 +1242,7 @@ impl Call {
         .await;
         #[cfg(windows)]
         if runtime == NativeRuntime::Antigravity
+            && matches!(result, Ok(Outcome::Completed { .. }))
             && !cancellation.is_cancelled()
             && !binding.observation_retired().is_cancelled()
         {

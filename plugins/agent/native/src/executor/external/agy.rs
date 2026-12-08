@@ -26,8 +26,6 @@ pub(super) const DISABLE_AUTO_UPDATE_ENV: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_
 
 #[cfg(windows)]
 pub(super) const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
-#[cfg(windows)]
-const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[cfg(windows)]
 pub(super) fn auto_update_disabled(config: &NativeCommand) -> bool {
@@ -48,10 +46,12 @@ pub(super) async fn background_update(
     cwd: &str,
     cancellation: CancellationToken,
 ) -> Result<(), Error> {
-    if cancellation.is_cancelled() || auto_update_disabled(config) {
-        return Ok(());
-    }
-    let runtime::Resolution::Native(resolved) = runtime::resolve(config, cwd).await else {
+    let resolution = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Ok(()),
+        resolution = runtime::resolve(config, cwd) => resolution,
+    };
+    let runtime::Resolution::Native(resolved) = resolution else {
         return Ok(());
     };
     if cancellation.is_cancelled() {
@@ -93,9 +93,7 @@ pub(super) async fn background_update(
     let observed = tokio::select! {
         biased;
         () = cancellation.cancelled() => Err(Error::Cancelled),
-        result = tokio::time::timeout(UPDATE_TIMEOUT, observed) => {
-            result.unwrap_or_else(|_| Err(Error::Provider("agy background update timed out".into())))
-        }
+        result = observed => result,
     };
     match observed {
         Ok(status) => {
@@ -125,12 +123,8 @@ pub(super) async fn background_update(
             tokio::time::timeout(Duration::from_secs(1), drain)
                 .await
                 .map_err(|_| Error::CleanupUnconfirmed)?;
-            if matches!(error, Error::CleanupUnconfirmed) {
-                Err(Error::CleanupUnconfirmed)
-            } else {
-                tracing::debug!(%error, "agy background update stopped");
-                Ok(())
-            }
+            tracing::debug!(%error, "agy background update stopped");
+            Ok(())
         }
     }
 }

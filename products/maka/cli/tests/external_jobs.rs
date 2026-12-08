@@ -3897,12 +3897,17 @@ async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disa
                 terminal_state(&sdk, &session, &first_run, "completed"),
             )
             .await?;
+            let count_lines = || async {
+                match tokio::fs::read_to_string(&update_log).await {
+                    Ok(text) => Ok::<_, String>(text.lines().count()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(error) => Err(error.to_string()),
+                }
+            };
             if expect_update {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                 loop {
-                    if let Ok(text) = tokio::fs::read_to_string(&update_log).await
-                        && !text.is_empty()
-                    {
+                    if count_lines().await? > 0 {
                         break;
                     }
                     if tokio::time::Instant::now() >= deadline {
@@ -3910,36 +3915,59 @@ async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disa
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                let second_run = phase(
-                    "run second Antigravity turn inside cooldown",
+            }
+            let second_run = phase(
+                "run second Antigravity turn while Host stays alive",
+                send_native(
+                    &sdk,
+                    &session,
+                    "ACP-followup",
+                    "Windows background update 2",
+                    false,
+                ),
+            )
+            .await?;
+            phase(
+                "second turn completes",
+                terminal_state(&sdk, &session, &second_run, "completed"),
+            )
+            .await?;
+            if expect_update {
+                let third_run = phase(
+                    "run third Antigravity turn to ensure second turn exited before observing log",
                     send_native(
                         &sdk,
                         &session,
                         "ACP-followup",
-                        "Windows background update 2",
+                        "Windows background update 3",
                         false,
                     ),
                 )
                 .await?;
                 phase(
-                    "second turn completes",
-                    terminal_state(&sdk, &session, &second_run, "completed"),
+                    "third turn completes",
+                    terminal_state(&sdk, &session, &third_run, "completed"),
                 )
                 .await?;
             }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                count_lines().await?,
+                usize::from(expect_update),
+                "update log lines before Host shutdown",
+            );
             sdk.close().await?;
             rig.clients.pop();
             phase(
-                "quit Host and drain queries",
+                "quit Host after background update assertions",
                 rig.hosts[0].quit(&mut anchor),
             )
             .await?;
-            let lines = match tokio::fs::read_to_string(&update_log).await {
-                Ok(text) => text.lines().count(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-                Err(error) => return Err(error.to_string()),
-            };
-            assert_eq!(lines, usize::from(expect_update), "update log lines");
+            assert_eq!(
+                count_lines().await?,
+                usize::from(expect_update),
+                "update log lines after Host shutdown",
+            );
             Ok::<_, String>(())
         })
         .catch_unwind()
