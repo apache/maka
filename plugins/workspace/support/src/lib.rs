@@ -237,8 +237,15 @@ fn capture_in_root(root: &Root, path: &Path) -> Option<Located> {
 fn capture_directory_handle(
     path: &Path,
     label: Option<&str>,
-) -> Option<(Located, cap_std::fs::Dir)> {
-    if path.components().any(|part| {
+    excluded: &[PathBuf],
+) -> Option<(PathBuf, Located, cap_std::fs::Dir)> {
+    // Hazard: avoid eager readdir() on listed children; macOS autofs entries (e.g. /home)
+    // block for ~15s on readdir and TCC-protected folders trigger unwanted permission prompts.
+    let (canonical, directory, identity) = directory::capture_directory(path).ok()?;
+    if excluded.iter().any(|prefix| canonical.starts_with(prefix)) {
+        return None;
+    }
+    if canonical.components().any(|part| {
         matches!(part, Component::Normal(_))
             && part
                 .as_os_str()
@@ -247,9 +254,6 @@ fn capture_directory_handle(
     }) {
         return None;
     }
-    // Hazard: avoid eager readdir() on listed children; macOS autofs entries (e.g. /home)
-    // block for ~15s on readdir and TCC-protected folders trigger unwanted permission prompts.
-    let (canonical, directory, identity) = directory::capture_directory(path).ok()?;
     let display = host_path(&canonical).ok()?;
     let name = match label {
         Some(label) => label.to_owned(),
@@ -260,6 +264,7 @@ fn capture_directory_handle(
             .unwrap_or_else(|| display.clone()),
     };
     Some((
+        canonical,
         Located {
             name,
             path: display,
@@ -267,10 +272,6 @@ fn capture_directory_handle(
         },
         directory,
     ))
-}
-
-fn capture_directory_entry(path: &Path, label: Option<&str>) -> Option<Located> {
-    capture_directory_handle(path, label).map(|(located, _)| located)
 }
 
 fn host_path(path: &Path) -> Result<String, String> {
@@ -312,17 +313,15 @@ fn natural_roots(home: Option<&Path>, excluded: &[PathBuf]) -> Vec<Directory> {
     let mut seen = Vec::new();
     let mut roots = Vec::new();
     for (label, candidate) in candidates {
-        let Ok(canonical) = candidate.canonicalize() else {
+        let Some((canonical, located, _)) = capture_directory_handle(&candidate, label, excluded)
+        else {
             continue;
         };
-        if excluded.iter().any(|prefix| canonical.starts_with(prefix)) || seen.contains(&canonical)
-        {
+        if seen.contains(&canonical) {
             continue;
         }
-        if let Some(located) = capture_directory_entry(&canonical, label) {
-            seen.push(canonical);
-            roots.push(entry(located));
-        }
+        seen.push(canonical);
+        roots.push(entry(located));
     }
     roots
 }
@@ -350,9 +349,6 @@ pub async fn browse(
             });
         };
         let path = resolve_path(&path, home.as_deref()).ok_or("agent_directory_unavailable")?;
-        if excluded.iter().any(|prefix| path.starts_with(prefix)) {
-            return Err("agent_directory_unavailable".into());
-        }
         if after.as_ref().is_some_and(|name| {
             name.is_empty()
                 || name.contains(['/', '\\', '\0'])
@@ -360,8 +356,8 @@ pub async fn browse(
         }) {
             return Err("agent_directory_invalid".into());
         }
-        let (selected, dir) =
-            capture_directory_handle(&path, None).ok_or("agent_directory_unavailable")?;
+        let (path, selected, dir) = capture_directory_handle(&path, None, &excluded)
+            .ok_or("agent_directory_unavailable")?;
         let mut entries = Vec::new();
         for item in dir.entries().map_err(|_| "agent_directory_unavailable")? {
             let Ok(item) = item else {
@@ -563,23 +559,19 @@ pub async fn initialize_observed(
     let private_root = private_root.to_owned();
     let control = control.to_owned();
     tokio::task::spawn_blocking(move || {
-        let managed = canonicalize_prefix(&managed);
-        let private_root = private_root
-            .canonicalize()
-            .map_err(|_| "agent_workspace_unavailable".to_owned())?;
-        let control = control
-            .canonicalize()
-            .map_err(|_| "agent_workspace_unavailable".to_owned())?;
+        let excluded = vec![
+            canonicalize_prefix(&managed),
+            private_root
+                .canonicalize()
+                .map_err(|_| "agent_workspace_unavailable".to_owned())?,
+            control
+                .canonicalize()
+                .map_err(|_| "agent_workspace_unavailable".to_owned())?,
+        ];
         let Some(path) = resolve_path(&path, home.as_deref()) else {
             return Ok(None);
         };
-        if path.starts_with(&managed)
-            || path.starts_with(&private_root)
-            || path.starts_with(&control)
-        {
-            return Ok(None);
-        }
-        let Some((located, _)) = capture_directory_handle(&path, None) else {
+        let Some((_, located, _)) = capture_directory_handle(&path, None, &excluded) else {
             return Ok(None);
         };
         Ok(Some((
@@ -710,10 +702,8 @@ async fn resolve_unscoped(
             .map(|p| canonicalize_prefix(&p))
             .collect();
         let path = resolve_path(&path, home.as_deref())?;
-        if excluded.iter().any(|prefix| path.starts_with(prefix)) {
-            return None;
-        }
-        capture_directory_handle(&path, None)
+        let (_, located, directory) = capture_directory_handle(&path, None, &excluded)?;
+        Some((located, directory))
     })
     .await
     .map_err(|_| "agent_directory_unavailable".into())

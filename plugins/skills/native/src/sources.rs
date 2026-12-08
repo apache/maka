@@ -184,14 +184,17 @@ impl Library {
                 let policy = if selected.worktree.is_some() {
                     // Managed subagent worktrees live inside private/subagent-worktrees,
                     // so carve out read-only access for this verified worktree while keeping
-                    // the rest of library.private denied.
+                    // the rest of library.private and library.control denied.
                     let private_policy = workspace::project::host_path(&library.private)
+                        .map_err(|_| "skills_workspace_unavailable")?;
+                    let control_policy = workspace::project::host_path(&library.control)
                         .map_err(|_| "skills_workspace_unavailable")?;
                     Arc::new(
                         Policy {
                             default: Access::Read,
                             rules: vec![
                                 Rule::subtree(private_policy, Access::Deny),
+                                Rule::subtree(control_policy, Access::Deny),
                                 Rule::subtree(directory.path.as_str(), Access::Read),
                             ],
                             deny_globs: vec![],
@@ -200,7 +203,7 @@ impl Library {
                         .map_err(|_| "skills_workspace_unavailable")?,
                     )
                 } else {
-                    if path.starts_with(&library.private) {
+                    if path.starts_with(&library.private) || path.starts_with(&library.control) {
                         return Err("skills_workspace_unavailable".into());
                     }
                     library.policy.clone()
@@ -291,6 +294,9 @@ mod tests {
         std::fs::create_dir_all(base.join("home")).unwrap();
         std::fs::create_dir_all(base.join("projects")).unwrap();
         let (preferences, log) = preferences(base).await;
+        let canonical_base = base.canonicalize().unwrap();
+        let control = canonical_base.join("control");
+        std::fs::create_dir_all(&control).unwrap();
         let library = Library::open(
             Configuration {
                 home: Some(base.join("home").to_str().unwrap().into()),
@@ -299,7 +305,8 @@ mod tests {
                 preferences: true,
                 sources: vec![],
             },
-            base.canonicalize().unwrap().join("private"),
+            canonical_base.join("private"),
+            control,
             preferences,
         )
         .unwrap();

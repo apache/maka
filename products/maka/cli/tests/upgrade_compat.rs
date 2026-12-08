@@ -1113,28 +1113,63 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                         "SELECT f.id, f.revision, maka_content_bytes(c.payload, c.encoding)
                          FROM application_package_files f
                          JOIN contents c ON c.id = f.content_id
-                         WHERE f.path = 'package.json'
-                           AND f.id IN ('maka.agent.api', 'maka.skills.library', 'maka.settings')",
+                         WHERE f.path = 'maka.extension.json'",
                     )
                     .unwrap();
                 let mut rows = stmt.query([]).unwrap();
+                let mut total_manifests = 0usize;
+                let mut checked_native_entries = 0usize;
                 while let Some(row) = rows.next().unwrap() {
+                    total_manifests += 1;
                     let pkg_id: String = row.get(0).unwrap();
                     let pkg_rev: String = row.get(1).unwrap();
                     let bytes: Vec<u8> = row.get(2).unwrap();
                     let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                    let props = parsed
-                        .pointer("/configuration/properties")
-                        .and_then(|v| v.as_object());
-                    let retired = match pkg_id.as_str() {
-                        "maka.agent.api" => "workspaceRoots",
-                        "maka.skills.library" => "projectRoots",
-                        "maka.settings" => "workspaceLocations",
-                        _ => unreachable!(),
-                    };
+                    let mut entries = Vec::new();
+                    if let Some(host) = parsed.pointer("/application/host") {
+                        entries.push(host);
+                    }
+                    if let Some(hosts) = parsed
+                        .pointer("/application/hosts")
+                        .and_then(|v| v.as_object())
+                    {
+                        entries.extend(hosts.values());
+                    }
+                    for entry in entries {
+                        let Some(impl_id) = entry
+                            .pointer("/implementation/implementation")
+                            .and_then(|v| v.as_str())
+                        else {
+                            continue;
+                        };
+                        let retired = match impl_id {
+                            "maka.agent.api" => "workspaceRoots",
+                            "maka.skills.library" => "projectRoots",
+                            "maka.settings" => "workspaceLocations",
+                            _ => continue,
+                        };
+                        checked_native_entries += 1;
+                        let props = entry
+                            .pointer("/configuration/properties")
+                            .and_then(|v| v.as_object());
+                        assert!(
+                            props.is_none_or(|p| !p.contains_key(retired)),
+                            "migration 85 left retired {retired} in {pkg_id}@{pkg_rev} ({impl_id}) on {rel}"
+                        );
+                        let required = entry
+                            .pointer("/configuration/required")
+                            .and_then(|v| v.as_array());
+                        assert!(
+                            required
+                                .is_none_or(|req| !req.iter().any(|v| v.as_str() == Some(retired))),
+                            "migration 85 left retired {retired} in required of {pkg_id}@{pkg_rev} ({impl_id}) on {rel}"
+                        );
+                    }
+                }
+                if total_manifests > 0 {
                     assert!(
-                        props.is_none_or(|p| !p.contains_key(retired)),
-                        "migration 85 left retired {retired} in {pkg_id}@{pkg_rev} package.json on {rel}"
+                        checked_native_entries > 0,
+                        "migration 85 native schema check matched 0 entries across {total_manifests} manifests on {rel}"
                     );
                 }
             }

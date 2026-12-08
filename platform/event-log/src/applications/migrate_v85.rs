@@ -30,7 +30,8 @@ use maka_packages::Package;
 use maka_plugin_core::{
     composition::{Input, InstanceId, Node, Override, PackageUse},
     deployment::DeploymentRef,
-    package::{PackageRef, PackageSelection},
+    package::{Implementation, PackageRef, PackageSelection},
+    plan::{InstanceEntry, Plan, Provider},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -93,8 +94,19 @@ enum LaunchConfiguration {
 type RevisionMap = BTreeMap<(String, String), String>;
 /// Maps (package_id, package_revision, host_entry_name) -> retired config key.
 type PackageTargets = BTreeMap<(String, String, Option<String>), &'static str>;
-/// Maps (baseline_revision, child_name) -> retired config key.
-type BaselineChildTargets = BTreeMap<(String, String), &'static str>;
+/// Maps (composition_pkg_id, composition_pkg_rev, child_name) -> retired config key.
+type CompositionChildTargets = BTreeMap<(String, String, String), &'static str>;
+/// Maps (composition_pkg_id, composition_pkg_rev, child_name) -> (child_pkg_id, child_pkg_rev).
+type CompositionChildPackages = BTreeMap<(String, String, String), (String, String)>;
+
+fn record_rewrite(rewritten: &mut RevisionMap, id: String, orig_rev: String, new_rev: String) {
+    for ((k_id, _), v_rev) in rewritten.iter_mut() {
+        if *k_id == id && *v_rev == orig_rev {
+            *v_rev = new_rev.clone();
+        }
+    }
+    rewritten.insert((id, orig_rev), new_rev);
+}
 
 struct PackageFile {
     path: String,
@@ -110,13 +122,21 @@ struct UpgradedPackage {
 }
 
 pub(crate) fn migrate_remove_workspace_roots(c: &Connection) -> Result<(), StoreError> {
-    migrate_launch_configuration(c)?;
-    let (mut rewritten, mut pkg_targets) = migrate_native_packages(c)?;
-    let (baseline_rewritten, mut baseline_child_targets) =
-        migrate_baseline_packages(c, &rewritten, &pkg_targets)?;
-    rewritten.extend(baseline_rewritten);
+    let (mut rewritten, mut pkg_targets, mut all_upgraded) = migrate_native_packages(c)?;
+    let (mut comp_child_targets, mut comp_child_packages) =
+        migrate_composition_packages(c, &mut rewritten, &pkg_targets, &mut all_upgraded)?;
     rewrite_source_packages(c, &rewritten)?;
-    rewrite_application_sources(c, &rewritten, &pkg_targets, &baseline_child_targets)?;
+    rewrite_application_sources(
+        c,
+        &rewritten,
+        &pkg_targets,
+        &comp_child_targets,
+        &comp_child_packages,
+    )?;
+    delete_unreferenced_old_packages(c, &all_upgraded)?;
+    // Migrate launch configuration after packages/sources compile cleanly but before
+    // mutating pending so legacy application.owner:* peer grants match pre-v85 bytes.
+    migrate_launch_configuration(c)?;
     if let Some(pending) = c
         .query_row(
             "SELECT pending FROM application_launch WHERE singleton = 1 AND pending IS NOT NULL",
@@ -130,10 +150,61 @@ pub(crate) fn migrate_remove_workspace_roots(c: &Connection) -> Result<(), Store
             &pending,
             &rewritten,
             &mut pkg_targets,
-            &mut baseline_child_targets,
+            &mut comp_child_targets,
+            &mut comp_child_packages,
         )?;
     }
     Ok(())
+}
+
+fn load_active_plan(c: &Connection, deployment_str: &str) -> Result<Option<Plan>, StoreError> {
+    let Ok(deployment) = Uuid::parse_str(deployment_str) else {
+        return Ok(None);
+    };
+    let Some(metadata) = super::read_metadata(c, "0".repeat(64), deployment, None)? else {
+        return Ok(None);
+    };
+    maka_plugin_core::with_validation_cache(|| {
+        let mut packages = Vec::with_capacity(metadata.packages.len());
+        for reference in &metadata.packages {
+            let files = super::read_package_files(c, reference)?;
+            packages.push(super::build_checked_package(files, reference)?);
+        }
+        let plan = super::validate(
+            &metadata.source.input,
+            &metadata.source.remote_exports,
+            &packages,
+        )?;
+        Ok(Some(plan))
+    })
+}
+
+fn endpoint_binds_native_settings(plan: &Plan, consumer: &InstanceId, import: &str) -> bool {
+    let Some(instance) = plan.instances().get(consumer) else {
+        return false;
+    };
+    let Some(bindings) = instance.bindings.get(import) else {
+        return false;
+    };
+    bindings.iter().any(|binding| {
+        let Provider::Local { instance, .. } = &binding.provider else {
+            return false;
+        };
+        plan.instances()
+            .get(instance)
+            .and_then(|provider| provider.entry.as_ref())
+            .is_some_and(|entry| {
+                matches!(
+                    entry,
+                    InstanceEntry::Host(decl)
+                        if matches!(
+                            &decl.implementation,
+                            Implementation::Native { implementation }
+                                if implementation == IMPL_SETTINGS
+                        )
+                )
+            })
+    })
 }
 
 fn migrate_launch_configuration(c: &Connection) -> Result<(), StoreError> {
@@ -153,24 +224,71 @@ fn migrate_launch_configuration(c: &Connection) -> Result<(), StoreError> {
     else {
         return Ok(());
     };
+    let Some(plan) = load_active_plan(c, &deployment_str)? else {
+        return Ok(());
+    };
     let mut config: Value = serde_json::from_str(&config_raw)?;
     let mut changed = false;
-    if let Some(endpoints) = config.get_mut("endpoints").and_then(Value::as_object_mut)
-        && let Some(settings) = endpoints.get_mut("settings").and_then(Value::as_object_mut)
-        && let Some(methods) = settings
-            .get_mut("grant")
-            .and_then(Value::as_object_mut)
-            .and_then(|g| g.get_mut("methods"))
+    let mut emptied_endpoints = Vec::new();
+    if let Some(endpoints) = config.get_mut("endpoints").and_then(Value::as_object_mut) {
+        for (ep_name, ep_val) in endpoints.iter_mut() {
+            let Some(ep_obj) = ep_val.as_object_mut() else {
+                continue;
+            };
+            let Ok(consumer) = ep_obj
+                .get("consumer")
+                .cloned()
+                .map(serde_json::from_value::<InstanceId>)
+                .transpose()
+            else {
+                continue;
+            };
+            let Some(consumer) = consumer else {
+                continue;
+            };
+            let Some(import) = ep_obj.get("import").and_then(Value::as_str) else {
+                continue;
+            };
+            if !endpoint_binds_native_settings(&plan, &consumer, import) {
+                continue;
+            }
+            if let Some(methods) = ep_obj
+                .get_mut("grant")
+                .and_then(Value::as_object_mut)
+                .and_then(|g| g.get_mut("methods"))
+                .and_then(Value::as_array_mut)
+            {
+                let before = methods.len();
+                methods.retain(|m| {
+                    m.as_str()
+                        .is_none_or(|name| !RETIRED_SETTINGS_METHODS.contains(&name))
+                });
+                if methods.len() != before {
+                    changed = true;
+                    if methods.is_empty() {
+                        emptied_endpoints.push(ep_name.clone());
+                    }
+                }
+            }
+        }
+        for ep_name in &emptied_endpoints {
+            endpoints.remove(ep_name);
+        }
+        if !emptied_endpoints.is_empty() && endpoints.is_empty() {
+            return Err(invalid(
+                "v85 migration left no valid endpoints in application_launch",
+            ));
+        }
+    }
+    if !emptied_endpoints.is_empty()
+        && let Some(product_methods) = config
+            .get_mut("productMethods")
             .and_then(Value::as_array_mut)
     {
-        let before = methods.len();
-        methods.retain(|m| {
+        product_methods.retain(|m| {
             m.as_str()
-                .is_none_or(|name| !RETIRED_SETTINGS_METHODS.contains(&name))
+                .is_none_or(|name| !emptied_endpoints.iter().any(|e| e == name))
         });
-        if methods.len() != before {
-            changed = true;
-        }
     }
     if changed {
         // Upgrade matching legacy application.owner:* peer grants computed from
@@ -330,7 +448,9 @@ fn inspect_and_strip_native_manifest(
     (entries, changed)
 }
 
-fn migrate_native_packages(c: &Connection) -> Result<(RevisionMap, PackageTargets), StoreError> {
+fn migrate_native_packages(
+    c: &Connection,
+) -> Result<(RevisionMap, PackageTargets, Vec<UpgradedPackage>), StoreError> {
     let rows: Vec<(String, String)> = {
         let mut stmt = c.prepare(
             "SELECT id, revision FROM application_packages WHERE id <> ?1 ORDER BY id, revision",
@@ -392,11 +512,9 @@ fn migrate_native_packages(c: &Connection) -> Result<(RevisionMap, PackageTarget
 
     if !upgraded.is_empty() {
         persist_upgraded_packages(c, &upgraded)?;
-        rewrite_source_packages(c, &rewritten)?;
-        delete_unreferenced_old_packages(c, &upgraded)?;
     }
 
-    Ok((rewritten, pkg_targets))
+    Ok((rewritten, pkg_targets, upgraded))
 }
 
 fn host_entry_from_json(use_package: Option<&Value>) -> Option<Option<String>> {
@@ -411,12 +529,17 @@ fn host_entry_from_json(use_package: Option<&Value>) -> Option<Option<String>> {
     }
 }
 
-fn rewrite_baseline_manifest(
+fn rewrite_composition_manifest(
     manifest: &mut Value,
     rewritten: &RevisionMap,
     pkg_targets: &PackageTargets,
-) -> (Vec<(String, &'static str)>, bool) {
+) -> (
+    Vec<(String, &'static str)>,
+    Vec<(String, (String, String))>,
+    bool,
+) {
     let mut child_targets = Vec::new();
+    let mut child_packages = Vec::new();
     let Some(children) = manifest
         .get_mut("application")
         .and_then(Value::as_object_mut)
@@ -425,7 +548,7 @@ fn rewrite_baseline_manifest(
         .and_then(|c| c.get_mut("children"))
         .and_then(Value::as_object_mut)
     else {
-        return (child_targets, false);
+        return (child_targets, child_packages, false);
     };
     let mut changed = false;
     for (child_name, node) in children.iter_mut() {
@@ -454,6 +577,7 @@ fn rewrite_baseline_manifest(
             } else {
                 rev
             };
+            child_packages.push((child_name.clone(), (id.clone(), effective_rev.clone())));
             if let Some(host_entry) = entry_name {
                 target_key = pkg_targets.get(&(id, effective_rev, host_entry)).copied();
             }
@@ -471,7 +595,7 @@ fn rewrite_baseline_manifest(
             }
         }
     }
-    (child_targets, changed)
+    (child_targets, child_packages, changed)
 }
 
 fn strip_retired_baseline_metadata(metadata: &mut Value) -> bool {
@@ -482,90 +606,109 @@ fn strip_retired_baseline_metadata(metadata: &mut Value) -> bool {
         .is_some()
 }
 
-fn migrate_baseline_packages(
+fn migrate_composition_packages(
     c: &Connection,
-    native_rewritten: &RevisionMap,
+    rewritten: &mut RevisionMap,
     pkg_targets: &PackageTargets,
-) -> Result<(RevisionMap, BaselineChildTargets), StoreError> {
-    let revisions: Vec<String> = {
-        let mut stmt =
-            c.prepare("SELECT revision FROM application_packages WHERE id = ?1 ORDER BY revision")?;
-        stmt.query_map(params![BASELINE_ID], |row| row.get(0))?
-            .collect::<Result<Vec<_>, _>>()?
-    };
-
-    let mut rewritten = RevisionMap::new();
-    let mut baseline_child_targets = BaselineChildTargets::new();
-    if revisions.is_empty() {
-        return Ok((rewritten, baseline_child_targets));
-    }
-
-    let mut upgraded = Vec::new();
+    all_upgraded: &mut Vec<UpgradedPackage>,
+) -> Result<(CompositionChildTargets, CompositionChildPackages), StoreError> {
+    let mut comp_child_targets = CompositionChildTargets::new();
+    let mut comp_child_packages = CompositionChildPackages::new();
+    let mut processed_orig: BTreeSet<(String, String)> = BTreeSet::new();
 
     maka_plugin_core::with_validation_cache(|| -> Result<(), StoreError> {
-        for orig_rev in revisions {
-            let mut files = load_package_files(c, BASELINE_ID, &orig_rev)?;
-            let mut changed = false;
-            let mut children = Vec::new();
-            for file in &mut files {
-                if file.path == BASELINE_METADATA_PATH {
-                    let mut metadata: Value = serde_json::from_slice(&file.bytes)?;
-                    if strip_retired_baseline_metadata(&mut metadata) {
-                        file.bytes = serde_json::to_vec(&metadata)?;
-                        file.content_id = None;
-                        changed = true;
-                    }
-                } else if file.path == maka_packages::MANIFEST_FILE {
-                    let mut manifest: Value = serde_json::from_slice(&file.bytes)?;
-                    let (found_children, manifest_changed) =
-                        rewrite_baseline_manifest(&mut manifest, native_rewritten, pkg_targets);
-                    children = found_children;
-                    if manifest_changed {
-                        file.bytes = serde_json::to_vec(&manifest)?;
-                        file.content_id = None;
-                        changed = true;
+        loop {
+            let rows: Vec<(String, String)> = {
+                let mut stmt = c.prepare(
+                    "SELECT id, revision FROM application_packages ORDER BY id, revision",
+                )?;
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut round_upgraded = Vec::new();
+            for (pkg_id, orig_rev) in rows {
+                if processed_orig.contains(&(pkg_id.clone(), orig_rev.clone())) {
+                    continue;
+                }
+                let mut files = load_package_files(c, &pkg_id, &orig_rev)?;
+                let mut changed = false;
+                let mut children_targets = Vec::new();
+                let mut children_pkgs = Vec::new();
+                for file in &mut files {
+                    if pkg_id == BASELINE_ID && file.path == BASELINE_METADATA_PATH {
+                        let mut metadata: Value = serde_json::from_slice(&file.bytes)?;
+                        if strip_retired_baseline_metadata(&mut metadata) {
+                            file.bytes = serde_json::to_vec(&metadata)?;
+                            file.content_id = None;
+                            changed = true;
+                        }
+                    } else if file.path == maka_packages::MANIFEST_FILE {
+                        let mut manifest: Value = serde_json::from_slice(&file.bytes)?;
+                        let (found_targets, found_pkgs, manifest_changed) =
+                            rewrite_composition_manifest(&mut manifest, rewritten, pkg_targets);
+                        children_targets = found_targets;
+                        children_pkgs = found_pkgs;
+                        if manifest_changed {
+                            file.bytes = serde_json::to_vec(&manifest)?;
+                            file.content_id = None;
+                            changed = true;
+                        }
                     }
                 }
-            }
-            for (child_name, key) in &children {
-                baseline_child_targets.insert((orig_rev.clone(), child_name.clone()), *key);
-            }
-            if !changed {
-                continue;
-            }
-            let file_map: BTreeMap<String, Vec<u8>> = files
-                .iter()
-                .map(|f| (f.path.clone(), f.bytes.clone()))
-                .collect();
-            let package = Package::new(file_map).map_err(|error| {
-                invalid(format!(
-                    "invalid migrated baseline package {BASELINE_ID}: {error}"
-                ))
-            })?;
-            let new_rev = package.digest().to_owned();
-            if new_rev != orig_rev {
-                for (child_name, key) in &children {
-                    baseline_child_targets.insert((new_rev.clone(), child_name.clone()), *key);
+                for (child_name, key) in &children_targets {
+                    comp_child_targets
+                        .insert((pkg_id.clone(), orig_rev.clone(), child_name.clone()), *key);
                 }
-                rewritten.insert((BASELINE_ID.to_owned(), orig_rev.clone()), new_rev.clone());
-                upgraded.push(UpgradedPackage {
-                    id: BASELINE_ID.to_owned(),
-                    orig_rev,
-                    new_rev,
-                    files,
-                });
+                for (child_name, child_pkg) in &children_pkgs {
+                    comp_child_packages.insert(
+                        (pkg_id.clone(), orig_rev.clone(), child_name.clone()),
+                        child_pkg.clone(),
+                    );
+                }
+                if !changed {
+                    continue;
+                }
+                let file_map: BTreeMap<String, Vec<u8>> = files
+                    .iter()
+                    .map(|f| (f.path.clone(), f.bytes.clone()))
+                    .collect();
+                let package = Package::new(file_map).map_err(|error| {
+                    invalid(format!(
+                        "invalid migrated composition package {pkg_id}: {error}"
+                    ))
+                })?;
+                let new_rev = package.digest().to_owned();
+                processed_orig.insert((pkg_id.clone(), orig_rev.clone()));
+                if new_rev != orig_rev {
+                    for (child_name, key) in &children_targets {
+                        comp_child_targets
+                            .insert((pkg_id.clone(), new_rev.clone(), child_name.clone()), *key);
+                    }
+                    for (child_name, child_pkg) in &children_pkgs {
+                        comp_child_packages.insert(
+                            (pkg_id.clone(), new_rev.clone(), child_name.clone()),
+                            child_pkg.clone(),
+                        );
+                    }
+                    record_rewrite(rewritten, pkg_id.clone(), orig_rev.clone(), new_rev.clone());
+                    round_upgraded.push(UpgradedPackage {
+                        id: pkg_id,
+                        orig_rev,
+                        new_rev,
+                        files,
+                    });
+                }
             }
+            if round_upgraded.is_empty() {
+                break;
+            }
+            persist_upgraded_packages(c, &round_upgraded)?;
+            all_upgraded.extend(round_upgraded);
         }
         Ok(())
     })?;
 
-    if !upgraded.is_empty() {
-        persist_upgraded_packages(c, &upgraded)?;
-        rewrite_source_packages(c, &rewritten)?;
-        delete_unreferenced_old_packages(c, &upgraded)?;
-    }
-
-    Ok((rewritten, baseline_child_targets))
+    Ok((comp_child_targets, comp_child_packages))
 }
 
 fn load_package_files(
@@ -694,9 +837,10 @@ fn node_retired_key(node: &Node, pkg_targets: &PackageTargets) -> Option<&'stati
 
 fn override_retired_key(
     patch: &Override,
-    base_rev: Option<&str>,
+    root_comp: Option<(&str, &str)>,
     pkg_targets: &PackageTargets,
-    baseline_child_targets: &BaselineChildTargets,
+    comp_child_targets: &CompositionChildTargets,
+    comp_child_packages: &CompositionChildPackages,
 ) -> Option<&'static str> {
     if let Some(pkg) = &patch.package {
         let host_entry = match &patch.use_package {
@@ -704,34 +848,51 @@ fn override_retired_key(
             Some(PackageUse::HostEntry(name)) => Some(name.clone()),
             Some(PackageUse::Ui | PackageUse::Composition) => return None,
         };
-        if let Some(key) = pkg_targets.get(&(pkg.id.clone(), pkg.revision.clone(), host_entry)) {
-            return Some(*key);
-        }
+        return pkg_targets
+            .get(&(pkg.id.clone(), pkg.revision.clone(), host_entry))
+            .copied();
     }
-    if let Some(rev) = base_rev
-        && patch.path.len() == 1
-        && let Some(key) = baseline_child_targets.get(&(rev.to_owned(), patch.path[0].clone()))
-    {
-        return Some(*key);
+    if matches!(
+        patch.use_package,
+        Some(PackageUse::Ui | PackageUse::Composition)
+    ) {
+        return None;
     }
-    None
+    let (mut cur_id, mut cur_rev) = root_comp.map(|(id, rev)| (id.to_owned(), rev.to_owned()))?;
+    if patch.path.is_empty() {
+        return None;
+    }
+    for segment in &patch.path[..patch.path.len() - 1] {
+        let (next_id, next_rev) = comp_child_packages.get(&(cur_id, cur_rev, segment.clone()))?;
+        cur_id = next_id.clone();
+        cur_rev = next_rev.clone();
+    }
+    let leaf = patch.path.last()?;
+    comp_child_targets
+        .get(&(cur_id, cur_rev, leaf.clone()))
+        .copied()
 }
 
 fn rewrite_overrides(
     overrides: &mut Vec<Override>,
-    base_rev: Option<&str>,
+    root_comp: Option<(&str, &str)>,
     rewritten: &RevisionMap,
     pkg_targets: &PackageTargets,
-    baseline_child_targets: &BaselineChildTargets,
+    comp_child_targets: &CompositionChildTargets,
+    comp_child_packages: &CompositionChildPackages,
 ) -> bool {
     let mut changed = false;
     for patch in overrides.iter_mut() {
         if let Some(reference) = patch.package.as_mut() {
             changed |= rewrite_package_ref(reference, rewritten);
         }
-        if let Some(retired_key) =
-            override_retired_key(patch, base_rev, pkg_targets, baseline_child_targets)
-        {
+        if let Some(retired_key) = override_retired_key(
+            patch,
+            root_comp,
+            pkg_targets,
+            comp_child_targets,
+            comp_child_packages,
+        ) {
             if patch.configuration.remove(retired_key).is_some() {
                 changed = true;
             }
@@ -756,18 +917,20 @@ fn rewrite_input(
     input: &mut Input,
     rewritten: &RevisionMap,
     pkg_targets: &PackageTargets,
-    baseline_child_targets: &BaselineChildTargets,
+    comp_child_targets: &CompositionChildTargets,
+    comp_child_packages: &CompositionChildPackages,
 ) -> bool {
     let mut changed = false;
     if let Some(base) = input.base.as_mut() {
         changed |= rewrite_package_ref(&mut base.package, rewritten);
-        let base_rev = (base.package.id == BASELINE_ID).then(|| base.package.revision.clone());
+        let root_comp = Some((base.package.id.as_str(), base.package.revision.as_str()));
         changed |= rewrite_overrides(
             &mut base.overrides,
-            base_rev.as_deref(),
+            root_comp,
             rewritten,
             pkg_targets,
-            baseline_child_targets,
+            comp_child_targets,
+            comp_child_packages,
         );
     }
     for node in input.instances.values_mut() {
@@ -779,12 +942,21 @@ fn rewrite_input(
         {
             changed = true;
         }
+        let node_comp = match &node.package {
+            PackageSelection::Pinned { package }
+                if matches!(node.use_package, PackageUse::Composition) =>
+            {
+                Some((package.id.as_str(), package.revision.as_str()))
+            }
+            _ => None,
+        };
         changed |= rewrite_overrides(
             &mut node.overrides,
-            None,
+            node_comp,
             rewritten,
             pkg_targets,
-            baseline_child_targets,
+            comp_child_targets,
+            comp_child_packages,
         );
     }
     changed
@@ -794,7 +966,8 @@ fn rewrite_application_sources(
     c: &Connection,
     rewritten: &RevisionMap,
     pkg_targets: &PackageTargets,
-    baseline_child_targets: &BaselineChildTargets,
+    comp_child_targets: &CompositionChildTargets,
+    comp_child_packages: &CompositionChildPackages,
 ) -> Result<(), StoreError> {
     let rows: Vec<(String, i64, String)> = {
         let mut stmt =
@@ -807,7 +980,13 @@ fn rewrite_application_sources(
     )?;
     for (deployment, revision, raw) in rows {
         let mut input: Input = serde_json::from_str(&raw)?;
-        if rewrite_input(&mut input, rewritten, pkg_targets, baseline_child_targets) {
+        if rewrite_input(
+            &mut input,
+            rewritten,
+            pkg_targets,
+            comp_child_targets,
+            comp_child_packages,
+        ) {
             let updated = serde_json::to_string(&input)?;
             update.execute(params![updated, &deployment, revision])?;
         }
@@ -856,7 +1035,8 @@ fn migrate_pending_launch(
     pending_bytes: &[u8],
     db_rewritten: &RevisionMap,
     pkg_targets: &mut PackageTargets,
-    baseline_child_targets: &mut BaselineChildTargets,
+    comp_child_targets: &mut CompositionChildTargets,
+    comp_child_packages: &mut CompositionChildPackages,
 ) -> Result<(), StoreError> {
     let Ok(mut pending) = serde_json::from_slice::<Value>(pending_bytes) else {
         return Ok(());
@@ -914,73 +1094,106 @@ fn migrate_pending_launch(
                 for (entry_name, key) in &entries {
                     pkg_targets.insert((pkg_id.clone(), new_rev.clone(), entry_name.clone()), *key);
                 }
-                combined_rewritten.insert((pkg_id, orig_rev), new_rev);
+                record_rewrite(&mut combined_rewritten, pkg_id, orig_rev, new_rev);
                 file_map.insert(
                     maka_packages::MANIFEST_FILE.to_owned(),
                     Value::String(STANDARD.encode(bytes)),
                 );
                 changed = true;
             }
-            // Pass 2: baseline packages (updates child refs, child configs, and metadata).
-            for raw_pkg in packages_val.iter_mut() {
-                let Some(file_map) = raw_pkg.as_object_mut() else {
-                    continue;
-                };
-                let Some(orig_files) = decode_pending_files(file_map)? else {
-                    continue;
-                };
-                let Some(manifest_bytes) = orig_files.get(maka_packages::MANIFEST_FILE) else {
-                    continue;
-                };
-                let Ok(mut manifest) = serde_json::from_slice::<Value>(manifest_bytes) else {
-                    continue;
-                };
-                if manifest.get("id").and_then(Value::as_str) != Some(BASELINE_ID) {
-                    continue;
-                }
-                let orig_rev = maka_packages::content_digest(
-                    orig_files.iter().map(|(p, b)| (p.as_str(), b.as_slice())),
-                );
-                let mut new_files = orig_files;
-                let mut pkg_changed = false;
-                let (children, manifest_changed) =
-                    rewrite_baseline_manifest(&mut manifest, &combined_rewritten, pkg_targets);
-                for (child_name, key) in &children {
-                    baseline_child_targets.insert((orig_rev.clone(), child_name.clone()), *key);
-                }
-                if manifest_changed {
-                    let bytes = serde_json::to_vec(&manifest)?;
-                    new_files.insert(maka_packages::MANIFEST_FILE.to_owned(), bytes.clone());
-                    file_map.insert(
-                        maka_packages::MANIFEST_FILE.to_owned(),
-                        Value::String(STANDARD.encode(bytes)),
+            // Pass 2: fixed-point rewrite of all pending composition packages (baseline + custom).
+            loop {
+                let mut round_changed = false;
+                for raw_pkg in packages_val.iter_mut() {
+                    let Some(file_map) = raw_pkg.as_object_mut() else {
+                        continue;
+                    };
+                    let Some(orig_files) = decode_pending_files(file_map)? else {
+                        continue;
+                    };
+                    let Some(manifest_bytes) = orig_files.get(maka_packages::MANIFEST_FILE) else {
+                        continue;
+                    };
+                    let Ok(mut manifest) = serde_json::from_slice::<Value>(manifest_bytes) else {
+                        continue;
+                    };
+                    let Some(pkg_id) = manifest
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    let orig_rev = maka_packages::content_digest(
+                        orig_files.iter().map(|(p, b)| (p.as_str(), b.as_slice())),
                     );
-                    pkg_changed = true;
-                }
-                if let Some(meta_bytes) = new_files.get(BASELINE_METADATA_PATH).cloned() {
-                    let mut metadata: Value = serde_json::from_slice(&meta_bytes)?;
-                    if strip_retired_baseline_metadata(&mut metadata) {
-                        let bytes = serde_json::to_vec(&metadata)?;
-                        new_files.insert(BASELINE_METADATA_PATH.to_owned(), bytes.clone());
+                    let mut new_files = orig_files;
+                    let mut pkg_changed = false;
+                    let (children_targets, children_pkgs, manifest_changed) =
+                        rewrite_composition_manifest(
+                            &mut manifest,
+                            &combined_rewritten,
+                            pkg_targets,
+                        );
+                    for (child_name, key) in &children_targets {
+                        comp_child_targets
+                            .insert((pkg_id.clone(), orig_rev.clone(), child_name.clone()), *key);
+                    }
+                    for (child_name, child_pkg) in &children_pkgs {
+                        comp_child_packages.insert(
+                            (pkg_id.clone(), orig_rev.clone(), child_name.clone()),
+                            child_pkg.clone(),
+                        );
+                    }
+                    if manifest_changed {
+                        let bytes = serde_json::to_vec(&manifest)?;
+                        new_files.insert(maka_packages::MANIFEST_FILE.to_owned(), bytes.clone());
                         file_map.insert(
-                            BASELINE_METADATA_PATH.to_owned(),
+                            maka_packages::MANIFEST_FILE.to_owned(),
                             Value::String(STANDARD.encode(bytes)),
                         );
                         pkg_changed = true;
                     }
+                    if pkg_id == BASELINE_ID
+                        && let Some(meta_bytes) = new_files.get(BASELINE_METADATA_PATH).cloned()
+                    {
+                        let mut metadata: Value = serde_json::from_slice(&meta_bytes)?;
+                        if strip_retired_baseline_metadata(&mut metadata) {
+                            let bytes = serde_json::to_vec(&metadata)?;
+                            new_files.insert(BASELINE_METADATA_PATH.to_owned(), bytes.clone());
+                            file_map.insert(
+                                BASELINE_METADATA_PATH.to_owned(),
+                                Value::String(STANDARD.encode(bytes)),
+                            );
+                            pkg_changed = true;
+                        }
+                    }
+                    if !pkg_changed {
+                        continue;
+                    }
+                    let checked = Package::new(new_files).map_err(|error| {
+                        invalid(format!(
+                            "invalid migrated pending composition {pkg_id}: {error}"
+                        ))
+                    })?;
+                    let new_rev = checked.digest().to_owned();
+                    for (child_name, key) in &children_targets {
+                        comp_child_targets
+                            .insert((pkg_id.clone(), new_rev.clone(), child_name.clone()), *key);
+                    }
+                    for (child_name, child_pkg) in &children_pkgs {
+                        comp_child_packages.insert(
+                            (pkg_id.clone(), new_rev.clone(), child_name.clone()),
+                            child_pkg.clone(),
+                        );
+                    }
+                    record_rewrite(&mut combined_rewritten, pkg_id, orig_rev, new_rev);
+                    changed = true;
+                    round_changed = true;
                 }
-                if !pkg_changed {
-                    continue;
+                if !round_changed {
+                    break;
                 }
-                let checked = Package::new(new_files).map_err(|error| {
-                    invalid(format!("invalid migrated pending baseline: {error}"))
-                })?;
-                let new_rev = checked.digest().to_owned();
-                for (child_name, key) in &children {
-                    baseline_child_targets.insert((new_rev.clone(), child_name.clone()), *key);
-                }
-                combined_rewritten.insert((BASELINE_ID.to_owned(), orig_rev), new_rev);
-                changed = true;
             }
             Ok(())
         })?;
@@ -992,7 +1205,8 @@ fn migrate_pending_launch(
             &mut input,
             &combined_rewritten,
             pkg_targets,
-            baseline_child_targets,
+            comp_child_targets,
+            comp_child_packages,
         )
     {
         *input_val = serde_json::to_value(&input)?;
@@ -1021,7 +1235,13 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    fn make_native_pkg(id: &str, implementation: &str, config_schema: Value) -> Package {
+    fn make_native_pkg_io(
+        id: &str,
+        implementation: &str,
+        config_schema: Value,
+        imports: Value,
+        exports: Value,
+    ) -> Package {
         Package::new(BTreeMap::from([(
             maka_packages::MANIFEST_FILE.to_owned(),
             serde_json::to_vec(&json!({
@@ -1032,8 +1252,8 @@ mod tests {
                     "host": {
                         "implementation": { "kind": "native", "implementation": implementation },
                         "configuration": config_schema,
-                        "imports": {},
-                        "exports": {}
+                        "imports": imports,
+                        "exports": exports
                     }
                 }
             }))
@@ -1042,8 +1262,28 @@ mod tests {
         .unwrap()
     }
 
+    fn make_native_pkg(id: &str, implementation: &str, config_schema: Value) -> Package {
+        make_native_pkg_io(id, implementation, config_schema, json!({}), json!({}))
+    }
+
+    fn settings_service_contract(name: &str) -> Value {
+        json!({
+            "name": name,
+            "version": 1,
+            "transport": "local",
+            "interface": {
+                "kind": "service",
+                "methods": {
+                    "network": { "mode": "query", "input": { "type": "object" }, "output": { "type": "object" }, "resources": {} },
+                    "workspaceLocations": { "mode": "query", "input": { "type": "object" }, "output": { "type": "object" }, "resources": {} },
+                    "updateWorkspaceLocations": { "mode": "mutation", "input": { "type": "object" }, "output": { "type": "object" }, "resources": {} }
+                }
+            }
+        })
+    }
+
     #[tokio::test]
-    async fn v85_migrates_native_schemas_baseline_preserves_third_party_and_loads_plan() {
+    async fn v85_migrates_native_schemas_compositions_overrides_endpoints_and_loads_plan() {
         let dir = tempfile::tempdir().unwrap();
         let root = Arc::new(
             RootOwner::create(
@@ -1061,6 +1301,9 @@ mod tests {
             .cloned()
             .collect();
         let store = RootStore::open(root.clone(), &pre_v85).await.unwrap();
+
+        let native_settings_contract = settings_service_contract("maka.settings.Settings");
+        let custom_settings_contract = settings_service_contract("community.custom.Settings");
 
         let agent_pkg = make_native_pkg(
             "maka.agent.agent",
@@ -1088,7 +1331,7 @@ mod tests {
                 "additionalProperties": false
             }),
         );
-        let settings_pkg = make_native_pkg(
+        let settings_pkg = make_native_pkg_io(
             "maka.settings",
             IMPL_SETTINGS,
             json!({
@@ -1100,20 +1343,75 @@ mod tests {
                 "required": [],
                 "additionalProperties": false
             }),
+            json!({}),
+            json!({ "settings": { "contract": native_settings_contract, "availability": "required" } }),
         );
-        // Third-party plugin that legitimately owns a required `projectRoots` field.
-        let third_party_pkg = make_native_pkg(
+        // Third-party plugin that legitimately owns a required `projectRoots` field
+        // and exports a custom service with a method also named `workspaceLocations`.
+        let third_party_pkg = make_native_pkg_io(
             "community.custom",
             "community.custom.impl",
             json!({
                 "type": "object",
                 "properties": {
-                    "projectRoots": { "type": "array" }
+                    "projectRoots": { "type": "array" },
+                    "bundled": { "type": "boolean" }
                 },
                 "required": ["projectRoots"],
                 "additionalProperties": false
             }),
+            json!({}),
+            json!({ "custom_settings": { "contract": custom_settings_contract, "availability": "required" } }),
         );
+        // Host consumer importing both native settings and custom settings so endpoints
+        // bind through real Plan edges.
+        let consumer_pkg = make_native_pkg_io(
+            "test.consumer",
+            "test.consumer.impl",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            json!({
+                "settings": { "contract": native_settings_contract, "cardinality": { "kind": "one" } },
+                "custom_settings": { "contract": custom_settings_contract, "cardinality": { "kind": "one" } }
+            }),
+            json!({}),
+        );
+
+        // Non-product custom composition pinning the old native skills package.
+        let custom_comp_pkg = Package::new(BTreeMap::from([(
+            maka_packages::MANIFEST_FILE.to_owned(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "community.custom.bundle",
+                "displayName": "Custom Composition",
+                "application": {
+                    "composition": {
+                        "parameters": {},
+                        "imports": {},
+                        "exports": {},
+                        "children": {
+                            "nested_skills": {
+                                "key": uuid::Uuid::new_v4(),
+                                "package": {"source": "pinned", "package": skills_pkg.application_ref()},
+                                "usePackage": "host",
+                                "configuration": {
+                                    "values": {
+                                        "projectRoots": [{"label": "~", "path": "/tmp/ws"}],
+                                        "bundled": false
+                                    },
+                                    "parameters": {}
+                                },
+                                "parameters": {"values": {}, "parameters": {}},
+                                "bindings": {},
+                                "disabled": false,
+                                "overrides": []
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
 
         let deployment = uuid::Uuid::new_v4();
         let legacy_meta = serde_json::to_vec(&json!({
@@ -1129,6 +1427,7 @@ mod tests {
             "endpoints": {}
         }))
         .unwrap();
+        let settings_child_key = uuid::Uuid::new_v4();
         let legacy_manifest = serde_json::to_vec(&json!({
             "schemaVersion": 1,
             "id": BASELINE_ID,
@@ -1172,7 +1471,7 @@ mod tests {
                             "overrides": []
                         },
                         "settings": {
-                            "key": uuid::Uuid::new_v4(),
+                            "key": settings_child_key,
                             "package": {"source": "pinned", "package": settings_pkg.application_ref()},
                             "usePackage": "host",
                             "configuration": {
@@ -1197,6 +1496,9 @@ mod tests {
             (BASELINE_METADATA_PATH.to_owned(), legacy_meta),
         ]))
         .unwrap();
+        let consumer_key = uuid::Uuid::new_v4();
+        let custom_key = uuid::Uuid::new_v4();
+        let custom_comp_key = uuid::Uuid::new_v4();
         let legacy_input: Input = serde_json::from_value(json!({
             "base": {
                 "package": baseline_pkg.application_ref(),
@@ -1209,16 +1511,20 @@ mod tests {
                         ]
                     },
                     {
+                        // Replacing baseline's `skills` slot with a third-party package that
+                        // requires `projectRoots` must preserve the third-party override.
                         "path": ["skills"],
-                        "configurationFields": [
-                            {"path": ["projectRoots"], "value": [{"label": "Extra", "path": "/opt/code"}]}
-                        ]
+                        "package": third_party_pkg.application_ref(),
+                        "usePackage": "host",
+                        "configuration": {
+                            "projectRoots": ["/replaced/skills"]
+                        }
                     }
                 ]
             },
             "instances": {
                 "custom": {
-                    "key": uuid::Uuid::new_v4(),
+                    "key": custom_key,
                     "package": {"source": "pinned", "package": third_party_pkg.application_ref()},
                     "usePackage": "host",
                     "configuration": {
@@ -1229,28 +1535,80 @@ mod tests {
                     "bindings": {},
                     "disabled": false,
                     "overrides": []
+                },
+                "custom_comp": {
+                    "key": custom_comp_key,
+                    "package": {"source": "pinned", "package": custom_comp_pkg.application_ref()},
+                    "usePackage": "composition",
+                    "configuration": {"values": {}, "parameters": {}},
+                    "parameters": {"values": {}, "parameters": {}},
+                    "bindings": {},
+                    "disabled": false,
+                    "overrides": []
+                },
+                "consumer": {
+                    "key": consumer_key,
+                    "package": {"source": "pinned", "package": consumer_pkg.application_ref()},
+                    "usePackage": "host",
+                    "configuration": {"values": {}, "parameters": {}},
+                    "parameters": {"values": {}, "parameters": {}},
+                    "bindings": {
+                        "settings": [
+                            { "kind": "instance", "path": ["settings"], "export": "settings" }
+                        ],
+                        "custom_settings": [
+                            { "kind": "instance", "path": ["custom"], "export": "custom_settings" }
+                        ]
+                    },
+                    "disabled": false,
+                    "overrides": []
                 }
             }
         }))
         .unwrap();
 
+        let consumer_id = InstanceId(vec![consumer_key]);
         let launch_cfg = LaunchConfiguration::PublicHost {
-            endpoints: BTreeMap::from([(
-                "settings".into(),
-                HostEndpointSpec {
-                    consumer: InstanceId(vec![uuid::Uuid::new_v4()]),
-                    import: "settings".into(),
-                    grant: HostGrant {
-                        methods: BTreeSet::from([
-                            "network".into(),
-                            "workspaceLocations".into(),
-                            "updateWorkspaceLocations".into(),
-                        ]),
-                        recovery: true,
+            endpoints: BTreeMap::from([
+                (
+                    "settings".into(),
+                    HostEndpointSpec {
+                        consumer: consumer_id.clone(),
+                        import: "settings".into(),
+                        grant: HostGrant {
+                            methods: BTreeSet::from([
+                                "network".into(),
+                                "workspaceLocations".into(),
+                                "updateWorkspaceLocations".into(),
+                            ]),
+                            recovery: true,
+                        },
                     },
-                },
-            )]),
-            product_methods: BTreeSet::from(["settings".into()]),
+                ),
+                (
+                    "settings_retired_only".into(),
+                    HostEndpointSpec {
+                        consumer: consumer_id.clone(),
+                        import: "settings".into(),
+                        grant: HostGrant {
+                            methods: BTreeSet::from(["workspaceLocations".into()]),
+                            recovery: false,
+                        },
+                    },
+                ),
+                (
+                    "custom_settings".into(),
+                    HostEndpointSpec {
+                        consumer: consumer_id,
+                        import: "custom_settings".into(),
+                        grant: HostGrant {
+                            methods: BTreeSet::from(["workspaceLocations".into()]),
+                            recovery: false,
+                        },
+                    },
+                ),
+            ]),
+            product_methods: BTreeSet::from(["settings".into(), "settings_retired_only".into()]),
         };
         let source_ref = DeploymentRef {
             state_domain: root.root_id().to_owned(),
@@ -1269,6 +1627,8 @@ mod tests {
             skills_pkg,
             settings_pkg,
             third_party_pkg,
+            consumer_pkg,
+            custom_comp_pkg,
             baseline_pkg,
         ];
         let input_json = serde_json::to_string(&legacy_input).unwrap();
@@ -1341,7 +1701,9 @@ mod tests {
         let upgraded = RootStore::open(root.clone(), ROOT_MIGRATIONS)
             .await
             .unwrap();
-        // Critical: Plan::compile inside load_application MUST succeed on the upgraded DB!
+        // Critical: Plan::prepare inside load_application MUST succeed on the upgraded DB,
+        // including the non-product composition pinning the migrated native skills package
+        // and the third-party package replacing baseline's skills slot!
         let loaded = upgraded
             .load_application(deployment)
             .await
@@ -1355,6 +1717,16 @@ mod tests {
             .unwrap();
         assert!(agent_inst.configuration.get("workspaceRoots").is_none());
         assert_eq!(agent_inst.configuration.get("recall"), Some(&json!(true)));
+        let replaced_skills = loaded
+            .plan()
+            .instances()
+            .values()
+            .find(|i| i.path == ["skills"])
+            .unwrap();
+        assert_eq!(
+            replaced_skills.configuration.get("projectRoots"),
+            Some(&json!(["/replaced/skills"]))
+        );
         let custom_inst = loaded
             .plan()
             .instances()
@@ -1365,11 +1737,34 @@ mod tests {
             custom_inst.configuration.get("projectRoots"),
             Some(&json!(["/keep/me"]))
         );
+        let nested_skills = loaded
+            .plan()
+            .instances()
+            .values()
+            .find(|i| i.path == ["custom_comp", "nested_skills"])
+            .unwrap();
+        assert!(nested_skills.configuration.get("projectRoots").is_none());
+        assert_eq!(
+            nested_skills.configuration.get("bundled"),
+            Some(&json!(false))
+        );
 
         let launch = upgraded.application_launch().await.unwrap().unwrap();
         assert_eq!(
             launch.configuration["endpoints"]["settings"]["grant"]["methods"],
             json!(["network"])
+        );
+        assert!(
+            launch.configuration["endpoints"]
+                .get("settings_retired_only")
+                .is_none(),
+            "native settings endpoint emptied by v85 must be removed rather than left with empty grant"
+        );
+        assert_eq!(launch.configuration["productMethods"], json!(["settings"]));
+        assert_eq!(
+            launch.configuration["endpoints"]["custom_settings"]["grant"]["methods"],
+            json!(["workspaceLocations"]),
+            "non-native endpoint with identically named method must remain untouched"
         );
         upgraded.drain().await;
 
@@ -1386,5 +1781,141 @@ mod tests {
             migrated_grant,
             format!("host.peer.v1:{}:{deployment}", root.root_id())
         );
+    }
+
+    #[tokio::test]
+    async fn v85_preserves_custom_endpoint_named_settings_when_not_bound_to_native_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &dir.path().join("state"),
+                &RootNamespaces {
+                    ownership: dir.path().join("owners"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let pre_v85: Vec<_> = ROOT_MIGRATIONS
+            .iter()
+            .filter(|m| m.version < 85)
+            .cloned()
+            .collect();
+        let store = RootStore::open(root.clone(), &pre_v85).await.unwrap();
+        store.drain().await;
+
+        let custom_contract = settings_service_contract("community.custom.Settings");
+        let custom_pkg = make_native_pkg_io(
+            "community.custom",
+            "community.custom.impl",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            json!({}),
+            json!({ "svc": { "contract": custom_contract, "availability": "required" } }),
+        );
+        let consumer_pkg = make_native_pkg_io(
+            "test.consumer",
+            "test.consumer.impl",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            json!({ "svc": { "contract": custom_contract, "cardinality": { "kind": "one" } } }),
+            json!({}),
+        );
+        let deployment = uuid::Uuid::new_v4();
+        let consumer_key = uuid::Uuid::new_v4();
+        let input: Input = serde_json::from_value(json!({
+            "instances": {
+                "custom": {
+                    "key": uuid::Uuid::new_v4(),
+                    "package": {"source": "pinned", "package": custom_pkg.application_ref()},
+                    "usePackage": "host",
+                    "configuration": {"values": {}, "parameters": {}},
+                    "parameters": {"values": {}, "parameters": {}},
+                    "bindings": {},
+                    "disabled": false,
+                    "overrides": []
+                },
+                "consumer": {
+                    "key": consumer_key,
+                    "package": {"source": "pinned", "package": consumer_pkg.application_ref()},
+                    "usePackage": "host",
+                    "configuration": {"values": {}, "parameters": {}},
+                    "parameters": {"values": {}, "parameters": {}},
+                    "bindings": {
+                        "svc": [{ "kind": "instance", "path": ["custom"], "export": "svc" }]
+                    },
+                    "disabled": false,
+                    "overrides": []
+                }
+            }
+        }))
+        .unwrap();
+        let launch_cfg = LaunchConfiguration::PublicHost {
+            endpoints: BTreeMap::from([(
+                "settings".into(),
+                HostEndpointSpec {
+                    consumer: InstanceId(vec![consumer_key]),
+                    import: "svc".into(),
+                    grant: HostGrant {
+                        methods: BTreeSet::from(["workspaceLocations".into()]),
+                        recovery: false,
+                    },
+                },
+            )]),
+            product_methods: BTreeSet::new(),
+        };
+        let deployment_str = deployment.to_string();
+        {
+            let conn =
+                rusqlite::Connection::open(root.canonical_path().join(crate::root::ROOT_DATABASE))
+                    .unwrap();
+            crate::content::register_sql_functions(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO application_sources(deployment, revision, input_json, remote_exports_json) VALUES (?1, 1, ?2, '[]')",
+                params![&deployment_str, serde_json::to_string(&input).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO application_deployments(id, revision) VALUES (?1, 1)",
+                params![&deployment_str],
+            )
+            .unwrap();
+            for pkg in [&custom_pkg, &consumer_pkg] {
+                let pkg_id = &pkg.manifest().id;
+                let rev = pkg.digest();
+                conn.execute(
+                    "INSERT INTO application_packages(id, revision) VALUES (?1, ?2)",
+                    params![pkg_id, rev],
+                )
+                .unwrap();
+                for (path, bytes) in pkg.files() {
+                    let digest = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+                    let cid = crate::content::put(&conn, &digest, bytes).unwrap();
+                    conn.execute(
+                        "INSERT INTO application_package_files(id, revision, path, content_id) VALUES (?1, ?2, ?3, ?4)",
+                        params![pkg_id, rev, path, cid],
+                    )
+                    .unwrap();
+                }
+                conn.execute(
+                    "INSERT INTO application_source_packages(deployment, source_revision, id, revision) VALUES (?1, 1, ?2, ?3)",
+                    params![&deployment_str, pkg_id, rev],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO application_launch(singleton, deployment, configuration, pending) VALUES (1, ?1, ?2, NULL)",
+                params![&deployment_str, serde_json::to_string(&launch_cfg).unwrap()],
+            )
+            .unwrap();
+        }
+
+        let upgraded = RootStore::open(root.clone(), ROOT_MIGRATIONS)
+            .await
+            .unwrap();
+        let launch = upgraded.application_launch().await.unwrap().unwrap();
+        assert_eq!(
+            launch.configuration["endpoints"]["settings"]["grant"]["methods"],
+            json!(["workspaceLocations"])
+        );
+        upgraded.drain().await;
     }
 }
