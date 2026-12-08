@@ -108,7 +108,7 @@ struct OpenedHost {
 
 async fn open_host(
     dir: &std::path::Path,
-    ws_dir: &std::path::Path,
+    _ws_dir: &std::path::Path,
     existing_deployment: Option<Uuid>,
 ) -> (OpenedHost, Uuid) {
     let root = Arc::new(
@@ -250,10 +250,6 @@ async fn open_host(
                                             "access": "read_only",
                                             "requestPermissions": false
                                         },
-                                        "workspaceRoots": [{
-                                            "label": "ws",
-                                            "path": ws_dir.to_string_lossy()
-                                        }],
                                         "tools": []
                                     }
                                 }
@@ -1683,10 +1679,6 @@ async fn parallel_tool_images_retain_chat_wire_prefix_end_to_end() {
                                     "access": "read_only",
                                     "requestPermissions": false
                                 },
-                                "workspaceRoots": [{
-                                    "label": "ws",
-                                    "path": ws_dir.to_string_lossy()
-                                }],
                                 "tools": [{
                                     "name": "Read",
                                     "description": "Read a file or image",

@@ -18,10 +18,9 @@
  */
 //! Product-owned immutable defaults, separated from the deployment's user overrides.
 use super::{HostError, Input, Package, Sources, author_with_source, installation_with_source};
-use maka_host_runtime::DirectoryRootSpec;
 use maka_plugin_core::composition::{RootComposition, Template};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{collections::BTreeMap, path::PathBuf};
 use uuid::Uuid;
 
@@ -32,7 +31,6 @@ const METADATA: &str = "installation.json";
 #[serde(deny_unknown_fields)]
 pub(super) struct Environment {
     pub workspace: PathBuf,
-    pub roots: Vec<DirectoryRootSpec>,
     pub home: Option<PathBuf>,
     pub helper: PathBuf,
     pub locale: String,
@@ -95,24 +93,6 @@ pub(super) async fn generate(
         source,
     )
     .await?;
-    let roots = serde_json::to_value(&environment.roots)?;
-    if let Some(agent) = configuration.get_mut("agent") {
-        agent["workspaceRoots"] = roots.clone();
-    }
-    configuration["skills"]["projectRoots"] = roots;
-    let rules = Value::Array(
-        environment
-            .roots
-            .iter()
-            .map(|root| {
-                maka_fs_tools::workspace::project::host_path(&root.path)
-                    .map(|path| json!({"path":path,"scope":"subtree","access":"write"}))
-            })
-            .collect::<Result<_, _>>()?,
-    );
-    if let Some(processes) = configuration.get_mut("processes") {
-        processes["filesystem"]["rules"] = rules;
-    }
     configuration["keys"] = serde_json::to_value(keys)?;
     configuration["hostDeployment"] = serde_json::to_value(deployment)?;
     let (mut sources, authored, _) = author_with_source(configuration, packages, source).await?;
@@ -218,11 +198,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let root_path = dunce::canonicalize(workspace.path()).unwrap();
         let environment = Environment {
-            workspace: root_path.clone(),
-            roots: vec![DirectoryRootSpec {
-                label: "workspace".into(),
-                path: root_path,
-            }],
+            workspace: root_path,
             home: None,
             helper: helper().unwrap(),
             locale: "en".into(),
@@ -249,7 +225,7 @@ mod tests {
         let preserved_identities = legacy_meta.identities.clone();
         legacy_files.insert(METADATA.into(), serde_json::to_vec(&legacy_meta).unwrap());
 
-        let mut legacy_manifest: Value =
+        let mut legacy_manifest: serde_json::Value =
             serde_json::from_slice(legacy_files.get("maka.extension.json").unwrap()).unwrap();
         legacy_manifest["application"]["composition"]["children"]
             .as_object_mut()

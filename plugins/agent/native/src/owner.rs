@@ -280,7 +280,6 @@ pub(crate) struct Owner {
     revision: SourceRevision,
     configured_locale: LanguagePreference,
     native_language: Language,
-    pub workspace_roots: Vec<workspace::Root>,
     instruction_home: Option<Arc<cap_std::fs::Dir>>,
     roles_tx: tokio::sync::watch::Sender<u64>,
     role_write_lock: tokio::sync::Mutex<()>,
@@ -489,18 +488,12 @@ impl Owner {
             context.activation().instance(),
         );
         let managed_worktrees = root.canonical_path().join("subagent-worktrees");
-        let workspace_specs = settings.workspace_roots.clone();
         let import_specs = settings.import_roots.clone();
-        let managed = managed_worktrees.clone();
         let root_path = root.canonical_path().to_owned();
-        let (workspace_roots, import_roots) = tokio::task::spawn_blocking(move || {
-            Ok::<_, String>((
-                workspace::open_projects(workspace_specs, &managed)?,
-                workspace::open(import_specs, &root_path)?,
-            ))
-        })
-        .await
-        .map_err(|_| "agent_workspace_configuration_worker_failed")??;
+        let import_roots =
+            tokio::task::spawn_blocking(move || workspace::open(import_specs, &root_path))
+                .await
+                .map_err(|_| "agent_workspace_configuration_worker_failed")??;
         let home = std::env::home_dir();
         let workers = TaskTracker::new();
         let stop = persistence
@@ -773,7 +766,6 @@ impl Owner {
             physical_changes: tokio::sync::watch::channel(()).0,
             prefix,
             data_source,
-            workspace_roots,
             import_roots,
             managed_worktrees,
             home,
@@ -1169,7 +1161,6 @@ impl Owner {
         let (selected, project, worktree_pin) = match input.workspace {
             WorkspaceSelection::IsolatedGit { path } => {
                 let Some(located) = workspace::selected(
-                    self.workspace_roots.clone(),
                     &path,
                     self.home.as_deref(),
                     self.managed_worktrees.clone(),
@@ -1264,13 +1255,9 @@ impl Owner {
                     } else {
                         None
                     };
-                if workspace::validate(
-                    &self.workspace_roots,
-                    &session.configuration.workspace,
-                    &self.managed_worktrees,
-                )
-                .await
-                .is_err()
+                if workspace::validate(&session.configuration.workspace, &self.managed_worktrees)
+                    .await
+                    .is_err()
                 {
                     return Ok(creation::PreparedCreation::Rejected(
                         Rejection::WorkspaceUnavailable,

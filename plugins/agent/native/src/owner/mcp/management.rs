@@ -155,12 +155,9 @@ impl Owner {
     ) -> Result<Vec<Location>, String> {
         let project = match workspace {
             Some(workspace) => {
-                let (path, directory, _) = workspace::open_workspace_observation(
-                    &self.workspace_roots,
-                    &workspace,
-                    &self.managed_worktrees,
-                )
-                .await?;
+                let (path, directory, _) =
+                    workspace::open_workspace_observation(&workspace, &self.managed_worktrees)
+                        .await?;
                 debug_assert!(Path::new(&workspace.path).is_absolute());
                 Some((Arc::new(directory), path))
             }
@@ -279,7 +276,6 @@ impl Owner {
         self.resource_work(scope, move |owner, _scope| {
             Box::pin(async move {
                 workspace::validate(
-                    &owner.workspace_roots,
                     &input.workspace,
                     &owner.managed_worktrees,
                 )

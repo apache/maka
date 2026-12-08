@@ -107,6 +107,13 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
         configure: None,
         data: Some(migrate_bot_watch_notified),
     },
+    crate::migration::Migration {
+        version: 85,
+        description: "remove retired workspace roots and locations from persisted applications",
+        sql: include_str!("../migrations/0085_remove_workspace_roots.sql"),
+        configure: Some(crate::content::register_sql_functions),
+        data: Some(crate::applications::migrate_v85::migrate_remove_workspace_roots),
+    },
 ];
 
 /// Values written before `RunId` are invocation ids, not UUIDs, and cannot decode.

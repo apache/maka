@@ -25,12 +25,9 @@ publish.workspace = true
 [dependencies]
 base64 = "0.23.1"
 reqwest = { workspace = true, features = ["multipart"] }
-maka-packages.workspace = true
 maka-fs-tools.workspace = true
 tokio.workspace = true
 maka-agent-api.workspace = true
-maka-skills-api.workspace = true
-maka-workspace-api.workspace = true
 hex.workspace = true
 maka-agent-facts.workspace = true
 maka-agent-state.workspace = true

@@ -6224,10 +6224,6 @@ export interface AgentConfiguration {
    */
   permissions: AgentWorkspacePermissions;
   /**
-   * Installation-published directories, captured without creating workspace markers.
-   */
-  workspaceRoots: DirectoryRootSpec[];
-  /**
    * Explicit read-only roots for user-selected conversation sources.
    */
   importRoots?: DirectoryRootSpec[];
@@ -7679,10 +7675,6 @@ export interface SkillLibraryConfiguration {
    * Explicit user root; only its standard .maka/skills and .agents/skills collections are scanned.
    */
   home?: string | null;
-  /**
-   * Explicit ceilings for a request's selected project. An observation grants no access.
-   */
-  projectRoots?: DirectoryRootSpec[];
   /**
    * Include the immutable skill instructions and resources shipped with this build.
    */

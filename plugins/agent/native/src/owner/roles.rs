@@ -978,7 +978,6 @@ impl Owner {
                 WorkspaceSelection::Directory { path }
                 | WorkspaceSelection::IsolatedGit { path } => {
                     match workspace::observed(
-                        self.workspace_roots.clone(),
                         path,
                         self.home.as_deref(),
                         self.managed_worktrees.clone(),
@@ -1021,16 +1020,11 @@ impl Owner {
         let Some(ws) = target_workspace else {
             return Ok(None);
         };
-        let (resolved_path, dir, _obs) = match workspace::open_workspace_observation(
-            &self.workspace_roots,
-            &ws,
-            &self.managed_worktrees,
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(_) => return Ok(None),
-        };
+        let (resolved_path, dir, _obs) =
+            match workspace::open_workspace_observation(&ws, &self.managed_worktrees).await {
+                Ok(pair) => pair,
+                Err(_) => return Ok(None),
+            };
         let policy_path = maka_sandbox::policy_path_from_resolved(&resolved_path)
             .map(|p| p.into_owned())
             .map_err(|e| e.to_string())?;
@@ -1325,12 +1319,10 @@ impl Owner {
         workspace: Option<&Workspace>,
     ) -> Result<Vec<RoleSummary>, String> {
         let project_dir = match workspace {
-            Some(ws) => {
-                workspace::open_workspace(&self.workspace_roots, ws, &self.managed_worktrees)
-                    .await
-                    .ok()
-                    .map(Arc::new)
-            }
+            Some(ws) => workspace::open_workspace(ws, &self.managed_worktrees)
+                .await
+                .ok()
+                .map(Arc::new),
             None => None,
         };
         let details = self.build_role_details(project_dir).await?;
@@ -1354,12 +1346,10 @@ impl Owner {
         has_explicit_backend: bool,
     ) -> Result<Result<ResolvedRoleCreation, Rejection>, String> {
         let project_dir = match workspace {
-            Some(ws) => {
-                workspace::open_workspace(&self.workspace_roots, ws, &self.managed_worktrees)
-                    .await
-                    .ok()
-                    .map(Arc::new)
-            }
+            Some(ws) => workspace::open_workspace(ws, &self.managed_worktrees)
+                .await
+                .ok()
+                .map(Arc::new),
             None => None,
         };
         let details = self.build_role_details(project_dir).await?;

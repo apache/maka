@@ -50,6 +50,10 @@
         "version": 84,
         "sha384": "177bda618ff024baf5cee6e6e4b675252a0453f2c03aee642df4f3346b548f7928982e977e0efcd57963ebcc2bd87716"
       },
+      "platform/event-log/migrations/0085_remove_workspace_roots.sql": {
+        "version": 85,
+        "sha384": "48c512fcf85106aabc0f9fb75e3cbfb1fcfc53f3b4d5cbe56f32a98c604c659cd46c04288f0da7d0572dbc3b8990ee95"
+      },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
         "sha384": "cc1d058e9b871d3ecdb844b7cd525dfa695cadbf0a70c2133def97d2f527089a198d3d433b0daa78bf214cf682a7f0c2"
@@ -403,6 +407,10 @@
       "products/maka/cli/migrations/deployment/0002_retire_rust_preview_policy.sql": {
         "version": 2,
         "sha384": "5164908f4ff688042c2b7c0735593d84704359e3c4010288d2a7b74e5bbee0a0466385ccce3e6122929290ef1b2003bb"
+      },
+      "products/maka/cli/migrations/deployment/0003_remove_project_directory_roots.sql": {
+        "version": 3,
+        "sha384": "710eb7367119e9d6ac00f8c6bbc436912f0d66e087e3edd81040bd5214fc97c292eea39799c6e0136e1840db1dc65003"
       }
     },
     "maka-server": {

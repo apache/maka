@@ -169,7 +169,6 @@ impl Owner {
                     .map_err(failure)?;
                 let root = owner.store.owned_root().map_err(failure)?;
                 let parent = workspace::observed(
-                    owner.workspace_roots.clone(),
                     &input.parent,
                     owner.home.as_deref(),
                     root.canonical_path().to_owned(),
@@ -182,12 +181,8 @@ impl Owner {
                 {
                     return Err("agent_directory_unavailable".into());
                 }
-                let parent_directory = workspace::open_directory(
-                    &owner.workspace_roots,
-                    &parent,
-                    root.canonical_path(),
-                )
-                .await?;
+                let parent_directory =
+                    workspace::open_directory(&parent, root.canonical_path()).await?;
                 let parent_for_identity = parent_directory
                     .try_clone()
                     .map_err(|_| "agent_directory_unavailable")?;

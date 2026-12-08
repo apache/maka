@@ -218,13 +218,9 @@ impl Owner {
         {
             return Ok(rejected(Rejection::SessionUnavailable));
         }
-        if workspace::validate(
-            &self.workspace_roots,
-            &source.configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await
-        .is_err()
+        if workspace::validate(&source.configuration.workspace, &self.managed_worktrees)
+            .await
+            .is_err()
         {
             return Ok(rejected(Rejection::WorkspaceUnavailable));
         }

@@ -93,13 +93,10 @@ impl AutomationTools {
             .capture_sandbox(config, ceiling)
             .await
             .map_err(failed)?;
-        let (path, directory, _) = workspace::open_workspace_observation(
-            &owner.workspace_roots,
-            &config.workspace,
-            &owner.managed_worktrees,
-        )
-        .await
-        .map_err(failed)?;
+        let (path, directory, _) =
+            workspace::open_workspace_observation(&config.workspace, &owner.managed_worktrees)
+                .await
+                .map_err(failed)?;
 
         // Enforce explicit session narrowing and checkpoint tool ceilings without
         // applying Bot coordination-only role narrowing (Bot automations still

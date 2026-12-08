@@ -157,7 +157,7 @@ impl Library {
         let mut library = self.clone();
         library.workspace = workspace.clone();
         library.sources.retain(|source| !source.project());
-        let Some(directory) = directory.filter(|_| !self.projects.is_empty()) else {
+        let Some(directory) = directory else {
             return Ok(library);
         };
         let mut ticket = scope
@@ -177,7 +177,6 @@ impl Library {
                     worktree: None,
                 });
                 let (path, handle, _) = maka_workspace_support::open_workspace_observation_sync(
-                    &library.projects,
                     &selected,
                     &library.private.join("subagent-worktrees"),
                 )
@@ -295,10 +294,6 @@ mod tests {
         let library = Library::open(
             Configuration {
                 home: Some(base.join("home").to_str().unwrap().into()),
-                project_roots: vec![maka_host_runtime::DirectoryRootSpec {
-                    label: "Projects".into(),
-                    path: base.join("projects"),
-                }],
                 bundled: false,
                 manage: false,
                 preferences: true,
@@ -524,13 +519,21 @@ mod tests {
             "skills_workspace_unavailable"
         );
 
-        // 3. A managed worktree sourced from a repo outside projects/ is rejected.
-        let outside_ws = make_worktree(&dir.path().join("outside-repo"), &"b".repeat(64));
+        // 3. A plain directory pointing into private/ is rejected.
+        let private_dir = Workspace {
+            path: workspace::project::host_path(
+                &dir.path().canonicalize().unwrap().join("private"),
+            )
+            .unwrap()
+            .into(),
+            project_id: None,
+            worktree: None,
+        };
         assert_eq!(
             library
                 .model(
                     "search",
-                    json!({"workspace": outside_ws, "tools": [], "input": {"query": ""}}),
+                    json!({"workspace": private_dir, "tools": [], "input": {"query": ""}}),
                     &call,
                 )
                 .await

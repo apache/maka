@@ -28,33 +28,12 @@ use maka_event_log::{
     root::RootOwner,
     root_store::RootStore,
 };
-use maka_host_runtime::{
-    DirectoryRootSpec,
-    application::host::{Host, Options, migrate_host_peer_grants},
-};
+use maka_host_runtime::application::host::{Host, Options};
 pub(crate) use publication::{LivePublication, prepare_live_publication};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
-
-/// Configured directories seed a new Host; saved application sources own later edits.
-pub(crate) enum Roots {
-    Saved,
-    Configured(Option<Vec<DirectoryRootSpec>>),
-}
-pub(crate) fn directories(
-    roots: Option<Vec<DirectoryRootSpec>>,
-) -> Result<Vec<DirectoryRootSpec>, HostError> {
-    DirectoryRootSpec::normalize(match roots {
-        Some(roots) => roots,
-        None => vec![DirectoryRootSpec {
-            label: "~".into(),
-            path: crate::serve::home_directory()?
-                .ok_or("public Host needs a home directory or explicit project directories")?,
-        }],
-    })
-}
 
 use maka_host_runtime::application::host::Configuration as Selection;
 #[derive(Serialize, Deserialize)]
@@ -198,7 +177,6 @@ fn raise_open_file_limit() {
 pub(crate) async fn open_host(
     owner: RootOwner,
     options: Options,
-    roots: Roots,
     catalog_transport: Option<Arc<dyn maka_agent_ports::model::Transport>>,
     router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
 ) -> Result<ProductHost, HostError> {
@@ -231,7 +209,7 @@ pub(crate) async fn open_host(
         }
     };
     let result = async {
-        let (loaded, selection) = prepare(&store, roots).await?;
+        let (loaded, selection) = prepare(&store).await?;
         let data = store.data_writer()?;
         let state =
             maka_agent_state::Store::new(data.clone(), maka_agent_state::DriverDomain::new(data)?)?;
@@ -346,17 +324,14 @@ pub(crate) async fn open_activation_host(
     }
 }
 
-async fn prepare(
-    store: &RootStore,
-    roots: Roots,
-) -> Result<(LoadedDeployment, Selection), HostError> {
+async fn prepare(store: &RootStore) -> Result<(LoadedDeployment, Selection), HostError> {
     // A fresh Host is already authored from the current bundle.
     if store.application_launch().await?.is_none() {
-        return prepare_saved(store, roots).await;
+        return prepare_saved(store).await;
     }
     // Recover a frozen operation before considering the executing bundle. The
     // updater uses prepare_saved too, so applying a replacement cannot recurse.
-    let (loaded, _) = prepare_saved(store, Roots::Saved).await?;
+    let (loaded, _) = prepare_saved(store).await?;
     let root = store.owned_root()?.canonical_path().to_owned();
     let outcome = update::synchronize_loaded_deployment(store, true, Some(&loaded))
         .await
@@ -382,14 +357,9 @@ async fn prepare(
 // another update from a potentially newer bundle.
 pub(crate) async fn prepare_saved(
     store: &RootStore,
-    roots: Roots,
 ) -> Result<(LoadedDeployment, Selection), HostError> {
     if store.application_launch().await?.is_none() {
-        let initial = match &roots {
-            Roots::Saved => None,
-            Roots::Configured(roots) => roots.clone(),
-        };
-        let (deployment, selection, prepared) = begin(store, initial).await?;
+        let (deployment, selection, prepared) = begin(store).await?;
         let loaded = store
             .commit_prepared_application(deployment, 0, prepared)
             .await?;
@@ -441,21 +411,19 @@ pub(crate) async fn prepare_saved(
         .ok_or("public Host source missing")?;
     Ok((loaded, selection))
 }
-async fn begin(
-    store: &RootStore,
-    roots: Option<Vec<DirectoryRootSpec>>,
-) -> Result<(Uuid, Selection, PreparedApplication), HostError> {
-    let roots = directories(roots)?;
+async fn begin(store: &RootStore) -> Result<(Uuid, Selection, PreparedApplication), HostError> {
     let (packages, source) = tokio::task::spawn_blocking(load_product).await??;
     let release = super::bundle_fingerprint()?;
+    let home = crate::serve::home_directory()?;
     let (sources, baseline) = super::baseline::generate(
         super::baseline::Environment {
-            workspace: roots
-                .first()
-                .map(|root| root.path.clone())
-                .unwrap_or(store.owned_root()?.canonical_path().into()),
-            roots,
-            home: crate::serve::home_directory()?,
+            workspace: home.clone().unwrap_or_else(|| {
+                store
+                    .owned_root()
+                    .map(|r| r.canonical_path().into())
+                    .unwrap_or_default()
+            }),
+            home,
             helper: super::baseline::helper()?,
             locale: "auto".into(),
         },
@@ -510,66 +478,6 @@ async fn begin(
     Ok((deployment, selection, prepared))
 }
 
-async fn apply_launch_configuration(
-    store: &RootStore,
-    loaded: LoadedDeployment,
-    selection: &Selection,
-    roots: Vec<DirectoryRootSpec>,
-) -> Result<(), HostError> {
-    let (mut source, packages, _, _) = loaded.into_parts();
-    let previous = source.input.clone();
-    let mut declarations = maka_plugin_core::package::Packages::default();
-    for package in &packages {
-        declarations.insert_checked(
-            package.application_ref(),
-            package
-                .manifest()
-                .application
-                .as_ref()
-                .ok_or("application package declaration missing")?
-                .clone(),
-        )?;
-    }
-    let effective = source.input.materialize(&declarations)?;
-    let targets = workspace_location_targets(&effective);
-    maka_settings_native::workspace_locations::replace(
-        &mut source.input,
-        &packages,
-        &targets,
-        &roots,
-    )?;
-    if source.input == previous {
-        return Ok(());
-    }
-    migrate_host_peer_grants(store, &source.reference, selection).await?;
-    store
-        .commit_application(
-            source.reference.deployment,
-            source.reference.revision,
-            source.input,
-            source.remote_exports,
-            packages,
-        )
-        .await?;
-    Ok(())
-}
-
-fn workspace_location_targets(
-    input: &Input,
-) -> maka_settings_native::workspace_locations::Configuration {
-    maka_settings_native::workspace_locations::Configuration {
-        agent: "agent".into(),
-        skills: input
-            .instances
-            .contains_key("skills")
-            .then(|| "skills".into()),
-        processes: input
-            .instances
-            .contains_key("workspace-processes")
-            .then(|| "workspace-processes".into()),
-    }
-}
-
 pub(super) fn launch_changes(
     plan: &maka_plugin_core::plan::Plan,
     configuration: &Value,
@@ -612,23 +520,4 @@ pub(super) async fn preview_update(store: &EventLog) -> Result<super::update::Ou
 
 pub(super) async fn apply_update(store: &RootStore) -> Result<super::update::Outcome, HostError> {
     update::synchronize(store, true).await
-}
-
-pub(crate) async fn configure_workspace_locations(
-    owner: Arc<RootOwner>,
-    roots: Vec<DirectoryRootSpec>,
-) -> Result<(), HostError> {
-    let store = maka_transport::open_store(owner, &maka_product_native::root_migrations()).await?;
-    let result = replace_workspace_locations(&store, roots).await;
-    store.drain().await;
-    result
-}
-
-async fn replace_workspace_locations(
-    store: &RootStore,
-    roots: Vec<DirectoryRootSpec>,
-) -> Result<(), HostError> {
-    let (loaded, selection) = prepare_saved(store, Roots::Configured(Some(roots.clone()))).await?;
-    apply_launch_configuration(store, loaded, &selection, roots).await?;
-    Ok(())
 }

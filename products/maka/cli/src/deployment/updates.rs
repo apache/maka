@@ -31,7 +31,6 @@ use std::{path::Path, sync::Arc};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Pending {
     pub deployment: Deployment,
-    pub roots: Option<Vec<maka_host_runtime::DirectoryRootSpec>>,
 }
 
 /// Pending intent never authorizes startup. The unchanged Active row does.
@@ -143,16 +142,13 @@ pub(super) fn validate_target(current: &Deployment, pending: &Pending) -> Result
     expected.sha256 = current.sha256.clone();
     expected.mode = current.mode;
     expected.websocket = current.websocket;
-    expected.project_directory_roots = current.project_directory_roots.clone();
     expected.config_revision = current.config_revision;
     if &expected != current
         || current.config_revision >= 9_007_199_254_740_991
         || target.config_revision != current.config_revision + 1
         || (target.sha256 == current.sha256
             && target.mode == current.mode
-            && target.websocket == current.websocket
-            && target.project_directory_roots == current.project_directory_roots
-            && pending.roots.is_none())
+            && target.websocket == current.websocket)
         || serde_json::to_vec(pending)?.len() > 65_536
     {
         return Err(conflict());
@@ -207,7 +203,6 @@ mod tests {
             sha256: "a".repeat(64),
             mode: Mode::OnDemand,
             websocket: "127.0.0.1:0".parse().unwrap(),
-            project_directory_roots: None,
             admission: super::super::Admission::Active,
         };
         store::install(&directory, lease.clone(), Arc::new(owner), current.clone())
@@ -215,10 +210,8 @@ mod tests {
             .unwrap();
         let mut target = current.clone();
         target.config_revision += 1;
-        let target = Pending {
-            deployment: target,
-            roots: Some(vec![]),
-        };
+        target.mode = Mode::Supervised;
+        let target = Pending { deployment: target };
         let writer = store::open_writer(&directory, lease.clone(), None)
             .await
             .unwrap();
@@ -343,7 +336,6 @@ mod tests {
         let target = target.deployment;
         let mut pending = Pending {
             deployment: target.clone(),
-            roots: None,
         };
         pending.deployment.config_revision += 1;
         pending.deployment.sha256 = "d".repeat(64);
@@ -466,7 +458,6 @@ mod tests {
             sha256: "a".repeat(64),
             mode: Mode::OnDemand,
             websocket: "127.0.0.1:0".parse().unwrap(),
-            project_directory_roots: None,
             admission: super::super::Admission::Active,
         };
         store::install_with(
@@ -483,10 +474,7 @@ mod tests {
         next.config_revision += 1;
         next.sha256 = "b".repeat(64);
         next.executable = package::path(&directory, &next.sha256);
-        let target = Pending {
-            deployment: next,
-            roots: None,
-        };
+        let target = Pending { deployment: next };
 
         // Strict v2 reader rejects unmigrated v1; lease-held update readers accept it.
         assert!(store::read_with(&directory, UPGRADED, false).await.is_err());
@@ -686,7 +674,6 @@ mod tests {
             sha256: "a".repeat(64),
             mode: Mode::OnDemand,
             websocket: "127.0.0.1:0".parse().unwrap(),
-            project_directory_roots: None,
             admission: super::super::Admission::Active,
         };
         store::install_with(
@@ -739,10 +726,7 @@ mod tests {
             &directory,
             lease.clone(),
             current,
-            Pending {
-                deployment: next,
-                roots: None,
-            },
+            Pending { deployment: next },
         )
         .await
         .unwrap();
@@ -782,7 +766,6 @@ mod tests {
             sha256: "a".repeat(64),
             mode: Mode::OnDemand,
             websocket: "127.0.0.1:0".parse().unwrap(),
-            project_directory_roots: None,
             admission: super::super::Admission::Revoked,
         };
         store::install_with(
@@ -827,7 +810,6 @@ mod tests {
             sha256: "b".repeat(64),
             mode: Mode::OnDemand,
             websocket: "127.0.0.1:0".parse().unwrap(),
-            project_directory_roots: None,
             admission: super::super::Admission::Active,
         };
 
@@ -902,7 +884,6 @@ mod tests {
             sha256: "a".repeat(64),
             mode: Mode::OnDemand,
             websocket: "127.0.0.1:0".parse().unwrap(),
-            project_directory_roots: None,
             admission: super::super::Admission::Active,
         };
         store::install_with(
@@ -928,10 +909,7 @@ mod tests {
                 lease,
                 owner,
                 current,
-                Pending {
-                    deployment: target,
-                    roots: None,
-                },
+                Pending { deployment: target },
             )
             .await
             .is_err()

@@ -295,7 +295,6 @@ fn compile_plugin_packages(
 struct Library {
     bundled: bool,
     sources: Vec<CapturedSource>,
-    projects: Vec<maka_workspace_support::Root>,
     private: PathBuf,
     workspace: Option<maka_agent_api::contract::Workspace>,
     policy: Arc<maka_sandbox::filesystem::Compiled>,
@@ -350,10 +349,7 @@ impl Library {
             standard.append(&mut sources);
             sources = standard;
         }
-        let projects = maka_workspace_support::open_projects(configuration.project_roots, &managed)
-            .map_err(|_| "skills_configuration_invalid")?;
         Ok(Self {
-            projects,
             private: managed,
             workspace: None,
             policy,
@@ -811,12 +807,6 @@ impl NativeOwner for Library {
             .map(|source| source.root.execution_basis())
             .collect::<std::io::Result<Vec<_>>>()
             .ok()?;
-        let projects = self
-            .projects
-            .iter()
-            .map(maka_workspace_support::Root::execution_basis)
-            .collect::<std::io::Result<Vec<_>>>()
-            .ok()?;
         let managed = match &self.managed {
             Some(managed) => Some(managed.execution_basis()?),
             None => None,
@@ -825,7 +815,6 @@ impl NativeOwner for Library {
         // the private boundary and persistent stores are additional captures.
         serde_json::to_value((
             sources,
-            projects,
             &self.private,
             self.preferences.execution_basis()?,
             managed,
@@ -1155,7 +1144,6 @@ mod plugin_skills_tests {
                                 "values": {
                                     "bundled": true,
                                     "sources": [],
-                                    "projectRoots": [],
                                     "preferences": true,
                                     "manage": true
                                 }

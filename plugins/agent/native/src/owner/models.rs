@@ -214,12 +214,13 @@ impl Owner {
         Ok((choices, refreshing, discovery_failed))
     }
     pub(super) async fn external_cwd(&self) -> Result<Option<String>, String> {
-        let DirectoryPage::Roots { roots } = workspace::query(
-            self.workspace_roots.clone(),
-            Directories::Roots,
-            self.home.as_deref(),
-        )
-        .await?
+        let mut excluded = vec![self.managed_worktrees.clone()];
+        if let Ok(root) = self.store.owned_root() {
+            excluded.push(root.canonical_path().to_owned());
+            excluded.push(root.control_directory().to_owned());
+        }
+        let DirectoryPage::Roots { roots } =
+            workspace::browse(Directories::Roots, self.home.as_deref(), excluded).await?
         else {
             unreachable!("roots query")
         };

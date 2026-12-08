@@ -97,14 +97,6 @@ impl Candidate {
                 handshake_timeout: Duration::from_millis(self.handshake_timeout_ms),
                 ..Default::default()
             },
-            deployment
-                .as_ref()
-                .map(|deployment| {
-                    crate::application::Roots::Configured(
-                        deployment.project_directory_roots.clone(),
-                    )
-                })
-                .unwrap_or(crate::application::Roots::Saved),
             None,
             Some(router.clone()),
         )

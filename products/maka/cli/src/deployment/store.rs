@@ -50,6 +50,13 @@ pub(super) static MIGRATIONS: &[Migration] = &[
         configure: None,
         data: None,
     },
+    Migration {
+        version: 3,
+        description: "remove_project_directory_roots",
+        sql: include_str!("../../migrations/deployment/0003_remove_project_directory_roots.sql"),
+        configure: None,
+        data: None,
+    },
 ];
 
 pub(super) enum Installation {

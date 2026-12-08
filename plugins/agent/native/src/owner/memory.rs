@@ -426,12 +426,11 @@ impl Owner {
         session: &str,
         configuration: &ResolvedConfiguration,
     ) -> Result<(stored::Scope, MemoryProject), String> {
-        let roots = self.workspace_roots.clone();
         let selected = configuration.workspace.clone();
         let managed = self.managed_worktrees.clone();
         let (project, location) = tokio::task::spawn_blocking(move || {
             let (path, directory, _) =
-                workspace::open_workspace_observation_sync(&roots, &selected, &managed)?;
+                workspace::open_workspace_observation_sync(&selected, &managed)?;
             let project = MemoryProject { path, directory };
             let location = project.location()?;
             Ok::<_, String>((project, location))

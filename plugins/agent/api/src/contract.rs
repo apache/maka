@@ -135,8 +135,6 @@ pub struct Configuration {
     pub skill_library: Option<String>,
     /// Initial policy within the selected workspace capability.
     pub permissions: WorkspacePermissions,
-    /// Installation-published directories, captured without creating workspace markers.
-    pub workspace_roots: Vec<maka_host_runtime::DirectoryRootSpec>,
     /// Explicit read-only roots for user-selected conversation sources.
     #[serde(default)]
     pub import_roots: Vec<maka_host_runtime::DirectoryRootSpec>,

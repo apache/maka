@@ -2480,18 +2480,8 @@ async fn desktop_workspace_stage_inspector_worktrees_and_fullscreen_review() {
         |config, directory| {
             config["agent"]["permissions"]["access"] = json!("workspace_write");
             config["agent"]["toolDiscovery"] = json!(false);
-            let linked_wt = directory.join("feature-worktree");
             let wt_parent = directory.join("worktrees");
             std::fs::create_dir_all(&wt_parent).unwrap();
-            let roots = config["agent"]["workspaceRoots"].as_array_mut().unwrap();
-            roots.push(json!({
-                "label": "Feature Worktree",
-                "path": linked_wt,
-            }));
-            roots.push(json!({
-                "label": "Worktrees",
-                "path": wt_parent,
-            }));
             config["agent"]["skillLibrary"] = Value::Null;
         let workspace = directory.join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();

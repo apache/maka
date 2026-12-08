@@ -109,10 +109,8 @@ impl TestEnv {
     pub(super) fn init_root(&mut self, name: &str, base_url: &str, sandbox_mode: &str) -> PathBuf {
         let root = self.base_dir().join(name);
         self.roots.push(root.clone());
-        let ws_host = maka_fs_tools::workspace::project::host_path(&self.workspace).unwrap();
         let settings = serde_json::to_vec(&json!({
             "chatDefaults": { "sandboxMode": sandbox_mode },
-            "projectDirectoryRoots": [{ "label": "Workspace", "path": ws_host }],
             "connections": [{
                 "slug": "test-gateway",
                 "name": "Test Gateway",

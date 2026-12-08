@@ -101,13 +101,9 @@ impl Owner {
             }
             Some(Data::Deleted) => return Ok(None),
             None => {
-                let Some(source) = workspace::selected(
-                    self.workspace_roots.clone(),
-                    path,
-                    self.home.as_deref(),
-                    self.managed_worktrees.clone(),
-                )
-                .await?
+                let Some(source) =
+                    workspace::selected(path, self.home.as_deref(), self.managed_worktrees.clone())
+                        .await?
                 else {
                     return Ok(None);
                 };
@@ -127,13 +123,9 @@ impl Owner {
                 let Some(binding) = binding else {
                     return Ok(None);
                 };
-                let Some(observed) = workspace::selected(
-                    self.workspace_roots.clone(),
-                    path,
-                    self.home.as_deref(),
-                    self.managed_worktrees.clone(),
-                )
-                .await?
+                let Some(observed) =
+                    workspace::selected(path, self.home.as_deref(), self.managed_worktrees.clone())
+                        .await?
                 else {
                     return Ok(None);
                 };
@@ -180,13 +172,8 @@ impl Owner {
                 }
             }
         };
-        let Some(source) = workspace::selected(
-            self.workspace_roots.clone(),
-            path,
-            self.home.as_deref(),
-            self.managed_worktrees.clone(),
-        )
-        .await?
+        let Some(source) =
+            workspace::selected(path, self.home.as_deref(), self.managed_worktrees.clone()).await?
         else {
             return Ok(None);
         };
@@ -220,7 +207,7 @@ impl Owner {
                 .to_owned(),
             worktree: Some(Box::new(allocation.binding)),
         };
-        workspace::validate(&self.workspace_roots, &selected, &self.managed_worktrees).await?;
+        workspace::validate(&selected, &self.managed_worktrees).await?;
         Ok(Some((selected, worktree_pin)))
     }
 }

@@ -1317,8 +1317,7 @@ async fn composed_acp_setup_checks_a_provider_without_exposing_state_root()
     let helper = std::env::var_os("CARGO_BIN_EXE_maka").ok_or("missing CLI helper")?;
     let configuration = json!({
         "locale":"en","hostDeployment":deployment,
-        "agent":{"workspaceRoots":[{"path":sandbox.workspace,"label":"fixture"}],
-                 "permissions":{"access":"read_only","requestPermissions":false},"tools":[]},
+        "agent":{"permissions":{"access":"read_only","requestPermissions":false},"tools":[]},
         "acpExecutors":[{"name":"probe","configuration":{"agent":{"id":"probe","displayName":"Probe",
             "executable":executable,"args":args,"env":{"ACP_PRIVATE_PROBE":secret}}}}],
         "executorProcesses":{"setupDirectory":sandbox.workspace, "helper":PathBuf::from(helper),

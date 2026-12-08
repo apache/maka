@@ -828,12 +828,17 @@ impl Owner {
         })
         .await
     }
-    /// The Host's first configured workspace root, as a directory selection.
+    /// The Host's default workspace directory for the Bot.
     async fn default_bot_workspace(&self) -> Result<Option<WorkspaceSelection>, String> {
-        let page = maka_workspace_support::query(
-            self.workspace_roots.clone(),
+        let mut excluded = vec![self.managed_worktrees.clone()];
+        if let Ok(root) = self.store.owned_root() {
+            excluded.push(root.canonical_path().to_owned());
+            excluded.push(root.control_directory().to_owned());
+        }
+        let page = maka_workspace_support::browse(
             crate::contract::Directories::Roots,
             self.home.as_deref(),
+            excluded,
         )
         .await?;
         Ok(match page {

@@ -734,13 +734,9 @@ impl DriverExecutor {
             .owner
             .upgrade()
             .ok_or_else(|| RunError::Internal("original native owner closed".into()))?;
-        crate::workspace::validate(
-            &owner.workspace_roots,
-            &configuration.workspace,
-            &owner.managed_worktrees,
-        )
-        .await
-        .map_err(RunError::InvalidInput)?;
+        crate::workspace::validate(&configuration.workspace, &owner.managed_worktrees)
+            .await
+            .map_err(RunError::InvalidInput)?;
         let reserved =
             super::access::reserved_sandbox_floor(&owner.store, &configuration.workspace)
                 .await

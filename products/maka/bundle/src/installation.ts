@@ -31,9 +31,6 @@ export interface InstallationOptions {
 export function installation(
   options: InstallationOptions,
 ): Omit<CompositionConfiguration, 'packages' | 'keys' | 'hostDeployment'> {
-  const workspaceRoots: CompositionConfiguration['agent']['workspaceRoots'] = [
-    { label: 'Workspace', path: options.workspace },
-  ];
   const tools: CompositionConfiguration['agent']['tools'] = [];
   const add = (
     service: string,
@@ -283,7 +280,6 @@ export function installation(
   const agent: CompositionConfiguration['agent'] = {
     toolDiscovery: true,
     isolatedWorkspaces: true,
-    workspaceRoots,
     assistant: options.home ? { home: options.home } : {},
     importRoots: [{ label: 'Conversation sources', path: options.home ?? options.workspace }],
     permissions: { access: 'workspace_write', requestPermissions: true },
@@ -321,7 +317,6 @@ export function installation(
       bundled: true,
       manage: true,
       preferences: true,
-      projectRoots: workspaceRoots,
       ...(options.home ? { home: options.home } : {}),
     },
   };
