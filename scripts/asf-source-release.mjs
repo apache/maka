@@ -90,6 +90,8 @@ const textSourceExtensions = new Set([
   '.jsonc',
   '.jsonl',
   '.lock',
+  '.m',
+  '.matrix',
   '.md',
   '.mjs',
   '.modulemap',
@@ -427,11 +429,29 @@ function git(repositoryRoot, arguments_, options = {}) {
   });
 }
 
+function readOptionalCommittedFile(repositoryRoot, commit, path) {
+  const listed = git(repositoryRoot, ['ls-tree', '--name-only', commit, '--', path]).trim();
+  if (!listed) return undefined;
+  return git(repositoryRoot, ['show', `${commit}:${path}`]);
+}
+
+function readCargoWorkspaceVersion(cargoToml) {
+  const section = cargoToml.split(/^\[workspace\.package\]\r?\n/mu, 2)[1]?.split(/^\[/mu, 1)[0];
+  return section?.match(/^version\s*=\s*"([^"]+)"/mu)?.[1];
+}
+
 function resolveCandidateCommit({ repositoryRoot, revision, version }) {
   const commit = git(repositoryRoot, ['rev-parse', '--verify', `${revision}^{commit}`]).trim();
   const packageJson = JSON.parse(git(repositoryRoot, ['show', `${commit}:package.json`]));
   const packageLock = JSON.parse(git(repositoryRoot, ['show', `${commit}:package-lock.json`]));
-  validatePackageVersions({ packageJson, packageLock, version, source: `commit ${commit}` });
+  const cargoToml = readOptionalCommittedFile(repositoryRoot, commit, 'Cargo.toml');
+  validatePackageVersions({
+    cargoToml,
+    packageJson,
+    packageLock,
+    version,
+    source: `commit ${commit}`,
+  });
   validateTrackedNames(repositoryRoot, commit);
   return commit;
 }
@@ -510,12 +530,15 @@ function validateTrackedNames(repositoryRoot, commit) {
   }
 }
 
-export function validatePackageVersions({ packageJson, packageLock, source, version }) {
+export function validatePackageVersions({ cargoToml, packageJson, packageLock, source, version }) {
   const versions = [
     ['package.json', packageJson.version],
     ['package-lock.json', packageLock.version],
     ['package-lock.json packages[""]', packageLock.packages?.['']?.version],
   ];
+  if (cargoToml !== undefined) {
+    versions.push(['Cargo.toml [workspace.package]', readCargoWorkspaceVersion(cargoToml)]);
+  }
   for (const [name, actualVersion] of versions) {
     if (actualVersion !== version) {
       throw new Error(
@@ -581,7 +604,10 @@ function validateArchiveContents(archivePath, identity, entries) {
 
     const packageJson = JSON.parse(readFileSync(join(candidateRoot, 'package.json'), 'utf8'));
     const packageLock = JSON.parse(readFileSync(join(candidateRoot, 'package-lock.json'), 'utf8'));
+    const cargoTomlPath = join(candidateRoot, 'Cargo.toml');
+    const cargoToml = existsSync(cargoTomlPath) ? readFileSync(cargoTomlPath, 'utf8') : undefined;
     validatePackageVersions({
+      cargoToml,
       packageJson,
       packageLock,
       source: basename(archivePath),
@@ -943,8 +969,9 @@ function requireOption(options, name) {
 async function main() {
   const { command, options } = parseCommandLine(process.argv.slice(2));
   if (command === 'create') {
-    validateOptions(options, new Set(['revision', 'version']));
+    validateOptions(options, new Set(['output', 'revision', 'version']));
     const result = await createSourceCandidate({
+      ...(options.get('output') ? { outputDirectory: resolve(options.get('output')) } : {}),
       revision: options.get('revision') ?? 'HEAD',
       version: requireOption(options, 'version'),
     });

@@ -17,6 +17,96 @@
 
 # Reference: https://github.com/apache/infrastructure-asfyaml
 
+project:
+  metadata:
+    key: maka
+    committee: maka
+    name: Apache Maka
+    homepage: https://maka.apache.org
+    download_page: https://maka.apache.org/en/downloads/
+    repositories:
+      - https://github.com/apache/maka.git
+    programming_languages:
+      - Rust
+      - TypeScript
+  policy:
+    source_artifact_paths:
+      - "apache-maka-*-incubating-src.tar.gz"
+    min_hours: 72
+    vote_recipients:
+      to: dev@maka.apache.org
+    start_vote_subject: "[VOTE] Release Apache Maka (Incubating) {{VERSION}}"
+    start_vote_template: |
+      Hello everyone,
+
+      I would like to call a vote on releasing Apache Maka (Incubating)
+      {{VERSION}}, staged on ATR as revision {{REVISION}}.
+
+      The release candidate is based on commit:
+      {{COMMIT}}
+
+      Source artifacts and ATR checks:
+      {{REVIEW_URL}}
+
+      File manifest with checksums:
+      {{MANIFEST_URL}}
+
+      KEYS:
+      {{KEYS_FILE}}
+
+      The official ASF release is the signed source archive above, built by
+      a GitHub Actions workflow and signed with a release key listed in KEYS.
+      Convenience binaries are built and published only after the source
+      release vote passes.
+      {{FIRST_ROUND_THREAD}}
+      Please vote:
+
+      [ ] +1 Approve the release
+      [ ] +0 No opinion
+      [ ] -1 Do not approve the release, with a reason
+
+      You can vote on ATR at the candidate page above, or by replying to
+      this email. The vote is open for at least {{DURATION}} hours.
+
+      Best regards,
+      {{YOUR_FULL_NAME}} ({{YOUR_ASF_ID}})
+    announce_recipients:
+      to: dev@maka.apache.org
+      cc:
+        - announce@apache.org
+    announce_release_subject: "[ANNOUNCE] Apache Maka (Incubating) {{VERSION}} released"
+    announce_release_template: |
+      The Apache Maka (Incubating) project team is pleased to announce
+      the release of Apache Maka (Incubating) {{VERSION}}.
+
+      Apache Maka (Incubating) is a local-first, high-performance agent
+      workspace that keeps a complete record of everything it did.
+
+      The release is available from the download page:
+
+      {{DOWNLOAD_PAGE}}
+
+      The source release, signatures, and checksums are also available at:
+
+      {{DOWNLOAD_URL}}
+
+      DISCLAIMER: Apache Maka (Incubating) is an effort undergoing
+      incubation at The Apache Software Foundation (ASF), sponsored by the
+      Apache Incubator. Incubation is required of all newly accepted projects
+      until a further review indicates that the infrastructure,
+      communications, and decision making process have stabilized in a
+      manner consistent with other successful ASF projects. While incubation
+      status is not necessarily a reflection of the completeness or stability
+      of the code, it does indicate that the project has yet to be fully
+      endorsed by the ASF.
+
+      On behalf of the Apache Maka (Incubating) project team,
+
+      {{YOUR_FULL_NAME}} ({{YOUR_ASF_ID}})
+    download_path_suffix: "{{VERSION}}-incubating"
+  features:
+    atr_sync: true
+
 github:
   description: >-
     Apache Maka (Incubating) is a high-performance agent workspace that keeps a complete record of everything it did.
@@ -94,6 +184,8 @@ github:
         protected_branches: false
         policies:
           - name: "v*-incubating"
+            type: tag
+          - name: "v*-incubating-rc.*"
             type: tag
     nightly:
       required_reviewers: []

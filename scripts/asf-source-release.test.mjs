@@ -97,6 +97,25 @@ describe('ASF source release verification', () => {
       () => verifySourceCandidate({ archivePath: mismatched.archivePath }),
       /package-lock\.json.*9\.9\.9/,
     );
+
+    const mismatchedCargo = createFixtureCandidate({
+      'Cargo.toml': '[workspace.package]\nversion = "9.9.9"\n',
+    });
+    t.after(mismatchedCargo.cleanup);
+    await assert.rejects(
+      () => verifySourceCandidate({ archivePath: mismatchedCargo.archivePath }),
+      /Cargo\.toml \[workspace\.package\].*9\.9\.9/,
+    );
+
+    const matchingCargoAndText = createFixtureCandidate({
+      'Cargo.toml': '[workspace.package]\nversion = "0.1.12"\n',
+      'native/dictation.m': '/* Objective-C */\n',
+      'config/defaults.matrix': 'root | toggle | cmd+k\n',
+    });
+    t.after(matchingCargoAndText.cleanup);
+    await assert.doesNotReject(() =>
+      verifySourceCandidate({ archivePath: matchingCargoAndText.archivePath }),
+    );
   });
 
   test('does not treat external dependency metadata as distributed source', async () => {

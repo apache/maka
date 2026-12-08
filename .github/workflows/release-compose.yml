@@ -1,0 +1,289 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Compose source release
+
+on:
+  push:
+    tags:
+      - "v*.*.*-incubating-rc.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional exact X.Y.Z version (defaults to root package.json)
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - .asf.yaml
+      - .github/workflows/release-compose.yml
+      - docs/code-origin-audit.md
+      - scripts/asf-source-release.mjs
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  LC_ALL: C
+
+concurrency:
+  group: source-release-${{ github.event_name == 'pull_request' && github.event.number || 'compose' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  compose:
+    name: Compose source release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.source.outputs.version }}
+      archive: ${{ steps.source.outputs.archive }}
+      artifact-id: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - id: source
+        name: Archive and audit the source candidate
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse 'HEAD^{commit}')"
+          package_version="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            if [[ ! "${GITHUB_REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-incubating-rc\.([1-9][0-9]*)$ ]]; then
+              echo "::error::Expected an RC tag named vX.Y.Z-incubating-rc.N with a positive RC number."
+              exit 1
+            fi
+            version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+            if [[ "${version}" != "${package_version}" ]]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json version ${package_version}."
+              exit 1
+            fi
+            test "$(git rev-parse "${GITHUB_REF}^{commit}")" = "${commit}"
+            if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+              git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            fi
+            git merge-base --is-ancestor "${commit}" origin/main
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            version="${INPUT_VERSION}"
+          else
+            version="${package_version}"
+          fi
+          if [[ ! "${version}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::The release must have a stable X.Y.Z version (got ${version})."
+            exit 1
+          fi
+          archive="apache-maka-${version}-incubating-src.tar.gz"
+          mkdir -p "${RUNNER_TEMP}/source"
+          node scripts/asf-source-release.mjs create \
+            --version "${version}" \
+            --revision "${commit}" \
+            --output "${RUNNER_TEMP}/source"
+          node --input-type=module -e '
+            import { reproduceSourceCandidate } from "./scripts/asf-source-release.mjs";
+            await reproduceSourceCandidate({
+              archivePath: process.argv[1],
+              revision: process.argv[2],
+            });
+          ' "${RUNNER_TEMP}/source/${archive}" "${commit}"
+          mkdir -p "${RUNNER_TEMP}/extracted"
+          tar -xzf "${RUNNER_TEMP}/source/${archive}" --strip-components=1 -C "${RUNNER_TEMP}/extracted"
+          (
+            cd "${RUNNER_TEMP}/extracted"
+            node scripts/asf-license-headers.mjs check --report
+            node scripts/ci/comment-hygiene.mjs check
+            node scripts/ci/oracle-guard.mjs check
+            node scripts/rust/migration-lock.mjs check
+            node scripts/i18n/check.mjs
+          )
+          echo "commit=${commit}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "archive=${archive}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "Source ref: \`${GITHUB_REF}\`"
+            echo "Source commit: \`${commit}\`"
+            echo "Source archive: \`${archive}\`"
+            echo
+            echo '```'
+            cat "${RUNNER_TEMP}/source/${archive}.sha512"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - id: bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/source/
+          if-no-files-found: error
+          compression-level: 0
+
+  verify-archive:
+    name: Verify extracted source build
+    if: ${{ github.event_name != 'pull_request' }}
+    needs: compose
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: "0"
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.compose.outputs.artifact-id }}
+          path: ${{ runner.temp }}/source
+          merge-multiple: true
+
+      - name: Extract exact source candidate
+        env:
+          ARCHIVE: ${{ needs.compose.outputs.archive }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/source"
+          shasum -a 512 --check "${ARCHIVE}.sha512"
+          mkdir -p "${RUNNER_TEMP}/candidate-source"
+          tar -xzf "${ARCHIVE}" --strip-components=1 -C "${RUNNER_TEMP}/candidate-source"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - name: Update Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup target add wasm32-unknown-unknown
+
+      - name: Install native dependencies and CI tools
+        working-directory: ${{ runner.temp }}/candidate-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAKA_CI_DEPENDENCIES: headless
+          MAKA_CI_ROLE: tooling
+        run: |
+          set -euo pipefail
+          node scripts/ci/setup.mjs native
+          node scripts/ci/setup.mjs tools
+          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang' >> "$GITHUB_ENV"
+          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
+
+      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        with:
+          tool: just
+
+      - name: Stage V8 and install locked JS dependencies
+        working-directory: ${{ runner.temp }}/candidate-source
+        run: |
+          set -euo pipefail
+          node scripts/ci/setup.mjs v8
+          just setup
+
+      - name: Verify licenses, build, and website from extracted archive
+        working-directory: ${{ runner.temp }}/candidate-source
+        run: |
+          set -euo pipefail
+          just licenses
+          just build
+          target/debug/maka --version
+          just website-setup
+          just website-check
+
+  sign-and-upload:
+    name: Sign and upload source release to ATR
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'apache/maka' }}
+    needs: [compose, verify-archive]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Release approval gates signing with ASF-provisioned secrets and ATR upload.
+    environment:
+      name: release
+      url: https://releases.apache.org/projects/maka
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.compose.outputs.artifact-id }}
+          path: ${{ runner.temp }}/source
+          merge-multiple: true
+
+      - id: gpg
+        name: Import the ASF project signing key
+        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd # v7.0.0
+        with:
+          gpg_private_key: ${{ secrets.GPG_SECRET_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+
+      - name: Sign the exact source archive
+        env:
+          ARCHIVE: ${{ needs.compose.outputs.archive }}
+          IMPORTED_FINGERPRINT: ${{ steps.gpg.outputs.fingerprint }}
+          SIGNING_FINGERPRINT: ${{ secrets.SOURCE_SIGNING_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${SIGNING_FINGERPRINT}" =~ ^([0-9A-F]{40}|[0-9A-F]{64})$ ]]; then
+            echo "::error::The SOURCE_SIGNING_FINGERPRINT secret must be the full uppercase primary fingerprint."
+            exit 1
+          fi
+          if [[ "${IMPORTED_FINGERPRINT}" != "${SIGNING_FINGERPRINT}" ]]; then
+            echo "::error::The imported key does not match SOURCE_SIGNING_FINGERPRINT."
+            exit 1
+          fi
+          cd "${RUNNER_TEMP}/source"
+          shasum -a 512 --check "${ARCHIVE}.sha512"
+          gpg --batch --armor --detach-sign --digest-algo SHA512 --local-user "${SIGNING_FINGERPRINT}" "${ARCHIVE}"
+          gpg --batch --status-fd 1 --verify "${ARCHIVE}.asc" "${ARCHIVE}" \
+            | awk -v fingerprint="${SIGNING_FINGERPRINT}" \
+              '$2 == "VALIDSIG" && ($3 == fingerprint || $NF == fingerprint) { valid = 1 } END { exit !valid }'
+
+      - name: Upload to ATR compose
+        uses: apache/tooling-actions/upload-to-atr@fa721a0b176d713807b574da721b96545b587eea
+        with:
+          project: maka
+          version: ${{ needs.compose.outputs.version }}
+          src: ${{ runner.temp }}/source
+
+      - name: Record candidate handoff
+        env:
+          SOURCE_COMMIT: ${{ needs.compose.outputs.commit }}
+          VERSION: ${{ needs.compose.outputs.version }}
+          ARCHIVE: ${{ needs.compose.outputs.archive }}
+        run: |
+          {
+            echo "Uploaded RC tag \`${GITHUB_REF_NAME}\` (\`${SOURCE_COMMIT}\`) to ATR project \`maka\`, version \`${VERSION}\`."
+            echo
+            echo '```'
+            cat "${RUNNER_TEMP}/source/${ARCHIVE}.sha512"
+            echo '```'
+            echo
+            echo "Inspect ATR checks at https://releases.apache.org/projects/maka before starting the PPMC vote."
+          } >> "${GITHUB_STEP_SUMMARY}"
