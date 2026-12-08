@@ -1221,6 +1221,12 @@ impl ApplicationHost {
         nsh_core::element::reveal_path(absolute_local_path(path)?).await
     }
 
+    pub async fn frontmost_application(this: Instance<Self>) -> Result<Option<String>, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner, quick_tools::frontmost_application()).await
+    }
+
     pub async fn clipboard_text_change(
         this: Instance<Self>,
         seen: Option<f64>,

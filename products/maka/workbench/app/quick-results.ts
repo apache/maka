@@ -18,15 +18,142 @@
  */
 
 export const MAX_USAGE = 200;
+export const MAX_APPS_PER_ENTRY = 8;
 const MAX_ROWS = 30;
-const MAX_RECOMMENDED = 4;
+export const MAX_RECOMMENDED = 4;
 const FREQUENT_USES = 5;
 
-export type Used = { uses: number; lastUsed: number };
+export const TIME_BUCKETS = ['morning', 'afternoon', 'evening', 'night'] as const;
+export type TimeBucket = (typeof TIME_BUCKETS)[number];
+
+export type Used = {
+  uses: number;
+  lastUsed: number;
+  apps?: Readonly<Record<string, number>> | undefined;
+  buckets?: Readonly<Partial<Record<TimeBucket, number>>> | undefined;
+};
 export type Usage = Readonly<Record<string, Used>>;
 
-const weight = (used: Used | undefined) =>
-  used === undefined ? 0 : Math.min(used.uses, 50) + Math.min(used.lastUsed / 1e13, 1);
+export type UsageContext = {
+  app?: string | null | undefined;
+  bucket?: TimeBucket | null | undefined;
+  now?: number | undefined;
+};
+
+export function timeBucketFor(at: number): TimeBucket {
+  const hour = new Date(at).getHours();
+  if (hour >= 5 && hour < 12) return 'morning';
+  if (hour >= 12 && hour < 18) return 'afternoon';
+  if (hour >= 18 && hour < 23) return 'evening';
+  return 'night';
+}
+
+export function normalizeAppId(app: string | null | undefined): string | null {
+  if (typeof app !== 'string') return null;
+  const trimmed = app.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed.slice(0, 128) : null;
+}
+
+function positiveCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function pruneAppEntries(
+  source: Iterable<readonly [string, number]>,
+  limit = MAX_APPS_PER_ENTRY,
+  pinnedApp?: string | null,
+): Record<string, number> | undefined {
+  const entries: [string, number][] = [];
+  for (const [key, count] of source) {
+    const valid = positiveCount(count);
+    if (valid > 0) entries.push([key, valid]);
+  }
+  if (entries.length === 0) return undefined;
+  entries.sort(([leftKey, leftCount], [rightKey, rightCount]) => {
+    if (rightCount !== leftCount) return rightCount - leftCount;
+    if (pinnedApp) {
+      if (leftKey === pinnedApp) return -1;
+      if (rightKey === pinnedApp) return 1;
+    }
+    return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
+  });
+  const kept = entries.slice(0, limit);
+  if (pinnedApp && entries.length > limit && limit > 0) {
+    const pinnedIndex = entries.findIndex(([key]) => key === pinnedApp);
+    const pinned = pinnedIndex >= limit ? entries[pinnedIndex] : undefined;
+    if (pinned) kept[limit - 1] = pinned;
+  }
+  return Object.fromEntries(kept);
+}
+
+function pruneApps(
+  apps: Readonly<Record<string, number>>,
+  limit = MAX_APPS_PER_ENTRY,
+  pinnedApp?: string | null,
+): Record<string, number> | undefined {
+  return pruneAppEntries(Object.entries(apps), limit, pinnedApp);
+}
+
+function mergeApps(
+  left: Readonly<Record<string, number>> | undefined,
+  right: Readonly<Record<string, number>> | undefined,
+): Record<string, number> | undefined {
+  if (!left && !right) return undefined;
+  const combined = new Map<string, number>();
+  for (const source of [left, right]) {
+    if (!source) continue;
+    for (const [rawKey, rawCount] of Object.entries(source)) {
+      const key = normalizeAppId(rawKey);
+      const count = positiveCount(rawCount);
+      if (key && count > 0) combined.set(key, (combined.get(key) ?? 0) + count);
+    }
+  }
+  return pruneAppEntries(combined);
+}
+
+function mergeBuckets(
+  left: Readonly<Partial<Record<TimeBucket, number>>> | undefined,
+  right: Readonly<Partial<Record<TimeBucket, number>>> | undefined,
+): Partial<Record<TimeBucket, number>> | undefined {
+  if (!left && !right) return undefined;
+  const combined: Partial<Record<TimeBucket, number>> = {};
+  let hasAny = false;
+  for (const bucket of TIME_BUCKETS) {
+    const count = positiveCount(left?.[bucket]) + positiveCount(right?.[bucket]);
+    if (count > 0) {
+      combined[bucket] = count;
+      hasAny = true;
+    }
+  }
+  return hasAny ? combined : undefined;
+}
+
+export function contextualWeight(used: Used | undefined, context?: UsageContext): number {
+  if (used === undefined) return 0;
+  const uses = positiveCount(used.uses);
+  const lastUsed =
+    typeof used.lastUsed === 'number' && Number.isFinite(used.lastUsed) ? used.lastUsed : 0;
+  const baseFreq = Math.min(uses, 50);
+  const recency =
+    context?.now !== undefined
+      ? 3 / (1 + Math.max(0, (context.now - lastUsed) / 3_600_000) / 48) +
+        Math.min(Math.max(lastUsed, 0) / 1e13, 1) * 0.1
+      : Math.min(Math.max(lastUsed, 0) / 1e13, 1);
+
+  const app = normalizeAppId(context?.app);
+  const appUses =
+    app && used.apps && Object.hasOwn(used.apps, app) ? positiveCount(used.apps[app]) : 0;
+  const appBoost =
+    appUses > 0 ? Math.min(appUses, 20) * 1.2 + (appUses / Math.max(uses, 1)) * 6 : 0;
+
+  const bucket =
+    context?.bucket ?? (context?.now !== undefined ? timeBucketFor(context.now) : null);
+  const bucketUses = bucket ? positiveCount(used.buckets?.[bucket]) : 0;
+  const bucketBoost =
+    bucketUses > 0 ? Math.min(bucketUses, 15) * 0.5 + (bucketUses / Math.max(uses, 1)) * 3 : 0;
+
+  return baseFreq + recency + appBoost + bucketBoost;
+}
 
 export type LegacyLibraryToolId = 'links' | 'snippets' | 'notes';
 
@@ -85,9 +212,13 @@ export function parseLibraryToolKinds(
 
 function mergeUsed(existing: Used | undefined, legacy: Used): Used {
   if (existing === undefined) return legacy;
+  const apps = mergeApps(existing.apps, legacy.apps);
+  const buckets = mergeBuckets(existing.buckets, legacy.buckets);
   return {
     uses: existing.uses + legacy.uses,
     lastUsed: Math.max(existing.lastUsed, legacy.lastUsed),
+    ...(apps ? { apps } : {}),
+    ...(buckets ? { buckets } : {}),
   };
 }
 
@@ -126,8 +257,48 @@ export function migrateUsage(
   return { value: next ?? usage, migrated };
 }
 
-export function recordUse(usage: Usage, key: string, at: number): Usage {
-  const next = { ...usage, [key]: { uses: (usage[key]?.uses ?? 0) + 1, lastUsed: at } };
+function usedEntry(usage: Usage, key: string): Used | undefined {
+  return Object.hasOwn(usage, key) ? usage[key] : undefined;
+}
+
+export function recordUse(
+  usage: Usage,
+  key: string,
+  at: number,
+  context?: Pick<UsageContext, 'app' | 'bucket'>,
+): Usage {
+  const previous = usedEntry(usage, key);
+  const bucket = context?.bucket ?? timeBucketFor(at);
+  const nextBuckets: Partial<Record<TimeBucket, number>> = { ...(previous?.buckets ?? {}) };
+  nextBuckets[bucket] = positiveCount(nextBuckets[bucket]) + 1;
+
+  const app = normalizeAppId(context?.app);
+  let nextApps: Record<string, number> | undefined;
+  if (app !== null) {
+    const rawApps = new Map<string, number>();
+    if (previous?.apps) {
+      for (const [existingKey, count] of Object.entries(previous.apps)) {
+        const normalized = normalizeAppId(existingKey);
+        const validCount = positiveCount(count);
+        if (normalized && validCount > 0) {
+          rawApps.set(normalized, (rawApps.get(normalized) ?? 0) + validCount);
+        }
+      }
+    }
+    rawApps.set(app, (rawApps.get(app) ?? 0) + 1);
+    nextApps = pruneAppEntries(rawApps, MAX_APPS_PER_ENTRY, app);
+  } else if (previous?.apps) {
+    nextApps = pruneApps(previous.apps);
+  }
+
+  const entry: Used = {
+    uses: positiveCount(previous?.uses) + 1,
+    lastUsed: at,
+    ...(nextApps ? { apps: nextApps } : {}),
+    buckets: nextBuckets,
+  };
+
+  const next: Record<string, Used> = { ...usage, [key]: entry };
   const keys = Object.keys(next);
   if (keys.length > MAX_USAGE) {
     const oldest = keys.reduce((left, right) =>
@@ -138,35 +309,52 @@ export function recordUse(usage: Usage, key: string, at: number): Usage {
   return next;
 }
 
-/** Best match first; among equal matches, what has been used most. */
 export function ranked<T extends { key: string; match: number }>(
   candidates: readonly T[],
   usage: Usage,
   limit = MAX_ROWS,
+  context?: UsageContext,
 ): T[] {
   return [...candidates]
     .sort(
       (left, right) =>
-        left.match - right.match || weight(usage[right.key]) - weight(usage[left.key]),
+        left.match - right.match ||
+        contextualWeight(usedEntry(usage, right.key), context) -
+          contextualWeight(usedEntry(usage, left.key), context),
     )
     .slice(0, limit);
 }
 
 export function recommended<
   T extends { key: string; remembered: boolean; recommendedAt?: number | undefined },
->(candidates: readonly T[], usage: Usage): T[] {
-  return candidates
+>(candidates: readonly T[], usage: Usage, context?: UsageContext, limit = MAX_RECOMMENDED): T[] {
+  const unique = new Map<string, T>();
+  for (const candidate of candidates) {
+    const existing = unique.get(candidate.key);
+    if (existing === undefined) {
+      unique.set(candidate.key, candidate);
+    } else if (
+      candidate.recommendedAt !== undefined &&
+      (existing.recommendedAt === undefined || candidate.recommendedAt > existing.recommendedAt)
+    ) {
+      unique.set(candidate.key, candidate);
+    }
+  }
+  return [...unique.values()]
     .filter(
       (candidate) =>
         candidate.recommendedAt !== undefined ||
-        (candidate.remembered && usage[candidate.key] !== undefined),
+        (candidate.remembered && usedEntry(usage, candidate.key) !== undefined),
     )
     .sort((left, right) => {
       if (left.recommendedAt !== undefined || right.recommendedAt !== undefined)
         return (right.recommendedAt ?? -Infinity) - (left.recommendedAt ?? -Infinity);
-      return weight(usage[right.key]) - weight(usage[left.key]);
+      return (
+        contextualWeight(usedEntry(usage, right.key), context) -
+        contextualWeight(usedEntry(usage, left.key), context)
+      );
     })
-    .slice(0, MAX_RECOMMENDED);
+    .slice(0, limit);
 }
 
 export const isFrequent = (used: Used) => used.uses >= FREQUENT_USES;
@@ -181,29 +369,110 @@ export const STARTER_COMMANDS: readonly string[] = [
   'maka.symbols/symbols',
 ];
 
-/**
- * Curated starter commands for a fresh profile once usage has loaded, keeping
- * the Tools list intact and avoiding a cold-start flash before history loads.
- */
-export function homeRecommendations<Row, Tool extends Row>(
+export function homeRecommendations<Row extends { key: string }, Tool extends Row>(
   personalized: readonly Row[],
   tools: readonly Tool[],
   commandId: (tool: Tool) => string,
   usageLoaded: boolean,
   preferred: readonly string[] = STARTER_COMMANDS,
+  limit = MAX_RECOMMENDED,
 ): readonly Row[] {
-  if (personalized.length > 0) return personalized;
-  if (!usageLoaded || tools.length <= MAX_RECOMMENDED) return [];
+  if (limit <= 0) return [];
+  const rows: Row[] = personalized.slice(0, limit);
+  if (rows.length >= limit || !usageLoaded || tools.length <= limit) return rows;
+  const seen = new Set(rows.map((row) => row.key));
   const byId = new Map(tools.map((tool) => [commandId(tool), tool]));
-  const starters: Row[] = [];
   for (const id of preferred) {
     const match = byId.get(id);
-    if (match !== undefined) {
-      starters.push(match);
-      if (starters.length === MAX_RECOMMENDED) break;
-    }
+    if (match === undefined || seen.has(match.key)) continue;
+    seen.add(match.key);
+    rows.push(match);
+    if (rows.length === limit) break;
   }
-  return starters;
+  return rows;
+}
+
+export interface FrontmostHost {
+  frontmostApplication(): Promise<string | null | undefined>;
+}
+
+export interface FrontmostTrackerOptions {
+  host: FrontmostHost;
+  setApp(app: string | null): void;
+  setOpenAt?(at: number): void;
+  isActive(): boolean;
+  now?: () => number;
+}
+
+export function createFrontmostTracker(options: FrontmostTrackerOptions) {
+  const now = options.now ?? Date.now;
+  let ticket = 0;
+  let activeTicket: number | null = null;
+  let currentApp: string | null = null;
+  let hasResult = false;
+  let inFlight: Promise<string | null> | null = null;
+
+  const capture = async (): Promise<string | null> => {
+    try {
+      return normalizeAppId(await options.host.frontmostApplication());
+    } catch {
+      return null;
+    }
+  };
+
+  const clear = () => {
+    ticket += 1;
+    activeTicket = null;
+    currentApp = null;
+    hasResult = false;
+    inFlight = null;
+    options.setApp(null);
+  };
+
+  const refresh = (): Promise<string | null> => {
+    const current = ++ticket;
+    activeTicket = current;
+    currentApp = null;
+    hasResult = false;
+    options.setOpenAt?.(now());
+    options.setApp(null);
+    const pending = capture();
+    inFlight = pending;
+    void pending.then((app) => {
+      if (inFlight === pending) inFlight = null;
+      if (current === ticket && options.isActive()) {
+        currentApp = app;
+        hasResult = true;
+        options.setApp(app);
+      }
+    });
+    return pending;
+  };
+
+  const sync = (opened: boolean, enabled: boolean) => {
+    if (!enabled || !opened) {
+      clear();
+      return;
+    }
+    if (activeTicket === ticket) return;
+    void refresh();
+  };
+
+  const currentOrCapture = (): Promise<string | null> => {
+    if (activeTicket === ticket) {
+      if (inFlight !== null) return inFlight;
+      if (hasResult) return Promise.resolve(currentApp);
+    }
+    return capture();
+  };
+
+  return {
+    capture,
+    refresh,
+    sync,
+    clear,
+    currentOrCapture,
+  };
 }
 
 export type RowSelection = { key: string; index: number } | null;
