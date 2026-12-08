@@ -35,6 +35,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.conversations',
   displayName: 'Conversations',
+  icon: 'maka',
   description: 'Browse conversations, read history and coordinate session work.',
   application: {
     ui: {

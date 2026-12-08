@@ -47,6 +47,7 @@ export function buildWebUiCatalog() {
         package: { id: 'maka.workbench', revision: 'sha256-web-workbench' },
         presentation: {
           displayName: 'Maka',
+          icon: 'maka',
           description: 'Compose the Maka workbench layout from UI contributions.',
         },
         configuration: {
@@ -71,6 +72,7 @@ export function buildWebUiCatalog() {
         package: { id: 'maka.conversations', revision: 'sha256-web-conversations' },
         presentation: {
           displayName: 'Conversations',
+          icon: 'maka',
           description: 'Browse conversations, inspect history and coordinate session tasks.',
         },
         configuration: {
@@ -220,6 +222,7 @@ export function buildWebUiCatalog() {
         package: { id: 'maka.composer', revision: 'sha256-web-composer' },
         presentation: {
           displayName: 'Composer',
+          icon: 'edit',
           description: 'Compose messages with skills, files, images and session controls.',
         },
         configuration: {},
@@ -237,6 +240,7 @@ export function buildWebUiCatalog() {
         package: { id: 'maka.agent.workspace-files', revision: 'sha256-web-workspace-files' },
         presentation: {
           displayName: 'Workspace files',
+          icon: 'folder',
           description: 'Read and modify files within granted workspace access.',
         },
         configuration: {},
@@ -355,6 +359,7 @@ export function buildWebUiCatalog() {
         package: { id: 'maka.agent.settings', revision: 'sha256-web-settings' },
         presentation: {
           displayName: 'Settings',
+          icon: 'settings',
           description: 'Configure connections, models, preferences and installed UI.',
         },
         configuration: {},

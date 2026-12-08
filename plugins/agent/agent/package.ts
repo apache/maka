@@ -24,6 +24,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.agent',
   displayName: 'Agent runtime',
+  icon: 'bot',
   description: 'Run conversations, execute tasks, and manage agent state.',
   application: {
     host: {

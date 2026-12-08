@@ -215,6 +215,8 @@ export interface QuickPreview {
 }
 
 export interface QuickToolHandle {
+  /** Opts the launcher input bar into voice dictation while this tool is active. */
+  readonly dictation?: boolean | undefined;
   /** Free-text fallback actions offered while a query is typed on the home screen. */
   fallbacks?(query: string): readonly QuickFallback[];
   emptyMessage?(): string;
@@ -257,6 +259,8 @@ export interface QuickPanelInput {
 }
 
 export interface QuickToolInput {
+  /** Opens launcher dictation, or this tool's settings if dictation is turned off. */
+  startDictation(): Promise<void>;
   /**
    * Open the quick launcher window if it is currently closed, or clear any open
    * tool sub-surface back to the launcher home screen.

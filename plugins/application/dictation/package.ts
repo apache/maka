@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.dictation',
   displayName: 'Dictation',
+  icon: 'mic',
   description: 'Speak into Quick Tools to search or ask a question.',
   application: {
     ui: {

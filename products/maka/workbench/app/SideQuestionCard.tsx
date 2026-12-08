@@ -427,10 +427,10 @@ export function SideComposer(props: {
     if (!session) return '';
     return session.error() || session.sends().find((send) => send.state === 'failed')?.detail || '';
   };
-  const blockWarning = sendBlockNotice(() => props.session()?.sendBlock() ?? null, [
-    'attachments',
-    'draft',
-  ]);
+  const blockWarning = sendBlockNotice(
+    () => props.session()?.sendBlock() ?? null,
+    ['attachments', 'draft'],
+  );
   const notice = () => failure() || blockWarning();
   const canSend = () => {
     const session = props.session();

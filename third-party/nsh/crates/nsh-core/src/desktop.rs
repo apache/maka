@@ -28,10 +28,10 @@ mod window_state;
 pub(crate) use login_item::LoginItems;
 pub use login_item::{LaunchAtLoginError, LoginItemBackend, LoginItemStatus};
 pub use window::{
-    Backdrop, CloseReason, MainWindowOptions, OpenWindow, ProgressState, ResizeEdge, SizeToContent,
-    TitleBarOptions, WindowAttributes, WindowBackend, WindowCloseCause, WindowControl, WindowEvent,
-    WindowKind, WindowMode, WindowOptions, WindowPointerEvents, WindowPosition, WindowProgress,
-    WindowRequest, Workspaces,
+    Backdrop, CloseReason, ControlsOffset, MainWindowOptions, OpenWindow, ProgressState,
+    ResizeEdge, SizeToContent, TitleBarOptions, WindowAttributes, WindowBackend, WindowCloseCause,
+    WindowControl, WindowEvent, WindowKind, WindowMode, WindowOptions, WindowPointerEvents,
+    WindowPosition, WindowProgress, WindowRequest, Workspaces,
 };
 pub use window_state::{
     Display, DisplayId, NativeDesktopBounds, NativeDesktopUnit, WindowPlacement, WindowState, notch,

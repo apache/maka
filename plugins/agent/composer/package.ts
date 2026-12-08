@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.composer',
   displayName: 'Composer',
+  icon: 'edit',
   description: 'Compose messages with skills, files, images and session controls.',
   application: {
     ui: {

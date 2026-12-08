@@ -93,18 +93,20 @@ import { SettingsButton } from './SettingsPage';
 import { toolStoragePath, type ToolEntry } from './QuickCommands';
 import { entryMatch } from './quick-commands';
 import {
-  dictationTool,
   quickPluginName,
   QuickToolSettings,
   createToolNavigation,
   type QuickTools,
 } from './QuickTools';
 import {
+  hasLegacyLibraryItemUsage,
   homeRecommendations,
+  LEGACY_LIBRARY_ITEMS_KEY,
   selectedRowIndex,
   type RowSelection,
   isFrequent,
   migrateUsage,
+  parseLibraryToolKinds,
   parseUsage,
   ranked,
   recommended,
@@ -181,8 +183,17 @@ function createUsageStore(): UsageStore {
   let saving: Promise<void> = Promise.resolve();
   let recorded = false;
   Storage.getItem(USAGE_KEY)
-    .then((stored) => {
-      const { value, migrated } = migrateUsage(parseUsage(stored));
+    .then(async (stored) => {
+      const parsed = parseUsage(stored);
+      let libraryKinds: ReturnType<typeof parseLibraryToolKinds> | null = null;
+      if (hasLegacyLibraryItemUsage(parsed)) {
+        try {
+          libraryKinds = parseLibraryToolKinds(await Storage.getItem(LEGACY_LIBRARY_ITEMS_KEY));
+        } catch {
+          libraryKinds = null;
+        }
+      }
+      const { value, migrated } = migrateUsage(parsed, libraryKinds);
       batch(() => {
         if (!recorded) usage.set(value);
         loaded.set(true);
@@ -770,7 +781,7 @@ export function Launcher(props: {
   const preferencesReady = signal(false);
   const voiceAvailable = () =>
     supportsDictation() &&
-    quick.attached().some(({ tool }) => dictationTool(tool)) &&
+    quick.attached().some(({ handle }) => handle.dictation === true) &&
     dictationPreferences.enabled() &&
     props.page() === null &&
     !props.scope();
@@ -1841,21 +1852,18 @@ export function QuickLauncher(
         if (!entered) return query();
         return entered.tool.key === tool.key ? `${entered.entry.keywords[0]} ${query()}` : '';
       },
-      ...(dictationTool(tool)
-        ? {
-            startDictation: async () => {
-              await dictationPreferences.initialize();
-              if (!hasActiveTool(tool)) return;
-              if (dictationPreferences.enabled()) show(null, 'manual');
-              else
-                await openQuickToolSurface(
-                  surfaceHost,
-                  () => hasActiveTool(tool) && quick.page(tool) !== undefined,
-                  () => page.set(tool),
-                );
-            },
-          }
-        : {}),
+      startDictation: async () => {
+        if (!supportsDictation()) return;
+        await dictationPreferences.initialize();
+        if (!quick.enabled() || !hasActiveTool(tool)) return;
+        if (dictationPreferences.enabled()) show(null, 'manual');
+        else
+          await openQuickToolSurface(
+            surfaceHost,
+            () => hasActiveTool(tool) && quick.page(tool) !== undefined,
+            () => page.set(tool),
+          );
+      },
       open: () => openTool(tool),
       openSettings: () => openToolSettings(tool),
       openPanel: (viewId, options) => openToolPanel(tool, viewId, options),

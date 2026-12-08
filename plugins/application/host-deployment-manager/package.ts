@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.host-deployment-manager',
   displayName: 'Host plugin management',
+  icon: 'settings',
   description: 'Manage plugin configuration on the connected host.',
   application: {
     host: native(sdk.nativeImplementations.deploymentManager),

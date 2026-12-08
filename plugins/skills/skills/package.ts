@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.skills',
   displayName: 'Skill storage',
+  icon: 'archive',
   description: 'Discover, install, and load assistant skills.',
   application: {
     host: native(sdk.nativeImplementations.skillLibrary),

@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.deployment-gateway',
   displayName: 'Plugin management access',
+  icon: 'link',
   description: 'Connect plugin settings to the host’s plugin manager.',
   application: {
     host: {

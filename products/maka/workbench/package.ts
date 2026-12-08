@@ -33,6 +33,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.workbench',
   displayName: 'Maka',
+  icon: 'maka',
   description: 'Compose the Maka workbench layout from UI contributions.',
   application: {
     ui: {

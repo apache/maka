@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.workspace-processes',
   displayName: 'Workspace processes',
+  icon: 'terminal',
   description: 'Start and manage commands in the workspace.',
   application: {
     host: {

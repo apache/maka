@@ -21,7 +21,9 @@
 // commands and the same pages, so a change in one is the change in the other.
 
 import {
+  batch,
   cleanup,
+  computed,
   keymap,
   platform,
   signal,
@@ -47,7 +49,6 @@ import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/wor
 import { createSettingsList } from './settingsList';
 import { stateLayer } from './ui';
 import { PluginIcon } from './PluginIcon';
-import { sameValue } from '../../../../plugins/shared/value';
 import { localizedPresentation, searchLabels, tr } from './locale';
 import { contributionTitle } from './plugins/context';
 import {
@@ -55,9 +56,16 @@ import {
   createCommands,
   entryKey,
   LauncherShortcutRow,
+  toolStoragePath,
   type Commands,
   type ToolEntry,
 } from './QuickCommands';
+import {
+  groupQuickTools,
+  migrateDisabledPlugins,
+  resolveQuickToolPage,
+  type QuickToolGroup,
+} from './quick-tools-state';
 import {
   RowLine,
   SettingsBody,
@@ -74,25 +82,13 @@ import { errorText, renderText } from './text';
 export type Attached = { tool: UiContributionRef; handle: QuickToolHandle };
 
 const ENABLED_KEY = 'maka.quick-launcher.tools-enabled';
-
 const DISABLED_KEY = 'maka.quick-launcher.disabled-plugins';
-const LEGACY_CONVERSATIONS_PLUGIN_KEY = JSON.stringify(['conversations-ui']);
-const CURRENT_QUICK_CHAT_PLUGIN_KEY = JSON.stringify(['quick-chat-ui']);
-export const dictationTool = (tool: UiContributionRef) =>
-  tool.instance.package.id === 'maka.dictation' && tool.id === 'tool';
+
 export function quickPluginName(tool: UiContributionRef): string {
   const { presentation, package: owner } = tool.instance;
   return (presentation && localizedPresentation(presentation).displayName) || owner.id;
 }
-const libraryTool = (tool: UiContributionRef) => tool.instance.package.id === 'maka.quick-library';
-const pluginKey = (tool: UiContributionRef) =>
-  JSON.stringify(libraryTool(tool) ? [...tool.instance.path, tool.id] : tool.instance.path);
-const builtInNames: Partial<Record<string, Parameters<typeof tr>[0]>> = {
-  'maka.calculator': 'Calculator',
-  'maka.symbols': 'Symbols',
-  'maka.file-search': 'Search files',
-  'maka.applications': 'Applications',
-};
+const pluginKey = (tool: UiContributionRef) => JSON.stringify(tool.instance.path);
 
 export type QuickTools = {
   runtime: UiRuntime<JSX.Element>;
@@ -136,26 +132,20 @@ export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
       if (!raw) return;
       const keys: unknown = JSON.parse(raw);
       if (!Array.isArray(keys)) return;
-      const next = new Set(keys.filter((key): key is string => typeof key === 'string'));
-      let migrated = false;
-      if (next.delete(LEGACY_CONVERSATIONS_PLUGIN_KEY)) {
-        next.add(CURRENT_QUICK_CHAT_PLUGIN_KEY);
-        migrated = true;
-      }
-      disabled.set(next);
+      const { value, migrated } = migrateDisabledPlugins(
+        keys.filter((key): key is string => typeof key === 'string'),
+      );
+      disabled.set(new Set(value));
       if (migrated) {
-        const value = JSON.stringify([...next]);
+        const serialized = JSON.stringify(value);
         saving = saving
-          .then(() => Storage.setItem(DISABLED_KEY, value))
+          .then(() => Storage.setItem(DISABLED_KEY, serialized))
           .catch((reason) => failure.set(reason));
       }
     })
     .catch((reason) => failure.set(reason))
     .finally(() => ready.set(true));
-  const toolEnabled = (tool: UiContributionRef) =>
-    ready() &&
-    !disabled().has(pluginKey(tool)) &&
-    !(libraryTool(tool) && disabled().has(JSON.stringify(tool.instance.path)));
+  const toolEnabled = (tool: UiContributionRef) => ready() && !disabled().has(pluginKey(tool));
   const handles = signal<ReadonlyMap<string, QuickToolHandle>>(new Map());
   const tools = () =>
     runtime
@@ -175,14 +165,7 @@ export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
     attached().flatMap(({ tool, handle }) =>
       handle.entries().map((entry) => ({ key: entryKey(tool, entry), tool, entry })),
     );
-  const page = (tool: UiContributionRef) =>
-    runtime
-      .settings()
-      .find(
-        (item) =>
-          sameValue(item.instance.instance, tool.instance.instance) &&
-          (!libraryTool(tool) || item.id === `${tool.id}Settings`),
-      );
+  const page = (tool: UiContributionRef) => resolveQuickToolPage(tool, tools(), runtime.settings());
   const ownEntries = (tool: UiContributionRef) =>
     entries().filter((item) => item.tool.key === tool.key);
   return {
@@ -204,12 +187,6 @@ export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
       if (!ready()) return;
       const key = pluginKey(tool);
       const next = new Set(disabled());
-      if (libraryTool(tool) && next.delete(JSON.stringify(tool.instance.path))) {
-        for (const sibling of tools().filter((other) =>
-          sameValue(other.instance.instance, tool.instance.instance),
-        ))
-          next.add(pluginKey(sibling));
-      }
       if (next.has(key)) next.delete(key);
       else next.add(key);
       disabled.set(next);
@@ -222,13 +199,7 @@ export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
     attached,
     entries,
     commands: createCommands((key) =>
-      tools().some(
-        (tool) =>
-          !toolEnabled(tool) &&
-          (libraryTool(tool)
-            ? key === `${tool.instance.path.join('/')}/tool/${tool.id}`
-            : key.startsWith(`${tool.instance.path.join('/')}/${tool.id}/`)),
-      ),
+      tools().some((tool) => !toolEnabled(tool) && key.startsWith(`${toolStoragePath(tool)}/`)),
     ),
     page,
     configurable: (tool) => page(tool) !== undefined || ownEntries(tool).length > 0,
@@ -237,8 +208,6 @@ export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
       if (own) return contributionTitle(own);
       const names = ownEntries(tool).map((item) => item.entry.title);
       if (names.length === 1) return names[0]!;
-      const name = builtInNames[tool.instance.package.id];
-      if (name) return tr(name);
       if (tool.instance.presentation) return quickPluginName(tool);
       return names.length > 0 ? names.join(' · ') : tool.instance.path.join(' / ');
     },
@@ -259,47 +228,71 @@ export function quickSettingsItems(quick: QuickTools): SettingsSearchItem[] {
     },
   ];
   const entries = quick.entries();
-  for (const tool of quick.tools()) {
-    const title = quick.title(tool);
-    const child = (anchor: string | null) => JSON.stringify([tool.key, anchor]);
-    const presentation = tool.instance.presentation;
-    const names = [
-      quickPluginName(tool),
-      tool.instance.package.id,
-      tool.id,
-      presentation?.displayName ?? '',
-      ...Object.values(presentation?.localizations ?? {}).map(
-        (locale) => locale?.displayName ?? '',
-      ),
-    ];
-    rows.push({ id: child(null), title, keywords: names });
-    const page = quick.page(tool);
-    const pluginItems = page && quick.runtime.settingsSearch?.(page);
-    for (const item of pluginItems?.length
-      ? pluginItems
-      : settingsItems(tool.instance.package.id.replace(/^maka\./, ''))) {
+  const groups = groupQuickTools(quick.tools());
+  for (const group of groups) {
+    if (group.tools.length > 1) {
+      const presentation = group.primary.instance.presentation;
       rows.push({
-        ...item,
-        id: child(item.id),
-        group: title,
-        keywords: [...item.keywords, ...names],
-      });
-    }
-    for (const item of entries.filter((entry) => entry.tool.key === tool.key)) {
-      rows.push({
-        id: child(item.key),
-        title: item.entry.title,
-        group: title,
+        id: JSON.stringify([group.key, null]),
+        title: quickPluginName(group.primary),
         keywords: [
-          ...names,
-          ...item.entry.keywords,
-          'shortcut',
-          'alias',
-          '快捷键',
-          '别名',
-          quick.commands.choice(item.key)?.alias ?? '',
+          quickPluginName(group.primary),
+          group.primary.instance.package.id,
+          presentation?.displayName ?? '',
+          ...Object.values(presentation?.localizations ?? {}).map(
+            (locale) => locale?.displayName ?? '',
+          ),
+          ...group.tools.map((tool) => quick.title(tool)),
         ],
       });
+    }
+    for (const tool of group.tools) {
+      const title = quick.title(tool);
+      const child = (anchor: string | null) => JSON.stringify([tool.key, anchor]);
+      const presentation = tool.instance.presentation;
+      const names = [
+        quickPluginName(tool),
+        tool.instance.package.id,
+        tool.id,
+        presentation?.displayName ?? '',
+        ...Object.values(presentation?.localizations ?? {}).map(
+          (locale) => locale?.displayName ?? '',
+        ),
+      ];
+      rows.push({
+        id: child(null),
+        title,
+        ...(group.tools.length > 1 ? { group: quickPluginName(group.primary) } : {}),
+        keywords: names,
+      });
+      const page = quick.page(tool);
+      const pluginItems = page && quick.runtime.settingsSearch?.(page);
+      for (const item of pluginItems?.length
+        ? pluginItems
+        : settingsItems(tool.instance.package.id.replace(/^maka\./, ''))) {
+        rows.push({
+          ...item,
+          id: child(item.id),
+          group: title,
+          keywords: [...item.keywords, ...names],
+        });
+      }
+      for (const item of entries.filter((entry) => entry.tool.key === tool.key)) {
+        rows.push({
+          id: child(item.key),
+          title: item.entry.title,
+          group: title,
+          keywords: [
+            ...names,
+            ...item.entry.keywords,
+            'shortcut',
+            'alias',
+            '快捷键',
+            '别名',
+            quick.commands.choice(item.key)?.alias ?? '',
+          ],
+        });
+      }
     }
   }
   return rows;
@@ -392,6 +385,56 @@ export function createToolNavigation() {
   };
 }
 
+function QuickToolGroupList(props: {
+  quick: QuickTools;
+  group: () => QuickToolGroup<UiContributionRef> | null;
+  active: () => boolean;
+  open(tool: UiContributionRef): void;
+  mark(tool: UiContributionRef): JSX.Element;
+  summary(tool: UiContributionRef): string;
+}): JSX.Element {
+  const { quick } = props;
+  const subList = createSettingsList(
+    () => props.group()?.tools.map((item) => item.key) ?? [],
+    props.active,
+  );
+  return (
+    <SettingsBody>
+      <SettingsSection>
+        <View ref={subList.root} {...subList.focusProps} focusable>
+          <Each of={props.group()?.tools ?? []} key={(item: UiContributionRef) => item.key}>
+            {(item) => (
+              <SettingsAnchor id={item().key} onReveal={() => subList.focus(item().key)}>
+                <View
+                  ref={(node) =>
+                    subList.row(item().key, node, () => {
+                      if (quick.configurable(item())) props.open(item());
+                    })
+                  }
+                  focusable
+                  onFocus={() => subList.select(item().key)}
+                  style={{
+                    backgroundColor:
+                      subList.active() === item().key ? stateLayer('selected') : undefined,
+                  }}
+                >
+                  <SettingsRow
+                    label={quick.title(item())}
+                    leading={props.mark(item())}
+                    description={props.summary(item()) || undefined}
+                    opens={quick.configurable(item())}
+                    onPress={quick.configurable(item()) ? () => props.open(item()) : undefined}
+                  />
+                </View>
+              </SettingsAnchor>
+            )}
+          </Each>
+        </View>
+      </SettingsSection>
+    </SettingsBody>
+  );
+}
+
 /** Settings › Quick tools: every tool with something to set, each opening its settings. */
 export function QuickToolsSettings(props: {
   quick: QuickTools;
@@ -400,54 +443,115 @@ export function QuickToolsSettings(props: {
   exitTool?: (() => void) | undefined;
 }): JSX.Element {
   const { quick } = props;
+  const groups = computed(() => groupQuickTools(quick.tools()));
+  const selectedGroup = signal<string | null>(null);
   const selected = signal<UiContributionRef | null>(props.initialTool ?? null);
+  const activeGroup = computed((): QuickToolGroup<UiContributionRef> | null => {
+    const key = selectedGroup();
+    if (key === null) return null;
+    return groups().find((group) => group.key === key && group.tools.length > 1) ?? null;
+  });
   const tool = createToolNavigation();
   const list = createSettingsList(
-    () => quick.tools().map((item) => item.key),
-    () => !selected() && quick.enabled() && !tool.recording(),
+    () => groups().map((item) => item.key),
+    () => !selected() && !activeGroup() && quick.enabled() && !tool.recording(),
   );
   const open = (item: UiContributionRef) => {
-    list.select(item.key);
+    if (!activeGroup()) list.select(item.key);
     selected.set(item);
   };
-  const toggle = (item: UiContributionRef) => {
-    list.focus(item.key);
-    quick.toggleTool(item);
+  const openGroup = (group: QuickToolGroup<UiContributionRef>) => {
+    list.select(group.key);
+    selectedGroup.set(group.key);
   };
+  const toggle = (group: QuickToolGroup<UiContributionRef>) => {
+    list.focus(group.key);
+    quick.toggleTool(group.primary);
+  };
+  const groupConfigurable = (group: QuickToolGroup<UiContributionRef>) =>
+    group.tools.length > 1
+      ? group.tools.some((item) => quick.configurable(item))
+      : quick.configurable(group.primary);
+  const groupTitle = (group: QuickToolGroup<UiContributionRef>) =>
+    group.tools.length > 1 ? quickPluginName(group.primary) : quick.title(group.primary);
   const close = () => tool.leave(props.exitTool ?? (() => selected.set(null)));
   const parent = props.input?.settings;
   if (parent)
     cleanup(
       parent.attach({
         title: () =>
-          selected() === null
-            ? tr('Quick tools')
-            : (tool.inner()?.title() ?? quick.title(selected()!)),
+          selected() !== null
+            ? (tool.inner()?.title() ?? quick.title(selected()!))
+            : activeGroup() !== null
+              ? quickPluginName(activeGroup()!.primary)
+              : tr('Quick tools'),
         recording: () => tool.recording() !== null,
-        returnToRoot: () => selected.set(null),
+        returnToRoot: () =>
+          batch(() => {
+            selected.set(null);
+            selectedGroup.set(null);
+          }),
         revealTarget(id) {
           tool.recording.set(null);
           if (id === 'enabled' || id === 'shortcut' || !quick.enabled()) {
-            selected.set(null);
+            batch(() => {
+              selected.set(null);
+              selectedGroup.set(null);
+            });
             return !quick.enabled() ? 'enabled' : id;
           }
           const [key, anchor] = JSON.parse(id) as [string, string | null];
-          const next = quick.tools().find((item) => item.key === key);
-          if (!next || !quick.configurable(next)) {
-            selected.set(null);
-            return key;
+          const matchedGroup = groups().find(
+            (group) => group.key === key && group.tools.length > 1,
+          );
+          if (matchedGroup) {
+            if (!groupConfigurable(matchedGroup)) {
+              batch(() => {
+                selected.set(null);
+                selectedGroup.set(null);
+              });
+              return matchedGroup.key;
+            }
+            batch(() => {
+              selected.set(null);
+              openGroup(matchedGroup);
+            });
+            return anchor;
           }
-          open(next);
+          const ownerGroup = groups().find((group) => group.tools.some((item) => item.key === key));
+          const next = ownerGroup?.tools.find((item) => item.key === key);
+          if (!ownerGroup || !next || !quick.configurable(next)) {
+            batch(() => {
+              selected.set(null);
+              selectedGroup.set(null);
+            });
+            return ownerGroup?.key ?? key;
+          }
+          batch(() => {
+            if (ownerGroup.tools.length > 1) selectedGroup.set(ownerGroup.key);
+            else selectedGroup.set(null);
+            open(next);
+          });
           return anchor;
         },
-        nested: () => selected() !== null,
+        nested: () => selected() !== null || activeGroup() !== null,
         navigation: () =>
-          selected() === null ? '' : `${selected()!.key}/${tool.inner()?.navigation() ?? ''}`,
+          selected() !== null
+            ? `${selected()!.key}/${tool.inner()?.navigation() ?? ''}`
+            : activeGroup() !== null
+              ? `group:${activeGroup()!.key}`
+              : '',
         back() {
           // At the list, Escape first stops recording the launcher shortcut.
-          if (selected() === null) return tool.back();
-          if (tool.back()) close();
-          return false;
+          if (selected() !== null) {
+            if (tool.back()) close();
+            return false;
+          }
+          if (activeGroup() !== null) {
+            selectedGroup.set(null);
+            return false;
+          }
+          return tool.back();
         },
         leave: (next) => tool.leave(next),
         busy: () => tool.inner()?.busy?.() ?? false,
@@ -456,13 +560,20 @@ export function QuickToolsSettings(props: {
     );
   const mark = (item: UiContributionRef) => (
     <PluginIcon
-      packageId={item.instance.package.id}
       icon={item.instance.presentation?.icon}
-      toolId={item.id}
       entry={quick.handles().get(item.key)?.entries()[0]}
       muted={!quick.toolEnabled(item)}
     />
   );
+  const groupMark = (group: QuickToolGroup<UiContributionRef>) =>
+    group.tools.length > 1 ? (
+      <PluginIcon
+        icon={group.primary.instance.presentation?.icon}
+        muted={!quick.toolEnabled(group.primary)}
+      />
+    ) : (
+      mark(group.primary)
+    );
   const summary = (item: UiContributionRef) =>
     quick
       .entries()
@@ -474,20 +585,40 @@ export function QuickToolsSettings(props: {
         );
       })
       .join(' · ');
+  const groupSummary = (group: QuickToolGroup<UiContributionRef>) =>
+    group.tools.length > 1
+      ? group.tools.map((item) => quick.title(item)).join(' · ')
+      : summary(group.primary);
   return (
     <If
-      when={selected() === null}
+      when={selected() === null && activeGroup() === null}
       else={
-        <Each of={selected() ? [selected()!] : []} key={(item) => item.key}>
-          {(item) => (
-            <QuickToolSettings
+        <If
+          when={selected() !== null}
+          else={
+            <QuickToolGroupList
               quick={quick}
-              tool={item()}
-              recording={tool.recording}
-              attach={tool.attach}
+              group={activeGroup}
+              active={() =>
+                activeGroup() !== null && !selected() && quick.enabled() && !tool.recording()
+              }
+              open={open}
+              mark={mark}
+              summary={summary}
             />
-          )}
-        </Each>
+          }
+        >
+          <Each of={selected() ? [selected()!] : []} key={(item) => item.key}>
+            {(item) => (
+              <QuickToolSettings
+                quick={quick}
+                tool={item()}
+                recording={tool.recording}
+                attach={tool.attach}
+              />
+            )}
+          </Each>
+        </If>
       }
     >
       <SettingsBody>
@@ -531,14 +662,18 @@ export function QuickToolsSettings(props: {
             )}
           >
             <View ref={list.root} {...list.focusProps} focusable>
-              <Each of={quick.tools()} key={(item: UiContributionRef) => item.key}>
+              <Each of={groups()} key={(item: QuickToolGroup<UiContributionRef>) => item.key}>
                 {(item) => (
                   <SettingsAnchor id={item().key} onReveal={() => list.focus(item().key)}>
                     <View
                       ref={(node) =>
                         list.row(item().key, node, () => {
-                          if (quick.configurable(item())) open(item());
-                          else if (quick.ready()) quick.toggleTool(item());
+                          if (groupConfigurable(item())) {
+                            if (item().tools.length > 1) openGroup(item());
+                            else open(item().primary);
+                          } else if (quick.ready()) {
+                            quick.toggleTool(item().primary);
+                          }
                         })
                       }
                       focusable
@@ -549,12 +684,12 @@ export function QuickToolsSettings(props: {
                       }}
                     >
                       <If
-                        when={quick.configurable(item())}
+                        when={groupConfigurable(item())}
                         else={
                           <SettingsSwitch
-                            label={quick.title(item())}
-                            leading={mark(item())}
-                            checked={quick.toolEnabled(item())}
+                            label={groupTitle(item())}
+                            leading={groupMark(item())}
+                            checked={quick.toolEnabled(item().primary)}
                             disabled={!quick.ready()}
                             onPress={() => toggle(item())}
                           />
@@ -564,12 +699,15 @@ export function QuickToolsSettings(props: {
                           <RowLine />
                           <View style={{ flex: 1, minWidth: 0 }}>
                             <SettingsRow
-                              label={quick.title(item())}
-                              leading={mark(item())}
-                              description={summary(item()) || undefined}
+                              label={groupTitle(item())}
+                              leading={groupMark(item())}
+                              description={groupSummary(item()) || undefined}
                               opens
                               line={false}
-                              onPress={() => open(item())}
+                              onPress={() => {
+                                if (item().tools.length > 1) openGroup(item());
+                                else open(item().primary);
+                              }}
                             />
                           </View>
                           <View
@@ -581,8 +719,8 @@ export function QuickToolsSettings(props: {
                             }}
                           >
                             <SettingsSwitchControl
-                              accessibilityLabel={quick.title(item())}
-                              checked={quick.toolEnabled(item())}
+                              accessibilityLabel={groupTitle(item())}
+                              checked={quick.toolEnabled(item().primary)}
                               disabled={!quick.ready()}
                               onChange={() => toggle(item())}
                             />
@@ -594,7 +732,7 @@ export function QuickToolsSettings(props: {
                 )}
               </Each>
             </View>
-            <If when={quick.tools().length === 0}>
+            <If when={groups().length === 0}>
               <SettingsRow label={tr('No quick tools to set up.')} tone="muted" />
             </If>
           </SettingsSection>
