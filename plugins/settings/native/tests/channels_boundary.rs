@@ -654,6 +654,7 @@ async fn host_js_channel_runtime_isolation_inline_secret_sandbox_and_pairing_flo
         let gateway_key = Uuid::new_v4();
         let deployment = Uuid::new_v4();
 
+        let settings_ref = settings_pkg.application_ref();
         let source = store
             .commit_application(
                 deployment,
@@ -711,7 +712,14 @@ async fn host_js_channel_runtime_isolation_inline_secret_sandbox_and_pairing_flo
                 }))
                 .unwrap(),
                 vec![],
-                vec![settings_pkg, bot_pkg, alpha_pkg, beta_pkg, probe_pkg, gateway_pkg],
+                vec![
+                    settings_pkg.clone(),
+                    bot_pkg,
+                    alpha_pkg,
+                    beta_pkg,
+                    probe_pkg,
+                    gateway_pkg,
+                ],
             )
             .await
             .unwrap();
@@ -1096,6 +1104,37 @@ async fn host_js_channel_runtime_isolation_inline_secret_sandbox_and_pairing_flo
         );
         assert_eq!(accepted["outcome"], json!("accepted"));
         assert_eq!(accepted["feedbackStage"], json!("accepted"));
+
+        // Committing a newer deployment revision that omits alpha and bot must not disrupt
+        // the live activation's cached DeploymentRef snapshot before restart.
+        store
+            .commit_application(
+                deployment,
+                1,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "settings": {
+                            "key": Uuid::new_v4(),
+                            "package": { "source": "pinned", "package": settings_ref },
+                            "usePackage": "host"
+                        }
+                    }
+                }))
+                .unwrap(),
+                vec![],
+                vec![settings_pkg],
+            )
+            .await
+            .unwrap();
+        let still_pinned = call_query(&client, "alpha", "listAccounts", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(still_pinned["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(still_pinned["accounts"][0]["id"], json!(alpha_id));
+        let queried_after_stage = call_query(&client, "settings", "channelQuery", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(queried_after_stage["installations"].as_array().unwrap().len(), 1);
 
         drop(client);
         stop.cancel();
