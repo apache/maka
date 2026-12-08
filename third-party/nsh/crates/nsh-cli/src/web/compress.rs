@@ -48,9 +48,11 @@ pub(crate) enum Precompress {
 /// Writes precompressed sidecars next to each compressible file in `dir`,
 /// each only when it is smaller than the file.
 pub(crate) fn precompress(dir: &Path, mode: Precompress) -> anyhow::Result<()> {
-    if mode == Precompress::None {
-        return Ok(());
-    }
+    let include_brotli = match mode {
+        Precompress::All => true,
+        Precompress::Gzip => false,
+        Precompress::None => return Ok(()),
+    };
     let mut files = Vec::new();
     collect(dir, &mut files)?;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -66,7 +68,7 @@ pub(crate) fn precompress(dir: &Path, mode: Precompress) -> anyhow::Result<()> {
                         let Some((path, _)) = files.get(i) else {
                             return Ok(());
                         };
-                        compress(path, mode)?;
+                        compress(path, include_brotli)?;
                     }
                 })
             })
@@ -98,7 +100,7 @@ fn collect(dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn compress(path: &Path, mode: Precompress) -> anyhow::Result<()> {
+fn compress(path: &Path, include_brotli: bool) -> anyhow::Result<()> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let write_if_smaller = |ext: &str, out: Vec<u8>| -> anyhow::Result<()> {
         if out.len() < bytes.len() {
@@ -109,7 +111,7 @@ fn compress(path: &Path, mode: Precompress) -> anyhow::Result<()> {
         }
         Ok(())
     };
-    if mode == Precompress::All {
+    if include_brotli {
         let mut br = Vec::with_capacity(bytes.len() / 3);
         let params = brotli::enc::BrotliEncoderParams {
             quality: 11,

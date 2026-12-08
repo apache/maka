@@ -353,7 +353,7 @@ pub(crate) fn package(
     });
     fs::write(dir.join("index.html"), html)?;
     // What static hosts send browsers that accept it (`.br`, `.gz`).
-    compress::precompress(&dir, options.precompress)?;
+    compress::precompress(&dir, options.precompress.unwrap_or_default())?;
     step.done(format!(
         "packaged {}{}",
         ui::path(&dir),

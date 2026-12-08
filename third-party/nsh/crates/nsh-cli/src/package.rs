@@ -957,8 +957,8 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) asset_url: Option<&'a str>,
     /// The web: package the shared runtime (`--shared-runtime`).
     pub(crate) shared_runtime: bool,
-    /// The web: which precompressed sidecars to emit (`--precompress`).
-    pub(crate) precompress: crate::web::Precompress,
+    /// The web: which precompressed sidecars to emit (`--precompress`; `None` defaults to `All`).
+    pub(crate) precompress: Option<crate::web::Precompress>,
     /// A development build for `nsh run`. Android: the APK is debuggable,
     /// so `AppActivity` takes the environment `nsh run` passes it.
     pub(crate) development: bool,
@@ -1558,6 +1558,9 @@ fn trimmed_runner(entry: &Path, target: PackageTarget) -> bool {
 pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if options.asset_url.is_some() && options.target != PackageTarget::Web {
         bail!("--asset-url is where a web site's files are served from: package with --target web");
+    }
+    if options.precompress.is_some() && options.target != PackageTarget::Web {
+        bail!("--precompress only applies to --target web");
     }
     // `--shared-runtime` only means something for the web; other targets ignore it.
     if options.target != PackageTarget::Web {
@@ -4055,7 +4058,7 @@ mod tests {
                 device: None,
                 asset_url: None,
                 shared_runtime: false,
-                precompress: crate::web::Precompress::All,
+                precompress: None,
                 development: false,
             })
             .unwrap_err();
@@ -4098,7 +4101,7 @@ mod tests {
             device: None,
             asset_url: None,
             shared_runtime: false,
-            precompress: crate::web::Precompress::All,
+            precompress: None,
             development: false,
         };
         let error = |options| package(options).unwrap_err().to_string();
@@ -4189,7 +4192,7 @@ mod tests {
             device: Some("emulator-5554"),
             asset_url: None,
             shared_runtime: false,
-            precompress: crate::web::Precompress::All,
+            precompress: None,
             development: false,
         };
         for target in [
@@ -4209,6 +4212,46 @@ mod tests {
             assert_eq!(
                 package(options(target, false)).unwrap_err().to_string(),
                 "--device is where --run installs the app: add --run",
+                "{target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn precompress_only_applies_to_web() {
+        for target in [
+            PackageTarget::Macos,
+            PackageTarget::Linux,
+            PackageTarget::Windows,
+            PackageTarget::Ios,
+            PackageTarget::IosSimulator,
+            PackageTarget::Android,
+            PackageTarget::Tui,
+        ] {
+            let err = package(PackageOptions {
+                entry: Path::new("App.tsx"),
+                target,
+                out: Path::new(".nsh/out"),
+                config: AppConfig::default(),
+                id: None,
+                sign: None,
+                profiles: &[],
+                installer_sign: None,
+                keystore: None,
+                abis: &[],
+                format: crate::android::Format::Apk,
+                arch: None,
+                run: false,
+                device: None,
+                asset_url: None,
+                shared_runtime: false,
+                precompress: Some(crate::web::Precompress::Gzip),
+                development: false,
+            })
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "--precompress only applies to --target web",
                 "{target:?}"
             );
         }

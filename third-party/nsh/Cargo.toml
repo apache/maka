@@ -655,6 +655,18 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 
+[profile.dev]
+# Keep file and line backtraces for workspace crates without bloating dependency objects.
+debug = "line-tables-only"
+
+# Strip debug info from external dependencies and build scripts alike so Cargo
+# shares their artifacts across dev builds and tests while keeping target/ lean.
+[profile.dev.package."*"]
+debug = 0
+
+[profile.dev.build-override]
+debug = 0
+
 # Keep the interpreter and layout fast even in debug builds; they dominate runtime cost.
 [profile.dev.package.quickjs-jit-sys]
 opt-level = 3

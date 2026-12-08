@@ -817,8 +817,8 @@ struct PackageArgs {
     #[arg(long)]
     shared_runtime: bool,
     /// Web only: which precompressed sidecars to write (`all`, `gzip`, or `none`).
-    #[arg(long, value_enum, default_value_t)]
-    precompress: web::Precompress,
+    #[arg(long, value_enum)]
+    precompress: Option<web::Precompress>,
 }
 
 /// `nsh component`'s actions.
@@ -1942,12 +1942,12 @@ mod command_tests {
     }
 
     #[test]
-    fn package_precompress_flag_defaults_to_all_and_accepts_gzip_and_none() {
+    fn package_precompress_flag_defaults_to_none_and_accepts_all_gzip_and_none() {
         use crate::web::Precompress;
         let default = Cli::try_parse_from(["nsh", "package", "--target", "web"]).unwrap();
         assert!(matches!(
             default.command,
-            Command::Package(ref args) if args.precompress == Precompress::All
+            Command::Package(ref args) if args.precompress.is_none()
         ));
         for (flag, expected) in [
             ("all", Precompress::All),
@@ -1959,7 +1959,7 @@ mod command_tests {
                     .unwrap();
             assert!(matches!(
                 parsed.command,
-                Command::Package(ref args) if args.precompress == expected
+                Command::Package(ref args) if args.precompress == Some(expected)
             ));
         }
     }
