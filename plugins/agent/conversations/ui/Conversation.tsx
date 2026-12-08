@@ -579,7 +579,8 @@ export function Conversation(props: ConversationProps) {
   const confirmingContinuation = () => continuing() || props.continuationPending();
   const executionRevision = signal(0);
   const stoppingRun = signal<RunId | null>(null);
-  let pendingStop: Promise<void> | null = null;
+  let stopSequence = 0;
+  let pendingStop: Promise<boolean> | null = null;
   const stopping = () => runId() !== null && stoppingRun() === runId();
   const sessionRevision = signal(0);
   const workspace = signal('');
@@ -3998,10 +3999,6 @@ export function Conversation(props: ConversationProps) {
   const confirmFrozen = async (id: string, frozen: FrozenSend) => {
     activeSends.set(new Map(activeSends()).set(id, frozen));
     try {
-      if (pendingStop) {
-        await pendingStop;
-        if (!alive) return;
-      }
       let sent;
       if (frozen.selection.backend?.kind === 'model') {
         const result = await confirmAfterProjectMcp(
@@ -4108,10 +4105,30 @@ export function Conversation(props: ConversationProps) {
     }
     try {
       const capturedQuotes = quotes();
+      const capturedAttachments = attachments.ids();
+      if (pendingStop) {
+        const stopped = await pendingStop;
+        if (!alive || !stopped) return;
+        if (sendBlock()) {
+          notice.set(
+            uiMessage(
+              'This message was not sent. Your draft is kept; check the status below before trying again.',
+            ),
+          );
+          return;
+        }
+        if (
+          !first &&
+          (draft() !== text ||
+            !attachments.same(capturedAttachments) ||
+            !sameValue(quotes(), capturedQuotes))
+        ) {
+          throw new UiError('The draft changed before confirmation. Send again to confirm it.');
+        }
+      }
       let targetBackend = expectedBackend;
       if (modelLoading(delivery)) {
         const capturedBackend = expectedBackend ?? backend() ?? undefined;
-        const capturedAttachments = attachments.ids();
         checkingModel.set(true);
         try {
           await refreshModel();
@@ -4227,6 +4244,10 @@ export function Conversation(props: ConversationProps) {
     )
       return;
     try {
+      if (pendingStop) {
+        const stopped = await pendingStop;
+        if (!alive || !stopped) return;
+      }
       const snapshot = original.correlation;
       const baseSelected = sendSelection(snapshot.selection.delivery);
       const prevStageContext = (snapshot.selection as { stageContext?: unknown }).stageContext;
@@ -4552,17 +4573,20 @@ export function Conversation(props: ConversationProps) {
   const stop = (targetRunId: RunId | null) => {
     if (!alive || !targetRunId || runId() !== targetRunId || stopping()) return;
     stoppingRun.set(targetRunId);
+    const token = ++stopSequence;
     const request = (async () => {
       try {
         const result = await props.control('stop', { sessionId, runId: targetRunId });
-        if (!alive) return;
+        if (!alive) return false;
         if (!result.requested) await observe();
         // Stop is a durable admission fence, not proof that in-flight work ended.
+        return true;
       } catch (reason) {
         if (alive && stoppingRun() === targetRunId) stoppingRun.set(null);
         report(reason, 'Could not stop the response.');
+        return false;
       } finally {
-        if (pendingStop === request) pendingStop = null;
+        if (stopSequence === token) pendingStop = null;
       }
     })();
     pendingStop = request;
@@ -4630,7 +4654,8 @@ export function Conversation(props: ConversationProps) {
     const externalQuotes = (typeof input === 'string' ? [] : (input.quotes ?? [])).filter((q) =>
       q.text.trim(),
     );
-    if (!alive || (!text.trim() && externalQuotes.length === 0)) return false;
+    if (!alive || pendingStop !== null || (!text.trim() && externalQuotes.length === 0))
+      return false;
     if (externalQuotes.length > 16) {
       notice.set(tr('Too many quotes'));
       return false;

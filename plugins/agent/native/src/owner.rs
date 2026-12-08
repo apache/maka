@@ -189,6 +189,7 @@ struct Runs {
     closing: bool,
     controls: BTreeMap<String, Control>,
     preparing: BTreeMap<String, PreparingRun>,
+    finishing: BTreeMap<String, maka_agent_facts::durable::RunId>,
     /// A failed probe only becomes runnable again after its Run gains evidence.
     failed_frontiers: BTreeMap<String, (maka_agent_facts::durable::RunId, u64)>,
     /// Original execution custody retained after its worker has ended.
@@ -198,6 +199,7 @@ impl Runs {
     fn busy(&self, session: &str) -> bool {
         self.controls.contains_key(session)
             || self.preparing.contains_key(session)
+            || self.finishing.contains_key(session)
             || self.retained_cleanup.contains_key(session)
     }
 }
