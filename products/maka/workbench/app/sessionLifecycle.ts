@@ -28,6 +28,7 @@ export type SessionActionTarget = Pick<
   'id' | 'revision' | 'title' | 'labels' | 'archived' | 'pinned'
 > & {
   workspace: Pick<AgentSession['workspace'], 'path'>;
+  groupId?: AgentSession['groupId'];
   appliedRole?: AgentSession['appliedRole'];
   backend?: AgentSession['backend'];
   hasSystemPrompt?: boolean;
@@ -38,7 +39,13 @@ export function sessionActionTarget(
     Partial<
       Pick<
         AgentSession,
-        'revision' | 'labels' | 'archived' | 'appliedRole' | 'backend' | 'hasSystemPrompt'
+        | 'revision'
+        | 'labels'
+        | 'archived'
+        | 'groupId'
+        | 'appliedRole'
+        | 'backend'
+        | 'hasSystemPrompt'
       >
     >,
 ): SessionActionTarget {
@@ -49,6 +56,7 @@ export function sessionActionTarget(
     labels: [...(session.labels ?? [])],
     archived: Boolean(session.archived),
     pinned: session.pinned,
+    groupId: session.groupId ?? null,
     workspace: { path: session.workspace.path },
     appliedRole: session.appliedRole ?? null,
     backend: session.backend ?? null,

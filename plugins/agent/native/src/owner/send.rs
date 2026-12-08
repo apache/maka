@@ -659,22 +659,10 @@ impl Owner {
                 skills: None,
             }));
         }
-        let mut latest_stopped = latest.as_ref().is_some_and(|view| view.stopped);
         let mut active = if handoff.is_some() {
             latest
-        } else if latest_stopped {
-            if admission
-                .as_ref()
-                .expect("admission")
-                .state()
-                .await
-                .busy(&id)
-            {
-                return Err("agent_admission_failed".into());
-            }
-            None
         } else {
-            latest.filter(|view| view.terminal.is_none())
+            latest.filter(|view| !view.stopped && view.terminal.is_none())
         };
         let mut active_delivery = match (&active, delivery, &handoff) {
             (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
@@ -841,28 +829,29 @@ impl Owner {
                     skills: None,
                 }));
             }
-            latest_stopped = latest.as_ref().is_some_and(|view| view.stopped);
             active = if handoff.is_some() {
                 latest
-            } else if latest_stopped {
-                None
             } else {
-                latest.filter(|view| view.terminal.is_none())
+                latest.filter(|view| !view.stopped && view.terminal.is_none())
             };
             active_delivery = match (&active, delivery, &handoff) {
                 (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
                 _ => ActiveDelivery::Queue,
             };
+            let demoted_interrupt = active.as_ref().is_some_and(|view| {
+                (handoff.is_some() || matches!(active_delivery, ActiveDelivery::InterruptResume))
+                    && matches!(&view.spec.backend, BackendSpec::Executor { .. })
+                    && initial_interrupt_target != Some(view.run)
+            });
+            if demoted_interrupt && active.as_ref().is_some_and(|view| view.stopped) {
+                active = None;
+            }
             followup = match active.as_ref() {
                 Some(view)
-                    if handoff.is_some()
-                        || matches!(active_delivery, ActiveDelivery::InterruptResume) =>
+                    if !demoted_interrupt
+                        && (handoff.is_some()
+                            || matches!(active_delivery, ActiveDelivery::InterruptResume)) =>
                 {
-                    if matches!(&view.spec.backend, BackendSpec::Executor { .. })
-                        && initial_interrupt_target != Some(view.run)
-                    {
-                        return Err("agent_admission_failed".into());
-                    }
                     if let Some(handoff) = handoff {
                         Some(Followup::Resume(handoff))
                     } else {
@@ -875,25 +864,6 @@ impl Owner {
                 Some(view) => Some(Followup::Queued(view.run)),
                 None => None,
             };
-        }
-        let mut after_stop = None;
-        if handoff.is_none() && latest_stopped {
-            if admission
-                .as_ref()
-                .expect("admission")
-                .state()
-                .await
-                .busy(&id)
-            {
-                return Err("agent_admission_failed".into());
-            }
-            after_stop = Some(
-                self.store
-                    .try_session_work_fence(&id)
-                    .await
-                    .map_err(|_| "agent_admission_failed")?
-                    .ok_or("agent_admission_failed")?,
-            );
         }
         if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
             basis.memory_admission = queued_eligibility;
@@ -987,7 +957,6 @@ impl Owner {
                 command,
                 contents,
                 followup,
-                work_fence: after_stop.map(Arc::new),
             },
             completion: completion_statement,
             order,

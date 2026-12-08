@@ -122,6 +122,16 @@ impl Target {
         }
     }
 
+    /// Optional bundle members introduced after older macOS packages shipped.
+    pub fn optional_desktop_members(self) -> &'static [&'static str] {
+        match self {
+            Self::DarwinArm64 | Self::DarwinX64 => {
+                &["bin/Maka.app/Contents/Helpers/Maka Host.app/Contents/Resources/Maka.icns"]
+            }
+            _ => &[],
+        }
+    }
+
     pub fn python_worker(self) -> &'static str {
         if self == Self::Win32X64 {
             "bin/maka-python-worker.exe"

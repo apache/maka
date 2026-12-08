@@ -256,9 +256,13 @@ test('CLI builds use the requested target and artifact path', async (t) => {
       assert.equal(await readFile(join(host, 'MacOS/maka-host-shell'), 'utf8'), 'host shell bytes');
       if (process.platform !== 'win32')
         assert.equal((await lstat(join(host, 'MacOS/maka-host-shell'))).mode & 0o777, 0o755);
+      const hostIcon = await readFile(join(host, 'Resources/Maka.icns'));
+      assert.deepEqual(hostIcon, icon);
+      assert.deepEqual(await readdir(join(host, 'Resources')), ['Maka.icns']);
       const hostPlist = await readFile(join(host, 'Info.plist'), 'utf8');
       for (const [key, value] of [
         ['CFBundleExecutable', 'maka-host-shell'],
+        ['CFBundleIconFile', 'Maka'],
         ['CFBundleIdentifier', 'org.apache.maka.host'],
         ['CFBundleName', 'Maka Host'],
       ])

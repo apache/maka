@@ -44,7 +44,7 @@ Native npm packages include the root legal documents and the reviewed Rust, embe
 OpenCode V2 at [`55276f2108c8853f94cf16dc530e7754a6ce8318`](https://github.com/anomalyco/opencode/tree/55276f2108c8853f94cf16dc530e7754a6ce8318), MIT, Copyright (c) 2025 opencode:
 
 - `plugins/agent/model/src/adapters/error/overflow.rs` adapts the context-overflow patterns, exclusions and nested provider-code extraction from `packages/ai/src/provider-error.ts` and `packages/ai/src/utils/provider-codes.ts`.
-- `plugins/agent/engine/src/auto_context.rs` follows measured usage plus estimated unmeasured input and the separate background-preparation/adoption thresholds from `packages/core/src/session/compaction.ts` and `packages/core/src/session/runner/llm.ts`. Maka calibrates against its recorded request estimate because its normalized input/output already include cache/reasoning tokens.
+- `plugins/agent/engine/src/preparation.rs` and `plugins/agent/engine/src/driver/compaction.rs` follow measured usage plus estimated unmeasured input and the separate background-preparation/adoption thresholds from `packages/core/src/session/compaction.ts` and `packages/core/src/session/runner/llm.ts`. Maka calibrates against its recorded request estimate because its normalized input/output already include cache/reasoning tokens.
 
 The upstream MIT license is preserved in the root `LICENSE`. No upstream tests are distributed.
 
@@ -59,8 +59,6 @@ Apache-2.0 (`codex-rs/core/src/session/turn.rs` and
 and original-request ownership model; no upstream implementation or tests are copied.
 
 ### Source archive non-text inventory
-
-- `third-party/deno-tls/testdata/*.der`: Unmodified self-signed TLS certificates and keys used by the vendored crate’s tests. Their hashes and MIT license are recorded alongside the crate.
 
 - `assets/logo.png`: Product artwork reproduced by `scripts/generate-logo.py` from its vector geometry; Apache-2.0.
 - `products/maka/desktop-shell/maka.ico`: Windows multi-resolution icon derived from `assets/logo.png` in [#6446](https://github.com/apache/maka/pull/6446); seven PNG images at 16–256 pixels, embedded by `windows.rc`; Apache-2.0.

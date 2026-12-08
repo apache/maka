@@ -174,6 +174,7 @@ enum Materialization {
 }
 pub(super) struct MediaView {
     works: Vec<Work>,
+    has_transforms: bool,
     base: Arc<dyn MessageSource>,
     identity: String,
     arena: crate::history::capture_arena::CaptureArena,
@@ -186,6 +187,9 @@ pub(super) struct MediaView {
 impl MediaView {
     pub(super) fn peak_bytes(&self) -> usize {
         self.peak
+    }
+    pub(super) fn has_transforms(&self) -> bool {
+        self.has_transforms
     }
     fn smaller(&self) -> Result<Option<Arc<Self>>, RunError> {
         let mut works = Vec::with_capacity(self.works.len());
@@ -259,6 +263,7 @@ impl MediaView {
         ))?;
         Ok(Some(Arc::new(Self {
             works,
+            has_transforms: true,
             base: self.base.clone(),
             identity,
             arena: self.arena.clone(),
@@ -667,8 +672,10 @@ pub(super) async fn prepare(
         return Ok(());
     }
     let identity = crate::digest(&(prompt.body.identity(), &provider.image_input, 2000u32))?;
+    let has_transforms = works.iter().any(|work| work.codec.is_some());
     let view = Arc::new(MediaView {
         works,
+        has_transforms,
         base: base.clone(),
         identity: identity.clone(),
         arena: prompt

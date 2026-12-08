@@ -196,6 +196,8 @@ fn main() -> ExitCode {
         }
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            #[cfg(windows)]
+            nsh_platform_windows::debug_output(&format!("maka-desktop-shell: {error}"));
             eprintln!("maka-desktop-shell: {error}");
             ExitCode::FAILURE
         }
@@ -204,7 +206,8 @@ fn main() -> ExitCode {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn run() -> Result<(), String> {
-    wait_for_restarting_pid();
+    #[cfg(windows)]
+    wait_for_restarting_pid()?;
     #[cfg(windows)]
     if let Some(distro) = std::env::var_os("MAKA_DESKTOP_WSL_DISTRO") {
         return wsl_stdio::Target::from_env(distro)?.run();
@@ -229,34 +232,126 @@ fn run() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn wait_for_restarting_pid() {
-    use std::ffi::c_void;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const WAIT_MS: u32 = 15_000;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
+fn wait_for_restarting_pid() -> Result<(), String> {
     let Some(raw) = std::env::var_os(maka_updater::RESTART_WAIT_PID_ENV) else {
-        return;
+        return Ok(());
     };
-    if let Ok(pid) = raw.to_string_lossy().trim().parse::<u32>() {
-        // SAFETY: OpenProcess/WaitForSingleObject/CloseHandle operate on an OS
-        // handle checked for null before waiting and closed immediately after.
-        unsafe {
-            let handle = OpenProcess(SYNCHRONIZE, 0, pid);
-            if !handle.is_null() {
-                WaitForSingleObject(handle, WAIT_MS);
-                CloseHandle(handle);
-            }
+    // SAFETY: startup consumes the handoff before starting the runtime or UI.
+    unsafe { std::env::remove_var(maka_updater::RESTART_WAIT_PID_ENV) };
+    let pid = raw
+        .to_str()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+        .ok_or_else(|| format!("invalid restart PID {raw:?}"))?;
+    wait_for_process(pid)
+}
+
+#[cfg(windows)]
+fn wait_for_process(pid: u32) -> Result<(), String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
+        },
+        System::Threading::{
+            GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        },
+    };
+
+    fn created(process: HANDLE) -> std::io::Result<u64> {
+        let [mut creation, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: process has query access and all four FILETIME outputs are writable.
+        if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error());
         }
+        Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    }
+
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error().map(|n| n as u32) {
+            Some(ERROR_INVALID_PARAMETER | ERROR_ACCESS_DENIED) => {
+                nsh_platform_windows::debug_output(&format!(
+                    "skipping exited or inaccessible restart PID {pid}: {error}"
+                ));
+                Ok(())
+            }
+            _ => Err(format!("cannot open restart PID {pid}: {error}")),
+        };
+    }
+    // SAFETY: OpenProcess returned a new, non-null handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let creation_time = |process| {
+        created(process)
+            .map_err(|error| format!("checking restart PID {pid} creation time: {error}"))
+    };
+    // SAFETY: the current process pseudo-handle has query access and is never closed.
+    if creation_time(handle.as_raw_handle())? > creation_time(unsafe { GetCurrentProcess() })? {
+        nsh_platform_windows::debug_output(&format!("skipping reused restart PID {pid}"));
+        return Ok(());
+    }
+    let timeout = (maka_updater::WAIT_LIMIT_SECS * 1000) as u32;
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), timeout) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => {
+            nsh_platform_windows::debug_output(&format!(
+                "restart PID {pid} still running after {timeout} ms; continuing to single-instance check"
+            ));
+            Ok(())
+        }
+        _ => Err(format!(
+            "waiting for restart PID {pid}: {}",
+            std::io::Error::last_os_error()
+        )),
     }
 }
 
-#[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
-fn wait_for_restarting_pid() {}
+#[cfg(all(test, windows))]
+#[test]
+fn restart_wait_skips_younger_process_and_consumes_pid() {
+    const PROBE: &str = "MAKA_TEST_RESTART_WAIT";
+    if std::env::var_os(PROBE).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "restart_wait_skips_younger_process_and_consumes_pid",
+            ])
+            .env(PROBE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut child = std::process::Command::new("cmd.exe")
+        .args(["/d", "/q"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // SAFETY: Windows environment mutation is thread-safe; this probe runs in its own process.
+    unsafe { std::env::set_var(maka_updater::RESTART_WAIT_PID_ENV, child.id().to_string()) };
+    let start = std::time::Instant::now();
+    let result = wait_for_restarting_pid();
+    let elapsed = start.elapsed();
+    let live = child.try_wait();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    result.unwrap();
+    assert!(live.unwrap().is_none());
+    assert!(elapsed < std::time::Duration::from_secs(maka_updater::WAIT_LIMIT_SECS));
+    assert!(std::env::var_os(maka_updater::RESTART_WAIT_PID_ENV).is_none());
+}
 
 /// Resolves `maka` beside `shell`.
 /// On macOS, a self-contained `Maka.app` places `maka` right beside
@@ -393,6 +488,7 @@ fn run_direct(explicit_root: Option<PathBuf>) -> Result<(), String> {
     // login_path::resolve runs synchronously without spawning threads.
     unsafe {
         std::env::remove_var(maka_updater::RESTART_ROOT_ENV);
+        #[cfg(not(windows))]
         std::env::remove_var(maka_updater::RESTART_WAIT_PID_ENV);
         #[cfg(unix)]
         if let Some(path) = login_path {

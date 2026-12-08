@@ -27,10 +27,12 @@ type Groupable = {
   id: string;
   parentSessionId: string | null;
   pinned: boolean;
+  groupId?: string | null;
   updatedAt?: number;
   workspace: { projectId?: string | null; path: string };
 };
 type Listable = { reference: { id: string }; archived: boolean };
+export type CustomGroupItem = { id: string; name: string };
 
 /** A child conversation eligible to bubble temporarily under its visible parent row. */
 export type BubbledChild = {
@@ -46,6 +48,7 @@ export type ConversationGroup<Project> = {
   key: string;
   pinned: boolean;
   project: Project | null;
+  customGroup: CustomGroupItem | null;
   /** The workspace of a group outside any project. */
   path: string | null;
   sessions: string[];
@@ -68,6 +71,7 @@ export function groupConversations<Project extends Listable>(
       key,
       pinned,
       project,
+      customGroup: null,
       path,
       sessions: [],
       nested: new Set<string>(),
@@ -192,16 +196,32 @@ export function desktopSidebarGroups<Project extends Listable>(
   visible: readonly Groupable[],
   projects: readonly Project[],
   bubbles: readonly BubbledChild[],
-  options: { byTime: boolean; withEmpty: boolean; attachBubbles: boolean },
+  options: {
+    mode: 'project' | 'group' | 'time';
+    withEmpty: boolean;
+    attachBubbles: boolean;
+    customGroups?: readonly CustomGroupItem[];
+    showEmptyUngrouped?: boolean;
+  },
 ): ConversationGroup<Project>[] {
-  const base = options.byTime
-    ? groupConversationsByTime<Project>(visible)
-    : groupConversations(visible, projects, options.withEmpty);
+  const base =
+    options.mode === 'time'
+      ? groupConversationsByTime<Project>(visible)
+      : options.mode === 'group'
+        ? groupConversationsByCustomGroup<Project>(
+            visible,
+            options.customGroups ?? [],
+            options.withEmpty,
+            options.showEmptyUngrouped,
+          )
+        : groupConversations(visible, projects, options.withEmpty);
   return options.attachBubbles ? attachBubbledChildren(base, bubbles) : base;
 }
 
 export function projectSessionLimit(group: ConversationGroup<unknown>): number {
-  return group.key.startsWith('project:') ? PROJECT_SESSION_LIMIT : group.sessions.length;
+  return group.key.startsWith('project:') || group.key.startsWith('custom:')
+    ? PROJECT_SESSION_LIMIT
+    : group.sessions.length;
 }
 
 /** Top-level conversations in `group`; the limit counts only these. */
@@ -221,6 +241,34 @@ export function mergeUnreadSessions<T extends { id: string }>(
   const seen = new Set(loaded.map((session) => session.id));
   const missing = unread.filter((session) => !seen.has(session.id));
   return missing.length ? [...loaded, ...missing] : loaded;
+}
+
+export function mergeGroupedSessions<T extends { id: string; pinned: boolean; updatedAt?: number }>(
+  loaded: readonly T[],
+  grouped: readonly T[],
+): readonly T[] {
+  if (!grouped.length) return loaded;
+  const seen = new Set(loaded.map((session) => session.id));
+  const missing = grouped.filter((session) => !seen.has(session.id));
+  if (!missing.length) return loaded;
+  const merged: T[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < loaded.length && j < missing.length) {
+    const a = loaded[i];
+    const b = missing[j];
+    const takeLoaded = a.pinned !== b.pinned ? a.pinned : (a.updatedAt ?? 0) >= (b.updatedAt ?? 0);
+    if (takeLoaded) {
+      merged.push(a);
+      i += 1;
+    } else {
+      merged.push(b);
+      j += 1;
+    }
+  }
+  while (i < loaded.length) merged.push(loaded[i++]);
+  while (j < missing.length) merged.push(missing[j++]);
+  return merged;
 }
 
 /**
@@ -265,13 +313,15 @@ export function projectUnreadSessions<
     id: string;
     archived: boolean;
     hasUnread: boolean;
+    groupId?: string | null;
     tailMessageId?: string | null;
     workspace: { projectId?: string | null; path: string };
   },
 >(group: ConversationGroup<{ reference: { id: string } }>, candidates: readonly T[]): T[] {
+  const customGroupId = group.customGroup?.id ?? null;
   const projectId = group.project?.reference.id ?? null;
   const path = group.key.startsWith('path:') ? group.path : null;
-  if (projectId === null && path === null) return [];
+  if (customGroupId === null && projectId === null && path === null) return [];
   const seen = new Set<string>();
   const matched: T[] = [];
   for (const session of candidates) {
@@ -279,6 +329,7 @@ export function projectUnreadSessions<
       continue;
     }
     const belongs =
+      (customGroupId !== null && session.groupId === customGroupId) ||
       (projectId !== null && session.workspace.projectId === projectId) ||
       (path !== null && !session.workspace.projectId && session.workspace.path === path);
     if (belongs) {
@@ -329,6 +380,7 @@ export function groupConversationsByTime<Project>(
       key: 'pinned',
       pinned: true,
       project: null,
+      customGroup: null,
       path: null,
       sessions: pinned,
       nested: empty,
@@ -338,11 +390,78 @@ export function groupConversationsByTime<Project>(
       key: 'time:recent',
       pinned: false,
       project: null,
+      customGroup: null,
       path: null,
       sessions: recent,
       nested: empty,
     });
   return groups;
+}
+
+/** Pinned conversations, user-defined groups in order, then ungrouped conversations. */
+export function groupConversationsByCustomGroup<Project>(
+  sessions: readonly Groupable[],
+  customGroups: readonly CustomGroupItem[],
+  withEmpty: boolean,
+  showEmptyUngrouped = false,
+): ConversationGroup<Project>[] {
+  const byId = new Map(customGroups.map((group) => [group.id, group]));
+  const pinned: string[] = [];
+  const buckets = new Map<string, string[]>();
+  const ungrouped: string[] = [];
+  for (const session of sessions) {
+    if (session.pinned) {
+      pinned.push(session.id);
+      continue;
+    }
+    const gid = session.groupId;
+    if (gid && byId.has(gid)) {
+      const list = buckets.get(gid);
+      if (list) list.push(session.id);
+      else buckets.set(gid, [session.id]);
+    } else {
+      ungrouped.push(session.id);
+    }
+  }
+
+  const ordered: ConversationGroup<Project>[] = [];
+  if (pinned.length) {
+    ordered.push({
+      key: 'pinned',
+      pinned: true,
+      project: null,
+      customGroup: null,
+      path: null,
+      sessions: pinned,
+      nested: new Set<string>(),
+    });
+  }
+  for (const group of customGroups) {
+    const members = buckets.get(group.id) ?? [];
+    if (withEmpty || members.length > 0) {
+      ordered.push({
+        key: `custom:${group.id}`,
+        pinned: false,
+        project: null,
+        customGroup: group,
+        path: null,
+        sessions: members,
+        nested: new Set<string>(),
+      });
+    }
+  }
+  if (ungrouped.length > 0 || showEmptyUngrouped) {
+    ordered.push({
+      key: 'ungrouped',
+      pinned: false,
+      project: null,
+      customGroup: null,
+      path: null,
+      sessions: ungrouped,
+      nested: new Set<string>(),
+    });
+  }
+  return ordered;
 }
 
 /** Resolve creation through an owned workspace, never a display path. */

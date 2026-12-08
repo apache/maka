@@ -100,7 +100,19 @@ pub(crate) struct Session {
     pub(crate) root: String,
 }
 
+struct Bootstrap {
+    bridge: Bridge,
+    opener: maka_wsl_bridge::Opener,
+    stream: maka_wsl_bridge::Stream,
+    ready: Ready,
+    deadline: Instant,
+}
+
 impl Target {
+    pub(crate) fn instance_namespace(&self) -> String {
+        format!("wsl:{}", self.distro.to_string_lossy().to_lowercase())
+    }
+
     pub(crate) fn from_env(distro: OsString) -> Result<Self, String> {
         let get = |key: &str| {
             std::env::var_os(key)
@@ -121,11 +133,25 @@ impl Target {
 
     pub(crate) fn run(self) -> Result<(), String> {
         let runtime = Runtime::new().map_err(|error| error.to_string())?;
-        let first = runtime.block_on(self.connect(None))?;
-        direct2d::run_wsl(first, self, runtime)
+        let bootstrap = runtime.block_on(self.bootstrap(None))?;
+        let guard =
+            match direct2d::claim(&self.instance_namespace(), bootstrap.ready.root.as_bytes()) {
+                Ok(Some(guard)) => guard,
+                result => {
+                    drop(bootstrap.stream);
+                    runtime.block_on(bootstrap.bridge.close());
+                    return result.map(|_| ());
+                }
+            };
+        let first = runtime.block_on(self.admit(bootstrap))?;
+        direct2d::run_wsl(first, self, runtime, guard.property())
     }
 
-    pub(crate) async fn connect(&self, expected: Option<&str>) -> Result<Session, String> {
+    pub(crate) async fn connect(&self, expected: &str) -> Result<Session, String> {
+        self.admit(self.bootstrap(Some(expected)).await?).await
+    }
+
+    async fn bootstrap(&self, expected: Option<&str>) -> Result<Bootstrap, String> {
         let mut child = Command::new("wsl.exe")
             .arg("--distribution")
             .arg(&self.distro)
@@ -150,7 +176,7 @@ impl Target {
                 eprintln!("WSL stdio bridge: {error}");
             }
         });
-        let mut bridge = Bridge {
+        let bridge = Bridge {
             stderr: Some(tokio::spawn(stderr_tail(
                 child.stderr.take().expect("piped WSL stderr"),
             ))),
@@ -159,8 +185,8 @@ impl Target {
             monitor: None,
         };
         let deadline = Instant::now() + Duration::from_secs(120);
-        let admit = async {
-            let (mut bootstrap, ready) = ConnectPhase::Bootstrap
+        let result = async {
+            let (bootstrap, ready) = ConnectPhase::Bootstrap
                 .before(deadline, async {
                     let mut bootstrap = opener.open().await?;
                     let ready = Ready::receive(&mut bootstrap).await?;
@@ -174,6 +200,30 @@ impl Target {
             {
                 return Err(ConnectPhase::RootIdentity.failure("changed or invalid"));
             }
+            Ok((bootstrap, ready))
+        }
+        .await;
+        match result {
+            Ok((stream, ready)) => Ok(Bootstrap {
+                bridge,
+                opener,
+                stream,
+                ready,
+                deadline,
+            }),
+            Err(error) => Err(bridge.failure(error).await),
+        }
+    }
+
+    async fn admit(&self, bootstrap: Bootstrap) -> Result<Session, String> {
+        let Bootstrap {
+            mut bridge,
+            opener,
+            stream: mut bootstrap,
+            ready,
+            deadline,
+        } = bootstrap;
+        let admit = async {
             let open: OpenChannel = Arc::new(move || {
                 let opener = opener.clone();
                 Box::pin(async move {
@@ -227,13 +277,7 @@ impl Target {
                     root,
                 })
             }
-            Err(mut error) => {
-                if let Some(stderr) = bridge.finish().await {
-                    error.push_str("\nWSL helper stderr:\n");
-                    error.push_str(&stderr);
-                }
-                Err(error)
-            }
+            Err(error) => Err(bridge.failure(error).await),
         }
     }
 }
@@ -264,6 +308,14 @@ impl Bridge {
         if let Some(stderr) = self.finish().await {
             eprintln!("{stderr}");
         }
+    }
+
+    async fn failure(self, mut error: String) -> String {
+        if let Some(stderr) = self.finish().await {
+            error.push_str("\nWSL helper stderr:\n");
+            error.push_str(&stderr);
+        }
+        error
     }
 
     async fn finish(mut self) -> Option<String> {

@@ -46,6 +46,7 @@ impl DriverModel {
         fact: &RecordedFact,
         call: &ModelToolCall,
         vision: bool,
+        preloaded: Option<&PreloadedContents>,
     ) -> Result<ToolOutput, RunError> {
         let Fact::ToolResultAccepted { result, .. } = &fact.fact else {
             return Err(RunError::InvalidInput(
@@ -63,8 +64,11 @@ impl DriverModel {
         };
         // Legacy Operation evidence can embed a large receipt alongside the
         // original return ref. Classify it before any typed decode.
-        let (original, selected) = reader
-            .tool_result_reader(view.run, &self.cancellation)
+        let mut tool_reader = reader.tool_result_reader(view.run, &self.cancellation);
+        if let Some(preloaded) = preloaded {
+            tool_reader = tool_reader.with_preloaded(preloaded.clone());
+        }
+        let (original, selected) = tool_reader
             .result_for_replay(&fact.fact, result, MAX_INLINE_REPLAY_BYTES, budget.clone())
             .await
             .map_err(failed)?;

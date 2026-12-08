@@ -36,6 +36,7 @@ pub mod queue;
 pub mod recall;
 pub mod room;
 pub mod session_catalog;
+pub mod session_groups;
 pub mod session_history;
 mod sql;
 pub mod storage;
@@ -538,6 +539,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         sql: include_str!("../migrations/0080_automation_script_codemode.sql"),
         configure: None,
         data: Some(migrate_legacy_script_automations),
+    },
+    maka_event_log::migration::Migration {
+        version: 83,
+        description: "user-defined conversation groups and 1-to-1 session memberships",
+        sql: include_str!("../migrations/0083_session_groups.sql"),
+        configure: None,
+        data: None,
     },
 ];
 

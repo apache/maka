@@ -236,14 +236,18 @@ termina = { path = "third-party/termina" }
 uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
 
 [profile.dev]
-# Keep useful backtraces without embedding hundreds of MiB of dependency types.
+# Keep file and line backtraces for workspace crates without bloating dependency objects.
 debug = "line-tables-only"
 # Keep application code quick to rebuild and straightforward to debug.
 opt-level = 0
 
-# Share dependencies between the UI compiler, build scripts and development binaries.
+# Strip debug info from external dependencies and build scripts alike so Cargo
+# still shares their artifacts while cutting dev target disk footprint and link time.
+[profile.dev.package."*"]
+debug = 0
+
 [profile.dev.build-override]
-debug = "line-tables-only"
+debug = 0
 
 # Dependency workspaces' profiles are ignored here. Keep the VM and layout
 # engines optimized, as NSH does in its own development builds.

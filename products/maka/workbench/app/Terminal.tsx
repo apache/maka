@@ -49,6 +49,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { TerminalModel } from './terminalState';
 import { terminalStatus } from './terminalState';
+import { createTerminalFollow } from './terminalFollow';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import {
@@ -141,7 +142,6 @@ export function Terminal(props: { model: TerminalModel }) {
   const model = props.model;
   const dimensions = signal({ width: 0, height: LINE * 24 });
   const cellWidth = signal(8);
-  const offset = signal(0);
   const inputValue = signal('');
   const confirmation = signal(false);
   const copied = signal(false);
@@ -153,15 +153,56 @@ export function Terminal(props: { model: TerminalModel }) {
   let reset: ReturnType<typeof setTimeout> | null = null;
   let copyReset: ReturnType<typeof setTimeout> | null = null;
   const inputFocused = signal(false);
+  const follow = createTerminalFollow(LINE);
+  const syncFollow = () => {
+    model.atBottom = follow.state.atBottom;
+  };
+  // Restore before the eager `frame` memo runs its initial capture on remount.
+  follow.restore(model.atBottom, model.position.y);
+  syncFollow();
+  const frameTick = signal(0);
+  const repaint = () => frameTick.set(frameTick() + 1);
+  let scrollHold: ReturnType<typeof setTimeout> | null = null;
+  // Last row count committed to the Scroll's content view; the live grid can
+  // run a batch ahead while output streams.
+  let renderedTotal = 0;
+  const totalRows = () => model.grid.totalRows();
+  const pin = () => {
+    model.position.y = follow.physicalY(renderedTotal, rows());
+    scroll?.scrollToEnd({ animated: false });
+  };
+  // NSH emits onScrollIntent without Scroll/ScrollEnd for a wheel at an edge,
+  // while a wheel notch glides for 150 ms; close a quiet pending window after 300 ms.
+  const holdScroll = () => {
+    if (scrollHold) clearTimeout(scrollHold);
+    scrollHold = setTimeout(() => {
+      scrollHold = null;
+      follow.abandon(model.position.y, renderedTotal, rows());
+      syncFollow();
+      if (model.atBottom) pin();
+      repaint();
+    }, 300);
+  };
+  const releaseScroll = () => {
+    if (scrollHold) clearTimeout(scrollHold);
+    scrollHold = null;
+  };
   const rows = () => Math.max(1, Math.min(1024, Math.floor(dimensions().height / LINE)));
   const frame = computed(() => {
     model.version();
-    return model.grid.display(offset(), rows()) as unknown as Frame;
+    frameTick();
+    return model.grid.display(
+      follow.displayOffset(totalRows(), rows()),
+      rows(),
+    ) as unknown as Frame;
+  });
+  effect(() => {
+    renderedTotal = Math.max(rows(), frame().totalRows);
   });
   const pointerInput = () =>
     model.controllable() &&
     model.control() === 'held' &&
-    offset() === 0 &&
+    follow.state.atBottom &&
     frame().metadata.input.mouseTrackingMode !== 'none';
   const key = (name: string, modifiers: TerminalModifiers = []) =>
     model.input([{ type: 'key', key: name, modifiers }]);
@@ -277,10 +318,23 @@ export function Terminal(props: { model: TerminalModel }) {
       fallback?.focus();
     };
     bindings['shift+pageup'] = () => {
-      model.atBottom = false;
-      scroll?.scrollTo({ y: Math.max(0, model.position.y - rows() * LINE) });
+      releaseScroll();
+      const extent = totalRows();
+      follow.pageUp(extent, rows());
+      syncFollow();
+      model.position.y = follow.physicalY(extent, rows());
+      scroll?.scrollTo({ y: model.position.y, animated: false });
+      repaint();
     };
-    bindings['shift+pagedown'] = () => scroll?.scrollTo({ y: model.position.y + rows() * LINE });
+    bindings['shift+pagedown'] = () => {
+      releaseScroll();
+      const extent = totalRows();
+      follow.pageDown(extent, rows());
+      syncFollow();
+      model.position.y = follow.physicalY(extent, rows());
+      scroll?.scrollTo({ y: model.position.y, animated: false });
+      repaint();
+    };
     return bindings;
   };
   effect(() => {
@@ -353,13 +407,24 @@ export function Terminal(props: { model: TerminalModel }) {
   effect(() => {
     model.version();
     dimensions();
-    if (model.atBottom) {
-      offset.set(0);
+    // A user gesture owns the viewport until it ends.
+    if (follow.active()) return;
+    if (follow.state.atBottom) {
       scroll?.scrollToEnd({ animated: false });
+    } else {
+      // Content growing downward does not move a top-anchored viewport, and
+      // snapping a fractional offset would jump the text. Only a shrink can
+      // put the viewport past the end.
+      const y = follow.clampViewport(model.position.y, totalRows(), rows());
+      if (y !== null) {
+        model.position.y = y;
+        scroll?.scrollTo({ y, animated: false });
+      }
     }
   });
   cleanup(() => {
     mounted = false;
+    releaseScroll();
     model.release();
     if (reset) clearTimeout(reset);
     if (copyReset) clearTimeout(copyReset);
@@ -381,6 +446,13 @@ export function Terminal(props: { model: TerminalModel }) {
       : needsRetry()
         ? tr('Terminal observation interrupted.')
         : '');
+  const retry = () => {
+    releaseScroll();
+    follow.reset();
+    syncFollow();
+    repaint();
+    model.retry();
+  };
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
@@ -514,15 +586,31 @@ export function Terminal(props: { model: TerminalModel }) {
                   scroll = node;
                 }}
                 contentOffset={model.position}
+                onScrollIntent={() => {
+                  follow.intent(renderedTotal, rows());
+                  holdScroll();
+                }}
+                onScrollDragStart={() => {
+                  releaseScroll();
+                  follow.dragStart();
+                }}
+                onScrollEnd={({ offset }) => {
+                  if (!follow.active()) return;
+                  follow.scrollEnd(offset.y, renderedTotal, rows());
+                  syncFollow();
+                  releaseScroll();
+                  if (model.atBottom) pin();
+                  repaint();
+                }}
                 onScroll={(event) => {
                   model.position.y = event.offset.y;
-                  const current = frame();
-                  const distance = Math.max(
-                    0,
-                    current.totalRows - rows() - Math.floor(event.offset.y / LINE),
-                  );
-                  model.atBottom = distance <= 1;
-                  offset.set(model.atBottom ? 0 : distance);
+                  // NSH coalesces scroll reports per frame without snapshotting contentSize;
+                  // ignore reports outside an active user gesture.
+                  if (!follow.active()) return;
+                  follow.scrolled(event.offset.y, renderedTotal, rows());
+                  syncFollow();
+                  if (follow.pending()) holdScroll();
+                  repaint();
                 }}
                 style={{
                   width: Math.max(dimensions().width, frame().metadata.size.cols * cellWidth()),
@@ -673,7 +761,7 @@ export function Terminal(props: { model: TerminalModel }) {
               tone="danger"
               icon="terminal"
               title={model.error() || tr('Could not open terminal.')}
-              retry={needsRetry() ? inputAction(model.retry, null) : undefined}
+              retry={needsRetry() ? inputAction(retry, null) : undefined}
               retryLabel={tr('Retry terminal observation')}
             />
           </View>
@@ -699,7 +787,7 @@ export function Terminal(props: { model: TerminalModel }) {
                   ? {
                       label: tr('Retry'),
                       primary: true,
-                      onPress: inputAction(model.retry, null),
+                      onPress: inputAction(retry, null),
                     }
                   : undefined
               }

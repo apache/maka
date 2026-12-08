@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::replay_cache::ReplayedTool;
+use super::replay_cache::{ReplayStep, ReplayedTool};
 use super::{
     DriverModel, FrozenCellKnowledge, HistorySource, ReplayedTail, extend_observation,
     flush_assistant, merge_skill, recovered::RecordedInputs,
@@ -26,7 +26,7 @@ use futures_util::future::BoxFuture;
 use maka_agent_engine::{RunError, preparation};
 use maka_agent_facts::{
     context::{CodexRequestProvenance, ModelPurpose},
-    durable::{AcceptedResult, Fact, ModelAttemptId, RecordedFact, ToolDecision, ToolKey},
+    durable::{AcceptedResult, Fact, ModelAttemptId, RecordedFact, StepId, ToolDecision, ToolKey},
     execution::SystemPrompt,
     model::{ModelPart, ModelToolCall, prompt::Message, prompt_source::source::ReplayOrigin},
     operation::RecordedOperationReply,
@@ -37,7 +37,7 @@ use maka_agent_state::fold::RunView;
 use maka_model::prompt::{AssistantPart, ToolOutput};
 use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, Receipt};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 struct AssistantBatch {
@@ -143,6 +143,9 @@ pub(super) struct TailReplay<'a, 'source> {
     system: &'a mut Option<SystemPrompt>,
     messages: &'a mut preparation::PromptBuilder,
     recorded: RecordedInputs,
+    step_cache: &'a mut BTreeMap<StepId, ReplayStep>,
+    tool_calls: &'a mut BTreeMap<ToolKey, ModelToolCall>,
+    preloaded: Option<&'a super::PreloadedContents>,
     assistant: AssistantBatch,
     allowed_attempts: BTreeSet<ModelAttemptId>,
     compaction_request: Option<ToolKey>,
@@ -151,7 +154,7 @@ pub(super) struct TailReplay<'a, 'source> {
 impl<'a, 'source> TailReplay<'a, 'source> {
     #[expect(
         clippy::too_many_arguments,
-        reason = "Replay borrows the exact source frontier, target, system prompt and message builder for one invocation"
+        reason = "Replay borrows the exact source frontier, target, system prompt, message builder, and step/tool caches for one invocation"
     )]
     pub(super) fn new(
         driver: &'a DriverModel,
@@ -163,6 +166,9 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
         recorded: RecordedInputs,
+        step_cache: &'a mut BTreeMap<StepId, ReplayStep>,
+        tool_calls: &'a mut BTreeMap<ToolKey, ModelToolCall>,
+        preloaded: Option<&'a super::PreloadedContents>,
         failure_note: FailureNote,
     ) -> Self {
         Self {
@@ -176,6 +182,9 @@ impl<'a, 'source> TailReplay<'a, 'source> {
             system,
             messages,
             recorded,
+            step_cache,
+            tool_calls,
+            preloaded,
             assistant: AssistantBatch::default(),
             allowed_attempts: BTreeSet::new(),
             compaction_request: None,
@@ -210,11 +219,16 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                 RecordedInputs {
                     unfinished_provider_calls,
                     cells: original_cells,
+                    active_cells: _,
                     steering: steering_messages,
                     notifications: notification_facts,
                     step_purposes,
                     attempt_steps,
+                    seen_tool_calls: _,
                 },
+            step_cache,
+            tool_calls,
+            preloaded,
             assistant,
             allowed_attempts,
             compaction_request,
@@ -227,10 +241,17 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         let vision = *vision;
         let after = fact.revision;
         let sealed = view.terminal.is_some();
+        let preloaded = *preloaded;
         let work: BoxFuture<'b, Result<(), RunError>> = match &fact.fact {
             Fact::StepPrepared { step, .. } => Box::pin(async move {
                 assistant.flush(view, prefix_attempt, messages).await?;
-                let replay = driver.replay_step(reader, view.run, *step).await?;
+                let replay = if let Some(cached) = step_cache.get(step) {
+                    cached.clone()
+                } else {
+                    let loaded = driver.replay_step(reader, view.run, *step).await?;
+                    step_cache.insert(*step, loaded.clone());
+                    loaded
+                };
                 step_purposes.insert(*step, replay.purpose);
                 if replay.purpose == ModelPurpose::Summary {
                     return Ok(());
@@ -376,13 +397,26 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                     "reasoning lost its producing step".into(),
                                 )
                             })?;
-                            let request = reader.request(view.run, *step).await?;
-                            let evidence: maka_agent_facts::context::RequestContextEvidence =
-                                reader.decode(view.run, &request.provenance).await?;
-                            assistant.producer = Some(Producer {
-                                model_id: request.accounting.model_id,
-                                codex: evidence.model_context.and_then(|context| context.codex),
-                            });
+                            if let Some((model_id, codex)) = step_cache
+                                .get(step)
+                                .and_then(|cached| cached.producer.clone())
+                            {
+                                assistant.producer = Some(Producer { model_id, codex });
+                            } else {
+                                let request = reader.request(view.run, *step).await?;
+                                let evidence: maka_agent_facts::context::RequestContextEvidence =
+                                    reader.decode(view.run, &request.provenance).await?;
+                                let codex =
+                                    evidence.model_context.and_then(|context| context.codex);
+                                if let Some(cached) = step_cache.get_mut(step) {
+                                    cached.producer =
+                                        Some((request.accounting.model_id.clone(), codex.clone()));
+                                }
+                                assistant.producer = Some(Producer {
+                                    model_id: request.accounting.model_id,
+                                    codex,
+                                });
+                            }
                         }
                         let producer = assistant.producer.as_ref().expect("loaded batch producer");
                         if let Some(part) =
@@ -400,10 +434,14 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                 let key = (driver.live_replay(reader, view.run)
                     && matches!(outcome, AcceptedResult::Succeeded | AcceptedResult::Failed))
                 .then_some((fact.id, vision));
+                let cached_call = tool_calls.get(tool).cloned();
                 let projected = driver
                     .replay_cache
                     .tool_result(&driver.resources, key, async {
-                        let call = reader.tool_call(view.run, tool).await?;
+                        let call = match cached_call {
+                            Some(call) => call,
+                            None => reader.tool_call(view.run, tool).await?,
+                        };
                         if call.provider_executed {
                             return Ok(None);
                         }
@@ -416,6 +454,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                 fact,
                                 &call,
                                 vision,
+                                preloaded,
                             )
                             .await?;
                         Ok(Some(ReplayedTool {

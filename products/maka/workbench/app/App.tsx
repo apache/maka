@@ -67,6 +67,7 @@ import { QuickLauncher } from './QuickLauncher';
 import { appIcons } from './appIcons';
 import { appUpdater } from './appUpdater';
 import {
+  createHostQuickToolsDeployment,
   createQuickTools,
   quickSettingsItems,
   QuickToolsSettings,
@@ -1981,7 +1982,10 @@ function WorkspaceSurface(props: { visible(): boolean; children: JSX.Element }) 
 export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   let prepare: () => Promise<unknown> = async () => context.restored;
   // The launcher and Settings › Quick tools show the same tools, commands and pages.
-  const quick = createQuickTools(context.runtime);
+  const quick = createQuickTools(
+    context.runtime,
+    createHostQuickToolsDeployment(createHost(uiHost)),
+  );
   return {
     exports: {
       quickTools: {
@@ -2007,6 +2011,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         ),
       },
     },
-    prepareReload: () => prepare(),
+    prepareReload: async () => {
+      await quick.whenIdle();
+      return prepare();
+    },
   };
 };

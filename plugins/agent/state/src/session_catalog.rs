@@ -60,6 +60,7 @@ pub struct Filter {
     pub room: Option<bool>,
     pub side: SideQuestions,
     pub exclude_incognito: bool,
+    pub grouped_only: bool,
 }
 /// Which sessions a read keeps with respect to side questions.
 #[derive(Clone, Debug, Serialize)]
@@ -122,6 +123,7 @@ pub struct Record {
     pub has_active_children: bool,
     pub ancestor_ids: Vec<String>,
     pub parent_title: Option<String>,
+    pub group_id: Option<String>,
     pub control_revision: u64,
     pub status: Status,
     pub read_state: ReadState,
@@ -248,6 +250,7 @@ impl SessionCatalog {
                     room: None,
                     side: SideQuestions::Any,
                     exclude_incognito: false,
+                    grouped_only: false,
                 },
                 1,
             )

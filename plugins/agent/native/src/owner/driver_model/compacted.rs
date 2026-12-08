@@ -449,10 +449,15 @@ impl DriverModel {
                     && no_compaction_request
                     && view.replans.is_empty()
                 {
-                    snapshot
+                    if let Some(wire) = snapshot
                         .prepare_chat_wire(&mut prompt, &settings, &definitions, None, &self.cancellation)
                         .await?
-                        .map(|wire| (wire, snapshot.layout().clone()))
+                        && let Some(logical_root) = snapshot.prefix_identity(wire.messages()).await?
+                    {
+                        Some((wire, logical_root))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -492,7 +497,7 @@ impl DriverModel {
                 let surface_blob = ContentBlob::json(&surface)?;
                 request.adjudications.clear();request.request=body.reference().clone();request.request_contents=frozen.content_refs();request.recovery_contract=recovery.reference().clone();request.provenance=provenance.reference().clone();request.tool_contracts=tool_contracts_blob.as_ref().map(|blob|blob.reference().clone());request.projection=Some(projection.reference().clone());request.effective_source_digest=projection.reference().digest.clone();request.composition.surface=surface_blob.reference().clone();request.composition.max_output_tokens=prepared.request.max_output_tokens;
                 let next_wire = reusable_wire
-                    .map(|(wire, wire_layout)| {
+                    .map(|(wire, logical_root)| {
                         let scope = wire_prefix::Scope::new(
                             view,
                             &capture,
@@ -507,7 +512,7 @@ impl DriverModel {
                             wire,
                             capture.clone(),
                             &request,
-                            &wire_layout,
+                            logical_root,
                         )
                     })
                     .transpose()?;
@@ -554,7 +559,6 @@ impl DriverModel {
             && producer == view.run
             && view.run == self.execution.run_id
             && view.terminal.is_none()
-            && view.cells.is_empty()
             && view.external.is_none()
             && view.replans.is_empty()
             && no_observed_on_current
@@ -787,9 +791,7 @@ impl DriverModel {
                     None,
                 )
                 .await?;
-            if !replayed_tail.cells.is_empty()
-                || replayed_tail.compaction_request.is_some()
-                || !recorded.cells.is_empty()
+            if replayed_tail.compaction_request.is_some()
                 || !recorded.unfinished_provider_calls.is_empty()
                 || capture_view.attempts.iter().any(|(id, a)| {
                     allowed_attempts.contains(id)
@@ -803,7 +805,6 @@ impl DriverModel {
                         || t.prohibited_before_host.is_some()
                         || matches!(t.decision, Some(ToolDecision::Rejected { .. }))
                 })
-                || seed_builder.has_media()
             {
                 return Ok(None);
             }
@@ -817,6 +818,15 @@ impl DriverModel {
                 operation,
                 false,
             ))?;
+            let pinned = self.pinned_digest()?;
+            let stable_when_sealed = capture_view
+                .tools
+                .values()
+                .all(|tool| tool.accepted.is_some())
+                && capture_view
+                    .attempts
+                    .values()
+                    .all(|attempt| attempt.closed.is_some());
             let estimated_bytes = replay_cache::StepPromptPrefix::estimated_heap_bytes(
                 prompt_bytes,
                 capture,
@@ -828,7 +838,7 @@ impl DriverModel {
                 &recorded,
                 &allowed_attempts,
                 &None,
-                None,
+                pinned.as_deref(),
             );
             let Some(reservation) = self
                 .resources
@@ -854,10 +864,9 @@ impl DriverModel {
                 recorded,
                 allowed_attempts,
                 last_emitted_attempt: replayed_tail.last_emitted_attempt,
-                // A prefix with a baseline is never handed to the next Run.
                 last_mcp_tools: None,
-                pinned: None,
-                stable_when_sealed: false,
+                pinned,
+                stable_when_sealed,
                 prompt: prompt_state,
             };
             Ok(reservation.commit(next_prefix))

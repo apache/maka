@@ -99,6 +99,7 @@ import {
   type QuickTools,
 } from './QuickTools';
 import {
+  createFrontmostTracker,
   hasLegacyLibraryItemUsage,
   homeRecommendations,
   LEGACY_LIBRARY_ITEMS_KEY,
@@ -112,6 +113,7 @@ import {
   recommended,
   recordUse,
   type Usage,
+  type UsageContext,
 } from './quick-results';
 import { errorText, renderText } from './text';
 import {
@@ -170,7 +172,7 @@ const frameStyle = () =>
 type UsageStore = {
   current(): Usage;
   loaded(): boolean;
-  record(key: string): void;
+  record(key: string, context?: UsageContext): void;
   failure(): ReturnType<typeof errorText> | null;
 };
 
@@ -210,9 +212,9 @@ function createUsageStore(): UsageStore {
     current: usage,
     loaded,
     failure,
-    record(key) {
+    record(key, context) {
       recorded = true;
-      const next = recordUse(usage(), key, Date.now());
+      const next = recordUse(usage(), key, Date.now(), context);
       usage.set(next);
       const value = JSON.stringify(next);
       saving = saving
@@ -496,6 +498,7 @@ export function Launcher(props: {
   selection: Signal<RowSelection>;
   enter(item: ToolEntry, text: string): void;
   leave(): void;
+  context?: (() => UsageContext) | undefined;
 }) {
   const popup = desktopAvailable ? currentWindow() : null;
   const shortcut = (index: number) =>
@@ -530,7 +533,7 @@ export function Launcher(props: {
             unread: item.recommendedAt !== undefined,
             remembered: item.remembered === true,
             run() {
-              if (item.remembered) props.usage.record(key);
+              if (item.remembered) props.usage.record(key, props.context?.());
               item.run();
             },
           };
@@ -569,7 +572,11 @@ export function Launcher(props: {
           : (entry.trailing ?? tr('Command')),
         action: tr('Open'),
         tool,
-        run: entry.run ?? (() => props.enter(item, '')),
+        run() {
+          props.usage.record(key, props.context?.());
+          if (entry.run) entry.run();
+          else props.enter(item, '');
+        },
       };
     }),
   );
@@ -602,19 +609,35 @@ export function Launcher(props: {
       return match === null ? [] : [{ ...row, match }];
     });
     const matches = [...candidates(), ...found];
-    return ranked(matches, props.usage.current(), scopeLimit(props.scope(), matches.length));
+    return ranked(
+      matches,
+      props.usage.current(),
+      scopeLimit(props.scope(), matches.length),
+      props.context?.(),
+    );
   };
   const recommendations = (): Row[] => {
     const usage = props.usage.current();
-    return recommended(candidates(), usage).map((row) => ({
-      ...row,
-      detail:
-        row.recommendedAt !== undefined
-          ? row.detail
-          : isFrequent(usage[row.key]!)
-            ? tr('Frequently used')
-            : undefined,
-    }));
+    const pool = [
+      ...candidates(),
+      ...entries().map((row) => ({
+        ...row,
+        remembered: true,
+        recommendedAt: undefined as number | undefined,
+      })),
+    ];
+    return recommended(pool, usage, props.context?.()).map((row) => {
+      const used = Object.hasOwn(usage, row.key) ? usage[row.key] : undefined;
+      return {
+        ...row,
+        detail:
+          row.recommendedAt !== undefined || row.unread
+            ? row.detail
+            : used !== undefined && isFrequent(used)
+              ? tr('Frequently used')
+              : undefined,
+      };
+    });
   };
   const sections = computed(() => {
     const groups: {
@@ -1137,6 +1160,7 @@ export function Launcher(props: {
                       syncedValue.set(value);
                       syncedValue.set(null);
                     }
+                    props.usage.record(row.key, props.context?.());
                     props.enter(row.item, rest);
                     return;
                   }
@@ -1627,6 +1651,8 @@ export function QuickLauncher(
   const failure = signal<ReturnType<typeof errorText> | null>(null);
   const usage = createUsageStore();
   const launcherOverlay = signal(false);
+  const frontmostApp = signal<string | null>(null);
+  const openAt = signal(Date.now());
   let creating = false;
   const inputs = signal<string[]>([]);
   const historyKey = 'maka.quick-launcher.search-history';
@@ -1653,6 +1679,13 @@ export function QuickLauncher(
   const page = signal<UiContributionRef | null>(null);
   const query = signal('');
   const panelBlurred = signal(false);
+  const frontmost = createFrontmostTracker({
+    host,
+    setApp: (app) => frontmostApp.set(app),
+    setOpenAt: (at) => openAt.set(at),
+    isActive: () => untracked(props.opened) && untracked(quick.enabled) && !untracked(panelBlurred),
+  });
+  cleanup(frontmost.clear);
   const listenOnOpen = signal<VoiceRequest>(null);
   const selection = signal<RowSelection>(null);
 
@@ -1923,7 +1956,8 @@ export function QuickLauncher(
       attach: (handle) => handles.set(new Map(handles()).set(tool.key, handle)),
     });
   };
-  const show = (entered: ToolEntry | null, listen: VoiceRequest = null) =>
+  const show = (entered: ToolEntry | null, listen: VoiceRequest = null) => {
+    if (!untracked(props.opened)) void frontmost.refresh();
     batch(() => {
       panelBlurred.set(false);
       listenOnOpen.set(listen);
@@ -1936,16 +1970,26 @@ export function QuickLauncher(
       if (entered !== null) enter(entered, '');
       props.opened.set(true);
     });
+  };
   const toggle = () => {
     if (props.opened()) void props.close();
     else show(null, 'automatic');
   };
+  effect(() => {
+    frontmost.sync(props.opened(), quick.enabled());
+  });
   /** A command's shortcut: runs it, or opens the launcher inside its tool. */
   const launch = (key: string) => {
     const found = untracked(quick.entries).find((item) => item.key === key);
     if (!found) return;
-    if (found.entry.run) found.entry.run();
-    else show(found);
+    if (found.entry.run) {
+      const capture = untracked(props.opened) ? frontmost.currentOrCapture() : frontmost.capture();
+      found.entry.run();
+      void capture.then((app) => usage.record(key, { app }));
+      return;
+    }
+    show(found);
+    void frontmost.currentOrCapture().then((app) => usage.record(key, { app }));
   };
   const register = (shortcut: string, onPress: () => void) => {
     let active = true;
@@ -1987,6 +2031,9 @@ export function QuickLauncher(
     }
     register(commands.launcher(), toggle);
   });
+  effect(() => {
+    if (props.opened() && quick.enabled()) void quick.ensureStarted();
+  });
   return (
     <>
       <Each of={quick.enabled() ? tools() : []} key={(tool: UiContributionRef) => tool.key}>
@@ -2015,6 +2062,7 @@ export function QuickLauncher(
         closeOnBlur={!props.conversing() && page() === null}
         onFocusChange={({ focused }) => {
           panelBlurred.set(!focused);
+          if (!focused) frontmost.clear();
           // Keep the conversation mounted until its pending draft has been saved.
           if (!focused && props.opened() && props.conversing()) void props.close();
         }}
@@ -2023,6 +2071,7 @@ export function QuickLauncher(
         open={props.opened() && quick.enabled()}
         onOpenChange={({ open }) => {
           if (open) return;
+          frontmost.clear();
           listenOnOpen.set(null);
           panelBlurred.set(true);
           back();
@@ -2054,6 +2103,7 @@ export function QuickLauncher(
                     selection={selection}
                     enter={enter}
                     leave={leave}
+                    context={() => ({ app: frontmostApp(), now: openAt() })}
                   />
                 }
               >

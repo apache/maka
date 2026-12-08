@@ -992,6 +992,24 @@ impl Compiler {
             ..Self::new(options, language)
         }
     }
+    pub(super) fn has_deferred_media(&self) -> bool {
+        !self.media.is_empty()
+    }
+    pub(super) async fn flush_deferred(
+        &mut self,
+        budget: Arc<dyn SourceBudget>,
+    ) -> Result<Vec<SourceItem>, ModelError> {
+        let before = self.owned_bytes;
+        let mut items = Vec::new();
+        self.flush(budget, &mut items).await?;
+        if let Some(item) = items.first_mut() {
+            item.owned_bytes = item
+                .owned_bytes
+                .checked_add(self.owned_bytes - before)
+                .ok_or_else(|| ModelError::Adapter("wire owned metadata size overflow".into()))?;
+        }
+        Ok(items)
+    }
     async fn flush(
         &mut self,
         budget: Arc<dyn SourceBudget>,

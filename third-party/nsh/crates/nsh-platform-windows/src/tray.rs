@@ -103,8 +103,10 @@ impl Icon {
 
 impl Drop for Item {
     fn drop(&mut self) {
-        if self.added.get() {
-            notify(NIM_DELETE, &self.data());
+        if self.added.get() && !notify(NIM_DELETE, &self.data()) {
+            let message = format!("tray: NIM_DELETE failed for hwnd {:?}", self.hwnd);
+            log::warn!("{message}");
+            crate::app::debug_output(&message);
         }
         self.icon.release();
     }
@@ -114,10 +116,16 @@ thread_local! {
     static ITEM: RefCell<Option<Item>> = const { RefCell::new(None) };
 }
 
+/// Removes the icon synchronously on the owning UI thread. This is required
+/// before the shell's `std::process::exit` path, which bypasses `Drop`.
+pub(crate) fn remove() {
+    drop(ITEM.with(|slot| slot.borrow_mut().take()));
+}
+
 /// Shows, changes or removes (`None`) the app's icon.
 pub(crate) fn set(surface: &Rc<Surface>, tray: Option<&Tray>) {
     let Some(tray) = tray else {
-        ITEM.with(|item| item.borrow_mut().take());
+        remove();
         return;
     };
     // SAFETY: a plain call; a destroyed window gives a null one.
@@ -128,7 +136,7 @@ pub(crate) fn set(surface: &Rc<Surface>, tray: Option<&Tray>) {
     // One icon per app: the last window's wins.
     let moved = ITEM.with(|item| item.borrow().as_ref().is_some_and(|i| i.hwnd != hwnd));
     if moved {
-        ITEM.with(|item| item.borrow_mut().take());
+        remove();
     }
     let new_source = Some(tray.icon.clone());
     let icon_changed = ITEM.with(|item| {
@@ -352,7 +360,7 @@ pub(crate) fn refresh(hwnd: HWND) {
 pub(crate) fn destroyed(hwnd: HWND) {
     let mine = ITEM.with(|item| item.borrow().as_ref().is_some_and(|i| i.hwnd == hwnd));
     if mine {
-        ITEM.with(|item| item.borrow_mut().take());
+        remove();
     }
 }
 
@@ -466,6 +474,17 @@ fn unpremultiply(pixels: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shutdown_removes_the_ui_threads_item_before_window_destruction() {
+        let view = crate::AppView::new(None, Default::default()).unwrap();
+        super::set(view.surface(), Some(&nsh_core::desktop::Tray::default()));
+        assert!(super::ITEM.with(|item| item.borrow().is_some()));
+        super::remove();
+        assert!(super::ITEM.with(|item| item.borrow().is_none()));
+        super::remove();
+        unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(view.hwnd()).unwrap() };
+    }
+
     use super::*;
 
     #[test]

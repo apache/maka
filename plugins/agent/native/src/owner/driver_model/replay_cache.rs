@@ -97,6 +97,12 @@ impl StepPromptPrefix {
                 recorded.attempt_steps.len()
                     * tree_entry_bytes::<maka_agent_facts::durable::ModelAttemptId, StepId>(),
             )
+            .saturating_add(recorded.seen_tool_calls.iter().fold(0usize, |acc, key| {
+                acc.saturating_add(
+                    tree_entry_bytes::<maka_agent_facts::durable::ToolKey, ()>()
+                        + key.call.capacity(),
+                )
+            }))
             .saturating_add(
                 allowed_attempts.len()
                     * tree_entry_bytes::<maka_agent_facts::durable::ModelAttemptId, ()>(),
@@ -107,6 +113,31 @@ impl StepPromptPrefix {
             .saturating_add(
                 recorded.notifications.len() * tree_entry_bytes::<(RunId, FactId), ()>(),
             )
+            .saturating_add(recorded.cells.values().fold(0usize, |acc, cell| {
+                acc.saturating_add(
+                    tree_entry_bytes::<maka_agent_facts::cells::CellId, FrozenCellKnowledge>()
+                        .saturating_add(
+                            cell.children.len()
+                                * (tree_entry_bytes::<
+                                    uuid::Uuid,
+                                    maka_agent_facts::cells::CellChild,
+                                >() + 128),
+                        ),
+                )
+            }))
+            .saturating_add(recorded.active_cells.values().fold(0usize, |acc, cell| {
+                acc.saturating_add(
+                    tree_entry_bytes::<
+                        maka_agent_facts::cells::CellId,
+                        maka_agent_facts::cells::CellView,
+                    >()
+                    .saturating_add(
+                        cell.children.len()
+                            * (tree_entry_bytes::<uuid::Uuid, maka_agent_facts::cells::CellChild>(
+                            ) + 128),
+                    ),
+                )
+            }))
             .saturating_add(last_mcp_tools.as_ref().map_or(0, |tools| {
                 tools
                     .iter()
@@ -222,6 +253,38 @@ pub(in crate::owner) struct PrefixReuseStats {
     pub last_prompt_covered_through: Option<u64>,
     pub fast_launch_hits: usize,
     pub inherited_hits: usize,
+}
+
+#[cfg(test)]
+fn session_prefix_stats_store() -> &'static Mutex<BTreeMap<String, PrefixReuseStats>> {
+    static STORE: std::sync::OnceLock<Mutex<BTreeMap<String, PrefixReuseStats>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(test)]
+pub(super) fn record_session_prefix_stat(session_id: &str, f: impl FnOnce(&mut PrefixReuseStats)) {
+    let mut store = session_prefix_stats_store().lock().unwrap();
+    f(store.entry(session_id.to_owned()).or_default());
+}
+
+#[cfg(test)]
+pub(super) fn peek_session_prefix_stats(session_id: &str) -> PrefixReuseStats {
+    session_prefix_stats_store()
+        .lock()
+        .unwrap()
+        .get(session_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(super) fn take_session_prefix_stats(session_id: &str) -> PrefixReuseStats {
+    session_prefix_stats_store()
+        .lock()
+        .unwrap()
+        .remove(session_id)
+        .unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -428,11 +491,16 @@ struct ToolOutputs {
     entries_bytes: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct ReplayStep {
     pub purpose: ModelPurpose,
     pub steering: Vec<ContentRef>,
     pub notifications: Vec<FrozenNotification>,
     pub recovered_cells: Vec<FrozenCellKnowledge>,
+    pub producer: Option<(
+        String,
+        Option<maka_agent_facts::context::CodexRequestProvenance>,
+    )>,
 }
 
 pub(super) struct ReplayedTool {
@@ -563,6 +631,15 @@ fn operation_reply_bytes(
 }
 
 impl ReplayCache {
+    pub(super) fn has_history(&self) -> bool {
+        self.history
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|cache| cache.read(|prefix| !prefix.facts.is_empty()))
+            .unwrap_or(false)
+    }
+
     fn extend_history(
         &self,
         resources: &maka_model::ModelPreparationResources,
@@ -734,23 +811,32 @@ impl DriverModel {
         prefetched: Option<(u64, &[Arc<RecordedFact>])>,
     ) -> Result<Vec<Arc<RecordedFact>>, RunError> {
         if let Some((p_after, p_facts)) = prefetched
-            && after == p_after
+            && after >= p_after
         {
-            if self.live_replay(reader, view.run) && !p_facts.is_empty() {
-                let can_extend = self
-                    .replay_cache
-                    .history
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .and_then(|cache| cache.read(|prefix| prefix.can_extend(after)))
-                    .unwrap_or(after == 0);
-                if can_extend {
-                    self.replay_cache
-                        .extend_history(&self.resources, after, p_facts);
+            if after == p_after {
+                if self.live_replay(reader, view.run) && !p_facts.is_empty() {
+                    let can_extend = self
+                        .replay_cache
+                        .history
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|cache| cache.read(|prefix| prefix.can_extend(after)))
+                        .unwrap_or(after == 0);
+                    if can_extend {
+                        self.replay_cache
+                            .extend_history(&self.resources, after, p_facts);
+                    }
                 }
+                return Ok(p_facts.to_vec());
             }
-            return Ok(p_facts.to_vec());
+            let start = p_facts.partition_point(|fact| fact.revision <= after);
+            if start < p_facts.len() {
+                return Ok(p_facts[start..].to_vec());
+            }
+            if after >= view.revision {
+                return Ok(Vec::new());
+            }
         }
         self.replay_history(reader, view, after).await
     }
@@ -913,12 +999,12 @@ impl DriverModel {
                 steering: Vec::new(),
                 notifications: Vec::new(),
                 recovered_cells: Vec::new(),
+                producer: None,
             });
         }
         let request = reader.request(run, step).await?;
         let (notifications, recovered_cells) = if request.accounting.purpose == ModelPurpose::Main {
-            let frozen = self.frozen_input(reader, run, &request).await?;
-            (frozen.notifications, frozen.recovered_cells)
+            self.replay_frozen_fields(reader, run, &request).await?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -927,6 +1013,7 @@ impl DriverModel {
             steering: request.steering,
             notifications,
             recovered_cells,
+            producer: None,
         };
         if live
             && replay.steering.is_empty()
@@ -937,5 +1024,49 @@ impl DriverModel {
                 .cache_step_purpose(&self.resources, step, replay.purpose);
         }
         Ok(replay)
+    }
+
+    pub(super) async fn decode_batched_steps(
+        steps: BTreeMap<StepId, maka_agent_state::session_history::RunReplayStep>,
+    ) -> Result<BTreeMap<StepId, ReplayStep>, RunError> {
+        if steps.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        tokio::task::spawn_blocking(move || {
+            let mut decoded = BTreeMap::new();
+            for (step_id, step_data) in steps {
+                decoded.insert(step_id, Self::decode_batched_step(&step_data)?);
+            }
+            Ok(decoded)
+        })
+        .await
+        .map_err(|error| RunError::Internal(format!("replay step decode task failed: {error}")))?
+    }
+
+    pub(super) fn decode_batched_step(
+        step: &maka_agent_state::session_history::RunReplayStep,
+    ) -> Result<ReplayStep, RunError> {
+        let (notifications, recovered_cells) = if let Some(bytes) = &step.frozen_bytes {
+            Self::decode_replay_frozen_bytes(&step.protocol, step.protocol_version, bytes)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let producer = if let Some(bytes) = &step.provenance_bytes {
+            let evidence: maka_agent_facts::context::RequestContextEvidence =
+                serde_json::from_slice(bytes).map_err(RunError::Json)?;
+            Some((
+                step.model_id.clone(),
+                evidence.model_context.and_then(|context| context.codex),
+            ))
+        } else {
+            None
+        };
+        Ok(ReplayStep {
+            purpose: step.purpose,
+            steering: step.steering.clone(),
+            notifications,
+            recovered_cells,
+            producer,
+        })
     }
 }

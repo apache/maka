@@ -24,15 +24,24 @@ import {
   batch,
   cleanup,
   computed,
+  effect,
   keymap,
   platform,
   signal,
   Storage,
   Scroll,
+  untracked,
   View,
   type JSX,
   type Signal,
 } from 'nsh';
+import type {
+  ManagedInstance,
+  ManagementResultForDeploymentRef,
+} from '../../../../packages/plugin-sdk/src/index.js';
+import { sameValue } from '../../../../plugins/shared/value';
+import type { Host } from './host';
+import { createSettingsOperations, readManagedInstances } from './settingsOperations';
 import type {
   UiContributionRef,
   UiRuntime,
@@ -49,6 +58,7 @@ import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/wor
 import { createSettingsList } from './settingsList';
 import { stateLayer } from './ui';
 import { PluginIcon } from './PluginIcon';
+import type { PluginEntryGroup } from './pluginGrouping';
 import { localizedPresentation, searchLabels, tr } from './locale';
 import { contributionTitle } from './plugins/context';
 import {
@@ -56,15 +66,21 @@ import {
   createCommands,
   entryKey,
   LauncherShortcutRow,
-  toolStoragePath,
   type Commands,
   type ToolEntry,
 } from './QuickCommands';
 import {
+  disabledQuickToolPrefixes,
   groupQuickTools,
-  migrateDisabledPlugins,
+  isQuickToolInstance,
+  migrateLegacyDisabledPlugins,
+  quickToolGroupEnabled,
+  quickToolGroups,
+  quickToolToggleTargets,
   resolveQuickToolPage,
-  type QuickToolGroup,
+  sameStringArray,
+  type QuickToolsDeployment,
+  type QuickToolsInventory,
 } from './quick-tools-state';
 import {
   RowLine,
@@ -77,28 +93,107 @@ import {
   settingsColumnStyle,
   settingsInset,
 } from './SettingsPage';
-import { errorText, renderText } from './text';
+import { ActionPending, errorText, renderText, UiError } from './text';
 
+export type { QuickToolsDeployment, QuickToolsInventory };
+
+export function createHostQuickToolsDeployment(host: Host): QuickToolsDeployment | undefined {
+  if (!host.hasService('management')) return undefined;
+  const operations = createSettingsOperations(host);
+  const recoveredListeners = new Set<() => void>();
+  const recoveryErrorListeners = new Set<(reason: unknown) => void>();
+  operations.onRecovered((original) => {
+    if (original.endpoint !== 'management') return;
+    for (const listener of [...recoveredListeners]) listener();
+  });
+  operations.onRecoveryError((reason, original) => {
+    if (original && original.endpoint !== 'management') return;
+    for (const listener of [...recoveryErrorListeners]) listener(reason);
+  });
+  operations.startPendingRecovery();
+  return {
+    instances: () => readManagedInstances(host),
+    async setEnabled(input) {
+      await operations.ready();
+      if (!operations.pendingKnown() || operations.pending().length > 0 || operations.busy()) {
+        throw new ActionPending();
+      }
+      let outcome: ManagementResultForDeploymentRef | undefined;
+      let mutationError: unknown = null;
+      let ran = false;
+      await operations.run(async () => {
+        ran = true;
+        try {
+          outcome = (await operations.mutate(
+            'management',
+            'setEnabled',
+            input,
+          )) as ManagementResultForDeploymentRef;
+        } catch (reason) {
+          mutationError = reason;
+          throw reason;
+        }
+      });
+      if (mutationError !== null) throw mutationError;
+      if (!ran || outcome === undefined) throw new ActionPending();
+      return outcome;
+    },
+    watch: (source) => host.subscribe('management', 'watch', { source }),
+    busy: () => operations.busy() || !operations.pendingKnown() || operations.pending().length > 0,
+    whenIdle: () => operations.whenIdle(),
+    onRecovered(listener) {
+      recoveredListeners.add(listener);
+      return () => recoveredListeners.delete(listener);
+    },
+    onRecoveryError(listener) {
+      recoveryErrorListeners.add(listener);
+      return () => recoveryErrorListeners.delete(listener);
+    },
+  };
+}
 export type Attached = { tool: UiContributionRef; handle: QuickToolHandle };
 
 const ENABLED_KEY = 'maka.quick-launcher.tools-enabled';
-const DISABLED_KEY = 'maka.quick-launcher.disabled-plugins';
+const MAX_TOGGLE_ATTEMPTS = 2;
+const WATCH_RETRY_DELAYS_MS = [500, 1500, 5000] as const;
 
 export function quickPluginName(tool: UiContributionRef): string {
   const { presentation, package: owner } = tool.instance;
   return (presentation && localizedPresentation(presentation).displayName) || owner.id;
 }
-const pluginKey = (tool: UiContributionRef) => JSON.stringify(tool.instance.path);
+
+function managedPluginName(instance: ManagedInstance): string {
+  return (
+    (instance.presentation && localizedPresentation(instance.presentation).displayName) ||
+    instance.package.id
+  );
+}
+
+export type QuickToolPlugin = {
+  readonly key: string;
+  readonly group: PluginEntryGroup | null;
+  readonly uiMember: ManagedInstance | null;
+  readonly tools: readonly UiContributionRef[];
+  readonly title: string;
+  readonly icon: string | null | undefined;
+  readonly enabled: boolean;
+  readonly canToggle: boolean;
+};
 
 export type QuickTools = {
   runtime: UiRuntime<JSX.Element>;
   /** Whether the launcher offers the tools at all; off until the user turns them on. */
   enabled(): boolean;
   setEnabled(enabled: boolean): void;
-  /** Why the switch could not be read or saved. */
+  /** Why a switch or deployment update could not be read or saved. */
   failure(): unknown;
   ready(): boolean;
+  refresh(): Promise<void>;
+  ensureStarted(): Promise<void>;
+  whenIdle(): Promise<void>;
+  plugins(): readonly QuickToolPlugin[];
   toolEnabled(tool: UiContributionRef): boolean;
+  togglePlugin(plugin: QuickToolPlugin): void;
   toggleTool(tool: UiContributionRef): void;
   tools(): UiContributionRef[];
   /** What each tool attached, while the launcher's tools are mounted. */
@@ -113,39 +208,218 @@ export type QuickTools = {
   title(tool: UiContributionRef): string;
 };
 
-export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
+export function createQuickTools(
+  runtime: UiRuntime<JSX.Element>,
+  deployment?: QuickToolsDeployment,
+): QuickTools {
+  let alive = true;
   const enabled = signal(false);
   const failure = signal<unknown>(null);
+  let failureRevision = 0;
+  const setFailure = (reason: unknown) => {
+    failureRevision += 1;
+    failure.set(reason);
+  };
+  const inventory = signal<QuickToolsInventory | null>(null);
+  const ready = signal(deployment === undefined);
+  const mutating = signal(false);
+
   // A choice made before the stored one arrives wins over it.
   let chosen = false;
   Storage.getItem(ENABLED_KEY).then(
     (stored) => {
-      if (!chosen) enabled.set(stored === 'true');
+      if (alive && !chosen) enabled.set(stored === 'true');
     },
-    (reason) => failure.set(reason),
+    (reason) => {
+      if (alive) setFailure(reason);
+    },
   );
-  let saving: Promise<void> = Promise.resolve();
-  const disabled = signal<ReadonlySet<string>>(new Set());
-  const ready = signal(false);
-  Storage.getItem(DISABLED_KEY)
-    .then((raw) => {
-      if (!raw) return;
-      const keys: unknown = JSON.parse(raw);
-      if (!Array.isArray(keys)) return;
-      const { value, migrated } = migrateDisabledPlugins(
-        keys.filter((key): key is string => typeof key === 'string'),
-      );
-      disabled.set(new Set(value));
-      if (migrated) {
-        const serialized = JSON.stringify(value);
-        saving = saving
-          .then(() => Storage.setItem(DISABLED_KEY, serialized))
-          .catch((reason) => failure.set(reason));
+
+  let pendingWork: Promise<void> = Promise.resolve();
+  const track = (work: () => Promise<void>) => {
+    const next = pendingWork.then(work, work);
+    pendingWork = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  };
+
+  const activeTimers = new Set<() => void>();
+  const waitMs = (ms: number): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (!alive) {
+        resolve(false);
+        return;
       }
-    })
-    .catch((reason) => failure.set(reason))
-    .finally(() => ready.set(true));
-  const toolEnabled = (tool: UiContributionRef) => ready() && !disabled().has(pluginKey(tool));
+      const finish = (completed: boolean) => {
+        clearTimeout(id);
+        activeTimers.delete(cancel);
+        resolve(completed);
+      };
+      const cancel = () => finish(false);
+      const id = setTimeout(() => finish(true), ms);
+      activeTimers.add(cancel);
+    });
+
+  let migrationDone = deployment === undefined;
+  let watchRunning = false;
+  let watchSubscription: { close(): Promise<void> } | null = null;
+  let watchGeneration = 0;
+  const deploymentBusy = () => deployment?.busy?.() ?? false;
+
+  const applyInventory = (latest: QuickToolsInventory) => {
+    if (!sameValue(untracked(inventory), latest)) inventory.set(latest);
+  };
+
+  const refreshInventory = async (): Promise<QuickToolsInventory | null> => {
+    if (!deployment || !alive) return null;
+    const latest = await deployment.instances();
+    if (alive) applyInventory(latest);
+    return latest;
+  };
+
+  const startWatch = (initialSource: QuickToolsInventory['source']) => {
+    if (!deployment?.watch || !alive) return;
+    const ticket = ++watchGeneration;
+    const isCurrent = () => alive && ticket === watchGeneration;
+    watchRunning = true;
+    void (async () => {
+      let source = initialSource;
+      let stalledAttempts = 0;
+      try {
+        while (isCurrent()) {
+          const startSource = source;
+          let advanced = false;
+          let stream: { next(): Promise<typeof source | null>; close(): Promise<void> } | undefined;
+          try {
+            stream = await deployment.watch!(source);
+            if (!isCurrent()) {
+              await stream.close();
+              return;
+            }
+            watchSubscription = stream;
+            for (;;) {
+              const nextSource = await stream.next();
+              if (!isCurrent()) return;
+              if (nextSource === null) break;
+              if (!sameValue(nextSource, source)) {
+                advanced = true;
+                stalledAttempts = 0;
+              }
+              source = nextSource;
+              await refreshInventory();
+            }
+          } catch {
+            if (!isCurrent()) return;
+          } finally {
+            if (stream) {
+              if (watchSubscription === stream) watchSubscription = null;
+              await stream.close().catch(() => {});
+            }
+          }
+          if (!isCurrent()) return;
+          const refreshed = await refreshInventory().catch(() => null);
+          if (!isCurrent()) return;
+          if (refreshed && !sameValue(refreshed.source, startSource)) {
+            source = refreshed.source;
+            stalledAttempts = 0;
+            continue;
+          }
+          if (advanced) {
+            stalledAttempts = 0;
+            continue;
+          }
+          stalledAttempts += 1;
+          if (stalledAttempts > WATCH_RETRY_DELAYS_MS.length) return;
+          const delay = WATCH_RETRY_DELAYS_MS[stalledAttempts - 1]!;
+          if (!(await waitMs(delay)) || !isCurrent()) return;
+        }
+      } finally {
+        if (ticket === watchGeneration) watchRunning = false;
+      }
+    })();
+  };
+
+  const loadOrMigrate = async (preserveFailure = false) => {
+    if (!deployment || !alive) return;
+    const seenFailure = failureRevision;
+    try {
+      if (!migrationDone) {
+        const result = await migrateLegacyDisabledPlugins(Storage, deployment);
+        if (!alive) return;
+        migrationDone = true;
+        batch(() => {
+          applyInventory(result.inventory);
+          if (!preserveFailure && failureRevision === seenFailure) setFailure(null);
+          ready.set(true);
+        });
+        if (!watchRunning) startWatch(result.inventory.source);
+        return;
+      }
+      const latest = await deployment.instances();
+      if (!alive) return;
+      batch(() => {
+        applyInventory(latest);
+        if (!preserveFailure && failureRevision === seenFailure) setFailure(null);
+        ready.set(true);
+      });
+      if (!watchRunning) startWatch(latest.source);
+    } catch (reason) {
+      if (!alive) return;
+      const fallback = await deployment.instances().catch(() => null);
+      if (!alive) return;
+      batch(() => {
+        if (fallback) applyInventory(fallback);
+        setFailure(reason);
+        ready.set(fallback !== null);
+      });
+      if (fallback && !watchRunning) startWatch(fallback.source);
+    }
+  };
+
+  let refreshing: Promise<void> | null = null;
+  const refresh = () => {
+    if (!deployment || !alive) return Promise.resolve();
+    if (refreshing) return refreshing;
+    const next = track(() => loadOrMigrate(false)).finally(() => {
+      if (refreshing === next) refreshing = null;
+    });
+    refreshing = next;
+    return next;
+  };
+
+  const ensureStarted = () => {
+    if (!deployment || !alive) return Promise.resolve();
+    if (ready() && inventory() !== null && migrationDone && (watchRunning || !deployment.watch)) {
+      return Promise.resolve();
+    }
+    return refresh();
+  };
+
+  if (deployment) {
+    void refresh();
+    const stopRecovered = deployment.onRecovered?.(() => {
+      void refresh();
+    });
+    if (stopRecovered) cleanup(stopRecovered);
+    const stopRecoveryError = deployment.onRecoveryError?.((reason) => {
+      if (!alive) return;
+      setFailure(reason);
+      void track(() => loadOrMigrate(true));
+    });
+    if (stopRecoveryError) cleanup(stopRecoveryError);
+  }
+
+  cleanup(() => {
+    alive = false;
+    watchGeneration += 1;
+    for (const cancel of [...activeTimers]) cancel();
+    const current = watchSubscription;
+    watchSubscription = null;
+    void current?.close().catch(() => {});
+  });
+
   const handles = signal<ReadonlyMap<string, QuickToolHandle>>(new Map());
   const tools = () =>
     runtime
@@ -154,6 +428,17 @@ export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
         (item) =>
           item.declaration.kind === 'view' && item.declaration.contract === quickToolView.id,
       );
+
+  const toolEnabled = (tool: UiContributionRef) => {
+    if (!deployment) return true;
+    const current = inventory();
+    if (!ready() || !current) return false;
+    const member = current.instances.find((item) =>
+      sameStringArray(item.instance, tool.instance.instance),
+    );
+    return member !== undefined && !member.disabled && !member.parentDisabled;
+  };
+
   const attached = () =>
     tools()
       .filter(toolEnabled)
@@ -168,6 +453,120 @@ export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
   const page = (tool: UiContributionRef) => resolveQuickToolPage(tool, tools(), runtime.settings());
   const ownEntries = (tool: UiContributionRef) =>
     entries().filter((item) => item.tool.key === tool.key);
+  const title = (tool: UiContributionRef) => {
+    const own = page(tool);
+    if (own) return contributionTitle(own);
+    const names = ownEntries(tool).map((item) => item.entry.title);
+    if (names.length === 1) return names[0]!;
+    if (tool.instance.presentation) return quickPluginName(tool);
+    return names.length > 0 ? names.join(' · ') : tool.instance.path.join(' / ');
+  };
+
+  const plugins = computed((): QuickToolPlugin[] => {
+    const activeTools = tools();
+    const current = inventory();
+    if (deployment) {
+      if (!current) return [];
+      return quickToolGroups(current.instances).map((group) => {
+        const uiMember =
+          group.members.find((member) => isQuickToolInstance(member)) ?? group.primary;
+        const memberTools = activeTools.filter((item) =>
+          sameStringArray(item.instance.instance, uiMember.instance),
+        );
+        const isEnabled = quickToolGroupEnabled(group);
+        return {
+          key: group.id,
+          group,
+          uiMember,
+          tools: memberTools,
+          title: memberTools.length === 1 ? title(memberTools[0]!) : managedPluginName(uiMember),
+          icon: uiMember.presentation?.icon,
+          enabled: isEnabled,
+          canToggle:
+            ready() &&
+            !mutating() &&
+            !deploymentBusy() &&
+            quickToolToggleTargets(group, !isEnabled).length > 0,
+        };
+      });
+    }
+    return groupQuickTools(activeTools).map((group) => ({
+      key: group.key,
+      group: null,
+      uiMember: null,
+      tools: group.tools,
+      title: group.tools.length > 1 ? quickPluginName(group.primary) : title(group.primary),
+      icon: group.primary.instance.presentation?.icon,
+      enabled: true,
+      canToggle: false,
+    }));
+  });
+
+  const disabledPrefixes = computed(() => disabledQuickToolPrefixes(inventory()?.instances ?? []));
+
+  const toggleGroupById = (groupId: string, desiredEnabled: boolean) => {
+    if (!deployment || !ready() || mutating() || deploymentBusy()) return;
+    mutating.set(true);
+    void track(async () => {
+      try {
+        if (!alive) return;
+        setFailure(null);
+        let current = inventory() ?? (await deployment.instances());
+        for (let attempt = 0; attempt < MAX_TOGGLE_ATTEMPTS; attempt += 1) {
+          const group = quickToolGroups(current.instances).find((item) => item.id === groupId);
+          if (!group) {
+            if (alive) inventory.set(current);
+            return;
+          }
+          const targets = quickToolToggleTargets(group, desiredEnabled);
+          if (targets.length === 0) {
+            if (alive) inventory.set(current);
+            return;
+          }
+          const [primary, ...rest] = targets;
+          const result = await deployment.setEnabled({
+            expectedRevision: current.source.revision,
+            instance: primary!.instance,
+            enabled: desiredEnabled,
+            ...(rest.length > 0 ? { related: rest.map((member) => member.instance) } : {}),
+          });
+          if (result.status === 'conflict') {
+            current = await deployment.instances();
+            continue;
+          }
+          if (result.status === 'rejected') {
+            throw new UiError('Plugin change rejected: {reason}', {
+              reason: result.diagnostic ?? result.reason,
+            });
+          }
+          await refreshInventory();
+          return;
+        }
+        throw new UiError(
+          'Plugin configuration changed elsewhere. Discard this edit and refresh before trying again.',
+        );
+      } catch (reason) {
+        if (alive) setFailure(reason);
+      } finally {
+        if (alive) mutating.set(false);
+      }
+    });
+  };
+
+  const togglePlugin = (plugin: QuickToolPlugin) => {
+    if (!plugin.group || !plugin.canToggle) return;
+    toggleGroupById(plugin.group.id, !plugin.enabled);
+  };
+
+  const toggleTool = (tool: UiContributionRef) => {
+    const owner = plugins().find(
+      (item) =>
+        item.tools.some((member) => member.key === tool.key) ||
+        (item.uiMember !== null && sameStringArray(item.uiMember.instance, tool.instance.instance)),
+    );
+    if (owner) togglePlugin(owner);
+  };
+
   return {
     runtime,
     enabled,
@@ -175,42 +574,34 @@ export function createQuickTools(runtime: UiRuntime<JSX.Element>): QuickTools {
       chosen = true;
       enabled.set(next);
       const value = String(next);
-      saving = saving
-        .then(() => Storage.setItem(ENABLED_KEY, value))
-        .catch((reason) => failure.set(reason));
+      void track(async () => {
+        try {
+          await Storage.setItem(ENABLED_KEY, value);
+        } catch (reason) {
+          if (alive) setFailure(reason);
+        }
+      });
     },
     failure,
     tools,
-    ready,
-    toolEnabled,
-    toggleTool(tool) {
-      if (!ready()) return;
-      const key = pluginKey(tool);
-      const next = new Set(disabled());
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      disabled.set(next);
-      const value = JSON.stringify([...next]);
-      saving = saving
-        .then(() => Storage.setItem(DISABLED_KEY, value))
-        .catch((reason) => failure.set(reason));
+    plugins,
+    ready: () => ready() && !mutating() && !deploymentBusy(),
+    refresh,
+    ensureStarted,
+    whenIdle: async () => {
+      await pendingWork;
+      await deployment?.whenIdle?.();
     },
+    toolEnabled,
+    togglePlugin,
+    toggleTool,
     handles,
     attached,
     entries,
-    commands: createCommands((key) =>
-      tools().some((tool) => !toolEnabled(tool) && key.startsWith(`${toolStoragePath(tool)}/`)),
-    ),
+    commands: createCommands((key) => disabledPrefixes().some((prefix) => key.startsWith(prefix))),
     page,
     configurable: (tool) => page(tool) !== undefined || ownEntries(tool).length > 0,
-    title(tool) {
-      const own = page(tool);
-      if (own) return contributionTitle(own);
-      const names = ownEntries(tool).map((item) => item.entry.title);
-      if (names.length === 1) return names[0]!;
-      if (tool.instance.presentation) return quickPluginName(tool);
-      return names.length > 0 ? names.join(' · ') : tool.instance.path.join(' / ');
-    },
+    title,
   };
 }
 
@@ -228,41 +619,32 @@ export function quickSettingsItems(quick: QuickTools): SettingsSearchItem[] {
     },
   ];
   const entries = quick.entries();
-  const groups = groupQuickTools(quick.tools());
-  for (const group of groups) {
-    if (group.tools.length > 1) {
-      const presentation = group.primary.instance.presentation;
+  for (const plugin of quick.plugins()) {
+    const presentation = plugin.uiMember?.presentation ?? plugin.tools[0]?.instance.presentation;
+    const packageId = plugin.uiMember?.package.id ?? plugin.tools[0]?.instance.package.id ?? '';
+    const pluginNames = [
+      plugin.title,
+      packageId,
+      presentation?.displayName ?? '',
+      ...Object.values(presentation?.localizations ?? {}).map(
+        (locale) => locale?.displayName ?? '',
+      ),
+    ];
+    if (plugin.tools.length !== 1) {
       rows.push({
-        id: JSON.stringify([group.key, null]),
-        title: quickPluginName(group.primary),
-        keywords: [
-          quickPluginName(group.primary),
-          group.primary.instance.package.id,
-          presentation?.displayName ?? '',
-          ...Object.values(presentation?.localizations ?? {}).map(
-            (locale) => locale?.displayName ?? '',
-          ),
-          ...group.tools.map((tool) => quick.title(tool)),
-        ],
+        id: JSON.stringify([plugin.key, null]),
+        title: plugin.title,
+        keywords: [...pluginNames, ...plugin.tools.map((tool) => quick.title(tool))],
       });
     }
-    for (const tool of group.tools) {
+    for (const tool of plugin.tools) {
       const title = quick.title(tool);
       const child = (anchor: string | null) => JSON.stringify([tool.key, anchor]);
-      const presentation = tool.instance.presentation;
-      const names = [
-        quickPluginName(tool),
-        tool.instance.package.id,
-        tool.id,
-        presentation?.displayName ?? '',
-        ...Object.values(presentation?.localizations ?? {}).map(
-          (locale) => locale?.displayName ?? '',
-        ),
-      ];
+      const names = [...pluginNames, tool.id];
       rows.push({
         id: child(null),
         title,
-        ...(group.tools.length > 1 ? { group: quickPluginName(group.primary) } : {}),
+        ...(plugin.tools.length > 1 ? { group: plugin.title } : {}),
         keywords: names,
       });
       const page = quick.page(tool);
@@ -309,6 +691,12 @@ export function QuickToolSettings(props: {
   const terminal = platform.idiom === 'terminal';
   const entries = () => quick.entries().filter((item) => item.tool.key === props.tool.key);
   const page = () => quick.page(props.tool);
+  const commandProblem = () => {
+    const reason = quick.commands.failure();
+    return reason === null
+      ? ''
+      : renderText(errorText(reason, 'Could not load or save quick tool settings.'));
+  };
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
       <If when={entries().length > 0}>
@@ -329,7 +717,7 @@ export function QuickToolSettings(props: {
           </View>
         </Scroll>
       </If>
-      <If when={quick.commands.failure() !== null}>
+      <If when={commandProblem() !== ''}>
         <View
           style={{
             ...settingsColumnStyle(),
@@ -337,11 +725,7 @@ export function QuickToolSettings(props: {
             paddingBottom: terminal ? 0 : 12,
           }}
         >
-          <SettingsProblem
-            message={renderText(
-              errorText(quick.commands.failure(), 'Could not load or save quick tool settings.'),
-            )}
-          />
+          <SettingsProblem message={commandProblem()} />
         </View>
       </If>
       <If when={page() !== undefined}>
@@ -387,7 +771,7 @@ export function createToolNavigation() {
 
 function QuickToolGroupList(props: {
   quick: QuickTools;
-  group: () => QuickToolGroup<UiContributionRef> | null;
+  plugin: () => QuickToolPlugin | null;
   active: () => boolean;
   open(tool: UiContributionRef): void;
   mark(tool: UiContributionRef): JSX.Element;
@@ -395,14 +779,14 @@ function QuickToolGroupList(props: {
 }): JSX.Element {
   const { quick } = props;
   const subList = createSettingsList(
-    () => props.group()?.tools.map((item) => item.key) ?? [],
+    () => props.plugin()?.tools.map((item) => item.key) ?? [],
     props.active,
   );
   return (
     <SettingsBody>
       <SettingsSection>
         <View ref={subList.root} {...subList.focusProps} focusable>
-          <Each of={props.group()?.tools ?? []} key={(item: UiContributionRef) => item.key}>
+          <Each of={props.plugin()?.tools ?? []} key={(item: UiContributionRef) => item.key}>
             {(item) => (
               <SettingsAnchor id={item().key} onReveal={() => subList.focus(item().key)}>
                 <View
@@ -443,9 +827,10 @@ export function QuickToolsSettings(props: {
   exitTool?: (() => void) | undefined;
 }): JSX.Element {
   const { quick } = props;
+  void quick.refresh();
   const toolIdentity = (item: UiContributionRef) =>
     JSON.stringify([item.instance.instance, item.id]);
-  const groups = computed(() => groupQuickTools(quick.tools()));
+  const plugins = quick.plugins;
   const selectedGroup = signal<string | null>(null);
   const selectedId = signal<string | null>(
     props.initialTool ? toolIdentity(props.initialTool) : null,
@@ -455,34 +840,53 @@ export function QuickToolsSettings(props: {
     if (id === null) return null;
     return quick.tools().find((item) => toolIdentity(item) === id) ?? null;
   });
-  const activeGroup = computed((): QuickToolGroup<UiContributionRef> | null => {
+  const activeGroup = computed((): QuickToolPlugin | null => {
     const key = selectedGroup();
     if (key === null) return null;
-    return groups().find((group) => group.key === key && group.tools.length > 1) ?? null;
+    return (
+      plugins().find((plugin) => plugin.key === key && plugin.enabled && plugin.tools.length > 1) ??
+      null
+    );
+  });
+  // Drop open sub-pages if their plugin was disabled from Settings › Plugins or reloaded away.
+  effect(() => {
+    if (selectedId() !== null) {
+      const current = selected();
+      if (current === null || !quick.toolEnabled(current)) {
+        selectedId.set(null);
+      }
+    }
+    if (selectedGroup() !== null && activeGroup() === null) {
+      selectedGroup.set(null);
+    }
   });
   const tool = createToolNavigation();
   const list = createSettingsList(
-    () => groups().map((item) => item.key),
+    () => plugins().map((item) => item.key),
     () => !selected() && !activeGroup() && quick.enabled() && !tool.recording(),
   );
   const open = (item: UiContributionRef) => {
-    if (!activeGroup()) list.select(item.key);
+    if (!activeGroup()) {
+      const owner = plugins().find((plugin) =>
+        plugin.tools.some((t) => toolIdentity(t) === toolIdentity(item)),
+      );
+      if (owner) list.select(owner.key);
+    }
     selectedId.set(toolIdentity(item));
   };
-  const openGroup = (group: QuickToolGroup<UiContributionRef>) => {
-    list.select(group.key);
-    selectedGroup.set(group.key);
+  const openGroup = (plugin: QuickToolPlugin) => {
+    list.select(plugin.key);
+    selectedGroup.set(plugin.key);
   };
-  const toggle = (group: QuickToolGroup<UiContributionRef>) => {
-    list.focus(group.key);
-    quick.toggleTool(group.primary);
+  const toggle = (plugin: QuickToolPlugin) => {
+    list.focus(plugin.key);
+    quick.togglePlugin(plugin);
   };
-  const groupConfigurable = (group: QuickToolGroup<UiContributionRef>) =>
-    group.tools.length > 1
-      ? group.tools.some((item) => quick.configurable(item))
-      : quick.configurable(group.primary);
-  const groupTitle = (group: QuickToolGroup<UiContributionRef>) =>
-    group.tools.length > 1 ? quickPluginName(group.primary) : quick.title(group.primary);
+  const pluginConfigurable = (plugin: QuickToolPlugin) =>
+    plugin.enabled &&
+    (plugin.tools.length > 1
+      ? plugin.tools.some((item) => quick.configurable(item))
+      : plugin.tools.length === 1 && quick.configurable(plugin.tools[0]!));
   const close = () => tool.leave(props.exitTool ?? (() => selectedId.set(null)));
   const parent = props.input?.settings;
   if (parent)
@@ -492,7 +896,7 @@ export function QuickToolsSettings(props: {
           selected() !== null
             ? (tool.inner()?.title() ?? quick.title(selected()!))
             : activeGroup() !== null
-              ? quickPluginName(activeGroup()!.primary)
+              ? activeGroup()!.title
               : tr('Quick tools'),
         recording: () => tool.recording() !== null,
         returnToRoot: () =>
@@ -510,34 +914,41 @@ export function QuickToolsSettings(props: {
             return !quick.enabled() ? 'enabled' : id;
           }
           const [key, anchor] = JSON.parse(id) as [string, string | null];
-          const matchedGroup = groups().find(
-            (group) => group.key === key && group.tools.length > 1,
-          );
-          if (matchedGroup) {
-            if (!groupConfigurable(matchedGroup)) {
+          const matchedPlugin = plugins().find((plugin) => plugin.key === key);
+          if (matchedPlugin) {
+            if (!pluginConfigurable(matchedPlugin)) {
               batch(() => {
                 selectedId.set(null);
                 selectedGroup.set(null);
               });
-              return matchedGroup.key;
+              return matchedPlugin.key;
+            }
+            if (matchedPlugin.tools.length > 1) {
+              batch(() => {
+                selectedId.set(null);
+                openGroup(matchedPlugin);
+              });
+              return anchor;
             }
             batch(() => {
-              selectedId.set(null);
-              openGroup(matchedGroup);
+              selectedGroup.set(null);
+              open(matchedPlugin.tools[0]!);
             });
             return anchor;
           }
-          const ownerGroup = groups().find((group) => group.tools.some((item) => item.key === key));
-          const next = ownerGroup?.tools.find((item) => item.key === key);
-          if (!ownerGroup || !next || !quick.configurable(next)) {
+          const ownerPlugin = plugins().find((plugin) =>
+            plugin.tools.some((item) => item.key === key),
+          );
+          const next = ownerPlugin?.tools.find((item) => item.key === key);
+          if (!ownerPlugin || !next || !ownerPlugin.enabled || !quick.configurable(next)) {
             batch(() => {
               selectedId.set(null);
               selectedGroup.set(null);
             });
-            return ownerGroup?.key ?? key;
+            return ownerPlugin?.key ?? key;
           }
           batch(() => {
-            if (ownerGroup.tools.length > 1) selectedGroup.set(ownerGroup.key);
+            if (ownerPlugin.tools.length > 1) selectedGroup.set(ownerPlugin.key);
             else selectedGroup.set(null);
             open(next);
           });
@@ -574,15 +985,17 @@ export function QuickToolsSettings(props: {
       muted={!quick.toolEnabled(item)}
     />
   );
-  const groupMark = (group: QuickToolGroup<UiContributionRef>) =>
-    group.tools.length > 1 ? (
-      <PluginIcon
-        icon={group.primary.instance.presentation?.icon}
-        muted={!quick.toolEnabled(group.primary)}
-      />
-    ) : (
-      mark(group.primary)
-    );
+  const pluginMark = (plugin: QuickToolPlugin) => (
+    <PluginIcon
+      icon={plugin.icon}
+      entry={
+        plugin.tools.length === 1
+          ? quick.handles().get(plugin.tools[0]!.key)?.entries()[0]
+          : undefined
+      }
+      muted={!plugin.enabled}
+    />
+  );
   const summary = (item: UiContributionRef) =>
     quick
       .entries()
@@ -594,10 +1007,20 @@ export function QuickToolsSettings(props: {
         );
       })
       .join(' · ');
-  const groupSummary = (group: QuickToolGroup<UiContributionRef>) =>
-    group.tools.length > 1
-      ? group.tools.map((item) => quick.title(item)).join(' · ')
-      : summary(group.primary);
+  const pluginSummary = (plugin: QuickToolPlugin) =>
+    !plugin.enabled
+      ? ''
+      : plugin.tools.length > 1
+        ? plugin.tools.map((item) => quick.title(item)).join(' · ')
+        : plugin.tools.length === 1
+          ? summary(plugin.tools[0]!)
+          : '';
+  const problemMessage = () => {
+    const reason = quick.failure() ?? quick.commands.failure();
+    return reason === null
+      ? ''
+      : renderText(errorText(reason, 'Could not load or save quick tool settings.'));
+  };
   return (
     <If
       when={selected() === null && activeGroup() === null}
@@ -607,7 +1030,7 @@ export function QuickToolsSettings(props: {
           else={
             <QuickToolGroupList
               quick={quick}
-              group={activeGroup}
+              plugin={activeGroup}
               active={() =>
                 activeGroup() !== null && !selected() && quick.enabled() && !tool.recording()
               }
@@ -653,15 +1076,8 @@ export function QuickToolsSettings(props: {
             </SettingsAnchor>
           </If>
         </SettingsSection>
-        <If when={quick.failure() !== null || quick.commands.failure() !== null}>
-          <SettingsProblem
-            message={renderText(
-              errorText(
-                quick.failure() ?? quick.commands.failure(),
-                'Could not load or save quick tool settings.',
-              ),
-            )}
-          />
+        <If when={problemMessage() !== ''}>
+          <SettingsProblem message={problemMessage()} />
         </If>
         <If when={quick.enabled()}>
           <SettingsSection
@@ -671,17 +1087,17 @@ export function QuickToolsSettings(props: {
             )}
           >
             <View ref={list.root} {...list.focusProps} focusable>
-              <Each of={groups()} key={(item: QuickToolGroup<UiContributionRef>) => item.key}>
+              <Each of={plugins()} key={(item: QuickToolPlugin) => item.key}>
                 {(item) => (
                   <SettingsAnchor id={item().key} onReveal={() => list.focus(item().key)}>
                     <View
                       ref={(node) =>
                         list.row(item().key, node, () => {
-                          if (groupConfigurable(item())) {
+                          if (pluginConfigurable(item())) {
                             if (item().tools.length > 1) openGroup(item());
-                            else open(item().primary);
-                          } else if (quick.ready()) {
-                            quick.toggleTool(item().primary);
+                            else open(item().tools[0]!);
+                          } else if (item().canToggle) {
+                            quick.togglePlugin(item());
                           }
                         })
                       }
@@ -693,13 +1109,13 @@ export function QuickToolsSettings(props: {
                       }}
                     >
                       <If
-                        when={groupConfigurable(item())}
+                        when={pluginConfigurable(item())}
                         else={
                           <SettingsSwitch
-                            label={groupTitle(item())}
-                            leading={groupMark(item())}
-                            checked={quick.toolEnabled(item().primary)}
-                            disabled={!quick.ready()}
+                            label={item().title}
+                            leading={pluginMark(item())}
+                            checked={item().enabled}
+                            disabled={!item().canToggle}
                             onPress={() => toggle(item())}
                           />
                         }
@@ -708,14 +1124,14 @@ export function QuickToolsSettings(props: {
                           <RowLine />
                           <View style={{ flex: 1, minWidth: 0 }}>
                             <SettingsRow
-                              label={groupTitle(item())}
-                              leading={groupMark(item())}
-                              description={groupSummary(item()) || undefined}
+                              label={item().title}
+                              leading={pluginMark(item())}
+                              description={pluginSummary(item()) || undefined}
                               opens
                               line={false}
                               onPress={() => {
                                 if (item().tools.length > 1) openGroup(item());
-                                else open(item().primary);
+                                else open(item().tools[0]!);
                               }}
                             />
                           </View>
@@ -728,9 +1144,9 @@ export function QuickToolsSettings(props: {
                             }}
                           >
                             <SettingsSwitchControl
-                              accessibilityLabel={groupTitle(item())}
-                              checked={quick.toolEnabled(item().primary)}
-                              disabled={!quick.ready()}
+                              accessibilityLabel={item().title}
+                              checked={item().enabled}
+                              disabled={!item().canToggle}
                               onChange={() => toggle(item())}
                             />
                           </View>
@@ -741,7 +1157,7 @@ export function QuickToolsSettings(props: {
                 )}
               </Each>
             </View>
-            <If when={groups().length === 0}>
+            <If when={plugins().length === 0}>
               <SettingsRow label={tr('No quick tools to set up.')} tone="muted" />
             </If>
           </SettingsSection>

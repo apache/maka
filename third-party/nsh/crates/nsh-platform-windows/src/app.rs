@@ -224,6 +224,12 @@ pub struct AppOptions {
     /// instance, a later launch with a URL handing it to the running one.
     /// Empty: none of that.
     pub schemes: Vec<String>,
+    /// An optional deployment-specific identity for single-instance apps.
+    /// When set, the Windows mutex is scoped to this identity as well as the
+    /// app id. Callers should provide a normalized state root, not a cwd.
+    pub instance_key: Option<Vec<u8>>,
+    /// Window identity from a guard the caller keeps alive throughout the run.
+    pub preclaimed_instance: Option<crate::PreclaimedInstance>,
     /// The app runs once (nsh.json `singleInstance`, from the package's
     /// `nsh\app.json`): [`run_app`] hands a later launch's arguments and
     /// working directory to the running instance, which brings its window
@@ -266,6 +272,8 @@ impl Default for AppOptions {
             cache: Default::default(),
             storage: None,
             schemes: Vec::new(),
+            instance_key: None,
+            preclaimed_instance: None,
             single_instance: false,
             file_types: Vec::new(),
             notifications: false,
@@ -772,7 +780,7 @@ pub fn quit_app() {
 
 fn run(
     start: Start,
-    options: AppOptions,
+    mut options: AppOptions,
     on_active: Option<ActivationHandler>,
 ) -> std::process::ExitCode {
     /// The app, moved to the UI thread.
@@ -783,6 +791,18 @@ fn run(
     // so clones the caller kept are never used again and the reference
     // counts are never changed from two threads at once.
     unsafe impl Send for Job {}
+    let _instance = if options.single_instance && options.preclaimed_instance.is_none() {
+        match crate::claim_single_instance(&options.app_id, options.instance_key.as_deref()) {
+            crate::Claim::Owned(guard) => {
+                options.preclaimed_instance = Some(guard.property());
+                Some(guard)
+            }
+            crate::Claim::Forwarded => return std::process::ExitCode::SUCCESS,
+            crate::Claim::Failed => return std::process::ExitCode::FAILURE,
+        }
+    } else {
+        None
+    };
     let job = Job(start, options, on_active);
     let (done, ended) = std::sync::mpsc::channel();
     let ui = std::thread::Builder::new()
@@ -879,15 +899,18 @@ fn run_on_this_thread(
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = OleInitialize(None);
     }
-    if let crate::linking::Start::Forwarded = crate::linking::start(
+    let _instance = match crate::linking::start(
         &options.app_id,
         &options.title,
         &options.schemes,
         &options.file_types,
-        options.single_instance,
+        options.instance_key.as_deref(),
+        options.preclaimed_instance.as_ref(),
     ) {
-        return std::process::ExitCode::SUCCESS;
-    }
+        crate::linking::Start::Run(owner) => owner,
+        crate::linking::Start::Forwarded => return std::process::ExitCode::SUCCESS,
+        crate::linking::Start::Failed => return std::process::ExitCode::FAILURE,
+    };
     // The app to run, when it is known now (a dev server's comes later).
     let app = match &start {
         Start::Source(AppSource::Rust(root)) => Some(App::Rust(root.clone())),
@@ -961,6 +984,9 @@ fn run_on_this_thread(
         view.show();
     }
     let code = crate::window::run_loop();
+    // `run` ends in std::process::exit on the caller thread, so this explicit
+    // UI-thread cleanup must happen before the result crosses that boundary.
+    crate::tray::remove();
     view.surface.activation_changed(false);
     *RUNNING_UI.lock().unwrap() = None;
     RUNNING_VIEW.with(|running| *running.borrow_mut() = Weak::new());

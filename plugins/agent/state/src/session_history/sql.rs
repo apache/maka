@@ -298,40 +298,106 @@ fn check_cut(
     }
     Ok((owner, ns_id))
 }
-type HistoryRow = (
-    u64,
-    u64,
-    Option<String>,
-    Option<String>,
-    u32,
-    Vec<u8>,
-    String,
-    String,
-    String,
-    String,
-);
+struct HistoryRow {
+    sequence: u64,
+    admission_sequence: u64,
+    step: Option<String>,
+    attempt: Option<String>,
+    version: u32,
+    bytes: Vec<u8>,
+    digest: String,
+    expected: String,
+    run: String,
+    fact: String,
+    kind: String,
+    locator: Option<String>,
+    owner: String,
+    session: String,
+    actual_owner: String,
+    actual_session: String,
+}
+
+#[derive(Default)]
+struct PageValidationCache {
+    admissions: std::collections::HashMap<RunId, u64>,
+    attempt_steps: std::collections::HashMap<(RunId, ModelAttemptId), StepId>,
+}
+
+impl PageValidationCache {
+    fn admission(&mut self, c: &Connection, run: RunId) -> Result<u64, StoreError> {
+        if let Some(&seq) = self.admissions.get(&run) {
+            return Ok(seq);
+        }
+        let seq = admission_sequence(c, run)?;
+        self.admissions.insert(run, seq);
+        Ok(seq)
+    }
+
+    fn attempt_scope(
+        &mut self,
+        c: &Connection,
+        run: RunId,
+        attempt: ModelAttemptId,
+    ) -> Result<HistoryScope, StoreError> {
+        if let Some(&step) = self.attempt_steps.get(&(run, attempt)) {
+            return Ok(HistoryScope {
+                step: Some(step),
+                attempt: Some(attempt),
+            });
+        }
+        let scope = attempt_scope(c, run, attempt)?;
+        if let Some(step) = scope.step {
+            self.attempt_steps.insert((run, attempt), step);
+        }
+        Ok(scope)
+    }
+}
 
 fn history_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRow> {
-    Ok((
-        read_u64(r, 0)?,
-        read_u64(r, 1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-        r.get(6)?,
-        r.get(7)?,
-        r.get(8)?,
-        r.get(9)?,
-    ))
+    Ok(HistoryRow {
+        sequence: read_u64(r, 0)?,
+        admission_sequence: read_u64(r, 1)?,
+        step: r.get(2)?,
+        attempt: r.get(3)?,
+        version: r.get(4)?,
+        bytes: r.get(5)?,
+        digest: r.get(6)?,
+        expected: r.get(7)?,
+        run: r.get(8)?,
+        fact: r.get(9)?,
+        kind: r.get(10)?,
+        locator: r.get(11)?,
+        owner: r.get(12)?,
+        session: r.get(13)?,
+        actual_owner: r.get(14)?,
+        actual_session: r.get(15)?,
+    })
 }
+
 fn decode_history_item(
     c: &Connection,
     prior: &str,
     row: HistoryRow,
+    cache: &mut PageValidationCache,
 ) -> Result<(HistoryItem, String), StoreError> {
-    let (sequence, admission_sequence, step, attempt, version, bytes, digest, expected, run, fact) =
-        row;
+    let HistoryRow {
+        sequence,
+        admission_sequence,
+        step,
+        attempt,
+        version,
+        bytes,
+        digest,
+        expected,
+        run,
+        fact,
+        kind,
+        locator,
+        owner,
+        session,
+        actual_owner,
+        actual_session,
+    } = row;
     check_bytes(&bytes, &digest)?;
     let prefix = chain(prior, sequence, &digest)?;
     if prefix != expected {
@@ -344,14 +410,30 @@ fn decode_history_item(
         attempt: attempt.map(identity).transpose()?,
     };
     let recorded = decode_record(version, &bytes)?;
-    validate_source_record(
-        c,
-        identity(run)?,
-        identity(fact)?,
-        admission_sequence,
-        &scope,
-        &recorded,
-    )?;
+    let run_id: RunId = identity(run)?;
+    let fact_id: FactId = identity(fact)?;
+    if recorded.run != run_id || recorded.id != fact_id || recorded.schema_version != SCHEMA_VERSION
+    {
+        return Err(invalid(
+            "canonical history header identity differs from its original fact",
+        ));
+    }
+    if cache.admission(c, run_id)? != admission_sequence
+        || fact_scope_cached(c, &recorded, cache)? != scope
+    {
+        return Err(invalid(
+            "canonical history header scope differs from its original fact",
+        ));
+    }
+    if owner != actual_owner
+        || session != actual_session
+        || kind != recorded.fact.kind()
+        || locator != tool_locator(&recorded).map(|value| value.0)
+    {
+        return Err(invalid(
+            "canonical history header kind/locator/namespace differs from its original fact",
+        ));
+    }
     Ok((
         HistoryItem {
             sequence,
@@ -376,13 +458,17 @@ pub(super) fn window_items(
     let mut statement = c.prepare_cached(
         "
         SELECT h.sequence,h.admission_sequence,h.step,h.attempt,f.schema_version,maka_content_bytes(b.payload,b.encoding),
-               b.content_sha256,h.prefix_digest,h.run,h.fact_id,
+               b.content_sha256,h.prefix_digest,h.run,h.fact_id,h.kind,h.tool_use_id,
+               ns.owner,ns.session,s.owner,s.session,
                (SELECT p.prefix_digest FROM agent_session_history p
                 WHERE p.namespace_id=h.namespace_id AND p.sequence<h.sequence
                 ORDER BY p.sequence DESC LIMIT 1)
         FROM json_each(?1) ids
         CROSS JOIN agent_session_history h ON h.sequence=ids.value
-        JOIN agent_facts f ON f.sequence=h.sequence JOIN contents b ON b.id=f.body_content_id
+        JOIN agent_facts f ON f.sequence=h.sequence
+        JOIN agent_namespaces ns ON ns.id=h.namespace_id
+        JOIN agent_run_specs s ON s.run=f.run
+        JOIN contents b ON b.id=f.body_content_id
         WHERE h.namespace_id=?2 AND h.sequence<=?3",
     )?;
     let mut rows = statement.query(params![
@@ -391,10 +477,15 @@ pub(super) fn window_items(
         bind_u64(cut.through_sequence)?
     ])?;
     let mut items = std::collections::BTreeMap::new();
+    let mut cache = PageValidationCache::default();
     while let Some(row) = rows.next()? {
-        let prior: Option<String> = row.get(10)?;
-        let (item, _) =
-            decode_history_item(c, prior.as_deref().unwrap_or(&seed), history_row(row)?)?;
+        let prior: Option<String> = row.get(16)?;
+        let (item, _) = decode_history_item(
+            c,
+            prior.as_deref().unwrap_or(&seed),
+            history_row(row)?,
+            &mut cache,
+        )?;
         items.insert(item.sequence, item);
     }
     Ok(items)
@@ -417,16 +508,38 @@ pub(super) fn page(
             next: None,
         });
     };
-    let rows: Vec<HistoryRow> = c.prepare_cached("SELECT h.sequence,h.admission_sequence,h.step,h.attempt,f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256,h.prefix_digest,h.run,h.fact_id FROM agent_session_history h LEFT JOIN agent_facts f ON f.sequence=h.sequence LEFT JOIN contents b ON b.id=f.body_content_id WHERE h.namespace_id=? AND h.sequence>? AND h.sequence<=? ORDER BY h.sequence LIMIT ?")?.query_map(params![ns_id,bind_u64(after)?,bind_u64(cut.through_sequence)?,size+1], history_row)?.collect::<Result<_,_>>()?;
+    let rows: Vec<HistoryRow> = c
+        .prepare_cached(
+            "SELECT h.sequence,h.admission_sequence,h.step,h.attempt,f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256,h.prefix_digest,h.run,h.fact_id,h.kind,h.tool_use_id,ns.owner,ns.session,s.owner,s.session
+             FROM agent_session_history h
+             LEFT JOIN agent_facts f ON f.sequence=h.sequence
+             LEFT JOIN agent_namespaces ns ON ns.id=h.namespace_id
+             LEFT JOIN agent_run_specs s ON s.run=f.run
+             LEFT JOIN contents b ON b.id=f.body_content_id
+             WHERE h.namespace_id=? AND h.sequence>? AND h.sequence<=?
+             ORDER BY h.sequence LIMIT ?",
+        )?
+        .query_map(
+            params![ns_id, bind_u64(after)?, bind_u64(cut.through_sequence)?, size + 1],
+            history_row,
+        )?
+        .collect::<Result<_, _>>()?;
     let more = rows.len() > size as usize;
-    let prior: Option<String> = c.query_row("SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 1", params![ns_id,bind_u64(after)?], |r|r.get(0)).optional()?;
+    let prior: Option<String> = c
+        .query_row(
+            "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence<=? ORDER BY sequence DESC LIMIT 1",
+            params![ns_id, bind_u64(after)?],
+            |r| r.get(0),
+        )
+        .optional()?;
     let mut prefix = match prior {
         Some(prior) => prior,
         None => seed(&history.owner, &history.session)?,
     };
     let mut items = Vec::with_capacity(rows.len().min(size as usize));
+    let mut cache = PageValidationCache::default();
     for row in rows.into_iter().take(size as usize) {
-        let (item, next_prefix) = decode_history_item(c, &prefix, row)?;
+        let (item, next_prefix) = decode_history_item(c, &prefix, row, &mut cache)?;
         items.push(item);
         prefix = next_prefix;
     }
@@ -515,10 +628,38 @@ pub(super) fn validate_source_record(
             "canonical history header scope differs from its original fact",
         ));
     }
-    let (owner,session,actual_owner,actual_session,kind,actual_kind,locator):(String,String,String,String,String,String,Option<String>)=c.prepare_cached("SELECT ns.owner,ns.session,s.owner,s.session,h.kind,json_extract(maka_content_text(b.payload,b.encoding),'$.fact.kind'),h.tool_use_id FROM agent_facts f JOIN agent_session_history h ON h.sequence=f.sequence JOIN agent_namespaces ns ON ns.id=h.namespace_id JOIN agent_run_specs s ON s.run=f.run JOIN contents b ON b.id=f.body_content_id WHERE f.id=? AND f.run=?")?.query_row(params![record.id.to_string(),record.run.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
+    let (owner, session, actual_owner, actual_session, kind, locator): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+    ) = c
+        .prepare_cached(
+            "SELECT ns.owner,ns.session,s.owner,s.session,h.kind,h.tool_use_id
+             FROM agent_facts f
+             JOIN agent_session_history h ON h.sequence=f.sequence
+             JOIN agent_namespaces ns ON ns.id=h.namespace_id
+             JOIN agent_run_specs s ON s.run=f.run
+             WHERE f.id=? AND f.run=?",
+        )?
+        .query_row(
+            params![record.id.to_string(), record.run.to_string()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )?;
     if owner != actual_owner
         || session != actual_session
-        || kind != actual_kind
+        || kind != record.fact.kind()
         || locator != tool_locator(record).map(|value| value.0)
     {
         return Err(invalid(
@@ -553,6 +694,13 @@ fn blocker_attempt(reason: &BlockerKind) -> Option<ModelAttemptId> {
         _ => None,
     }
 }
+fn fact_scope_cached(
+    c: &Connection,
+    record: &RecordedFact,
+    cache: &mut PageValidationCache,
+) -> Result<HistoryScope, StoreError> {
+    fact_scope_inner(c, record, true, None, None, Some(cache))
+}
 fn fact_scope(c: &Connection, record: &RecordedFact) -> Result<HistoryScope, StoreError> {
     fact_scope_with_attempts(c, record, true, None, None)
 }
@@ -567,6 +715,21 @@ fn fact_scope_with_attempts(
             maka_agent_facts::cells::CellView,
         >,
     >,
+) -> Result<HistoryScope, StoreError> {
+    fact_scope_inner(c, record, encoded_cell_body, attempts, cells, None)
+}
+fn fact_scope_inner(
+    c: &Connection,
+    record: &RecordedFact,
+    encoded_cell_body: bool,
+    attempts: Option<&std::collections::BTreeMap<ModelAttemptId, crate::fold::Attempt>>,
+    cells: Option<
+        &std::collections::BTreeMap<
+            maka_agent_facts::cells::CellId,
+            maka_agent_facts::cells::CellView,
+        >,
+    >,
+    cache: Option<&mut PageValidationCache>,
 ) -> Result<HistoryScope, StoreError> {
     let attempt = match &record.fact {
         Fact::Cell { event } => {
@@ -658,6 +821,8 @@ fn fact_scope_with_attempts(
                     step: Some(known.step),
                     attempt: Some(a),
                 })
+            } else if let Some(cache) = cache {
+                cache.attempt_scope(c, record.run, a)
             } else {
                 attempt_scope(c, record.run, a)
             }
@@ -1385,6 +1550,16 @@ impl<'a> RunContentAtCut<'a> {
         run: RunId,
     ) -> Result<Self, StoreError> {
         let (owner, _) = check_cut(c, history, cut)?;
+        Self::new_checked(c, owner, &history.session, cut.through_sequence, run)
+    }
+
+    fn new_checked(
+        c: &'a Connection,
+        owner: String,
+        session: &'a str,
+        through_sequence: u64,
+        run: RunId,
+    ) -> Result<Self, StoreError> {
         let lookup = c.prepare_cached(
             "SELECT b.id FROM contents b
              WHERE b.content_sha256=?5 AND COALESCE(b.logical_bytes,length(b.payload))=?6
@@ -1397,9 +1572,18 @@ impl<'a> RunContentAtCut<'a> {
             connection: c,
             lookup,
             owner,
-            session: &history.session,
+            session,
             run: run.to_string(),
-            through: bind_u64(cut.through_sequence)?,
+            through: bind_u64(through_sequence)?,
+        })
+    }
+
+    fn read_bytes(&mut self, reference: &ContentRef) -> Result<Vec<u8>, StoreError> {
+        self.with_content(reference, |blob| {
+            let cap = usize::try_from(reference.bytes).unwrap_or(0);
+            let mut bytes = Vec::with_capacity(cap);
+            blob.read_to_end(&mut bytes)?;
+            Ok(bytes)
         })
     }
 
@@ -2168,12 +2352,19 @@ fn owned_metadata<T: DeserializeOwned>(
     let row:i64=c.query_row("SELECT b.id FROM agent_run_content p JOIN contents b ON b.id=p.content_id WHERE p.run=? AND b.content_sha256=? AND COALESCE(b.logical_bytes,length(b.payload))=?",params![run.to_string(),reference.digest,bind_u64(reference.bytes)?],|r|r.get(0))?;
     decode_original(c, row, reference)
 }
+const SLICE_DECODE_LIMIT: u64 = 4 * 1024 * 1024;
+
 pub(super) fn decode_original<T: DeserializeOwned>(
     c: &Connection,
     row: i64,
     reference: &ContentRef,
 ) -> Result<T, StoreError> {
     read_blob(c, row, reference, |blob| {
+        if reference.bytes <= SLICE_DECODE_LIMIT {
+            let mut bytes = Vec::with_capacity(reference.bytes as usize);
+            blob.read_to_end(&mut bytes)?;
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
         let mut reader = std::io::BufReader::new(blob);
         let value = serde_json::from_reader(&mut reader)?;
         std::io::copy(&mut reader, &mut std::io::sink())?;
@@ -2352,4 +2543,479 @@ pub(super) fn resolve_tool_result(
         _ => return Err(invalid("archive source is not an original tool call")),
     };
     Ok(Some(ToolResultSource { item, tool_name }))
+}
+
+pub(super) fn verify_single_run_tail(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    after_cut_sequence: u64,
+    run: RunId,
+    boundary: &HistoryCut,
+) -> Result<bool, StoreError> {
+    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+        return Ok(false);
+    };
+    if boundary.owner != history.owner
+        || boundary.session != history.session
+        || boundary.through_sequence == 0
+        || boundary.through_sequence > cut.through_sequence
+    {
+        return Ok(false);
+    }
+    let has_other_run: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_session_history
+                WHERE namespace_id=? AND sequence>? AND sequence<=? AND run!=?
+                LIMIT 1
+            )",
+        )?
+        .query_row(
+            params![
+                ns_id,
+                bind_u64(after_cut_sequence)?,
+                bind_u64(cut.through_sequence)?,
+                run.to_string()
+            ],
+            |row| row.get(0),
+        )?;
+    if has_other_run {
+        return Ok(false);
+    }
+    let digest: Option<String> = c
+        .prepare_cached(
+            "SELECT prefix_digest FROM agent_session_history
+             WHERE namespace_id=? AND sequence=?",
+        )?
+        .query_row(params![ns_id, bind_u64(boundary.through_sequence)?], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(digest.as_deref() == Some(boundary.digest.as_str()))
+}
+
+fn query_run_order(
+    c: &Connection,
+    ns_id: crate::namespace::NamespaceId,
+    min_sequence: u64,
+    inclusive: bool,
+    through_sequence: u64,
+) -> Result<std::collections::BTreeMap<u64, (RunId, u64)>, StoreError> {
+    let sql = if inclusive {
+        "SELECT h.admission_sequence, h.run, MAX(f.revision)
+         FROM agent_session_history h
+         JOIN agent_facts f ON f.sequence=h.sequence
+         WHERE h.namespace_id=? AND h.sequence>=? AND h.sequence<=?
+         GROUP BY h.admission_sequence, h.run"
+    } else {
+        "SELECT h.admission_sequence, h.run, MAX(f.revision)
+         FROM agent_session_history h
+         JOIN agent_facts f ON f.sequence=h.sequence
+         WHERE h.namespace_id=? AND h.sequence>? AND h.sequence<=?
+         GROUP BY h.admission_sequence, h.run"
+    };
+    let mut statement = c.prepare_cached(sql)?;
+    let mut rows = statement.query(params![
+        ns_id,
+        bind_u64(min_sequence)?,
+        bind_u64(through_sequence)?
+    ])?;
+    let mut order = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let admission = read_u64(row, 0)?;
+        let run: RunId = identity(row.get::<_, String>(1)?)?;
+        let max_revision = read_u64(row, 2)?;
+        order.insert(admission, (run, max_revision));
+    }
+    Ok(order)
+}
+
+pub(super) fn run_order_after(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    after_sequence: u64,
+) -> Result<std::collections::BTreeMap<u64, (RunId, u64)>, StoreError> {
+    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    query_run_order(c, ns_id, after_sequence, false, cut.through_sequence)
+}
+
+pub(super) fn project_base_plan(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+) -> Result<ProjectBasePlan, StoreError> {
+    let (_, Some(ns_id)) = check_cut(c, history, cut)? else {
+        return Ok(ProjectBasePlan {
+            base: ProjectBase::None,
+            order: std::collections::BTreeMap::new(),
+        });
+    };
+    let through = bind_u64(cut.through_sequence)?;
+    let mut floor_seq: u64 = 0;
+    let mut base = ProjectBase::None;
+
+    let compacted: Option<(u64, u32, Vec<u8>, String, String, String)> = c
+        .prepare_cached(
+            "SELECT h.sequence,f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256,h.run,h.fact_id
+             FROM agent_session_history h INDEXED BY agent_session_history_kind
+             JOIN agent_facts f ON f.sequence=h.sequence
+             JOIN contents b ON b.id=f.body_content_id
+             WHERE h.namespace_id=? AND h.kind='context_compacted' AND h.sequence<=?
+             ORDER BY h.sequence DESC LIMIT 1",
+        )?
+        .query_row(params![ns_id, through], |r| {
+            Ok((
+                read_u64(r, 0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .optional()?;
+    if let Some((sequence, version, bytes, digest, run_str, fact_str)) = compacted {
+        check_bytes(&bytes, &digest)?;
+        let recorded = decode_record(version, &bytes)?;
+        let run: RunId = identity(run_str)?;
+        let id: FactId = identity(fact_str)?;
+        if recorded.run != run || recorded.id != id {
+            return Err(invalid(
+                "canonical history header identity differs from its original fact",
+            ));
+        }
+        let Fact::ContextCompacted { baseline } = recorded.fact else {
+            return Err(invalid(
+                "canonical history header kind/locator/namespace differs from its original fact",
+            ));
+        };
+        floor_seq = sequence;
+        base = ProjectBase::Compacted {
+            sequence,
+            id,
+            run,
+            baseline,
+        };
+    }
+
+    let non_local: Option<(u64, String)> = c
+        .prepare_cached(
+            "SELECT h.sequence, h.run
+             FROM agent_session_history h INDEXED BY agent_session_history_kind
+             JOIN agent_run_specs s ON s.run=h.run
+             JOIN contents c ON c.id=s.spec_content_id
+             WHERE h.namespace_id=? AND h.kind='run_admitted'
+               AND h.sequence>? AND h.sequence<=?
+               AND (h.historical=1 OR json_extract(maka_content_text(c.payload,c.encoding),'$.origin.kind')!='local')
+             ORDER BY h.sequence DESC LIMIT 1",
+        )?
+        .query_row(params![ns_id, bind_u64(floor_seq)?, through], |r| {
+            Ok((read_u64(r, 0)?, r.get(1)?))
+        })
+        .optional()?;
+    if let Some((sequence, run_str)) = non_local {
+        let run: RunId = identity(run_str)?;
+        let source = run_source(c, history, run)?;
+        if !matches!(source.spec.origin, RunOrigin::Local) {
+            floor_seq = sequence;
+            base = if matches!(source.spec.backend, BackendSpec::Historical {}) {
+                ProjectBase::Snapshot { sequence, run }
+            } else {
+                ProjectBase::UnsupportedNonLocal { sequence, run }
+            };
+        }
+    }
+
+    let mut adj_stmt = c.prepare_cached(
+        "SELECT h.sequence, h.run, h.step
+         FROM agent_session_history h INDEXED BY agent_session_history_kind
+         JOIN agent_facts f ON f.sequence=h.sequence
+         JOIN contents b ON b.id=f.body_content_id
+         WHERE h.namespace_id=? AND h.kind='step_prepared'
+           AND h.sequence>? AND h.sequence<=?
+           AND json_array_length(maka_content_text(b.payload,b.encoding),'$.fact.adjudications')>0
+         ORDER BY h.sequence DESC",
+    )?;
+    let adj_candidates: Vec<(u64, String, Option<String>)> = adj_stmt
+        .query_map(params![ns_id, bind_u64(floor_seq)?, through], |r| {
+            Ok((read_u64(r, 0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    for (sequence, run_str, step_str) in adj_candidates {
+        let run: RunId = identity(run_str)?;
+        let step_str = step_str.ok_or_else(|| {
+            invalid("canonical history header scope differs from its original fact")
+        })?;
+        let step: StepId = identity(step_str)?;
+        let (request, _) = request_preparation(c, history, cut, run, step)?;
+        if !request.adjudications.is_empty() {
+            floor_seq = sequence;
+            base = ProjectBase::Request {
+                sequence,
+                run,
+                request: Box::new(request),
+            };
+            break;
+        }
+    }
+
+    let order = query_run_order(c, ns_id, floor_seq, floor_seq > 0, cut.through_sequence)?;
+    Ok(ProjectBasePlan { base, order })
+}
+
+pub(super) fn runs_replay_batch(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    covered: Option<u64>,
+    runs: &[(u64, RunId, u64)],
+    byte_budget: usize,
+) -> Result<RunReplayBatch, StoreError> {
+    let (owner, Some(ns_id)) = check_cut(c, history, cut)? else {
+        return Ok(RunReplayBatch {
+            entries: Vec::new(),
+            consumed: runs.len(),
+        });
+    };
+    const REPLAY_INLINE_LIMIT: u64 = 8 * 1024;
+    let through_seq = bind_u64(cut.through_sequence)?;
+    let mut entries = Vec::with_capacity(runs.len());
+    let mut batch_bytes: usize = 0;
+    let mut consumed: usize = 0;
+
+    for &(admission, run, through_rev) in runs {
+        if !entries.is_empty() && batch_bytes >= byte_budget {
+            break;
+        }
+        consumed += 1;
+        let after = match covered {
+            Some(cov) if admission <= cov => {
+                let bound = cov.min(cut.through_sequence);
+                let run_str = run.to_string();
+                let mut stmt = c.prepare_cached(
+                    "SELECT MAX(f.revision) FROM agent_session_history h
+                     JOIN agent_facts f ON f.sequence=h.sequence
+                     WHERE h.namespace_id=? AND h.run=? AND h.sequence<=?",
+                )?;
+                let rev: Option<i64> =
+                    stmt.query_row(params![ns_id, run_str, bind_u64(bound)?], |row| row.get(0))?;
+                match rev {
+                    Some(v) => {
+                        u64::try_from(v).map_err(|_| invalid("negative revision in history"))?
+                    }
+                    None => 0,
+                }
+            }
+            _ => 0,
+        };
+        if after >= through_rev {
+            continue;
+        }
+        let source = run_source(c, history, run)?;
+        if source.admission_sequence > cut.through_sequence {
+            return Err(invalid("Run was not admitted within the captured cut"));
+        }
+        if matches!(source.spec.backend, BackendSpec::Historical {}) {
+            continue;
+        }
+        let include_input = !covered.is_some_and(|cov| admission <= cov);
+        let mut view = crate::fold::RunView::admitted(run, source.spec.clone())?;
+        let mut facts = Vec::new();
+        let mut tool_calls = std::collections::BTreeMap::new();
+        let mut seen_tool_calls = std::collections::BTreeSet::new();
+        let mut step_requests = Vec::new();
+        let mut attempt_steps = std::collections::HashMap::<ModelAttemptId, StepId>::new();
+        let mut thinking_steps = std::collections::HashSet::<StepId>::new();
+        {
+            let mut stmt = c.prepare_cached(
+                "SELECT f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256
+                 FROM agent_facts f
+                 JOIN contents b ON b.id=f.body_content_id
+                 WHERE f.run=? AND f.sequence<=?
+                 ORDER BY f.revision",
+            )?;
+            let mut rows = stmt.query(params![run.to_string(), through_seq])?;
+            while let Some(row) = rows.next()? {
+                let bytes: Vec<u8> = row.get(1)?;
+                let digest: String = row.get(2)?;
+                if content_digest(&bytes) != digest {
+                    return Err(invalid("canonical history bytes corrupt"));
+                }
+                let record = decode_record(row.get(0)?, &bytes)?;
+                batch_bytes = batch_bytes
+                    .saturating_add(bytes.len())
+                    .saturating_add(std::mem::size_of::<RecordedFact>());
+                view.apply(&record)?;
+                match &record.fact {
+                    Fact::StepPrepared { step, request, .. } => {
+                        step_requests.push((*step, request.clone()));
+                    }
+                    Fact::ModelAttemptPrepared { attempt, step } => {
+                        attempt_steps.insert(*attempt, *step);
+                    }
+                    Fact::ModelObserved {
+                        attempt,
+                        part: maka_agent_facts::model::ModelPart::ToolCall { call },
+                        ..
+                    } => {
+                        let key = ToolKey {
+                            attempt: *attempt,
+                            call: call.id.clone(),
+                        };
+                        if !seen_tool_calls.insert(key.clone()) {
+                            tool_calls.remove(&key);
+                        } else {
+                            tool_calls.insert(key, call.clone());
+                        }
+                    }
+                    Fact::ModelObserved {
+                        attempt,
+                        part:
+                            maka_agent_facts::model::ModelPart::Text {
+                                text_kind: maka_agent_facts::model::TextKind::Thinking,
+                                ..
+                            },
+                        ..
+                    } => {
+                        if let Some(&step) = attempt_steps.get(attempt) {
+                            thinking_steps.insert(step);
+                        }
+                    }
+                    _ => {}
+                }
+                facts.push(record);
+            }
+        }
+        let mut content = RunContentAtCut::new_checked(
+            c,
+            owner.clone(),
+            &history.session,
+            cut.through_sequence,
+            run,
+        )?;
+        let input_bytes = if include_input {
+            let bytes = content.read_bytes(&view.spec.input)?;
+            batch_bytes = batch_bytes.saturating_add(bytes.len());
+            Some(bytes)
+        } else {
+            None
+        };
+        let mut steps = std::collections::BTreeMap::new();
+        for (step, request_ref) in step_requests {
+            let spec: RequestSpec = owned_metadata(c, run, &request_ref)?;
+            if spec.schema_version != SCHEMA_VERSION || spec.step != step {
+                return Err(invalid("request original schema/Step differs"));
+            }
+            let need_frozen =
+                spec.accounting.purpose == maka_agent_facts::context::ModelPurpose::Main;
+            let need_provenance = thinking_steps.contains(&step);
+            let step_bytes = if need_frozen {
+                usize::try_from(spec.request.bytes).unwrap_or(usize::MAX)
+            } else {
+                0
+            }
+            .saturating_add(if need_provenance {
+                usize::try_from(spec.provenance.bytes).unwrap_or(usize::MAX)
+            } else {
+                0
+            });
+            if batch_bytes.saturating_add(step_bytes) > byte_budget {
+                continue;
+            }
+            let frozen_bytes = if need_frozen {
+                let bytes = content.read_bytes(&spec.request)?;
+                batch_bytes = batch_bytes.saturating_add(bytes.len());
+                Some(bytes)
+            } else {
+                None
+            };
+            let provenance_bytes = if need_provenance {
+                let bytes = content.read_bytes(&spec.provenance)?;
+                batch_bytes = batch_bytes.saturating_add(bytes.len());
+                Some(bytes)
+            } else {
+                None
+            };
+            steps.insert(
+                step,
+                RunReplayStep {
+                    protocol: spec.protocol,
+                    protocol_version: spec.protocol_version,
+                    purpose: spec.accounting.purpose,
+                    model_id: spec.accounting.model_id,
+                    steering: spec.steering,
+                    frozen_bytes,
+                    provenance_bytes,
+                },
+            );
+        }
+        let mut inline_contents =
+            std::collections::BTreeMap::<ContentRef, std::sync::Arc<[u8]>>::new();
+        for fact in &facts {
+            if fact.revision <= after {
+                continue;
+            }
+            if let Fact::ToolResultAccepted { result, .. } = &fact.fact
+                && result.bytes <= REPLAY_INLINE_LIMIT
+                && batch_bytes.saturating_add(result.bytes as usize) <= byte_budget
+                && !inline_contents.contains_key(result)
+                && let Ok(bytes) = content.read_bytes(result)
+            {
+                let inner_ref = serde_json::from_slice::<maka_agent_facts::tool_output::AcceptedToolResult>(&bytes)
+                    .ok()
+                    .and_then(|accepted| match accepted {
+                        maka_agent_facts::tool_output::AcceptedToolResult::Local { result }
+                        | maka_agent_facts::tool_output::AcceptedToolResult::Host { result }
+                        | maka_agent_facts::tool_output::AcceptedToolResult::Operation {
+                            result: Some(result),
+                            ..
+                        } => Some(result),
+                        maka_agent_facts::tool_output::AcceptedToolResult::ObservedOperation {
+                            reply,
+                        } => maka_agent_facts::operation::result_reference(&reply).cloned(),
+                        maka_agent_facts::tool_output::AcceptedToolResult::RecoveredCell {
+                            evidence:
+                                maka_agent_facts::tool_output::CellFinalEvidence::Completed {
+                                    result,
+                                },
+                            ..
+                        } => Some(result),
+                        maka_agent_facts::tool_output::AcceptedToolResult::RecoveredCell {
+                            evidence:
+                                maka_agent_facts::tool_output::CellFinalEvidence::Interrupted {
+                                    report,
+                                },
+                            ..
+                        } => Some(report),
+                        _ => None,
+                    });
+                batch_bytes = batch_bytes.saturating_add(bytes.len());
+                inline_contents.insert(result.clone(), std::sync::Arc::from(bytes));
+                if let Some(inner) = inner_ref
+                    && inner.bytes <= REPLAY_INLINE_LIMIT
+                    && batch_bytes.saturating_add(inner.bytes as usize) <= byte_budget
+                    && !inline_contents.contains_key(&inner)
+                    && let Ok(inner_bytes) = content.read_bytes(&inner)
+                {
+                    batch_bytes = batch_bytes.saturating_add(inner_bytes.len());
+                    inline_contents.insert(inner, std::sync::Arc::from(inner_bytes));
+                }
+            }
+        }
+        entries.push(RunReplayEntry {
+            run,
+            after_revision: after,
+            view,
+            facts,
+            input_bytes,
+            tool_calls,
+            steps,
+            inline_contents,
+        });
+    }
+    Ok(RunReplayBatch { entries, consumed })
 }

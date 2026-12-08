@@ -129,7 +129,8 @@ pub async fn snapshot_prompt(
     let staging = staging(&resources, 0, cancellation).await?;
     let resident = CaptureArena::reserve_prefix(&staging.preparation, &resources)?;
     let arena = CaptureArena::new(io.clone(), resident).await?;
-    let media_capture = MediaCapture::new(io.clone(), staging.preparation.clone());
+    let media_capture =
+        MediaCapture::new(io.clone(), resources.clone(), staging.preparation.clone());
     let result = async {
         let mut builder = Builder::new_external_media(
             arena.clone(),
@@ -185,15 +186,27 @@ pub async fn snapshot_prompt(
     close_failed_arenas(&arena, media_arena.as_ref(), result).await
 }
 
-/// A sealed, text-only directory over the same arena used by the live request.
+/// A sealed canonical directory over the same arena(s) used by the live request.
 pub struct SharedSnapshot {
     layout: Layout,
     arena: CaptureArena,
+    media_arena: Option<CaptureArena>,
+    media_entries: Vec<canonical_prompt::ExternalMediaEntry>,
 }
 
 impl SharedSnapshot {
-    pub(crate) fn new(layout: Layout, arena: CaptureArena) -> Self {
-        Self { layout, arena }
+    pub(crate) fn new(
+        layout: Layout,
+        arena: CaptureArena,
+        media_arena: Option<CaptureArena>,
+        media_entries: Vec<canonical_prompt::ExternalMediaEntry>,
+    ) -> Self {
+        Self {
+            layout,
+            arena,
+            media_arena,
+            media_entries,
+        }
     }
 
     pub fn layout(&self) -> &Layout {
@@ -229,7 +242,8 @@ impl SharedSnapshot {
             + "sha256:".len()
             + 64;
         let metadata = chunk_count(&self.layout)?
-            .checked_mul(chunk_bytes)
+            .checked_add(self.media_entries.len())
+            .and_then(|blobs| blobs.checked_mul(chunk_bytes))
             .and_then(|bytes| {
                 bytes.checked_add(
                     std::mem::size_of::<ArenaBody>() + std::mem::size_of::<ArenaReader<'static>>(),
@@ -247,7 +261,7 @@ impl SharedSnapshot {
         let source = self.arena.pending(0..self.layout.byte_len);
         let body = Arc::new(ArenaBody {
             arena: self.arena,
-            media_arena: None,
+            media_arena: self.media_arena,
             access: Mutex::new(()),
             _directory: directory,
             _source: source,
@@ -258,7 +272,7 @@ impl SharedSnapshot {
         freeze_arena(
             body,
             self.layout,
-            Vec::new(),
+            self.media_entries,
             Box::pin(async { Ok(()) }),
             resources,
             cancellation,
@@ -572,6 +586,7 @@ pub async fn restore_prompt_from(
         let prompt = PreparedPrompt::from_canonical(
             body,
             arena.clone(),
+            None,
             resources,
             staging.preparation,
             resident_bytes,

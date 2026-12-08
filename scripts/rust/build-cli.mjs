@@ -218,7 +218,7 @@ const desktopApp = {
  * higher version: bump `version` only when the helper must change. Every
  * bump makes users allow "Maka Host" again.
  */
-const hostApp = { id: 'org.apache.maka.host', name: 'Maka Host', version: '2' };
+const hostApp = { id: 'org.apache.maka.host', name: 'Maka Host', version: '3' };
 
 /** `[workspace.package] version`, which every Maka crate takes. */
 export function workspaceVersion(manifest) {
@@ -259,7 +259,10 @@ export async function stageDesktopBundle(
     const contents = join(stage, 'Contents');
     await mkdir(join(contents, 'Resources'), { recursive: true });
     await writeFile(join(contents, 'Resources', 'Maka.icns'), icon);
-    await writeFile(join(contents, 'Info.plist'), infoPlist({ ...app, version, localizations }));
+    await writeFile(
+      join(contents, 'Info.plist'),
+      infoPlist({ ...app, version, localizations, icon: 'Maka' }),
+    );
     await mkdir(join(contents, 'MacOS'));
     const executable = join(contents, 'MacOS', 'maka-desktop-shell');
     for (const resource of resources) {
@@ -294,9 +297,13 @@ export async function stageDesktopBundle(
           entitlements: basename(extra) === 'maka' ? jit : undefined,
         });
       }
-      await stageHostBundle(join(dirname(shell), 'maka-host-shell'), contents, localizations, {
-        identity,
-      });
+      await stageHostBundle(
+        join(dirname(shell), 'maka-host-shell'),
+        contents,
+        localizations,
+        icon,
+        { identity },
+      );
       await chmod(stage, 0o755);
       signBundle(stage, app.id, { identity, entitlements: desktop });
       if (developerId(identity)) {
@@ -329,12 +336,14 @@ export async function stageDesktopBundle(
  * a complete bundle signature: the linker signature does not bind its plist
  * or seal its resources, and carries a build-derived identifier.
  */
-async function stageHostBundle(hostShell, contents, localizations, { identity } = {}) {
+async function stageHostBundle(hostShell, contents, localizations, icon, { identity } = {}) {
   const metadata = await lstat(hostShell);
   if (!metadata.isFile() || metadata.size === 0) {
     throw new Error(`Host shell is not a regular file: ${hostShell}`);
   }
   const host = join(contents, 'Helpers', `${hostApp.name}.app`, 'Contents');
+  await mkdir(join(host, 'Resources'), { recursive: true });
+  await writeFile(join(host, 'Resources', 'Maka.icns'), icon);
   await mkdir(join(host, 'MacOS'), { recursive: true });
   await writeFile(
     join(host, 'Info.plist'),
@@ -342,7 +351,7 @@ async function stageHostBundle(hostShell, contents, localizations, { identity } 
       ...hostApp,
       localizations,
       executable: 'maka-host-shell',
-      icon: undefined,
+      icon: 'Maka',
       extra: [
         ['LSUIElement', true],
         [
@@ -460,7 +469,7 @@ function infoPlist({
   name,
   version,
   executable = 'maka-desktop-shell',
-  icon = 'Maka',
+  icon = null,
   localizations = ['en'],
   extra = [],
 }) {
