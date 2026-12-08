@@ -197,6 +197,7 @@ import {
 import {
   browserOrder,
   desktopSidebarGroups,
+  mergeGroupedSessions,
   mergeUnreadSessions,
   selectBubbledChildren,
 } from '../../../../products/maka/workbench/app/conversationGroups';
@@ -388,7 +389,18 @@ export function createConversationUi(
   const bind = (next: ConversationShell) => {
     if (shell() !== next) shell.set(next);
   };
-  const browsing = side?.browsing ?? createBrowsing(host);
+  const browsing = side?.browsing ?? createBrowsing(host, 'agent', { sessionGroups: true });
+  if (!side) {
+    effect(() => {
+      browsing.setGroupedSessionsActive(
+        platform.idiom !== 'terminal' &&
+          browsing.filter() === 'all' &&
+          browsing.scope().kind === 'all' &&
+          sidebarPreferences.sortMode() === 'group',
+      );
+    });
+    cleanup(() => browsing.setGroupedSessionsActive(false));
+  }
   const nativeForeground = createForeground();
   const paneWindow = desktopAvailable && ownTitleBar ? currentWindow() : null;
   const foreground = () =>
@@ -1881,9 +1893,17 @@ export function createConversationUi(
   });
   const visibleWorkspaceSessions = computed(() => {
     const loaded = browsing.sessions();
+    const sortByGroup =
+      platform.idiom !== 'terminal' &&
+      browsing.filter() === 'all' &&
+      browsing.scope().kind === 'all' &&
+      sidebarPreferences.sortMode() === 'group';
     const merged =
       browsing.filter() === 'all' && browsing.scope().kind === 'all'
-        ? mergeUnreadSessions(loaded, rootUnreadSessions())
+        ? mergeUnreadSessions(
+            sortByGroup ? mergeGroupedSessions(loaded, browsing.groupedSessions()) : loaded,
+            rootUnreadSessions(),
+          )
         : loaded;
     return workspaceSessions(
       merged,
@@ -2638,12 +2658,13 @@ export function createConversationUi(
     const current = overlay();
     if (switching() || busy() || (current && current.kind !== 'sessions')) return;
     const visible = visibleWorkspaceSessions();
-    const byTime =
-      platform.idiom !== 'terminal' &&
-      browsing.filter() === 'all' &&
-      sidebarPreferences.sortMode() === 'time';
+    const mode =
+      platform.idiom !== 'terminal' && browsing.filter() === 'all'
+        ? sidebarPreferences.sortMode()
+        : 'project';
     const groups = desktopSidebarGroups(visible, browsing.projects(), bubbledChildren(), {
-      byTime,
+      mode,
+      customGroups: browsing.sessionGroups(),
       withEmpty: false,
       attachBubbles: platform.idiom !== 'terminal' && browsing.filter() === 'all',
     });
@@ -3993,7 +4014,7 @@ export function createConversationUi(
                     }
                     filesOpener={(node) => resources.attachOpener(id(), node)}
                     activeStageContext={() =>
-                      previewHandle.shown() ? (workspace()?.activeContext?.() ?? null) : null
+                      previewHandle.shown() ? (workspace()?.activeContext?.(id()) ?? null) : null
                     }
                     previewImage={previewImage}
                     previewTerminal={(ref, restoreFocus) =>

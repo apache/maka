@@ -429,6 +429,15 @@ impl Rig {
         sdk: &Client,
         runtime: &str,
     ) -> Result<DeploymentRef> {
+        self.configure_with_env(anchor, sdk, runtime, &[]).await
+    }
+    async fn configure_with_env(
+        &mut self,
+        anchor: &mut HostClient,
+        sdk: &Client,
+        runtime: &str,
+        extra_env: &[(&str, String)],
+    ) -> Result<DeploymentRef> {
         let node = node_executable().await?;
         let path = self.sandbox.workspace.join("external-codex-cli.mjs");
         tokio::fs::write(&path, include_bytes!("support/external_codex_cli.mjs"))
@@ -451,11 +460,16 @@ impl Rig {
             serde_json::from_value(source).map_err(|error| error.to_string())?;
         let external_path: Vec<String> =
             serde_json::from_value(target["path"].clone()).map_err(|error| error.to_string())?;
+        let mut env = serde_json::Map::from_iter([
+            ("FAKE_CONTROL".into(), json!(self.controller.address)),
+            ("FAKE_ROOT_PID".into(), json!(status.pid.get().to_string())),
+        ]);
+        for (key, value) in extra_env {
+            env.insert((*key).to_owned(), json!(value));
+        }
         let runtime_config = json!({
             "runtimes": {runtime: true},
-            "commands": {runtime: {"executable": node, "args":[path], "env":{
-                "FAKE_CONTROL": self.controller.address, "FAKE_ROOT_PID": status.pid.get().to_string()
-            }}}
+            "commands": {runtime: {"executable": node, "args":[path], "env": env}}
         });
         deployment
             .source
@@ -2609,15 +2623,44 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
         let cancel = rig.controller.event("ACP-manual", "cancel_pending").await?;
         let rejected = steer("unexpected", Some(&manual)).await?;
         assert_eq!(rejected["reason"], "turn_stopped", "{rejected}");
-        let error = steer("unexpected", None)
-            .await
-            .expect_err("manual stop still owns the session");
-        assert!(error.contains("agent_admission_failed"), "{error}");
+        let after_manual = steer("ACP-steer-after-manual-stop", None).await?;
+        let after_manual_msg = after_manual["messageId"]
+            .as_str()
+            .ok_or_else(|| format!("queued messageId missing: {after_manual}"))?
+            .to_owned();
+        let pending_work = query(
+            &sdk,
+            "agent",
+            "work",
+            json!({"sessionId":session,"target":{"kind":"message","messageId":after_manual_msg}}),
+        )
+        .await?;
+        assert_eq!(
+            pending_work["kind"], "pending",
+            "follow-up must stay pending while manual stop still owns the session: {pending_work}"
+        );
         rig.controller.send(
             cancel["pid"].as_u64().unwrap(),
             json!({"action":"release_cancel"}),
         )?;
         terminal_state(&sdk, &session, &manual, "cancelled").await?;
+        rig.controller
+            .event("ACP-steer-after-manual-stop", "ready")
+            .await?;
+        let after_manual_run = loop {
+            let work = query(
+                &sdk,
+                "agent",
+                "work",
+                json!({"sessionId":session,"target":{"kind":"message","messageId":after_manual_msg}}),
+            )
+            .await?;
+            if work["kind"] == "delivered" {
+                break work["execution"]["runId"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        terminal_state(&sdk, &session, &after_manual_run, "completed").await?;
         sdk.close().await?;
         rig.clients.pop();
         rig.hosts[0].quit(&mut anchor).await?;
@@ -3846,4 +3889,126 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
         Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
         Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
     }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disable() {
+    let run_scenario = |extra_env: Vec<(&'static str, String)>, expect_update: bool| async move {
+        let mut rig = Rig::new().await.expect("isolated ACP Host");
+        let update_log = rig.sandbox.directory.path().join("agy-update.log");
+        let mut env = extra_env;
+        env.push(("FAKE_AGY_UPDATE_LOG", update_log.display().to_string()));
+        let outcome = AssertUnwindSafe(async {
+            let (mut anchor, bootstrap) = phase("start Host", rig.start()).await?;
+            phase(
+                "enable Antigravity",
+                rig.configure_with_env(&mut anchor, &bootstrap, "antigravity", &env),
+            )
+            .await?;
+            bootstrap.close().await?;
+            rig.clients.pop();
+            let sdk = connect_sdk(&mut rig, &anchor).await?;
+            let (session, first_run) = phase(
+                "run first Antigravity turn",
+                launch(
+                    &sdk,
+                    &rig.sandbox.workspace,
+                    "ACP-followup",
+                    "Windows background update 1",
+                    false,
+                    "antigravity",
+                ),
+            )
+            .await?;
+            phase(
+                "first turn completes",
+                terminal_state(&sdk, &session, &first_run, "completed"),
+            )
+            .await?;
+            let count_lines = || async {
+                match tokio::fs::read_to_string(&update_log).await {
+                    Ok(text) => Ok::<_, String>(text.lines().count()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(error) => Err(error.to_string()),
+                }
+            };
+            if expect_update {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    if count_lines().await? > 0 {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err("expected Windows background agy update to run".into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            let second_run = phase(
+                "run second Antigravity turn while Host stays alive",
+                send_native(
+                    &sdk,
+                    &session,
+                    "ACP-followup",
+                    "Windows background update 2",
+                    false,
+                ),
+            )
+            .await?;
+            phase(
+                "second turn completes",
+                terminal_state(&sdk, &session, &second_run, "completed"),
+            )
+            .await?;
+            if expect_update {
+                let third_run = phase(
+                    "run third Antigravity turn to ensure second turn exited before observing log",
+                    send_native(
+                        &sdk,
+                        &session,
+                        "ACP-followup",
+                        "Windows background update 3",
+                        false,
+                    ),
+                )
+                .await?;
+                phase(
+                    "third turn completes",
+                    terminal_state(&sdk, &session, &third_run, "completed"),
+                )
+                .await?;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                count_lines().await?,
+                usize::from(expect_update),
+                "update log lines before Host shutdown",
+            );
+            sdk.close().await?;
+            rig.clients.pop();
+            phase(
+                "quit Host after background update assertions",
+                rig.hosts[0].quit(&mut anchor),
+            )
+            .await?;
+            assert_eq!(
+                count_lines().await?,
+                usize::from(expect_update),
+                "update log lines after Host shutdown",
+            );
+            Ok::<_, String>(())
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = rig.cleanup().await;
+        match outcome {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+            Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+        }
+    };
+
+    run_scenario(vec![], true).await;
+    run_scenario(vec![("agy_cli_disable_auto_update", "true".into())], false).await;
 }

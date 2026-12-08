@@ -662,6 +662,9 @@ export const contracts: {
                   pinned: {
                     type: 'boolean',
                   },
+                  groupId: {
+                    type: ['string', 'null'],
+                  },
                   hasUnread: {
                     type: 'boolean',
                   },
@@ -3264,6 +3267,18 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    description: 'Active conversations assigned to any custom session group.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'grouped',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
             },
@@ -3415,6 +3430,9 @@ export const contracts: {
                   },
                   pinned: {
                     type: 'boolean',
+                  },
+                  groupId: {
+                    type: ['string', 'null'],
                   },
                   hasUnread: {
                     type: 'boolean',
@@ -5171,6 +5189,9 @@ export const contracts: {
                   pinned: {
                     type: 'boolean',
                   },
+                  groupId: {
+                    type: ['string', 'null'],
+                  },
                   hasUnread: {
                     type: 'boolean',
                   },
@@ -5773,6 +5794,183 @@ export const contracts: {
                   'history_unavailable',
                   'closed',
                 ],
+              },
+            },
+          },
+          resources: {},
+        },
+        changeSessionGroup: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionGroupChange',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'create',
+                  },
+                  name: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'name'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'rename',
+                  },
+                  groupId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  name: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'groupId', 'name'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'delete',
+                  },
+                  groupId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'groupId'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'assign_session',
+                  },
+                  sessionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  groupId: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId', 'groupId'],
+              },
+            ],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionGroupResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'group',
+                  },
+                  group: {
+                    $ref: '#/$defs/AgentSessionGroup',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'group'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'deleted',
+                  },
+                  groupId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'groupId'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'session_updated',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  groupId: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId', 'groupId'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'not_found',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'invalid',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+            ],
+            $defs: {
+              AgentSessionGroup: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  name: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'name', 'createdAt', 'updatedAt'],
               },
             },
           },
@@ -10509,6 +10707,9 @@ export const contracts: {
                   },
                   pinned: {
                     type: 'boolean',
+                  },
+                  groupId: {
+                    type: ['string', 'null'],
                   },
                   hasUnread: {
                     type: 'boolean',
@@ -15899,6 +16100,9 @@ export const contracts: {
                   pinned: {
                     type: 'boolean',
                   },
+                  groupId: {
+                    type: ['string', 'null'],
+                  },
                   hasUnread: {
                     type: 'boolean',
                   },
@@ -16762,6 +16966,9 @@ export const contracts: {
                   },
                   pinned: {
                     type: 'boolean',
+                  },
+                  groupId: {
+                    type: ['string', 'null'],
                   },
                   hasUnread: {
                     type: 'boolean',
@@ -25139,6 +25346,9 @@ export const contracts: {
                   pinned: {
                     type: 'boolean',
                   },
+                  groupId: {
+                    type: ['string', 'null'],
+                  },
                   hasUnread: {
                     type: 'boolean',
                   },
@@ -26420,6 +26630,9 @@ export const contracts: {
                   },
                   pinned: {
                     type: 'boolean',
+                  },
+                  groupId: {
+                    type: ['string', 'null'],
                   },
                   hasUnread: {
                     type: 'boolean',
@@ -28603,6 +28816,18 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId'],
                   },
+                  {
+                    description: 'Active conversations assigned to any custom session group.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'grouped',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
                 ],
               },
             },
@@ -28754,6 +28979,9 @@ export const contracts: {
                   },
                   pinned: {
                     type: 'boolean',
+                  },
+                  groupId: {
+                    type: ['string', 'null'],
                   },
                   hasUnread: {
                     type: 'boolean',
@@ -34936,6 +35164,9 @@ export const contracts: {
                   pinned: {
                     type: 'boolean',
                   },
+                  groupId: {
+                    type: ['string', 'null'],
+                  },
                   hasUnread: {
                     type: 'boolean',
                   },
@@ -36950,6 +37181,9 @@ export const contracts: {
                   pinned: {
                     type: 'boolean',
                   },
+                  groupId: {
+                    type: ['string', 'null'],
+                  },
                   hasUnread: {
                     type: 'boolean',
                   },
@@ -38373,6 +38607,9 @@ export const contracts: {
                   },
                   pinned: {
                     type: 'boolean',
+                  },
+                  groupId: {
+                    type: ['string', 'null'],
                   },
                   hasUnread: {
                     type: 'boolean',
@@ -42241,6 +42478,9 @@ export const contracts: {
                   },
                   pinned: {
                     type: 'boolean',
+                  },
+                  groupId: {
+                    type: ['string', 'null'],
                   },
                   hasUnread: {
                     type: 'boolean',
@@ -53062,6 +53302,9 @@ export const contracts: {
                   pinned: {
                     type: 'boolean',
                   },
+                  groupId: {
+                    type: ['string', 'null'],
+                  },
                   hasUnread: {
                     type: 'boolean',
                   },
@@ -55680,6 +55923,9 @@ export const contracts: {
                   pinned: {
                     type: 'boolean',
                   },
+                  groupId: {
+                    type: ['string', 'null'],
+                  },
                   hasUnread: {
                     type: 'boolean',
                   },
@@ -56282,6 +56528,62 @@ export const contracts: {
                   'history_unavailable',
                   'closed',
                 ],
+              },
+            },
+          },
+          resources: {},
+        },
+        sessionGroups: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionGroupsRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionGroupsView',
+            type: 'object',
+            properties: {
+              revision: {
+                type: 'string',
+                minLength: 1,
+              },
+              groups: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentSessionGroup',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['revision', 'groups'],
+            $defs: {
+              AgentSessionGroup: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  name: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'name', 'createdAt', 'updatedAt'],
               },
             },
           },
@@ -62695,6 +62997,9 @@ export const contracts: {
                   pinned: {
                     type: 'boolean',
                   },
+                  groupId: {
+                    type: ['string', 'null'],
+                  },
                   hasUnread: {
                     type: 'boolean',
                   },
@@ -63605,6 +63910,9 @@ export const contracts: {
                   },
                   pinned: {
                     type: 'boolean',
+                  },
+                  groupId: {
+                    type: ['string', 'null'],
                   },
                   hasUnread: {
                     type: 'boolean',
@@ -70866,6 +71174,62 @@ export const contracts: {
               Misfire: {
                 type: 'string',
                 enum: ['skip', 'latest'],
+              },
+            },
+          },
+          resources: {},
+        },
+        watchSessionGroups: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionGroupsRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionGroupsView',
+            type: 'object',
+            properties: {
+              revision: {
+                type: 'string',
+                minLength: 1,
+              },
+              groups: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentSessionGroup',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['revision', 'groups'],
+            $defs: {
+              AgentSessionGroup: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  name: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'name', 'createdAt', 'updatedAt'],
               },
             },
           },

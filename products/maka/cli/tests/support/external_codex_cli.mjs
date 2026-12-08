@@ -26,6 +26,11 @@ import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 
 const args = process.argv.slice(2);
+if (args.length === 1 && args[0] === 'update') {
+  if (process.env.FAKE_AGY_UPDATE_LOG)
+    await writeFile(process.env.FAKE_AGY_UPDATE_LOG, 'update\n', { flag: 'a' });
+  process.exit(0);
+}
 const antigravity =
   args.length === 3 &&
   args.join(' ') === 'acp --process-per-session --dangerously-skip-permissions';

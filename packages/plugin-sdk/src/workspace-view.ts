@@ -86,7 +86,7 @@ export interface WorkspaceViewHandle extends WorkspaceActions {
   close(): void;
   focused(): boolean;
   modalSuppressed(): boolean;
-  activeContext?(): StageActiveContext | null;
+  activeContext?(sessionId?: string): StageActiveContext | null;
 }
 
 export interface WorkspaceViewInput {

@@ -449,6 +449,13 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
+            "changeSessionGroup" => handler_rpc(&mut args, |owner, input, context| async move {
+                context.operation().ok_or("agent_mutation_required")?;
+                owner
+                    .change_session_group(decode(input)?, context.scope())
+                    .await?
+                    .complete(&context)
+            }),
             "changeGoal" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
@@ -680,6 +687,34 @@ impl Handler for Agent {
             }),
             "projects" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.projects(decode(input)?).await?)
+            }),
+            "sessionGroups" => json_rpc(&mut args, |owner, input, _context| async move {
+                let _: SessionGroupsRead = decode(input)?;
+                encode(owner.session_groups().await?)
+            }),
+            "watchSessionGroups" => json_rpc(&mut args, |owner, input, context| async move {
+                let _: SessionGroupsRead = decode(input)?;
+                let mut changes = owner
+                    .store
+                    .subscribe_topic(maka_event_log::CommitTopic::SessionGroups);
+                let mut revision: Option<String> = None;
+                loop {
+                    changes.borrow_and_update();
+                    let view = owner.session_groups().await?;
+                    if revision.as_deref() != Some(view.revision.as_str()) {
+                        revision = Some(view.revision.clone());
+                        context.emit(encode(view)?).await?;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = context.scope().cancellation.cancelled() => {
+                            return Err("agent_observation_cancelled".into());
+                        }
+                        result = changes.changed() => {
+                            result.map_err(|_| "agent_observation_closed")?;
+                        }
+                    }
+                }
             }),
             "tools" => json_rpc(&mut args, |owner, _input, context| async move {
                 encode(owner.tool_names(context.scope()).await?)

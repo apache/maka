@@ -30,7 +30,7 @@ import {
   menuDetailTextStyle,
 } from './ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
-import { message, renderText } from './text';
+import { errorText, message, renderText } from './text';
 import { toast } from './toastStore';
 import { tr } from './locale';
 import {
@@ -74,16 +74,32 @@ import {
 } from './ui';
 import { createDropSession, DragGhostOverlay } from './dragDrop';
 import { Icon } from './Icon';
-import type { Browsing, BrowserProject, BrowserScope, BrowserWorkspace } from './browsing';
+import type {
+  Browsing,
+  BrowserProject,
+  BrowserScope,
+  BrowserSessionGroup,
+  BrowserWorkspace,
+} from './browsing';
+import { useHost } from './host';
 import { ProjectMenuItems } from './ProjectActions';
 import type { SidebarProjectRemoveTarget } from './projectRegistration';
 import { SessionActions } from './SessionActions';
+import {
+  SessionGroupCreateDialog,
+  SessionGroupDeleteDialog,
+  SessionGroupMenuItems,
+  SessionGroupRenameDialog,
+  SessionMoveToGroupDialog,
+} from './SessionGroupActions';
+import { assignSessionToGroup } from './sessionGroups';
 import { evaluateAutoLoad, type AutoLoadRequest } from './scopedRoots';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 
 import {
   desktopSidebarGroups,
   groupWorkspace,
+  mergeGroupedSessions,
   mergeUnreadSessions,
   projectSessionLimit,
   projectUnreadSessions,
@@ -240,6 +256,7 @@ function ConversationSortSwitch(props: {
 }) {
   const options = (): readonly { value: SidebarSortMode; label: string }[] => [
     { value: 'project', label: tr('Group conversations by project') },
+    { value: 'group', label: tr('Group conversations by group') },
     { value: 'time', label: tr('Group conversations by time') },
   ];
   return (
@@ -333,6 +350,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const rowHeight = () => (compact() ? 32 : platform.idiom === 'terminal' ? 48 : 36);
   const navigationRowHeight = () => (platform.idiom === 'terminal' && !compact() ? 40 : 32);
   const browser = props.browsing;
+  const host = useHost();
   const unreadSummary = computed<UnreadSummary>(() => {
     if (props.unread) return props.unread();
     const bot = props.botSession?.() ?? null;
@@ -349,13 +367,26 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       summary.bot !== null || summary.sessions.some((session) => Boolean(session.tailMessageId))
     );
   };
+  const sortMode = (): SidebarSortMode =>
+    platform.idiom !== 'terminal' && browser.filter() === 'all'
+      ? sidebarPreferences.sortMode()
+      : 'project';
+  const sortByTime = () => sortMode() === 'time';
+  const sortByGroup = () => sortMode() === 'group';
+  const showProjectsSection = () =>
+    platform.idiom !== 'terminal' && browser.filter() === 'all' && sortMode() === 'project';
+  const showGroupsSection = () =>
+    platform.idiom !== 'terminal' && browser.filter() === 'all' && sortMode() === 'group';
   const visibleSessions = computed(() => {
     const bot = props.botSession?.() ?? null;
     const loaded = browser.sessions();
     const rootUnread = props.rootUnread?.() ?? [];
     const merged =
       browser.filter() === 'all' && browser.scope().kind === 'all'
-        ? mergeUnreadSessions(loaded, rootUnread)
+        ? mergeUnreadSessions(
+            sortByGroup() ? mergeGroupedSessions(loaded, browser.groupedSessions()) : loaded,
+            rootUnread,
+          )
         : loaded;
     return workspaceSessions(merged, bot, browser.filter(), platform.idiom !== 'terminal');
   });
@@ -391,12 +422,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const moreFeaturesOpen = signal(false);
   const addingProject = () => Boolean(props.addingProject?.());
   const setMoreFeaturesOpen = (open: boolean) => moreFeaturesOpen.set(open);
-  const sortByTime = () =>
-    platform.idiom !== 'terminal' &&
-    browser.filter() === 'all' &&
-    sidebarPreferences.sortMode() === 'time';
-  const showProjectsSection = () =>
-    platform.idiom !== 'terminal' && browser.filter() === 'all' && !sortByTime();
+  const groupDialog = signal<
+    | { kind: 'create' }
+    | { kind: 'rename'; group: BrowserSessionGroup }
+    | { kind: 'delete'; group: BrowserSessionGroup }
+    | { kind: 'move'; sessionId: string; currentGroupId: string | null }
+    | null
+  >(null);
+  const groupBusyCount = signal(0);
+  const groupBusy = () => groupBusyCount() > 0;
   const actions = signal<{
     session: SessionActionTarget;
     origin: string | null;
@@ -490,18 +524,37 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const projectsById = computed(
     () => new Map(browser.projects().map((project) => [project.reference.id, project])),
   );
+  type SessionDropTarget =
+    | { kind: 'pin' }
+    | { kind: 'unpin' }
+    | { kind: 'group'; groupId: string }
+    | { kind: 'ungroup' }
+    | { kind: 'row'; sessionId: string };
+  type ResolvedDropTarget =
+    | { kind: 'pin'; label: string }
+    | { kind: 'unpin'; label: string }
+    | { kind: 'group'; groupId: string; label: string }
+    | { kind: 'ungroup'; label: string };
+  const draggingGroupedSession = signal(false);
   const groups = computed(() => {
     const raw = desktopSidebarGroups(visibleSessions(), browser.projects(), bubbledChildren(), {
-      byTime: sortByTime(),
+      mode: sortMode(),
+      customGroups: browser.sessionGroups(),
       withEmpty: browser.filter() === 'all',
       attachBubbles: browser.filter() === 'all' && platform.idiom !== 'terminal',
+      showEmptyUngrouped: sortByGroup() && draggingGroupedSession(),
     });
     return raw.map((group): WorkspaceGroup => {
       const name = group.pinned
         ? tr('Pinned')
         : group.key === 'time:recent'
           ? tr('Recent')
-          : (group.project?.name ?? (group.path!.split('/').filter(Boolean).at(-1) || group.path!));
+          : group.key === 'ungrouped'
+            ? tr('Ungrouped')
+            : group.customGroup
+              ? group.customGroup.name
+              : (group.project?.name ??
+                (group.path!.split('/').filter(Boolean).at(-1) || group.path!));
       return { ...group, name };
     });
   });
@@ -520,19 +573,119 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     return last;
   });
   const groupsById = computed(() => new Map(groups().map((group) => [group.key, group])));
-  const sessionDrop = createDropSession<AgentSession, { kind: 'pin' | 'unpin' }>({
+  const sessionGroupById = computed(() => {
+    const map = new Map<string, WorkspaceGroup>();
+    for (const group of groups()) {
+      for (const id of group.sessions) map.set(id, group);
+    }
+    return map;
+  });
+  const resolveDropTarget = (data: SessionDropTarget): ResolvedDropTarget | null => {
+    if (data.kind === 'pin') return { kind: 'pin', label: tr('Pinned') };
+    if (data.kind === 'unpin') return { kind: 'unpin', label: tr('Unpin') };
+    if (data.kind === 'ungroup') return { kind: 'ungroup', label: tr('Ungrouped') };
+    if (data.kind === 'group') {
+      const target = browser.sessionGroups().find((item) => item.id === data.groupId);
+      return target ? { kind: 'group', groupId: target.id, label: target.name } : null;
+    }
+    if (!sortByGroup()) return null;
+    const enclosing = sessionGroupById().get(data.sessionId);
+    if (!enclosing) return null;
+    if (enclosing.pinned) return { kind: 'pin', label: tr('Pinned') };
+    if (enclosing.customGroup) {
+      return {
+        kind: 'group',
+        groupId: enclosing.customGroup.id,
+        label: enclosing.customGroup.name,
+      };
+    }
+    if (enclosing.key === 'ungrouped') return { kind: 'ungroup', label: tr('Ungrouped') };
+    return null;
+  };
+  const runGroupAssignment = (
+    session: AgentSession,
+    groupId: string | null,
+    unpinFirst: boolean,
+  ) => {
+    void (async () => {
+      groupBusyCount.set(groupBusyCount() + 1);
+      try {
+        if (unpinFirst && session.pinned) {
+          await props.changeSession(
+            { kind: 'unpin', session: sessionActionTarget(session) },
+            props.selected(),
+          );
+        }
+        await assignSessionToGroup(host, session.id, groupId);
+        if (groupId !== null && collapsed().has(`custom:${groupId}`)) {
+          const next = new Set(collapsed());
+          next.delete(`custom:${groupId}`);
+          collapsed.set(next);
+        }
+      } catch (reason) {
+        toast.show({
+          id: 'workbench.session-group-error',
+          tone: 'danger',
+          message: renderText(errorText(reason, 'Could not update the conversation group.')),
+        });
+      } finally {
+        if (alive) groupBusyCount.set(Math.max(0, groupBusyCount() - 1));
+      }
+    })();
+  };
+  const sessionDrop = createDropSession<AgentSession, SessionDropTarget>({
     canDrop: (session, target) => {
-      if (session.archived) return false;
-      return target.data.kind === 'pin' ? !session.pinned : session.pinned;
+      if (session.archived || props.connectionLost() || groupBusy()) return false;
+      const resolved = resolveDropTarget(target.data);
+      if (!resolved) return false;
+      if (resolved.kind === 'pin') return !session.pinned;
+      if (resolved.kind === 'unpin') return session.pinned;
+      if (resolved.kind === 'group') {
+        return session.pinned || (session.groupId ?? null) !== resolved.groupId;
+      }
+      return session.pinned || Boolean(session.groupId);
+    },
+    onHoverDwell: (target) => {
+      const resolved = resolveDropTarget(target.data);
+      if (resolved?.kind !== 'group') return false;
+      const key = `custom:${resolved.groupId}`;
+      if (!collapsed().has(key)) return false;
+      const next = new Set(collapsed());
+      next.delete(key);
+      collapsed.set(next);
+      return true;
     },
     onDrop: (session, target) => {
-      void props.changeSession(
-        { kind: target.data.kind, session: sessionActionTarget(session) },
-        props.selected(),
-      );
+      const resolved = resolveDropTarget(target.data);
+      if (!resolved) return;
+      if (resolved.kind === 'pin' || resolved.kind === 'unpin') {
+        void props.changeSession(
+          { kind: resolved.kind, session: sessionActionTarget(session) },
+          props.selected(),
+        );
+        return;
+      }
+      if (resolved.kind === 'group') {
+        runGroupAssignment(session, resolved.groupId, session.pinned);
+        return;
+      }
+      runGroupAssignment(session, null, session.pinned);
     },
   });
+  effect(() => {
+    const active = sessionDrop.state();
+    draggingGroupedSession.set(Boolean(active?.item.groupId));
+  });
   const isDropTargetHovered = (id: string) => sessionDrop.hoveredTargetId() === id;
+  const activeResolvedDropTarget = computed(() => {
+    const target = sessionDrop.state()?.target;
+    return target ? resolveDropTarget(target.data) : null;
+  });
+  const hoveredCustomGroupId = () => {
+    const resolved = activeResolvedDropTarget();
+    return resolved?.kind === 'group' ? resolved.groupId : null;
+  };
+  const hoveredUngrouped = () => activeResolvedDropTarget()?.kind === 'ungroup';
   const renderedSessionIds = computed(() =>
     platform.idiom === 'terminal'
       ? new Set(visibleSessions().map((session) => session.id))
@@ -557,11 +710,27 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     const items: string[] = [];
     const includeProjectsSection = showProjectsSection();
+    const includeGroupsSection = showGroupsSection();
+    const hasCustomGroups = browser.sessionGroups().length > 0;
     let projectsSectionInserted = false;
+    let groupsSectionInserted = false;
     for (const group of groups()) {
       if (includeProjectsSection && !group.pinned && !projectsSectionInserted) {
         items.push('section:projects');
         projectsSectionInserted = true;
+      }
+      if (includeGroupsSection && !group.pinned && !groupsSectionInserted) {
+        items.push('section:groups');
+        if (
+          !hasCustomGroups &&
+          browser.sessionGroupsLoaded() &&
+          !browser.loading() &&
+          !browser.error() &&
+          !browser.sessionGroupsError()
+        ) {
+          items.push('empty:groups');
+        }
+        groupsSectionInserted = true;
       }
       const heading = `group:${group.key}`;
       if (collapsed().has(group.key)) {
@@ -580,6 +749,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       items.push('section:projects');
       if (!browser.loading() && !browser.hasMore() && !browser.error() && !browser.projectError())
         items.push('empty:projects');
+    }
+    if (includeGroupsSection && !groupsSectionInserted) {
+      items.push('section:groups');
+      if (
+        !hasCustomGroups &&
+        browser.sessionGroupsLoaded() &&
+        !browser.loading() &&
+        !browser.error() &&
+        !browser.sessionGroupsError()
+      )
+        items.push('empty:groups');
     }
     return items;
   });
@@ -1419,13 +1599,21 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         when={
           rowIds().length > 0 &&
           !props.connectionLost() &&
-          Boolean(browser.error() || browser.projectError())
+          Boolean(
+            browser.error() ||
+              browser.projectError() ||
+              (sortByGroup() && browser.sessionGroupsError()),
+          )
         }
       >
         <InlineCallout
           surface="chrome"
           tone="danger"
-          message={String(browser.error() || browser.projectError())}
+          message={String(
+            browser.error() ||
+              browser.projectError() ||
+              (sortByGroup() ? browser.sessionGroupsError() : ''),
+          )}
           action={{ label: tr('Refresh'), onPress: inputAction(refresh, null) }}
         />
       </If>
@@ -1433,11 +1621,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         active={() => {
           const s = sessionDrop.state();
           if (!s) return null;
+          const resolved = s.target ? resolveDropTarget(s.target.data) : null;
           return {
             label: s.label,
             point: s.point,
             icon: sessionDrop.icon(),
-            targetLabel: s.target?.label,
+            targetLabel: resolved?.label ?? s.target?.label,
           };
         }}
       />
@@ -1512,7 +1701,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             }}
           >
             <If
-              when={!props.connectionLost() && Boolean(browser.error() || browser.projectError())}
+              when={
+                !props.connectionLost() &&
+                Boolean(
+                  browser.error() ||
+                    browser.projectError() ||
+                    (sortByGroup() && browser.sessionGroupsError()),
+                )
+              }
               else={
                 <If when={!browser.loading()} else={<SidebarListSkeleton />}>
                   <Text style={{ color: C.muted }}>
@@ -1527,7 +1723,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 compact
                 surface="chrome"
                 tone="danger"
-                title={String(browser.error() || browser.projectError())}
+                title={String(
+                  browser.error() ||
+                    browser.projectError() ||
+                    (sortByGroup() ? browser.sessionGroupsError() : ''),
+                )}
                 retry={inputAction(refresh, null)}
                 retryLabel={tr('Refresh browser')}
               />
@@ -1702,6 +1902,62 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   </View>
                 );
               }
+              if (key() === 'section:groups') {
+                const unpinHovered = () => isDropTargetHovered('drop:groups');
+                return (
+                  <View
+                    ref={sessionDrop.registerTarget(
+                      'drop:groups',
+                      { kind: 'unpin' },
+                      { label: tr('Unpin'), priority: 10, clip: 'list' },
+                    )}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      height: 28,
+                      marginTop: key() === rowIds()[0] ? 0 : 8,
+                      borderRadius: radius(8),
+                      borderWidth: lineWidth(),
+                      borderColor: unpinHovered() ? C.accent : 'transparent',
+                      backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
+                    }}
+                  >
+                    <View style={{ flex: 1, minWidth: 0, paddingLeft: 8 }}>
+                      <Text role="header" style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}>
+                        {tr('Groups')}
+                      </Text>
+                    </View>
+                    <Button
+                      accessibilityLabel={tr('New group')}
+                      tooltip={textTooltip(() => tr('New group'))}
+                      disabled={props.connectionLost() || groupBusy()}
+                      onPress={() => groupDialog.set({ kind: 'create' })}
+                      style={{
+                        width: 32,
+                        height: 28,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        borderRadius: radius(8),
+                      }}
+                      hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                      activeStyle={{ backgroundColor: stateLayer('press') }}
+                      focusStyle={quietFocusStyle()}
+                      disabledStyle={controlDisabledStyle}
+                    >
+                      <Icon name="plus" color={C.muted} />
+                    </Button>
+                  </View>
+                );
+              }
+              if (key() === 'empty:groups') {
+                return (
+                  <View style={{ height: 28, justifyContent: 'center', paddingHorizontal: 8 }}>
+                    <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+                      {tr('No groups yet.')}
+                    </Text>
+                  </View>
+                );
+              }
               if (key().startsWith('show-more:')) {
                 const groupKey = key().slice('show-more:'.length);
                 const open = () => expanded().has(groupKey);
@@ -1730,7 +1986,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         flexDirection: 'row',
                         alignItems: 'center',
                         gap: 6,
-                        paddingLeft: showProjectsSection() ? 8 + projectIndent : 8,
+                        paddingLeft:
+                          showProjectsSection() || groupKey.startsWith('custom:')
+                            ? 8 + projectIndent
+                            : 8,
                         paddingRight: 8,
                         borderRadius: radius(8),
                       }}
@@ -1775,6 +2034,177 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         {group().name}
                       </Text>
                     </View>
+                  );
+                }
+                if (initialGroup.key === 'ungrouped') {
+                  const ungroupedDropHovered = () => hoveredUngrouped();
+                  const open = () => !collapsed().has(group().key);
+                  const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
+                  return (
+                    <View
+                      ref={sessionDrop.registerTarget(
+                        'drop:ungrouped',
+                        { kind: 'ungroup' },
+                        { label: tr('Ungrouped'), priority: 20, clip: 'list' },
+                      )}
+                      onLayout={() => sessionDrop.invalidate()}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        height: 28,
+                        marginTop: key() === rowIds()[0] ? 0 : 8,
+                        borderRadius: radius(8),
+                        borderWidth: lineWidth(),
+                        borderColor: ungroupedDropHovered() ? C.accent : 'transparent',
+                        backgroundColor: ungroupedDropHovered()
+                          ? stateLayer('selected')
+                          : 'transparent',
+                      }}
+                    >
+                      <Button
+                        accessibilityLabel={tr(open() ? 'Collapse {name}' : 'Expand {name}', {
+                          name: group().name,
+                        })}
+                        onPress={inputAction(toggleGroup, group().key)}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          height: 28,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 6,
+                          paddingHorizontal: 8,
+                          borderRadius: radius(8),
+                        }}
+                        surface="subtle"
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Text
+                          role="header"
+                          style={[
+                            sectionHeaderTextStyle(),
+                            { flex: 1, minWidth: 0 },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {group().name}
+                        </Text>
+                        <If when={!open() && groupHasUnread()}>
+                          <Icon name="unread" color={C.accentText} />
+                        </If>
+                        <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
+                      </Button>
+                    </View>
+                  );
+                }
+                if (initialGroup.customGroup) {
+                  const customId = initialGroup.customGroup.id;
+                  const open = () => !collapsed().has(group().key);
+                  const afterGroupsSection = () =>
+                    rowIds()[rowIds().indexOf(key()) - 1] === 'section:groups';
+                  const groupUnread = () =>
+                    projectUnreadSessions(group(), [
+                      ...unreadSummary().sessions,
+                      ...sessionsById().values(),
+                    ]);
+                  const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
+                  const canMarkRead = () =>
+                    Boolean(props.markSessionsRead) && groupUnread().length > 0;
+                  const customDropHovered = () => hoveredCustomGroupId() === customId;
+                  const currentGroupObj = () =>
+                    browser.sessionGroups().find((item) => item.id === customId) ?? null;
+                  const row = (
+                    <View
+                      ref={sessionDrop.registerTarget(
+                        `drop:custom:${customId}`,
+                        { kind: 'group', groupId: customId },
+                        { label: initialGroup.customGroup.name, priority: 20, clip: 'list' },
+                      )}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        height: 32,
+                        marginTop: key() === rowIds()[0] || afterGroupsSection() ? 0 : 8,
+                        borderRadius: radius(8),
+                        borderWidth: lineWidth(),
+                        borderColor: customDropHovered() ? C.accent : 'transparent',
+                        backgroundColor: customDropHovered()
+                          ? stateLayer('selected')
+                          : 'transparent',
+                      }}
+                    >
+                      <Button
+                        accessibilityLabel={tr(open() ? 'Collapse {name}' : 'Expand {name}', {
+                          name: group().name,
+                        })}
+                        onPress={inputAction(toggleGroup, group().key)}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          height: 32,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 8,
+                          paddingHorizontal: 8,
+                          borderRadius: radius(8),
+                        }}
+                        surface="subtle"
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Icon
+                          name={open() ? 'folderOpen' : 'folder'}
+                          size={16}
+                          color={C.secondary}
+                        />
+                        <Text
+                          style={[
+                            {
+                              fontSize: fontSizes.body,
+                              lineHeight: 20,
+                              fontWeight: fontWeights.medium,
+                              color: C.text,
+                              flex: 1,
+                              minWidth: 0,
+                            },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {group().name}
+                        </Text>
+                        <If when={!open() && groupHasUnread()}>
+                          <Icon name="unread" color={C.accentText} />
+                        </If>
+                        <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
+                      </Button>
+                    </View>
+                  );
+                  return (
+                    <ContextMenu
+                      disabled={props.switching() || props.connectionLost() || groupBusy()}
+                      offset={4}
+                      margin={8}
+                      popupStyle={floatingStyle()}
+                      trigger={row}
+                    >
+                      <SessionGroupMenuItems
+                        name={group().name}
+                        canMarkRead={canMarkRead()}
+                        markReadDisabled={props.connectionLost() || Boolean(props.markingRead?.())}
+                        onMarkRead={() => {
+                          const targets = groupUnread();
+                          if (targets.length > 0) props.markSessionsRead?.(targets);
+                        }}
+                        onRename={() => {
+                          const target = currentGroupObj();
+                          if (target) groupDialog.set({ kind: 'rename', group: target });
+                        }}
+                        onDelete={() => {
+                          const target = currentGroupObj();
+                          if (!target) return;
+                          groupDialog.set({ kind: 'delete', group: target });
+                        }}
+                      />
+                    </ContextMenu>
                   );
                 }
                 const open = () => !collapsed().has(group().key);
@@ -1832,7 +2262,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const hasMenu = () =>
                   projectRow() && (canCreate() || canMarkRead() || canRename() || canRemove());
                 const dropId = `drop:group:${group().key}`;
-                const groupDropHovered = () => isDropTargetHovered(dropId);
+                const groupDropHovered = () =>
+                  isDropTargetHovered(dropId) ||
+                  (pinned && activeResolvedDropTarget()?.kind === 'pin');
                 const row = (
                   <View
                     ref={sessionDrop.registerTarget(
@@ -2016,6 +2448,25 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         : undefined
                     }
                     markReadDisabled={props.connectionLost() || Boolean(props.markingRead?.())}
+                    onMoveToGroup={
+                      platform.idiom !== 'terminal' && !current.archived && !nestedRows().has(key())
+                        ? () =>
+                            groupDialog.set({
+                              kind: 'move',
+                              sessionId: current.id,
+                              currentGroupId: current.groupId ?? null,
+                            })
+                        : undefined
+                    }
+                    onRemoveFromGroup={
+                      platform.idiom !== 'terminal' &&
+                      !current.archived &&
+                      !nestedRows().has(key()) &&
+                      Boolean(current.groupId)
+                        ? () => runGroupAssignment(current, null, false)
+                        : undefined
+                    }
+                    groupActionDisabled={props.connectionLost() || groupBusy()}
                     select={(action) => showActions({ ...target, action })}
                   />
                 );
@@ -2056,7 +2507,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     : '',
                   branchCaption(current),
                   pinnedFrom ||
-                    (current.pinned || sortByTime() ? workspaceLabel(current.workspace) : ''),
+                    (current.pinned || sortByTime() || sortByGroup()
+                      ? workspaceLabel(current.workspace)
+                      : ''),
                 ]
                   .filter(Boolean)
                   .join(' · ');
@@ -2084,7 +2537,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       ? 'time'
                       : null;
               const nested = () => platform.idiom !== 'terminal' && nestedRows().has(key());
-              const inProject = () => showProjectsSection() && !pinnedRows().has(key());
+              const inProject = () =>
+                (showProjectsSection() && !pinnedRows().has(key())) ||
+                Boolean(sessionGroupById().get(key())?.customGroup);
               const nestedOffset = () => (inProject() ? projectIndent : 0);
               return (
                 <View>
@@ -2114,6 +2569,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     onOpenChange={({ open }) => menuOpen.set(open)}
                     trigger={
                       <View
+                        ref={sessionDrop.registerTarget(
+                          `drop:row:${key()}`,
+                          { kind: 'row', sessionId: key() },
+                          { priority: 15, clip: 'list' },
+                        )}
                         style={{
                           flexDirection: 'row',
                           height: rowHeight(),
@@ -2163,6 +2623,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   session()!.archived ||
                                   isBubble() ||
                                   browser.filter() !== 'all' ||
+                                  props.connectionLost() ||
+                                  groupBusy() ||
                                   props.switching(),
                               }),
                             )}
@@ -2521,6 +2983,49 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   ? () => props.openBeside?.(target.session.id)
                   : undefined
               }
+            />
+          );
+        }}
+      </Each>
+      <Each of={groupDialog() ? [groupDialog()!] : []} key={(dialog) => dialog}>
+        {(item) => {
+          const dialog = item();
+          const closeDialog = () => groupDialog.set(null);
+          if (dialog.kind === 'create') {
+            return (
+              <SessionGroupCreateDialog
+                blocked={() => props.connectionLost() || groupBusy()}
+                close={closeDialog}
+              />
+            );
+          }
+          if (dialog.kind === 'rename') {
+            return (
+              <SessionGroupRenameDialog
+                group={dialog.group}
+                blocked={() => props.connectionLost() || groupBusy()}
+                close={closeDialog}
+              />
+            );
+          }
+          if (dialog.kind === 'delete') {
+            return (
+              <SessionGroupDeleteDialog
+                group={dialog.group}
+                blocked={() => props.connectionLost() || groupBusy()}
+                close={closeDialog}
+              />
+            );
+          }
+          return (
+            <SessionMoveToGroupDialog
+              sessionId={dialog.sessionId}
+              currentGroupId={dialog.currentGroupId}
+              groups={() => browser.sessionGroups()}
+              groupsLoaded={() => browser.sessionGroupsLoaded()}
+              groupsError={() => browser.sessionGroupsError()}
+              blocked={() => props.connectionLost() || groupBusy()}
+              close={closeDialog}
             />
           );
         }}

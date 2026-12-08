@@ -226,6 +226,10 @@ struct CapsuleManifest {
     remote_relay_configured: bool,
     #[serde(default)]
     maka_server: Option<maka_server_compat::Fixture>,
+    #[serde(default)]
+    session_group_id: Option<String>,
+    #[serde(default)]
+    session_group_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2183,6 +2187,30 @@ async fn produce_capsule(
         .await;
         assert_eq!(goal_created["kind"], "committed", "{goal_created}");
         let goal_id = goal_created["goalId"].as_str().unwrap().to_owned();
+        let session_group_name = format!("Compat Group {nonce}");
+        let group_created = call(
+            &client,
+            "agent",
+            "changeSessionGroup",
+            json!({ "kind": "create", "name": &session_group_name }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(group_created["kind"], "group", "{group_created}");
+        let session_group_id = group_created["group"]["id"].as_str().unwrap().to_owned();
+        let group_assigned = call(
+            &client,
+            "agent",
+            "changeSessionGroup",
+            json!({
+                "kind": "assign_session",
+                "sessionId": &primary_session_id,
+                "groupId": &session_group_id,
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(group_assigned["kind"], "session_updated", "{group_assigned}");
         let mut publication = client.publication().await.unwrap();
         host.quit(&mut client).await.expect("Host quit");
         let legacy_pairing_revision = if force_bundle_update {
@@ -2292,6 +2320,8 @@ async fn produce_capsule(
             project_mcp_trusted: true,
             remote_relay_configured: true,
             maka_server,
+            session_group_id: Some(session_group_id),
+            session_group_name: Some(session_group_name),
         }
     })
     .catch_unwind()
@@ -3876,6 +3906,94 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert_eq!(rebound["enabled"], true, "{rebound}");
             assert!(rebound["epoch"].as_u64().unwrap() > grant["epoch"].as_u64().unwrap());
         }
+
+        let groups_view = call(
+            &client,
+            "agent",
+            "sessionGroups",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        let groups_list = groups_view["groups"].as_array().expect("groups array");
+        if let Some(expected_group_id) = &manifest.session_group_id {
+            let found = groups_list
+                .iter()
+                .find(|g| g["id"].as_str() == Some(expected_group_id.as_str()))
+                .expect("persisted session group survives upgrade");
+            if let Some(expected_name) = &manifest.session_group_name {
+                assert_eq!(found["name"].as_str(), Some(expected_name.as_str()));
+            }
+            let grouped_page = call(
+                &client,
+                "agent",
+                "list",
+                json!({
+                    "kind": "agent",
+                    "filter": "all",
+                    "rootsOnly": true,
+                    "scope": { "kind": "grouped" },
+                    "position": { "kind": "start" },
+                }),
+                Attachments::new(),
+            )
+            .await;
+            let grouped_rows = grouped_page["sessions"].as_array().expect("grouped sessions");
+            let primary_row = grouped_rows
+                .iter()
+                .find(|s| s["id"].as_str() == Some(manifest.primary_session_id.as_str()))
+                .expect("primary session preserved in grouped scope after upgrade");
+            assert_eq!(
+                primary_row["groupId"].as_str(),
+                Some(expected_group_id.as_str())
+            );
+        }
+        let post_group_name = format!("Post Upgrade Group {post_nonce}");
+        let post_group = call(
+            &client,
+            "agent",
+            "changeSessionGroup",
+            json!({ "kind": "create", "name": &post_group_name }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(post_group["kind"], "group", "{post_group}");
+        let post_group_id = post_group["group"]["id"].as_str().unwrap().to_owned();
+        let moved = call(
+            &client,
+            "agent",
+            "changeSessionGroup",
+            json!({
+                "kind": "assign_session",
+                "sessionId": &manifest.primary_session_id,
+                "groupId": &post_group_id,
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(moved["kind"], "session_updated", "{moved}");
+        let renamed_group = call(
+            &client,
+            "agent",
+            "changeSessionGroup",
+            json!({
+                "kind": "rename",
+                "groupId": &post_group_id,
+                "name": format!("{post_group_name} Renamed"),
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(renamed_group["kind"], "group", "{renamed_group}");
+        let deleted_group = call(
+            &client,
+            "agent",
+            "changeSessionGroup",
+            json!({ "kind": "delete", "groupId": &post_group_id }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(deleted_group["kind"], "deleted", "{deleted_group}");
 
         // The mirror can briefly hold its own local session during replay.
         host.retire(&mut client, &address).await.expect("Host retire");

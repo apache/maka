@@ -311,6 +311,83 @@ pub async fn clipboard_text_change(seen: Option<f64>) -> Result<ClipboardChange,
     blocking(move || read_clipboard_change(seen)).await
 }
 
+#[cfg(windows)]
+fn windows_frontmost_application() -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::core::{Owned, PWSTR};
+
+    // SAFETY: GetForegroundWindow returns either null or a current window handle.
+    let window = unsafe { GetForegroundWindow() };
+    if window.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: pid is a valid writable u32 pointer.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    // SAFETY: OpenProcess returns a process handle owned by the caller when Ok.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    // SAFETY: handle is a valid owned process handle just returned by OpenProcess.
+    let handle = unsafe { Owned::new(handle) };
+    let mut buffer = vec![0u16; 1024];
+    let mut len = buffer.len() as u32;
+    // SAFETY: buffer is writable for len UTF-16 code units.
+    unsafe {
+        QueryFullProcessImageNameW(
+            *handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()?;
+    if len == 0 || (len as usize) >= buffer.len() {
+        return None;
+    }
+    let image = OsString::from_wide(&buffer[..len as usize]);
+    Path::new(&image)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+}
+
+pub async fn frontmost_application() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        blocking(|| {
+            objc2::rc::autoreleasepool(|_| {
+                let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
+                let pid = u32::try_from(app.processIdentifier()).ok()?;
+                if pid == 0 || pid == std::process::id() {
+                    return None;
+                }
+                app.bundleIdentifier()
+                    .or_else(|| app.localizedName())
+                    .map(|value| value.to_string())
+                    .filter(|value| !value.trim().is_empty())
+            })
+        })
+        .await
+    }
+    #[cfg(windows)]
+    {
+        blocking(windows_frontmost_application).await
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Ok(None)
+    }
+}
+
 #[derive(Clone, JsObject)]
 pub struct ClipboardEntry {
     pub format: String,

@@ -20,7 +20,7 @@
 import { platform, signal, Storage } from 'nsh';
 
 export type SidebarFeature = 'bot' | 'automations' | 'rooms' | 'computers';
-export type SidebarSortMode = 'project' | 'time';
+export type SidebarSortMode = 'project' | 'group' | 'time';
 
 export const ALL_SIDEBAR_FEATURES: readonly SidebarFeature[] = [
   'bot',
@@ -31,7 +31,7 @@ export const ALL_SIDEBAR_FEATURES: readonly SidebarFeature[] = [
 export const DEFAULT_PINNED_SIDEBAR_FEATURES: readonly SidebarFeature[] = ['bot', 'automations'];
 
 const VALID_FEATURES = new Set<string>(ALL_SIDEBAR_FEATURES);
-const VALID_SORT_MODES = new Set<string>(['project', 'time']);
+const VALID_SORT_MODES = new Set<string>(['project', 'group', 'time']);
 
 export function normalizePinnedSidebarFeatures(raw: unknown): SidebarFeature[] {
   if (!Array.isArray(raw)) return [...DEFAULT_PINNED_SIDEBAR_FEATURES];

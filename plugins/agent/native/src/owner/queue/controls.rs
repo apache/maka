@@ -506,7 +506,6 @@ impl Owner {
                     command,
                     contents,
                     followup: Some(fence),
-                    work_fence: None,
                 },
                 completion: None,
                 order: Some(Arc::new(admission.expect("admission").into_ordered())),
