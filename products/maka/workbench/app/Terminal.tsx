@@ -153,35 +153,26 @@ export function Terminal(props: { model: TerminalModel }) {
   let reset: ReturnType<typeof setTimeout> | null = null;
   let copyReset: ReturnType<typeof setTimeout> | null = null;
   const inputFocused = signal(false);
-  // One decision per mounted pane: a remount restores the reading state
-  // the model survived suspend/activate cycles with.
   const follow = createTerminalFollow(LINE);
   const syncFollow = () => {
     model.atBottom = follow.state.atBottom;
   };
-  // Scroll reports update plain model fields, so the frame computation
-  // needs its own invalidation to move the rendered slice with the native
-  // viewport while the user scrolls.
+  // Restore before the eager `frame` memo runs its initial capture on remount.
+  follow.restore(model.atBottom, model.position.y);
+  syncFollow();
   const frameTick = signal(0);
   const repaint = () => frameTick.set(frameTick() + 1);
   let scrollHold: ReturnType<typeof setTimeout> | null = null;
-  // The rows the Scroll clamps against: the content of the last frame this
-  // pane rendered. The grid can run a batch ahead of it while output
-  // streams, so a gesture is measured in the Scroll's own coordinates.
+  // Last row count committed to the Scroll's content view; the live grid can
+  // run a batch ahead while output streams.
   let renderedTotal = 0;
   const totalRows = () => model.grid.totalRows();
-  // Put the physical viewport on the bottom the reading state decided. The
-  // follow effect pins on the next batch; a gesture that ended at the bottom
-  // pins here so the rendered slice and the viewport move together at once.
   const pin = () => {
     model.position.y = follow.physicalY(renderedTotal, rows());
     scroll?.scrollToEnd({ animated: false });
   };
-  // A wheel at a scroll edge emits an intent but never moves, reports or
-  // ends; a notch glides for 150 ms reporting every frame. Close a pending
-  // window that stays quiet for twice that so the follow effect may pin
-  // again. Drags stay open until their end: a held thumb may report
-  // nothing for a while.
+  // NSH emits onScrollIntent without Scroll/ScrollEnd for a wheel at an edge,
+  // while a wheel notch glides for 150 ms; close a quiet pending window after 300 ms.
   const holdScroll = () => {
     if (scrollHold) clearTimeout(scrollHold);
     scrollHold = setTimeout(() => {
@@ -200,9 +191,6 @@ export function Terminal(props: { model: TerminalModel }) {
   const frame = computed(() => {
     model.version();
     frameTick();
-    // Derive the bottom-relative display offset from the top-anchored
-    // reading position against the current grid, so new output and resize
-    // keep the slice aligned with the viewport.
     return model.grid.display(
       follow.displayOffset(totalRows(), rows()),
       rows(),
@@ -211,8 +199,6 @@ export function Terminal(props: { model: TerminalModel }) {
   effect(() => {
     renderedTotal = Math.max(rows(), frame().totalRows);
   });
-  follow.restore(model.atBottom, model.position.y);
-  syncFollow();
   const pointerInput = () =>
     model.controllable() &&
     model.control() === 'held' &&
@@ -606,7 +592,7 @@ export function Terminal(props: { model: TerminalModel }) {
                 }}
                 onScrollDragStart={() => {
                   releaseScroll();
-                  follow.dragStart(renderedTotal, rows());
+                  follow.dragStart();
                 }}
                 onScrollEnd={({ offset }) => {
                   if (!follow.active()) return;
@@ -618,12 +604,8 @@ export function Terminal(props: { model: TerminalModel }) {
                 }}
                 onScroll={(event) => {
                   model.position.y = event.offset.y;
-                  // Reports coalesce per frame and a delayed one carries an
-                  // old offset against the current geometry. Only a gesture
-                  // opened by onScrollIntent/onScrollDragStart settles the
-                  // reading state; everything while idle is the app's own
-                  // scroll or a stale report. The extent is the Scroll's
-                  // committed content, the coordinate its offsets are in.
+                  // NSH coalesces scroll reports per frame without snapshotting contentSize;
+                  // ignore reports outside an active user gesture.
                   if (!follow.active()) return;
                   follow.scrolled(event.offset.y, renderedTotal, rows());
                   syncFollow();

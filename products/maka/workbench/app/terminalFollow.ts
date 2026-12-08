@@ -34,14 +34,8 @@ type ScrollInput = 'idle' | 'pending' | 'dragging';
 export function createTerminalFollow(line: number) {
   const state: FollowState = { atBottom: true };
   let scrollInput: ScrollInput = 'idle';
-  // Absolute row of the first visible row while reading history; null
-  // while following. Top-relative, like the Scroll's physical y.
   let anchor: number | null = null;
-  // The bottom a pending wheel glide clamps against.
   let gestureBottom: number | null = null;
-  // Whether the current gesture moved the view. A wheel at an edge opens a
-  // window that never moves, reports or ends; it leaves the reading state
-  // alone.
   let moved = false;
 
   const end = (totalRows: number, rows: number) => Math.max(0, totalRows - rows);
@@ -55,27 +49,22 @@ export function createTerminalFollow(line: number) {
 
   return {
     state,
-    /** `onScrollIntent`: the user asked to scroll, before the offset moves. */
     intent(totalRows: number, rows: number) {
       if (scrollInput === 'dragging') return;
       if (scrollInput === 'idle') moved = false;
       scrollInput = 'pending';
       gestureBottom = end(totalRows, rows);
     },
-    /** `onScrollDragStart`: the user grabbed the scrollbar or flung. */
-    dragStart(totalRows: number, rows: number) {
-      if (scrollInput !== 'dragging') moved = false;
+    dragStart() {
       scrollInput = 'dragging';
       gestureBottom = null;
     },
-    /** `onScroll`: only a user gesture owns the report. */
     scrolled(y: number, totalRows: number, rows: number): FollowState {
       if (scrollInput === 'idle') return state;
       moved = true;
       settle(y, totalRows, rows, false);
       return state;
     },
-    /** `onScrollEnd`: settle a live gesture; ignore a late end after it closed. */
     scrollEnd(y: number, totalRows: number, rows: number): FollowState {
       if (scrollInput === 'idle') return state;
       settle(y, totalRows, rows, scrollInput === 'pending');
@@ -83,29 +72,23 @@ export function createTerminalFollow(line: number) {
       gestureBottom = null;
       return state;
     },
-    /** A pending wheel at an edge emits no report and no ScrollEnd. */
     abandon(y: number, totalRows: number, rows: number): FollowState {
       if (scrollInput !== 'pending') return state;
       scrollInput = 'idle';
-      if (moved) {
-        settle(y, totalRows, rows, true);
-      }
+      if (moved) settle(y, totalRows, rows, true);
       gestureBottom = null;
       return state;
     },
-    /** Whether a user gesture owns the viewport. */
     active(): boolean {
       return scrollInput !== 'idle';
     },
     pending(): boolean {
       return scrollInput === 'pending';
     },
-    /** Bottom-relative offset for the current grid's top-anchored slice. */
     displayOffset(totalRows: number, rows: number): number {
       if (state.atBottom || anchor === null) return 0;
       return Math.max(0, end(totalRows, rows) - anchor);
     },
-    /** Shift+PageUp: direct user navigation, no report needed. */
     pageUp(totalRows: number, rows: number) {
       const bottom = end(totalRows, rows);
       scrollInput = 'idle';
@@ -119,7 +102,6 @@ export function createTerminalFollow(line: number) {
       anchor = Math.max(0, top - rows);
       state.atBottom = bottom - anchor <= 1;
     },
-    /** Shift+PageDown: direct user navigation; reaching the end resumes following. */
     pageDown(totalRows: number, rows: number) {
       const bottom = end(totalRows, rows);
       const top = Math.min(anchor ?? bottom, bottom);
@@ -129,7 +111,6 @@ export function createTerminalFollow(line: number) {
       scrollInput = 'idle';
       gestureBottom = null;
     },
-    /** Remount: preserve an explicit reading state before layout settles. */
     restore(atBottom: boolean, y: number): FollowState {
       scrollInput = 'idle';
       gestureBottom = null;
@@ -142,7 +123,6 @@ export function createTerminalFollow(line: number) {
       }
       return state;
     },
-    /** Keep a top-anchored viewport inside a grid that shrank under it. */
     clampViewport(y: number, totalRows: number, rows: number): number | null {
       if (state.atBottom) return null;
       const bottom = end(totalRows, rows);
@@ -150,12 +130,10 @@ export function createTerminalFollow(line: number) {
       anchor = Math.min(anchor ?? bottom, bottom);
       return bottom * line;
     },
-    /** The physical y the Scroll should show for the current reading state. */
     physicalY(totalRows: number, rows: number): number {
       const bottom = end(totalRows, rows);
       return Math.min(anchor ?? bottom, bottom) * line;
     },
-    /** A new stream (retry): follow it from zero. */
     reset() {
       scrollInput = 'idle';
       gestureBottom = null;
