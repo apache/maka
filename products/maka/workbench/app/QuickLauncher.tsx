@@ -1674,19 +1674,30 @@ export function QuickLauncher(
     const current = tool();
     if (!current) return null;
     const targetId = toolIdentity(current.entry.tool);
-    return (
-      quick
-        .entries()
-        .find(
-          (candidate) =>
-            toolIdentity(candidate.tool) === targetId &&
-            candidate.entry.id === current.entry.entry.id,
-        ) ?? null
-    );
+    const live = quick
+      .entries()
+      .find(
+        (candidate) =>
+          toolIdentity(candidate.tool) === targetId &&
+          candidate.entry.id === current.entry.entry.id,
+      );
+    if (live) return live;
+    const liveTool = tools().find((item) => toolIdentity(item) === targetId);
+    if (liveTool && !quick.handles().has(liveTool.key)) {
+      return { ...current.entry, tool: liveTool };
+    }
+    return null;
   });
   effect(() => {
     const current = tool();
-    if (current && (!quick.enabled() || !hasActiveTool(current.entry.tool))) {
+    if (!current) return;
+    const targetId = toolIdentity(current.entry.tool);
+    const liveTool = tools().find((item) => toolIdentity(item) === targetId);
+    if (!quick.enabled() || !liveTool) {
+      untracked(() => leave());
+      return;
+    }
+    if (quick.handles().has(liveTool.key) && scope() === null) {
       untracked(() => leave());
     }
   });

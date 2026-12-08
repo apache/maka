@@ -153,6 +153,8 @@ impl Registry {
         if !initial_targets.is_empty() {
             discover_providers(&services, &stop, timeout, &mut discovered, initial_targets).await;
             if !stop.is_cancelled() {
+                let latest_bindings = watch.borrow().get(IMPORT).cloned().unwrap_or_default();
+                let (_, _) = prune_and_diff(&mut discovered, &latest_bindings);
                 registry.publish(&discovered, &base_tool_names);
             }
         }
@@ -191,6 +193,8 @@ impl Registry {
                     if watch_stop.is_cancelled() {
                         break;
                     }
+                    let latest_bindings = watch.borrow().get(IMPORT).cloned().unwrap_or_default();
+                    let (_, _) = prune_and_diff(&mut discovered, &latest_bindings);
                     watch_registry.publish(&discovered, &watch_base_names);
                 }
             }
@@ -665,6 +669,7 @@ fn compatible_provider_binding(frozen: &ProviderBinding, current: &ProviderBindi
     current.provider_identity == frozen.provider_identity
         && current.nesting == frozen.nesting
         && current.semantics == frozen.semantics
+        && current.input_projection == frozen.input_projection
         && super::driver::same_tool_contract(&frozen.definition, &current.definition)
 }
 

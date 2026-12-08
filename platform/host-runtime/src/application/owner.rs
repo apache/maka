@@ -532,10 +532,20 @@ impl Owner {
                 tracing::warn!(target: "maka_host_runtime::application", stage = "source_observation", cause = "source_rejected",
                     state_domain = %source.state_domain, deployment_id = %source.deployment, source_revision = source.revision,
                     "Host runtime failure");
-                self.startup_error = Some(error);
-                self.startup_error_revision = Some(source.revision);
+                self.record_startup_error(Some(source.revision), error);
             }
         }
+    }
+    fn record_startup_error(&mut self, revision: Option<u64>, error: String) {
+        if let Some(rev) = revision
+            && self
+                .startup_error_revision
+                .is_some_and(|existing| rev < existing)
+        {
+            return;
+        }
+        self.startup_error = Some(error);
+        self.startup_error_revision = revision;
     }
     fn load_adoption(&mut self, source: DeploymentRef, reply: Option<oneshot::Sender<Result<()>>>) {
         let store = self
@@ -2431,8 +2441,10 @@ impl Owner {
                     Err(error) => Err(error),
                 };
                 if let Err(error) = &result {
-                    self.startup_error = Some(error.clone());
-                    self.startup_error_revision = source.as_ref().map(|source| source.revision);
+                    self.record_startup_error(
+                        source.as_ref().map(|source| source.revision),
+                        error.clone(),
+                    );
                 }
                 self.publish();
                 if let Some(reply) = reply {

@@ -567,9 +567,7 @@ export function createPlugins(application = nativeHost, local = application === 
           if (!alive) return;
           preparedByEntry.set(item.entry, snapshot);
         }
-        const latest = desired!;
-        if (latest === next) break;
-        next = latest;
+        next = desired!;
       }
       const finalByIdentity = new Map(
         next.instances.map((instance) => [JSON.stringify(instance.instance), instance]),

@@ -86,29 +86,24 @@ impl Catalog {
         if snapshot.is_empty() {
             return parent;
         }
-        let mut added_registrations = Vec::new();
         let mut added_definitions = Vec::new();
         let mut added_bindings = Vec::new();
-        for (registration, definition) in snapshot
-            .registrations
-            .iter()
-            .zip(snapshot.definitions.iter())
-        {
+        for definition in &snapshot.definitions {
             if parent.tools.contains(&definition.name) {
                 continue;
             }
-            added_registrations.push(registration.clone());
             added_definitions.push(definition.clone());
             if let Some(binding) = snapshot.internal_bindings.get(&definition.name) {
                 added_bindings.push((definition.name.clone(), binding.clone()));
             }
         }
-        if added_registrations.is_empty() {
+        if added_definitions.is_empty() {
             return parent;
         }
-        let Ok(tools) = parent.tools.clone().with_additional(added_registrations) else {
-            return parent;
-        };
+        let tools = parent
+            .tools
+            .clone()
+            .with_non_colliding_from(&snapshot.declarations);
         let mut definitions = (*parent.definitions).clone();
         definitions.extend(added_definitions);
         let mut bindings = (*parent.bindings).clone();
