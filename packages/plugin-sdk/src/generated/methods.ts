@@ -3765,6 +3765,7 @@ export type SettingsAssistantPreferencesOutput_Mode =
   | 'workspace-write'
   | 'danger-full-access';
 export type SettingsAssistantPreferencesOutput_ShellPreference = 'auto' | 'git_bash';
+export type SettingsAssistantPreferencesOutput_PromptTemplatePinAction = 'send' | 'insert';
 export type SettingsCatalogModelsInput_CatalogModelReference = Runtime.CatalogModelReference;
 export type SettingsConnectionUsageLimitsOutput_UsageLimit =
   | {
@@ -10082,6 +10083,7 @@ export interface SettingsAssistantPreferencesOutput_PromptTemplate {
   title: string;
   content: string;
   updatedAt: number;
+  pinAction?: SettingsAssistantPreferencesOutput_PromptTemplatePinAction | null;
 }
 export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
   reference: SettingsCatalogModelsOutput_CatalogModelReference;

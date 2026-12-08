@@ -3244,13 +3244,31 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 "expectedRevision": prefs_decisions["revision"],
                 "mutation": {
                     "kind": "prompt_templates",
-                    "templates": [{
-                        "id": "compat-tpl-1",
-                        "name": "/Review_PR",
-                        "title": "Code review",
-                        "content": "Review the diff carefully.",
-                        "updatedAt": 1_700_000_000_000u64
-                    }]
+                    "templates": [
+                        {
+                            "id": "compat-tpl-1",
+                            "name": "/Review_PR",
+                            "title": "Code review",
+                            "content": "Review the diff carefully.",
+                            "updatedAt": 1_700_000_000_000u64
+                        },
+                        {
+                            "id": "compat-tpl-2",
+                            "name": "daily-brief",
+                            "title": "Daily brief",
+                            "content": "Summarize today's progress.",
+                            "updatedAt": 1_700_000_000_001u64,
+                            "pinAction": "send"
+                        },
+                        {
+                            "id": "compat-tpl-3",
+                            "name": "translate_zh",
+                            "title": "Translate",
+                            "content": "Translate into Simplified Chinese.",
+                            "updatedAt": 1_700_000_000_002u64,
+                            "pinAction": "insert"
+                        }
+                    ]
                 }
             }),
             Attachments::new(),
@@ -3270,13 +3288,31 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         .await;
         assert_eq!(
             prefs_prompt_templates["promptTemplates"],
-            json!([{
-                "id": "compat-tpl-1",
-                "name": "review_pr",
-                "title": "Code review",
-                "content": "Review the diff carefully.",
-                "updatedAt": 1_700_000_000_000u64
-            }]),
+            json!([
+                {
+                    "id": "compat-tpl-2",
+                    "name": "daily-brief",
+                    "title": "Daily brief",
+                    "content": "Summarize today's progress.",
+                    "updatedAt": 1_700_000_000_001u64,
+                    "pinAction": "send"
+                },
+                {
+                    "id": "compat-tpl-1",
+                    "name": "review_pr",
+                    "title": "Code review",
+                    "content": "Review the diff carefully.",
+                    "updatedAt": 1_700_000_000_000u64
+                },
+                {
+                    "id": "compat-tpl-3",
+                    "name": "translate_zh",
+                    "title": "Translate",
+                    "content": "Translate into Simplified Chinese.",
+                    "updatedAt": 1_700_000_000_002u64,
+                    "pinAction": "insert"
+                }
+            ]),
             "{prefs_prompt_templates}"
         );
 

@@ -19,18 +19,26 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { DEFAULT_VISIBLE_WORKER_PILLS, shownWorkers } from '../app/botWorkerStatus.ts';
 import {
   collectReservedSlashTriggers,
   createPendingTemplateInsert,
   deletePromptTemplate,
+  dispatchPinnedPromptTemplate,
+  insertPromptTemplateDraft,
+  insertPromptTemplateEdit,
   isValidPromptTemplateName,
   matchPendingTemplateInsert,
   matchPromptTemplates,
   matchSlashCommands,
   normalizePromptTemplateName,
+  pinnedPromptPillState,
+  pinnedPromptTemplates,
   promptTemplateDetail,
   promptTemplateEdit,
+  promptTemplatePillLabel,
   promptTemplatePreview,
+  resolvePromptTemplatePinAction,
   resolveSlashCompletionItems,
   upsertPromptTemplate,
   validatePromptTemplateDraft,
@@ -340,5 +348,502 @@ test('ComposerCompletion pendingInsert suppresses re-opening when inserted promp
       selection: pending.afterSelection,
     }),
     'none',
+  );
+});
+
+test('upsertPromptTemplate persists pinAction canonically and preserves legacy unpinned templates', () => {
+  const legacy = makeTemplate({ id: 'legacy-1', name: 'legacy' });
+  assert.equal(legacy.pinAction, undefined);
+  assert.deepEqual(pinnedPromptTemplates([legacy]), []);
+
+  const unpinned = upsertPromptTemplate(
+    [],
+    {
+      name: 'notes',
+      title: 'Notes',
+      content: 'Summarize notes.',
+    },
+    { createId: () => 'id-1', now: 10 },
+  );
+  assert.equal('pinAction' in unpinned.saved, false);
+
+  const pinnedSend = upsertPromptTemplate(
+    unpinned.templates,
+    {
+      name: 'morning',
+      title: 'Morning brief',
+      content: 'Give me today’s summary.',
+      pinAction: 'send',
+    },
+    { createId: () => 'id-2', now: 20 },
+  );
+  assert.equal(pinnedSend.saved.pinAction, 'send');
+
+  const pinnedInsert = upsertPromptTemplate(
+    pinnedSend.templates,
+    {
+      name: 'review',
+      title: 'Code review',
+      content: 'Review the diff carefully.',
+      pinAction: 'insert',
+    },
+    { createId: () => 'id-3', now: 30 },
+  );
+  assert.equal(pinnedInsert.saved.pinAction, 'insert');
+
+  const unpinnedAgain = upsertPromptTemplate(
+    pinnedInsert.templates,
+    {
+      name: 'review',
+      title: 'Code review',
+      content: 'Review the diff carefully.',
+      pinAction: null,
+    },
+    { id: 'id-3', now: 40 },
+  );
+  assert.equal('pinAction' in unpinnedAgain.saved, false);
+});
+
+test('pinnedPromptTemplates sorts pinned items, formats pill labels, and does not consume worker collapse budget', () => {
+  const templates = [
+    makeTemplate({ id: 't-z', name: 'zeta', title: 'Zeta', pinAction: 'send' }),
+    makeTemplate({ id: 't-u', name: 'unpinned', title: 'Hidden', pinAction: null }),
+    makeTemplate({ id: 't-a', name: 'alpha', title: '', pinAction: 'insert' }),
+    makeTemplate({ id: 't-l', name: 'legacy', title: 'Legacy' }),
+  ];
+
+  const sorted = pinnedPromptTemplates(templates);
+  assert.deepEqual(
+    sorted.map((item) => item.name),
+    ['alpha', 'zeta'],
+  );
+  assert.equal(promptTemplatePillLabel(sorted[0]), '/alpha');
+  assert.equal(promptTemplatePillLabel(sorted[1]), 'Zeta');
+
+  const workers = Array.from({ length: DEFAULT_VISIBLE_WORKER_PILLS + 3 }, (_, index) => ({
+    id: `worker-${index + 1}`,
+    title: `Task ${index + 1}`,
+    activity: 'working',
+  }));
+  assert.equal(sorted.length, 2);
+  assert.equal(shownWorkers(workers, false).length, DEFAULT_VISIBLE_WORKER_PILLS);
+  assert.equal(shownWorkers(workers, true).length, workers.length);
+});
+
+test('dispatchPinnedPromptTemplate handles send/insert, Alt/Shift modifier inversion, sendBlock protection, and reported failures', () => {
+  const sendTpl = makeTemplate({
+    id: 't-send',
+    name: 'daily',
+    content: 'Daily summary',
+    pinAction: 'send',
+  });
+  const insertTpl = makeTemplate({
+    id: 't-insert',
+    name: 'pr',
+    content: 'Review this PR:',
+    pinAction: 'insert',
+  });
+
+  assert.equal(resolvePromptTemplatePinAction(sendTpl), 'send');
+  assert.equal(resolvePromptTemplatePinAction(sendTpl, { alt: true }), 'insert');
+  assert.equal(resolvePromptTemplatePinAction(sendTpl, { shift: true }), 'insert');
+  assert.equal(resolvePromptTemplatePinAction(insertTpl), 'insert');
+  assert.equal(resolvePromptTemplatePinAction(insertTpl, { alt: true }), 'send');
+  assert.equal(resolvePromptTemplatePinAction(insertTpl, { shift: true }), 'send');
+
+  const sent = [];
+  const inserted = [];
+  let blockedCount = 0;
+
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: sendTpl,
+      canSend: true,
+      canInsert: true,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+      onSendBlocked: () => {
+        blockedCount += 1;
+      },
+    }),
+    { kind: 'sent' },
+  );
+  assert.deepEqual(sent, ['Daily summary']);
+
+  // Alt-clicking a send pill inverts it to insert.
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: sendTpl,
+      modifiers: { alt: true },
+      canSend: true,
+      canInsert: true,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+    }),
+    { kind: 'inserted' },
+  );
+  assert.deepEqual(inserted, ['Daily summary']);
+
+  // Shift-clicking an insert pill inverts it to send.
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: insertTpl,
+      modifiers: { shift: true },
+      canSend: true,
+      canInsert: true,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+    }),
+    { kind: 'sent' },
+  );
+  assert.deepEqual(sent, ['Daily summary', 'Review this PR:']);
+
+  // When sendBlock() is active (canSend: false), send is blocked and notifies instead of silently swallowing.
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: sendTpl,
+      canSend: false,
+      canInsert: true,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+      onSendBlocked: () => {
+        blockedCount += 1;
+      },
+    }),
+    { kind: 'blocked', action: 'send' },
+  );
+  assert.equal(blockedCount, 1);
+  assert.deepEqual(sent, ['Daily summary', 'Review this PR:']);
+
+  // Inverted insert -> send is also blocked when canSend is false, while normal insert still works.
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: insertTpl,
+      modifiers: { alt: true },
+      canSend: false,
+      canInsert: true,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+      onSendBlocked: () => {
+        blockedCount += 1;
+      },
+    }),
+    { kind: 'blocked', action: 'send' },
+  );
+  assert.equal(blockedCount, 2);
+
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: insertTpl,
+      canSend: false,
+      canInsert: true,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+    }),
+    { kind: 'inserted' },
+  );
+  assert.deepEqual(inserted, ['Daily summary', 'Review this PR:']);
+
+  // Non-editable session blocks insertion.
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: insertTpl,
+      canSend: false,
+      canInsert: false,
+      onSend: (text) => sent.push(text),
+      onInsert: (text) => inserted.push(text),
+    }),
+    { kind: 'blocked', action: 'insert' },
+  );
+
+  // Sender-reported failure suppresses a second toast, while unreported blocked triggers onSendBlocked.
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: sendTpl,
+      canSend: true,
+      canInsert: true,
+      onSend: () => 'reported',
+      onInsert: () => {},
+      onSendBlocked: () => {
+        blockedCount += 1;
+      },
+    }),
+    { kind: 'blocked', action: 'send' },
+  );
+  assert.equal(blockedCount, 2);
+
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: sendTpl,
+      canSend: true,
+      canInsert: true,
+      onSend: () => 'blocked',
+      onInsert: () => {},
+      onSendBlocked: () => {
+        blockedCount += 1;
+      },
+    }),
+    { kind: 'blocked', action: 'send' },
+  );
+  assert.equal(blockedCount, 3);
+});
+
+test('insertPromptTemplateDraft and insertPromptTemplateEdit preserve existing user draft cleanly', () => {
+  assert.equal(insertPromptTemplateDraft('', 'Review carefully.'), 'Review carefully.');
+  assert.equal(
+    insertPromptTemplateDraft('Context: PR #12', 'Review carefully.'),
+    'Context: PR #12\nReview carefully.',
+  );
+  assert.equal(
+    insertPromptTemplateDraft('Context: ', 'Review carefully.'),
+    'Context: Review carefully.',
+  );
+  assert.equal(
+    insertPromptTemplateDraft('Context:\n', 'Review carefully.'),
+    'Context:\nReview carefully.',
+  );
+
+  assert.deepEqual(insertPromptTemplateEdit('', { start: 0, end: 0 }, 'Review carefully.'), {
+    start: 0,
+    end: 0,
+    text: 'Review carefully.',
+  });
+  assert.deepEqual(
+    insertPromptTemplateEdit('Draft text', { start: 10, end: 10 }, 'Review carefully.'),
+    {
+      start: 10,
+      end: 10,
+      text: '\nReview carefully.',
+    },
+  );
+  assert.deepEqual(insertPromptTemplateEdit('Replace me here', { start: 8, end: 10 }, 'this'), {
+    start: 8,
+    end: 10,
+    text: 'this',
+  });
+
+  // Trailing separator prevents gluing when caret is at draft start or before non-whitespace text.
+  const atStart = insertPromptTemplateEdit('Existing draft', { start: 0, end: 0 }, 'Review PR:');
+  assert.deepEqual(atStart, {
+    start: 0,
+    end: 0,
+    text: 'Review PR:\n',
+  });
+  assert.equal(
+    'Existing draft'.slice(0, atStart.start) + atStart.text + 'Existing draft'.slice(atStart.end),
+    'Review PR:\nExisting draft',
+  );
+  assert.equal(atStart.start + atStart.text.length, 'Review PR:\n'.length);
+
+  const inMiddle = insertPromptTemplateEdit('BeforeAfter', { start: 6, end: 6 }, 'Review PR:');
+  assert.deepEqual(inMiddle, {
+    start: 6,
+    end: 6,
+    text: '\nReview PR:\n',
+  });
+  assert.equal(
+    'BeforeAfter'.slice(0, inMiddle.start) + inMiddle.text + 'BeforeAfter'.slice(inMiddle.end),
+    'Before\nReview PR:\nAfter',
+  );
+
+  // Whitespace after caret or at end of template does not double-insert a newline.
+  assert.deepEqual(insertPromptTemplateEdit(' Existing', { start: 0, end: 0 }, 'Review PR:'), {
+    start: 0,
+    end: 0,
+    text: 'Review PR:',
+  });
+  assert.deepEqual(insertPromptTemplateEdit('\nExisting', { start: 0, end: 0 }, 'Review PR:'), {
+    start: 0,
+    end: 0,
+    text: 'Review PR:',
+  });
+  assert.deepEqual(insertPromptTemplateEdit('Existing', { start: 0, end: 0 }, 'Review PR: '), {
+    start: 0,
+    end: 0,
+    text: 'Review PR: ',
+  });
+  assert.deepEqual(insertPromptTemplateEdit('Existing', { start: 0, end: 0 }, 'Review PR:\n'), {
+    start: 0,
+    end: 0,
+    text: 'Review PR:\n',
+  });
+
+  // Empty template content is a no-op without stray separators.
+  assert.equal(insertPromptTemplateDraft('Existing', ''), 'Existing');
+  assert.deepEqual(insertPromptTemplateEdit('Existing', { start: 0, end: 0 }, ''), {
+    start: 0,
+    end: 0,
+    text: '',
+  });
+});
+
+test('pinnedPromptPillState reflects sendBlock for send and insert pills and hides hints when disabled', () => {
+  const sendTpl = makeTemplate({
+    id: 't-send',
+    name: 'daily',
+    content: 'Daily summary',
+    pinAction: 'send',
+  });
+  const insertTpl = makeTemplate({
+    id: 't-insert',
+    name: 'pr',
+    content: 'Review this PR:',
+    pinAction: 'insert',
+  });
+
+  // Under sendBlock (canSend: false, canInsert: true), send pill is NOT disabled; it enters muted sendBlocked state.
+  const blockedSendState = pinnedPromptPillState({
+    template: sendTpl,
+    canSend: false,
+    canInsert: true,
+    sendBlockMessage: 'Saving message… New typing is kept.',
+  });
+  assert.deepEqual(blockedSendState, {
+    defaultAction: 'send',
+    disabled: false,
+    sendBlocked: true,
+    blockMessage: 'Saving message… New typing is kept.',
+    actionHint: 'alt_insert',
+  });
+
+  // Because the pill stays enabled, normal click fires onSendBlocked and Alt/Shift click still inserts.
+  const inserted = [];
+  let blockedCalls = 0;
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: sendTpl,
+      canSend: false,
+      canInsert: !blockedSendState.disabled,
+      onSend: () => 'sent',
+      onInsert: (text) => inserted.push(text),
+      onSendBlocked: () => {
+        blockedCalls += 1;
+      },
+    }),
+    { kind: 'blocked', action: 'send' },
+  );
+  assert.equal(blockedCalls, 1);
+
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: sendTpl,
+      modifiers: { alt: true },
+      canSend: false,
+      canInsert: !blockedSendState.disabled,
+      onSend: () => 'sent',
+      onInsert: (text) => inserted.push(text),
+      onSendBlocked: () => {
+        blockedCalls += 1;
+      },
+    }),
+    { kind: 'inserted' },
+  );
+  assert.deepEqual(
+    dispatchPinnedPromptTemplate({
+      template: sendTpl,
+      modifiers: { shift: true },
+      canSend: false,
+      canInsert: !blockedSendState.disabled,
+      onSend: () => 'sent',
+      onInsert: (text) => inserted.push(text),
+    }),
+    { kind: 'inserted' },
+  );
+  assert.deepEqual(inserted, ['Daily summary', 'Daily summary']);
+
+  // Insert-default pill stays clickable when !canSend, omits the Alt/Shift-send hint, and surfaces blockMessage.
+  assert.deepEqual(
+    pinnedPromptPillState({
+      template: insertTpl,
+      canSend: false,
+      canInsert: true,
+      sendBlockMessage: 'Saving message… New typing is kept.',
+    }),
+    {
+      defaultAction: 'insert',
+      disabled: false,
+      sendBlocked: false,
+      blockMessage: 'Saving message… New typing is kept.',
+      actionHint: 'insert_only',
+    },
+  );
+  assert.deepEqual(
+    pinnedPromptPillState({
+      template: insertTpl,
+      canSend: false,
+      canInsert: true,
+      sendBlockMessage: null,
+    }),
+    {
+      defaultAction: 'insert',
+      disabled: false,
+      sendBlocked: false,
+      blockMessage: null,
+      actionHint: 'insert_only',
+    },
+  );
+
+  // When !canInsert (reloading or read-only archived Bot), pill is truly disabled and omits executable hints.
+  assert.deepEqual(
+    pinnedPromptPillState({
+      template: sendTpl,
+      canSend: false,
+      canInsert: false,
+      sendBlockMessage: null,
+    }),
+    {
+      defaultAction: 'send',
+      disabled: true,
+      sendBlocked: false,
+      blockMessage: null,
+      actionHint: null,
+    },
+  );
+  assert.deepEqual(
+    pinnedPromptPillState({
+      template: insertTpl,
+      canSend: false,
+      canInsert: false,
+      sendBlockMessage: 'This conversation is archived.',
+    }),
+    {
+      defaultAction: 'insert',
+      disabled: true,
+      sendBlocked: false,
+      blockMessage: 'This conversation is archived.',
+      actionHint: null,
+    },
+  );
+
+  // Fully ready state shows standard hints with no block message.
+  assert.deepEqual(
+    pinnedPromptPillState({
+      template: sendTpl,
+      canSend: true,
+      canInsert: true,
+      sendBlockMessage: null,
+    }),
+    {
+      defaultAction: 'send',
+      disabled: false,
+      sendBlocked: false,
+      blockMessage: null,
+      actionHint: 'send_or_insert',
+    },
+  );
+  assert.deepEqual(
+    pinnedPromptPillState({
+      template: insertTpl,
+      canSend: true,
+      canInsert: true,
+      sendBlockMessage: null,
+    }),
+    {
+      defaultAction: 'insert',
+      disabled: false,
+      sendBlocked: false,
+      blockMessage: null,
+      actionHint: 'insert_or_send',
+    },
   );
 });
