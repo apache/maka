@@ -386,7 +386,7 @@ export interface UiKeyMappingRule extends UiKeyMappingAppCondition {
   readonly fromKey: number;
   /** Source modifier bitmask: 1=Shift, 2=Control, 4=Option, 8=Command (0..15). */
   readonly fromModifiers: number;
-  /** Target macOS Carbon virtual key code. */
+  /** Target macOS Carbon virtual key code (non-modifier, non-CapsLock). */
   readonly toKey: number;
   /** Target modifier bitmask (0..15). */
   readonly toModifiers: number;
@@ -399,7 +399,7 @@ export interface UiKeyMappingRule extends UiKeyMappingAppCondition {
 export interface UiKeyMappingModifierRemap extends UiKeyMappingAppCondition {
   /** Source macOS Carbon virtual key code (including independent left/right modifiers and CapsLock). */
   readonly fromKey: number;
-  /** Target macOS Carbon virtual key code (including independent left/right modifiers and CapsLock). */
+  /** Target macOS Carbon virtual key code (including independent left/right modifiers; CapsLock is supported as fromKey only). */
   readonly toKey: number;
 }
 

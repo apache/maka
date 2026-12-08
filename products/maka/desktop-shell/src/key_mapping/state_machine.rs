@@ -116,10 +116,7 @@ impl PhysicalModifiers {
 
     #[cfg(test)]
     pub(crate) const fn from_generic(generic: u8) -> Self {
-        Self {
-            sides: 0,
-            generic: generic & 0x0F,
-        }
+        Self::new(0, generic)
     }
 
     #[cfg(test)]
@@ -130,7 +127,7 @@ impl PhysicalModifiers {
                 generic |= 1u8 << bit;
             }
         }
-        Self { sides, generic }
+        Self::new(sides, generic)
     }
 }
 
@@ -260,8 +257,17 @@ impl KeyMappingEngine {
         self.compiled.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn uses_caps_lock(&self) -> bool {
         self.compiled.uses_caps_lock()
+    }
+
+    pub(crate) fn uses_caps_lock_for_app(&self, frontmost_lowercase: Option<&str>) -> bool {
+        self.compiled.uses_caps_lock_for_app(frontmost_lowercase)
+    }
+
+    pub(crate) fn is_key_active(&self, key: u16) -> bool {
+        usize::from(key) < KEY_COUNT && self.active[usize::from(key)].is_some()
     }
 
     pub(crate) fn active_virtual_modifiers(&self) -> u8 {
@@ -1826,5 +1832,80 @@ mod tests {
         );
         assert_eq!(engine.active_virtual_modifiers(), 0);
         assert_eq!(engine.suppressed_physical_sides(), 0);
+    }
+
+    #[test]
+    fn physical_modifiers_new_masks_generic_and_preserves_sides() {
+        let mods = PhysicalModifiers::new(SIDE_LEFT_SHIFT | SIDE_RIGHT_COMMAND, 0xFF);
+        assert_eq!(mods.sides, SIDE_LEFT_SHIFT | SIDE_RIGHT_COMMAND);
+        assert_eq!(mods.generic, 0x0F);
+    }
+
+    #[test]
+    fn app_scoped_capslock_tracks_active_key_and_chord_miss_returns_passthrough() {
+        let capslock_cmd = chord(
+            KEY_CAPS_LOCK,
+            MOD_COMMAND,
+            KEY_ESCAPE,
+            0,
+            AppCondition {
+                if_bundle_ids: vec!["com.apple.Terminal".to_owned()],
+                unless_bundle_ids: Vec::new(),
+            },
+        );
+
+        let compiled =
+            CompiledRuleSet::compile_v2(vec![capslock_cmd], Vec::new(), Vec::new()).unwrap();
+        let mut engine = KeyMappingEngine::default();
+        engine.replace_rules(compiled);
+
+        assert!(engine.uses_caps_lock_for_app(Some("com.apple.terminal")));
+        assert!(!engine.uses_caps_lock_for_app(Some("com.apple.safari")));
+        assert!(!engine.is_key_active(KEY_CAPS_LOCK));
+
+        // Plain CapsLock (without Cmd) inside Terminal misses chord -> PassThrough so
+        // platform layer toggles real CapsLock state instead of swallowing F20.
+        let plain = engine.handle_event(
+            InputEvent::KeyDown {
+                key: KEY_CAPS_LOCK,
+                physical_mods: PhysicalModifiers::default(),
+                is_autorepeat: false,
+                timestamp_ms: 10,
+            },
+            Some("com.apple.terminal"),
+        );
+        assert_eq!(plain, EngineDecision::PassThrough);
+        assert!(!engine.is_key_active(KEY_CAPS_LOCK));
+
+        // Cmd + CapsLock inside Terminal hits chord -> Escape and marks CapsLock active.
+        let hit = engine.handle_event(
+            InputEvent::KeyDown {
+                key: KEY_CAPS_LOCK,
+                physical_mods: PhysicalModifiers::new(SIDE_LEFT_COMMAND, MOD_COMMAND),
+                is_autorepeat: false,
+                timestamp_ms: 20,
+            },
+            Some("com.apple.terminal"),
+        );
+        assert_eq!(
+            hit,
+            EngineDecision::Replace(vec![OutputEvent::KeyDown {
+                key: KEY_ESCAPE,
+                modifiers: EffectiveModifiers::default(),
+                is_repeat: false,
+            }])
+        );
+        assert!(engine.is_key_active(KEY_CAPS_LOCK));
+
+        // App-switch guard releases active CapsLock cleanly.
+        let releases = engine.release_all();
+        assert_eq!(
+            releases,
+            vec![OutputEvent::KeyUp {
+                key: KEY_ESCAPE,
+                modifiers: EffectiveModifiers::default(),
+            }]
+        );
+        assert!(!engine.is_key_active(KEY_CAPS_LOCK));
     }
 }
