@@ -82396,11 +82396,15 @@ export const contracts: {
                     minimum: 0,
                     maximum: 9007199254740991,
                   },
-                  pinned: {
-                    type: 'boolean',
-                  },
                   pinAction: {
-                    $ref: '#/$defs/PromptTemplatePinAction',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/PromptTemplatePinAction',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
                   },
                 },
                 additionalProperties: false,
@@ -88504,11 +88508,15 @@ export const contracts: {
                     minimum: 0,
                     maximum: 9007199254740991,
                   },
-                  pinned: {
-                    type: 'boolean',
-                  },
                   pinAction: {
-                    $ref: '#/$defs/PromptTemplatePinAction',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/PromptTemplatePinAction',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
                   },
                 },
                 additionalProperties: false,

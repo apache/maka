@@ -201,9 +201,6 @@ fn prompt_templates(values: &mut [PromptTemplate]) -> Result<(), String> {
             return Err("prompt template content must not be empty".into());
         }
         revision(item.updated_at, false)?;
-        if !item.pinned {
-            item.pin_action = PromptTemplatePinAction::Send;
-        }
     }
     values.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(())
@@ -319,19 +316,16 @@ mod tests {
             title: "Code review".into(),
             content: "Review carefully.".into(),
             updated_at: 42,
-            pinned: false,
-            pin_action: PromptTemplatePinAction::Send,
+            pin_action: None,
         });
         let with_templates = serde_json::to_value(&snapshot).unwrap();
         let entry = &with_templates["policy"]["promptTemplates"][0];
-        assert!(entry.get("pinned").is_none());
         assert!(entry.get("pinAction").is_none());
         assert_eq!(decode_canonical_snapshot(with_templates).unwrap(), snapshot);
     }
 
     #[test]
-    fn prompt_templates_pin_fields_default_normalize_and_roundtrip() {
-        // Legacy template JSON without pinned or pinAction decodes with defaults.
+    fn prompt_templates_pin_action_defaults_and_roundtrips() {
         let legacy: PromptTemplate = serde_json::from_value(json!({
             "id": "tpl-legacy",
             "name": "legacy",
@@ -340,13 +334,10 @@ mod tests {
             "updatedAt": 100
         }))
         .unwrap();
-        assert!(!legacy.pinned);
-        assert_eq!(legacy.pin_action, PromptTemplatePinAction::Send);
+        assert_eq!(legacy.pin_action, None);
         let legacy_json = serde_json::to_value(&legacy).unwrap();
-        assert!(legacy_json.get("pinned").is_none());
         assert!(legacy_json.get("pinAction").is_none());
 
-        // Mutation normalizes unpinned insert back to default send, preserves pinned send/insert.
         let input = normalize_mutation(json!({
             "expectedRevision": 1,
             "operation": {
@@ -358,7 +349,7 @@ mod tests {
                         "title": "Alpha",
                         "content": "Run alpha.",
                         "updatedAt": 10,
-                        "pinned": true
+                        "pinAction": "send"
                     },
                     {
                         "id": "tpl-b",
@@ -366,7 +357,6 @@ mod tests {
                         "title": "Beta",
                         "content": "Run beta.",
                         "updatedAt": 20,
-                        "pinned": true,
                         "pinAction": "insert"
                     },
                     {
@@ -374,9 +364,7 @@ mod tests {
                         "name": "gamma",
                         "title": "Gamma",
                         "content": "Run gamma.",
-                        "updatedAt": 30,
-                        "pinned": false,
-                        "pinAction": "insert"
+                        "updatedAt": 30
                     }
                 ]
             }
@@ -387,12 +375,9 @@ mod tests {
             panic!("expected set_prompt_templates");
         };
         assert_eq!(value.len(), 3);
-        assert!(value[0].pinned);
-        assert_eq!(value[0].pin_action, PromptTemplatePinAction::Send);
-        assert!(value[1].pinned);
-        assert_eq!(value[1].pin_action, PromptTemplatePinAction::Insert);
-        assert!(!value[2].pinned);
-        assert_eq!(value[2].pin_action, PromptTemplatePinAction::Send);
+        assert_eq!(value[0].pin_action, Some(PromptTemplatePinAction::Send));
+        assert_eq!(value[1].pin_action, Some(PromptTemplatePinAction::Insert));
+        assert_eq!(value[2].pin_action, None);
 
         let mut snapshot = RuntimePolicySnapshot {
             revision: 2,
@@ -401,15 +386,11 @@ mod tests {
         snapshot.policy.prompt_templates = value;
         let encoded = serde_json::to_value(&snapshot).unwrap();
         let items = encoded["policy"]["promptTemplates"].as_array().unwrap();
-        assert_eq!(items[0].get("pinned"), Some(&json!(true)));
-        assert!(items[0].get("pinAction").is_none());
-        assert_eq!(items[1].get("pinned"), Some(&json!(true)));
+        assert_eq!(items[0].get("pinAction"), Some(&json!("send")));
         assert_eq!(items[1].get("pinAction"), Some(&json!("insert")));
-        assert!(items[2].get("pinned").is_none());
         assert!(items[2].get("pinAction").is_none());
         assert_eq!(decode_canonical_snapshot(encoded).unwrap(), snapshot);
 
-        // Invalid pinAction is rejected.
         let invalid = normalize_mutation(json!({
             "expectedRevision": 1,
             "operation": {
@@ -420,7 +401,6 @@ mod tests {
                     "title": "Bad",
                     "content": "Body",
                     "updatedAt": 1,
-                    "pinned": true,
                     "pinAction": "run"
                 }]
             }

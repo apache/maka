@@ -10083,8 +10083,7 @@ export interface SettingsAssistantPreferencesOutput_PromptTemplate {
   title: string;
   content: string;
   updatedAt: number;
-  pinned?: boolean;
-  pinAction?: SettingsAssistantPreferencesOutput_PromptTemplatePinAction;
+  pinAction?: SettingsAssistantPreferencesOutput_PromptTemplatePinAction | null;
 }
 export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
   reference: SettingsCatalogModelsOutput_CatalogModelReference;

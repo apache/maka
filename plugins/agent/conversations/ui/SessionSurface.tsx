@@ -154,10 +154,9 @@ import type {
 import { matchComposerCommand } from '../../../../products/maka/workbench/app/composerCommands';
 import { promptTemplates } from '../../../../products/maka/workbench/app/promptTemplates';
 import {
-  botPinnedPromptTemplates,
   dispatchPinnedPromptTemplate,
-  hasBotStatusPills,
   insertPromptTemplateDraft,
+  pinnedPromptTemplates,
   type PromptTemplate,
 } from '../../../../products/maka/workbench/app/promptTemplatesCore';
 import { WorkspacePicker } from '../../../../products/maka/workbench/app/WorkspacePicker';
@@ -1810,29 +1809,29 @@ export function createConversationUi(
     );
   });
   const pinnedBotTemplates = computed(() =>
-    botPinnedPromptTemplates({
-      selectedSessionId: selected(),
-      botSessionId: botSession(),
-      templates: promptTemplates.templates(),
-    }),
+    isBotSession() ? pinnedPromptTemplates(promptTemplates.templates()) : [],
   );
-  const canSendPinnedPrompt = () => {
+  const pinnedPromptSendTarget = () => {
     const owner = handle();
     const session = composerSession();
     const botId = botSession();
-    return (
-      !reloading() &&
-      Boolean(botId) &&
-      isBotSession() &&
-      owner !== null &&
-      owner.sessionId === botId &&
-      session !== null &&
-      session.connected() &&
-      session.editable() &&
-      session.modelDetails().kind !== 'unavailable' &&
-      session.sendBlock() === null
-    );
+    if (
+      reloading() ||
+      !botId ||
+      !isBotSession() ||
+      !owner ||
+      owner.sessionId !== botId ||
+      !session ||
+      !session.connected() ||
+      !session.editable() ||
+      session.modelDetails().kind !== 'ready' ||
+      session.sendBlock() !== null
+    ) {
+      return null;
+    }
+    return owner;
   };
+  const canSendPinnedPrompt = () => pinnedPromptSendTarget() !== null;
   const canInsertPinnedPrompt = () => {
     const owner = handle();
     const botId = botSession();
@@ -1851,7 +1850,9 @@ export function createConversationUi(
     if (session && !session.connected()) {
       return tr('Reconnecting updates… Your draft is kept.');
     }
-    if (session?.modelDetails().kind === 'unavailable') return tr('Choose a model.');
+    const model = session?.modelDetails();
+    if (model?.kind === 'loading') return tr('Loading models…');
+    if (model?.kind === 'unavailable') return tr('Choose a model.');
     return null;
   };
   const insertPinnedPrompt = (content: string) => {
@@ -1884,28 +1885,13 @@ export function createConversationUi(
     template: PromptTemplate,
     modifiers: { alt: boolean; shift: boolean },
   ) => {
+    const target = pinnedPromptSendTarget();
     dispatchPinnedPromptTemplate({
       template,
       modifiers,
-      canSend: canSendPinnedPrompt(),
+      canSend: target !== null,
       canInsert: canInsertPinnedPrompt(),
-      onSend: (text) => {
-        const botId = botSession();
-        const owner = handle();
-        const session = composerSession();
-        if (
-          !botId ||
-          !owner ||
-          owner.sessionId !== botId ||
-          !session ||
-          !session.connected() ||
-          session.sendBlock() ||
-          session.modelDetails().kind === 'unavailable'
-        ) {
-          return false;
-        }
-        return owner.sendExternalPrompt(text);
-      },
+      onSend: (text) => (target ? target.sendExternalPrompt(text) : 'blocked'),
       onInsert: insertPinnedPrompt,
       onSendBlocked: () => {
         const message = pinnedSendBlockMessage() ?? tr('Could not send the message.');
@@ -3550,7 +3536,9 @@ export function createConversationUi(
       return true;
     }
     if (!owner.connected()) return false;
-    return owner.sendExternalPrompt(quoteList.length > 0 ? { text, quotes: quoteList } : text);
+    return (
+      owner.sendExternalPrompt(quoteList.length > 0 ? { text, quotes: quoteList } : text) === 'sent'
+    );
   };
   const previewHandle = {
     shown: () => !automationsOpen() && resources.shown(),
@@ -3969,7 +3957,7 @@ export function createConversationUi(
                   compactInput = node;
                 }}
               />
-              <If when={hasBotStatusPills(pinnedBotTemplates(), activeBotWorkers())}>
+              <If when={pinnedBotTemplates().length > 0 || activeBotWorkers().length > 0}>
                 <View style={{ paddingHorizontal: 12 }}>
                   <BotWorkerPills
                     workers={activeBotWorkers}

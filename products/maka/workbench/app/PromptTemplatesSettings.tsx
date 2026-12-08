@@ -26,10 +26,8 @@ import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import {
   DEFAULT_PROMPT_TEMPLATE_PIN_ACTION,
   deletePromptTemplate,
-  isPromptTemplatePinned,
   matchPromptTemplates,
   promptTemplateDetail,
-  promptTemplatePinAction,
   upsertPromptTemplate,
   validatePromptTemplateDraft,
   type PromptTemplate,
@@ -63,8 +61,7 @@ type TemplateDraft = {
     name: string;
     title: string;
     content: string;
-    pinned: boolean;
-    pinAction: PromptTemplatePinAction;
+    pinAction: PromptTemplatePinAction | null;
   } | null;
 };
 
@@ -117,21 +114,19 @@ export function PromptTemplatesSettings(props: {
     resetComposing();
     saveError.set(null);
     discarding.set(false);
-    const pinned = isPromptTemplatePinned(template);
-    const pinAction = promptTemplatePinAction(template);
+    const originalPinAction = template.pinAction ?? null;
     editor.set({
       id: template.id,
       name: template.name,
       title: template.title,
       content: template.content,
-      pinned,
-      pinAction,
+      pinned: originalPinAction !== null,
+      pinAction: originalPinAction ?? DEFAULT_PROMPT_TEMPLATE_PIN_ACTION,
       original: {
         name: template.name,
         title: template.title,
         content: template.content,
-        pinned,
-        pinAction,
+        pinAction: originalPinAction,
       },
     });
   };
@@ -163,14 +158,12 @@ export function PromptTemplatesSettings(props: {
       );
     }
     const current = validation();
-    const pinChanged =
-      draft.pinned !== draft.original.pinned ||
-      (draft.pinned && draft.pinAction !== draft.original.pinAction);
+    const currentPinAction = draft.pinned ? draft.pinAction : null;
     return (
       (current?.name ?? draft.name.trim()) !== draft.original.name ||
       draft.title.trim() !== draft.original.title ||
       draft.content !== draft.original.content ||
-      pinChanged
+      currentPinAction !== draft.original.pinAction
     );
   };
 
@@ -234,8 +227,7 @@ export function PromptTemplatesSettings(props: {
           name: draft.name,
           title: draft.title,
           content: draft.content,
-          pinned: draft.pinned,
-          pinAction: draft.pinAction,
+          pinAction: draft.pinned ? draft.pinAction : undefined,
         },
         { id: draft.id, reservedTriggers: props.reservedSlashTriggers() },
       );
@@ -316,7 +308,7 @@ export function PromptTemplatesSettings(props: {
                         : undefined
                     }
                     trailing={
-                      <If when={isPromptTemplatePinned(item())}>
+                      <If when={item().pinAction != null}>
                         <View
                           style={{
                             flexDirection: 'row',
@@ -333,7 +325,7 @@ export function PromptTemplatesSettings(props: {
                         >
                           <Icon name="pin" size={11} color={C.accentText} />
                           <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                            {promptTemplatePinAction(item()) === 'insert'
+                            {item().pinAction === 'insert'
                               ? tr('Pinned · Insert')
                               : tr('Pinned · Send')}
                           </Text>
@@ -360,7 +352,7 @@ export function PromptTemplatesSettings(props: {
       <If when={editor() !== null}>
         <ModalDialog
           size="editor"
-          height={680}
+          height={640}
           accessibilityLabel={editor()?.id ? tr('Edit template') : tr('New template')}
           onCancel={handleEditorEscape}
         >
@@ -385,7 +377,7 @@ export function PromptTemplatesSettings(props: {
               disabled={saving()}
             />
           </View>
-          <View style={{ flex: 1, minHeight: 140, gap: 8 }}>
+          <View style={{ flex: 1, minHeight: 160, gap: 8 }}>
             <Text
               style={{
                 color: C.secondary,
@@ -406,7 +398,6 @@ export function PromptTemplatesSettings(props: {
           <SettingsSection>
             <SettingsSwitch
               label={tr('Pin to Bot bar')}
-              description={tr('Show as a quick shortcut in the Bot status bar.')}
               checked={Boolean(editor()?.pinned)}
               disabled={saving()}
               onPress={() => updateDraft({ pinned: !(editor()?.pinned ?? false) })}

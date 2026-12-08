@@ -7204,8 +7204,7 @@ export interface PromptTemplate {
   title: string;
   content: string;
   updatedAt: number;
-  pinned?: boolean;
-  pinAction?: PromptTemplatePinAction;
+  pinAction?: PromptTemplatePinAction | null;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;

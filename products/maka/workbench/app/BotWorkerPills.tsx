@@ -44,7 +44,6 @@ import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import {
-  hasBotStatusPills,
   pinnedPromptPillState,
   promptTemplatePillLabel,
   promptTemplatePreview,
@@ -224,7 +223,7 @@ export function BotWorkerPills(props: {
   });
 
   const pinned = () => props.pinnedTemplates?.() ?? [];
-  const hasPills = () => hasBotStatusPills(pinned(), props.workers());
+  const hasPills = () => pinned().length > 0 || props.workers().length > 0;
   const canSendPinned = () => props.canSendPinnedTemplate?.() ?? true;
   const canInsertPinned = () => props.canInsertPinnedTemplate?.() ?? true;
   const pinnedSendBlockMessage = () => props.pinnedSendBlockMessage?.() ?? null;
@@ -256,6 +255,13 @@ export function BotWorkerPills(props: {
       >
         <Each of={pinned()} key={(template) => template.id}>
           {(template) => {
+            const initialPressKey = `prompt:${template().id}`;
+            cleanup(() => {
+              if (suppressedPressId === initialPressKey) {
+                clearSuppressedPressTimer();
+                suppressedPressId = null;
+              }
+            });
             const label = () => promptTemplatePillLabel(template());
             const pillState = () =>
               pinnedPromptPillState({
@@ -281,6 +287,8 @@ export function BotWorkerPills(props: {
                   return tr('Click to send · Alt/Shift-click to insert');
                 case 'insert_or_send':
                   return tr('Click to insert · Alt/Shift-click to send');
+                case 'insert_only':
+                  return tr('Click to insert');
                 case 'alt_insert':
                   return tr('Alt/Shift-click to insert');
                 default:
@@ -347,10 +355,28 @@ export function BotWorkerPills(props: {
                 }
                 onPress={(event) => {
                   if (disabled()) return;
+                  const pressKey = `prompt:${template().id}`;
+                  if (suppressedPressId === pressKey) {
+                    clearSuppressedPressTimer();
+                    suppressedPressId = null;
+                    return;
+                  }
                   props.onActivatePinnedTemplate?.(template(), {
                     alt: Boolean(event?.modifiers?.alt),
                     shift: Boolean(event?.modifiers?.shift),
                   });
+                }}
+                onKeyDown={(event) => {
+                  if (disabled()) return;
+                  if (event.key === 'Enter' && (event.modifiers.alt || event.modifiers.shift)) {
+                    const pressKey = `prompt:${template().id}`;
+                    suppressPress(pressKey);
+                    clearSuppressedPress(pressKey);
+                    props.onActivatePinnedTemplate?.(template(), {
+                      alt: Boolean(event.modifiers.alt),
+                      shift: Boolean(event.modifiers.shift),
+                    });
+                  }
                 }}
                 style={{
                   height: platform.idiom === 'terminal' ? undefined : 26,
