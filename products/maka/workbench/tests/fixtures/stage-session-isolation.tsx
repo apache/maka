@@ -119,7 +119,12 @@ function App() {
         onPress={() => {
           const tab = resources.tabs().find((entry) => entry.kind === 'stage');
           if (tab?.kind === 'stage') {
-            tab.activeContext.set({ title: 'Note A', selection: 'secret-from-a' });
+            tab.activeContext.set({
+              kind: 'note',
+              id: 'note-a',
+              title: 'Note A',
+              selection: 'secret-from-a',
+            });
           }
         }}
       >

@@ -282,7 +282,7 @@ export function createRoomWorkspace(options: {
   agentSession(): string | null;
   active(): boolean;
   visible(): boolean;
-  activeStageContext?(): StageActiveContext | null;
+  activeStageContext?(sessionId: string): StageActiveContext | null;
   browser(): BrowserHeader;
   inspecting?(): string | null;
   closeNavigation(): void;
@@ -1109,7 +1109,7 @@ export function RoomTimeline(props: {
   inspecting?(): string | null;
   roomMenuItems?(extra?: JSX.Element): JSX.Element;
   workspacePath?(): string | undefined;
-  activeStageContext?(): StageActiveContext | null;
+  activeStageContext?(sessionId: string): StageActiveContext | null;
   name(id: string): string;
   resolveNames(ids: string[]): Promise<void>;
   rememberParticipants?(items: readonly AgentRoomMember[]): void;

@@ -168,10 +168,8 @@ export function RoomView(props: {
     agentSession: input.agentSessionId,
     active: input.active,
     visible: input.visible,
-    activeStageContext: () => {
-      const current = selected();
-      return current && resources.shown() ? resources.activeStageContext(current) : null;
-    },
+    activeStageContext: (roomId: string) =>
+      resources.shown() ? resources.activeStageContext(roomId) : null,
     browser: () => ({
       navigationDocked: navigationDocked(),
       previewDocked: previewDocked(),

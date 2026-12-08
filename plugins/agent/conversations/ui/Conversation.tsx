@@ -579,6 +579,7 @@ export function Conversation(props: ConversationProps) {
   const confirmingContinuation = () => continuing() || props.continuationPending();
   const executionRevision = signal(0);
   const stoppingRun = signal<RunId | null>(null);
+  let pendingStop: Promise<void> | null = null;
   const stopping = () => runId() !== null && stoppingRun() === runId();
   const sessionRevision = signal(0);
   const workspace = signal('');
@@ -3997,6 +3998,10 @@ export function Conversation(props: ConversationProps) {
   const confirmFrozen = async (id: string, frozen: FrozenSend) => {
     activeSends.set(new Map(activeSends()).set(id, frozen));
     try {
+      if (pendingStop) {
+        await pendingStop;
+        if (!alive) return;
+      }
       let sent;
       if (frozen.selection.backend?.kind === 'model') {
         const result = await confirmAfterProjectMcp(
@@ -4544,18 +4549,24 @@ export function Conversation(props: ConversationProps) {
     blocked: () => !draftReady() || sending() || recovering(),
     recover,
   });
-  const stop = async (targetRunId: RunId | null) => {
+  const stop = (targetRunId: RunId | null) => {
     if (!alive || !targetRunId || runId() !== targetRunId || stopping()) return;
     stoppingRun.set(targetRunId);
-    try {
-      const result = await props.control('stop', { sessionId, runId: targetRunId });
-      if (!alive) return;
-      if (!result.requested) await observe();
-      // Stop is a durable admission fence, not proof that in-flight work ended.
-    } catch (reason) {
-      if (alive && stoppingRun() === targetRunId) stoppingRun.set(null);
-      report(reason, 'Could not stop the response.');
-    }
+    const request = (async () => {
+      try {
+        const result = await props.control('stop', { sessionId, runId: targetRunId });
+        if (!alive) return;
+        if (!result.requested) await observe();
+        // Stop is a durable admission fence, not proof that in-flight work ended.
+      } catch (reason) {
+        if (alive && stoppingRun() === targetRunId) stoppingRun.set(null);
+        report(reason, 'Could not stop the response.');
+      } finally {
+        if (pendingStop === request) pendingStop = null;
+      }
+    })();
+    pendingStop = request;
+    return request;
   };
   const chooseReading = ({ owner, mode }: { owner: string; mode: 'chat' | 'trajectory' }) => {
     if (!alive || owner !== sessionId || reading() === mode) return;
