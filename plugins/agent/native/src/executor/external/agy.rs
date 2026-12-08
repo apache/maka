@@ -24,6 +24,111 @@ use super::*;
 // short-lived queries or ACP sessions reap the process tree mid-download.
 pub(super) const DISABLE_AUTO_UPDATE_ENV: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
 
+#[cfg(windows)]
+pub(super) const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+#[cfg(windows)]
+pub(super) fn auto_update_disabled(config: &NativeCommand) -> bool {
+    if let Some((_, value)) = config
+        .env
+        .iter()
+        .rfind(|(key, _)| key.eq_ignore_ascii_case(DISABLE_AUTO_UPDATE_ENV.0))
+    {
+        return value == DISABLE_AUTO_UPDATE_ENV.1;
+    }
+    std::env::var_os(DISABLE_AUTO_UPDATE_ENV.0)
+        .is_some_and(|value| value == DISABLE_AUTO_UPDATE_ENV.1)
+}
+
+#[cfg(windows)]
+pub(super) async fn background_update(
+    config: &NativeCommand,
+    cwd: &str,
+    cancellation: CancellationToken,
+) -> Result<(), Error> {
+    let resolution = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Ok(()),
+        resolution = runtime::resolve(config, cwd) => resolution,
+    };
+    let runtime::Resolution::Native(resolved) = resolution else {
+        return Ok(());
+    };
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
+    // Maka disables agy's detached --bg-updater on Windows to avoid terminal flashes;
+    // invoking `agy update` under pipe::spawn's CREATE_NO_WINDOW keeps its child
+    // `--version` probe inside the hidden console without spawning WindowsTerminal.exe.
+    let mut command = resolved.command(cwd);
+    command.arg("update");
+    let mut process = match maka_process::pipe::spawn(command).await {
+        Ok(process) => process,
+        Err(error) => {
+            tracing::debug!(%error, "agy background update could not start");
+            return Ok(());
+        }
+    };
+    drop(process.stdin);
+    let observed = async {
+        let status = async {
+            process
+                .child
+                .wait()
+                .await
+                .map_err(|_| Error::CleanupUnconfirmed)
+        };
+        let drain_out = async {
+            let mut sink = tokio::io::sink();
+            let _ = tokio::io::copy(&mut process.stdout, &mut sink).await;
+            Ok::<(), Error>(())
+        };
+        let drain_err = async {
+            let mut sink = tokio::io::sink();
+            let _ = tokio::io::copy(&mut process.stderr, &mut sink).await;
+            Ok::<(), Error>(())
+        };
+        tokio::try_join!(status, drain_out, drain_err).map(|(status, (), ())| status)
+    };
+    let observed = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(Error::Cancelled),
+        result = observed => result,
+    };
+    match observed {
+        Ok(status) => {
+            if !status.success() {
+                tracing::debug!(?status, "agy background update exited with non-zero status");
+            }
+            Ok(())
+        }
+        Err(error) => {
+            process
+                .child
+                .terminate()
+                .await
+                .map_err(|_| Error::CleanupUnconfirmed)?;
+            tokio::time::timeout(Duration::from_secs(3), process.child.wait())
+                .await
+                .map_err(|_| Error::CleanupUnconfirmed)?
+                .map_err(|_| Error::CleanupUnconfirmed)?;
+            let drain = async {
+                let mut stdout_sink = tokio::io::sink();
+                let mut stderr_sink = tokio::io::sink();
+                let _ = tokio::join!(
+                    tokio::io::copy(&mut process.stdout, &mut stdout_sink),
+                    tokio::io::copy(&mut process.stderr, &mut stderr_sink),
+                );
+            };
+            tokio::time::timeout(Duration::from_secs(1), drain)
+                .await
+                .map_err(|_| Error::CleanupUnconfirmed)?;
+            tracing::debug!(%error, "agy background update stopped");
+            Ok(())
+        }
+    }
+}
+
 pub(super) async fn models(
     config: &runtime::ResolvedCommand<'_>,
     cwd: &str,
