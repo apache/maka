@@ -54,7 +54,7 @@ impl ManagementTarget {
             source,
             store,
             writes: Arc::new(tokio::sync::Mutex::new(())),
-            read_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            read_cache: Arc::new(ReadCache::default()),
         }))
     }
 }
@@ -73,12 +73,37 @@ impl ReadSnapshot {
     }
 }
 
+#[derive(Default)]
+struct ReadCache {
+    slot: std::sync::Mutex<Option<Arc<ReadSnapshot>>>,
+    loads: tokio::sync::Mutex<()>,
+}
+impl ReadCache {
+    fn get(&self, source: &DeploymentRef) -> Option<Arc<ReadSnapshot>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|entry| &entry.source == source)
+            .cloned()
+    }
+    fn store(&self, entry: Arc<ReadSnapshot>) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+    }
+    fn evict(&self, source: &DeploymentRef) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|entry| &entry.source == source) {
+            *slot = None;
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Manager {
     source: DeploymentRef,
     store: Arc<RootStore>,
     writes: Arc<tokio::sync::Mutex<()>>,
-    read_cache: Arc<tokio::sync::Mutex<Option<Arc<ReadSnapshot>>>>,
+    read_cache: Arc<ReadCache>,
 }
 impl Manager {
     async fn metadata(
@@ -98,15 +123,8 @@ impl Manager {
         }
         // Committed revisions are immutable while retained, but superseded
         // revisions can be deleted from SQLite; verify retention on cache hits
-        // without holding the lock across SQLite I/O.
-        let cached = {
-            let cache = self.read_cache.lock().await;
-            cache
-                .as_ref()
-                .filter(|entry| &entry.source == source)
-                .cloned()
-        };
-        if let Some(entry) = cached {
+        // without holding any lock across SQLite I/O.
+        if let Some(entry) = self.read_cache.get(source) {
             if self
                 .store
                 .read_application_metadata_at(source)
@@ -116,11 +134,12 @@ impl Manager {
             {
                 return Ok(entry);
             }
-            let mut cache = self.read_cache.lock().await;
-            if cache.as_ref().is_some_and(|slot| &slot.source == source) {
-                *cache = None;
-            }
+            self.read_cache.evict(source);
             return Err("managed source not found".into());
+        }
+        let _load = self.read_cache.loads.lock().await;
+        if let Some(entry) = self.read_cache.get(source) {
+            return Ok(entry);
         }
         let loaded = self
             .store
@@ -139,8 +158,7 @@ impl Manager {
             plan,
             presentations,
         });
-        let mut cache = self.read_cache.lock().await;
-        *cache = Some(Arc::clone(&entry));
+        self.read_cache.store(Arc::clone(&entry));
         Ok(entry)
     }
     async fn instances(&self, input: Value) -> Result<Value> {
@@ -791,7 +809,7 @@ fn provide_manager(
                             source: persistence.source().clone(),
                             store: persistence.store().clone(),
                             writes,
-                            read_cache: Arc::new(tokio::sync::Mutex::new(None)),
+                            read_cache: Arc::new(ReadCache::default()),
                         },
                     };
                     Ok::<_, String>(Arc::new(manager))
