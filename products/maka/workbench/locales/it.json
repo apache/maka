@@ -171,6 +171,7 @@
   "Allow this tool to read the selected browser profile's browsing history for this session. Page access, downloads, and other browser profiles need separate permission. Reconnecting the browser requires permission again.": "Consenti a questo strumento di leggere la cronologia di navigazione del profilo browser selezionato per questa sessione. Accesso alle pagine, download e altri profili richiedono un’autorizzazione separata. Riconnettere il browser richiede nuovamente l’autorizzazione.",
   "Allowed": "Consentito",
   "Also delete mirrored history on this server": "Elimina anche la cronologia mirror su questo server",
+  "Alt/Shift-click to insert": "Alt/Maiusc+clic per inserire",
   "Always": "Sempre",
   "Always allow": "Consenti sempre",
   "Always allow applies across sessions in this Maka profile.": "\"Consenti sempre\" si applica a tutte le sessioni di questo profilo Maka.",

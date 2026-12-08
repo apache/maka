@@ -171,6 +171,7 @@
   "Allow this tool to read the selected browser profile's browsing history for this session. Page access, downloads, and other browser profiles need separate permission. Reconnecting the browser requires permission again.": "이 세션 동안 선택한 브라우저 프로필의 방문 기록을 이 도구가 읽도록 허용합니다. 페이지 접근, 다운로드, 다른 브라우저 프로필에는 별도 권한이 필요합니다. 브라우저를 다시 연결하면 권한을 다시 허용해야 합니다.",
   "Allowed": "허용됨",
   "Also delete mirrored history on this server": "이 서버의 미러 기록도 함께 삭제",
+  "Alt/Shift-click to insert": "Alt/Shift+클릭으로 입력창에 삽입",
   "Always": "항상",
   "Always allow": "항상 허용",
   "Always allow applies across sessions in this Maka profile.": "항상 허용은 이 Maka 프로필의 모든 세션에 적용됩니다.",

@@ -171,6 +171,7 @@
   "Allow this tool to read the selected browser profile's browsing history for this session. Page access, downloads, and other browser profiles need separate permission. Reconnecting the browser requires permission again.": "Permitir que esta ferramenta leia o histórico de navegação do perfil do navegador selecionado nesta sessão. Acesso a páginas, downloads e outros perfis exigem permissão separada. Reconectar o navegador exige permissão novamente.",
   "Allowed": "Permitido",
   "Also delete mirrored history on this server": "Também excluir o histórico espelhado neste servidor",
+  "Alt/Shift-click to insert": "Alt/Shift+clique para inserir",
   "Always": "Sempre",
   "Always allow": "Sempre permitir",
   "Always allow applies across sessions in this Maka profile.": "\"Sempre permitir\" aplica-se a todas as sessões neste perfil do Maka.",

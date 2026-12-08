@@ -565,7 +565,7 @@ export function createConversationUi(
       'assistantPreferences',
       {},
     )) as SettingsAssistantPreferences;
-    promptTemplates.observe(value);
+    if (alive) promptTemplates.observe(value);
     return value;
   };
   const refreshDefaultAccess = () => {
@@ -1786,12 +1786,15 @@ export function createConversationUi(
       (!side && platform.idiom !== 'terminal') ||
       (Boolean(botSession()) && selected() === botSession()),
   );
+  const connectionLost = computed(() => shell()?.connectionLost() ?? false);
   const isBotSession = computed(() => {
     const botId = botSession();
     return Boolean(botId) && selected() === botId;
   });
   effect(() => {
-    if (!isBotSession()) return;
+    const bot = isBotSession();
+    const lost = connectionLost();
+    if (!bot || lost) return;
     untracked(() => {
       void preferences().catch(() => undefined);
     });
@@ -1814,11 +1817,17 @@ export function createConversationUi(
     }),
   );
   const canSendPinnedPrompt = () => {
+    const owner = handle();
     const session = composerSession();
+    const botId = botSession();
     return (
       !reloading() &&
+      Boolean(botId) &&
       isBotSession() &&
+      owner !== null &&
+      owner.sessionId === botId &&
       session !== null &&
+      session.connected() &&
       session.editable() &&
       session.modelDetails().kind !== 'unavailable' &&
       session.sendBlock() === null
@@ -1839,6 +1848,9 @@ export function createConversationUi(
     const session = composerSession();
     const block = session?.sendBlock();
     if (block) return block.message;
+    if (session && !session.connected()) {
+      return tr('Reconnecting updates… Your draft is kept.');
+    }
     if (session?.modelDetails().kind === 'unavailable') return tr('Choose a model.');
     return null;
   };
@@ -1878,18 +1890,26 @@ export function createConversationUi(
       canSend: canSendPinnedPrompt(),
       canInsert: canInsertPinnedPrompt(),
       onSend: (text) => {
+        const botId = botSession();
+        const owner = handle();
         const session = composerSession();
-        if (!session || session.sendBlock() || session.modelDetails().kind === 'unavailable') {
-          return;
+        if (
+          !botId ||
+          !owner ||
+          owner.sessionId !== botId ||
+          !session ||
+          !session.connected() ||
+          session.sendBlock() ||
+          session.modelDetails().kind === 'unavailable'
+        ) {
+          return false;
         }
-        session.submit({ text });
+        return owner.sendExternalPrompt(text);
       },
       onInsert: insertPinnedPrompt,
       onSendBlocked: () => {
-        const message = pinnedSendBlockMessage();
-        if (message) {
-          toast.show({ id: 'pinned-prompt.refused', tone: 'warning', message });
-        }
+        const message = pinnedSendBlockMessage() ?? tr('Could not send the message.');
+        toast.show({ id: 'pinned-prompt.refused', tone: 'warning', message });
       },
     });
   };
@@ -2907,7 +2927,6 @@ export function createConversationUi(
     }
     return commitOpenRecalled(instance, origin, target);
   };
-  const connectionLost = () => shell()?.connectionLost() ?? false;
   const expandProjectGroup = (projectId: string) => {
     const groupKey = `project:${projectId}`;
     if (!collapsedGroups().has(groupKey)) return;

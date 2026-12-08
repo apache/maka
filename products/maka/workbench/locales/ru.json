@@ -171,6 +171,7 @@
   "Allow this tool to read the selected browser profile's browsing history for this session. Page access, downloads, and other browser profiles need separate permission. Reconnecting the browser requires permission again.": "Разрешить этому инструменту читать историю посещений выбранного профиля браузера в этой сессии. Для доступа к страницам, загрузкам и другим профилям нужны отдельные разрешения. При переподключении браузера разрешение потребуется снова.",
   "Allowed": "Разрешено",
   "Also delete mirrored history on this server": "Также удалить зеркалированную историю на этом сервере",
+  "Alt/Shift-click to insert": "Alt/Shift+клик — вставить",
   "Always": "Всегда",
   "Always allow": "Разрешать всегда",
   "Always allow applies across sessions in this Maka profile.": "«Разрешать всегда» действует во всех сессиях этого профиля Maka.",

@@ -171,6 +171,7 @@
   "Allow this tool to read the selected browser profile's browsing history for this session. Page access, downloads, and other browser profiles need separate permission. Reconnecting the browser requires permission again.": "允许此工具在本会话中读取所选浏览器配置的浏览记录。页面访问、下载及其他浏览器配置需要分别授权。重新连接浏览器后需再次授权。",
   "Allowed": "已允许",
   "Also delete mirrored history on this server": "同时删除该电脑在此服务器上的镜像历史",
+  "Alt/Shift-click to insert": "按住 Alt/Shift 点击填入输入框",
   "Always": "始终",
   "Always allow": "始终允许",
   "Always allow applies across sessions in this Maka profile.": "“始终允许”会应用于此 Maka 用户配置下的所有会话。",

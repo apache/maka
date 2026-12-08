@@ -433,6 +433,7 @@ export function promptTemplatePillLabel(template: Pick<PromptTemplate, 'name' | 
 }
 
 export function insertPromptTemplateDraft(draft: string, content: string): string {
+  if (!content) return draft;
   if (!draft) return content;
   if (/\s$/.test(draft) || /^\s/.test(content)) return `${draft}${content}`;
   return `${draft}\n${content}`;
@@ -446,15 +447,74 @@ export function insertPromptTemplateEdit(
   if (!validSelection(text, selection)) {
     throw new RangeError('Invalid UTF-16 completion range.');
   }
-  const needsSeparator =
-    selection.start === selection.end &&
+  if (!content) {
+    return {
+      start: selection.start,
+      end: selection.end,
+      text: '',
+    };
+  }
+  const collapsed = selection.start === selection.end;
+  const needsLeading =
+    collapsed &&
     selection.start > 0 &&
     !/\s/.test(text[selection.start - 1] ?? '') &&
     !/^\s/.test(content);
+  const needsTrailing =
+    collapsed &&
+    selection.end < text.length &&
+    !/\s/.test(text[selection.end] ?? '') &&
+    !/\s$/.test(content);
   return {
     start: selection.start,
     end: selection.end,
-    text: needsSeparator ? `\n${content}` : content,
+    text: `${needsLeading ? '\n' : ''}${content}${needsTrailing ? '\n' : ''}`,
+  };
+}
+
+export type PinnedPromptPillTooltipHint = 'send_or_insert' | 'insert_or_send' | 'alt_insert' | null;
+
+export interface PinnedPromptPillState {
+  readonly defaultAction: PromptTemplatePinAction;
+  readonly disabled: boolean;
+  readonly sendBlocked: boolean;
+  readonly blockMessage: string | null;
+  readonly actionHint: PinnedPromptPillTooltipHint;
+}
+
+export function pinnedPromptPillState(input: {
+  readonly template: Pick<PromptTemplate, 'pinAction'>;
+  readonly canSend: boolean;
+  readonly canInsert: boolean;
+  readonly sendBlockMessage: string | null;
+}): PinnedPromptPillState {
+  const defaultAction = promptTemplatePinAction(input.template);
+  const disabled = !input.canInsert;
+  const sendBlocked = !disabled && defaultAction === 'send' && !input.canSend;
+  if (disabled) {
+    return {
+      defaultAction,
+      disabled: true,
+      sendBlocked: false,
+      blockMessage: input.sendBlockMessage,
+      actionHint: null,
+    };
+  }
+  if (sendBlocked) {
+    return {
+      defaultAction,
+      disabled: false,
+      sendBlocked: true,
+      blockMessage: input.sendBlockMessage,
+      actionHint: 'alt_insert',
+    };
+  }
+  return {
+    defaultAction,
+    disabled: false,
+    sendBlocked: false,
+    blockMessage: null,
+    actionHint: defaultAction === 'send' ? 'send_or_insert' : 'insert_or_send',
   };
 }
 
@@ -468,7 +528,7 @@ export function dispatchPinnedPromptTemplate(input: {
   readonly modifiers?: { readonly alt?: boolean; readonly shift?: boolean };
   readonly canSend: boolean;
   readonly canInsert: boolean;
-  readonly onSend: (text: string) => void;
+  readonly onSend: (text: string) => boolean | void;
   readonly onInsert: (text: string) => void;
   readonly onSendBlocked?: () => void;
 }): PinnedPromptDispatchResult {
@@ -478,7 +538,10 @@ export function dispatchPinnedPromptTemplate(input: {
       input.onSendBlocked?.();
       return { kind: 'blocked', action };
     }
-    input.onSend(input.template.content);
+    if (input.onSend(input.template.content) === false) {
+      input.onSendBlocked?.();
+      return { kind: 'blocked', action };
+    }
     return { kind: 'sent' };
   }
   if (!input.canInsert) {

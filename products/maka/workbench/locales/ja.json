@@ -171,6 +171,7 @@
   "Allow this tool to read the selected browser profile's browsing history for this session. Page access, downloads, and other browser profiles need separate permission. Reconnecting the browser requires permission again.": "このセッション中、選択したブラウザープロファイルの閲覧履歴をこのツールが読み取ることを許可します。ページへのアクセス、ダウンロード、他のブラウザープロファイルには別途権限が必要です。ブラウザーを再接続すると再度許可が必要になります。",
   "Allowed": "許可済み",
   "Also delete mirrored history on this server": "このサーバー上のミラー履歴も削除する",
+  "Alt/Shift-click to insert": "Alt/Shift+クリックで入力欄に挿入",
   "Always": "常に",
   "Always allow": "常に許可",
   "Always allow applies across sessions in this Maka profile.": "「常に許可」はこの Maka プロファイル内のすべてのセッションに適用されます。",

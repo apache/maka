@@ -32,6 +32,7 @@
   "Allow Maka under Screen & System Audio Recording in System Settings, then take the screenshot again.": "請在系統設定的「熒幕與系統錄音」中允許 Maka，然後重新截圖。",
   "Allow exactly these paths and network destinations for:": "僅允許以下路徑和網絡目標，授權範圍：",
   "Allow this tool to read the selected browser profile's browsing history for this session. Page access, downloads, and other browser profiles need separate permission. Reconnecting the browser requires permission again.": "允許此工具在本對話中讀取所選瀏覽器設定檔的瀏覽記錄。頁面存取、下載及其他瀏覽器設定檔需要分別授權。重新連線瀏覽器後須再次授權。",
+  "Alt/Shift-click to insert": "按住 Alt/Shift 點按填入輸入框",
   "Always allow applies across sessions in this Maka profile.": "「一律允許」會套用至此 Maka 用戶設定檔下的所有對話。",
   "Anthropic Messages": "Anthropic Messages 兼容介面",
   "Application risk is unknown. Review its identity before allowing access.": "應用程式風險未知。請核對其身份後再允許存取。",

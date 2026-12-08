@@ -45,8 +45,8 @@ import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import {
   hasBotStatusPills,
+  pinnedPromptPillState,
   promptTemplatePillLabel,
-  promptTemplatePinAction,
   promptTemplatePreview,
   type PromptTemplate,
 } from './promptTemplatesCore';
@@ -257,9 +257,16 @@ export function BotWorkerPills(props: {
         <Each of={pinned()} key={(template) => template.id}>
           {(template) => {
             const label = () => promptTemplatePillLabel(template());
-            const defaultAction = () => promptTemplatePinAction(template());
-            const disabled = () =>
-              defaultAction() === 'send' ? !canSendPinned() : !canInsertPinned();
+            const pillState = () =>
+              pinnedPromptPillState({
+                template: template(),
+                canSend: canSendPinned(),
+                canInsert: canInsertPinned(),
+                sendBlockMessage: pinnedSendBlockMessage(),
+              });
+            const defaultAction = () => pillState().defaultAction;
+            const disabled = () => pillState().disabled;
+            const sendBlocked = () => pillState().sendBlocked;
             const heading = () => {
               const title = template().title.trim();
               const slash = `/${template().name}`;
@@ -267,12 +274,19 @@ export function BotWorkerPills(props: {
               return `${slash} · ${title}`;
             };
             const preview = () => promptTemplatePreview(template().content, 120);
-            const blockMessage = () =>
-              defaultAction() === 'send' && !canSendPinned() ? pinnedSendBlockMessage() : null;
-            const actionHint = () =>
-              defaultAction() === 'send'
-                ? tr('Click to send · Alt/Shift-click to insert')
-                : tr('Click to insert · Alt/Shift-click to send');
+            const blockMessage = () => pillState().blockMessage;
+            const actionHint = () => {
+              switch (pillState().actionHint) {
+                case 'send_or_insert':
+                  return tr('Click to send · Alt/Shift-click to insert');
+                case 'insert_or_send':
+                  return tr('Click to insert · Alt/Shift-click to send');
+                case 'alt_insert':
+                  return tr('Alt/Shift-click to insert');
+                default:
+                  return null;
+              }
+            };
             const accessibleLabel = () =>
               defaultAction() === 'send'
                 ? tr('Send prompt {label}', { label: label() })
@@ -302,17 +316,32 @@ export function BotWorkerPills(props: {
                           {preview()}
                         </Text>
                       </If>
-                      <Text
-                        style={[
-                          tooltipTextStyle(),
-                          {
-                            color: blockMessage() ? C.warning : C.muted,
-                            numberOfLines: 2,
-                          },
-                        ]}
-                      >
-                        {blockMessage() ?? actionHint()}
-                      </Text>
+                      <If when={blockMessage() !== null}>
+                        <Text
+                          style={[
+                            tooltipTextStyle(),
+                            {
+                              color: C.warning,
+                              numberOfLines: 2,
+                            },
+                          ]}
+                        >
+                          {blockMessage()!}
+                        </Text>
+                      </If>
+                      <If when={actionHint() !== null}>
+                        <Text
+                          style={[
+                            tooltipTextStyle(),
+                            {
+                              color: C.muted,
+                              numberOfLines: 2,
+                            },
+                          ]}
+                        >
+                          {actionHint()!}
+                        </Text>
+                      </If>
                     </View>
                   </Tooltip>
                 }
@@ -330,7 +359,7 @@ export function BotWorkerPills(props: {
                   borderRadius: radius(platform.idiom === 'terminal' ? 6 : PILL),
                   backgroundColor: C.cardRaised,
                   borderWidth: lineWidth(),
-                  borderColor: C.line,
+                  borderColor: sendBlocked() ? C.lineSoft : C.line,
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 5,
@@ -345,14 +374,18 @@ export function BotWorkerPills(props: {
                 disabledStyle={controlDisabledStyle}
               >
                 <View style={{ flexShrink: 0 }}>
-                  <Icon name="snippet" size={12} color={disabled() ? C.muted : C.accentText} />
+                  <Icon
+                    name="snippet"
+                    size={12}
+                    color={disabled() ? C.muted : sendBlocked() ? C.secondary : C.accentText}
+                  />
                 </View>
                 <Text
                   style={[
                     {
                       ...captionTextStyle,
                       fontWeight: fontWeights.medium,
-                      color: disabled() ? C.muted : C.text,
+                      color: disabled() ? C.muted : sendBlocked() ? C.secondary : C.text,
                       flexShrink: 1,
                       minWidth: 0,
                     },
@@ -365,7 +398,7 @@ export function BotWorkerPills(props: {
                   <Icon
                     name={defaultAction() === 'insert' ? 'edit' : 'send'}
                     size={10}
-                    color={disabled() ? C.muted : C.secondary}
+                    color={disabled() || sendBlocked() ? C.muted : C.secondary}
                   />
                 </View>
               </View>
