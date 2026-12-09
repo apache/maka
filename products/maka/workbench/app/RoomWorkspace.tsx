@@ -1204,12 +1204,14 @@ export function RoomTimeline(props: {
   let scrollY = 0;
   let prependAnchor: { height: number; y: number } | null = null;
   let pendingRestore: RoomReadingPosition | null = null;
+  let degradedToTail = false;
   let initialScrollDone = false;
   let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
   let lastMarked: string | null = null;
 
   const cancelRoomRestore = () => {
     pendingRestore = null;
+    degradedToTail = false;
     initialScrollDone = true;
   };
   const cancelRoomScrollSave = () => {
@@ -1218,7 +1220,7 @@ export function RoomTimeline(props: {
   };
   const persistRoomScrollPosition = () => {
     cancelRoomScrollSave();
-    if (!ready() || !initialScrollDone || pendingRestore !== null) return;
+    if (!ready() || !initialScrollDone || pendingRestore !== null || degradedToTail) return;
     if (atEnd() && after() === null) {
       clearSessionReadingPosition(props.sessionId);
       return;
@@ -1233,7 +1235,7 @@ export function RoomTimeline(props: {
     if (position) saveSessionReadingPosition(props.sessionId, position);
   };
   const scheduleRoomScrollSave = () => {
-    if (!ready() || !initialScrollDone || pendingRestore !== null) return;
+    if (!ready() || !initialScrollDone || pendingRestore !== null || degradedToTail) return;
     if (atEnd() && after() === null) {
       cancelRoomScrollSave();
       clearSessionReadingPosition(props.sessionId);
@@ -1439,6 +1441,7 @@ export function RoomTimeline(props: {
 
   const earlier = async () => {
     if (!before() || loadingEarlier()) return;
+    cancelRoomRestore();
     loadingEarlier.set(true);
     try {
       await runTimeline(async () => {
@@ -1458,6 +1461,7 @@ export function RoomTimeline(props: {
 
   const newer = async () => {
     if (!after() || loadingNewer()) return;
+    cancelRoomRestore();
     loadingNewer.set(true);
     try {
       await runTimeline(async () => {
@@ -1606,6 +1610,7 @@ export function RoomTimeline(props: {
             if (resolved.matched) return resolved.page;
             if (resolved.definitiveMissing) clearSessionReadingPosition(props.sessionId);
             cancelRoomRestore();
+            degradedToTail = !resolved.definitiveMissing;
             atEnd.set(true);
             return resolved.page;
           }
@@ -1613,6 +1618,7 @@ export function RoomTimeline(props: {
           if (resolved.matched) return resolved.page;
           if (resolved.definitiveMissing) clearSessionReadingPosition(props.sessionId);
           cancelRoomRestore();
+          degradedToTail = !resolved.definitiveMissing;
           atEnd.set(true);
           return resolved.page;
         };

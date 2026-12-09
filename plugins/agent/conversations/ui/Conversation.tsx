@@ -2112,10 +2112,12 @@ export function Conversation(props: ConversationProps) {
   };
 
   let pendingRestore: ConversationReadingPosition | null = null;
+  let degradedToTail = false;
   let initialScrollDone = props.compact === true;
   let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
   const cancelPendingRestore = () => {
     pendingRestore = null;
+    degradedToTail = false;
     initialScrollDone = true;
   };
   const cancelScrollSave = () => {
@@ -3117,7 +3119,14 @@ export function Conversation(props: ConversationProps) {
     !atHistoryTail() ||
     (historyFollowPaused() && historyMaxOffset - historyOffset > historyEndTolerance);
   const captureScrollPosition = async (): Promise<void> => {
-    if (props.compact || !alive || !ready() || !initialScrollDone || pendingRestore !== null)
+    if (
+      props.compact ||
+      !alive ||
+      !ready() ||
+      !initialScrollDone ||
+      pendingRestore !== null ||
+      degradedToTail
+    )
       return;
     cancelScrollSave();
     if (!historyLayoutMeasured && historyFollowPaused()) return;
@@ -3127,7 +3136,15 @@ export function Conversation(props: ConversationProps) {
     }
     if (!list) return;
     const measured = await list.measureScrollPosition().catch(() => null);
-    if (!alive || !measured || !ready() || !initialScrollDone || pendingRestore !== null) return;
+    if (
+      !alive ||
+      !measured ||
+      !ready() ||
+      !initialScrollDone ||
+      pendingRestore !== null ||
+      degradedToTail
+    )
+      return;
     if (!awayFromHistoryEnd()) {
       clearSessionReadingPosition(sessionId);
       return;
@@ -3164,7 +3181,14 @@ export function Conversation(props: ConversationProps) {
     return 0;
   };
   const scheduleScrollSave = () => {
-    if (props.compact || !alive || !ready() || !initialScrollDone || pendingRestore !== null)
+    if (
+      props.compact ||
+      !alive ||
+      !ready() ||
+      !initialScrollDone ||
+      pendingRestore !== null ||
+      degradedToTail
+    )
       return;
     if (!awayFromHistoryEnd()) {
       cancelScrollSave();
@@ -3410,6 +3434,7 @@ export function Conversation(props: ConversationProps) {
               }
               if (opened && alive && !historyDestination.explicit) {
                 resumeHistoryFollowing(false, missingAnchor);
+                degradedToTail = !missingAnchor;
               }
             } else {
               throw reason;
