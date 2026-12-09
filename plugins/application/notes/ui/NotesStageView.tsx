@@ -1208,10 +1208,15 @@ export function NotesStageView(props: {
             try {
               const imported = await store.importLocalAsset(uri);
               if (!docSession.isCurrent(targetDoc)) return;
-              // Local Host returns a direct file:// playbackUrl; remote Host drops already exist on this machine at `uri`.
-              const playable = host.localFolderPicker ? (imported.playbackUrl ?? uri) : uri;
-              runtimeUrlToAssetUri.set(playable, imported.uri);
-              src = playable;
+              const playable =
+                imported.playbackUrl ?? (await store.resolveAssetPlaybackUrl(imported.uri));
+              if (!docSession.isCurrent(targetDoc)) return;
+              if (playable) {
+                runtimeUrlToAssetUri.set(playable, imported.uri);
+                src = playable;
+              } else {
+                src = imported.uri;
+              }
             } catch (reason) {
               if (docSession.isCurrent(targetDoc)) {
                 docSession.setError(

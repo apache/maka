@@ -2251,14 +2251,33 @@ fn import_asset_sync(notes_dir: &Path, raw_path: &str) -> Result<StoreAssetOutpu
 }
 
 fn file_url_for_path(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    let mut encoded = String::with_capacity(raw.len() + 16);
-    if raw.starts_with('/') {
-        encoded.push_str("file://");
+    file_url_for_raw_path(&path.to_string_lossy())
+}
+
+fn file_url_for_raw_path(raw: &str) -> String {
+    let (prefix, path_part) = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"))
+        {
+            ("file://", rest[4..].replace('\\', "/"))
+        } else {
+            ("file:///", rest.replace('\\', "/"))
+        }
+    } else if let Some(rest) = raw.strip_prefix(r"\\") {
+        ("file://", rest.replace('\\', "/"))
     } else {
-        encoded.push_str("file:///");
-    }
-    for byte in raw.as_bytes() {
+        let normalized = raw.replace('\\', "/");
+        if normalized.starts_with('/') {
+            ("file://", normalized)
+        } else {
+            ("file:///", normalized)
+        }
+    };
+
+    let mut encoded = String::with_capacity(prefix.len() + path_part.len() + 16);
+    encoded.push_str(prefix);
+    for byte in path_part.as_bytes() {
         match *byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
                 encoded.push(*byte as char);
@@ -2912,5 +2931,27 @@ mod tests {
             }
             other => panic!("expected FolderMoved for empty folder, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn file_url_normalizes_windows_verbatim_unc_and_unix_paths() {
+        assert_eq!(
+            file_url_for_raw_path(
+                r"\\?\C:\Users\m4n5t\.maka\application\host\plugin-data\abc\assets\video 1.mp4"
+            ),
+            "file:///C:/Users/m4n5t/.maka/application/host/plugin-data/abc/assets/video%201.mp4"
+        );
+        assert_eq!(
+            file_url_for_raw_path(r"\\?\UNC\fileserver\share\notes\demo #1.mp4"),
+            "file://fileserver/share/notes/demo%20%231.mp4"
+        );
+        assert_eq!(
+            file_url_for_raw_path(r"C:\Users\m4n5t\clip.mp4"),
+            "file:///C:/Users/m4n5t/clip.mp4"
+        );
+        assert_eq!(
+            file_url_for_raw_path("/Users/m4n5ter/.maka/assets/clip 1.mp4"),
+            "file:///Users/m4n5ter/.maka/assets/clip%201.mp4"
+        );
     }
 }
