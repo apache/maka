@@ -296,10 +296,15 @@ impl Owner {
                     None => break,
                 },
             };
-            let result = self.dispatch_pending_once(&account, &stop).await;
+            let inbound = self.dispatch_pending_once(&account, &stop).await;
+            let proactive = match &inbound {
+                Ok(_) => self.dispatch_proactive_once(&account).await,
+                Err(_) => Ok(DispatchOutcome::Idle),
+            };
             drop(producer);
-            match result {
-                Ok(DispatchOutcome::Progressed) => continue,
+            let mut progressed = false;
+            match inbound {
+                Ok(DispatchOutcome::Progressed) => progressed = true,
                 Ok(DispatchOutcome::Waiting | DispatchOutcome::Idle) => {}
                 Err(error) => {
                     if !stop.is_cancelled() {
@@ -311,6 +316,23 @@ impl Owner {
                         );
                     }
                 }
+            }
+            match proactive {
+                Ok(DispatchOutcome::Progressed) => progressed = true,
+                Ok(DispatchOutcome::Waiting | DispatchOutcome::Idle) => {}
+                Err(error) => {
+                    if !stop.is_cancelled() {
+                        tracing::warn!(
+                            account_id = %account.id,
+                            generation = account.generation,
+                            error = %error,
+                            "Channel bridge proactive dispatch deferred"
+                        );
+                    }
+                }
+            }
+            if progressed {
+                continue;
             }
             tokio::select! {
                 _ = stop.cancelled() => break,
@@ -710,6 +732,23 @@ impl Owner {
                     .await;
             }
         };
+        if pending.turn_id.as_deref() != Some(turn_id.as_str()) {
+            if !self
+                .configuration
+                .channel_inbox_bind_turn(
+                    deployment,
+                    account.id,
+                    account.generation,
+                    pending.sequence,
+                    turn_id.clone(),
+                )
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(DispatchOutcome::Idle);
+            }
+            pending.turn_id = Some(turn_id.clone());
+        }
         let outbox = self
             .bot_outbox(&BotOutboxRead {
                 session_id: Some(session.clone()),
@@ -803,6 +842,140 @@ impl Owner {
             Ok(DispatchOutcome::Waiting)
         }
     }
+
+    async fn dispatch_proactive_once(
+        &self,
+        account: &WorkerAccount,
+    ) -> Result<DispatchOutcome, String> {
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        let Some(bot_session) = self.bot.session() else {
+            return Ok(DispatchOutcome::Idle);
+        };
+        let deployment = self.data_source.deployment;
+        let Some(targets) = self
+            .configuration
+            .channel_proactive_targets(
+                deployment,
+                account.id,
+                account.generation,
+                bot_session.clone(),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(DispatchOutcome::Idle);
+        };
+        let min_cursor = if targets.unanchored > 0 {
+            let head = self
+                .bot_outbox(&BotOutboxRead {
+                    session_id: Some(bot_session.clone()),
+                    after: 0,
+                    limit: 0,
+                })
+                .await?;
+            let Some(cursor) = self
+                .configuration
+                .channel_proactive_anchor(
+                    deployment,
+                    account.id,
+                    account.generation,
+                    bot_session.clone(),
+                    head.through,
+                )
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(DispatchOutcome::Idle);
+            };
+            cursor
+        } else {
+            let Some(cursor) = targets.min_cursor else {
+                return Ok(DispatchOutcome::Idle);
+            };
+            cursor
+        };
+        let outbox = self
+            .bot_outbox(&BotOutboxRead {
+                session_id: Some(bot_session.clone()),
+                after: min_cursor,
+                limit: 100,
+            })
+            .await?;
+        if outbox.messages.is_empty() {
+            return Ok(DispatchOutcome::Idle);
+        }
+        let candidate_turns: Vec<String> = outbox
+            .messages
+            .iter()
+            .filter_map(|chunk| chunk.turn_id.clone())
+            .collect();
+        // Must be queried after reading bot_outbox so any message still Pending here
+        // could not have already started a Run and written to outbox.messages.
+        let inbound_state = self
+            .configuration
+            .channel_installation_inbound_state(
+                deployment,
+                self.data_source.namespace.clone(),
+                bot_session.clone(),
+                candidate_turns,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if inbound_state.has_unsubmitted {
+            // Another inbound message on this Bot installation is mid-submission; defer until
+            // its agent_message_id is recorded so its turn cannot be routed proactively.
+            return Ok(DispatchOutcome::Waiting);
+        }
+        let mut inbound_turns = inbound_state.known_inbound_turns;
+        for (session, message_id) in inbound_state.unresolved_dispatched {
+            if let TurnState::Running { turn_id, .. } =
+                self.channel_turn_state(&session, &message_id).await?
+            {
+                inbound_turns.insert(turn_id);
+            }
+        }
+        for chunk in &outbox.messages {
+            let is_inbound_turn = chunk
+                .turn_id
+                .as_deref()
+                .is_some_and(|turn| inbound_turns.contains(turn));
+            if is_inbound_turn || chunk.text.is_empty() {
+                if !self
+                    .configuration
+                    .channel_proactive_advance(
+                        deployment,
+                        account.id,
+                        account.generation,
+                        bot_session.clone(),
+                        chunk.sequence,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    return Ok(DispatchOutcome::Idle);
+                }
+            } else if !self
+                .configuration
+                .channel_proactive_enqueue(
+                    deployment,
+                    account.id,
+                    account.generation,
+                    bot_session.clone(),
+                    chunk.sequence,
+                    chunk.text.clone(),
+                )
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(DispatchOutcome::Idle);
+            }
+        }
+        if outbox.next_after.is_some() {
+            Ok(DispatchOutcome::Progressed)
+        } else {
+            Ok(DispatchOutcome::Idle)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -824,7 +997,7 @@ mod tests {
         root_store::RootStore,
     };
     use maka_host_runtime::application::{
-        NativeActivation, NativeRegistry,
+        NativeActivation, NativeRegistry, NativeServices,
         host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
     };
     use maka_mock_ai::{
@@ -1549,6 +1722,1004 @@ mod tests {
         })
         .await
         .expect("timed out waiting for clean Host retirement");
+        config.shutdown().await.expect("close config");
+        let panics = mock.shutdown_taking_panics().await;
+        assert!(panics.is_empty(), "mock ai panicked: {panics:?}");
+    }
+
+    async fn gateway_mutate(services: &NativeServices, method: &str, payload: Value) -> Value {
+        let req = services
+            .request(
+                Identity::Remote {
+                    request_id: Uuid::new_v4(),
+                },
+                CancellationToken::new(),
+            )
+            .expect("gateway request");
+        let reply = req
+            .mutate(
+                "agent",
+                0,
+                method.into(),
+                payload,
+                Uuid::new_v4(),
+                json!({}),
+                Attachments::new(),
+            )
+            .expect("gateway mutate")
+            .await
+            .expect("gateway reply");
+        match reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                ..
+            } => value,
+            other => panic!("unexpected gateway mutate receipt for {method}: {other:?}"),
+        }
+    }
+
+    async fn gateway_query(services: &NativeServices, method: &str, payload: Value) -> Value {
+        let req = services
+            .request(
+                Identity::Remote {
+                    request_id: Uuid::new_v4(),
+                },
+                CancellationToken::new(),
+            )
+            .expect("gateway request");
+        req.call("agent", 0, method.into(), payload, Attachments::new())
+            .expect("gateway query")
+            .await
+            .expect("gateway reply")
+    }
+
+    async fn wait_bot_run_completed(services: &NativeServices, session_id: &str, message_id: &str) {
+        let target = json!({ "kind": "message", "messageId": message_id });
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let work = gateway_query(
+                    services,
+                    "work",
+                    json!({ "sessionId": session_id, "target": target }),
+                )
+                .await;
+                if work["kind"] == "delivered" {
+                    let state = work["execution"]["state"]["kind"].as_str().unwrap_or("");
+                    if state == "completed" {
+                        break;
+                    }
+                    assert!(
+                        matches!(state, "admitted" | "running" | "waiting"),
+                        "unexpected bot run state: {work}"
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for bot run completion");
+    }
+
+    async fn open_proactive_test_host(
+        store: Arc<RootStore>,
+        deployment: Uuid,
+        host_config: HostConfiguration,
+    ) -> (Arc<Host>, NativeServices) {
+        let data = store.data_writer().expect("data writer");
+        let state = maka_agent_state::Store::new(
+            data.clone(),
+            maka_agent_state::DriverDomain::new(data).expect("driver domain"),
+        )
+        .expect("agent state");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+        let mut native = NativeRegistry::default();
+        crate::provide(
+            &mut native,
+            Arc::new(maka_providers::catalog::Catalog::new(
+                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+            )),
+            state,
+            std::env::current_exe().expect("current exe"),
+        )
+        .expect("provide agent");
+        native
+            .insert(
+                "test.gateway".into(),
+                Arc::new(move |ctx, _| {
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        if let Some(sender) = tx.lock().await.take() {
+                            let _ = sender.send(ctx.services());
+                        }
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .expect("insert gateway");
+        let host = Host::open_with_options(
+            store,
+            deployment,
+            native,
+            None,
+            host_config,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("open real host");
+        let services = rx.await.expect("gateway services");
+        (host, services)
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_routes_proactive_send_user_with_rotation_fencing_and_restart()
+     {
+        let model_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_mock = model_calls.clone();
+        let mock = MockAiBuilder::new()
+            .control(ControlPlaneConfig {
+                models: vec![ModelEntry::simple("channel-proactive-fixture")],
+                ..Default::default()
+            })
+            .handler_fn(move |request, _ctx| {
+                let n = calls_for_mock.fetch_add(1, Ordering::SeqCst);
+                let has_tool_result = request
+                    .messages
+                    .last()
+                    .is_some_and(|msg| msg.role == NormalizedRole::Tool);
+                if has_tool_result {
+                    return TurnPlan::new()
+                        .push_tool_call(format!("sleep-{n}"), "sleep", json!({}))
+                        .with_usage(Usage::new(32, 8))
+                        .finish(FinishReason::ToolCalls);
+                }
+                let user_text = request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|msg| msg.role == NormalizedRole::User)
+                    .map(|msg| msg.text.as_str())
+                    .unwrap_or("");
+                let (msg_id, reply) = if user_text.contains("historical desktop") {
+                    ("hist-1", "old desktop history before pairing")
+                } else if user_text.contains("inbound approved") {
+                    ("in-approved", "inbound reply once")
+                } else if user_text.contains("inbound denied-soon") {
+                    ("in-denied", "reply before deny")
+                } else if user_text.contains("inbound disabled-soon") {
+                    ("in-disabled", "reply on second account")
+                } else if user_text.contains("proactive worker 1") {
+                    ("pro-1", "proactive update alpha")
+                } else if user_text.contains("proactive worker 2") {
+                    ("pro-2", "proactive after restart")
+                } else {
+                    ("fallback", "unexpected prompt")
+                };
+                TurnPlan::new()
+                    .push_tool_call(
+                        format!("send-{n}"),
+                        "SendUser",
+                        json!({
+                            "messageId": format!("{msg_id}-{n}"),
+                            "messages": [{ "text": reply }]
+                        }),
+                    )
+                    .with_usage(Usage::new(64, 24))
+                    .finish(FinishReason::ToolCalls)
+            })
+            .start()
+            .await
+            .expect("start mock ai");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_dir = dir.path().join("root");
+        let root = Arc::new(
+            RootOwner::create(
+                &root_dir,
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let config = Arc::new(
+            ConfigurationStore::for_root(root.clone())
+                .await
+                .expect("open config store"),
+        );
+
+        let provider = json!({
+            "packageId": "maka.providers",
+            "entryId": "maka.providers",
+            "scope": "profile",
+            "name": "openai-compatible"
+        });
+        let base = mock.base_url();
+        let CatalogMutationResult::Committed {
+            connection: Some(connection),
+            ..
+        } = config
+            .create_connection(
+                serde_json::from_value(json!({
+                    "expectedCatalogRevision": 0,
+                    "connection": {
+                        "slug": "channel-proactive-fixture",
+                        "name": "Channel Proactive Fixture",
+                        "provider": provider,
+                        "configuration": { "baseUrl": base },
+                        "enabled": true,
+                        "enabledModelIds": ["channel-proactive-fixture"],
+                        "modelOverrides": {
+                            "channel-proactive-fixture": { "contextWindow": 128000, "codeMode": false }
+                        }
+                    }
+                }))
+                .expect("create connection input"),
+            )
+            .await
+            .expect("create connection")
+        else {
+            panic!("expected committed connection");
+        };
+        let LoginPreparation::Ready(login) = config
+            .prepare_oauth_login(
+                serde_json::from_value(json!({
+                    "expectedCredential": null,
+                    "attemptId": Uuid::new_v4(),
+                    "target": {
+                        "kind": "existing",
+                        "expected": {
+                            "connectionId": connection.connection_id,
+                            "revision": connection.revision,
+                            "provider": provider,
+                            "slug": "channel-proactive-fixture",
+                            "configuration": { "baseUrl": base }
+                        },
+                        "configuration": { "baseUrl": base }
+                    },
+                    "authentication": {
+                        "method": "api-key",
+                        "input": { "apiKey": "channel-test-key" }
+                    }
+                }))
+                .expect("login input"),
+            )
+            .await
+            .expect("prepare credential")
+        else {
+            panic!("expected ready login");
+        };
+        assert!(login.claim().await.expect("claim login"));
+        assert!(matches!(
+            login
+                .complete(
+                    Credential {
+                        secret: "channel-test-key".into(),
+                        refresh_at: None,
+                    },
+                    1,
+                )
+                .await
+                .expect("complete login"),
+            LoginCompletion::Committed(_)
+        ));
+        let catalog_rev = config.catalog().await.expect("catalog").revision;
+        assert!(matches!(
+            config
+                .set_default_target(
+                    serde_json::from_value(json!({
+                        "expectedCatalogRevision": catalog_rev,
+                        "target": {
+                            "connectionId": connection.connection_id,
+                            "modelId": "channel-proactive-fixture"
+                        }
+                    }))
+                    .expect("default target input"),
+                )
+                .await
+                .expect("set default target"),
+            CatalogMutationResult::Committed { .. }
+        ));
+
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let store = Arc::new(
+            RootStore::open(root.clone(), &migrations)
+                .await
+                .expect("open root store"),
+        );
+
+        let agent_pkg = test_pkg(
+            "test.agent.bot",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: crate::IMPLEMENTATION.into(),
+                    },
+                    configuration: crate::configuration_schema().into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        crate::EXPORT.into(),
+                        Export {
+                            contract: crate::contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let gateway_pkg = test_pkg(
+            "test.gateway",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.gateway".into(),
+                    },
+                    configuration: json!({ "type": "object" }).into(),
+                    imports: BTreeMap::from([(
+                        "agent".into(),
+                        Import {
+                            contract: crate::contract(),
+                            cardinality: Cardinality::One,
+                        },
+                    )]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let deployment = Uuid::new_v4();
+        let agent_key = Uuid::from_u128(0xB071);
+        let gateway_key = Uuid::from_u128(0x6A7F);
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "bot": {
+                            "key": agent_key,
+                            "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                            "usePackage": "host",
+                            "configuration": {
+                                "values": {
+                                    "bot": true,
+                                    "permissions": {
+                                        "access": "read_only",
+                                        "requestPermissions": false
+                                    },
+                                    "tools": []
+                                }
+                            }
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "agent": [{ "kind": "instance", "path": ["bot"], "export": crate::EXPORT }]
+                            }
+                        }
+                    }
+                }))
+                .expect("application spec"),
+                vec![],
+                vec![agent_pkg, gateway_pkg],
+            )
+            .await
+            .expect("commit application");
+
+        let host_config = HostConfiguration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "agent": {
+                    "consumer": [gateway_key],
+                    "import": "agent",
+                    "grant": {
+                        "methods": ["openBot", "send", "work", "botOutbox"],
+                        "recovery": false
+                    }
+                }
+            }))
+            .expect("endpoints"),
+            product_methods: Default::default(),
+        };
+        store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&host_config).expect("host config json"),
+            )
+            .await
+            .expect("select launch");
+
+        let (host1, services1) =
+            open_proactive_test_host(store.clone(), deployment, host_config.clone()).await;
+
+        // Phase 1: Produce historical Bot SendUser BEFORE any channel is configured/paired.
+        let bot_session = parse_bot_opened(gateway_mutate(&services1, "openBot", json!({})).await)
+            .expect("openBot");
+        let default_backend = serde_json::to_value(BackendPreference::model(
+            ModelSelection {
+                service_tier: None,
+                connection_id: connection.connection_id.clone(),
+                model_id: "channel-proactive-fixture".into(),
+            },
+            None,
+        ))
+        .expect("serialize backend preference");
+        let hist_msg = parse_send_result(
+            gateway_mutate(
+                &services1,
+                "send",
+                json!({
+                    "sessionId": bot_session,
+                    "message": "historical desktop prompt",
+                    "delivery": "queue",
+                    "backend": default_backend,
+                }),
+            )
+            .await,
+        )
+        .expect("send historical");
+        wait_bot_run_completed(&services1, &bot_session, &hist_msg).await;
+        let pre_outbox = gateway_query(
+            &services1,
+            "botOutbox",
+            json!({ "sessionId": bot_session, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(pre_outbox["through"].as_u64(), Some(1));
+
+        // Phase 2: Configure two channel accounts on this Bot installation.
+        let ch_enabled = Uuid::new_v4();
+        let Updated::Applied {
+            revision: mut ch1_rev,
+            generation: ch1_gen,
+        } = config
+            .save_channel(
+                deployment,
+                Save {
+                    id: ch_enabled,
+                    expected_revision: 0,
+                    installation_id: InstanceId(vec![agent_key]),
+                    provider_package: TEST_PROVIDER.into(),
+                    channel_kind: "boundary.test".into(),
+                    enabled: true,
+                    config: json!({}),
+                    credential: CredentialAction::Keep,
+                    reset_generation: false,
+                    reset_pairings: false,
+                },
+                None,
+            )
+            .await
+            .expect("save ch_enabled")
+        else {
+            panic!("expected applied save ch_enabled");
+        };
+        for (conv, sender) in [
+            ("conv-approved", "user-approved"),
+            ("conv-never-spoke", "user-never-spoke"),
+            ("conv-denied", "user-denied"),
+        ] {
+            let Updated::Applied { revision, .. } = config
+                .pair_channel(
+                    deployment,
+                    Pair {
+                        id: ch_enabled,
+                        expected_revision: ch1_rev,
+                        conversation_id: conv.into(),
+                        sender_id: sender.into(),
+                        decision: PairingDecision::Approved,
+                    },
+                )
+                .await
+                .expect("approve sender")
+            else {
+                panic!("expected approved {sender}");
+            };
+            ch1_rev = revision;
+        }
+        // Unpaired sender attempts inbound -> PairingRequired.
+        assert_eq!(
+            config
+                .channel_admit(
+                    deployment,
+                    TEST_PROVIDER.into(),
+                    ch_enabled,
+                    ch1_gen,
+                    Incoming {
+                        conversation_id: "conv-unpaired".into(),
+                        sender_id: "user-unpaired".into(),
+                        external_message_id: "unpaired-1".into(),
+                        text: "stranger".into(),
+                        reply_target: json!({ "chat": "conv-unpaired" }),
+                    },
+                )
+                .await
+                .expect("admit unpaired"),
+            Admission::PairingRequired
+        );
+
+        let ch_disabled = Uuid::new_v4();
+        let Updated::Applied {
+            revision: ch2_rev1,
+            generation: ch2_gen,
+        } = config
+            .save_channel(
+                deployment,
+                Save {
+                    id: ch_disabled,
+                    expected_revision: 0,
+                    installation_id: InstanceId(vec![agent_key]),
+                    provider_package: TEST_PROVIDER.into(),
+                    channel_kind: "boundary.test".into(),
+                    enabled: true,
+                    config: json!({}),
+                    credential: CredentialAction::Keep,
+                    reset_generation: false,
+                    reset_pairings: false,
+                },
+                None,
+            )
+            .await
+            .expect("save ch_disabled")
+        else {
+            panic!("expected applied save ch_disabled");
+        };
+        let Updated::Applied {
+            revision: ch2_rev2, ..
+        } = config
+            .pair_channel(
+                deployment,
+                Pair {
+                    id: ch_disabled,
+                    expected_revision: ch2_rev1,
+                    conversation_id: "conv-disabled".into(),
+                    sender_id: "user-disabled".into(),
+                    decision: PairingDecision::Approved,
+                },
+            )
+            .await
+            .expect("approve user-disabled")
+        else {
+            panic!("expected approved user-disabled");
+        };
+
+        // Phase 3: Inbound turns on both accounts (also tests cross-account inbound turn isolation
+        // and proves historical desktop msg 1 is NOT flooded).
+        let Admission::Accepted {
+            sequence: seq_approved,
+            ..
+        } = config
+            .channel_admit(
+                deployment,
+                TEST_PROVIDER.into(),
+                ch_enabled,
+                ch1_gen,
+                Incoming {
+                    conversation_id: "conv-approved".into(),
+                    sender_id: "user-approved".into(),
+                    external_message_id: "in-1".into(),
+                    text: "inbound approved".into(),
+                    reply_target: json!({ "chat": "conv-approved", "token": "tok-1" }),
+                },
+            )
+            .await
+            .expect("admit approved")
+        else {
+            panic!("expected accepted approved");
+        };
+        let Admission::Accepted {
+            sequence: seq_denied,
+            ..
+        } = config
+            .channel_admit(
+                deployment,
+                TEST_PROVIDER.into(),
+                ch_enabled,
+                ch1_gen,
+                Incoming {
+                    conversation_id: "conv-denied".into(),
+                    sender_id: "user-denied".into(),
+                    external_message_id: "in-2".into(),
+                    text: "inbound denied-soon".into(),
+                    reply_target: json!({ "chat": "conv-denied", "token": "tok-denied" }),
+                },
+            )
+            .await
+            .expect("admit denied-soon")
+        else {
+            panic!("expected accepted denied-soon");
+        };
+        let Admission::Accepted {
+            sequence: seq_disabled,
+            ..
+        } = config
+            .channel_admit(
+                deployment,
+                TEST_PROVIDER.into(),
+                ch_disabled,
+                ch2_gen,
+                Incoming {
+                    conversation_id: "conv-disabled".into(),
+                    sender_id: "user-disabled".into(),
+                    external_message_id: "in-3".into(),
+                    text: "inbound disabled-soon".into(),
+                    reply_target: json!({ "chat": "conv-disabled", "token": "tok-disabled" }),
+                },
+            )
+            .await
+            .expect("admit disabled-soon")
+        else {
+            panic!("expected accepted disabled-soon");
+        };
+
+        let mut watch = config.subscribe_changes().expect("config watch");
+        let ch1_inbound_items = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                watch.borrow_and_update();
+                let OutboxPullResult::Ready { items, feedback } = config
+                    .channel_outbox_pull(deployment, TEST_PROVIDER.into(), ch_enabled, ch1_gen, 20)
+                    .await
+                    .expect("pull ch_enabled inbound")
+                else {
+                    panic!("expected ready ch_enabled");
+                };
+                if items.len() >= 2
+                    && feedback
+                        .iter()
+                        .any(|f| f.sequence == seq_approved && f.stage == FeedbackStage::Completed)
+                    && feedback
+                        .iter()
+                        .any(|f| f.sequence == seq_denied && f.stage == FeedbackStage::Completed)
+                {
+                    break items;
+                }
+                tokio::select! {
+                    _ = watch.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for ch_enabled inbound turns");
+
+        let ch2_inbound_items = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                watch.borrow_and_update();
+                let OutboxPullResult::Ready { items, feedback } = config
+                    .channel_outbox_pull(deployment, TEST_PROVIDER.into(), ch_disabled, ch2_gen, 20)
+                    .await
+                    .expect("pull ch_disabled inbound")
+                else {
+                    panic!("expected ready ch_disabled");
+                };
+                if !items.is_empty()
+                    && feedback
+                        .iter()
+                        .any(|f| f.sequence == seq_disabled && f.stage == FeedbackStage::Completed)
+                {
+                    break items;
+                }
+                tokio::select! {
+                    _ = watch.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for ch_disabled inbound turn");
+
+        // Each inbound reply was delivered exactly once to its own originator, with zero history
+        // flood and zero cross-account or proactive duplication.
+        assert_eq!(ch1_inbound_items.len(), 2);
+        assert_eq!(ch1_inbound_items[0].inbox_sequence, seq_approved);
+        assert_eq!(ch1_inbound_items[0].sender_id, "user-approved");
+        assert_eq!(ch1_inbound_items[0].text, "inbound reply once");
+        assert_eq!(
+            ch1_inbound_items[0].reply_target,
+            json!({ "chat": "conv-approved", "token": "tok-1" })
+        );
+        assert_eq!(ch1_inbound_items[1].inbox_sequence, seq_denied);
+        assert_eq!(ch1_inbound_items[1].sender_id, "user-denied");
+        assert_eq!(ch1_inbound_items[1].text, "reply before deny");
+        assert_eq!(ch2_inbound_items.len(), 1);
+        assert_eq!(ch2_inbound_items[0].inbox_sequence, seq_disabled);
+        assert_eq!(ch2_inbound_items[0].text, "reply on second account");
+
+        // Ack user-approved with rotated next_reply_target, then ack feedback (which wipes
+        // channel_inbox.reply_target to '{}').
+        assert!(matches!(
+            config
+                .channel_outbox_ack(
+                    deployment,
+                    TEST_PROVIDER.into(),
+                    ch_enabled,
+                    ch1_gen,
+                    ch1_inbound_items[0].id,
+                    OutboxAckOutcome::Delivered,
+                    None,
+                    Some(json!({ "chat": "conv-approved", "token": "tok-rot-1" })),
+                )
+                .await
+                .expect("ack approved inbound"),
+            OutboxAckResult::Updated { status, .. } if status == "delivered"
+        ));
+        assert!(matches!(
+            config
+                .channel_outbox_ack(
+                    deployment,
+                    TEST_PROVIDER.into(),
+                    ch_enabled,
+                    ch1_gen,
+                    ch1_inbound_items[1].id,
+                    OutboxAckOutcome::Delivered,
+                    None,
+                    None,
+                )
+                .await
+                .expect("ack denied-soon inbound"),
+            OutboxAckResult::Updated { status, .. } if status == "delivered"
+        ));
+        assert_eq!(
+            config
+                .channel_feedback_ack(
+                    deployment,
+                    TEST_PROVIDER.into(),
+                    ch_enabled,
+                    ch1_gen,
+                    seq_denied
+                )
+                .await
+                .expect("ack ch_enabled feedback"),
+            FenceResult::Applied
+        );
+        assert!(matches!(
+            config
+                .channel_outbox_ack(
+                    deployment,
+                    TEST_PROVIDER.into(),
+                    ch_disabled,
+                    ch2_gen,
+                    ch2_inbound_items[0].id,
+                    OutboxAckOutcome::Delivered,
+                    None,
+                    None,
+                )
+                .await
+                .expect("ack ch_disabled inbound"),
+            OutboxAckResult::Updated { status, .. } if status == "delivered"
+        ));
+
+        // Phase 4: Deny user-denied and disable ch_disabled before proactive SendUser.
+        assert!(matches!(
+            config
+                .pair_channel(
+                    deployment,
+                    Pair {
+                        id: ch_enabled,
+                        expected_revision: ch1_rev,
+                        conversation_id: "conv-denied".into(),
+                        sender_id: "user-denied".into(),
+                        decision: PairingDecision::Denied,
+                    },
+                )
+                .await
+                .expect("deny user-denied"),
+            Updated::Applied { .. }
+        ));
+        assert!(matches!(
+            config
+                .save_channel(
+                    deployment,
+                    Save {
+                        id: ch_disabled,
+                        expected_revision: ch2_rev2,
+                        installation_id: InstanceId(vec![agent_key]),
+                        provider_package: TEST_PROVIDER.into(),
+                        channel_kind: "boundary.test".into(),
+                        enabled: false,
+                        config: json!({}),
+                        credential: CredentialAction::Keep,
+                        reset_generation: false,
+                        reset_pairings: false,
+                    },
+                    None,
+                )
+                .await
+                .expect("disable ch_disabled"),
+            Updated::Applied { .. }
+        ));
+
+        // Phase 5: New non-inbound turn writes proactive SendUser -> routed ONLY to user-approved
+        // using rotated tok-rot-1.
+        let pro1_msg = parse_send_result(
+            gateway_mutate(
+                &services1,
+                "send",
+                json!({
+                    "sessionId": bot_session,
+                    "message": "proactive worker 1 finished",
+                    "delivery": "queue",
+                    "backend": default_backend,
+                }),
+            )
+            .await,
+        )
+        .expect("send proactive 1");
+        wait_bot_run_completed(&services1, &bot_session, &pro1_msg).await;
+
+        let pro1_items = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                watch.borrow_and_update();
+                let OutboxPullResult::Ready { items, .. } = config
+                    .channel_outbox_pull(deployment, TEST_PROVIDER.into(), ch_enabled, ch1_gen, 20)
+                    .await
+                    .expect("pull proactive 1")
+                else {
+                    panic!("expected ready pull proactive 1");
+                };
+                if !items.is_empty() {
+                    break items;
+                }
+                tokio::select! {
+                    _ = watch.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for proactive 1 delivery");
+
+        assert_eq!(pro1_items.len(), 1);
+        assert_eq!(pro1_items[0].inbox_sequence, 0);
+        assert_eq!(pro1_items[0].conversation_id, "conv-approved");
+        assert_eq!(pro1_items[0].sender_id, "user-approved");
+        assert_eq!(pro1_items[0].text, "proactive update alpha");
+        assert_eq!(
+            pro1_items[0].reply_target,
+            json!({ "chat": "conv-approved", "token": "tok-rot-1" })
+        );
+
+        // Rotate reply_target a second time on proactive delivery ack.
+        assert!(matches!(
+            config
+                .channel_outbox_ack(
+                    deployment,
+                    TEST_PROVIDER.into(),
+                    ch_enabled,
+                    ch1_gen,
+                    pro1_items[0].id,
+                    OutboxAckOutcome::Delivered,
+                    None,
+                    Some(json!({ "chat": "conv-approved", "token": "tok-rot-2" })),
+                )
+                .await
+                .expect("ack proactive 1"),
+            OutboxAckResult::Updated { status, .. } if status == "delivered"
+        ));
+
+        // Verify disabled account received zero pending proactive rows in SQLite.
+        {
+            let conn = rusqlite::Connection::open(root_dir.join("configuration-rust.sqlite"))
+                .expect("open config sqlite");
+            let disabled_proactive: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM channel_outbox WHERE account_id = ? AND inbox_sequence IS NULL",
+                    [ch_disabled.to_string()],
+                    |r| r.get(0),
+                )
+                .expect("count disabled proactive");
+            assert_eq!(disabled_proactive, 0);
+        }
+
+        // Phase 6: Simulate Host restart — retire host1 cleanly and open host2 on the same stores.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !host1
+                .retire(false, true, false)
+                .await
+                .expect("retire host1")
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("timed out retiring host1");
+
+        let (host2, services2) =
+            open_proactive_test_host(store.clone(), deployment, host_config).await;
+
+        // Wait briefly for host2's bridge startup pass and verify zero duplicate re-delivery.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let OutboxPullResult::Ready {
+            items: after_restart_idle,
+            ..
+        } = config
+            .channel_outbox_pull(deployment, TEST_PROVIDER.into(), ch_enabled, ch1_gen, 20)
+            .await
+            .expect("pull after restart")
+        else {
+            panic!("expected ready after restart");
+        };
+        assert!(
+            after_restart_idle.is_empty(),
+            "host restart must not re-deliver already routed proactive messages: {after_restart_idle:?}"
+        );
+
+        // New proactive SendUser after restart must route immediately with tok-rot-2.
+        let pro2_msg = parse_send_result(
+            gateway_mutate(
+                &services2,
+                "send",
+                json!({
+                    "sessionId": bot_session,
+                    "message": "proactive worker 2 finished",
+                    "delivery": "queue",
+                    "backend": default_backend,
+                }),
+            )
+            .await,
+        )
+        .expect("send proactive 2");
+        wait_bot_run_completed(&services2, &bot_session, &pro2_msg).await;
+
+        let pro2_items = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                watch.borrow_and_update();
+                let OutboxPullResult::Ready { items, .. } = config
+                    .channel_outbox_pull(deployment, TEST_PROVIDER.into(), ch_enabled, ch1_gen, 20)
+                    .await
+                    .expect("pull proactive 2")
+                else {
+                    panic!("expected ready pull proactive 2");
+                };
+                if !items.is_empty() {
+                    break items;
+                }
+                tokio::select! {
+                    _ = watch.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for proactive 2 delivery after restart");
+
+        assert_eq!(pro2_items.len(), 1);
+        assert_eq!(pro2_items[0].inbox_sequence, 0);
+        assert_eq!(pro2_items[0].sender_id, "user-approved");
+        assert_eq!(pro2_items[0].text, "proactive after restart");
+        assert_eq!(
+            pro2_items[0].reply_target,
+            json!({ "chat": "conv-approved", "token": "tok-rot-2" })
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !host2
+                .retire(false, true, false)
+                .await
+                .expect("retire host2")
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("timed out retiring host2");
         config.shutdown().await.expect("close config");
         let panics = mock.shutdown_taking_panics().await;
         assert!(panics.is_empty(), "mock ai panicked: {panics:?}");

@@ -23,7 +23,8 @@ use maka_config::channels::{
     Admission, BumpGeneration, CredentialAction, CredentialReadResult, FeedbackStage, FenceResult,
     InboxFinalStatus, Incoming, MAX_OUTBOX_ATTEMPTS, MAX_RETAINED_REJECTED_INBOX,
     MAX_RETAINED_TERMINAL_INBOX, MAX_UNACKED_TERMINAL_FEEDBACK, OutboxAckOutcome, OutboxAckResult,
-    OutboxPullResult, PAYLOAD_LIMIT_BYTES, Pair, PairingDecision, Remove, Save, Updated,
+    OutboxPullResult, PAYLOAD_LIMIT_BYTES, Pair, PairingDecision, ProactiveTargets, Remove, Save,
+    Updated,
 };
 use maka_event_log::root::RootOwner;
 use maka_plugin_core::composition::InstanceId;
@@ -1382,4 +1383,583 @@ async fn rejected_spam_preserves_legitimate_dedup_and_unacked_feedback_window_ad
             && !fb_plan_text.contains("TEMP B-TREE"),
         "expected channel_inbox_feedback_unacked without temp B-tree, got: {fb_plan_text}"
     );
+}
+
+#[tokio::test]
+async fn proactive_cursor_anchoring_rotation_idempotency_and_session_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let (dep, ch, inst) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        InstanceId(vec![Uuid::new_v4()]),
+    );
+    let Updated::Applied {
+        revision: rev1,
+        generation,
+    } = store
+        .save_channel(
+            dep,
+            save_req(ch, inst.clone(), 0, CredentialAction::Keep),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied save");
+    };
+
+    // Approve Alice, Bob, and Eve; Eve never sends an inbound message so she has no reply_target.
+    let mut rev = rev1;
+    for (conv, sender) in [
+        ("conv-alice", "alice"),
+        ("conv-bob", "bob"),
+        ("conv-eve", "eve"),
+    ] {
+        let Updated::Applied { revision, .. } = store
+            .pair_channel(
+                dep,
+                Pair {
+                    id: ch,
+                    expected_revision: rev,
+                    conversation_id: conv.into(),
+                    sender_id: sender.into(),
+                    decision: PairingDecision::Approved,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected approved pairing for {sender}");
+        };
+        rev = revision;
+    }
+
+    // No sender has an established reply_target yet, so proactive targets are empty.
+    assert_eq!(
+        store
+            .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 0,
+            min_cursor: None,
+        })
+    );
+
+    // Alice sends her first message while bot-s1 already has historical sequences 1..=10.
+    let Admission::Accepted {
+        sequence: alice_seq,
+        ..
+    } = store
+        .channel_admit(
+            dep,
+            PROVIDER_A.into(),
+            ch,
+            generation,
+            Incoming {
+                conversation_id: "conv-alice".into(),
+                sender_id: "alice".into(),
+                external_message_id: "alice-1".into(),
+                text: "hello".into(),
+                reply_target: json!({ "chat": "conv-alice", "token": "tok-a1" }),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected alice accepted");
+    };
+    assert!(
+        store
+            .channel_inbox_prepare(dep, ch, generation, alice_seq, "bot-s1".into(), 10)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_inbox_submitted(
+                dep,
+                ch,
+                generation,
+                alice_seq,
+                "bot-s1".into(),
+                "m-alice-1".into(),
+                10,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_inbox_bind_turn(dep, ch, generation, alice_seq, "turn-alice-1".into())
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_outbox_enqueue(dep, ch, generation, alice_seq, 11, "inbound reply".into())
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .channel_inbox_advance(
+                dep,
+                ch,
+                generation,
+                alice_seq,
+                11,
+                Some(InboxFinalStatus::Completed),
+            )
+            .await
+            .unwrap()
+    );
+
+    // Inbound turn is recorded in installation inbound state, so proactive routing skips seq 11.
+    let inbound_state = store
+        .channel_installation_inbound_state(
+            dep,
+            inst.clone(),
+            "bot-s1".into(),
+            vec!["turn-alice-1".into(), "turn-proactive-1".into()],
+        )
+        .await
+        .unwrap();
+    assert!(!inbound_state.has_unsubmitted);
+    assert!(inbound_state.unresolved_dispatched.is_empty());
+    assert!(inbound_state.known_inbound_turns.contains("turn-alice-1"));
+    assert!(
+        !inbound_state
+            .known_inbound_turns
+            .contains("turn-proactive-1")
+    );
+
+    // Pull & ack Alice's inbound reply with next_reply_target rotation, then ack feedback
+    // (which clears channel_inbox.reply_target to '{}').
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].inbox_sequence, alice_seq);
+    assert!(matches!(
+        store
+            .channel_outbox_ack(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                generation,
+                items[0].id,
+                OutboxAckOutcome::Delivered,
+                None,
+                Some(json!({ "chat": "conv-alice", "token": "tok-a2" })),
+            )
+            .await
+            .unwrap(),
+        OutboxAckResult::Updated { status, .. } if status == "delivered"
+    ));
+    assert_eq!(
+        store
+            .channel_feedback_ack(dep, PROVIDER_A.into(), ch, generation, alice_seq)
+            .await
+            .unwrap(),
+        FenceResult::Applied
+    );
+
+    // Advance past inbound seq 11, then Bob joins at head 12 (unanchored until anchored at 12).
+    assert!(
+        store
+            .channel_proactive_advance(dep, ch, generation, "bot-s1".into(), 11)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "conv-bob".into(),
+                    sender_id: "bob".into(),
+                    external_message_id: "bob-1".into(),
+                    text: "hi bob".into(),
+                    reply_target: json!({ "chat": "conv-bob", "token": "tok-b1" }),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::Accepted { .. }
+    ));
+    // Anchor Bob at cursor 12 without overwriting Alice's cursor 11.
+    assert_eq!(
+        store
+            .channel_proactive_targets(dep, ch, generation, "bot-s1".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 1,
+            min_cursor: Some(11),
+        })
+    );
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, generation, "bot-s1".into(), 12)
+            .await
+            .unwrap(),
+        Some(11)
+    );
+
+    // Proactive seq 12 must reach Alice (cursor 11 < 12) with her rotated tok-a2,
+    // NOT Bob (anchored at 12) and NOT Eve (no reply_target).
+    assert!(
+        store
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                generation,
+                "bot-s1".into(),
+                12,
+                "proactive for alice only".into(),
+            )
+            .await
+            .unwrap()
+    );
+    // Proactive seq 13 reaches both Alice and Bob (still not Eve).
+    assert!(
+        store
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                generation,
+                "bot-s1".into(),
+                13,
+                "proactive for both".into(),
+            )
+            .await
+            .unwrap()
+    );
+    // Re-enqueuing seq 12 and 13 is a strict no-op (cursor already at 13 + unique index).
+    assert!(
+        store
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                generation,
+                "bot-s1".into(),
+                12,
+                "proactive for alice only".into(),
+            )
+            .await
+            .unwrap()
+    );
+
+    // Reopen store to verify durability across restart.
+    store.close().await.unwrap();
+    let store = reopen(dir.path()).await;
+
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready after reopen");
+    };
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].inbox_sequence, 0);
+    assert_eq!(items[0].sender_id, "alice");
+    assert_eq!(items[0].text, "proactive for alice only");
+    assert_eq!(
+        items[0].reply_target,
+        json!({ "chat": "conv-alice", "token": "tok-a2" })
+    );
+    assert_eq!(items[1].inbox_sequence, 0);
+    assert_eq!(items[1].sender_id, "alice");
+    assert_eq!(items[1].text, "proactive for both");
+    assert_eq!(items[2].inbox_sequence, 0);
+    assert_eq!(items[2].sender_id, "bob");
+    assert_eq!(items[2].text, "proactive for both");
+    assert_eq!(
+        items[2].reply_target,
+        json!({ "chat": "conv-bob", "token": "tok-b1" })
+    );
+    for item in &items {
+        assert!(matches!(
+            store
+                .channel_outbox_ack(
+                    dep,
+                    PROVIDER_A.into(),
+                    ch,
+                    generation,
+                    item.id,
+                    OutboxAckOutcome::Delivered,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap(),
+            OutboxAckResult::Updated { status, .. } if status == "delivered"
+        ));
+    }
+
+    // Replacing the Bot session (bot-s2 starting at sequence 1) re-anchors cleanly without
+    // colliding with bot-s1's sequences.
+    assert_eq!(
+        store
+            .channel_proactive_targets(dep, ch, generation, "bot-s2".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 2,
+            min_cursor: None,
+        })
+    );
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, generation, "bot-s2".into(), 0)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(
+                dep,
+                ch,
+                generation,
+                "bot-s2".into(),
+                1,
+                "new bot session proactive".into(),
+            )
+            .await
+            .unwrap()
+    );
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, generation, 20)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready for bot-s2");
+    };
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|item| item.bot_outbox_sequence == 1));
+    store.close().await.unwrap();
+
+    // Verify channel_inbox_turn index is used for inbound turn lookups.
+    let conn =
+        rusqlite::Connection::open(dir.path().join("root/configuration-rust.sqlite")).unwrap();
+    let plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT EXISTS(
+                 SELECT 1 FROM channel_inbox i
+                 JOIN channel_accounts a ON a.id = i.account_id
+                 WHERE i.session_id = ? AND i.turn_id = ?
+                   AND a.deployment = ? AND a.installation = ? AND a.deleted = 0
+             )",
+        )
+        .unwrap()
+        .query_map(
+            rusqlite::params![
+                "bot-s1",
+                "turn-alice-1",
+                dep.to_string(),
+                serde_json::to_string(&inst).unwrap()
+            ],
+            |r| r.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    let plan_text = plan.join(" | ");
+    assert!(
+        plan_text.contains("channel_inbox_turn"),
+        "expected channel_inbox_turn index in query plan, got: {plan_text}"
+    );
+}
+
+#[tokio::test]
+async fn disabling_or_denying_revokes_proactive_delivery_and_resets_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigurationStore::for_root(support::root(dir.path()))
+        .await
+        .unwrap();
+    let (dep, ch, inst) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        InstanceId(vec![Uuid::new_v4()]),
+    );
+    let Updated::Applied {
+        revision: rev1,
+        generation: gen1,
+    } = store
+        .save_channel(
+            dep,
+            save_req(ch, inst.clone(), 0, CredentialAction::Keep),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected applied save");
+    };
+    let Updated::Applied { revision: rev2, .. } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id: ch,
+                expected_revision: rev1,
+                conversation_id: "conv-1".into(),
+                sender_id: "user-1".into(),
+                decision: PairingDecision::Approved,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected approved");
+    };
+    assert!(matches!(
+        store
+            .channel_admit(
+                dep,
+                PROVIDER_A.into(),
+                ch,
+                gen1,
+                Incoming {
+                    conversation_id: "conv-1".into(),
+                    sender_id: "user-1".into(),
+                    external_message_id: "m-1".into(),
+                    text: "hello".into(),
+                    reply_target: json!({ "chat": "conv-1", "token": "tok-1" }),
+                },
+            )
+            .await
+            .unwrap(),
+        Admission::Accepted { .. }
+    ));
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, gen1, "bot-s1".into(), 5)
+            .await
+            .unwrap(),
+        Some(5)
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(dep, ch, gen1, "bot-s1".into(), 6, "pending alert".into())
+            .await
+            .unwrap()
+    );
+
+    // Disabling the account closes pending proactive outbox items and clears proactive cursors.
+    let mut disable = save_req(ch, inst.clone(), rev2, CredentialAction::Keep);
+    disable.enabled = false;
+    let Updated::Applied {
+        revision: rev3,
+        generation: gen2,
+    } = store.save_channel(dep, disable, None).await.unwrap()
+    else {
+        panic!("expected disable applied");
+    };
+    assert!(
+        !store
+            .channel_proactive_enqueue(dep, ch, gen2, "bot-s1".into(), 7, "blocked".into())
+            .await
+            .unwrap()
+    );
+
+    // Re-enabling sees the pairing unanchored so the bridge anchors to the current head (e.g. 20)
+    // and never floods messages 7..=20 that occurred while disabled.
+    let Updated::Applied {
+        revision: rev4,
+        generation: gen3,
+    } = store
+        .save_channel(
+            dep,
+            save_req(ch, inst.clone(), rev3, CredentialAction::Keep),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected re-enable applied");
+    };
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, gen3, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready after re-enable");
+    };
+    assert!(
+        items.is_empty(),
+        "pending proactive alert from before disable must have been closed"
+    );
+    assert_eq!(
+        store
+            .channel_proactive_targets(dep, ch, gen3, "bot-s1".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 1,
+            min_cursor: None,
+        })
+    );
+    assert_eq!(
+        store
+            .channel_proactive_anchor(dep, ch, gen3, "bot-s1".into(), 20)
+            .await
+            .unwrap(),
+        Some(20)
+    );
+    assert!(
+        store
+            .channel_proactive_enqueue(dep, ch, gen3, "bot-s1".into(), 21, "after re-enable".into())
+            .await
+            .unwrap()
+    );
+
+    // Denying the sender immediately closes the pending proactive item and clears reply_target.
+    let Updated::Applied { .. } = store
+        .pair_channel(
+            dep,
+            Pair {
+                id: ch,
+                expected_revision: rev4,
+                conversation_id: "conv-1".into(),
+                sender_id: "user-1".into(),
+                decision: PairingDecision::Denied,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected deny applied");
+    };
+    let OutboxPullResult::Ready { items, .. } = store
+        .channel_outbox_pull(dep, PROVIDER_A.into(), ch, gen3, 10)
+        .await
+        .unwrap()
+    else {
+        panic!("expected ready after deny");
+    };
+    assert!(items.is_empty());
+    assert_eq!(
+        store
+            .channel_proactive_targets(dep, ch, gen3, "bot-s1".into())
+            .await
+            .unwrap(),
+        Some(ProactiveTargets {
+            unanchored: 0,
+            min_cursor: None,
+        })
+    );
+    store.close().await.unwrap();
 }
