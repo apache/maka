@@ -1013,7 +1013,24 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
 fn migration_v86_rewrites_retired_not_your_worker_records_in_place() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(
-        "CREATE TABLE agent_cross_root_outbox (
+        "CREATE TABLE contents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            content_sha256 TEXT NOT NULL UNIQUE,
+            payload BLOB NOT NULL,
+            encoding INTEGER NOT NULL DEFAULT 0,
+            logical_bytes INTEGER
+         );
+         CREATE TABLE application_operations (
+            deployment TEXT NOT NULL,
+            namespace TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            request_json BLOB NOT NULL,
+            request_encoding INTEGER NOT NULL DEFAULT 0,
+            outcome_json TEXT NOT NULL,
+            outcome_content_id INTEGER REFERENCES contents(id),
+            PRIMARY KEY (deployment, namespace, operation)
+         );
+         CREATE TABLE agent_cross_root_outbox (
             owner TEXT NOT NULL,
             op_id TEXT NOT NULL,
             receipt_json TEXT CHECK(json_valid(receipt_json))
@@ -1047,10 +1064,39 @@ fn migration_v86_rewrites_retired_not_your_worker_records_in_place() {
     )
     .unwrap();
 
+    let legacy_outcome =
+        br#"{"kind":"success","value":{"kind":"not_your_worker","sessionId":"s1"}}"#;
+    let legacy_content_id =
+        maka_event_log::content::put(&conn, "sha256:legacy-not-your-worker", legacy_outcome)
+            .unwrap();
+    conn.execute(
+        r#"INSERT INTO application_operations(deployment, namespace, operation, request_json, request_encoding, outcome_json, outcome_content_id)
+         VALUES('d1', '["agent"]', 'op-send-1', ?1, 0, ?2, ?3)"#,
+        rusqlite::params![
+            r#"{"method":"sessionSend","contract":{"name":"maka.agent.Agent","version":1}}"#,
+            r#"{"kind":"returned","resultVersion":1}"#,
+            legacy_content_id,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        r#"INSERT INTO application_operations(deployment, namespace, operation, request_json, request_encoding, outcome_json, outcome_content_id)
+         VALUES('d1', '["other"]', 'op-other-1', ?1, 0, ?2, ?3)"#,
+        rusqlite::params![
+            r#"{"method":"otherOp","contract":{"name":"other.Plugin","version":1}}"#,
+            r#"{"kind":"returned","resultVersion":1}"#,
+            legacy_content_id,
+        ],
+    )
+    .unwrap();
+
     let v86 = maka_agent_state::MIGRATIONS
         .iter()
         .find(|m| m.version == 86)
         .expect("v86 migration registered");
+    if let Some(configure) = v86.configure {
+        configure(&conn).unwrap();
+    }
     conn.execute_batch(v86.sql).unwrap();
     if let Some(data) = v86.data {
         data(&conn).unwrap();
@@ -1087,4 +1133,44 @@ fn migration_v86_rewrites_retired_not_your_worker_records_in_place() {
         parsed["deliveries"][0]["reason"],
         "agent_session_unavailable"
     );
+
+    let (new_id, raw_bytes): (i64, Vec<u8>) = conn
+        .query_row(
+            r#"SELECT o.outcome_content_id, maka_content_bytes(c.payload, c.encoding)
+             FROM application_operations o
+             JOIN contents c ON c.id = o.outcome_content_id
+             WHERE o.deployment='d1' AND o.namespace='["agent"]' AND o.operation='op-send-1'"#,
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_ne!(new_id, legacy_content_id);
+    let op_result: OperationResult = serde_json::from_slice(&raw_bytes).unwrap();
+    let OperationResult::Success { value } = op_result else {
+        panic!("expected OperationResult::Success, got {op_result:?}");
+    };
+    let send_result: maka_agent_api::contract::SendResult = serde_json::from_value(value).unwrap();
+    assert!(
+        matches!(
+            send_result,
+            maka_agent_api::contract::SendResult::Rejected {
+                ref session_id,
+                reason: maka_agent_api::contract::SendRejection::TurnStopped,
+                skills: None,
+            } if session_id == "s1"
+        ),
+        "migrated operation receipt must decode cleanly into SendResult::Rejected"
+    );
+    let (other_id, other_bytes): (i64, Vec<u8>) = conn
+        .query_row(
+            r#"SELECT o.outcome_content_id, maka_content_bytes(c.payload, c.encoding)
+             FROM application_operations o
+             JOIN contents c ON c.id = o.outcome_content_id
+             WHERE o.deployment='d1' AND o.namespace='["other"]' AND o.operation='op-other-1'"#,
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(other_id, legacy_content_id);
+    assert_eq!(other_bytes.as_slice(), legacy_outcome);
 }

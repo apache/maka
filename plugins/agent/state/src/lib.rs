@@ -551,7 +551,7 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         version: 86,
         description: "rewrite retired not_your_worker send receipts and room delivery reasons",
         sql: include_str!("../migrations/0086_remove_not_your_worker.sql"),
-        configure: None,
+        configure: Some(maka_event_log::content::register_sql_functions),
         data: Some(migrate_remove_not_your_worker),
     },
 ];
@@ -600,6 +600,135 @@ fn migrate_remove_not_your_worker(
                 owner,
                 session,
                 message
+            ])?;
+        }
+    }
+    drop(update);
+
+    let has_ops: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='application_operations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_ops {
+        let has_req_enc: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('application_operations') WHERE name = 'request_encoding')",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_content_enc = maka_event_log::content::has_encoding_column(c)?;
+        let sql = match (has_req_enc, has_content_enc) {
+            (true, true) => {
+                "SELECT o.deployment, o.namespace, o.operation, o.request_json, o.request_encoding,
+                        maka_content_bytes(c.payload, c.encoding)
+                 FROM application_operations o
+                 JOIN contents c ON c.id = o.outcome_content_id
+                 WHERE o.outcome_content_id IS NOT NULL
+                   AND json_extract(o.outcome_json, '$.kind') = 'returned'"
+            }
+            (true, false) => {
+                "SELECT o.deployment, o.namespace, o.operation, o.request_json, o.request_encoding,
+                        c.payload
+                 FROM application_operations o
+                 JOIN contents c ON c.id = o.outcome_content_id
+                 WHERE o.outcome_content_id IS NOT NULL
+                   AND json_extract(o.outcome_json, '$.kind') = 'returned'"
+            }
+            (false, true) => {
+                "SELECT o.deployment, o.namespace, o.operation, o.request_json, 0,
+                        maka_content_bytes(c.payload, c.encoding)
+                 FROM application_operations o
+                 JOIN contents c ON c.id = o.outcome_content_id
+                 WHERE o.outcome_content_id IS NOT NULL
+                   AND json_extract(o.outcome_json, '$.kind') = 'returned'"
+            }
+            (false, false) => {
+                "SELECT o.deployment, o.namespace, o.operation, o.request_json, 0,
+                        c.payload
+                 FROM application_operations o
+                 JOIN contents c ON c.id = o.outcome_content_id
+                 WHERE o.outcome_content_id IS NOT NULL
+                   AND json_extract(o.outcome_json, '$.kind') = 'returned'"
+            }
+        };
+        let mut op_select = c.prepare(sql)?;
+        let op_rows: Vec<(String, String, String, String, Vec<u8>)> = op_select
+            .query_map([], |row| {
+                let req_enc: i64 = row.get(4)?;
+                let request_json =
+                    maka_event_log::content::decode_inline_text(row.get_ref(3)?, req_enc).map_err(
+                        |e| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                3,
+                                rusqlite::types::Type::Blob,
+                                Box::new(e),
+                            )
+                        },
+                    )?;
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    request_json,
+                    row.get(5)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        drop(op_select);
+
+        let mut op_update = c.prepare(
+            "UPDATE application_operations SET outcome_content_id = ?1
+             WHERE deployment = ?2 AND namespace = ?3 AND operation = ?4",
+        )?;
+        for (deployment, namespace, operation, request_json, outcome_bytes) in op_rows {
+            let Ok(request) = serde_json::from_str::<serde_json::Value>(&request_json) else {
+                continue;
+            };
+            let is_agent_send = matches!(
+                request.get("method").and_then(serde_json::Value::as_str),
+                Some("send" | "sessionSend")
+            ) && request
+                .pointer("/contract/name")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|name| name == "maka.agent.Agent");
+            if !is_agent_send {
+                continue;
+            }
+            let Ok(mut outcome) = serde_json::from_slice::<serde_json::Value>(&outcome_bytes)
+            else {
+                continue;
+            };
+            let is_not_your_worker = outcome.get("kind").and_then(serde_json::Value::as_str)
+                == Some("success")
+                && outcome
+                    .pointer("/value/kind")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("not_your_worker");
+            if !is_not_your_worker {
+                continue;
+            }
+            let session_id = outcome
+                .pointer("/value/sessionId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            outcome["value"] = serde_json::json!({
+                "kind": "rejected",
+                "sessionId": session_id,
+                "reason": "turn_stopped",
+                "skills": null,
+            });
+            let new_bytes = serde_json::to_vec(&outcome)?;
+            let digest = {
+                use sha2::Digest;
+                format!("sha256:{}", hex::encode(sha2::Sha256::digest(&new_bytes)))
+            };
+            let new_content_id = maka_event_log::content::put(c, &digest, &new_bytes)?;
+            op_update.execute(rusqlite::params![
+                new_content_id,
+                deployment,
+                namespace,
+                operation
             ])?;
         }
     }

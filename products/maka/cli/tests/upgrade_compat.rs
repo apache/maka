@@ -1361,6 +1361,44 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                         "migration 86 left retired agent_not_your_worker room delivery on {rel}"
                     );
                 }
+                let op_outcome_sql = if has_encoding {
+                    "SELECT o.request_json, o.request_encoding, maka_content_bytes(c.payload, c.encoding)
+                     FROM application_operations o
+                     JOIN contents c ON c.id = o.outcome_content_id
+                     WHERE o.outcome_content_id IS NOT NULL
+                       AND json_extract(o.outcome_json, '$.kind') = 'returned'"
+                } else {
+                    "SELECT o.request_json, 0, c.payload
+                     FROM application_operations o
+                     JOIN contents c ON c.id = o.outcome_content_id
+                     WHERE o.outcome_content_id IS NOT NULL
+                       AND json_extract(o.outcome_json, '$.kind') = 'returned'"
+                };
+                let mut stmt = conn.prepare(op_outcome_sql).unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let req_enc: i64 = row.get(1).unwrap();
+                    let req_raw = maka_event_log::content::decode_inline_text(
+                        row.get_ref(0).unwrap(),
+                        req_enc,
+                    )
+                    .unwrap();
+                    let req: Value = serde_json::from_str(&req_raw).unwrap();
+                    if !matches!(
+                        req.get("method").and_then(Value::as_str),
+                        Some("send" | "sessionSend")
+                    ) {
+                        continue;
+                    }
+                    let outcome_bytes: Vec<u8> = row.get(2).unwrap();
+                    if let Ok(outcome) = serde_json::from_slice::<Value>(&outcome_bytes) {
+                        assert_ne!(
+                            outcome.pointer("/value/kind").and_then(Value::as_str),
+                            Some("not_your_worker"),
+                            "migration 86 left retired not_your_worker operation receipt on {rel}"
+                        );
+                    }
+                }
             }
             if has_runs > 0 && versions.contains(&57) {
                 let body_text = if has_encoding {
