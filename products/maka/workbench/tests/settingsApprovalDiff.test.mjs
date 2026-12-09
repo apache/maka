@@ -39,24 +39,28 @@ test('parses single and multiple field diffs including booleans and nulls', () =
   );
 });
 
-test('handles strings containing commas, arrows, colons, brackets, escapes, and preview ellipsis', () => {
-  const method =
-    'update[compactionPrompt: "old, a -> b: [x]" -> "new \"quoted\", c -> d, [y]"..., personalization.displayName: "" -> "Alex\\Kim"]';
+test('handles lossless JSON strings with commas, arrows, colons, brackets, newlines, and long tails', () => {
+  const prefix = 'A'.repeat(72);
+  const beforePrompt = JSON.stringify(`${prefix}\nold, a -> b: [x]`);
+  const afterPrompt = JSON.stringify(`${prefix}\nnew "quoted", c -> d, [y]`);
+  const beforeName = JSON.stringify('');
+  const afterName = JSON.stringify('Alex\\Kim');
+  const method = `update[compactionPrompt: ${beforePrompt} -> ${afterPrompt}, personalization.displayName: ${beforeName} -> ${afterName}]`;
   assert.deepEqual(parseSettingsApprovalChanges(method), [
     {
       field: 'compactionPrompt',
-      before: '"old, a -> b: [x]"',
-      after: '"new \"quoted\", c -> d, [y]"...',
+      before: beforePrompt,
+      after: afterPrompt,
     },
     {
       field: 'personalization.displayName',
-      before: '""',
-      after: '"Alex\\Kim"',
+      before: beforeName,
+      after: afterName,
     },
   ]);
 });
 
-test('returns null on malformed or unrelated service approval methods so UI falls back safely', () => {
+test('rejects malformed tokens, trailing garbage, and unrelated service methods so UI falls back safely', () => {
   assert.equal(parseSettingsApprovalChanges(''), null);
   assert.equal(parseSettingsApprovalChanges('update[]'), null);
   assert.equal(parseSettingsApprovalChanges('other[language: "auto" -> "en"]'), null);
@@ -64,4 +68,10 @@ test('returns null on malformed or unrelated service approval methods so UI fall
   assert.equal(parseSettingsApprovalChanges('update[language: "unterminated -> "en"]'), null);
   assert.equal(parseSettingsApprovalChanges('update[bad field: "a" -> "b"]'), null);
   assert.equal(parseSettingsApprovalChanges('update[language: "auto" -> "en", ]'), null);
+  assert.equal(parseSettingsApprovalChanges('update[compactionPrompt: "abc"... -> "def"]'), null);
+  assert.equal(
+    parseSettingsApprovalChanges('update[compactionPrompt: "abc" trailing -> "def"]'),
+    null,
+  );
+  assert.equal(parseSettingsApprovalChanges('update[language: undefined -> "en"]'), null);
 });

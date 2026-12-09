@@ -40,7 +40,7 @@ use maka_agent_facts::{
         },
         validation,
     },
-    durable::{ApprovalId, AuthorizationObligation, RequestSpec, RunOrigin, Trigger},
+    durable::{ApprovalId, AuthorizationObligation, RequestSpec, RunId, RunOrigin, Trigger},
     input::RunInput,
     message::{MessageOrigin, RootSourceMessage},
     tool_call::ToolRejection,
@@ -60,7 +60,7 @@ pub(crate) const GET: &str = "SettingsGet";
 pub(crate) const UPDATE: &str = "SettingsUpdate";
 pub(crate) const NAMES: &[&str] = &[GET, UPDATE];
 
-const APPROVAL_VALUE_PREVIEW_CHARS: usize = 60;
+const MAX_RUN_LINEAGE_DEPTH: usize = 64;
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -319,14 +319,15 @@ fn classify_run_entry(
         );
     }
     match trigger {
-        Trigger::Message { .. }
-        | Trigger::Continuation { .. }
-        | Trigger::CheckpointHandoff { .. } => Ok(()),
+        Trigger::Message { .. } => Ok(()),
         Trigger::Schedule { .. } => {
             Err("Application settings cannot be modified during scheduled tasks.".into())
         }
         Trigger::Goal { .. } => {
             Err("Application settings cannot be modified during autonomous goal runs.".into())
+        }
+        Trigger::Continuation { .. } | Trigger::CheckpointHandoff { .. } => {
+            Err("Application settings require verifiable originating run lineage.".into())
         }
         Trigger::ContextCompact | Trigger::HistorySource => {
             Err("Application settings can only be modified during interactive runs.".into())
@@ -338,7 +339,7 @@ fn classify_turn_messages(
     provenances: &[TurnMessageProvenance],
     base: SettingsMutationPolicy,
 ) -> SettingsMutationPolicy {
-    if matches!(base, SettingsMutationPolicy::Denied(_)) || provenances.is_empty() {
+    if matches!(base, SettingsMutationPolicy::Denied(_)) {
         return base;
     }
     let has_local_human = provenances
@@ -358,6 +359,7 @@ fn classify_turn_messages(
         // never auto-approve so indirect prompt injection cannot bypass confirmation.
         (true, Some(_)) => SettingsMutationPolicy::RequireApproval,
         (true, None) => base,
+        // Fail closed when a turn has no verifiable human interactive message.
         (false, None) | (false, Some(TurnMessageProvenance::LocalInteractiveHuman)) => {
             SettingsMutationPolicy::Denied(
                 "Application settings can only be modified during interactive runs.".into(),
@@ -381,20 +383,15 @@ async fn workspace_mutation_policy(
     ))
 }
 
-async fn collect_consumed_steering(
+async fn collect_consumed_steering_from_view(
     owner: &Owner,
-    run_id: maka_agent_facts::durable::RunId,
+    view: &maka_agent_state::fold::RunView,
 ) -> Result<Vec<RootSourceMessage>, String> {
-    let view = owner
-        .durable
-        .frontier(run_id)
-        .await
-        .map_err(|error| error.to_string())?;
     let mut steering = Vec::new();
     for step_ref in view.steps.values() {
         let step_bytes = owner
             .durable
-            .content(run_id, step_ref.clone())
+            .content(view.run, step_ref.clone())
             .await
             .map_err(|error| error.to_string())?;
         let step_spec: RequestSpec = serde_json::from_slice(&step_bytes)
@@ -402,7 +399,7 @@ async fn collect_consumed_steering(
         for steer_ref in &step_spec.steering {
             let steer_bytes = owner
                 .durable
-                .content(run_id, steer_ref.clone())
+                .content(view.run, steer_ref.clone())
                 .await
                 .map_err(|error| error.to_string())?;
             let source: RootSourceMessage = serde_json::from_slice(&steer_bytes)
@@ -411,6 +408,76 @@ async fn collect_consumed_steering(
         }
     }
     Ok(steering)
+}
+
+enum LineageResolution {
+    Resolved {
+        root_view: Box<maka_agent_state::fold::RunView>,
+        steering_chronological: Vec<RootSourceMessage>,
+    },
+    Denied(String),
+}
+
+/// Walk Continuation / CheckpointHandoff chains back to the originating root Run
+/// so automatic compaction or continuation cannot bypass root trigger or source-message guards.
+async fn resolve_run_lineage(
+    owner: &Owner,
+    current_run_id: RunId,
+    expected_session_id: &str,
+) -> Result<LineageResolution, String> {
+    let mut current = owner
+        .durable
+        .frontier(current_run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut visited = std::collections::HashSet::from([current.run]);
+    let mut steering_reverse = Vec::new();
+    let mut depth = 0usize;
+
+    loop {
+        if current.spec.session_id != expected_session_id {
+            return Ok(LineageResolution::Denied(
+                "Application settings cannot be modified when run lineage crosses sessions.".into(),
+            ));
+        }
+        if !matches!(current.spec.origin, RunOrigin::Local) {
+            return Ok(LineageResolution::Denied(
+                "Application settings cannot be modified from imported or forked runs.".into(),
+            ));
+        }
+        steering_reverse.push(collect_consumed_steering_from_view(owner, &current).await?);
+
+        match &current.spec.trigger {
+            Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
+                depth += 1;
+                if depth > MAX_RUN_LINEAGE_DEPTH || !visited.insert(*source) {
+                    return Ok(LineageResolution::Denied(
+                        "Application settings cannot be modified when run lineage cannot be verified."
+                            .into(),
+                    ));
+                }
+                let Some(parent) = owner
+                    .durable
+                    .find_run(*source)
+                    .await
+                    .map_err(|error| error.to_string())?
+                else {
+                    return Ok(LineageResolution::Denied(
+                        "Application settings cannot be modified because the originating run is unavailable."
+                            .into(),
+                    ));
+                };
+                current = parent;
+            }
+            _ => {
+                let steering_chronological = steering_reverse.into_iter().rev().flatten().collect();
+                return Ok(LineageResolution::Resolved {
+                    root_view: Box::new(current),
+                    steering_chronological,
+                });
+            }
+        }
+    }
 }
 
 async fn prepare_mutation_policy(
@@ -432,54 +499,62 @@ async fn prepare_mutation_policy(
     if matches!(policy, SettingsMutationPolicy::Denied(_)) {
         return Ok(policy);
     }
+    if live.parent_session_id.is_some() {
+        return Ok(SettingsMutationPolicy::Denied(
+            "Application settings cannot be modified from child or worker sessions.".into(),
+        ));
+    }
+
+    let (root_view, steering_chronological) =
+        match resolve_run_lineage(owner, context.execution.run_id, &spec.session_id).await? {
+            LineageResolution::Resolved {
+                root_view,
+                steering_chronological,
+            } => (root_view, steering_chronological),
+            LineageResolution::Denied(reason) => return Ok(SettingsMutationPolicy::Denied(reason)),
+        };
+
     if let Err(reason) = classify_run_entry(
-        &spec.origin,
-        &spec.trigger,
+        &root_view.spec.origin,
+        &root_view.spec.trigger,
         live.parent_session_id.as_deref(),
     ) {
         return Ok(SettingsMutationPolicy::Denied(reason));
     }
-    if matches!(spec.trigger, Trigger::Message { .. }) {
-        let input_bytes = access
-            .content(spec.input.clone())
-            .await
-            .map_err(|error| error.to_string())?;
-        let run_input: RunInput = serde_json::from_slice(&input_bytes)
-            .map_err(|error| format!("Failed to decode run input: {error}"))?;
-        match run_input {
-            RunInput::Message {
-                mut source_messages,
-                ..
-            } => {
-                source_messages
-                    .extend(collect_consumed_steering(owner, context.execution.run_id).await?);
-                let mut provenances = Vec::with_capacity(source_messages.len());
-                for source in &source_messages {
-                    if let Some(origin) = &source.message.origin {
-                        provenances.push(TurnMessageProvenance::NonHuman(origin.clone()));
-                    } else if is_bot
-                        && owner
-                            .is_channel_message(&spec.session_id, &source.message.message_id)
-                            .await?
-                    {
-                        provenances.push(TurnMessageProvenance::Channel);
-                    } else {
-                        provenances.push(TurnMessageProvenance::LocalInteractiveHuman);
-                    }
-                }
-                return Ok(classify_turn_messages(&provenances, policy));
-            }
-            RunInput::Continuation { .. } | RunInput::CheckpointHandoff { .. } => {}
-            RunInput::ContextCompact { .. }
-            | RunInput::HistorySource { .. }
-            | RunInput::Code { .. } => {
-                return Ok(SettingsMutationPolicy::Denied(
-                    "Application settings can only be modified during interactive runs.".into(),
-                ));
-            }
+
+    let input_bytes = owner
+        .durable
+        .content(root_view.run, root_view.spec.input.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    let run_input: RunInput = serde_json::from_slice(&input_bytes)
+        .map_err(|error| format!("Failed to decode run input: {error}"))?;
+    let RunInput::Message {
+        mut source_messages,
+        ..
+    } = run_input
+    else {
+        return Ok(SettingsMutationPolicy::Denied(
+            "Application settings can only be modified during interactive runs.".into(),
+        ));
+    };
+
+    source_messages.extend(steering_chronological);
+    let mut provenances = Vec::with_capacity(source_messages.len());
+    for source in &source_messages {
+        if let Some(origin) = &source.message.origin {
+            provenances.push(TurnMessageProvenance::NonHuman(origin.clone()));
+        } else if is_bot
+            && owner
+                .is_channel_message(&spec.session_id, &source.message.message_id)
+                .await?
+        {
+            provenances.push(TurnMessageProvenance::Channel);
+        } else {
+            provenances.push(TurnMessageProvenance::LocalInteractiveHuman);
         }
     }
-    Ok(policy)
+    Ok(classify_turn_messages(&provenances, policy))
 }
 
 async fn verify_execution_policy(
@@ -574,19 +649,9 @@ async fn request_write_approval(
 }
 
 fn format_approval_value(value: &Value) -> String {
-    match value {
-        Value::String(text) => {
-            let single_line = text.replace(['\r', '\n'], " ");
-            let mut chars = single_line.chars();
-            let preview: String = chars.by_ref().take(APPROVAL_VALUE_PREVIEW_CHARS).collect();
-            if chars.next().is_some() {
-                format!("{preview:?}...")
-            } else {
-                format!("{single_line:?}")
-            }
-        }
-        other => other.to_string(),
-    }
+    // Emit lossless single-line JSON literals (preserving escapes like \n and full tails)
+    // so long prompt edits or newline-only changes can never look identical in confirmation cards.
+    serde_json::to_string(value).expect("settings preference value is JSON-serializable")
 }
 
 fn approval_method(changes: &[PreferenceChange]) -> String {
@@ -871,6 +936,7 @@ mod tests {
         };
         assert!(classify_run_entry(&RunOrigin::Local, &message_trigger, None).is_ok());
         assert!(classify_run_entry(&RunOrigin::Local, &message_trigger, Some("parent-1")).is_err());
+        // Continuation / CheckpointHandoff must be resolved to their root Run before entry approval.
         assert!(
             classify_run_entry(
                 &RunOrigin::Local,
@@ -879,7 +945,7 @@ mod tests {
                 },
                 None
             )
-            .is_ok()
+            .is_err()
         );
         assert!(
             classify_run_entry(
@@ -889,7 +955,7 @@ mod tests {
                 },
                 None
             )
-            .is_ok()
+            .is_err()
         );
 
         for denied_trigger in [
@@ -915,7 +981,15 @@ mod tests {
             .is_err()
         );
 
-        // Turn message provenance classification
+        // Turn message provenance classification: empty provenances fail closed.
+        assert!(matches!(
+            classify_turn_messages(&[], SettingsMutationPolicy::AllowDirect),
+            SettingsMutationPolicy::Denied(_)
+        ));
+        assert!(matches!(
+            classify_turn_messages(&[], SettingsMutationPolicy::RequireApproval),
+            SettingsMutationPolicy::Denied(_)
+        ));
         assert_eq!(
             classify_turn_messages(
                 &[TurnMessageProvenance::LocalInteractiveHuman],
@@ -923,6 +997,24 @@ mod tests {
             ),
             SettingsMutationPolicy::AllowDirect
         );
+
+        // Lossless approval value formatting preserves long tails and newlines verbatim.
+        let shared_prefix = "x".repeat(80);
+        let before_long = Value::String(format!("{shared_prefix} original-tail"));
+        let after_long = Value::String(format!("{shared_prefix} injected-tail"));
+        assert_ne!(
+            format_approval_value(&before_long),
+            format_approval_value(&after_long)
+        );
+        assert!(format_approval_value(&after_long).contains("injected-tail"));
+
+        let newline_before = Value::String("line1\nline2".into());
+        let space_after = Value::String("line1 line2".into());
+        assert_ne!(
+            format_approval_value(&newline_before),
+            format_approval_value(&space_after)
+        );
+        assert!(format_approval_value(&newline_before).contains("\\n"));
         assert_eq!(
             classify_turn_messages(
                 &[TurnMessageProvenance::LocalInteractiveHuman],
@@ -2013,11 +2105,21 @@ mod tests {
                                     .with_usage(Usage::new(10, 5))
                                     .finish(FinishReason::ToolCalls)
                             } else if last_user_text.contains("channel-change-settings") {
+                                // Both the initial IM channel turn and a subsequent Continuation turn
+                                // attempt SettingsUpdate; both must be denied without hanging.
+                                let lang = if req.messages.iter().any(|m| {
+                                    m.role == NormalizedRole::Tool
+                                        && m.text.contains("messaging channels")
+                                }) {
+                                    "es"
+                                } else {
+                                    "ko"
+                                };
                                 TurnPlan::new()
                                     .push_tool_call(
                                         format!("call-bot-chan-upd-{n}"),
                                         UPDATE,
-                                        json!({ "language": "ko" }),
+                                        json!({ "language": lang }),
                                     )
                                     .with_usage(Usage::new(10, 5))
                                     .finish(FinishReason::ToolCalls)
@@ -2332,7 +2434,9 @@ mod tests {
                                 "interaction",
                                 "respond",
                                 "sessionCreate",
-                                "botOutbox"
+                                "botOutbox",
+                                "execution",
+                                "continueRun"
                             ],
                             "recovery": false
                         }
@@ -2716,6 +2820,63 @@ mod tests {
             assert_eq!(after_d.revision, 3);
             assert_eq!(
                 after_d.policy.language,
+                Some(LanguagePreference::from_locale("fr"))
+            );
+            drop(tool_outputs);
+
+            // E. P0 regression guard: Continuing the finished IM channel Run (Trigger::Continuation)
+            // must trace lineage back to the IM root Run (even after the transient KV marker was pruned)
+            // and still return PolicyDenied without hanging or mutating settings.
+            wait_idle(&services, &bot_id).await;
+            let obs_d = query_agent(&user_req(), "observe", json!({ "sessionId": bot_id })).await;
+            let source_run_id = obs_d["lastRunId"]
+                .as_str()
+                .expect("lastRunId after IM channel turn")
+                .to_owned();
+            let exec_d = query_agent(
+                &user_req(),
+                "execution",
+                json!({ "sessionId": bot_id, "runId": source_run_id }),
+            )
+            .await;
+            let source_high_water = exec_d["execution"]["highWater"]
+                .as_u64()
+                .expect("execution highWater");
+            let continued = mutate_agent(
+                &user_req(),
+                "continueRun",
+                json!({
+                    "sessionId": bot_id,
+                    "sourceRunId": source_run_id,
+                    "sourceHighWater": source_high_water,
+                    "model": {
+                        "connectionId": connection.connection_id,
+                        "modelId": "settings-fixture",
+                        "serviceTier": null
+                    },
+                    "thinkingLevel": null
+                }),
+            )
+            .await;
+            assert_eq!(continued["kind"], "started", "{continued}");
+            wait_idle(&services, &bot_id).await;
+            let channel_denials = captured_tool_results
+                .lock()
+                .await
+                .iter()
+                .filter(|output| output.contains("messaging channels"))
+                .count();
+            assert!(
+                channel_denials >= 2,
+                "expected Continuation from IM channel run to also return PolicyDenied (saw {channel_denials} denials)"
+            );
+            let after_e = config
+                .runtime_policy()
+                .await
+                .expect("policy after im continuation");
+            assert_eq!(after_e.revision, 3);
+            assert_eq!(
+                after_e.policy.language,
                 Some(LanguagePreference::from_locale("fr"))
             );
         })

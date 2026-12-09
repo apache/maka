@@ -560,6 +560,11 @@ impl Owner {
             )
             .await
             .map_err(|error| error.to_string())?;
+        if let Some((session, message_id)) = pending.submitted.as_ref()
+            && let Err(error) = self.bot.forget_channel_message(session, message_id).await
+        {
+            tracing::debug!(%error, session, message_id, "failed to prune channel message marker");
+        }
         log_feedback(
             account,
             pending.sequence,
@@ -794,6 +799,9 @@ impl Owner {
                 )
                 .await
                 .map_err(|error| error.to_string())?;
+            if let Err(error) = self.bot.forget_channel_message(session, message_id).await {
+                tracing::debug!(%error, session, message_id, "failed to prune channel message marker");
+            }
             log_feedback(account, pending.sequence, FeedbackStage::Completed, None);
             return Ok(DispatchOutcome::Progressed);
         }

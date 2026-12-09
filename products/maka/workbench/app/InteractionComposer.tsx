@@ -29,7 +29,7 @@ import {
   message as uiMessage,
 } from './text';
 import { tr } from './locale';
-import { cleanup, effect, inputAction, platform, signal, Scroll, Text, View } from 'nsh';
+import { cleanup, computed, effect, inputAction, platform, signal, Scroll, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { ViewRef } from 'nsh';
 import { useHost } from './host';
@@ -261,12 +261,12 @@ export function InteractionComposer({
     const current = detailRequest();
     return current?.kind === 'service_approval' ? current : null;
   };
-  const settingsChanges = () => {
+  const settingsChanges = computed(() => {
     const current = approvalRequest();
     if (!current || current.service !== 'settings' || current.toolName !== 'SettingsUpdate')
       return null;
     return parseSettingsApprovalChanges(current.method);
-  };
+  });
   const permissionsRequest = () => {
     const current = detailRequest();
     return current?.kind === 'permissions' ? current : null;
@@ -868,6 +868,8 @@ export function InteractionComposer({
                                     ...codeTextStyle,
                                     color: C.text,
                                     fontWeight: fontWeights.medium,
+                                    flexShrink: 1,
+                                    maxWidth: '100%',
                                   },
                                   { userSelect: 'text' },
                                 ]}
@@ -885,7 +887,12 @@ export function InteractionComposer({
                               >
                                 <Text
                                   style={[
-                                    { ...codeTextStyle, color: C.muted },
+                                    {
+                                      ...codeTextStyle,
+                                      color: C.muted,
+                                      flexShrink: 1,
+                                      maxWidth: '100%',
+                                    },
                                     { userSelect: 'text' },
                                   ]}
                                 >
@@ -898,6 +905,8 @@ export function InteractionComposer({
                                       ...codeTextStyle,
                                       color: C.text,
                                       fontWeight: fontWeights.medium,
+                                      flexShrink: 1,
+                                      maxWidth: '100%',
                                     },
                                     { userSelect: 'text' },
                                   ]}

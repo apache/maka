@@ -25,77 +25,80 @@ export interface SettingsApprovalChange {
 
 const FIELD_PATTERN = /^[a-zA-Z0-9_.]+$/;
 
-function scanValueEnd(source: string, start: number, stopAtArrow: boolean): number {
-  let index = start;
-  let inString = false;
+function scanJsonStringEnd(source: string, start: number): number {
+  let index = start + 1;
   let escaped = false;
-  let braceDepth = 0;
-  let bracketDepth = 0;
-
   while (index < source.length) {
     const ch = source[index]!;
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      index += 1;
-      continue;
-    }
-
-    if (ch === '"') {
-      inString = true;
-      index += 1;
-      continue;
-    }
-    if (ch === '{') {
-      braceDepth += 1;
-      index += 1;
-      continue;
-    }
-    if (ch === '}') {
-      if (braceDepth === 0) return -1;
-      braceDepth -= 1;
-      index += 1;
-      continue;
-    }
-    if (ch === '[') {
-      bracketDepth += 1;
-      index += 1;
-      continue;
-    }
-    if (ch === ']') {
-      if (bracketDepth === 0) return -1;
-      bracketDepth -= 1;
-      index += 1;
-      continue;
-    }
-
-    if (braceDepth === 0 && bracketDepth === 0) {
-      if (stopAtArrow && source.startsWith(' -> ', index)) {
-        return index;
-      }
-      if (!stopAtArrow && source.startsWith(', ', index)) {
-        return index;
-      }
+    if (escaped) {
+      escaped = false;
+    } else if (ch === '\\') {
+      escaped = true;
+    } else if (ch === '"') {
+      return index + 1;
     }
     index += 1;
   }
+  return -1;
+}
 
-  if (inString || braceDepth !== 0 || bracketDepth !== 0) {
+function scanJsonContainerEnd(source: string, start: number, open: '{' | '['): number {
+  const close = open === '{' ? '}' : ']';
+  let depth = 0;
+  let index = start;
+  while (index < source.length) {
+    const ch = source[index]!;
+    if (ch === '"') {
+      const next = scanJsonStringEnd(source, index);
+      if (next < 0) return -1;
+      index = next;
+      continue;
+    }
+    if (ch === open) {
+      depth += 1;
+    } else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return index + 1;
+    }
+    index += 1;
+  }
+  return -1;
+}
+
+function scanStrictJsonValueEnd(source: string, start: number, stopAtArrow: boolean): number {
+  if (start >= source.length) return -1;
+  const first = source[start]!;
+  let end: number;
+  if (first === '"') {
+    end = scanJsonStringEnd(source, start);
+  } else if (first === '{' || first === '[') {
+    end = scanJsonContainerEnd(source, start, first);
+  } else {
+    end = start;
+    while (end < source.length) {
+      if (stopAtArrow && source.startsWith(' -> ', end)) break;
+      if (!stopAtArrow && source.startsWith(', ', end)) break;
+      end += 1;
+    }
+  }
+  if (end <= start) return -1;
+  if (stopAtArrow && !source.startsWith(' -> ', end)) return -1;
+  if (!stopAtArrow && end !== source.length && !source.startsWith(', ', end)) return -1;
+
+  const raw = source.slice(start, end);
+  try {
+    JSON.parse(raw);
+  } catch {
     return -1;
   }
-  return stopAtArrow ? -1 : index;
+  return end;
 }
 
 /**
  * Parse the Host-generated `update[field: before -> after, ...]` summary from a
  * `SettingsUpdate` `service_approval` method string into structured diff rows.
- * Returns null if the string does not match the expected format so callers can
- * fall back to displaying the raw method text.
+ * Each value must be a valid JSON literal (matching Host `serde_json::to_string`);
+ * malformed or trailing-token inputs return null so callers fall back safely.
  */
 export function parseSettingsApprovalChanges(method: string): SettingsApprovalChange[] | null {
   if (!method.startsWith('update[') || !method.endsWith(']')) {
@@ -117,19 +120,15 @@ export function parseSettingsApprovalChanges(method: string): SettingsApprovalCh
     if (!FIELD_PATTERN.test(field)) return null;
 
     const beforeStart = colon + 2;
-    const arrowIndex = scanValueEnd(inner, beforeStart, true);
+    const arrowIndex = scanStrictJsonValueEnd(inner, beforeStart, true);
     if (arrowIndex < 0) return null;
 
-    const before = inner.slice(beforeStart, arrowIndex).trim();
-    if (!before) return null;
-
+    const before = inner.slice(beforeStart, arrowIndex);
     const afterStart = arrowIndex + 4;
-    const afterEnd = scanValueEnd(inner, afterStart, false);
+    const afterEnd = scanStrictJsonValueEnd(inner, afterStart, false);
     if (afterEnd < 0) return null;
 
-    const after = inner.slice(afterStart, afterEnd).trim();
-    if (!after) return null;
-
+    const after = inner.slice(afterStart, afterEnd);
     changes.push({ field, before, after });
 
     if (afterEnd === inner.length) {

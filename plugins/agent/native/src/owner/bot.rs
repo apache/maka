@@ -455,6 +455,31 @@ impl Bot {
             }
         }
     }
+    pub(super) async fn forget_channel_message(
+        &self,
+        session: &str,
+        message_id: &str,
+    ) -> Result<(), StoreError> {
+        let key = channel_message_key(session, message_id);
+        loop {
+            let Some(record) = self.storage.read(key.clone()).await? else {
+                return Ok(());
+            };
+            match self
+                .storage
+                .batch(vec![Mutation {
+                    key: key.clone(),
+                    expected_revision: Some(record.revision),
+                    data: Data::Deleted,
+                }])
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(StoreError::Conflict { .. }) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
     pub(super) async fn is_channel_message(
         &self,
         session: &str,
