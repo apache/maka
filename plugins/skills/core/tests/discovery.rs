@@ -321,4 +321,19 @@ async fn bundled_generative_ui_skill_is_discoverable_and_loadable() {
     );
     assert!(loaded.instructions.contains("```spec"));
     assert!(loaded.instructions.contains("CLIENT-ONLY BOUNDARY"));
+    assert!(loaded.instructions.contains("references/components.md"));
+    let (_, page) = loaded
+        .skill
+        .resources
+        .page(
+            &loaded.skill.location.reference,
+            &maka_agent_facts::read::ReadInput {
+                path: "references/components.md".into(),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert!(page.content.contains("**Card**"));
+    assert!(page.content.contains("**LineChart**"));
 }

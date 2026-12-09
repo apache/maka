@@ -24,6 +24,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const GENERATIVE_UI_RESOURCES: &[&str] = &["references/components.md"];
 const AUTHORING_RESOURCES: &[&str] = &[
     "agents/openai.yaml",
     "assets/composer-ui/README.md",
@@ -202,7 +203,11 @@ fn main() {
     let mut source = String::from("const BUNDLED: &[Bundled] = &[\n");
     for (id, relative, resources) in [
         ("maka-cua", "platform/computer-use/skills/maka-cua", &[][..]),
-        ("maka-generative-ui", "skills/maka-generative-ui", &[][..]),
+        (
+            "maka-generative-ui",
+            "skills/maka-generative-ui",
+            GENERATIVE_UI_RESOURCES,
+        ),
         ("maka-theme", "skills/maka-theme", &[][..]),
         (
             "maka-plugin-authoring",

@@ -279,6 +279,7 @@ export const exclusionRules = [
       'plugins/agent/native/src/owner/memory/resolution-prompt.md',
       'plugins/agent/tools/src/cell/python.md',
       'skills/maka-generative-ui/SKILL.md',
+      'skills/maka-generative-ui/references/components.md',
       'skills/maka-plugin-authoring/SKILL.md',
       'skills/maka-plugin-authoring/references/api-map.md',
       'skills/maka-plugin-authoring/references/models-and-execution.md',
