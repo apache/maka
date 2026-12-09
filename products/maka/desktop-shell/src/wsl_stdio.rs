@@ -174,17 +174,31 @@ fn convert_static_export(
         proxy_password: export.proxy_password,
         connections: export.connections.map(|list| {
             list.into_iter()
-                .map(|c| StaticConnectionSettings {
-                    slug: c.slug,
-                    name: c.name,
-                    provider: c.provider,
-                    configuration: c.configuration,
-                    api_key: c.api_key,
-                    request_headers: c.request_headers,
-                    enabled: c.enabled,
-                    enabled_model_ids: c.enabled_model_ids,
-                    model_overrides: c.model_overrides.and_then(|m| serde_json::to_value(m).ok()),
-                    request_body_overlay: c.request_body_overlay,
+                .map(|c| {
+                    let models: Vec<serde_json::Value> = c
+                        .models
+                        .into_iter()
+                        .filter_map(|m| serde_json::to_value(m).ok())
+                        .collect();
+                    let models_fetched_at = (!models.is_empty())
+                        .then_some(c.models_fetched_at)
+                        .flatten();
+                    StaticConnectionSettings {
+                        slug: c.slug,
+                        name: c.name,
+                        provider: c.provider,
+                        configuration: c.configuration,
+                        api_key: c.api_key,
+                        request_headers: c.request_headers,
+                        enabled: c.enabled,
+                        enabled_model_ids: c.enabled_model_ids,
+                        models,
+                        models_fetched_at,
+                        model_overrides: c
+                            .model_overrides
+                            .and_then(|m| serde_json::to_value(m).ok()),
+                        request_body_overlay: c.request_body_overlay,
+                    }
                 })
                 .collect()
         }),
