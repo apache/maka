@@ -22,9 +22,9 @@ use clap::Args;
 use maka_agent_facts::{
     configuration::{
         CatalogMutationResult, ConnectionCatalogEntryDraft, ConnectionCatalogEntryUpdate,
-        ConnectionCredentialKind, ConnectionCredentialTarget, ConnectionTarget,
-        ConnectionVersionBasis, CreateCatalogConnectionInput, CredentialLocator,
-        CredentialMutationResult, ModelOverride, SetCredentialInput,
+        ConnectionCredentialKind, ConnectionCredentialTarget, ConnectionModelFetchResult,
+        ConnectionTarget, ConnectionVersionBasis, CreateCatalogConnectionInput, CredentialLocator,
+        CredentialMutationResult, ModelInfo, ModelOverride, SetCredentialInput,
         SetDefaultConnectionTargetInput, UpdateCatalogConnectionInput,
         policy::{
             ChatDefaults, NetworkProxy, RuntimePolicyMutationResult,
@@ -38,6 +38,7 @@ use maka_agent_facts::{
 use maka_agent_ports::provider::{self, authentication::Authenticate};
 use maka_config::{
     ConfigurationStore,
+    model_fetch::ModelFetchPreparation,
     oauth::enrollment::{LoginCompletion, LoginPreparation},
 };
 use maka_event_log::root::{RootNamespaces, RootOwner, initialize};
@@ -85,6 +86,9 @@ struct ConnectionSettings {
     enabled: Option<bool>,
     #[serde(default)]
     enabled_model_ids: Vec<String>,
+    #[serde(default)]
+    models: Vec<ModelInfo>,
+    models_fetched_at: Option<u64>,
     model_overrides: Option<BTreeMap<String, ModelOverride>>,
     request_body_overlay: Option<Value>,
 }
@@ -105,6 +109,8 @@ struct PreparedSettings {
 
 struct PreparedConnection {
     draft: ConnectionCatalogEntryDraft,
+    models: Vec<ModelInfo>,
+    models_fetched_at: Option<u64>,
     definition: provider::Definition,
     authentication: Option<AuthenticationInput>,
     request_headers: Option<String>,
@@ -141,11 +147,17 @@ impl Init {
             }
             let mut catalog_revision = 0;
             let mut connection_ids = BTreeMap::new();
-            for (index, connection) in prepared.connections.into_iter().enumerate() {
+            for (index, mut connection) in prepared.connections.into_iter().enumerate() {
                 let enabled = connection.draft.enabled;
+                let originally_empty_enabled_models = connection.draft.enabled_model_ids.is_empty();
                 let slug = connection.draft.slug.clone();
                 let provider = connection.draft.provider.clone();
                 let configuration = connection.draft.configuration.clone();
+                let needs_standalone_model_fetch =
+                    connection.authentication.is_none() && !connection.models.is_empty();
+                if needs_standalone_model_fetch && !enabled {
+                    connection.draft.enabled = true;
+                }
                 let created = store
                     .create_connection(CreateCatalogConnectionInput {
                         expected_catalog_revision: catalog_revision,
@@ -167,6 +179,7 @@ impl Init {
                     provider,
                     configuration,
                 };
+                let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
                 if let Some(authentication) = connection.authentication {
                     let prepared_login = store
                         .prepare_oauth_login(LoginStart {
@@ -179,7 +192,7 @@ impl Init {
                             authentication: authentication.clone(),
                         })
                         .await?;
-                    let LoginPreparation::Ready(ticket) = prepared_login else {
+                    let LoginPreparation::Ready(mut ticket) = prepared_login else {
                         return Err("initial connection credential was not prepared".into());
                     };
                     if !ticket.claim().await? {
@@ -204,7 +217,10 @@ impl Init {
                         .map_err(|_| {
                             HostError::from("initial connection credential was rejected")
                         })?;
-                    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+                    if !connection.models.is_empty() {
+                        let fetched_at = connection.models_fetched_at.unwrap_or(now_secs);
+                        ticket.discovered_models(connection.models, fetched_at)?;
+                    }
                     let LoginCompletion::Committed(_) =
                         ticket.complete(credential, now_secs).await?
                     else {
@@ -231,6 +247,50 @@ impl Init {
                                 },
                                 changes: ConnectionCatalogEntryUpdate {
                                     enabled: Some(false),
+                                    ..Default::default()
+                                },
+                            })
+                            .await?;
+                        let CatalogMutationResult::Committed {
+                            catalog_revision: next_revision,
+                            connection: Some(updated_basis),
+                        } = updated
+                        else {
+                            return Err("initial connection state was not committed".into());
+                        };
+                        catalog_revision = next_revision;
+                        target.revision = updated_basis.revision;
+                    }
+                } else if !connection.models.is_empty() {
+                    let ModelFetchPreparation::Ready(prepared_fetch) =
+                        store.prepare_model_fetch(&target.connection_id).await?
+                    else {
+                        return Err("initial connection models were not prepared".into());
+                    };
+                    let fetched_at = connection.models_fetched_at.unwrap_or(now_secs);
+                    let ConnectionModelFetchResult::Committed {
+                        catalog_revision: next_revision,
+                        connection: updated_basis,
+                        ..
+                    } = prepared_fetch
+                        .complete(connection.models, fetched_at)
+                        .await?
+                    else {
+                        return Err("initial connection models were not committed".into());
+                    };
+                    catalog_revision = next_revision;
+                    target.revision = updated_basis.revision;
+                    if !enabled || originally_empty_enabled_models {
+                        let updated = store
+                            .update_connection(UpdateCatalogConnectionInput {
+                                expected: ConnectionVersionBasis {
+                                    connection_id: target.connection_id.clone(),
+                                    revision: target.revision,
+                                },
+                                changes: ConnectionCatalogEntryUpdate {
+                                    enabled: (!enabled).then_some(false),
+                                    enabled_model_ids: originally_empty_enabled_models
+                                        .then_some(Vec::new()),
                                     ..Default::default()
                                 },
                             })
@@ -439,8 +499,31 @@ impl Settings {
                         }
                         None => None,
                     };
+                    let mut model_ids = BTreeSet::new();
+                    for model in &connection.models {
+                        model.validate().map_err(|_| {
+                            HostError::from("invalid initial settings: invalid connection models")
+                        })?;
+                        if !model_ids.insert(model.id.as_str()) {
+                            return Err(
+                                "invalid initial settings: duplicate connection model".into()
+                            );
+                        }
+                    }
+                    if let Some(fetched_at) = connection.models_fetched_at {
+                        if connection.models.is_empty() {
+                            return Err(
+                                "invalid initial settings: modelsFetchedAt requires models".into(),
+                            );
+                        }
+                        validation::revision(fetched_at, false).map_err(|_| {
+                            HostError::from("invalid initial settings: invalid modelsFetchedAt")
+                        })?;
+                    }
                     prepared.push(PreparedConnection {
                         draft,
+                        models: connection.models.clone(),
+                        models_fetched_at: connection.models_fetched_at,
                         definition,
                         authentication,
                         request_headers,

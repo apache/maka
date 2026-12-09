@@ -188,6 +188,7 @@ export function EnvironmentSwitcher(props: {
                         ...captionTextStyle,
                         color: unsupported() ? C.muted : C.text,
                         flex: 1,
+                        minWidth: 0,
                       },
                       { numberOfLines: 1 },
                     ]}

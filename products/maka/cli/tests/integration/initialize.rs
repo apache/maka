@@ -470,3 +470,150 @@ fn public_init_times_out_unfinished_input_without_leaving_a_reader_or_root() {
     // A detached worker still reading inherited stdin would keep this pipe open.
     assert!(input.write_all(b" ").is_err());
 }
+
+#[tokio::test]
+async fn public_init_persists_discovered_models_so_custom_default_model_runs_immediately() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct RetireOnDrop(std::path::PathBuf);
+    impl Drop for RetireOnDrop {
+        fn drop(&mut self) {
+            let _ = Command::new(crate::maka_executable())
+                .args(["host", "retire", "--root"])
+                .arg(&self.0)
+                .arg("--allow-interrupt-active-tasks")
+                .output();
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}/v1");
+
+    let (req_tx, req_rx) = tokio::sync::oneshot::channel::<String>();
+    let server = tokio::spawn(async move {
+        let mut req_tx = Some(req_tx);
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if let Some(tx) = req_tx.take() {
+                let _ = tx.send(req);
+            }
+            let body = r#"{"error":{"message":"mock stop"}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = directory.path().join("root");
+    let _retire = RetireOnDrop(root.clone());
+
+    let settings = serde_json::to_vec(&serde_json::json!({
+        "connections": [{
+            "slug": "custom-gateway",
+            "name": "Custom Gateway",
+            "provider": "openai-compatible",
+            "configuration": { "baseUrl": base_url },
+            "apiKey": "sk-test-custom-key",
+            "enabled": true,
+            "enabledModelIds": ["custom-neon"],
+            "models": [{
+                "id": "custom-neon",
+                "thinkingLevels": ["medium"]
+            }],
+            "modelsFetchedAt": 1_700_000_000,
+            "modelOverrides": {
+                "custom-neon": {
+                    "defaultThinkingLevel": "medium"
+                }
+            }
+        }],
+        "defaultTarget": {
+            "slug": "custom-gateway",
+            "modelId": "custom-neon"
+        }
+    }))
+    .unwrap();
+
+    let mut init = initialize(&root, "15000");
+    init.stdin.take().unwrap().write_all(&settings).unwrap();
+    let init_output = init.wait_with_output().unwrap();
+    assert!(
+        init_output.status.success(),
+        "host init failed: {}",
+        String::from_utf8_lossy(&init_output.stderr)
+    );
+
+    // Run maka run against the newly initialized Root and verify the discovered
+    // custom default model clears Settings/Agent resolution and hits /v1/chat/completions.
+    let run_root = root.clone();
+    let run_cwd = workspace.path().to_path_buf();
+    let run_output = tokio::task::spawn_blocking(move || {
+        Command::new(crate::maka_executable())
+            .current_dir(&run_cwd)
+            .args(["run", "--root"])
+            .arg(&run_root)
+            .arg("hi")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let received = tokio::time::timeout(Duration::from_secs(5), req_rx)
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "default model did not reach HTTP endpoint; stderr: {}",
+                String::from_utf8_lossy(&run_output.stderr)
+            )
+        })
+        .unwrap();
+    assert!(
+        received.starts_with("POST /v1/chat/completions "),
+        "unexpected request: {received}"
+    );
+    server.abort();
+
+    // Also confirm host init accepts a defaultTarget on a saved google connection
+    // without rejecting at init time.
+    let google_root = directory.path().join("google-root");
+    let google_settings = serde_json::to_vec(&serde_json::json!({
+        "connections": [{
+            "slug": "google-conn",
+            "name": "Google",
+            "provider": "google",
+            "apiKey": "sk-test-google-key",
+            "enabled": true,
+            "enabledModelIds": ["gemini-2.5-pro"]
+        }],
+        "defaultTarget": {
+            "slug": "google-conn",
+            "modelId": "gemini-2.5-pro"
+        }
+    }))
+    .unwrap();
+    let mut google_init = initialize(&google_root, "15000");
+    google_init
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&google_settings)
+        .unwrap();
+    let google_output = google_init.wait_with_output().unwrap();
+    assert!(
+        google_output.status.success(),
+        "google host init failed: {}",
+        String::from_utf8_lossy(&google_output.stderr)
+    );
+}
