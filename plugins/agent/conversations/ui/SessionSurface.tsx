@@ -157,6 +157,7 @@ import type {
 } from '../../../../products/maka/workbench/app/composerCommands';
 import { matchComposerCommand } from '../../../../products/maka/workbench/app/composerCommands';
 import { promptTemplates } from '../../../../products/maka/workbench/app/promptTemplates';
+import { qualifiedSessionFromLink } from '../../../../products/maka/workbench/app/skillTokenText';
 import {
   dispatchPinnedPromptTemplate,
   insertPromptTemplateDraft,
@@ -715,7 +716,9 @@ export function createConversationUi(
   let editor: ComposerFocusHandle | undefined;
   const composerSession = computed(() => {
     const owner = handle();
-    return owner && owner.sessionId === selected() ? projectComposerSession(owner, host) : null;
+    return owner && owner.sessionId === selected()
+      ? projectComposerSession(owner, host, () => shell()?.roomDirectory)
+      : null;
   });
   let compactInput: InputRef | undefined;
   const focusComposer = () => {
@@ -1454,7 +1457,11 @@ export function createConversationUi(
     const confirmation = () => `${generation}/${pending()?.revision ?? 0}`;
     return {
       id: `pending/${generation}`,
-      completion: projectComposerCompletion(host, { kind: 'draft', workspace }),
+      completion: projectComposerCompletion(
+        host,
+        { kind: 'draft', workspace },
+        () => shell()?.roomDirectory,
+      ),
       draft: pendingText,
       workspace: pendingWorkspaceLabel,
       backend: pendingBackend,
@@ -2211,6 +2218,11 @@ export function createConversationUi(
     sourceSessionId = sessionId,
   ) => {
     if (!alive || selected() !== sessionId || overlay()) return;
+    const remote = qualifiedSessionFromLink(target);
+    if (remote) {
+      await shell()?.roomDirectory?.openAgent(remote.rootId, remote.sessionId);
+      return;
+    }
     try {
       await requireWorkspace().openLink(sessionId, target, restoreFocus, sourceSessionId);
     } catch (reason) {
@@ -3615,7 +3627,7 @@ export function createConversationUi(
           active={() => (shell()?.visible() ?? false) && !hasOpenModalSurface()}
           openRooms={input.openRooms}
           modeSwitch={input.modeSwitch}
-          openComputers={input.openComputers}
+          fleet={input.fleet as WorkspaceBrowserProps['fleet']}
         />
       );
     },
@@ -4803,6 +4815,7 @@ export function createConversationUi(
 function projectComposerCompletion(
   host: Host,
   target: AgentCompletionTarget,
+  roomDirectory?: () => ConversationShell['roomDirectory'] | undefined,
 ): ComposerCompletionSource {
   return {
     files:
@@ -4815,11 +4828,33 @@ function projectComposerCompletion(
               ...(directory ? { directory } : {}),
             }),
     async sessions(query) {
-      const [rooms, conversations] = await Promise.all([
+      const directory = roomDirectory?.();
+      const currentRootId = directory?.rootId();
+      const peerRoots = directory
+        ? directory
+            .roots()
+            .filter(
+              (root) =>
+                root.rootId !== currentRootId && root.connected && root.endpoints.includes('agent'),
+            )
+        : [];
+      const [rooms, conversations, ...peerLists] = await Promise.all([
         searchSessions(host, 'room', query),
         searchSessions(host, 'agent', query),
+        ...peerRoots.map(async (root) => {
+          try {
+            const found = await directory!.searchAgents(root.rootId, query);
+            return found.map((session) => ({
+              ...session,
+              rootId: root.rootId,
+              rootName: root.name,
+            }));
+          } catch {
+            return [];
+          }
+        }),
       ]);
-      return [...rooms, ...conversations];
+      return [...rooms, ...conversations, ...peerLists.flat()];
     },
     async notes(query) {
       try {
@@ -4862,6 +4897,7 @@ function projectComposerCompletion(
 function projectComposerSession(
   owner: ConversationHandle,
   host: Host,
+  roomDirectory?: () => ConversationShell['roomDirectory'] | undefined,
 ): ComposerSession<JSX.Element> {
   return {
     sessionId: owner.sessionId,
@@ -4872,7 +4908,11 @@ function projectComposerSession(
     checkSend: owner.checkSend,
     dismissSend: owner.dismissSend,
     computerAccess: owner.computerAccess,
-    completion: projectComposerCompletion(host, { kind: 'session', sessionId: owner.sessionId }),
+    completion: projectComposerCompletion(
+      host,
+      { kind: 'session', sessionId: owner.sessionId },
+      roomDirectory,
+    ),
     checklist: {
       read: (offset, limit) =>
         host.query('agent', 'checklist', {

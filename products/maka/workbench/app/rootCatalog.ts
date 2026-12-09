@@ -548,6 +548,10 @@ export function createRootCatalog(
     more() {
       if (merged().hasMore && merged().waitingFor === null) extent.set(extent() + PAGE_SIZE);
     },
+    repoIdentity(rootId: string, path: string): string | null {
+      change();
+      return identities.get(checkoutKey(rootId, path)) ?? null;
+    },
     refresh() {
       identities.clear();
       restart.set(restart() + 1);

@@ -51,7 +51,7 @@ import {
   reduceMotion,
 } from 'nsh';
 import type { JSX, ListRef, Signal, ViewRef } from 'nsh';
-import { ContextMenu, Menu, Popover, Switch, Tab, Tabs } from 'nsh/base';
+import { ContextMenu, Menu, MenuItem, Popover, Switch, Tab, Tabs } from 'nsh/base';
 import logo from './assets/maka.png';
 import { keymap } from 'nsh';
 import {
@@ -68,6 +68,8 @@ import {
   PILL,
   quietFocusStyle,
   layered,
+  menuRowHoverStyle,
+  menuRowStyle,
   raisedControlStyle,
   selectedRowStyle,
   stateLayer,
@@ -81,7 +83,19 @@ import type {
   BrowserSessionGroup,
   BrowserWorkspace,
 } from './browsing';
-import { useHost } from './host';
+import { createHost, HostProvider, useHost, type Host } from './host';
+import type { UiHost } from '../../../../packages/plugin-sdk/src/workbench.js';
+import { ComputerFilterPopover, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
+import { scopeRoot } from './rootClient';
+import {
+  buildSessionSubtitle,
+  isRemoteRowKey,
+  mergeMultiComputerSidebar,
+  remoteRowKey,
+  type UnifiedSessionEntry,
+  type UnifiedSidebarGroup,
+} from './sidebarMultiComputer';
+import { sessionKey, type ScopedSessionRef } from './scopedRoots';
 import { ProjectMenuItems } from './ProjectActions';
 import type { SidebarProjectRemoveTarget } from './projectRegistration';
 import { SessionActions } from './SessionActions';
@@ -121,7 +135,9 @@ import { workspaceSessions } from './sessionNesting';
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import {
   hasForkPrefix,
+  performSessionAction,
   sessionActionTarget,
+  unwrapControlReceipt,
   type SessionAction,
   type SessionActionTarget,
 } from './sessionLifecycle';
@@ -132,7 +148,7 @@ import { SidebarUpdateButton } from './SidebarUpdateButton';
 export type WorkspaceBrowserProps = {
   openRooms?: (() => void) | undefined;
   modeSwitch?: (() => JSX.Element) | undefined;
-  openComputers?: (() => void) | undefined;
+  fleet?: WorkspaceBrowserFleet | undefined;
 
   docked(): boolean;
   connectionLost(): boolean;
@@ -329,7 +345,7 @@ function ConversationSortSwitch(props: {
 }
 
 /** What a branch is, for its row. Forks renamed or titled before the prefix still read as forks. */
-function branchCaption(session: AgentSession): string {
+function branchCaption(session: { title: string; branch?: AgentSession['branch'] }): string {
   if (session.branch?.side) return tr('Side question');
   return session.branch && !hasForkPrefix(session.title) ? tr('Fork') : '';
 }
@@ -437,6 +453,61 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     origin: string | null;
     action: SessionMenuAction;
   } | null>(null);
+  type PendingRemoteAction = {
+    ref: ScopedSessionRef;
+    session: SessionActionTarget;
+    action: SessionMenuAction;
+    host: Host;
+  };
+  const remoteActions = signal<PendingRemoteAction | null>(null);
+  let remoteActionIntent = 0;
+  const invalidateRemoteActionIntent = () => {
+    remoteActionIntent += 1;
+  };
+  cleanup(invalidateRemoteActionIntent);
+  const isFleetRootConnected = (rootId: string) =>
+    Boolean(props.fleet?.roots().some((root) => root.rootId === rootId && root.connected));
+  const openRemoteSessionAction = (entry: UnifiedSessionEntry, action: SessionMenuAction) => {
+    if (!alive || entry.mirrored || !isFleetRootConnected(entry.ref.rootId)) return;
+    const intent = ++remoteActionIntent;
+    void Promise.resolve(scopeRoot(entry.ref.rootId))
+      .then((scopedApplication) => {
+        if (!alive || intent !== remoteActionIntent || !isFleetRootConnected(entry.ref.rootId))
+          return;
+        const scoped = createHost(scopedApplication as unknown as UiHost);
+        remoteActions.set({
+          ref: entry.ref,
+          session: sessionActionTarget(entry.session),
+          action,
+          host: scoped,
+        });
+      })
+      .catch((cause) => {
+        if (!alive || intent !== remoteActionIntent) return;
+        toast.show({
+          id: 'workbench.remote-session-action-error',
+          tone: 'danger',
+          message: renderText(errorText(cause, 'Could not open the conversation.')),
+        });
+      });
+  };
+  const runRemoteSessionAction = async (target: PendingRemoteAction, action: SessionAction) => {
+    const result = await performSessionAction(
+      async (method, input) =>
+        unwrapControlReceipt(method, (await target.host.control(method, input)).reply),
+      action,
+    );
+    props.fleet?.catalog.refresh();
+    if (result.kind === 'forked') {
+      props.fleet?.openSession({
+        rootId: target.ref.rootId,
+        sessionId: result.session.id,
+        kind: result.session.kind === 'room' ? 'room' : 'agent',
+      });
+    } else if (result.kind === 'removed') {
+      props.fleet?.onRemoteSessionRemoved?.(target.ref);
+    }
+  };
 
   const viewportHeight = signal(160);
   // One shared minute-aligned clock for all desktop conversation rows, paused only while backgrounded.
@@ -537,7 +608,18 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     | { kind: 'group'; groupId: string; label: string }
     | { kind: 'ungroup'; label: string };
   const draggingGroupedSession = signal(false);
-  const groups = computed(() => {
+  const hasMultipleComputers = () => {
+    const fleet = props.fleet;
+    if (!fleet) return false;
+    return fleet.roots().length > 1 || fleet.wslEnvs().length > 0;
+  };
+  const hasLocalRoot = () =>
+    props.fleet ? props.fleet.roots().some((root) => root.kind === 'local') : true;
+  const localWorkspaceLabel = (workspace: { projectId?: string | null; path: string }) => {
+    const project = workspace.projectId ? projectsById().get(workspace.projectId) : undefined;
+    return project?.name ?? (workspace.path.split('/').filter(Boolean).at(-1) || workspace.path);
+  };
+  const localGroups = computed(() => {
     const raw = desktopSidebarGroups(visibleSessions(), browser.projects(), bubbledChildren(), {
       mode: sortMode(),
       customGroups: browser.sessionGroups(),
@@ -559,6 +641,59 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       return { ...group, name };
     });
   });
+  const unifiedSidebar = computed(() => {
+    const fleet = props.fleet;
+    if (!fleet) {
+      const entries = new Map<string, UnifiedSessionEntry>();
+      for (const [id, session] of sessionsById()) {
+        entries.set(id, {
+          key: id,
+          ref: { rootId: '', sessionId: id, kind: 'agent' },
+          session,
+          isLocal: true,
+          mirrored: false,
+          root: null,
+          projectLabel: localWorkspaceLabel(session.workspace),
+        });
+      }
+      const groups: UnifiedSidebarGroup[] = localGroups().map((g) => ({
+        ...g,
+        checkouts: [],
+        headerComputer: null,
+        remoteOnly: false,
+      }));
+      return { groups, entriesByKey: entries };
+    }
+    const useFleetData = hasMultipleComputers() || fleet.localRootId === null;
+    const merged = mergeMultiComputerSidebar({
+      localRootId: fleet.localRootId,
+      roots: fleet.roots(),
+      localGroups: localGroups(),
+      localSessionsById: sessionsById(),
+      localWorkspaceLabel,
+      remoteRows: useFleetData ? fleet.catalog.merged().rows : [],
+      remoteProjectGroups: useFleetData ? fleet.catalog.groups() : [],
+      repoIdentity: (rId, p) => fleet.catalog.repoIdentity(rId, p),
+      computerFilter: fleet.computerFilter(),
+      sortMode: sortMode(),
+      filter: browser.filter(),
+    });
+    return {
+      ...merged,
+      groups: merged.groups.map((group) => {
+        const name = group.pinned
+          ? tr('Pinned')
+          : group.key === 'time:recent'
+            ? tr('Recent')
+            : group.key === 'ungrouped'
+              ? tr('Ungrouped')
+              : group.name;
+        return name === group.name ? group : { ...group, name };
+      }),
+    };
+  });
+  const groups = computed(() => unifiedSidebar().groups);
+  const entriesByKey = computed(() => unifiedSidebar().entriesByKey);
   const nestedRows = computed(() => new Set(groups().flatMap((group) => [...group.nested])));
   const pinnedRows = computed(
     () => new Set(groups().find((group) => group.pinned)?.sessions ?? []),
@@ -575,7 +710,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   });
   const groupsById = computed(() => new Map(groups().map((group) => [group.key, group])));
   const sessionGroupById = computed(() => {
-    const map = new Map<string, WorkspaceGroup>();
+    const map = new Map<string, UnifiedSidebarGroup>();
     for (const group of groups()) {
       for (const id of group.sessions) map.set(id, group);
     }
@@ -696,9 +831,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   // otherwise highlight its visible root without inserting a row.
   const highlightedId = computed(() => {
     if (automationsSelected()) return null;
+    const fleet = props.fleet;
+    const selectedRef = fleet?.selectedRef() ?? null;
+    const rendered = renderedSessionIds();
+    if (selectedRef && (fleet?.localRootId === null || selectedRef.rootId !== fleet?.localRootId)) {
+      const rKey = remoteRowKey(selectedRef);
+      return rendered.has(rKey) ? rKey : null;
+    }
     const id = props.selected();
     if (!id) return null;
-    const rendered = renderedSessionIds();
     if (rendered.has(id)) return id;
     const root = props.selectedRoot?.() ?? null;
     return root && rendered.has(root) ? root : null;
@@ -857,6 +998,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         contextKey: pagingContextKey(),
         pagesWithoutProgress: 0,
       });
+      if (hasMultipleComputers() || props.fleet?.localRootId === null) {
+        props.fleet?.catalog.more();
+      }
     }
   };
   effect(() => {
@@ -926,9 +1070,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     (platform.idiom === 'terminal' || sidebarPreferences.isPinned('rooms'));
   const roomsSwitch = () =>
     platform.idiom !== 'terminal' && props.modeSwitch !== undefined && showRoomsNav();
-  const showComputersNav = () =>
-    props.openComputers !== undefined &&
-    (platform.idiom === 'terminal' || sidebarPreferences.isPinned('computers'));
+
   const optionalFeatures = computed<
     Array<{
       id: SidebarFeature;
@@ -980,25 +1122,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           },
         ]
       : []),
-    ...(props.openComputers !== undefined
-      ? [
-          {
-            id: 'computers' as const,
-            icon: 'globe' as const,
-            label: tr('All computers'),
-            disabled: props.switching(),
-            open: () => {
-              setMoreFeaturesOpen(false);
-              props.openComputers?.();
-            },
-          },
-        ]
-      : []),
   ]);
-  const workspaceLabel = (workspace: { projectId?: string | null; path: string }) => {
-    const project = workspace.projectId ? projectsById().get(workspace.projectId) : undefined;
-    return project?.name ?? (workspace.path.split('/').filter(Boolean).at(-1) || workspace.path);
-  };
   return (
     <View
       ref={(node) => {
@@ -1053,7 +1177,24 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             focusBrowser();
           }}
           disabled={props.switching()}
-          onPress={inputAction(props.newConversation, props.selected())}
+          onPress={() => {
+            const fleet = props.fleet;
+            if (fleet) {
+              const filter = fleet.computerFilter();
+              if (filter && filter !== fleet.localRootId) {
+                fleet.newConversationOn(filter);
+                return;
+              }
+              const connectedRoots = fleet
+                .roots()
+                .filter((r) => r.connected && r.endpoints.includes('agent'));
+              if (filter === null && (connectedRoots.length > 1 || fleet.localRootId === null)) {
+                fleet.newConversationMulti();
+                return;
+              }
+            }
+            inputAction(props.newConversation, props.selected())();
+          }}
           style={{
             // On the desktop a raised control a step out of the sidebar; its ring is drawn, so
             // its icon stays on the rows' lane.
@@ -1320,30 +1461,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             </Text>
           </Button>
         </If>
-        <If when={showComputersNav()}>
-          <Button
-            accessibilityLabel={tr('All computers')}
-            disabled={props.switching()}
-            onPress={() => props.openComputers?.()}
-            style={{
-              ...controlStyle(),
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 8,
-              paddingHorizontal: 8,
-              height: navigationRowHeight(),
-              borderRadius: radius(8),
-            }}
-            surface="subtle"
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Icon name="globe" color={C.secondary} />
-            <Text style={{ color: navText(), flex: 1, fontSize: fontSizes.body }}>
-              {tr('All computers')}
-            </Text>
-          </Button>
-        </If>
+
         <If when={platform.idiom === 'terminal' && browser.filter() !== 'archived'}>
           <Button
             accessibilityLabel={tr('Waiting for you')}
@@ -1531,6 +1649,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 <LoadingIndicator size={12} label={tr('Mark all as read')} />
               </If>
             </Button>
+          </If>
+          <If when={hasMultipleComputers() && props.fleet !== undefined}>
+            <ComputerFilterPopover fleet={props.fleet!} />
           </If>
           <ConversationSortSwitch
             value={sidebarPreferences.sortMode()}
@@ -2213,19 +2334,39 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 }
                 const open = () => !collapsed().has(group().key);
                 const pinned = initialGroup.pinned;
-                const workspace = () => (pinned ? null : groupWorkspace(group()));
+                const workspace = () =>
+                  pinned || group().remoteOnly ? null : groupWorkspace(group());
+                const connectedCheckouts = () => {
+                  const fleet = props.fleet;
+                  if (!fleet || pinned) return [];
+                  return group().checkouts.filter((checkout) =>
+                    fleet
+                      .roots()
+                      .some(
+                        (root) =>
+                          root.rootId === checkout.rootId &&
+                          root.connected &&
+                          root.endpoints.includes('agent'),
+                      ),
+                  );
+                };
                 const afterProjectsSection = () =>
                   !pinned && rowIds()[rowIds().indexOf(key()) - 1] === 'section:projects';
                 const projectRow = () => !pinned && showProjectsSection();
-                const groupHeight = pinned ? 28 : 32;
-                const canCreate = () => workspace() !== null && browser.filter() === 'all';
+                const hasHeaderComputer = () => projectRow() && group().headerComputer !== null;
+                const groupHeight = () => (pinned ? 28 : hasHeaderComputer() ? 46 : 32);
+                const canCreate = () =>
+                  browser.filter() === 'all' &&
+                  (workspace() !== null || connectedCheckouts().length > 0);
                 const canRename = () =>
                   projectRow() &&
+                  !group().remoteOnly &&
                   Boolean(props.renameProject) &&
                   group().project !== null &&
                   !group().project!.archived;
                 const removeTarget = (): SidebarProjectRemoveTarget | null => {
                   const current = group();
+                  if (current.remoteOnly) return null;
                   if (current.project !== null) {
                     return {
                       kind: 'project',
@@ -2278,8 +2419,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     )}
                     style={{
                       flexDirection: 'row',
-                      alignItems: 'center',
-                      height: groupHeight,
+                      alignItems: hasHeaderComputer() ? 'flex-start' : 'center',
+                      height: groupHeight(),
                       // Each workspace after the first starts its own block.
                       marginTop: key() === rowIds()[0] || afterProjectsSection() ? 0 : 8,
                       borderRadius: radius(8),
@@ -2296,72 +2437,234 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       style={{
                         flex: 1,
                         minWidth: 0,
-                        height: groupHeight,
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: pinned ? 6 : 8,
+                        height: groupHeight(),
+                        flexDirection: hasHeaderComputer() ? 'column' : 'row',
+                        alignItems: hasHeaderComputer() ? 'stretch' : 'center',
+                        justifyContent: 'center',
+                        gap: hasHeaderComputer() ? 1 : pinned ? 6 : 8,
                         paddingHorizontal: 8,
                         borderRadius: radius(8),
                       }}
                       surface="subtle"
                       focusStyle={quietFocusStyle()}
                     >
-                      <If when={projectRow()}>
-                        <Icon name="folderOpen" size={16} color={C.secondary} />
-                      </If>
-                      <Text
-                        role={pinned ? 'header' : undefined}
-                        style={[
-                          projectRow()
-                            ? {
+                      <If
+                        when={hasHeaderComputer()}
+                        else={
+                          <>
+                            <If when={projectRow()}>
+                              <Icon name="folderOpen" size={16} color={C.secondary} />
+                            </If>
+                            <Text
+                              role={pinned ? 'header' : undefined}
+                              style={[
+                                projectRow()
+                                  ? {
+                                      fontSize: fontSizes.body,
+                                      lineHeight: 20,
+                                      fontWeight: fontWeights.medium,
+                                      color: C.text,
+                                      flex: 1,
+                                      minWidth: 0,
+                                    }
+                                  : {
+                                      ...sectionHeaderTextStyle(),
+                                      ...(pinned ? { flexShrink: 1 } : { flex: 1, minWidth: 0 }),
+                                    },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {group().name}
+                            </Text>
+                            <If when={!open() && groupHasUnread()}>
+                              <Icon name="unread" color={C.accentText} />
+                            </If>
+                            <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
+                          </>
+                        }
+                      >
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 8,
+                          }}
+                        >
+                          <Icon name="folderOpen" size={16} color={C.secondary} />
+                          <Text
+                            style={[
+                              {
                                 fontSize: fontSizes.body,
                                 lineHeight: 20,
                                 fontWeight: fontWeights.medium,
                                 color: C.text,
                                 flex: 1,
                                 minWidth: 0,
-                              }
-                            : {
-                                ...sectionHeaderTextStyle(),
-                                ...(pinned ? { flexShrink: 1 } : { flex: 1, minWidth: 0 }),
                               },
-                          { numberOfLines: 1 },
-                        ]}
-                      >
-                        {group().name}
-                      </Text>
-                      <If when={!open() && groupHasUnread()}>
-                        <Icon name="unread" color={C.accentText} />
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            {group().name}
+                          </Text>
+                          <If when={!open() && groupHasUnread()}>
+                            <Icon name="unread" color={C.accentText} />
+                          </If>
+                          <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
+                        </View>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 4,
+                            paddingLeft: 24,
+                          }}
+                        >
+                          <Icon
+                            name={group().headerComputer!.rootKind === 'wsl' ? 'terminal' : 'globe'}
+                            size={11}
+                            color={group().headerComputer!.offline ? C.warning : C.muted}
+                          />
+                          <Text
+                            style={[
+                              {
+                                ...menuDetailTextStyle,
+                                lineHeight: 15,
+                                color: group().headerComputer!.offline ? C.warning : C.muted,
+                                flex: 1,
+                                minWidth: 0,
+                              },
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            {group().headerComputer!.name}
+                          </Text>
+                        </View>
                       </If>
-                      <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
                     </Button>
                     <If when={canCreate()}>
-                      <Button
-                        accessibilityLabel={tr('New conversation in {name}', {
-                          name: group().name,
-                        })}
-                        tooltip={textTooltip(() =>
-                          tr('New conversation in {name}', { name: group().name }),
-                        )}
-                        disabled={props.switching()}
-                        onPress={inputAction(createWorkspace, {
-                          workspace: workspace()!,
-                          origin: props.selected(),
-                          label: group().project?.path ?? group().name,
-                        })}
-                        style={{
-                          width: 32,
-                          height: 32,
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          borderRadius: radius(8),
-                        }}
-                        surface="subtle"
-                        focusStyle={quietFocusStyle()}
-                        disabledStyle={controlDisabledStyle}
+                      <If
+                        when={connectedCheckouts().length > 1 && props.fleet !== undefined}
+                        else={
+                          <Button
+                            accessibilityLabel={tr('New conversation in {name}', {
+                              name: group().name,
+                            })}
+                            tooltip={textTooltip(() =>
+                              tr('New conversation in {name}', { name: group().name }),
+                            )}
+                            disabled={props.switching()}
+                            onPress={() => {
+                              const localWs = workspace();
+                              if (localWs) {
+                                inputAction(createWorkspace, {
+                                  workspace: localWs,
+                                  origin: props.selected(),
+                                  label: group().project?.path ?? group().name,
+                                })();
+                                return;
+                              }
+                              const remoteCheckout = connectedCheckouts()[0];
+                              if (remoteCheckout) {
+                                props.fleet?.newConversationOn(
+                                  remoteCheckout.rootId,
+                                  remoteCheckout,
+                                );
+                              }
+                            }}
+                            style={{
+                              width: 32,
+                              height: 32,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              borderRadius: radius(8),
+                            }}
+                            surface="subtle"
+                            focusStyle={quietFocusStyle()}
+                            disabledStyle={controlDisabledStyle}
+                          >
+                            <Icon name="squarePen" color={C.muted} />
+                          </Button>
+                        }
                       >
-                        <Icon name="squarePen" color={C.muted} />
-                      </Button>
+                        <Menu
+                          offset={4}
+                          margin={8}
+                          align="end"
+                          popupStyle={floatingStyle()}
+                          trigger={
+                            <Button
+                              accessibilityLabel={tr('New conversation in {name}', {
+                                name: group().name,
+                              })}
+                              tooltip={textTooltip(() =>
+                                tr('New conversation in {name}', { name: group().name }),
+                              )}
+                              disabled={props.switching()}
+                              style={{
+                                width: 32,
+                                height: 32,
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                borderRadius: radius(8),
+                              }}
+                              surface="subtle"
+                              focusStyle={quietFocusStyle()}
+                              disabledStyle={controlDisabledStyle}
+                            >
+                              <Icon name="squarePen" color={C.muted} />
+                            </Button>
+                          }
+                        >
+                          <Each
+                            of={connectedCheckouts()}
+                            key={(item) => `${item.rootId}:${item.path}`}
+                          >
+                            {(checkout) => {
+                              const root = () =>
+                                props.fleet?.roots().find((r) => r.rootId === checkout().rootId);
+                              const label = () =>
+                                root()?.kind === 'local'
+                                  ? tr('This computer')
+                                  : (root()?.name ?? checkout().rootId);
+                              return (
+                                <MenuItem
+                                  onSelect={() => {
+                                    if (
+                                      checkout().rootId === props.fleet?.localRootId &&
+                                      workspace()
+                                    ) {
+                                      inputAction(createWorkspace, {
+                                        workspace: workspace()!,
+                                        origin: props.selected(),
+                                        label: group().project?.path ?? group().name,
+                                      })();
+                                    } else {
+                                      props.fleet?.newConversationOn(checkout().rootId, checkout());
+                                    }
+                                  }}
+                                  style={menuRowStyle()}
+                                  hoverStyle={menuRowHoverStyle()}
+                                >
+                                  <Icon
+                                    name={
+                                      root()?.kind === 'wsl'
+                                        ? 'terminal'
+                                        : root()?.kind === 'remote'
+                                          ? 'globe'
+                                          : 'app'
+                                    }
+                                    size={14}
+                                    color={C.secondary}
+                                  />
+                                  <Text style={{ fontSize: fontSizes.body, color: C.text }}>
+                                    {label()}
+                                  </Text>
+                                </MenuItem>
+                              );
+                            }}
+                          </Each>
+                        </Menu>
+                      </If>
                     </If>
                   </View>
                 );
@@ -2414,7 +2717,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   </ContextMenu>
                 );
               }
-              const session = () => sessionsById().get(key());
+              const entry = () => entriesByKey().get(key());
+              const localSession = () => sessionsById().get(key());
+              const session = () => entry()?.session ?? localSession();
+              const isRemote = () => Boolean(entry() && !entry()!.isLocal);
+              const isMirrored = () => Boolean(entry()?.mirrored);
+              const canActRemote = () =>
+                isRemote() && !isMirrored() && isFleetRootConnected(entry()!.ref.rootId);
               const showActions = (target: {
                 session: SessionActionTarget;
                 origin: string | null;
@@ -2429,7 +2738,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               const focusedWithin = signal(false);
               const menuOpen = signal(false);
               const menuItems = () => {
-                const current = session()!;
+                if (isRemote()) {
+                  const remoteEntry = entry()!;
+                  return (
+                    <SessionMenuItems
+                      session={sessionActionTarget(remoteEntry.session)}
+                      select={(action) => openRemoteSessionAction(remoteEntry, action)}
+                    />
+                  );
+                }
+                const current = localSession()!;
                 const target = {
                   session: sessionActionTarget(current),
                   origin: props.selected(),
@@ -2478,7 +2796,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               // Title of the conversation that created this one, including when the
               // immediate parent is an unpinned intermediate session outside the current page.
               const creatorTitle = () => {
-                const current = session();
+                const current = localSession();
                 if (!current?.parentSessionId || nestedRows().has(key())) return '';
                 const listed = sessionsById().get(current.parentSessionId);
                 if (listed) return listed.title || tr('Untitled conversation');
@@ -2490,47 +2808,69 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               // The Bot is not in this list, so its workers cannot nest under it; mark them
               // with the Bot's own icon (a text caption would shorten the title).
               const botWorker = () => {
-                const parent = session()?.parentSessionId;
+                const parent = localSession()?.parentSessionId;
                 return parent != null && parent === props.botSession?.();
               };
-              const activityKnown = () => !props.connectionLost() && !browser.error();
+              const activityKnown = () =>
+                isRemote() ? !isMirrored() : !props.connectionLost() && !browser.error();
               const isBubble = () => platform.idiom !== 'terminal' && nestedRows().has(key());
               const bubbleWaiting = () =>
                 isBubble() && activityKnown() && session()?.activity === 'waiting';
-              // Bubbled waiting rows show only the Waiting signal; explicitly pinned
-              // children show their parent; other rows name the workspace only when
-              // the group header does not.
-              const desktopCaption = () => {
+              const nested = () => platform.idiom !== 'terminal' && nestedRows().has(key());
+              const enclosingGroup = () => sessionGroupById().get(key());
+              const inProject = () =>
+                (showProjectsSection() && !pinnedRows().has(key())) ||
+                Boolean(enclosingGroup()?.customGroup);
+              const inProjectsGroup = () => showProjectsSection() && !pinnedRows().has(key());
+              const subtitleTokens = () => {
                 const current = session();
-                if (!current || isBubble()) return '';
+                if (!current || isBubble() || platform.idiom === 'terminal') return [];
                 const parentLabel = current.pinned ? creatorTitle() : '';
                 const pinnedFrom = parentLabel ? tr('From {title}', { title: parentLabel }) : '';
-                return [
-                  activityKnown() && current.activity === 'waiting'
-                    ? sessionStatusCaption.waiting
-                    : '',
-                  branchCaption(current),
-                  pinnedFrom ||
-                    (current.pinned || sortByTime() || sortByGroup()
-                      ? workspaceLabel(current.workspace)
-                      : ''),
-                ]
-                  .filter(Boolean)
-                  .join(' · ');
+                return buildSessionSubtitle({
+                  root: entry()?.root ?? null,
+                  hasMultipleComputers: hasMultipleComputers(),
+                  hasLocalRoot: hasLocalRoot(),
+                  inProject: inProjectsGroup(),
+                  projectHeaderShowsComputer: Boolean(
+                    inProjectsGroup() && enclosingGroup()?.headerComputer,
+                  ),
+                  waitingLabel:
+                    activityKnown() && current.activity === 'waiting'
+                      ? sessionStatusCaption.waiting
+                      : undefined,
+                  projectLabel: entry()?.projectLabel || localWorkspaceLabel(current.workspace),
+                  branchLabel: branchCaption(current) || undefined,
+                  pinnedFromLabel: pinnedFrom || undefined,
+                  mirrored: isMirrored(),
+                });
               };
+              const isTwoLine = () =>
+                platform.idiom !== 'terminal' && !isBubble() && subtitleTokens().length > 0;
+              const itemHeight = () =>
+                compact()
+                  ? isTwoLine()
+                    ? 46
+                    : 32
+                  : platform.idiom === 'terminal'
+                    ? 48
+                    : isTwoLine()
+                      ? 52
+                      : 36;
+              const canOpenMenu = () => (isRemote() ? canActRemote() : Boolean(session()));
               const actionsShown = () =>
-                platform.idiom === 'terminal' ||
-                hovered() ||
-                focusedWithin() ||
-                menuOpen() ||
-                highlightedId() === key() ||
-                actions()?.session.id === key();
+                canOpenMenu() &&
+                (platform.idiom === 'terminal' ||
+                  hovered() ||
+                  focusedWithin() ||
+                  menuOpen() ||
+                  highlightedId() === key() ||
+                  actions()?.session.id === key() ||
+                  (isRemote() &&
+                    remoteActions()?.ref.rootId === entry()?.ref.rootId &&
+                    remoteActions()?.session.id === entry()?.ref.sessionId));
               const current = () => highlightedId() === key();
               const updatedAt = () => session()?.updatedAt;
-              // What the row's end shows while its More button is away: the
-              // desktop's one lane for a running thread (self or active child),
-              // an unread one, or its compact relative timestamp (bubbled child
-              // rows show only their Waiting signal).
               const lane = () =>
                 activityKnown() &&
                 (session()?.activity === 'working' || session()?.hasActiveChildren)
@@ -2540,10 +2880,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     : !isBubble() && isValidRelativeTimestamp(updatedAt())
                       ? 'time'
                       : null;
-              const nested = () => platform.idiom !== 'terminal' && nestedRows().has(key());
-              const inProject = () =>
-                (showProjectsSection() && !pinnedRows().has(key())) ||
-                Boolean(sessionGroupById().get(key())?.customGroup);
               const nestedOffset = () => (inProject() ? projectIndent : 0);
               return (
                 <View>
@@ -2566,21 +2902,25 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     </Text>
                   </If>
                   <ContextMenu
-                    disabled={!session() || props.switching()}
+                    disabled={!canOpenMenu() || props.switching()}
                     offset={4}
                     margin={8}
                     popupStyle={floatingStyle()}
                     onOpenChange={({ open }) => menuOpen.set(open)}
                     trigger={
                       <View
-                        ref={sessionDrop.registerTarget(
-                          `drop:row:${key()}`,
-                          { kind: 'row', sessionId: key() },
-                          { priority: 15, clip: 'list' },
-                        )}
+                        ref={
+                          isRemote()
+                            ? undefined
+                            : sessionDrop.registerTarget(
+                                `drop:row:${key()}`,
+                                { kind: 'row', sessionId: key() },
+                                { priority: 15, clip: 'list' },
+                              )
+                        }
                         style={{
                           flexDirection: 'row',
-                          height: rowHeight(),
+                          height: itemHeight(),
                           paddingVertical: compact() ? 0 : 2,
                           // Under the conversation that created it.
                           paddingLeft: nested() ? nestInset + nestedOffset() : 0,
@@ -2589,7 +2929,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         <If when={nested()}>
                           <GuideLine
                             last={() => lastNestedRows().has(key())}
-                            height={rowHeight}
+                            height={itemHeight}
                             offset={nestedOffset}
                           />
                         </If>
@@ -2618,13 +2958,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         >
                           <View
                             {...sessionDrop.draggableProps(
-                              () => session()!,
+                              () => localSession()!,
                               () => ({
                                 label: session()?.title || tr('Untitled conversation'),
                                 icon: 'conversation',
                                 disabled:
-                                  !session() ||
-                                  session()!.archived ||
+                                  isRemote() ||
+                                  !localSession() ||
+                                  localSession()!.archived ||
                                   isBubble() ||
                                   browser.filter() !== 'all' ||
                                   props.connectionLost() ||
@@ -2635,15 +2976,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             style={{ flex: 1, minWidth: 0, flexDirection: 'row' }}
                           >
                             <Button
-                              accessibilityLabel={tr('Open conversation {title}', {
-                                title: session()?.title || tr('Untitled conversation'),
-                              })}
+                              accessibilityLabel={
+                                isRemote() && entry()?.root
+                                  ? tr('{title} on {computer}', {
+                                      title: session()?.title || tr('Untitled conversation'),
+                                      computer: entry()!.root!.name,
+                                    })
+                                  : tr('Open conversation {title}', {
+                                      title: session()?.title || tr('Untitled conversation'),
+                                    })
+                              }
                               disabled={props.switching() || !session()}
                               selected={highlightedId() === key()}
                               tooltip={
                                 platform.idiom === 'terminal'
                                   ? undefined
                                   : textTooltip(() => {
+                                      if (isMirrored()) return tr('Offline mirror · Read only');
                                       const parentLabel = creatorTitle();
                                       return parentLabel
                                         ? tr('From {title}', { title: parentLabel })
@@ -2652,20 +3001,28 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                           : undefined;
                                     })
                               }
-                              onPress={inputAction(select, { id: key(), origin: props.selected() })}
+                              onPress={() => {
+                                if (isRemote()) {
+                                  invalidateRemoteActionIntent();
+                                  props.fleet?.openSession(entry()!.ref);
+                                  return;
+                                }
+                                inputAction(select, { id: key(), origin: props.selected() })();
+                              }}
                               style={{
                                 flex: 1,
                                 minWidth: 0,
                                 paddingLeft: inProject() && !nested() ? 8 + projectIndent : 8,
                                 // Reserve proportional clearance ahead of the trailing timestamp lane
                                 // (inset 8pt from the row's right edge) across both in-app and OS
-                                // accessibility text scales so titles and captions never shift or
-                                // collide with timestamps across idle/hover/focus/selected states.
+                                // accessibility text scales so titles never shift or collide.
                                 paddingRight:
                                   platform.idiom === 'terminal' || isBubble()
                                     ? 8
                                     : Math.max(16, Math.ceil(40 * fontScale()) - 24),
+                                paddingVertical: isTwoLine() ? 4 : 0,
                                 justifyContent: 'center',
+                                gap: isTwoLine() ? 2 : 0,
                                 borderRadius: radius(8),
                                 opacity: sessionDrop.state()?.item.id === key() ? 0.35 : 1,
                                 backgroundColor:
@@ -2685,7 +3042,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             >
                               <View
                                 style={[
-                                  { flexDirection: 'row', alignItems: 'center', gap: 8 },
+                                  { flexDirection: 'row', alignItems: 'center', gap: 6 },
                                   { pointerEvents: 'none' },
                                 ]}
                               >
@@ -2703,6 +3060,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                           color: C.text,
                                           fontWeight: current() ? fontWeights.medium : undefined,
                                           flex: 1,
+                                          minWidth: 0,
                                         },
                                     { numberOfLines: 1 },
                                   ]}
@@ -2724,16 +3082,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                     {sessionStatusCaption.waiting}
                                   </Text>
                                 </If>
-                                <If when={platform.idiom !== 'terminal' && desktopCaption()}>
-                                  <Text
-                                    style={[
-                                      { ...captionTextStyle, color: C.muted, flexShrink: 1 },
-                                      { numberOfLines: 1 },
-                                    ]}
-                                  >
-                                    {desktopCaption()}
-                                  </Text>
-                                </If>
                                 <If when={platform.idiom !== 'terminal' && botWorker()}>
                                   <Icon name="bot" color={C.muted} />
                                 </If>
@@ -2741,6 +3089,92 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   <Icon name="unread" color={C.accentText} />
                                 </If>
                               </View>
+                              <If when={isTwoLine()}>
+                                <View
+                                  style={[
+                                    {
+                                      flexDirection: 'row',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      minWidth: 0,
+                                    },
+                                    { pointerEvents: 'none' },
+                                  ]}
+                                >
+                                  <Each
+                                    of={subtitleTokens().map((token, idx) => ({ token, idx }))}
+                                    key={(item) => `${item.idx}:${item.token.kind}`}
+                                  >
+                                    {(item) => {
+                                      const tok = () => item().token;
+                                      const computerTok = () => {
+                                        const t = tok();
+                                        return t.kind === 'computer' ? t : null;
+                                      };
+                                      const labelText = () => {
+                                        const t = tok();
+                                        return t.kind === 'computer' ? t.name : t.text;
+                                      };
+                                      return (
+                                        <View
+                                          style={{
+                                            flexDirection: 'row',
+                                            alignItems: 'center',
+                                            gap: 4,
+                                            flexShrink: tok().kind === 'text' ? 1 : 0,
+                                            minWidth: 0,
+                                          }}
+                                        >
+                                          <If when={item().idx > 0}>
+                                            <Text
+                                              style={{
+                                                ...menuDetailTextStyle,
+                                                color: C.muted,
+                                                flexShrink: 0,
+                                              }}
+                                            >
+                                              ·
+                                            </Text>
+                                          </If>
+                                          <If when={computerTok() !== null}>
+                                            <Icon
+                                              name={
+                                                computerTok()!.rootKind === 'wsl'
+                                                  ? 'terminal'
+                                                  : 'globe'
+                                              }
+                                              size={11}
+                                              color={computerTok()!.offline ? C.warning : C.muted}
+                                            />
+                                          </If>
+                                          <Text
+                                            style={[
+                                              {
+                                                ...menuDetailTextStyle,
+                                                color:
+                                                  tok().kind === 'waiting'
+                                                    ? C.accentText
+                                                    : computerTok()?.offline
+                                                      ? C.warning
+                                                      : C.muted,
+                                                fontWeight:
+                                                  tok().kind === 'waiting'
+                                                    ? fontWeights.medium
+                                                    : undefined,
+                                                flexShrink: tok().kind === 'text' ? 1 : 0,
+                                                minWidth: 0,
+                                              },
+                                              { numberOfLines: 1 },
+                                            ]}
+                                          >
+                                            {labelText()}
+                                          </Text>
+                                        </View>
+                                      );
+                                    }}
+                                  </Each>
+                                </View>
+                              </If>
                               <If when={platform.idiom === 'terminal'}>
                                 <Text
                                   style={[
@@ -2779,7 +3213,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       position: 'absolute',
                                       right: 8,
                                       top: 0,
-                                      bottom: 0,
+                                      ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
                                       width: 16,
                                       alignItems: 'center',
                                       justifyContent: 'center',
@@ -2815,7 +3249,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                     position: 'absolute',
                                     right: 8,
                                     top: 0,
-                                    bottom: 0,
+                                    ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
                                     justifyContent: 'center',
                                   },
                                   { pointerEvents: 'none' },
@@ -2841,40 +3275,44 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               </View>
                             </If>
                           </If>
-                          <Menu
-                            offset={4}
-                            margin={8}
-                            align="end"
-                            popupStyle={floatingStyle()}
-                            onOpenChange={({ open }) => menuOpen.set(open)}
-                            trigger={
-                              <Button
-                                accessibilityLabel={tr('Actions for {title}', {
-                                  title: session()?.title || tr('Untitled conversation'),
-                                })}
-                                disabled={props.switching() || !session()}
-                                style={{
-                                  width: 32,
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  borderRadius: radius(8),
-                                  opacity: actionsShown() ? 1 : 0,
-                                }}
-                                surface="subtle"
-                                // Closing the menu returns focus here, and a click elsewhere
-                                // keeps it, so the desktop shows focus as the icon alone.
-                                focusStyle={
-                                  platform.idiom === 'terminal'
-                                    ? controlFocusStyle()
-                                    : { opacity: 1 }
-                                }
-                              >
-                                <Icon name="more" color={C.muted} />
-                              </Button>
-                            }
-                          >
-                            {menuItems()}
-                          </Menu>
+                          <If when={canOpenMenu()}>
+                            <Menu
+                              offset={4}
+                              margin={8}
+                              align="end"
+                              popupStyle={floatingStyle()}
+                              onOpenChange={({ open }) => menuOpen.set(open)}
+                              trigger={
+                                <Button
+                                  accessibilityLabel={tr('Actions for {title}', {
+                                    title: session()?.title || tr('Untitled conversation'),
+                                  })}
+                                  disabled={props.switching() || !session()}
+                                  style={{
+                                    width: 32,
+                                    alignSelf: isTwoLine() ? 'flex-start' : 'stretch',
+                                    height: isTwoLine() ? 28 : undefined,
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    borderRadius: radius(8),
+                                    opacity: actionsShown() ? 1 : 0,
+                                  }}
+                                  surface="subtle"
+                                  // Closing the menu returns focus here, and a click elsewhere
+                                  // keeps it, so the desktop shows focus as the icon alone.
+                                  focusStyle={
+                                    platform.idiom === 'terminal'
+                                      ? controlFocusStyle()
+                                      : { opacity: 1 }
+                                  }
+                                >
+                                  <Icon name="more" color={C.muted} />
+                                </Button>
+                              }
+                            >
+                              {menuItems()}
+                            </Menu>
+                          </If>
                         </View>
                       </View>
                     }
@@ -2988,6 +3426,39 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   : undefined
               }
             />
+          );
+        }}
+      </Each>
+      <Each of={remoteActions() ? [remoteActions()!] : []} key={(target) => target}>
+        {(item) => {
+          const target = item();
+          return (
+            <HostProvider value={target.host}>
+              <SessionActions
+                session={target.session}
+                action={target.action}
+                current={() => alive && remoteActions() === target}
+                close={() => {
+                  invalidateRemoteActionIntent();
+                  if (remoteActions() === target) remoteActions.set(null);
+                }}
+                notice={(msg) =>
+                  toast.show({
+                    id: 'workbench.remote-session-action-error',
+                    tone: 'danger',
+                    message: renderText(msg),
+                  })
+                }
+                change={(action) => runRemoteSessionAction(target, action)}
+                openSession={(sessionId) => {
+                  props.fleet?.openSession({
+                    rootId: target.ref.rootId,
+                    sessionId,
+                    kind: target.ref.kind,
+                  });
+                }}
+              />
+            </HostProvider>
           );
         }}
       </Each>

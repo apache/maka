@@ -1,0 +1,521 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+import type { BrowserProject } from './browsing';
+import type { ConversationGroup } from './conversationGroups';
+import type {
+  CatalogSession,
+  LogicalProjectGroup,
+  ProjectCheckout,
+  RootInfo,
+  ScopedCatalogRow,
+  ScopedSessionRef,
+} from './scopedRoots';
+function checkoutPath(session: {
+  workspace: { path: string; worktree?: { directory: string } | null };
+}): string {
+  return session.workspace.worktree?.directory ?? session.workspace.path;
+}
+import type { SidebarSortMode } from './sidebarPreferences';
+
+const REMOTE_KEY_PREFIX = 'remote:';
+
+export function remoteRowKey(ref: Pick<ScopedSessionRef, 'rootId' | 'sessionId'>): string {
+  return `${REMOTE_KEY_PREFIX}${ref.rootId}:${ref.sessionId}`;
+}
+
+export function isRemoteRowKey(key: string): boolean {
+  return key.startsWith(REMOTE_KEY_PREFIX);
+}
+
+export type SessionSubtitleToken =
+  | { kind: 'waiting'; text: string }
+  | {
+      kind: 'computer';
+      name: string;
+      rootKind: RootInfo['kind'];
+      offline: boolean;
+    }
+  | { kind: 'text'; text: string };
+
+export type SessionSubtitleInput = {
+  /** Null when single-computer or root metadata is absent. */
+  root: Pick<RootInfo, 'name' | 'kind' | 'connected' | 'mirrored'> | null;
+  hasMultipleComputers: boolean;
+  hasLocalRoot: boolean;
+  /** True when the row sits under a project header (Projects sort mode, unpinned). */
+  inProject: boolean;
+  /** True when the enclosing project header already uniquely names one computer. */
+  projectHeaderShowsComputer: boolean;
+  waitingLabel?: string;
+  projectLabel?: string;
+  branchLabel?: string;
+  pinnedFromLabel?: string;
+  mirrored?: boolean;
+};
+
+/**
+ * Computes the quiet 2nd-line metadata tokens for a conversation row.
+ * Returns an empty array when nothing non-redundant needs to be said so the
+ * row collapses cleanly back to a compact single line.
+ *
+ * Local computer stays unmarked ("local is the quiet default"); non-local
+ * computers (WSL / remote) are labeled unless the enclosing single-computer
+ * project header already expresses the computer.
+ */
+export function buildSessionSubtitle(input: SessionSubtitleInput): SessionSubtitleToken[] {
+  const tokens: SessionSubtitleToken[] = [];
+  if (input.waitingLabel) {
+    tokens.push({ kind: 'waiting', text: input.waitingLabel });
+  }
+  const showComputer =
+    input.root !== null &&
+    input.hasMultipleComputers &&
+    !input.projectHeaderShowsComputer &&
+    (input.root.kind !== 'local' || !input.hasLocalRoot);
+  if (showComputer && input.root) {
+    tokens.push({
+      kind: 'computer',
+      name: input.root.name,
+      rootKind: input.root.kind,
+      offline: Boolean(input.mirrored || !input.root.connected),
+    });
+  }
+  if (input.pinnedFromLabel) {
+    tokens.push({ kind: 'text', text: input.pinnedFromLabel });
+  } else if (!input.inProject && input.projectLabel) {
+    tokens.push({ kind: 'text', text: input.projectLabel });
+  }
+  if (input.branchLabel) {
+    tokens.push({ kind: 'text', text: input.branchLabel });
+  }
+  return tokens;
+}
+
+export type ProjectHeaderComputer = {
+  rootId: string;
+  name: string;
+  rootKind: RootInfo['kind'];
+  offline: boolean;
+};
+
+/**
+ * Returns the computer badge to show once on a project header when that project
+ * lives exclusively on a single non-local computer (so child rows do not repeat it).
+ * Returns null for local-only projects (unmarked default) and for multi-computer
+ * merged repos (where child rows differentiate their computer on line 2).
+ */
+export function projectHeaderComputer(
+  checkouts: readonly ProjectCheckout[],
+  roots: readonly RootInfo[],
+  hasMultipleComputers: boolean,
+  hasLocalRoot: boolean,
+): ProjectHeaderComputer | null {
+  if (!hasMultipleComputers) return null;
+  const distinctRoots = [...new Set(checkouts.map((c) => c.rootId))];
+  if (distinctRoots.length !== 1) return null;
+  const root = roots.find((r) => r.rootId === distinctRoots[0]);
+  if (!root) return null;
+  if (root.kind === 'local' && hasLocalRoot) return null;
+  return {
+    rootId: root.rootId,
+    name: root.name,
+    rootKind: root.kind,
+    offline: !root.connected,
+  };
+}
+
+export type UnifiedSession = AgentSession | CatalogSession;
+
+export type UnifiedSessionEntry = {
+  key: string;
+  ref: ScopedSessionRef;
+  session: UnifiedSession;
+  isLocal: boolean;
+  mirrored: boolean;
+  root: RootInfo | null;
+  projectLabel: string;
+};
+
+export type UnifiedSidebarGroup = ConversationGroup<BrowserProject> & {
+  name: string;
+  /** All checkouts belonging to this logical project across computers. */
+  checkouts: ProjectCheckout[];
+  /** Non-null when this project lives solely on one non-local computer. */
+  headerComputer: ProjectHeaderComputer | null;
+  /** True when the group originates only from non-local computers (no local project backing). */
+  remoteOnly: boolean;
+};
+
+export type MergeMultiComputerInput = {
+  localRootId: string | null;
+  roots: readonly RootInfo[];
+  localGroups: readonly (ConversationGroup<BrowserProject> & { name: string })[];
+  localSessionsById: ReadonlyMap<string, AgentSession>;
+  localWorkspaceLabel: (workspace: AgentSession['workspace']) => string;
+  remoteRows: readonly ScopedCatalogRow[];
+  remoteProjectGroups: readonly LogicalProjectGroup[];
+  repoIdentity: (rootId: string, path: string) => string | null;
+  computerFilter: string | null;
+  sortMode: SidebarSortMode;
+  filter: 'all' | 'needs_you' | 'archived';
+};
+
+function shortPathName(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/u, '');
+  const parts = trimmed.split(/[\\/]/u).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1]! : path;
+}
+
+export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
+  groups: UnifiedSidebarGroup[];
+  entriesByKey: Map<string, UnifiedSessionEntry>;
+} {
+  const {
+    localRootId,
+    roots,
+    localGroups,
+    localSessionsById,
+    localWorkspaceLabel,
+    remoteRows,
+    remoteProjectGroups,
+    repoIdentity,
+    computerFilter,
+    sortMode,
+    filter,
+  } = input;
+
+  const rootById = new Map(roots.map((r) => [r.rootId, r] as const));
+  const localRoot = localRootId ? (rootById.get(localRootId) ?? null) : null;
+  const hasLocalRoot = roots.some((r) => r.kind === 'local');
+  const hasMultipleComputers = roots.length > 1;
+  const includeLocal =
+    localRootId !== null && (computerFilter === null || computerFilter === localRootId);
+
+  const entriesByKey = new Map<string, UnifiedSessionEntry>();
+
+  if (includeLocal) {
+    for (const [id, session] of localSessionsById) {
+      entriesByKey.set(id, {
+        key: id,
+        ref: { rootId: localRootId, sessionId: id, kind: 'agent' },
+        session,
+        isLocal: true,
+        mirrored: false,
+        root: localRoot,
+        projectLabel: localWorkspaceLabel(session.workspace),
+      });
+    }
+  }
+
+  // Non-local rows (on web where localRootId is null, every row comes from remoteRows).
+  const filteredRemoteRows = remoteRows.filter((row) => {
+    if (localRootId !== null && row.ref.rootId === localRootId) return false;
+    if (computerFilter !== null && row.ref.rootId !== computerFilter) return false;
+    if (filter === 'archived') return Boolean(row.session.archived);
+    if (filter === 'needs_you') {
+      return (
+        !row.session.archived &&
+        (row.session.activity === 'waiting' || Boolean(row.session.hasUnread))
+      );
+    }
+    return !row.session.archived;
+  });
+
+  for (const row of filteredRemoteRows) {
+    const key = remoteRowKey(row.ref);
+    entriesByKey.set(key, {
+      key,
+      ref: row.ref,
+      session: row.session,
+      isLocal: false,
+      mirrored: Boolean(row.mirrored),
+      root: rootById.get(row.ref.rootId) ?? null,
+      projectLabel: shortPathName(checkoutPath(row.session)),
+    });
+  }
+
+  // Fast path: single-computer local only (or archived filter where remote mirrors don't apply).
+  const hasRemoteEntries =
+    filteredRemoteRows.length > 0 ||
+    remoteProjectGroups.some((g) =>
+      g.checkouts.some(
+        (c) =>
+          (localRootId === null || c.rootId !== localRootId) &&
+          (computerFilter === null || c.rootId === computerFilter),
+      ),
+    );
+
+  if (includeLocal && !hasRemoteEntries && computerFilter === null) {
+    const groups: UnifiedSidebarGroup[] = localGroups.map((g) => ({
+      ...g,
+      checkouts:
+        g.project?.path && localRootId
+          ? [{ rootId: localRootId, path: g.project.path, projectId: g.project.reference.id }]
+          : g.path && localRootId
+            ? [{ rootId: localRootId, path: g.path, projectId: null }]
+            : [],
+      headerComputer: null,
+      remoteOnly: false,
+    }));
+    return { groups, entriesByKey };
+  }
+
+  const sortKeysByUpdatedDesc = (keys: string[]) =>
+    keys.sort((a, b) => {
+      const sa = entriesByKey.get(a)?.session;
+      const sb = entriesByKey.get(b)?.session;
+      return (sb?.updatedAt ?? 0) - (sa?.updatedAt ?? 0);
+    });
+
+  // Collect pinned keys across included computers (when filter === 'all').
+  const remotePinnedKeys: string[] = [];
+  if (filter === 'all') {
+    for (const row of filteredRemoteRows) {
+      if (row.session.pinned) remotePinnedKeys.push(remoteRowKey(row.ref));
+    }
+  }
+
+  if (sortMode === 'time' || filter !== 'all') {
+    const localPinned = includeLocal ? (localGroups.find((g) => g.pinned)?.sessions ?? []) : [];
+    const pinnedSessions = sortKeysByUpdatedDesc([...localPinned, ...remotePinnedKeys]);
+
+    const localRegular = includeLocal
+      ? localGroups.filter((g) => !g.pinned).flatMap((g) => g.sessions)
+      : [];
+    const remoteRegular = filteredRemoteRows
+      .filter((row) => filter !== 'all' || !row.session.pinned)
+      .map((row) => remoteRowKey(row.ref));
+    const regularSessions = sortKeysByUpdatedDesc([...localRegular, ...remoteRegular]);
+
+    const groups: UnifiedSidebarGroup[] = [];
+    if (pinnedSessions.length > 0 && filter === 'all') {
+      groups.push({
+        key: 'pinned',
+        name: 'Pinned',
+        path: null,
+        project: null,
+        customGroup: null,
+        pinned: true,
+        nested: new Set(),
+        sessions: pinnedSessions,
+        checkouts: [],
+        headerComputer: null,
+        remoteOnly: false,
+      });
+    }
+    if (regularSessions.length > 0) {
+      groups.push({
+        key: 'time:recent',
+        name: 'Recent',
+        path: null,
+        project: null,
+        customGroup: null,
+        pinned: false,
+        nested: new Set(),
+        sessions: regularSessions,
+        checkouts: [],
+        headerComputer: null,
+        remoteOnly: !includeLocal,
+      });
+    }
+    return { groups, entriesByKey };
+  }
+
+  if (sortMode === 'group') {
+    const groups: UnifiedSidebarGroup[] = [];
+    const localPinned = includeLocal ? (localGroups.find((g) => g.pinned)?.sessions ?? []) : [];
+    const pinnedSessions = sortKeysByUpdatedDesc([...localPinned, ...remotePinnedKeys]);
+    if (pinnedSessions.length > 0) {
+      groups.push({
+        key: 'pinned',
+        name: 'Pinned',
+        path: null,
+        project: null,
+        customGroup: null,
+        pinned: true,
+        nested: new Set(),
+        sessions: pinnedSessions,
+        checkouts: [],
+        headerComputer: null,
+        remoteOnly: false,
+      });
+    }
+    if (includeLocal) {
+      for (const g of localGroups) {
+        if (g.pinned) continue;
+        if (g.key === 'ungrouped') continue;
+        groups.push({
+          ...g,
+          checkouts: [],
+          headerComputer: null,
+          remoteOnly: false,
+        });
+      }
+    }
+    const localUngrouped = includeLocal
+      ? (localGroups.find((g) => g.key === 'ungrouped')?.sessions ?? [])
+      : [];
+    const remoteRegular = filteredRemoteRows
+      .filter((row) => !row.session.pinned)
+      .map((row) => remoteRowKey(row.ref));
+    const ungroupedSessions = sortKeysByUpdatedDesc([...localUngrouped, ...remoteRegular]);
+    if (
+      ungroupedSessions.length > 0 ||
+      (includeLocal && localGroups.some((g) => g.key === 'ungrouped'))
+    ) {
+      groups.push({
+        key: 'ungrouped',
+        name: 'Ungrouped',
+        path: null,
+        project: null,
+        customGroup: null,
+        pinned: false,
+        nested: new Set(),
+        sessions: ungroupedSessions,
+        checkouts: [],
+        headerComputer: null,
+        remoteOnly: !includeLocal,
+      });
+    }
+    return { groups, entriesByKey };
+  }
+
+  // Projects sort mode: merge local projects and non-local projects by repoIdentity!
+  const resultGroups: UnifiedSidebarGroup[] = [];
+  const localPinned = includeLocal ? (localGroups.find((g) => g.pinned)?.sessions ?? []) : [];
+  const pinnedSessions = sortKeysByUpdatedDesc([...localPinned, ...remotePinnedKeys]);
+  if (pinnedSessions.length > 0) {
+    resultGroups.push({
+      key: 'pinned',
+      name: 'Pinned',
+      path: null,
+      project: null,
+      customGroup: null,
+      pinned: true,
+      nested: new Set(),
+      sessions: pinnedSessions,
+      checkouts: [],
+      headerComputer: null,
+      remoteOnly: false,
+    });
+  }
+
+  const byRepoIdentity = new Map<string, UnifiedSidebarGroup>();
+  const projectGroups: UnifiedSidebarGroup[] = [];
+
+  if (includeLocal && localRootId) {
+    for (const g of localGroups) {
+      if (g.pinned) continue;
+      const checkout: ProjectCheckout | null = g.project?.path
+        ? { rootId: localRootId, path: g.project.path, projectId: g.project.reference.id }
+        : g.path
+          ? { rootId: localRootId, path: g.path, projectId: null }
+          : null;
+      const unified: UnifiedSidebarGroup = {
+        ...g,
+        sessions: [...g.sessions],
+        checkouts: checkout ? [checkout] : [],
+        headerComputer: null,
+        remoteOnly: false,
+      };
+      projectGroups.push(unified);
+      if (checkout) {
+        const repo = repoIdentity(localRootId, checkout.path);
+        if (repo && !byRepoIdentity.has(repo)) {
+          byRepoIdentity.set(repo, unified);
+        }
+      }
+    }
+  }
+
+  // Merge remote/WSL project groups into matching local repo groups or append as standalone project groups.
+  for (const remoteGroup of remoteProjectGroups) {
+    const remoteCheckouts = remoteGroup.checkouts.filter(
+      (c) =>
+        (localRootId === null || c.rootId !== localRootId) &&
+        (computerFilter === null || c.rootId === computerFilter),
+    );
+    const remoteSessionKeys = remoteGroup.sessions
+      .filter(
+        (row) =>
+          (localRootId === null || row.ref.rootId !== localRootId) &&
+          (computerFilter === null || row.ref.rootId === computerFilter) &&
+          !row.session.pinned &&
+          !row.session.archived,
+      )
+      .map((row) => remoteRowKey(row.ref));
+
+    if (remoteCheckouts.length === 0 && remoteSessionKeys.length === 0) continue;
+
+    const repoKey = remoteGroup.key.startsWith('repo:')
+      ? remoteGroup.key.slice('repo:'.length)
+      : null;
+    const existing = repoKey ? byRepoIdentity.get(repoKey) : undefined;
+    if (existing) {
+      for (const c of remoteCheckouts) {
+        if (!existing.checkouts.some((e) => e.rootId === c.rootId && e.path === c.path)) {
+          existing.checkouts.push(c);
+        }
+      }
+      existing.sessions = sortKeysByUpdatedDesc([...existing.sessions, ...remoteSessionKeys]);
+    } else {
+      const standalone: UnifiedSidebarGroup = {
+        key: `remote-project:${remoteGroup.key}`,
+        name: remoteGroup.name,
+        path: remoteCheckouts[0]?.path ?? null,
+        project: null,
+        customGroup: null,
+        pinned: false,
+        nested: new Set(),
+        sessions: sortKeysByUpdatedDesc(remoteSessionKeys),
+        checkouts: [...remoteCheckouts],
+        headerComputer: null,
+        remoteOnly: true,
+      };
+      projectGroups.push(standalone);
+      if (repoKey && !byRepoIdentity.has(repoKey)) {
+        byRepoIdentity.set(repoKey, standalone);
+      }
+    }
+  }
+
+  // Finalize headerComputer tag on every project group.
+  for (const g of projectGroups) {
+    g.headerComputer = projectHeaderComputer(
+      g.checkouts,
+      roots,
+      hasMultipleComputers,
+      hasLocalRoot,
+    );
+  }
+
+  // Sort remote-only projects by most recent activity while preserving local project order when local is present.
+  if (!includeLocal) {
+    projectGroups.sort((a, b) => {
+      const ta = entriesByKey.get(a.sessions[0] ?? '')?.session.updatedAt ?? 0;
+      const tb = entriesByKey.get(b.sessions[0] ?? '')?.session.updatedAt ?? 0;
+      return tb - ta || a.name.localeCompare(b.name);
+    });
+  }
+
+  resultGroups.push(...projectGroups);
+  return { groups: resultGroups, entriesByKey };
+}

@@ -24,10 +24,20 @@ const sessionLinkPrefix = 'maka://session/';
 // Keep the whitespace boundary identical to the host's skill invocation grammar.
 export const COMPOSER_TOKEN_PATTERN = String.raw`(?:^|[\t-\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}])(?<skill>/skill:[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*)|(?<session>\[[@#](?:\\[^\r\n]|[^\]\\\r\n])+\]\((?:${sessionLinkPrefix}|maka://root/[a-f0-9]{64}/session/)[A-Za-z0-9_-]+\))`;
 
+const qualifiedSessionLinkPattern = /^maka:\/\/root\/([a-f0-9]{64})\/session\/([A-Za-z0-9_-]+)$/;
+
 export function sessionIdFromLink(target: string): string | undefined {
   if (!target.startsWith(sessionLinkPrefix)) return;
   const id = target.slice(sessionLinkPrefix.length);
   if (id && !/[^A-Za-z0-9_-]/.test(id)) return id;
+}
+
+export function qualifiedSessionFromLink(
+  target: string,
+): { rootId: string; sessionId: string } | undefined {
+  const match = qualifiedSessionLinkPattern.exec(target);
+  if (!match) return;
+  return { rootId: match[1]!, sessionId: match[2]! };
 }
 
 /** Loaded gaps remain separate source regions. */

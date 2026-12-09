@@ -23,7 +23,10 @@
 use maka_app_client::{
     BoxFuture, WslConnectOptions, WslConnection, WslDistroEntry, WslProgress, WslProvider,
 };
-use maka_host_runtime::application::host::{Channel, Client as HostClient, OpenChannel};
+use maka_host_runtime::{
+    application::host::{Channel, Client as HostClient, OpenChannel, default_host_name, discovery},
+    ipc,
+};
 use maka_wsl_bridge::{
     HELPER, Ready,
     bootstrap::{DefaultTargetSettings, StaticBootstrapSettings, StaticConnectionSettings},
@@ -327,6 +330,7 @@ impl WslProvider for DesktopWslProvider {
                     eprintln!("WSL stdio bridge: {error}");
                 }
             });
+            let peer_opener = opener.clone();
             let mut bridge = Bridge {
                 stderr: Some(tokio::spawn(stderr_tail(
                     child.stderr.take().expect("piped WSL stderr"),
@@ -334,6 +338,7 @@ impl WslProvider for DesktopWslProvider {
                 child,
                 driver: Some(driver),
                 monitor: None,
+                peer_link: None,
             };
 
             let deadline = Instant::now() + Duration::from_secs(120);
@@ -395,12 +400,44 @@ impl WslProvider for DesktopWslProvider {
                 {
                     return Err(ConnectPhase::HandoffAck.failure("expected acknowledgement byte 1"));
                 }
-                Ok::<_, String>((root_id, client, endpoints, bootstrap))
+                Ok::<_, String>((
+                    root_id,
+                    ready.root,
+                    ready.epoch,
+                    client,
+                    endpoints,
+                    bootstrap,
+                ))
             }
             .await;
 
             match admitted {
-                Ok((root_id, client, endpoints, mut lifetime)) => {
+                Ok((root_id, wsl_root_id, wsl_epoch, client, endpoints, mut lifetime)) => {
+                    match timeout(
+                        Duration::from_secs(5),
+                        bind_colocated_peer(
+                            &self.local_root,
+                            &wsl_root_id,
+                            wsl_epoch,
+                            &distro,
+                            &peer_opener,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok((mut win_peer, mut wsl_peer))) => {
+                            bridge.peer_link = Some(tokio::spawn(async move {
+                                let _ = tokio::io::copy_bidirectional(&mut win_peer, &mut wsl_peer)
+                                    .await;
+                            }));
+                        }
+                        Ok(Err(error)) => {
+                            eprintln!("WSL co-located peer link ({distro}): {error}");
+                        }
+                        Err(_) => {
+                            eprintln!("WSL co-located peer link ({distro}): timed out");
+                        }
+                    }
                     let (done, disconnected) = oneshot::channel();
                     bridge.monitor = Some(tokio::spawn(async move {
                         let _ = lifetime.read_u8().await;
@@ -423,15 +460,57 @@ impl WslProvider for DesktopWslProvider {
     }
 }
 
+async fn bind_colocated_peer(
+    windows_root: &PathBuf,
+    wsl_root_id: &str,
+    wsl_epoch: Uuid,
+    distro: &str,
+    wsl_opener: &maka_wsl_bridge::Opener,
+) -> Result<(Channel, Channel), String> {
+    let win_discovery = discovery::read(windows_root)?;
+    if win_discovery.root_id == wsl_root_id {
+        return Err("Windows and WSL resolved to the same Root ID".into());
+    }
+    let win_stream = ipc::connect(&win_discovery.endpoint)
+        .await
+        .map_err(|error| format!("connect Windows Host IPC: {error}"))?;
+    let wsl_stream = wsl_opener
+        .open()
+        .await
+        .map_err(|error| format!("open WSL peer channel: {error}"))?;
+    let win_name = default_host_name();
+    let (win_peer, wsl_peer) = tokio::try_join!(
+        HostClient::attach_local_peer(
+            win_stream,
+            Some(win_discovery.host_epoch),
+            wsl_root_id.to_owned(),
+            distro.to_owned(),
+            true,
+        ),
+        HostClient::attach_local_peer(
+            wsl_stream,
+            Some(wsl_epoch),
+            win_discovery.root_id,
+            win_name,
+            false,
+        ),
+    )?;
+    Ok((win_peer, wsl_peer))
+}
+
 struct Bridge {
     child: Child,
     stderr: Option<JoinHandle<io::Result<String>>>,
     driver: Option<JoinHandle<()>>,
     monitor: Option<JoinHandle<()>>,
+    peer_link: Option<JoinHandle<()>>,
 }
 
 impl Drop for Bridge {
     fn drop(&mut self) {
+        if let Some(peer_link) = self.peer_link.take() {
+            peer_link.abort();
+        }
         if let Some(monitor) = self.monitor.take() {
             monitor.abort();
         }
@@ -460,6 +539,10 @@ impl Bridge {
     }
 
     async fn finish(mut self) -> Option<String> {
+        if let Some(peer_link) = self.peer_link.take() {
+            peer_link.abort();
+            let _ = peer_link.await;
+        }
         if let Some(monitor) = self.monitor.take() {
             monitor.abort();
             let _ = monitor.await;

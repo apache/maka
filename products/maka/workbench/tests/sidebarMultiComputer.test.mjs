@@ -1,0 +1,281 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildSessionSubtitle,
+  mergeMultiComputerSidebar,
+  projectHeaderComputer,
+  remoteRowKey,
+} from '../app/sidebarMultiComputer.ts';
+
+const localRoot = {
+  rootId: 'root-local',
+  name: 'MacBook',
+  kind: 'local',
+  connected: true,
+  connecting: false,
+  mirrored: false,
+  hostFs: true,
+  endpoints: ['agent'],
+  state: 'local',
+};
+
+const wslRoot = {
+  rootId: 'root-wsl',
+  name: 'Ubuntu',
+  kind: 'wsl',
+  wslDistro: 'Ubuntu',
+  connected: true,
+  connecting: false,
+  mirrored: false,
+  hostFs: true,
+  endpoints: ['agent'],
+  state: 'local',
+};
+
+const remoteRoot = {
+  rootId: 'root-remote',
+  name: 'Mac Studio',
+  kind: 'remote',
+  connected: false,
+  connecting: false,
+  mirrored: true,
+  hostFs: false,
+  endpoints: ['agent'],
+  state: 'offline',
+};
+
+function makeSession(id, overrides = {}) {
+  return {
+    id,
+    title: `Session ${id}`,
+    kind: 'agent',
+    activity: 'idle',
+    pinned: false,
+    archived: false,
+    updatedAt: 1000,
+    workspace: { path: '/code/maka', projectId: null },
+    hasUnread: false,
+    hasActiveChildren: false,
+    ...overrides,
+  };
+}
+
+test('single-computer project row collapses to one line when metadata is empty', () => {
+  const tokens = buildSessionSubtitle({
+    root: localRoot,
+    hasMultipleComputers: false,
+    hasLocalRoot: true,
+    inProject: true,
+    projectHeaderShowsComputer: false,
+    projectLabel: 'maka',
+  });
+  assert.deepEqual(tokens, []);
+});
+
+test('local computer stays unmarked while non-local computers show their tag', () => {
+  const localTokens = buildSessionSubtitle({
+    root: localRoot,
+    hasMultipleComputers: true,
+    hasLocalRoot: true,
+    inProject: true,
+    projectHeaderShowsComputer: false,
+    projectLabel: 'maka',
+  });
+  assert.deepEqual(localTokens, []);
+
+  const wslTokens = buildSessionSubtitle({
+    root: wslRoot,
+    hasMultipleComputers: true,
+    hasLocalRoot: true,
+    inProject: true,
+    projectHeaderShowsComputer: false,
+    projectLabel: 'maka',
+  });
+  assert.deepEqual(wslTokens, [
+    { kind: 'computer', name: 'Ubuntu', rootKind: 'wsl', offline: false },
+  ]);
+
+  const offlineTokens = buildSessionSubtitle({
+    root: remoteRoot,
+    hasMultipleComputers: true,
+    hasLocalRoot: true,
+    inProject: false,
+    projectHeaderShowsComputer: false,
+    projectLabel: 'maka',
+    mirrored: true,
+  });
+  assert.deepEqual(offlineTokens, [
+    { kind: 'computer', name: 'Mac Studio', rootKind: 'remote', offline: true },
+    { kind: 'text', text: 'maka' },
+  ]);
+});
+
+test('single-computer non-local project lifts computer label to header and omits it from child rows', () => {
+  const header = projectHeaderComputer(
+    [{ rootId: 'root-wsl', path: '/home/dev/linux-app', projectId: null }],
+    [localRoot, wslRoot],
+    true,
+    true,
+  );
+  assert.deepEqual(header, {
+    rootId: 'root-wsl',
+    name: 'Ubuntu',
+    rootKind: 'wsl',
+    offline: false,
+  });
+
+  const childTokens = buildSessionSubtitle({
+    root: wslRoot,
+    hasMultipleComputers: true,
+    hasLocalRoot: true,
+    inProject: true,
+    projectHeaderShowsComputer: true,
+    projectLabel: 'linux-app',
+  });
+  assert.deepEqual(childTokens, []);
+
+  // Local-only project never shows a header tag.
+  assert.equal(
+    projectHeaderComputer(
+      [{ rootId: 'root-local', path: '/Users/dev/maka', projectId: null }],
+      [localRoot, wslRoot],
+      true,
+      true,
+    ),
+    null,
+  );
+
+  // Merged multi-computer repo omits header tag so child rows differentiate computers.
+  assert.equal(
+    projectHeaderComputer(
+      [
+        { rootId: 'root-local', path: '/Users/dev/maka', projectId: null },
+        { rootId: 'root-wsl', path: '/home/dev/maka', projectId: null },
+      ],
+      [localRoot, wslRoot],
+      true,
+      true,
+    ),
+    null,
+  );
+});
+
+test('mergeMultiComputerSidebar merges shared repos across local and WSL and honors computerFilter', () => {
+  const localSess = makeSession('s-local', {
+    updatedAt: 2000,
+    workspace: { path: '/Users/dev/maka', projectId: null },
+  });
+  const wslShared = makeSession('s-wsl-1', {
+    updatedAt: 3000,
+    workspace: { path: '/home/dev/maka', projectId: null },
+  });
+  const wslOnly = makeSession('s-wsl-2', {
+    updatedAt: 1500,
+    workspace: { path: '/home/dev/linux-svc', projectId: null },
+  });
+
+  const baseInput = {
+    localRootId: 'root-local',
+    roots: [localRoot, wslRoot],
+    localGroups: [
+      {
+        key: 'path:/Users/dev/maka',
+        name: 'maka',
+        path: '/Users/dev/maka',
+        project: null,
+        customGroup: null,
+        pinned: false,
+        nested: new Set(),
+        sessions: ['s-local'],
+      },
+    ],
+    localSessionsById: new Map([['s-local', localSess]]),
+    localWorkspaceLabel: (ws) => ws.path.split('/').at(-1) ?? ws.path,
+    remoteRows: [
+      {
+        ref: { rootId: 'root-wsl', sessionId: 's-wsl-1', kind: 'agent' },
+        session: wslShared,
+        mirrored: false,
+      },
+      {
+        ref: { rootId: 'root-wsl', sessionId: 's-wsl-2', kind: 'agent' },
+        session: wslOnly,
+        mirrored: false,
+      },
+    ],
+    remoteProjectGroups: [
+      {
+        key: 'repo:github.com/apache/maka',
+        name: 'maka',
+        checkouts: [{ rootId: 'root-wsl', path: '/home/dev/maka', projectId: null }],
+        sessions: [
+          {
+            ref: { rootId: 'root-wsl', sessionId: 's-wsl-1', kind: 'agent' },
+            session: wslShared,
+            mirrored: false,
+          },
+        ],
+      },
+      {
+        key: 'checkout:root-wsl:/home/dev/linux-svc',
+        name: 'linux-svc',
+        checkouts: [{ rootId: 'root-wsl', path: '/home/dev/linux-svc', projectId: null }],
+        sessions: [
+          {
+            ref: { rootId: 'root-wsl', sessionId: 's-wsl-2', kind: 'agent' },
+            session: wslOnly,
+            mirrored: false,
+          },
+        ],
+      },
+    ],
+    repoIdentity: (rootId, path) => (path.endsWith('/maka') ? 'github.com/apache/maka' : null),
+    computerFilter: null,
+    sortMode: 'project',
+    filter: 'all',
+  };
+
+  const merged = mergeMultiComputerSidebar(baseInput);
+  assert.equal(merged.groups.length, 2);
+
+  // Shared repo merges local + WSL checkouts and sorts sessions newest-first.
+  const makaGroup = merged.groups[0];
+  assert.equal(makaGroup.name, 'maka');
+  assert.equal(makaGroup.checkouts.length, 2);
+  assert.equal(makaGroup.headerComputer, null);
+  assert.deepEqual(makaGroup.sessions, [
+    remoteRowKey({ rootId: 'root-wsl', sessionId: 's-wsl-1' }),
+    's-local',
+  ]);
+
+  // WSL-only project carries headerComputer = Ubuntu.
+  const linuxGroup = merged.groups[1];
+  assert.equal(linuxGroup.name, 'linux-svc');
+  assert.equal(linuxGroup.remoteOnly, true);
+  assert.equal(linuxGroup.headerComputer?.name, 'Ubuntu');
+
+  // Filtering to WSL hides local-only sessions while preserving WSL projects.
+  const wslFiltered = mergeMultiComputerSidebar({ ...baseInput, computerFilter: 'root-wsl' });
+  assert.equal(wslFiltered.entriesByKey.has('s-local'), false);
+  assert.equal(wslFiltered.groups.length, 2);
+  assert.equal(wslFiltered.groups[0].headerComputer?.name, 'Ubuntu');
+});

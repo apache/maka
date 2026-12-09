@@ -55,8 +55,9 @@ tokio-tungstenite.workspace = true
 thiserror.workspace = true
 time = { version = "0.3.55", features = ["formatting", "macros"] }
 tokio = { workspace = true, features = ["net", "process"] }
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["compat"] }
 uuid.workspace = true
+yamux = "0.14.1"
 libc.workspace = true
 tempfile.workspace = true
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }

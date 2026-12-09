@@ -455,10 +455,10 @@ export function createComposerCompletion(options: Options) {
   };
   const lookupSessions = async (read: Read) => {
     const sessions = (await read.owner.completion.sessions(read.inputQuery)).filter(
-      (session) => session.id !== sessionId(read.owner),
+      (session) => session.rootId !== undefined || session.id !== sessionId(read.owner),
     );
     const rooms = sessions.filter((session) => session.kind === 'room').slice(0, 8);
-    const conversations = sessions.filter((session) => session.kind === 'agent').slice(0, 8);
+    const conversations = sessions.filter((session) => session.kind === 'agent').slice(0, 12);
     appendRows(
       read,
       [rooms, conversations].flatMap((group) =>
@@ -467,14 +467,16 @@ export function createComposerCompletion(options: Options) {
           const duplicate = group.some(
             (other) => other !== session && other.title === session.title,
           );
+          const folder = duplicate
+            ? session.workspace.path.split(/[\\/]/).filter(Boolean).at(-1)
+            : undefined;
+          const detailParts = [session.rootName, folder].filter(Boolean);
           return row(read, {
-            id: `session:${session.id}`,
+            id: `session:${session.rootId ?? 'local'}:${session.id}`,
             kind: 'insert',
             insert: sessionInvocation(session),
             title: session.title,
-            detail: duplicate
-              ? session.workspace.path.split(/[\\/]/).filter(Boolean).at(-1)
-              : undefined,
+            detail: detailParts.length > 0 ? detailParts.join(' · ') : undefined,
             get heading() {
               return tr(room ? 'Rooms' : 'Conversations');
             },

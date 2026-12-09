@@ -297,7 +297,8 @@ export interface ConversationNavigationInput<Element = unknown> {
   openRooms?: (() => void) | undefined;
   /** The Conversations/Rooms switch, drawn where the Rooms sidebar draws it. */
   modeSwitch?: (() => Element) | undefined;
-  openComputers?: (() => void) | undefined;
+  /** Multi-computer fleet source owned by the workbench shell. */
+  fleet?: unknown;
   /** Reserved generic type parameter kept for source compatibility with older callers. */
   readonly _element?: Element;
 }

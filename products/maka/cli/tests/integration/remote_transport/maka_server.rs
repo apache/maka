@@ -1499,3 +1499,189 @@ async fn live_host_join_rejects_a_host_started_with_relay_override() {
     .await
     .expect("relay-override live join rejection test timed out");
 }
+
+#[tokio::test]
+async fn co_located_local_peer_supports_bidirectional_cross_root_without_server() {
+    timeout(Duration::from_secs(90), async {
+        let a = Sandbox::new().await.unwrap();
+        let b = Sandbox::new().await.unwrap();
+        let executable = crate::maka_executable();
+        let command_a = || command_for_in(&executable, &a.home, &a.workspace, a.directory.path());
+        let command_b = || command_for_in(&executable, &b.home, &b.workspace, b.directory.path());
+
+        let mut first = Host::spawn_command(command_a(), &a.root).unwrap();
+        let mut second = Host::spawn_command(command_b(), &b.root).unwrap();
+        let (local_a, local_b) = tokio::join!(first.ready(), second.ready());
+        let (mut local_a, socket_a) = local_a.unwrap();
+        let (mut local_b, socket_b) = local_b.unwrap();
+
+        let root_a = local_a.source().state_domain.clone();
+        let root_b = local_b.source().state_domain.clone();
+
+        // Bind both Hosts as co-located peers over local IPC without any Maka Server or pairing.
+        let ipc_a = maka_host_runtime::ipc::connect(&socket_a).await.unwrap();
+        let ipc_b = maka_host_runtime::ipc::connect(&socket_b).await.unwrap();
+        let (mut peer_a, mut peer_b) = tokio::try_join!(
+            Client::attach_local_peer(
+                ipc_a,
+                Some(local_a.epoch()),
+                root_b.clone(),
+                "Ubuntu".into(),
+                true,
+            ),
+            Client::attach_local_peer(
+                ipc_b,
+                Some(local_b.epoch()),
+                root_a.clone(),
+                "Windows".into(),
+                false,
+            ),
+        )
+        .unwrap();
+        let pump = tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut peer_a, &mut peer_b).await;
+        });
+
+        // Both sides immediately discover each other via SessionList peers.
+        let list_a = agent_call(&local_a, "sessionList", json!({}))
+            .await
+            .unwrap();
+        assert!(
+            list_a["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["rootId"] == root_b && p["name"] == "Ubuntu" && p["online"] == true),
+            "{list_a}"
+        );
+        let list_b = agent_call(&local_b, "sessionList", json!({}))
+            .await
+            .unwrap();
+        assert!(
+            list_b["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["rootId"] == root_a && p["name"] == "Windows" && p["online"] == true),
+            "{list_b}"
+        );
+
+        // Windows -> WSL: create, send, list, and read across the co-located peer link.
+        let created_on_b = agent_call(
+            &local_a,
+            "sessionCreate",
+            json!({
+                "title": "WSL Room from Windows",
+                "kind": "room",
+                "targetRoot": root_b,
+                "workspace": { "kind": "directory", "path": b.workspace },
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created_on_b["kind"], "created", "{created_on_b}");
+        let session_b = created_on_b["session"]["id"].as_str().unwrap();
+        let sent_to_b = agent_call(
+            &local_a,
+            "sessionSend",
+            json!({
+                "rootId": root_b,
+                "sessionId": session_b,
+                "message": "Hello WSL from Windows",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent_to_b["kind"], "posted", "{sent_to_b}");
+
+        let remote_list = agent_call(
+            &local_a,
+            "sessionList",
+            json!({ "rootId": root_b, "kind": "room" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            remote_list["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == session_b),
+            "{remote_list}"
+        );
+
+        // WSL -> Windows (reverse direction): create and send back to Windows Host.
+        let created_on_a = agent_call(
+            &local_b,
+            "sessionCreate",
+            json!({
+                "title": "Windows Room from WSL",
+                "kind": "room",
+                "targetRoot": root_a,
+                "workspace": { "kind": "directory", "path": a.workspace },
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created_on_a["kind"], "created", "{created_on_a}");
+        let session_a = created_on_a["session"]["id"].as_str().unwrap();
+        let sent_to_a = agent_call(
+            &local_b,
+            "sessionSend",
+            json!({
+                "rootId": root_a,
+                "sessionId": session_a,
+                "message": "Hello Windows from WSL",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent_to_a["kind"], "posted", "{sent_to_a}");
+
+        let history_a = agent_call(
+            &local_a,
+            "history",
+            json!({ "sessionId": session_a, "position": { "kind": "tail" } }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            history_a["page"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == sent_to_a["messageId"]
+                    && m["content"]["text"] == "Hello Windows from WSL"),
+            "{history_a}"
+        );
+
+        // Dropping the bridge removes the co-located peer route from both Hosts.
+        pump.abort();
+        let _ = pump.await;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let peers_a = agent_call(&local_a, "sessionList", json!({}))
+                    .await
+                    .unwrap();
+                let peers_b = agent_call(&local_b, "sessionList", json!({}))
+                    .await
+                    .unwrap();
+                let a_empty = peers_a["peers"].as_array().is_none_or(|a| a.is_empty());
+                let b_empty = peers_b["peers"].as_array().is_none_or(|b| b.is_empty());
+                if a_empty && b_empty {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("co-located peers should clear promptly after bridge disconnect");
+
+        first.quit(&mut local_a).await.unwrap();
+        second.quit(&mut local_b).await.unwrap();
+        a.directory.close().unwrap();
+        b.directory.close().unwrap();
+    })
+    .await
+    .expect("co-located local peer test timed out");
+}

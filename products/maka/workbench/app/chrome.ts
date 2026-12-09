@@ -109,12 +109,11 @@ export function createTopChromeSidebar(options: {
   blocked(): boolean;
   rooms(): TopChromeSidebarTarget | null;
   conversations(): TopChromeSidebarTarget | null;
-  computersDrawer(): TopChromeSidebarTarget | null;
   fallback: TopChromeSidebarTarget;
 }): TopChromeSidebarTarget {
   const target = () => {
     if (options.mode() === 'rooms') return options.rooms() ?? options.fallback;
-    return options.computersDrawer() ?? options.conversations() ?? options.fallback;
+    return options.conversations() ?? options.fallback;
   };
   return {
     shown: () => target().shown(),
