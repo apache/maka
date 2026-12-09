@@ -141,3 +141,15 @@ fn creates_and_crlf_envelopes() {
     );
     assert!(parse_patch("*** Begin Patch\n*** Add File: x\n+a\n\n*** End Patch").is_err());
 }
+
+#[test]
+fn addition_only_chunk_inserts_after_its_context_line() {
+    assert_eq!(
+        update(
+            "fn a() {\n}\nfn b() {\n}\n",
+            "@@ fn a() {\n+    // inserted"
+        ),
+        "fn a() {\n    // inserted\n}\nfn b() {\n}\n"
+    );
+    assert_eq!(update("a\nb\n", "@@\n+tail"), "a\nb\ntail\n");
+}
