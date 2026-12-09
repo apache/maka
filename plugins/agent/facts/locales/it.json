@@ -70,7 +70,8 @@
     "pause_for_settings": "Verifica la connessione del modello e le impostazioni della conversazione, poi riprendi l'Obiettivo.",
     "no_reason_recorded": "nessun motivo registrato",
     "paused_after_failures": "In pausa dopo {count, plural, one {# iterazione consecutiva non riuscita} other {# iterazioni consecutive non riuscite}}. Ultimo errore: {reason}",
-    "continuation_prompt": "Continua questo obiettivo esplicitamente autorizzato (iterazione {iteration}):\n{objective}\n\nGoalStatus registra l'avanzamento dell'iterazione o modifica lo stato dell'obiettivo; una semplice risposta non segna il raggiungimento. Un budget finito di token limita ulteriori avvii; il consumo mancante non viene trattato come zero. Checkpoint precedente: {note}",
+    "continuation_prompt": "Continua questo obiettivo esplicitamente autorizzato (iterazione {iteration}, tempo trascorso {elapsed_seconds}s):\n{objective}\n\nGoalStatus registra l'avanzamento dell'iterazione o modifica lo stato dell'obiettivo; una semplice risposta non segna il raggiungimento.{budget_clause} Checkpoint precedente: {note}",
+    "continuation_budget_remaining": " Budget di token rimanente: {remaining} / {budget} token (il consumo mancante non viene trattato come zero).",
     "budget_incomplete_usage": "Il conteggio dei token è incompleto; un budget finito più ampio non può compensare dati di consumo mancanti.",
     "budget_reached": "Budget di token raggiunto"
   },

@@ -70,7 +70,8 @@
     "pause_for_settings": "모델 연결과 대화 설정을 확인한 뒤 목표를 재개하세요.",
     "no_reason_recorded": "기록된 원인이 없습니다",
     "paused_after_failures": "연속 {count, plural, other {#}}회 반복 실패 후 일시 중지되었습니다. 마지막 실패 원인: {reason}",
-    "continuation_prompt": "명시적으로 승인된 이 목표를 계속 진행하세요(반복 {iteration}):\n{objective}\n\nGoalStatus는 반복 진행 상황을 기록하거나 목표 상태를 변경합니다. 일반 응답만으로는 달성이 표시되지 않습니다. 유한 토큰 예산은 후속 실행을 제한하며, 누락된 사용량은 0으로 간주되지 않습니다. 이전 체크포인트: {note}",
+    "continuation_prompt": "명시적으로 승인된 이 목표를 계속 진행하세요(반복 {iteration}, 경과 시간 {elapsed_seconds}초):\n{objective}\n\nGoalStatus는 반복 진행 상황을 기록하거나 목표 상태를 변경합니다. 일반 응답만으로는 달성이 표시되지 않습니다.{budget_clause} 이전 체크포인트: {note}",
+    "continuation_budget_remaining": " 남은 토큰 예산: {remaining} / {budget} 토큰(누락된 사용량은 0으로 간주되지 않습니다).",
     "budget_incomplete_usage": "토큰 사용량 집계가 불완전합니다. 유한 예산을 늘려도 누락된 사용량은 해결되지 않습니다.",
     "budget_reached": "토큰 예산에 도달함"
   },
