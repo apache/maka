@@ -4295,5 +4295,20 @@
   "Initializing WSL environment…": "正在初始化 WSL 環境…",
   "Starting WSL Host…": "正在啟動 WSL Host…",
   "Back to Windows": "返回 Windows",
-  "Could not connect to WSL.": "無法連線到 WSL。"
+  "Could not connect to WSL.": "無法連線到 WSL。",
+  "Subtool": "子工具",
+  "Subcalls": "子呼叫",
+  "Compaction": "壓縮",
+  "Timing": "計時",
+  "Overview": "概覽",
+  "Raw": "原始",
+  "Throughput": "吞吐量",
+  "Generation": "生成",
+  "Turn {n}": "第 {n} 輪",
+  "Request #{n}": "請求 #{n}",
+  "Compaction #{n}": "壓縮 #{n}",
+  "Use actual duration on timeline": "按實際耗時顯示時間軸",
+  "Reset timeline zoom": "重設時間軸縮放",
+  "{count} records": "{count} 筆記錄",
+  "Token usage": "用量"
 }

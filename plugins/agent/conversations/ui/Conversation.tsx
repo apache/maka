@@ -128,6 +128,7 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   ViewSegment,
+  ViewSegmentGroup,
   captionTextStyle,
   controlStyle,
   toolbarControlStyle,
@@ -180,14 +181,16 @@ import {
 import { viewRuntimeContext } from '../../../../products/maka/workbench/app/plugins/viewContext';
 import {
   projectTrajectory,
-  trajectoryOverlaps,
   trajectoryRecordMatches,
   trajectoryRecordKey,
   trajectoryTurnKey,
+  trajectorySelectionRange,
   trajectoryTimeline,
+  trajectoryTimelineKeysInRange,
+  trajectoryTimelineTurnsInRange,
   visibleTrajectory,
   type TrajectoryEntry,
-  type TrajectoryRange,
+  type TrajectorySelection,
 } from '../../../../products/maka/workbench/app/trajectory';
 import { thinkingSummary } from '../../../../products/maka/workbench/app/thinkingSummary';
 import type {
@@ -315,6 +318,7 @@ import type {
   ProcessProjection,
   ProcessGroup,
   ProcessRow,
+  ToolRowTiming,
   TurnPresentation,
 } from '../../../../products/maka/workbench/app/processGroups';
 import {
@@ -802,8 +806,9 @@ export function Conversation(props: ConversationProps) {
   const notice = createTransientText();
   const reading = signal<'chat' | 'trajectory'>('chat');
   const trajectoryQuery = signal('');
-  const trajectoryRange = signal<TrajectoryRange | null>(null);
-  const trajectoryFiltering = () => !!trajectoryQuery().trim() || trajectoryRange() !== null;
+  const trajectoryRange = signal<TrajectorySelection | null>(null);
+  const trajectoryDurationMode = signal(false);
+  const trajectoryFiltering = () => !!trajectoryQuery().trim();
   const trajectoryCollapsed = signal<ReadonlySet<string>>(new Set());
   const trajectoryCollapsedTools = signal<ReadonlySet<string>>(new Set());
   const trajectorySelection = signal<string | null>(null);
@@ -1132,12 +1137,32 @@ export function Conversation(props: ConversationProps) {
     const entries: ProcessEntry[] = [];
     const turns = new Map<string, TurnPresentation>();
     const rowsById = new Map<string, ProcessRow>();
+    const toolTiming = new Map<string, ToolRowTiming>();
     for (const section of projectionSections()) {
       entries.push(...section.entries);
       for (const [key, turn] of section.turns) turns.set(key, turn);
       for (const [id, row] of section.rowsById) rowsById.set(id, row);
+      for (const [id, timing] of section.toolTiming) {
+        const prev = toolTiming.get(id);
+        if (!prev) {
+          toolTiming.set(id, { ...timing });
+        } else {
+          if (
+            timing.startedAt != null &&
+            (prev.startedAt == null || timing.startedAt < prev.startedAt)
+          ) {
+            prev.startedAt = timing.startedAt;
+          }
+          if (
+            timing.finishedAt != null &&
+            (prev.finishedAt == null || timing.finishedAt > prev.finishedAt)
+          ) {
+            prev.finishedAt = timing.finishedAt;
+          }
+        }
+      }
     }
-    return { entries, turns, rowsById };
+    return { entries, turns, rowsById, toolTiming };
   };
   const projectedSection = (key: string) => sectionsByTurn().get(key);
   const projectedTurn = (key: string) => projectedSection(key)?.turns.get(key);
@@ -1496,11 +1521,97 @@ export function Conversation(props: ConversationProps) {
       }),
     failed: (reason) => report(reason),
   });
-  const trajectory = computed(() =>
-    reading() === 'trajectory' ? projectTrajectory(projection(), trajectoryRequests()) : [],
-  );
+  const trajectoryData = computed(() => {
+    if (reading() !== 'trajectory') return null;
+    const projected = projection();
+    return {
+      entries: projectTrajectory(projected, trajectoryRequests()),
+      rowsById: projected.rowsById,
+      toolTiming: projected.toolTiming,
+    };
+  });
+  const trajectory = computed(() => trajectoryData()?.entries ?? []);
   const trajectoryByKey = computed(() => new Map(trajectory().map((entry) => [entry.key, entry])));
-  const trajectoryOverview = computed(() => trajectoryTimeline(trajectory()));
+  const trajectoryOverview = computed(() => {
+    const data = trajectoryData();
+    const mode = trajectoryDurationMode() ? 'duration' : 'sequence';
+    return data
+      ? trajectoryTimeline(data.entries, data.rowsById, mode, data.toolTiming)
+      : trajectoryTimeline([], undefined, mode);
+  });
+  const trajectoryResolvedRange = computed(() =>
+    trajectorySelectionRange(trajectoryOverview(), trajectoryRange()),
+  );
+  const trajectoryRangeKeys = computed(() =>
+    trajectoryTimelineKeysInRange(trajectoryOverview(), trajectoryResolvedRange()),
+  );
+  const trajectoryRangeTurns = computed(() =>
+    trajectoryTimelineTurnsInRange(trajectoryOverview(), trajectoryResolvedRange()),
+  );
+  const sameKeySet = (left: ReadonlySet<string> | null, right: ReadonlySet<string> | null) =>
+    left === right ||
+    (left !== null &&
+      right !== null &&
+      left.size === right.size &&
+      [...left].every((key) => right.has(key)));
+  const trajectoryDurableSearch = computed<{
+    query: string;
+    keys: ReadonlySet<string>;
+  } | null>(() => {
+    const query = trajectoryQuery().trim().toLocaleLowerCase();
+    if (!query || reading() !== 'trajectory') return null;
+    const durable = historyRows().byId;
+    const pendingById = new Map(shownPending().map((row) => [stableRowId(row), row]));
+    const keys = new Set<string>();
+    for (const entry of trajectory()) {
+      if (entry.kind === 'trajectory-request') {
+        const { modelId, finished } = entry.request;
+        if (
+          modelId.toLocaleLowerCase().includes(query) ||
+          (finished?.diagnostic?.toLocaleLowerCase().includes(query) ?? false)
+        ) {
+          keys.add(entry.key);
+        }
+      } else if (entry.kind === 'trajectory-record') {
+        const row = durable.get(entry.rowId) ?? pendingById.get(entry.rowId);
+        if (row && trajectoryRecordMatches(row, query, trajectoryLabel(row, plugins))) {
+          keys.add(entry.key);
+        }
+      }
+    }
+    return { query, keys };
+  });
+  const trajectoryLiveSearchKeys = computed<ReadonlySet<string>>(
+    () => {
+      const base = trajectoryDurableSearch();
+      if (!base) return new Set();
+      const durable = historyRows().byId;
+      const liveById = liveRows().byId;
+      if (liveById.size === 0) return new Set();
+      const byKey = trajectoryByKey();
+      const matched = new Set<string>();
+      for (const [rowId, row] of liveById) {
+        if (durable.has(rowId)) continue;
+        const entryKey = trajectoryRecordKey(rowId);
+        if (!byKey.has(entryKey)) continue;
+        if (trajectoryRecordMatches(row, base.query, trajectoryLabel(row, plugins))) {
+          matched.add(entryKey);
+        }
+      }
+      return matched;
+    },
+    { equals: sameKeySet },
+  );
+  const trajectorySearchKeys = computed<ReadonlySet<string> | null>(
+    () => {
+      const base = trajectoryDurableSearch();
+      if (!base) return null;
+      const liveKeys = trajectoryLiveSearchKeys();
+      if (liveKeys.size === 0) return base.keys;
+      return new Set([...base.keys, ...liveKeys]);
+    },
+    { equals: sameKeySet },
+  );
   const trajectoryTurns = computed(() =>
     trajectory().flatMap((entry) => (entry.kind === 'trajectory-turn' ? [entry.turnKey] : [])),
   );
@@ -1605,38 +1716,12 @@ export function Conversation(props: ConversationProps) {
   });
   const otherDisplay = computed<DisplayEntry[]>(() => {
     if (reading() === 'trajectory') {
-      const query = trajectoryQuery().trim().toLocaleLowerCase();
-      const range = trajectoryRange();
+      const searchKeys = trajectorySearchKeys();
       return visibleTrajectory(
         trajectory(),
         trajectoryCollapsed(),
         trajectoryCollapsedTools(),
-        query || range
-          ? (entry) => {
-              if (entry.kind === 'trajectory-request') {
-                const { modelId, startedAt, firstTokenAt, finished } = entry.request;
-                return (
-                  (!query ||
-                    modelId.toLocaleLowerCase().includes(query) ||
-                    (finished?.diagnostic?.toLocaleLowerCase().includes(query) ?? false)) &&
-                  (!range ||
-                    (startedAt != null &&
-                      trajectoryOverlaps(
-                        range,
-                        startedAt,
-                        finished?.at ?? firstTokenAt ?? undefined,
-                      )))
-                );
-              }
-              const row = currentRow(entry.rowId);
-              return (
-                row !== undefined &&
-                (!query || trajectoryRecordMatches(row, query, trajectoryLabel(row, plugins))) &&
-                (!range ||
-                  (row.timestamp !== undefined && trajectoryOverlaps(range, row.timestamp)))
-              );
-            }
-          : undefined,
+        searchKeys !== null ? (entry) => searchKeys.has(entry.key) : undefined,
       );
     }
     return botView() !== 'ordinary' ? chatEntries(projection(), true) : [];
@@ -2201,16 +2286,29 @@ export function Conversation(props: ConversationProps) {
     trajectorySelection.set(null);
     if (!historyFollowPaused() && atHistoryTail()) resumeHistoryFollowing();
   };
-  const selectTrajectoryRange = (range: TrajectoryRange | null) => {
+  const selectTrajectoryRange = (selection: TrajectorySelection | null) => {
     cancelPendingRestore();
     batch(() => {
-      trajectoryRange.set(range);
-      if (range) historyFollowPaused.set(true);
+      trajectoryRange.set(selection);
+      if (selection) historyFollowPaused.set(true);
     });
-    const selected = trajectorySelection();
-    const keys = displayKeys();
-    if (selected !== null && !keys.includes(selected)) closeTrajectoryInspector();
-    if (range && keys.length > 0) list?.scrollToIndex({ index: 0, animated: false });
+    if (!selection) return;
+    const rangeKeys = trajectoryRangeKeys();
+    const rangeTurns = trajectoryRangeTurns();
+    const entries = display();
+    let firstIndex = entries.findIndex(
+      (entry) =>
+        (entry.kind === 'trajectory-request' || entry.kind === 'trajectory-record') &&
+        Boolean(rangeKeys?.has(entry.key)),
+    );
+    if (firstIndex < 0) {
+      firstIndex = entries.findIndex(
+        (entry) => entry.kind === 'trajectory-turn' && Boolean(rangeTurns?.has(entry.turnKey)),
+      );
+    }
+    if (firstIndex >= 0) {
+      list?.scrollToIndex({ index: firstIndex, viewPosition: 0.08, animated: false });
+    }
   };
   const jumpTrajectoryEntry = (key: string) => {
     const entry = trajectoryByKey().get(key);
@@ -2218,7 +2316,13 @@ export function Conversation(props: ConversationProps) {
     cancelPendingRestore();
     batch(() => {
       trajectoryQuery.set('');
-      if (trajectoryRange() !== null && !displayEntry(key)) trajectoryRange.set(null);
+      if (trajectoryResolvedRange() !== null) {
+        const inRange =
+          entry.kind === 'trajectory-turn'
+            ? Boolean(trajectoryRangeTurns()?.has(entry.turnKey))
+            : Boolean(trajectoryRangeKeys()?.has(key));
+        if (!inRange) trajectoryRange.set(null);
+      }
       if (entry.turnKey !== null && trajectoryCollapsed().has(entry.turnKey))
         toggleTrajectoryTurn(entry.turnKey);
       if (entry.kind === 'trajectory-record' && entry.ancestorToolKeys.length > 0) {
@@ -2354,7 +2458,7 @@ export function Conversation(props: ConversationProps) {
     if (
       historyMaxOffset - offset > historyFollowThreshold ||
       (!historyFollowPaused() && innerReader() === null) ||
-      (reading() === 'trajectory' && trajectoryRange() !== null) ||
+      (reading() === 'trajectory' && trajectoryResolvedRange() !== null) ||
       !atHistoryTail()
     )
       return;
@@ -5516,9 +5620,22 @@ export function Conversation(props: ConversationProps) {
   const inspectorSideBySide = signal(false);
   const inspectorWidth = 284;
   const floatingInspector = () => inspectorOpen() && !inspectorSideBySide();
+  const trajectoryRangeEscape = () =>
+    reading() === 'trajectory' && trajectoryResolvedRange() !== null;
   effect(() => {
     if (focused() && props.visible() && !hasOpenModalSurface() && floatingInspector()) {
       return keymap.bind('escape', () => inspectorOpen.set(false), { when: 'always' });
+    }
+  });
+  effect(() => {
+    if (
+      focused() &&
+      props.visible() &&
+      !hasOpenModalSurface() &&
+      !floatingInspector() &&
+      trajectoryRangeEscape()
+    ) {
+      return keymap.bind('escape', () => selectTrajectoryRange(null), { when: 'always' });
     }
   });
   effect(() => {
@@ -5528,6 +5645,7 @@ export function Conversation(props: ConversationProps) {
       props.visible() &&
       !hasOpenModalSurface() &&
       !floatingInspector() &&
+      !trajectoryRangeEscape() &&
       runId() !== null
     ) {
       return keymap.bind('escape', stop, { when: 'always' });
@@ -6243,11 +6361,25 @@ export function Conversation(props: ConversationProps) {
             return (
               <TrajectoryTurn
                 turn={() => projectedTurn(initial.turnKey) ?? initial.turn}
+                turnIndex={() => {
+                  const latest = entry();
+                  return latest.kind === 'trajectory-turn' ? latest.turnIndex : initial.turnIndex;
+                }}
+                recordCount={() => {
+                  const latest = entry();
+                  return latest.kind === 'trajectory-turn'
+                    ? latest.recordCount
+                    : initial.recordCount;
+                }}
                 opening={() => currentRow(initial.rowId)}
                 collapsed={() =>
                   !trajectoryFiltering() && trajectoryCollapsed().has(initial.turnKey)
                 }
                 canFold={() => !trajectoryFiltering()}
+                active={() => selectedTrajectory()?.turnKey === initial.turnKey}
+                dimmed={() =>
+                  trajectoryRangeTurns() !== null && !trajectoryRangeTurns()!.has(initial.turnKey)
+                }
                 toggle={inputAction(toggleTrajectoryTurn, initial.turnKey)}
               />
             );
@@ -6259,7 +6391,18 @@ export function Conversation(props: ConversationProps) {
                   const latest = entry();
                   return latest.kind === 'trajectory-request' ? latest.request : initial.request;
                 }}
+                requestIndex={() => {
+                  const latest = entry();
+                  return latest.kind === 'trajectory-request'
+                    ? latest.requestIndex
+                    : initial.requestIndex;
+                }}
                 selected={() => trajectorySelection() === initial.key}
+                activeTurn={() => selectedTrajectory()?.turnKey === initial.turnKey}
+                dimmed={() =>
+                  trajectoryRangeKeys() !== null && !trajectoryRangeKeys()!.has(initial.key)
+                }
+                hasFoldColumn={() => !trajectoryFiltering() && trajectoryParents().size > 0}
                 select={inputAction(selectTrajectory, initial.key)}
               />
             );
@@ -6271,9 +6414,17 @@ export function Conversation(props: ConversationProps) {
             return (
               <TrajectoryRecord
                 row={row}
+                timing={() => trajectoryData()?.toolTiming.get(initial.rowId)}
                 selected={() => trajectorySelection() === initial.key}
+                activeTurn={() =>
+                  initial.turnKey !== null && selectedTrajectory()?.turnKey === initial.turnKey
+                }
+                dimmed={() =>
+                  trajectoryRangeKeys() !== null && !trajectoryRangeKeys()!.has(initial.key)
+                }
                 progress={() => (row().tool ? toolProgress(row().tool!.toolUseId) : null)}
                 select={inputAction(selectTrajectory, initial.key)}
+                hasFoldColumn={() => !trajectoryFiltering() && trajectoryParents().size > 0}
                 canFold={() =>
                   !trajectoryFiltering() &&
                   initial.toolKey !== undefined &&
@@ -6282,6 +6433,12 @@ export function Conversation(props: ConversationProps) {
                 folded={() =>
                   initial.toolKey !== undefined && trajectoryCollapsedTools().has(initial.toolKey)
                 }
+                subcallCount={() => {
+                  const latest = entry();
+                  return latest.kind === 'trajectory-record'
+                    ? latest.subcallCount
+                    : initial.subcallCount;
+                }}
                 toggle={
                   initial.toolKey ? inputAction(toggleTrajectoryTool, initial.toolKey) : undefined
                 }
@@ -6960,7 +7117,7 @@ export function Conversation(props: ConversationProps) {
         }
         views={
           platform.idiom === 'terminal' || ownHandle.empty() ? undefined : (
-            <View role="tablist" style={{ flexDirection: 'row', gap: 2 }}>
+            <ViewSegmentGroup>
               <ViewSegment
                 label={tr('Chat')}
                 selected={reading() === 'chat'}
@@ -6971,7 +7128,7 @@ export function Conversation(props: ConversationProps) {
                 selected={reading() === 'trajectory'}
                 onPress={inputAction(chooseReading, { owner: sessionId, mode: 'trajectory' })}
               />
-            </View>
+            </ViewSegmentGroup>
           )
         }
         overflowItems={
@@ -7078,15 +7235,14 @@ export function Conversation(props: ConversationProps) {
           }}
         >
           <If when={reading() === 'trajectory'}>
-            <TrajectoryOverview
-              timeline={trajectoryOverview}
-              selection={trajectoryRange}
-              select={selectTrajectoryRange}
-              jump={jumpTrajectoryEntry}
-            />
             <TrajectoryToolbar
               query={trajectoryQuery}
               search={(value) => trajectoryQuery.set(value)}
+              durationMode={trajectoryDurationMode}
+              toggleDurationMode={() => {
+                trajectoryDurationMode.set(!trajectoryDurationMode());
+                selectTrajectoryRange(null);
+              }}
               allCollapsed={allTrajectoryTurnsCollapsed}
               canFold={() => !trajectoryFiltering() && trajectoryTurns().length > 0}
               toggleAll={() =>
@@ -7103,6 +7259,16 @@ export function Conversation(props: ConversationProps) {
               }
               hasOlder={() => historyWindow()?.before != null}
               loadOlder={loadOlder}
+              hasRange={() => trajectoryResolvedRange() !== null}
+              clearRange={() => selectTrajectoryRange(null)}
+            />
+            <TrajectoryOverview
+              timeline={trajectoryOverview}
+              selection={trajectoryRange}
+              select={selectTrajectoryRange}
+              jump={jumpTrajectoryEntry}
+              selectedKey={trajectorySelection}
+              searchMatches={trajectorySearchKeys}
             />
           </If>
           <View
@@ -7193,7 +7359,7 @@ export function Conversation(props: ConversationProps) {
                 !historyFollowPaused() &&
                 innerReader() === null &&
                 selectedTrajectory() === null &&
-                (reading() !== 'trajectory' || trajectoryRange() === null) &&
+                (reading() !== 'trajectory' || trajectoryResolvedRange() === null) &&
                 navigation() === null
                   ? { autoscrollToBottomThreshold: historyFollowThreshold }
                   : {}
@@ -7369,12 +7535,19 @@ export function Conversation(props: ConversationProps) {
                       ? current.request
                       : selected.request;
                   }}
+                  requestIndex={() => {
+                    const current = item();
+                    return current.kind === 'trajectory-request'
+                      ? current.requestIndex
+                      : selected.requestIndex;
+                  }}
                   close={closeTrajectoryInspector}
                 />
               ) : (
                 <TrajectoryInspector
                   row={() => currentRow(selected.rowId)!}
                   rowId={selected.rowId}
+                  timing={() => trajectoryData()?.toolTiming.get(selected.rowId)}
                   sessionId={sessionId}
                   through={() => latestKnown}
                   previewImage={props.previewImage}
@@ -7388,7 +7561,7 @@ export function Conversation(props: ConversationProps) {
             return (
               <View
                 style={{
-                  width: trajectorySideBySide() ? 352 : '100%',
+                  width: trajectorySideBySide() ? 400 : '100%',
                   height: trajectorySideBySide() ? '100%' : '44%',
                   flexShrink: 0,
                   minHeight: 0,

@@ -19,6 +19,7 @@
 
 import {
   activityMessage,
+  historyRowKey,
   historyTurnKey,
   compareHistoryOrder,
   stableRowId,
@@ -39,6 +40,7 @@ export type ProcessRow = Pick<
   | 'tool'
   | 'turnId'
   | 'importedTurn'
+  | 'timestamp'
   | 'timing'
   | 'foldedWork'
   | 'work'
@@ -99,10 +101,23 @@ export type TurnPresentation = {
   /** Whether the turn did anything besides its final answer: steps or text between them. */
   worked: boolean;
 };
+export type ToolRowTiming = { startedAt?: number; finishedAt?: number };
+
+export function isSettledToolResultRow(
+  row: Pick<ProcessRow, 'role' | 'tool' | 'position'>,
+): boolean {
+  if (row.role !== 'tool_result' || !row.tool?.result) return false;
+  if (row.position && row.tool.result.position) {
+    return historyRowKey(row.position) === historyRowKey(row.tool.result.position);
+  }
+  return true;
+}
+
 export type ProcessProjection = {
   entries: ProcessEntry[];
   turns: Map<string, TurnPresentation>;
   rowsById: Map<string, ProcessRow>;
+  toolTiming: Map<string, ToolRowTiming>;
 };
 
 export function turnOutcome(turn: TurnPresentation): string | null {
@@ -287,8 +302,13 @@ export function sameProcessRows(
         (row.order?.itemIndex ?? 0) === (next.order?.itemIndex ?? 0) &&
         Boolean(row.tool) === Boolean(next.tool) &&
         row.tool?.toolUseId === next.tool?.toolUseId &&
+        row.timestamp === next.timestamp &&
         Boolean(row.tool?.call) === Boolean(next.tool?.call) &&
+        row.tool?.call?.pending === next.tool?.call?.pending &&
         Boolean(row.tool?.result) === Boolean(next.tool?.result) &&
+        row.tool?.result?.isError === next.tool?.result?.isError &&
+        row.tool?.result?.settlement === next.tool?.result?.settlement &&
+        row.tool?.result?.details?.durationMs === next.tool?.result?.details?.durationMs &&
         row.finalOutput === next.finalOutput &&
         row.finalAnswer === next.finalAnswer &&
         row.sourceCitation === next.sourceCitation &&
@@ -372,6 +392,7 @@ export function projectProcessGroups(input: {
   const entries: ProcessEntry[] = [];
   const turns = new Map<string, TurnPresentation>();
   const rowsById = new Map<string, ProcessRow>();
+  const toolTiming = new Map<string, ToolRowTiming>();
   const positions: { rowId: string; order: HistoryOrder | undefined }[] = [];
   const canonicalTools = new Set<string>();
   const timingThrough = new Map<string, number | null>();
@@ -406,6 +427,19 @@ export function projectProcessGroups(input: {
       });
     // A paired result refreshes the original call's seat, not a second row.
     if (!rowsById.has(rowId) || !row.tool?.call || row.tool.result) rowsById.set(rowId, row);
+    if (row.tool && row.timestamp != null) {
+      if (isSettledToolResultRow(row)) {
+        const existing = toolTiming.get(rowId) ?? {};
+        if (existing.finishedAt == null || row.timestamp > existing.finishedAt)
+          existing.finishedAt = row.timestamp;
+        toolTiming.set(rowId, existing);
+      } else if (row.role !== 'tool_result') {
+        const existing = toolTiming.get(rowId) ?? {};
+        if (existing.startedAt == null || row.timestamp < existing.startedAt)
+          existing.startedAt = row.timestamp;
+        toolTiming.set(rowId, existing);
+      }
+    }
     if (row.tool && (row.position === undefined || row.position.kind === 'live'))
       canonicalTools.add(row.tool.toolUseId);
     const rowTurn = historyTurnKey(row);
@@ -710,5 +744,5 @@ export function projectProcessGroups(input: {
       closed: true,
     });
   }
-  return { entries, turns, rowsById };
+  return { entries, turns, rowsById, toolTiming };
 }

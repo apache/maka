@@ -19,63 +19,176 @@
 
 import { viewRuntimeContext } from './plugins/viewContext';
 import { activityTitle, type ToolRendererLookup } from './toolActivityPresentation';
-import { computed, inputAction, PanResponder, platform, Scroll, signal, Text, View } from 'nsh';
-import type { JSX, ViewRef } from 'nsh';
+import { Canvas, computed, effect, PanResponder, platform, Scroll, signal, Text, View } from 'nsh';
+import type { CanvasRenderingContext2D, JSX } from 'nsh';
 import { Input } from 'nsh/base';
 import { formatDuration } from './duration';
 import { TokenCount } from './TokenCount';
 import type { Row } from './history';
-import { Icon } from './Icon';
+import { Icon, type IconName } from './Icon';
 import type { ImagePreview } from './ImageThumbnail';
 import { currentLocale, tr } from './locale';
+import { mix, readable } from './look';
 import { MessageRow, type MessageViewState } from './MessageRow';
-import { turnOutcome, type TurnPresentation } from './processGroups';
+import { formatCompactCount, formatCount, formatDecimal } from './numberFormat';
+import { turnOutcome, type ToolRowTiming, type TurnPresentation } from './processGroups';
 import type { ToolActivity } from './toolActivity';
 import {
   type AgentHistoryRequest,
   type TrajectoryRange,
+  type TrajectoryRecordKind,
+  type TrajectorySelection,
+  type TrajectoryTimeline,
+  type TrajectoryTimelineSpan,
+  type TrajectoryZoomAnchor,
+  resolveToolTiming,
+  trajectoryHitTest,
   trajectoryOverlaps,
-  type trajectoryTimeline,
+  trajectoryRecordKind,
+  trajectorySelectionFromRange,
+  trajectorySelectionRange,
+  trajectoryTokenBreakdown,
   trajectoryZoom,
+  trajectoryZoomAnchorFromRange,
+  trajectoryZoomAnchorRange,
 } from './trajectory';
 import {
   Button,
   C,
-  captionTextStyle,
-  controlStyle,
-  Disclosure,
+  chartColors,
+  codeTextStyle,
+  fontWeights,
   IconButton,
   inputTextStyle,
-  layered,
+  isDark,
   lineWidth,
+  quietActiveStyle,
   quietFocusStyle,
+  quietHoverStyle,
   radius,
+  stateLayer,
   textTooltip,
 } from './ui';
 
-export function trajectoryRole(row: Row): string {
-  if (row.tool || row.role === 'tool_call' || row.role === 'tool_result') return tr('Tool');
-  if (row.field === 'thinking') return tr('Thinking');
-  switch (row.role) {
-    case 'assistant':
-      return tr('Assistant output');
+type KindVisual = {
+  label: string;
+  fg: string;
+  bg: string;
+  bar: string;
+};
+
+function surfaceTint(base: string, color: string, amount: number): string {
+  return platform.idiom === 'terminal' ? C.surface : mix(base, color, amount);
+}
+
+function badgeFg(color: string, bg: string): string {
+  return platform.idiom === 'terminal' ? color : readable(color, bg, 4.5);
+}
+
+function semanticSeries() {
+  const [, , violet, , , slate] = chartColors();
+  const subtool = platform.idiom === 'terminal' ? C.warning : mix(C.warning, C.muted, 0.25);
+  return { violet: violet!, slate: slate!, subtool };
+}
+
+function kindLabel(kind: TrajectoryRecordKind | 'request'): string {
+  switch (kind) {
     case 'user':
-      return tr('User input');
-    case 'compaction':
-      return tr('Context compaction');
-    case 'system':
+      return tr('User');
+    case 'assistant':
+      return tr('Assistant');
+    case 'request':
+      return tr('Model');
+    case 'thinking':
+      return tr('Thinking');
+    case 'tool':
+      return tr('Tool');
+    case 'subtool':
+      return tr('Subtool');
     case 'context':
       return tr('Context');
+    case 'compaction':
+      return tr('Compaction');
+    case 'system':
+      return tr('System');
     case 'failure':
       return tr('Error');
-    default:
-      return row.role;
   }
 }
 
-export function trajectoryLabel(row: Row, plugins: ToolRendererLookup | null): string {
-  return row.tool?.call ? activityTitle(row.tool.call, plugins) : trajectoryRole(row);
+function kindBarColor(
+  kind: TrajectoryRecordKind | 'request',
+  series: ReturnType<typeof semanticSeries>,
+): string {
+  switch (kind) {
+    case 'user':
+      return C.accent;
+    case 'assistant':
+    case 'request':
+      return series.violet;
+    case 'thinking':
+      return series.slate;
+    case 'tool':
+      return C.warning;
+    case 'subtool':
+      return series.subtool;
+    case 'context':
+      return C.success;
+    case 'compaction':
+    case 'system':
+      return C.secondary;
+    case 'failure':
+      return C.danger;
+  }
 }
+
+function kindVisual(kind: TrajectoryRecordKind | 'request'): KindVisual {
+  const dark = isDark();
+  const base = C.background;
+  const series = semanticSeries();
+  const label = kindLabel(kind);
+  const bar = kindBarColor(kind, series);
+
+  const make = (fg: string, tintColor: string, amount: number) => {
+    const bg = surfaceTint(base, tintColor, amount);
+    return { label, fg: badgeFg(fg, bg), bg, bar };
+  };
+
+  switch (kind) {
+    case 'user':
+      return make(C.accentText, C.accent, dark ? 0.18 : 0.12);
+    case 'assistant':
+      return make(series.violet, series.violet, dark ? 0.18 : 0.12);
+    case 'request':
+      return make(series.violet, series.violet, dark ? 0.16 : 0.11);
+    case 'thinking':
+      return make(series.slate, series.slate, dark ? 0.18 : 0.12);
+    case 'tool':
+      return make(C.warning, C.warning, dark ? 0.18 : 0.13);
+    case 'subtool':
+      return make(series.subtool, C.warning, dark ? 0.12 : 0.08);
+    case 'context':
+      return make(C.success, C.success, dark ? 0.18 : 0.12);
+    case 'compaction':
+    case 'system':
+      return { label, fg: badgeFg(C.secondary, C.surface), bg: C.surface, bar };
+    case 'failure':
+      return make(C.danger, C.danger, dark ? 0.2 : 0.13);
+  }
+}
+
+export function trajectoryRole(row: Row): string {
+  return kindLabel(trajectoryRecordKind(row));
+}
+
+export function trajectoryLabel(row: Row, plugins: ToolRendererLookup | null): string {
+  if (!row.tool?.call) return trajectoryRole(row);
+  return activityTitle(row.tool.call, plugins) || row.tool.call.name || trajectoryRole(row);
+}
+
+const dimmedOpacity = () => (isDark() ? 0.26 : 0.34);
+const badgeColumnWidth = (desktop: boolean) => (desktop ? (isCjkLocale() ? 76 : 104) : 72);
+const foldColumnWidth = (desktop: boolean) => (desktop ? 36 : 32);
 
 function timeOfDay(value: number | undefined): string {
   if (value === undefined) return '';
@@ -85,14 +198,113 @@ function timeOfDay(value: number | undefined): string {
     .join(':');
 }
 
+function timelineTime(value: number, milliseconds: boolean): string {
+  const time = timeOfDay(value);
+  return milliseconds ? time + '.' + String(Math.floor(value) % 1000).padStart(3, '0') : time;
+}
+
 const timestamp = (row: Row) => timeOfDay(row.timestamp);
 const oneLine = (text: string) => text.slice(0, 300).replace(/\s+/g, ' ').trim();
-
 const ellipsis = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+
+const isCjkLocale = () => /^(zh|ja|ko)/i.test(currentLocale());
+
+function KindBadge(props: { kind(): TrajectoryRecordKind | 'request'; dimmed?: () => boolean }) {
+  const visual = () => kindVisual(props.kind());
+  const terminal = platform.idiom === 'terminal';
+  const fg = () => (terminal && props.dimmed?.() ? C.muted : visual().fg);
+  return (
+    <View
+      style={{
+        height: terminal ? 16 : 19,
+        paddingHorizontal: 5,
+        borderRadius: radius(4),
+        backgroundColor: visual().bg,
+        justifyContent: 'center',
+        alignItems: 'center',
+        maxWidth: '100%',
+        flexShrink: 1,
+      }}
+    >
+      <Text
+        style={{
+          fontSize: terminal ? 11 : 10.5,
+          lineHeight: terminal ? 16 : 14,
+          fontWeight: fontWeights.semibold,
+          color: fg(),
+          ...ellipsis,
+        }}
+      >
+        {visual().label}
+      </Text>
+    </View>
+  );
+}
+
+function ToolbarPill(props: {
+  icon: IconName;
+  label(): string;
+  tooltip?(): string;
+  active?(): boolean;
+  accent?(): boolean;
+  disabled?(): boolean;
+  onPress(): void;
+}) {
+  const pressed = () => Boolean(props.active?.());
+  const accent = () => Boolean(props.accent?.());
+  const disabled = () => Boolean(props.disabled?.());
+  const bg = () => {
+    if (accent()) return surfaceTint(C.panel, C.accent, isDark() ? 0.18 : 0.12);
+    if (pressed()) return stateLayer('selected');
+    return 'transparent';
+  };
+  const fg = () => {
+    if (disabled()) return C.muted;
+    if (accent()) return C.accentText;
+    return pressed() ? C.text : C.secondary;
+  };
+  return (
+    <Button
+      accessibilityLabel={props.tooltip?.() ?? props.label()}
+      tooltip={textTooltip(() => props.tooltip?.() ?? props.label())}
+      selected={pressed()}
+      disabled={disabled()}
+      onPress={props.onPress}
+      style={{
+        height: platform.idiom === 'terminal' ? 16 : 22,
+        paddingHorizontal: 7,
+        borderRadius: radius(5),
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 4,
+        backgroundColor: bg(),
+        opacity: disabled() ? 0.45 : 1,
+      }}
+      hoverStyle={quietHoverStyle()}
+      activeStyle={quietActiveStyle()}
+      focusStyle={quietFocusStyle()}
+    >
+      <Icon name={props.icon} size={12} color={fg()} />
+      <Text
+        style={{
+          fontSize: 11.5,
+          lineHeight: platform.idiom === 'terminal' ? 16 : 15,
+          fontWeight: pressed() || accent() ? fontWeights.medium : fontWeights.regular,
+          color: fg(),
+          ...ellipsis,
+        }}
+      >
+        {props.label()}
+      </Text>
+    </Button>
+  );
+}
 
 export function TrajectoryToolbar(props: {
   query(): string;
   search(value: string): void;
+  durationMode(): boolean;
+  toggleDurationMode(): void;
   allCollapsed(): boolean;
   canFold(): boolean;
   toggleAll(): void;
@@ -101,6 +313,8 @@ export function TrajectoryToolbar(props: {
   toggleSubcalls(): void;
   hasOlder(): boolean;
   loadOlder(): Promise<boolean>;
+  hasRange(): boolean;
+  clearRange(): void;
 }) {
   const loading = signal(false);
   const older = async () => {
@@ -112,83 +326,132 @@ export function TrajectoryToolbar(props: {
       loading.set(false);
     }
   };
+  const desktop = platform.idiom !== 'terminal';
   return (
     <View
       style={{
         flexDirection: 'row',
         alignItems: 'center',
-        gap: 8,
-        paddingHorizontal: 16,
-        paddingVertical: 4,
-        borderBottomWidth: 1,
+        flexWrap: 'wrap',
+        gap: 6,
+        paddingHorizontal: 10,
+        paddingVertical: desktop ? 5 : 0,
+        backgroundColor: C.panel,
+        borderBottomWidth: lineWidth(),
         borderBottomColor: C.lineSoft,
       }}
     >
-      <Input
-        accessibilityLabel={tr('Search execution records')}
-        placeholder={tr('Search loaded records…')}
-        value={props.query()}
-        onChange={({ value }) => props.search(value)}
-        autoCapitalize="none"
-        autoCorrect={false}
+      <View
         style={{
-          ...inputTextStyle,
+          flexDirection: 'row',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 2,
           flex: 1,
           minWidth: 0,
-          height: platform.idiom === 'terminal' ? 16 : 30,
-          paddingHorizontal: 8,
-          color: C.text,
-          placeholderColor: C.muted,
-          backgroundColor: C.surface,
-          borderRadius: radius(6),
         }}
-      />
-      <IconButton
-        icon="children"
-        label={props.allCollapsed() ? tr('Expand all turns') : tr('Collapse all turns')}
-        disabled={!props.canFold()}
-        onPress={props.toggleAll}
-      />
-      <IconButton
-        icon="activity"
-        label={props.subcallsCollapsed() ? tr('Expand all subcalls') : tr('Collapse all subcalls')}
-        disabled={!props.canFoldSubcalls()}
-        onPress={props.toggleSubcalls}
-      />
-      <If when={props.hasOlder()}>
-        <IconButton
-          icon="up"
-          label={loading() ? tr('Loading session history…') : tr('Load older records')}
-          disabled={loading()}
-          onPress={() => void older()}
+      >
+        <ToolbarPill
+          icon="activity"
+          label={() => tr('Duration')}
+          tooltip={() => tr('Use actual duration on timeline')}
+          active={props.durationMode}
+          onPress={props.toggleDurationMode}
         />
-      </If>
+        <ToolbarPill
+          icon={props.allCollapsed() ? 'right' : 'down'}
+          label={() => tr('Timeline turns')}
+          tooltip={() => (props.allCollapsed() ? tr('Expand all turns') : tr('Collapse all turns'))}
+          active={props.allCollapsed}
+          disabled={() => !props.canFold()}
+          onPress={props.toggleAll}
+        />
+        <If when={props.canFoldSubcalls() || props.subcallsCollapsed()}>
+          <ToolbarPill
+            icon={props.subcallsCollapsed() ? 'right' : 'down'}
+            label={() => tr('Subcalls')}
+            tooltip={() =>
+              props.subcallsCollapsed() ? tr('Expand all subcalls') : tr('Collapse all subcalls')
+            }
+            active={props.subcallsCollapsed}
+            disabled={() => !props.canFoldSubcalls()}
+            onPress={props.toggleSubcalls}
+          />
+        </If>
+        <If when={props.hasOlder()}>
+          <ToolbarPill
+            icon="up"
+            label={() => (loading() ? tr('Loading session history…') : tr('Load older records'))}
+            disabled={loading}
+            onPress={() => void older()}
+          />
+        </If>
+        <If when={props.hasRange()}>
+          <ToolbarPill
+            icon="close"
+            label={() => tr('Clear filter')}
+            tooltip={() => tr('Clear timeline selection')}
+            accent={() => true}
+            onPress={props.clearRange}
+          />
+        </If>
+      </View>
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 5,
+          height: desktop ? 24 : 16,
+          width: desktop ? 216 : 160,
+          maxWidth: '100%',
+          paddingHorizontal: 7,
+          borderRadius: radius(6),
+          backgroundColor: C.surface,
+          borderWidth: lineWidth(),
+          borderColor: C.lineSoft,
+        }}
+      >
+        <Icon name="search" size={12} color={C.muted} />
+        <Input
+          accessibilityLabel={tr('Search execution records')}
+          placeholder={tr('Search loaded records…')}
+          value={props.query()}
+          onChange={({ value }) => props.search(value)}
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={{
+            ...inputTextStyle,
+            fontSize: 11.5,
+            lineHeight: desktop ? 15 : 16,
+            flex: 1,
+            minWidth: 0,
+            height: desktop ? 22 : 16,
+            paddingHorizontal: 0,
+            color: C.text,
+            placeholderColor: C.muted,
+            backgroundColor: 'transparent',
+          }}
+        />
+        <If when={props.query().length > 0}>
+          <Button
+            accessibilityLabel={tr('Clear search')}
+            onPress={() => props.search('')}
+            style={{
+              width: 16,
+              height: 16,
+              borderRadius: radius(4),
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+            hoverStyle={quietHoverStyle()}
+            activeStyle={quietActiveStyle()}
+            focusStyle={quietFocusStyle()}
+          >
+            <Icon name="close" size={11} color={C.muted} />
+          </Button>
+        </If>
+      </View>
     </View>
-  );
-}
-
-type Timeline = ReturnType<typeof trajectoryTimeline>;
-
-function timelineTime(value: number, milliseconds: boolean): string {
-  const time = timeOfDay(value);
-  return milliseconds ? time + '.' + String(Math.floor(value) % 1000).padStart(3, '0') : time;
-}
-
-function timelineRangeLabel(range: TrajectoryRange): string {
-  const subsecond = range.end - range.start < 10_000;
-  const start = timelineTime(range.start, subsecond);
-  const end = timelineTime(range.end, subsecond);
-  if (new Date(range.start).toDateString() === new Date(range.end).toDateString())
-    return start + ' – ' + end;
-  const locale = currentLocale();
-  return (
-    new Date(range.start).toLocaleDateString(locale) +
-    ' ' +
-    start +
-    ' – ' +
-    new Date(range.end).toLocaleDateString(locale) +
-    ' ' +
-    end
   );
 }
 
@@ -197,247 +460,438 @@ function firstTokenLatency(start: number | null | undefined, first: number | nul
   return formatDuration(first - start, 'milliseconds');
 }
 
-function TimelineLane(props: {
-  points(): Timeline['turns'];
-  window(): TrajectoryRange;
-  width(): number;
-  x(time: number): number;
-  jump(key: string): void;
-  describe(time: string): string;
-}) {
-  const visible = computed(() =>
-    props
-      .points()
-      .filter((point) =>
-        trajectoryOverlaps(props.window(), point.start, point.end ?? point.firstToken),
-      ),
-  );
-  return (
-    <View style={{ position: 'relative', height: 16, backgroundColor: C.surface }}>
-      <Each of={visible()} key={(point) => point.key}>
-        {(point) => {
-          const left = () => Math.min(Math.max(0, props.width() - 4), props.x(point().start));
-          const right = () => props.x(point().end ?? point().firstToken ?? point().start);
-          const length = () => Math.max(4, right() - left());
-          const label = () => props.describe(timelineTime(point().start, true));
-          const latency = () => firstTokenLatency(point().start, point().firstToken);
-          return (
-            <Button
-              accessibilityLabel={label()}
-              tooltip={textTooltip(() => {
-                const value = latency();
-                return value ? label() + ' · ' + tr('First token latency') + ' ' + value : label();
-              })}
-              onPress={inputAction(props.jump, point().key)}
-              style={{
-                position: 'absolute',
-                left: left(),
-                top: 2,
-                width: length(),
-                height: 12,
-                minWidth: 0,
-                minHeight: 0,
-                padding: 0,
-                overflow: 'hidden',
-                cursor: 'crosshair',
-                backgroundColor:
-                  point().outcome === 'error'
-                    ? C.danger
-                    : point().outcome === 'aborted'
-                      ? C.warning
-                      : point().end == null
-                        ? C.muted
-                        : C.accent,
-                borderRadius: radius(2),
-              }}
-              hoverStyle={{ opacity: 0.65 }}
-              activeStyle={{ opacity: 0.45 }}
-              focusStyle={{ backgroundColor: C.text }}
-            >
-              <If when={latency() !== undefined}>
-                <View
-                  style={{
-                    pointerEvents: 'none',
-                    position: 'absolute',
-                    left: 0,
-                    top: 0,
-                    bottom: 0,
-                    width: Math.max(0, props.x(point().firstToken!) - left()),
-                    backgroundColor: C.background,
-                    opacity: 0.52,
-                  }}
-                />
-              </If>
-            </Button>
-          );
-        }}
-      </Each>
-    </View>
-  );
+function spanTooltip(span: TrajectoryTimelineSpan): string {
+  const parts: string[] = [kindLabel(span.kind)];
+  if (span.timestamp != null) parts.push(timelineTime(span.timestamp, true));
+  if (span.durationMs != null) parts.push(formatDuration(span.durationMs, 'milliseconds'));
+  if (span.firstTokenMs != null) {
+    parts.push(tr('First token latency') + ' ' + formatDuration(span.firstTokenMs, 'milliseconds'));
+  }
+  return parts.join(' · ');
+}
+
+function spanColor(
+  span: TrajectoryTimelineSpan,
+  series: ReturnType<typeof semanticSeries>,
+): string {
+  if (span.outcome === 'error') return C.danger;
+  if (span.outcome === 'aborted') return C.warning;
+  if (span.running) return C.muted;
+  return kindBarColor(span.kind, series);
+}
+
+const LANE_TOP = [8, 22, 36] as const;
+const TERMINAL_LANE_TOP = [2, 18, 34] as const;
+
+function fillRoundRect(
+  cx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  const rr = Math.min(r, w / 2, h / 2);
+  if (rr <= 0.5) {
+    cx.fillRect(x, y, w, h);
+    return;
+  }
+  cx.beginPath();
+  cx.moveTo(x + rr, y);
+  cx.lineTo(x + w - rr, y);
+  cx.quadraticCurveTo(x + w, y, x + w, y + rr);
+  cx.lineTo(x + w, y + h - rr);
+  cx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+  cx.lineTo(x + rr, y + h);
+  cx.quadraticCurveTo(x, y + h, x, y + h - rr);
+  cx.lineTo(x, y + rr);
+  cx.quadraticCurveTo(x, y, x + rr, y);
+  cx.closePath();
+  cx.fill();
 }
 
 export function TrajectoryOverview(props: {
-  timeline(): Timeline;
-  selection(): TrajectoryRange | null;
-  select(range: TrajectoryRange | null): void;
+  timeline(): TrajectoryTimeline;
+  selection(): TrajectorySelection | null;
+  select(selection: TrajectorySelection | null): void;
   jump(key: string): void;
+  selectedKey(): string | null;
+  searchMatches(): ReadonlySet<string> | null;
 }) {
-  const zoom = signal<TrajectoryRange | null>(null);
+  const desktop = platform.idiom !== 'terminal';
+  const trackHeight = desktop ? 52 : 48;
+  const zoom = signal<TrajectoryZoomAnchor | null>(null);
   const drag = signal<TrajectoryRange | null>(null);
+  const focusedKey = signal<string | null>(null);
   const width = signal(0);
-  let tracks: ViewRef | undefined;
   let left = 0;
-  let anchor: number | undefined;
+  let anchorPageX: number | undefined;
+  let anchorLocalX = 0;
+  let anchorLocalY = 0;
+  let dragged = false;
   let dragWindow: TrajectoryRange | undefined;
+  let lastMode = props.timeline().mode;
+
+  effect(() => {
+    const mode = props.timeline().mode;
+    if (mode !== lastMode) {
+      lastMode = mode;
+      zoom.set(null);
+      focusedKey.set(null);
+    }
+  });
+
   const domain = () => props.timeline().domain;
+  const resolvedSelection = computed(() =>
+    trajectorySelectionRange(props.timeline(), props.selection()),
+  );
   const window = computed(() => {
     const all = domain();
     if (!all) return null;
-    const view = zoom();
-    return view ? trajectoryZoom(all, (view.start + view.end) / 2, view.end - view.start) : all;
+    return trajectoryZoomAnchorRange(props.timeline(), zoom()) ?? all;
   });
-  const span = () => window()!.end - window()!.start;
-  const activeRange = () => drag() ?? props.selection();
-  const x = (time: number) =>
-    Math.min(width(), Math.max(0, ((time - window()!.start) / span()) * width()));
+  const span = () => Math.max(1e-6, window()!.end - window()!.start);
+  const activeRange = () => drag() ?? resolvedSelection();
+  const x = (value: number) =>
+    Math.min(width(), Math.max(0, ((value - window()!.start) / span()) * width()));
+
   const zoomBy = (factor: number) => {
-    const all = domain();
+    const timeline = props.timeline();
+    const all = timeline.domain;
     const view = window();
     if (!all || !view) return;
-    const focus = factor < 1 ? (props.selection() ?? view) : view;
-    const size = factor < 1 ? Math.min(span() / 2, focus.end - focus.start) : span() * factor;
+    const focus = factor < 1 ? (resolvedSelection() ?? view) : view;
+    const size =
+      factor < 1 ? Math.min(span() / 2, Math.max(1, focus.end - focus.start)) : span() * factor;
     const next = trajectoryZoom(all, (focus.start + focus.end) / 2, size);
-    zoom.set(next.end - next.start < all.end - all.start ? next : null);
+    zoom.set(trajectoryZoomAnchorFromRange(timeline, next));
   };
+
+  const visibleSpans = computed(() => {
+    const view = window();
+    if (!view) return [];
+    return props.timeline().spans.filter((item) => trajectoryOverlaps(view, item.start, item.end));
+  });
+
+  const visibleBoundaries = computed(() => {
+    const view = window();
+    if (!view) return [];
+    return props.timeline().turnBoundaries.filter((b) => b.at > view.start && b.at < view.end);
+  });
+
+  const hitTest = (localX: number, localY: number): TrajectoryTimelineSpan | null => {
+    const view = window();
+    if (!view) return null;
+    return trajectoryHitTest(
+      visibleSpans(),
+      view,
+      width(),
+      props.timeline().mode,
+      localX,
+      localY,
+      trackHeight,
+    );
+  };
+
   const updateDrag = (pageX: number) => {
     const view = dragWindow;
-    if (anchor === undefined || !view || width() <= 0) return;
-    const at = (position: number) =>
-      view.start +
-      Math.round(Math.max(0, Math.min(1, (position - left) / width())) * (view.end - view.start));
-    drag.set({ start: at(Math.min(anchor, pageX)), end: at(Math.max(anchor, pageX)) });
+    if (anchorPageX === undefined || !view || width() <= 0) return;
+    const at = (position: number) => {
+      const ratio = Math.max(0, Math.min(1, (position - left) / width()));
+      const raw = view.start + ratio * (view.end - view.start);
+      return props.timeline().mode === 'duration' ? Math.round(raw) : raw;
+    };
+    drag.set({ start: at(Math.min(anchorPageX, pageX)), end: at(Math.max(anchorPageX, pageX)) });
   };
+
   const pan = PanResponder.create({
-    onStartShouldSetPanResponderCapture: (event) => {
-      anchor = event.pageX;
-      return false;
-    },
-    onMoveShouldSetPanResponderCapture: (_, gesture) =>
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: (_, gesture) =>
       Math.abs(gesture.dx) >= 5 && Math.abs(gesture.dx) >= Math.abs(gesture.dy),
     onPanResponderGrant: (event) => {
+      anchorPageX = event.pageX;
+      anchorLocalX = event.locationX;
+      anchorLocalY = event.locationY;
+      left = event.pageX - event.locationX;
+      dragged = false;
       dragWindow = window() ?? undefined;
-      updateDrag(event.pageX);
     },
-    onPanResponderMove: (event) => updateDrag(event.pageX),
+    onPanResponderMove: (event, gesture) => {
+      if (!dragged && Math.abs(gesture.dx) >= 5) dragged = true;
+      if (dragged) updateDrag(event.pageX);
+    },
     onPanResponderRelease: (event) => {
-      updateDrag(event.pageX);
-      const range = drag();
-      drag.set(null);
-      if (range) props.select(range);
+      if (dragged) {
+        updateDrag(event.pageX);
+        const range = drag();
+        drag.set(null);
+        if (range && range.end > range.start) {
+          props.select(trajectorySelectionFromRange(props.timeline(), range));
+        }
+      } else {
+        drag.set(null);
+        const hit = hitTest(anchorLocalX, anchorLocalY);
+        if (hit) {
+          focusedKey.set(hit.key);
+          props.jump(hit.key);
+        }
+      }
+      dragged = false;
     },
-    onPanResponderTerminate: () => drag.set(null),
+    onPanResponderTerminate: () => {
+      drag.set(null);
+      dragged = false;
+    },
   });
+
+  const isZoomed = () => {
+    const all = domain();
+    const view = window();
+    return Boolean(all && view && view.end - view.start < all.end - all.start);
+  };
+
+  const stepFocus = (delta: number) => {
+    const items = visibleSpans();
+    if (items.length === 0) return;
+    const current = focusedKey() ?? props.selectedKey();
+    const index = current ? items.findIndex((item) => item.key === current) : -1;
+    const next =
+      index < 0
+        ? delta > 0
+          ? 0
+          : items.length - 1
+        : Math.max(0, Math.min(items.length - 1, index + delta));
+    focusedKey.set(items[next]!.key);
+  };
+
+  const laneLabels = () => [tr('User'), tr('Model'), tr('Tool')];
+  const trackLabel = computed(() => {
+    const key = focusedKey();
+    if (!key) return tr('Trajectory');
+    const item = visibleSpans().find((span) => span.key === key);
+    return item ? `${tr('Trajectory')}: ${spanTooltip(item)}` : tr('Trajectory');
+  });
+
+  const drawTimeline = (cx: CanvasRenderingContext2D) => {
+    const w = width();
+    const h = trackHeight;
+    const view = window();
+    if (w <= 0 || !view) return;
+    const lw = lineWidth();
+    const laneTop = desktop ? LANE_TOP : TERMINAL_LANE_TOP;
+    const bh = desktop ? 8 : 12;
+
+    cx.globalAlpha = 0.6;
+    cx.fillStyle = C.lineSoft;
+    cx.fillRect(0, desktop ? 18 : 16, w, lw);
+    cx.fillRect(0, desktop ? 33 : 32, w, lw);
+
+    cx.globalAlpha = 1;
+    cx.fillStyle = C.line;
+    for (const boundary of visibleBoundaries()) {
+      cx.fillRect(x(boundary.at), 0, lw, h);
+    }
+
+    const range = activeRange();
+    if (range !== null && trajectoryOverlaps(view, range.start, range.end)) {
+      const sx = x(range.start);
+      const ex = x(range.end);
+      const sw = Math.max(2, ex - sx);
+      cx.fillStyle = C.accent;
+      cx.globalAlpha = 0.16;
+      cx.fillRect(sx, 0, sw, h);
+      cx.globalAlpha = 0.8;
+      cx.fillRect(sx, 0, 1.5, h);
+      cx.fillRect(Math.max(0, sx + sw - 1.5), 0, 1.5, h);
+    }
+
+    const gap = props.timeline().mode === 'sequence' ? 1 : 0;
+    const matches = props.searchMatches();
+    const selKey = props.selectedKey();
+    const focKey = focusedKey();
+    const barRadius = desktop ? radius(2) : 0;
+    const series = semanticSeries();
+
+    for (const item of visibleSpans()) {
+      const bx = Math.min(Math.max(0, w - 3), x(item.start));
+      const bw = Math.max(3, x(item.end) - bx - gap);
+      const by = laneTop[item.lane];
+      const isSelected = selKey === item.key;
+      const isFocused = focKey === item.key;
+      const isDimmed =
+        (range !== null && !trajectoryOverlaps(range, item.start, item.end)) ||
+        (matches !== null && !matches.has(item.key));
+
+      cx.globalAlpha = isSelected || isFocused ? 1 : isDimmed ? 0.22 : 0.88;
+      cx.fillStyle = spanColor(item, series);
+      fillRoundRect(cx, bx, by, bw, bh, barRadius);
+
+      if (item.firstToken != null && item.firstToken > item.start) {
+        const tw = Math.min(bw, Math.max(0, x(item.firstToken) - bx));
+        if (tw > 0.5) {
+          cx.globalAlpha = 0.45;
+          cx.fillStyle = C.surface;
+          cx.fillRect(bx, by, tw, bh);
+        }
+      }
+
+      if (isSelected || isFocused) {
+        cx.globalAlpha = 1;
+        cx.strokeStyle = C.text;
+        cx.lineWidth = 1;
+        cx.strokeRect(bx + 0.5, by + 0.5, Math.max(1, bw - 1), bh - 1);
+      }
+    }
+    cx.globalAlpha = 1;
+  };
 
   return (
     <If when={window() !== null}>
-      <View style={{ paddingHorizontal: 16, paddingVertical: 4, gap: 4 }}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-          <Text style={{ ...captionTextStyle, ...ellipsis, flex: 1, color: C.muted }}>
-            {timelineRangeLabel(activeRange() ?? window()!)}
-          </Text>
-          <If when={props.selection() !== null}>
-            <IconButton
-              icon="close"
-              label={tr('Clear timeline selection')}
-              onPress={() => props.select(null)}
-            />
-          </If>
-          <IconButton
-            icon="minus"
-            label={tr('Zoom out timeline')}
-            disabled={zoom() === null}
-            onPress={() => zoomBy(2)}
-          />
-          <IconButton
-            icon="plus"
-            label={tr('Zoom in timeline')}
-            disabled={span() <= 1}
-            onPress={() => zoomBy(0.5)}
-          />
-          <IconButton
-            icon="expand"
-            label={tr('Fit timeline')}
-            disabled={zoom() === null}
-            onPress={() => zoom.set(null)}
-          />
-        </View>
-        <View style={{ flexDirection: 'row', gap: 8 }}>
-          <View style={{ gap: 4, width: platform.idiom === 'terminal' ? 80 : 114 }}>
-            <If when={props.timeline().turns.length > 0}>
-              <Text style={{ ...captionTextStyle, ...ellipsis, height: 16, color: C.muted }}>
-                {tr('Timeline turns')}
-              </Text>
-            </If>
-            <If when={props.timeline().requests.length > 0}>
-              <Text style={{ ...captionTextStyle, ...ellipsis, height: 16, color: C.muted }}>
-                {tr('Timeline requests')}
-              </Text>
-            </If>
-          </View>
-          <View
-            ref={tracks}
-            onLayout={async ({ bounds }) => {
-              width.set(bounds.size.width);
-              const measured = await tracks?.measure();
-              if (measured) left = measured.pagePosition.x;
-            }}
-            {...pan.panHandlers}
-            style={{ position: 'relative', flex: 1, gap: 4, cursor: 'crosshair' }}
-          >
-            <If when={props.timeline().turns.length > 0}>
-              <TimelineLane
-                points={() => props.timeline().turns}
-                window={() => window()!}
-                width={width}
-                x={x}
-                jump={props.jump}
-                describe={(time) => tr('Go to turn at {time}', { time })}
-              />
-            </If>
-            <If when={props.timeline().requests.length > 0}>
-              <TimelineLane
-                points={() => props.timeline().requests}
-                window={() => window()!}
-                width={width}
-                x={x}
-                jump={props.jump}
-                describe={(time) => tr('Go to request at {time}', { time })}
-              />
-            </If>
-            <If
-              when={
-                activeRange() !== null &&
-                trajectoryOverlaps(window()!, activeRange()!.start, activeRange()!.end)
-              }
-            >
-              <View
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'stretch',
+          height: desktop ? 52 : 48,
+          backgroundColor: C.surface,
+          borderBottomWidth: lineWidth(),
+          borderBottomColor: C.lineSoft,
+        }}
+      >
+        <View
+          style={{
+            width: desktop ? 48 : 56,
+            borderRightWidth: lineWidth(),
+            borderRightColor: C.lineSoft,
+            paddingRight: desktop ? 6 : 8,
+            paddingVertical: desktop ? 5 : 0,
+            justifyContent: desktop ? 'space-around' : 'flex-start',
+            alignItems: 'flex-end',
+          }}
+        >
+          <Each of={laneLabels()} key={(label) => label}>
+            {(label) => (
+              <Text
                 style={{
-                  position: 'absolute',
-                  pointerEvents: 'none',
-                  left: x(activeRange()!.start),
-                  width: Math.max(1, x(activeRange()!.end) - x(activeRange()!.start)),
-                  top: 0,
-                  bottom: 0,
-                  backgroundColor: C.accent,
-                  opacity: 0.27,
-                  borderRadius: radius(2),
-                  borderWidth: lineWidth(),
-                  borderColor: C.text,
+                  fontSize: desktop ? 10 : 12,
+                  lineHeight: desktop ? 11 : 16,
+                  height: desktop ? undefined : 16,
+                  color: C.muted,
+                  ...ellipsis,
                 }}
-              />
-            </If>
-          </View>
+              >
+                {label()}
+              </Text>
+            )}
+          </Each>
         </View>
+        <View
+          focusable
+          accessibilityLabel={trackLabel()}
+          onLayout={({ bounds }) => width.set(bounds.size.width)}
+          onBlur={() => focusedKey.set(null)}
+          onKeyDown={(event) => {
+            if (event.key === 'ArrowLeft') {
+              stepFocus(-1);
+            } else if (event.key === 'ArrowRight') {
+              stepFocus(1);
+            } else if (event.key === 'Enter' || event.key === ' ') {
+              const key = focusedKey() ?? props.selectedKey();
+              if (key) props.jump(key);
+            } else if (event.key === 'Escape' && props.selection() !== null) {
+              props.select(null);
+            }
+          }}
+          {...pan.panHandlers}
+          style={{
+            position: 'relative',
+            flex: 1,
+            minWidth: 0,
+            overflow: 'hidden',
+            cursor: desktop ? 'crosshair' : 'default',
+          }}
+          focusStyle={quietFocusStyle()}
+        >
+          <Canvas
+            accessibilityElementsHidden
+            style={[
+              { position: 'absolute', left: 0, top: 0, width: width(), height: trackHeight },
+              { pointerEvents: 'none' },
+            ]}
+            draw={drawTimeline}
+          />
+        </View>
+        <If when={props.timeline().spans.length > 2}>
+          <View
+            style={{
+              width: desktop ? (isZoomed() ? 64 : 44) : isZoomed() ? 72 : 48,
+              borderLeftWidth: lineWidth(),
+              borderLeftColor: C.lineSoft,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 2,
+              paddingHorizontal: 3,
+            }}
+          >
+            <If when={isZoomed()}>
+              <Button
+                accessibilityLabel={tr('Reset timeline zoom')}
+                tooltip={textTooltip(() => tr('Reset timeline zoom'))}
+                onPress={() => zoom.set(null)}
+                style={{
+                  width: 18,
+                  height: 18,
+                  borderRadius: radius(4),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
+                focusStyle={quietFocusStyle()}
+              >
+                <Icon name="refresh" size={11} color={C.secondary} />
+              </Button>
+            </If>
+            <Button
+              accessibilityLabel={tr('Zoom out timeline')}
+              tooltip={textTooltip(() => tr('Zoom out timeline'))}
+              disabled={!isZoomed()}
+              onPress={() => zoomBy(2)}
+              style={{
+                width: 18,
+                height: 18,
+                borderRadius: radius(4),
+                alignItems: 'center',
+                justifyContent: 'center',
+                opacity: isZoomed() ? 1 : 0.35,
+              }}
+              hoverStyle={quietHoverStyle()}
+              activeStyle={quietActiveStyle()}
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name="minus" size={11} color={C.secondary} />
+            </Button>
+            <Button
+              accessibilityLabel={tr('Zoom in timeline')}
+              tooltip={textTooltip(() => tr('Zoom in timeline'))}
+              disabled={span() <= 2}
+              onPress={() => zoomBy(0.5)}
+              style={{
+                width: 18,
+                height: 18,
+                borderRadius: radius(4),
+                alignItems: 'center',
+                justifyContent: 'center',
+                opacity: span() <= 2 ? 0.35 : 1,
+              }}
+              hoverStyle={quietHoverStyle()}
+              activeStyle={quietActiveStyle()}
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name="plus" size={11} color={C.secondary} />
+            </Button>
+          </View>
+        </If>
       </View>
     </If>
   );
@@ -445,9 +899,13 @@ export function TrajectoryOverview(props: {
 
 export function TrajectoryTurn(props: {
   turn(): TurnPresentation;
+  turnIndex(): number;
+  recordCount(): number;
   opening(): Row | undefined;
   collapsed(): boolean;
   canFold(): boolean;
+  active(): boolean;
+  dimmed(): boolean;
   toggle(): void;
 }) {
   const title = () => {
@@ -455,42 +913,168 @@ export function TrajectoryTurn(props: {
     const text = opening?.role === 'user' ? oneLine(opening.text) : '';
     return text || timeOfDay(props.turn().timing?.startedAt) || tr('Execution turn');
   };
-  const summary = () => {
-    const turn = props.turn();
-    const outcome = turnOutcome(turn);
-    const time = turn.timing;
-    const status =
-      outcome === 'failed'
-        ? tr('Failed')
-        : outcome === 'aborted'
-          ? tr('Stopped')
-          : outcome === 'completed'
-            ? tr('Completed')
-            : turn.active
-              ? tr('Working…')
-              : '';
-    const duration = time?.finished ? formatDuration(time.finished.at - time.startedAt) : '';
-    return [status, duration].filter(Boolean).join(' · ');
+  const outcome = () => turnOutcome(props.turn());
+  const statusColor = () => {
+    const state = outcome();
+    if (state === 'failed') return C.danger;
+    if (state === 'aborted') return C.warning;
+    if (state === 'completed') return C.success;
+    return props.turn().active ? C.accent : C.muted;
   };
+  const statusLabel = () => {
+    const state = outcome();
+    if (state === 'failed') return tr('Failed');
+    if (state === 'aborted') return tr('Stopped');
+    if (state === 'completed') return tr('Completed');
+    return props.turn().active ? tr('Working…') : '';
+  };
+  const durationLabel = () => {
+    const time = props.turn().timing;
+    return time?.finished ? formatDuration(time.finished.at - time.startedAt, 'tenths') : '';
+  };
+  const turnNum = () => props.turnIndex();
+  const active = () => props.active();
+  const desktop = platform.idiom !== 'terminal';
+  const dimText = () => !desktop && props.dimmed();
+
   return (
-    <View style={{ backgroundColor: C.surface, paddingHorizontal: 4, marginTop: 4 }}>
-      <Disclosure
-        label={tr('Execution turn')}
-        open={!props.collapsed()}
-        foldable={props.canFold()}
+    <View
+      style={{
+        position: 'relative',
+        marginTop: turnNum() > 1 ? (desktop ? 6 : 0) : 0,
+        borderTopWidth: turnNum() > 1 ? (desktop ? 2 : 1) : 0,
+        borderTopColor: C.line,
+        borderBottomWidth: lineWidth(),
+        borderBottomColor: C.lineSoft,
+        backgroundColor: C.surface,
+        opacity: desktop && props.dimmed() ? dimmedOpacity() : 1,
+      }}
+    >
+      <If when={active()}>
+        <View
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: 2,
+            backgroundColor: C.accent,
+          }}
+        />
+      </If>
+      <Button
+        accessibilityLabel={tr('Turn {n}', { n: turnNum() }) + ' · ' + title()}
+        disabled={!props.canFold()}
         onPress={props.toggle}
-        trailing={<Text style={{ ...captionTextStyle, color: C.muted }}>{summary()}</Text>}
+        style={{
+          height: desktop ? 28 : 16,
+          paddingLeft: 10,
+          paddingRight: 12,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 7,
+          backgroundColor: 'transparent',
+          borderRadius: 0,
+        }}
+        hoverStyle={quietHoverStyle()}
+        activeStyle={quietActiveStyle()}
+        focusStyle={quietFocusStyle()}
       >
-        <Text style={{ ...captionTextStyle, ...ellipsis, color: C.text, flex: 1, minWidth: 0 }}>
+        <If when={props.canFold()}>
+          <Icon name={props.collapsed() ? 'right' : 'down'} size={12} color={C.muted} />
+        </If>
+        <View
+          style={{
+            height: desktop ? 18 : 16,
+            paddingHorizontal: 5,
+            borderRadius: radius(4),
+            backgroundColor: active()
+              ? surfaceTint(C.surface, C.accent, isDark() ? 0.22 : 0.14)
+              : C.raised,
+            justifyContent: 'center',
+            flexShrink: 0,
+          }}
+        >
+          <Text
+            style={{
+              ...codeTextStyle,
+              fontSize: 10,
+              lineHeight: desktop ? 13 : 16,
+              fontWeight: fontWeights.semibold,
+              color: dimText() ? C.muted : active() ? C.accentText : C.secondary,
+            }}
+          >
+            {tr('Turn {n}', { n: turnNum() })}
+          </Text>
+        </View>
+        <Text
+          style={{
+            fontSize: 12,
+            lineHeight: 16,
+            fontWeight: fontWeights.medium,
+            color: dimText() ? C.muted : C.text,
+            flex: 1,
+            minWidth: 0,
+            ...ellipsis,
+          }}
+        >
           {title()}
         </Text>
-      </Disclosure>
+        <If when={props.collapsed() && props.recordCount() > 0}>
+          <Text
+            style={{ fontSize: 11, lineHeight: desktop ? 14 : 16, color: C.muted, flexShrink: 0 }}
+          >
+            {'… ' + tr('{count} records', { count: props.recordCount() })}
+          </Text>
+        </If>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          <If when={statusLabel().length > 0}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: dimText() ? C.muted : statusColor(),
+                }}
+              />
+              <Text
+                style={{
+                  fontSize: 11,
+                  lineHeight: desktop ? 14 : 16,
+                  color: dimText() ? C.muted : outcome() === 'failed' ? C.danger : C.muted,
+                }}
+              >
+                {statusLabel()}
+              </Text>
+            </View>
+          </If>
+          <If when={durationLabel().length > 0}>
+            <Text
+              style={{
+                ...codeTextStyle,
+                fontSize: 11,
+                lineHeight: desktop ? 14 : 16,
+                color: C.muted,
+              }}
+            >
+              {durationLabel()}
+            </Text>
+          </If>
+        </View>
+      </Button>
     </View>
   );
 }
 
-const requestLabel = (request: AgentHistoryRequest) =>
-  request.purpose === 'summary' ? tr('Compaction request') : tr('Model request');
+const requestLabel = (request: AgentHistoryRequest, index?: number) => {
+  if (index != null) {
+    return request.purpose === 'summary'
+      ? tr('Compaction #{n}', { n: index })
+      : tr('Request #{n}', { n: index });
+  }
+  return request.purpose === 'summary' ? tr('Compaction request') : tr('Model request');
+};
 
 function requestStatus(request: AgentHistoryRequest): string {
   switch (request.retry?.kind) {
@@ -515,222 +1099,968 @@ function requestStatus(request: AgentHistoryRequest): string {
   }
 }
 
+function requestDotColor(request: AgentHistoryRequest): string {
+  if (request.retry?.kind === 'scheduled' || request.retry?.kind === 'started') return C.warning;
+  switch (request.finished?.outcome) {
+    case 'success':
+      return C.success;
+    case 'error':
+      return C.danger;
+    case 'aborted':
+      return C.warning;
+    case 'unknown':
+      return C.muted;
+    default:
+      return C.accent;
+  }
+}
+
 export function TrajectoryRequest(props: {
   request(): AgentHistoryRequest;
+  requestIndex(): number;
   selected(): boolean;
+  activeTurn(): boolean;
+  dimmed(): boolean;
+  hasFoldColumn(): boolean;
   select(): void;
 }) {
-  const summary = () => {
-    const { modelId, finished } = props.request();
-    return finished?.diagnostic ? `${modelId} · ${oneLine(finished.diagnostic)}` : modelId;
+  const desktop = platform.idiom !== 'terminal';
+  const isError = () => props.request().finished?.outcome === 'error';
+  const badgeWidth = () => badgeColumnWidth(desktop);
+  const dimText = () => !desktop && props.dimmed() && !props.selected();
+
+  const tokenSummary = () => {
+    const usage = props.request().finished?.usage;
+    if (!usage) return '';
+    const parts: string[] = [];
+    if (usage.input_tokens != null) parts.push('↑' + formatCompactCount(usage.input_tokens));
+    if (usage.output_tokens != null) parts.push('↓' + formatCompactCount(usage.output_tokens));
+    return parts.join(' ');
   };
+
+  const timingSummary = () => {
+    const { startedAt, firstTokenAt, finished } = props.request();
+    const parts: string[] = [];
+    const ttft = firstTokenLatency(startedAt, firstTokenAt);
+    if (ttft) parts.push('TTFT ' + ttft);
+    if (startedAt != null && finished) {
+      parts.push(formatDuration(Math.max(0, finished.at - startedAt), 'tenths'));
+    } else if (!finished) {
+      parts.push(requestStatus(props.request()));
+    }
+    return parts.join(' · ');
+  };
+
+  const selectedBg = () =>
+    desktop
+      ? surfaceTint(C.background, isError() ? C.danger : C.accent, isDark() ? 0.14 : 0.08)
+      : C.raised;
+
   return (
-    <Button
-      accessibilityLabel={tr('Inspect model request {model}', { model: props.request().modelId })}
-      selected={props.selected()}
-      onPress={props.select}
+    <View
       style={{
-        ...controlStyle(),
-        backgroundColor: props.selected() ? layered(C.surface, 'selected') : C.surface,
-        width: '100%',
-        borderRadius: 0,
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 8,
-        borderBottomWidth: 1,
+        position: 'relative',
+        borderBottomWidth: lineWidth(),
         borderBottomColor: C.lineSoft,
+        backgroundColor: props.selected() ? selectedBg() : C.background,
+        opacity: desktop && props.dimmed() && !props.selected() ? dimmedOpacity() : 1,
       }}
-      surface="filled"
-      fill={C.surface}
-      focusStyle={quietFocusStyle()}
     >
-      <Icon name="bot" color={C.muted} />
-      <Text style={{ ...captionTextStyle, color: C.muted }}>{requestLabel(props.request())}</Text>
-      <Text style={{ ...captionTextStyle, ...ellipsis, color: C.text, flex: 1, minWidth: 0 }}>
-        {summary()}
-      </Text>
-      <Text style={{ ...captionTextStyle, color: C.muted }}>{requestStatus(props.request())}</Text>
-    </Button>
+      <If when={props.activeTurn() && !props.selected()}>
+        <View
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: 2,
+            backgroundColor: desktop
+              ? surfaceTint(C.background, C.accent, isDark() ? 0.45 : 0.35)
+              : C.accent,
+          }}
+        />
+      </If>
+      <If when={props.selected()}>
+        <View
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: 3,
+            backgroundColor: isError() ? C.danger : C.accent,
+          }}
+        />
+      </If>
+      <Button
+        accessibilityLabel={tr('Inspect model request {model}', { model: props.request().modelId })}
+        selected={props.selected()}
+        onPress={props.select}
+        style={{
+          height: desktop ? 24 : 16,
+          width: '100%',
+          borderRadius: 0,
+          paddingLeft: 10 + (props.hasFoldColumn() ? foldColumnWidth(desktop) + 4 : 0),
+          paddingRight: 12,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 10,
+          backgroundColor: 'transparent',
+        }}
+        hoverStyle={quietHoverStyle()}
+        activeStyle={quietActiveStyle()}
+        focusStyle={quietFocusStyle()}
+      >
+        <View
+          style={{
+            width: badgeWidth(),
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'flex-end',
+            gap: 5,
+            flexShrink: 0,
+          }}
+        >
+          <View
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: 3,
+              backgroundColor: dimText() ? C.muted : requestDotColor(props.request()),
+              flexShrink: 0,
+            }}
+          />
+          <Text
+            style={{
+              ...codeTextStyle,
+              fontSize: 10,
+              lineHeight: desktop ? 13 : 16,
+              color: dimText() ? C.muted : isError() ? C.danger : C.muted,
+              flexShrink: 1,
+              minWidth: 0,
+              ...ellipsis,
+            }}
+          >
+            {requestLabel(props.request(), props.requestIndex())}
+          </Text>
+        </View>
+        <View
+          style={{
+            flex: 1,
+            minWidth: 0,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+          }}
+        >
+          <Text
+            style={{
+              ...codeTextStyle,
+              fontSize: 11,
+              lineHeight: desktop ? 14 : 16,
+              color: dimText() ? C.muted : C.secondary,
+              flexShrink: 1,
+              minWidth: 0,
+              ...ellipsis,
+            }}
+          >
+            {props.request().modelId}
+          </Text>
+          <If when={Boolean(props.request().finished?.diagnostic)}>
+            <Text
+              style={{
+                fontSize: 11,
+                lineHeight: desktop ? 14 : 16,
+                color: dimText() ? C.muted : isError() ? C.danger : C.warning,
+                flex: 1,
+                minWidth: 0,
+                ...ellipsis,
+              }}
+            >
+              {oneLine(props.request().finished!.diagnostic!)}
+            </Text>
+          </If>
+        </View>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          <If when={tokenSummary().length > 0}>
+            <Text
+              style={{
+                ...codeTextStyle,
+                fontSize: 10.5,
+                lineHeight: desktop ? 14 : 16,
+                color: C.muted,
+              }}
+            >
+              {tokenSummary()}
+            </Text>
+          </If>
+          <If when={timingSummary().length > 0}>
+            <Text
+              style={{
+                ...codeTextStyle,
+                fontSize: 10.5,
+                lineHeight: desktop ? 14 : 16,
+                color: dimText() ? C.muted : isError() ? C.danger : C.muted,
+              }}
+            >
+              {timingSummary()}
+            </Text>
+          </If>
+        </View>
+      </Button>
+    </View>
   );
 }
 
+type InspectorTab = { id: string; label: string };
+
 function Inspector(props: {
+  kind?: () => TrajectoryRecordKind | 'request';
   title(): string;
-  subtitle(): string;
+  subtitle?(): string;
+  subtitleColor?(): string;
+  tabs?: () => InspectorTab[];
+  activeTab?: () => string;
+  onSelectTab?: (id: string) => void;
   close(): void;
   children: JSX.Element;
 }) {
+  const desktop = platform.idiom !== 'terminal';
   return (
-    <View style={{ flex: 1, minHeight: 0, minWidth: 0, backgroundColor: C.surface }}>
+    <View style={{ flex: 1, minHeight: 0, minWidth: 0, backgroundColor: C.panel }}>
       <View
         style={{
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
-          paddingHorizontal: 8,
-          borderBottomWidth: 1,
+          height: desktop ? 38 : 24,
+          paddingLeft: 12,
+          paddingRight: 8,
+          borderBottomWidth: lineWidth(),
           borderBottomColor: C.lineSoft,
         }}
       >
-        <Text style={{ ...captionTextStyle, ...ellipsis, color: C.text, flex: 1, minWidth: 0 }}>
+        <If when={props.kind !== undefined}>
+          <KindBadge kind={props.kind!} />
+        </If>
+        <Text
+          style={{
+            fontSize: 12.5,
+            lineHeight: 17,
+            fontWeight: fontWeights.semibold,
+            ...ellipsis,
+            color: C.text,
+            flex: 1,
+            minWidth: 0,
+          }}
+        >
           {props.title()}
         </Text>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{props.subtitle()}</Text>
+        <If when={Boolean(props.subtitle?.())}>
+          <Text
+            style={{
+              ...codeTextStyle,
+              fontSize: 11,
+              lineHeight: 14,
+              color: props.subtitleColor?.() ?? C.muted,
+              flexShrink: 0,
+            }}
+          >
+            {props.subtitle?.()}
+          </Text>
+        </If>
         <IconButton icon="close" label={tr('Close record details')} onPress={props.close} />
       </View>
-      <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ padding: 8 }}>
-        {props.children}
+      <If when={Boolean(props.tabs && props.tabs().length > 0)}>
+        <View
+          role="tablist"
+          style={{
+            flexDirection: 'row',
+            alignItems: 'stretch',
+            height: desktop ? 32 : 20,
+            paddingHorizontal: 8,
+            gap: 2,
+            borderBottomWidth: lineWidth(),
+            borderBottomColor: C.lineSoft,
+          }}
+        >
+          <Each of={props.tabs!()} key={(tab) => tab.id}>
+            {(tab) => {
+              const active = () => props.activeTab?.() === tab().id;
+              return (
+                <Button
+                  role="tab"
+                  selected={active()}
+                  accessibilityLabel={tab().label}
+                  onPress={() => props.onSelectTab?.(tab().id)}
+                  style={{
+                    position: 'relative',
+                    paddingHorizontal: 9,
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                    borderRadius: 0,
+                    backgroundColor: 'transparent',
+                  }}
+                  hoverStyle={quietHoverStyle()}
+                  activeStyle={quietActiveStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      lineHeight: 16,
+                      fontWeight: active() ? fontWeights.medium : fontWeights.regular,
+                      color: active() ? C.accentText : C.muted,
+                    }}
+                  >
+                    {tab().label}
+                  </Text>
+                  <If when={active()}>
+                    <View
+                      style={{
+                        position: 'absolute',
+                        left: 8,
+                        right: 8,
+                        bottom: 0,
+                        height: 2,
+                        borderRadius: 1,
+                        backgroundColor: C.accent,
+                      }}
+                    />
+                  </If>
+                </Button>
+              );
+            }}
+          </Each>
+        </View>
+      </If>
+      <Scroll style={{ flex: 1, minHeight: 0 }}>
+        <View style={{ padding: 12, gap: 10 }}>{props.children}</View>
       </Scroll>
+    </View>
+  );
+}
+
+function MetricRow(props: { label: string; value: string | number; accent?: string }) {
+  return (
+    <View
+      style={{
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        gap: 12,
+        paddingVertical: 3,
+      }}
+    >
+      <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>{props.label}</Text>
+      <If
+        when={typeof props.value === 'number'}
+        else={
+          <Text
+            style={{
+              ...codeTextStyle,
+              fontSize: 12,
+              lineHeight: 16,
+              color: props.accent ?? C.text,
+              userSelect: 'text',
+            }}
+          >
+            {props.value}
+          </Text>
+        }
+      >
+        <TokenCount
+          label={props.label}
+          value={props.value as number}
+          style={{ ...codeTextStyle, fontSize: 12, lineHeight: 16, color: props.accent ?? C.text }}
+        />
+      </If>
+    </View>
+  );
+}
+
+function InspectorSection(props: { title: string; children: JSX.Element }) {
+  return (
+    <View
+      style={{
+        padding: 10,
+        borderRadius: radius(8),
+        backgroundColor: C.surface,
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
+        gap: 4,
+      }}
+    >
+      <Text
+        style={{
+          fontSize: 11,
+          lineHeight: 14,
+          fontWeight: fontWeights.semibold,
+          color: C.secondary,
+          marginBottom: 2,
+        }}
+      >
+        {props.title}
+      </Text>
+      {props.children}
     </View>
   );
 }
 
 export function TrajectoryRequestInspector(props: {
   request(): AgentHistoryRequest;
+  requestIndex?(): number;
   close(): void;
 }) {
-  const metrics = () => {
-    const { startedAt, firstTokenAt, finished, estimatedInputTokens, contextWindow, inputLimit } =
-      props.request();
-    const usage = finished?.usage;
+  const timingRows = computed(() => {
+    const { startedAt, firstTokenAt, finished } = props.request();
+    const totalMs =
+      startedAt != null && finished ? Math.max(0, finished.at - startedAt) : undefined;
+    const ttftMs =
+      startedAt != null && firstTokenAt != null && firstTokenAt >= startedAt
+        ? firstTokenAt - startedAt
+        : undefined;
+    const genMs =
+      firstTokenAt != null && finished && finished.at >= firstTokenAt
+        ? finished.at - firstTokenAt
+        : undefined;
+    const outTokens = finished?.usage?.output_tokens ?? undefined;
+    const throughput =
+      outTokens != null && outTokens > 0 && genMs != null && genMs >= 50
+        ? tr('{speed} tok/s', { speed: formatDecimal((outTokens * 1000) / genMs, 1, 1) })
+        : undefined;
+
     return [
-      { label: tr('Started at'), value: startedAt == null ? undefined : timeOfDay(startedAt) },
-      { label: tr('Finished at'), value: finished ? timeOfDay(finished.at) : undefined },
+      {
+        label: tr('Started at'),
+        value: startedAt == null ? undefined : timelineTime(startedAt, true),
+      },
+      {
+        label: tr('Finished at'),
+        value: finished ? timelineTime(finished.at, true) : undefined,
+      },
       {
         label: tr('Duration'),
-        value:
-          startedAt != null && finished
-            ? formatDuration(Math.max(0, finished.at - startedAt), 'milliseconds')
-            : undefined,
+        value: totalMs != null ? formatDuration(totalMs, 'milliseconds') : undefined,
       },
-      { label: tr('First token latency'), value: firstTokenLatency(startedAt, firstTokenAt) },
+      {
+        label: tr('First token latency'),
+        value: ttftMs != null ? formatDuration(ttftMs, 'milliseconds') : undefined,
+      },
+      {
+        label: tr('Generation'),
+        value: genMs != null ? formatDuration(genMs, 'milliseconds') : undefined,
+      },
+      { label: tr('Throughput'), value: throughput },
+    ].filter((row): row is { label: string; value: string } => row.value !== undefined);
+  });
+
+  const usageRows = computed(() => {
+    const { estimatedInputTokens, contextWindow, inputLimit, finished } = props.request();
+    const usage = finished?.usage;
+    return [
+      { label: tr('Input tokens'), value: usage?.input_tokens },
+      { label: tr('Cache read tokens'), value: usage?.cache_read_tokens },
+      { label: tr('Cache write tokens'), value: usage?.cache_write_tokens },
+      { label: tr('Output tokens'), value: usage?.output_tokens },
+      { label: tr('Reasoning tokens'), value: usage?.reasoning_tokens },
       { label: tr('Estimated input tokens'), value: estimatedInputTokens },
       { label: tr('Context window (tokens)'), value: contextWindow },
       { label: tr('Effective input limit'), value: inputLimit },
-      { label: tr('Input tokens'), value: usage?.input_tokens },
-      { label: tr('Output tokens'), value: usage?.output_tokens },
-      { label: tr('Reasoning tokens'), value: usage?.reasoning_tokens },
-      { label: tr('Cache read tokens'), value: usage?.cache_read_tokens },
-      { label: tr('Cache write tokens'), value: usage?.cache_write_tokens },
-    ].filter(({ value }) => value != null);
-  };
+    ].filter((row): row is { label: string; value: number } => row.value != null);
+  });
+
+  const tokenBarSegments = computed(() => {
+    const { violet, slate } = semanticSeries();
+    const colorOf = {
+      input: C.accent,
+      cacheRead: C.success,
+      cacheWrite: C.warning,
+      output: violet,
+      reasoning: slate,
+    } as const;
+    return trajectoryTokenBreakdown(props.request().finished?.usage).map((seg) => ({
+      ...seg,
+      color: colorOf[seg.key],
+    }));
+  });
+
+  const isError = () => props.request().finished?.outcome === 'error';
+
   return (
     <Inspector
-      title={() => requestLabel(props.request())}
+      kind={() => (props.request().purpose === 'summary' ? 'compaction' : 'request')}
+      title={() => requestLabel(props.request(), props.requestIndex?.())}
       subtitle={() => requestStatus(props.request())}
+      subtitleColor={() => requestDotColor(props.request())}
       close={props.close}
     >
-      <View style={{ gap: 6, paddingHorizontal: 4 }}>
-        <Text style={{ ...captionTextStyle, color: C.text }}>{props.request().modelId}</Text>
-        <If when={props.request().finished?.diagnostic}>
-          <Text style={{ ...captionTextStyle, color: C.warning, userSelect: 'text' }}>
-            {props.request().finished?.diagnostic}
+      <View style={{ gap: 10 }}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+            borderRadius: radius(6),
+            backgroundColor: C.surface,
+            borderWidth: lineWidth(),
+            borderColor: C.lineSoft,
+          }}
+        >
+          <View
+            style={{
+              width: 7,
+              height: 7,
+              borderRadius: 4,
+              backgroundColor: requestDotColor(props.request()),
+            }}
+          />
+          <Text
+            style={{
+              ...codeTextStyle,
+              fontSize: 12,
+              lineHeight: 16,
+              color: C.text,
+              flex: 1,
+              minWidth: 0,
+              userSelect: 'text',
+              ...ellipsis,
+            }}
+          >
+            {props.request().modelId}
           </Text>
+        </View>
+
+        <If when={Boolean(props.request().finished?.diagnostic)}>
+          <View
+            style={{
+              padding: 9,
+              borderRadius: radius(6),
+              backgroundColor: surfaceTint(
+                C.surface,
+                isError() ? C.danger : C.warning,
+                isDark() ? 0.16 : 0.1,
+              ),
+              borderWidth: lineWidth(),
+              borderColor: isError() ? C.danger : C.warning,
+            }}
+          >
+            <Text
+              style={{
+                ...codeTextStyle,
+                fontSize: 11.5,
+                lineHeight: 16,
+                color: isError() ? C.danger : C.warning,
+                userSelect: 'text',
+              }}
+            >
+              {props.request().finished!.diagnostic!}
+            </Text>
+          </View>
         </If>
-        <Each of={metrics()} key={(metric) => metric.label}>
-          {(metric) => (
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>{metric().label}</Text>
-              <If
-                when={typeof metric().value === 'number'}
-                else={<Text style={{ ...captionTextStyle, color: C.text }}>{metric().value}</Text>}
+
+        <If when={timingRows().length > 0}>
+          <InspectorSection title={tr('Timing')}>
+            <Each of={timingRows()} key={(row) => row.label}>
+              {(row) => <MetricRow label={row().label} value={row().value} />}
+            </Each>
+          </InspectorSection>
+        </If>
+
+        <If when={usageRows().length > 0}>
+          <InspectorSection title={tr('Token usage')}>
+            <If when={tokenBarSegments().length > 0}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  height: 6,
+                  borderRadius: 3,
+                  overflow: 'hidden',
+                  backgroundColor: C.raised,
+                  marginBottom: 6,
+                  gap: 1,
+                }}
               >
-                <TokenCount
-                  label={metric().label}
-                  value={metric().value as number}
-                  style={captionTextStyle}
-                />
-              </If>
-            </View>
-          )}
-        </Each>
+                <Each of={tokenBarSegments()} key={(seg) => seg.key}>
+                  {(seg) => (
+                    <View
+                      style={{
+                        flex: seg().share,
+                        backgroundColor: seg().color,
+                        minWidth: 2,
+                      }}
+                    />
+                  )}
+                </Each>
+              </View>
+            </If>
+            <Each of={usageRows()} key={(row) => row.label}>
+              {(row) => <MetricRow label={row().label} value={row().value} />}
+            </Each>
+          </InspectorSection>
+        </If>
       </View>
     </Inspector>
   );
 }
 
+function toolTargetSummary(row: Row): string {
+  const target = row.tool?.call?.externalTarget;
+  if (target) {
+    switch (target.kind) {
+      case 'command':
+        return oneLine(target.command);
+      case 'file':
+        return target.path;
+      case 'search':
+        return target.query;
+    }
+  }
+  return '';
+}
+
+function toolStatusLabel(row: Row): string {
+  const result = row.tool?.result;
+  if (!result) return '';
+  if (result.settlement === 'rejected') return tr('Rejected');
+  if (result.settlement === 'unknown') return tr('Unknown');
+  if (result.isError) return tr('Error');
+  return tr('Completed');
+}
+
+function toolResultSummary(
+  row: Row,
+  progress: ToolActivity['phase'] | null,
+): { text: string; tone: 'muted' | 'danger' | 'warning' } | null {
+  const result = row.tool?.result;
+  if (result) {
+    if (result.settlement === 'rejected') return { text: tr('Rejected'), tone: 'warning' };
+    if (result.settlement === 'unknown') return { text: tr('Unknown'), tone: 'warning' };
+    if (result.isError) return { text: tr('Error'), tone: 'danger' };
+    const imageCount = (result.images ?? 0) + (result.image ? 1 : 0);
+    if (imageCount > 0) return { text: String(imageCount) + ' img', tone: 'muted' };
+    return null;
+  }
+  if (progress === 'running' || (progress === 'preparing' && row.tool?.call?.dispatched)) {
+    return { text: tr('Running tool'), tone: 'muted' };
+  }
+  if (progress === 'preparing') {
+    return { text: tr('Preparing tool'), tone: 'muted' };
+  }
+  return null;
+}
+
 export function TrajectoryRecord(props: {
   row(): Row;
+  timing?: () => ToolRowTiming | undefined;
   selected(): boolean;
+  activeTurn(): boolean;
+  dimmed(): boolean;
+  hasFoldColumn(): boolean;
   progress(): ToolActivity['phase'] | null;
   select(): void;
   canFold(): boolean;
   folded(): boolean;
+  subcallCount(): number;
   toggle?(): void;
 }) {
   const plugins = viewRuntimeContext();
-  const summary = () => {
-    const row = props.row();
-    return row.tool ? trajectoryLabel(row, plugins) : oneLine(row.text);
-  };
-  const status = () => {
-    const row = props.row();
-    if (row.tool?.result?.settlement === 'unknown') return tr('Unknown');
-    if (row.tool?.result?.settlement === 'rejected') return tr('Rejected');
-    if (row.tool?.result?.isError || row.role === 'failure') return tr('Error');
-    if (
-      props.progress() === 'running' ||
-      (props.progress() === 'preparing' && row.tool?.call?.dispatched)
-    )
-      return tr('Running tool');
-    if (props.progress() === 'preparing') return tr('Preparing tool');
-    return timestamp(row);
-  };
+  const desktop = platform.idiom !== 'terminal';
+  const kind = () => trajectoryRecordKind(props.row());
+  const isTool = () => kind() === 'tool' || kind() === 'subtool';
+  const isError = () =>
+    Boolean(
+      props.row().tool?.result?.isError ||
+        props.row().tool?.result?.settlement === 'rejected' ||
+        props.row().role === 'failure',
+    );
   const depth = () => Math.min(3, props.row().tool?.call?.ancestorToolUseIds.length ?? 0);
+  const badgeWidth = () => badgeColumnWidth(desktop);
+  const dimText = () => !desktop && props.dimmed() && !props.selected();
+
+  const primaryText = () => {
+    const row = props.row();
+    if (row.tool) return trajectoryLabel(row, plugins);
+    return oneLine(row.text) || trajectoryRole(row);
+  };
+
+  const secondaryText = () => {
+    const row = props.row();
+    if (!row.tool) return '';
+    const target = toolTargetSummary(row);
+    if (target && target !== primaryText()) return target;
+    const raw = oneLine(row.text);
+    if (raw && raw !== primaryText()) return raw;
+    return '';
+  };
+
+  const inlineResult = () => toolResultSummary(props.row(), props.progress());
+  const attachmentCount = () => props.row().attachments?.length ?? 0;
+
+  const selectedBg = () =>
+    desktop
+      ? surfaceTint(C.background, isError() ? C.danger : C.accent, isDark() ? 0.14 : 0.08)
+      : C.raised;
+
   return (
     <View
       style={{
+        position: 'relative',
         flexDirection: 'row',
         alignItems: 'center',
-        borderBottomWidth: 1,
+        height: desktop ? 30 : 16,
+        borderBottomWidth: lineWidth(),
         borderBottomColor: C.lineSoft,
+        backgroundColor: props.selected() ? selectedBg() : C.background,
+        opacity: desktop && props.dimmed() && !props.selected() ? dimmedOpacity() : 1,
       }}
     >
+      <If when={props.activeTurn() && !props.selected()}>
+        <View
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: 2,
+            backgroundColor: desktop
+              ? surfaceTint(C.background, C.accent, isDark() ? 0.45 : 0.35)
+              : C.accent,
+          }}
+        />
+      </If>
+      <If when={props.selected()}>
+        <View
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: 3,
+            backgroundColor: isError() ? C.danger : C.accent,
+          }}
+        />
+      </If>
+      <If when={props.hasFoldColumn()}>
+        <View
+          style={{
+            width: foldColumnWidth(desktop),
+            marginLeft: 10,
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'flex-start',
+            flexShrink: 0,
+          }}
+        >
+          <If when={props.canFold()}>
+            <Button
+              accessibilityLabel={
+                props.folded() ? tr('Expand tool subcalls') : tr('Collapse tool subcalls')
+              }
+              tooltip={textTooltip(() =>
+                props.folded() ? tr('Expand tool subcalls') : tr('Collapse tool subcalls'),
+              )}
+              onPress={props.toggle!}
+              style={{
+                height: desktop ? 19 : 16,
+                paddingHorizontal: 3,
+                borderRadius: radius(4),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 2,
+                backgroundColor: props.folded() ? C.surface : 'transparent',
+              }}
+              hoverStyle={quietHoverStyle()}
+              activeStyle={quietActiveStyle()}
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name={props.folded() ? 'right' : 'down'} size={11} color={C.muted} />
+              <If when={props.subcallCount() > 0}>
+                <Text
+                  style={{
+                    ...codeTextStyle,
+                    fontSize: 10,
+                    lineHeight: desktop ? 13 : 16,
+                    color: C.muted,
+                  }}
+                >
+                  {String(props.subcallCount())}
+                </Text>
+              </If>
+            </Button>
+          </If>
+        </View>
+      </If>
       <Button
         accessibilityLabel={tr('Inspect {record}', {
           record: trajectoryLabel(props.row(), plugins),
         })}
-        tooltip={textTooltip(summary)}
+        tooltip={textTooltip(() => {
+          const secondary = secondaryText();
+          return secondary ? primaryText() + ' — ' + secondary : primaryText();
+        })}
         selected={props.selected()}
         onPress={props.select}
         style={{
-          ...controlStyle(),
-          backgroundColor: props.selected() ? layered(C.background, 'selected') : C.background,
+          height: '100%',
           flex: 1,
           minWidth: 0,
           borderRadius: 0,
-          paddingLeft: 8 + 12 * depth(),
-          paddingRight: 8,
+          paddingLeft: props.hasFoldColumn() ? 4 : 10,
+          paddingRight: 12,
           flexDirection: 'row',
           alignItems: 'center',
-          gap: 8,
+          gap: 10,
+          backgroundColor: 'transparent',
         }}
-        surface="filled"
-        fill={C.background}
+        hoverStyle={quietHoverStyle()}
+        activeStyle={quietActiveStyle()}
         focusStyle={quietFocusStyle()}
       >
-        <Text
+        <View
           style={{
-            ...captionTextStyle,
-            ...ellipsis,
-            width: platform.idiom === 'terminal' ? 80 : 108,
-            color: C.muted,
+            width: badgeWidth(),
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'flex-end',
+            flexShrink: 0,
           }}
         >
-          {trajectoryRole(props.row())}
+          <KindBadge kind={kind} dimmed={dimText} />
+        </View>
+        <View
+          style={{
+            flex: 1,
+            minWidth: 0,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            paddingLeft: depth() * 14,
+          }}
+        >
+          <If when={depth() > 0}>
+            <View
+              style={{
+                width: 2,
+                height: 14,
+                borderRadius: 1,
+                backgroundColor: C.line,
+                flexShrink: 0,
+              }}
+            />
+          </If>
+          <Text
+            style={{
+              ...(isTool() ? codeTextStyle : {}),
+              fontSize: isTool() ? 12 : 12.5,
+              lineHeight: 16,
+              fontWeight: isTool() ? fontWeights.medium : fontWeights.regular,
+              color: dimText()
+                ? C.muted
+                : kind() === 'failure'
+                  ? C.danger
+                  : kind() === 'thinking'
+                    ? C.secondary
+                    : C.text,
+              flexShrink: secondaryText().length > 0 || inlineResult() !== null ? 0 : 1,
+              maxWidth: secondaryText().length > 0 ? '48%' : undefined,
+              minWidth: 0,
+              ...ellipsis,
+            }}
+          >
+            {primaryText()}
+          </Text>
+          <If when={secondaryText().length > 0}>
+            <Text
+              style={{
+                ...codeTextStyle,
+                fontSize: 11.5,
+                lineHeight: desktop ? 15 : 16,
+                color: dimText() ? C.muted : C.secondary,
+                flex: 1,
+                minWidth: 0,
+                ...ellipsis,
+              }}
+            >
+              {secondaryText()}
+            </Text>
+          </If>
+          <If when={inlineResult() !== null}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                flexShrink: 1,
+                minWidth: 0,
+              }}
+            >
+              <Text style={{ fontSize: 11, lineHeight: desktop ? 14 : 16, color: C.muted }}>→</Text>
+              <Text
+                style={{
+                  ...codeTextStyle,
+                  fontSize: 11.5,
+                  lineHeight: desktop ? 15 : 16,
+                  color: dimText()
+                    ? C.muted
+                    : inlineResult()!.tone === 'danger'
+                      ? C.danger
+                      : inlineResult()!.tone === 'warning'
+                        ? C.warning
+                        : C.secondary,
+                  ...ellipsis,
+                }}
+              >
+                {inlineResult()!.text}
+              </Text>
+            </View>
+          </If>
+          <If when={attachmentCount() > 0}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 2,
+                paddingHorizontal: 5,
+                height: 16,
+                borderRadius: radius(4),
+                backgroundColor: C.surface,
+                flexShrink: 0,
+              }}
+            >
+              <Icon name="paperclip" size={10} color={C.muted} />
+              <Text
+                style={{
+                  ...codeTextStyle,
+                  fontSize: 10,
+                  lineHeight: desktop ? 13 : 16,
+                  color: C.muted,
+                }}
+              >
+                {String(attachmentCount())}
+              </Text>
+            </View>
+          </If>
+        </View>
+        <Text
+          style={{
+            ...codeTextStyle,
+            fontSize: 11,
+            lineHeight: desktop ? 14 : 16,
+            color: C.muted,
+            flexShrink: 0,
+          }}
+        >
+          {(() => {
+            const row = props.row();
+            if (!row.tool) return timestamp(row);
+            const timing = resolveToolTiming(row, props.timing?.());
+            return timeOfDay(timing.startedAt ?? timing.finishedAt);
+          })()}
         </Text>
-        <Text style={{ ...captionTextStyle, ...ellipsis, color: C.text, flex: 1, minWidth: 0 }}>
-          {summary()}
-        </Text>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{status()}</Text>
       </Button>
-      <If when={props.canFold()}>
-        <IconButton
-          icon={props.folded() ? 'right' : 'down'}
-          label={props.folded() ? tr('Expand tool subcalls') : tr('Collapse tool subcalls')}
-          onPress={props.toggle!}
-        />
-      </If>
     </View>
   );
 }
@@ -738,6 +2068,7 @@ export function TrajectoryRecord(props: {
 export function TrajectoryInspector(props: {
   row(): Row;
   rowId: string;
+  timing?: () => ToolRowTiming | undefined;
   sessionId: string;
   through(): number;
   previewImage(image: ImagePreview): void;
@@ -749,25 +2080,156 @@ export function TrajectoryInspector(props: {
 }) {
   const plugins = viewRuntimeContext();
   const viewState: MessageViewState = { expanded: signal(true), sourceMode: signal(false) };
+  const tab = signal<'details' | 'raw'>('details');
+  const kind = () => trajectoryRecordKind(props.row());
+
+  const tabs = () => [
+    { id: 'details', label: tr('Details') },
+    { id: 'raw', label: tr('Raw') },
+  ];
+
+  const resolvedTiming = computed(() => {
+    const row = props.row();
+    return row.tool
+      ? resolveToolTiming(row, props.timing?.())
+      : { startedAt: row.timestamp, finishedAt: undefined, durationMs: undefined };
+  });
+
+  const metaRows = computed(() => {
+    const row = props.row();
+    const timing = resolvedTiming();
+    const rows: Array<{ label: string; value: string }> = [];
+    if (timing.startedAt != null) {
+      rows.push({ label: tr('Started at'), value: timelineTime(timing.startedAt, true) });
+    }
+    if (timing.finishedAt != null) {
+      rows.push({ label: tr('Finished at'), value: timelineTime(timing.finishedAt, true) });
+    }
+    if (timing.durationMs != null) {
+      rows.push({
+        label: tr('Duration'),
+        value: formatDuration(timing.durationMs, 'milliseconds'),
+      });
+    }
+    if (row.tool?.call?.name) {
+      rows.push({ label: tr('Tool'), value: row.tool.call.name });
+    }
+    const status = toolStatusLabel(row);
+    if (status) {
+      rows.push({ label: tr('Status'), value: status });
+    }
+    if (row.attachments && row.attachments.length > 0) {
+      rows.push({ label: tr('Attachments'), value: formatCount(row.attachments.length) });
+    }
+    return rows.filter((entry) => entry.value.length > 0);
+  });
+
   return (
     <Inspector
+      kind={kind}
       title={() => trajectoryLabel(props.row(), plugins)}
-      subtitle={() => timestamp(props.row())}
+      subtitle={() => timeOfDay(resolvedTiming().startedAt ?? resolvedTiming().finishedAt)}
+      tabs={tabs}
+      activeTab={tab}
+      onSelectTab={(id) => tab.set(id as 'details' | 'raw')}
       close={props.close}
     >
-      <MessageRow
-        item={props.row}
-        ownerKey={() => props.rowId}
-        sessionId={props.sessionId}
-        through={props.through}
-        viewState={viewState}
-        previewImage={props.previewImage}
-        previewTerminal={props.previewTerminal}
-        openLink={props.openLink}
-        toolProgress={props.toolProgress}
-        toolMaxHeight={props.maxHeight}
-        userScroll={() => {}}
-      />
+      <If when={tab() === 'details'}>
+        <View style={{ gap: 10 }}>
+          <If when={metaRows().length > 0}>
+            <View
+              style={{
+                flexDirection: 'row',
+                flexWrap: 'wrap',
+                gap: 8,
+                paddingHorizontal: 10,
+                paddingVertical: 7,
+                borderRadius: radius(6),
+                backgroundColor: C.surface,
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+              }}
+            >
+              <Each of={metaRows()} key={(entry) => entry.label}>
+                {(entry) => (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                    <Text style={{ fontSize: 11, lineHeight: 14, color: C.muted }}>
+                      {entry().label}
+                    </Text>
+                    <Text
+                      style={{
+                        ...codeTextStyle,
+                        fontSize: 11,
+                        lineHeight: 14,
+                        color: C.text,
+                        userSelect: 'text',
+                      }}
+                    >
+                      {entry().value}
+                    </Text>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
+          <MessageRow
+            item={props.row}
+            ownerKey={() => props.rowId}
+            sessionId={props.sessionId}
+            through={props.through}
+            viewState={viewState}
+            previewImage={props.previewImage}
+            previewTerminal={props.previewTerminal}
+            openLink={props.openLink}
+            toolProgress={props.toolProgress}
+            toolMaxHeight={props.maxHeight}
+            userScroll={() => {}}
+          />
+        </View>
+      </If>
+      <If when={tab() === 'raw'}>
+        <View style={{ gap: 10 }}>
+          <InspectorSection title={tr('Overview')}>
+            <MetricRow label="role" value={props.row().role} />
+            <MetricRow label="field" value={props.row().field} />
+            <If when={Boolean(props.row().tool?.toolUseId)}>
+              <MetricRow label="toolUseId" value={props.row().tool!.toolUseId} />
+            </If>
+            <If when={Boolean(props.row().tool?.call?.origin)}>
+              <MetricRow label="origin" value={props.row().tool!.call!.origin} />
+            </If>
+            <If when={Boolean(props.row().tool?.result?.settlement)}>
+              <MetricRow label="settlement" value={props.row().tool!.result!.settlement!} />
+            </If>
+            <If when={props.row().timestamp != null}>
+              <MetricRow label="timestamp" value={String(props.row().timestamp)} />
+            </If>
+          </InspectorSection>
+          <If when={props.row().text.length > 0}>
+            <View
+              style={{
+                padding: 10,
+                borderRadius: radius(8),
+                backgroundColor: C.surface,
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+              }}
+            >
+              <Text
+                style={{
+                  ...codeTextStyle,
+                  fontSize: 11.5,
+                  lineHeight: 17,
+                  color: C.text,
+                  userSelect: 'text',
+                }}
+              >
+                {props.row().text}
+              </Text>
+            </View>
+          </If>
+        </View>
+      </If>
     </Inspector>
   );
 }
