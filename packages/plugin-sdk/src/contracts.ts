@@ -94401,6 +94401,16 @@ export const contracts: {
                       title: {
                         $ref: '#/$defs/UiText',
                       },
+                      section: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/SettingsSection',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'title'],
@@ -94423,6 +94433,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['fallback'],
+              },
+              SettingsSection: {
+                type: 'string',
+                enum: ['channels'],
               },
             },
           },
@@ -96305,6 +96319,16 @@ export const contracts: {
                       title: {
                         $ref: '#/$defs/UiText',
                       },
+                      section: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/SettingsSection',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'title'],
@@ -96327,6 +96351,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['fallback'],
+              },
+              SettingsSection: {
+                type: 'string',
+                enum: ['channels'],
               },
               DesktopCapability: {
                 type: 'string',

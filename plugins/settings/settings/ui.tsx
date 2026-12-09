@@ -54,6 +54,10 @@ import { createRemoteAccessSettings } from '../../../products/maka/workbench/app
 import { NetworkSettings } from '../../../products/maka/workbench/app/NetworkSettings';
 import { StorageSettings } from '../../../products/maka/workbench/app/StorageSettings';
 import { createStorageSettings } from '../../../products/maka/workbench/app/storageSettingsState';
+import {
+  ChannelsSettings,
+  channelsSettingsSearch,
+} from '../../../products/maka/workbench/app/ChannelsSettings';
 import { WebSearchSettings } from '../../../products/maka/workbench/app/WebSearchSettings';
 import { createWebSearchSettings } from '../../../products/maka/workbench/app/webSearchSettingsState';
 import { PluginSettings } from '../../../products/maka/workbench/app/PluginSettings';
@@ -859,6 +863,22 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             },
             () => <WebSearchSettings owner={webSearch} />,
           ),
+      },
+      channels: {
+        kind: 'settings',
+        search: () => channelsSettingsSearch(runtime),
+        render: (props) => (
+          <ChannelsSettings
+            runtime={runtime}
+            input={props.input as SettingsPageInput<JSX.Element> | undefined}
+            busy={operations.navigationBusy}
+            openPlugins={() => {
+              if (operations.navigationBusy()) return;
+              plugins.returnToRoot();
+              route.set(pluginsRoute);
+            }}
+          />
+        ),
       },
       network: {
         kind: 'settings',

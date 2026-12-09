@@ -61,6 +61,7 @@ import { InlineCallout } from './Feedback';
 import { hasOpenModalSurface } from './ModalDialog';
 import { toast } from './toastStore';
 import { SettingsAnchorProvider, type AnchorRequest } from './SettingsAnchor';
+import { CHANNELS_SETTINGS_ID, isChannelSettingsContribution } from './channelSettingsCore';
 import { filterSettings, type SearchDestination } from './settingsSearch';
 import {
   SettingsSearch,
@@ -97,6 +98,7 @@ const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> 
   skills: 'book',
   mcp: 'link',
   'web-search': 'search',
+  [CHANNELS_SETTINGS_ID]: 'conversation',
   network: 'globe',
   storage: 'folder',
   'remote-access': 'inspector',
@@ -139,6 +141,7 @@ export function ModelSettings(props: {
       .filter(
         (item) =>
           !quickTool(item) &&
+          !isChannelSettingsContribution(item) &&
           (item.id !== 'system-permissions' ||
             !sameValue(item.instance.instance, props.context.instance) ||
             (platform.os === 'macos' && platform.idiom !== 'terminal')),
@@ -160,7 +163,17 @@ export function ModelSettings(props: {
   });
   effect(() => {
     if (!runtime.ready() || contributed()) return;
-    const fallback = pages().find((item) => matches(item, props.defaultRoute)) ?? pages()[0];
+    const requested = props.route();
+    const channelMatch = requested
+      ? runtime
+          .settings()
+          .find((item) => isChannelSettingsContribution(item) && matches(item, requested))
+      : undefined;
+    const channelsPage = channelMatch
+      ? pages().find((item) => item.id === CHANNELS_SETTINGS_ID)
+      : undefined;
+    const fallback =
+      channelsPage ?? pages().find((item) => matches(item, props.defaultRoute)) ?? pages()[0];
     props.route.set(fallback ? { instance: fallback.instance.instance, id: fallback.id } : null);
   });
   // The page may hold the exit behind a prompt, so the request is checked again when it runs.

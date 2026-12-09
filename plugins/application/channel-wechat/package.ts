@@ -53,6 +53,7 @@ export default localizePackage({
         settings: {
           kind: 'settings',
           title: localizedTitle('WeChat iLink'),
+          section: 'channels',
         },
       },
     },
