@@ -7,7 +7,7 @@
 
 use std::{
     any::{Any, TypeId},
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     future::Future,
     path::PathBuf,
@@ -23,6 +23,41 @@ use crate::{
     JsonValue,
     access::{Access, TrustedPaths},
 };
+
+/// The start of a task `CallCx::start` runs.
+pub(crate) fn started_task(work: impl Future<Output = ()> + 'static) -> super::TaskStart {
+    Box::new(move || {
+        Box::pin(async move {
+            work.await;
+            Ok(Box::new(()) as Box<dyn super::ToJs>)
+        })
+    })
+}
+
+thread_local! {
+    /// The task start that just ran is a listener's ([`listener_task`]):
+    /// set as it returns, read and cleared right after by the core that
+    /// ran it ([`take_listens`]), on the same thread in the same call. The
+    /// core clears it before each start too, so a mark a start run
+    /// elsewhere left is never another task's.
+    static LISTENS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The start of a listener's task (`CallCx::listen`): as
+/// [`started_task`]'s, and it says so once it started.
+pub(crate) fn listener_task(work: impl Future<Output = ()> + 'static) -> super::TaskStart {
+    let start = started_task(work);
+    Box::new(move || {
+        let future = start();
+        LISTENS.with(|listens| listens.set(true));
+        future
+    })
+}
+
+/// Whether the task start that just ran was a listener's, clearing it.
+pub(crate) fn take_listens() -> bool {
+    LISTENS.with(|listens| listens.replace(false))
+}
 
 /// The VM a call comes from, as the host configured it: what the app may
 /// do and where its files are. A parameter `sys: System` of a module
@@ -43,7 +78,7 @@ pub struct System {
     /// serves the files over HTTP) and on iOS and Android, where a bundled
     /// file cannot run.
     pub asset_base: Option<crate::image::AssetBase>,
-    /// The host's anchors of `${pluginDir}` and `${homeDir}`.
+    /// The host's anchors of `${pluginDir}`, `${homeDir}` and `${cacheDir}`.
     pub paths: TrustedPaths,
     /// The VM's counts of limited resources.
     pub quotas: Quotas,
@@ -165,7 +200,6 @@ impl System {
         self
     }
 
-    /// Uses the host virtual filesystem.
     /// Sets what `nsh/updater` runs on.
     pub fn with_updater(mut self, updater: Option<Arc<dyn crate::runtime::UpdaterHost>>) -> Self {
         self.updater = updater;
@@ -282,14 +316,18 @@ impl<'a> CallCx<'a> {
     }
 
     /// Runs `work` as a task of the core, started in order with what JS
-    /// sent before this call (nothing waits for it).
+    /// sent before this call (nothing waits for it). Until it ends the app
+    /// is busy with it, as with an `async` call it has not answered.
     pub fn start(&self, work: impl Future<Output = ()> + 'static) {
-        self.host.start_task(Box::new(move || {
-            Box::pin(async move {
-                work.await;
-                Ok(Box::new(()) as Box<dyn super::ToJs>)
-            })
-        }));
+        self.host.start_task(started_task(work));
+    }
+
+    /// Runs `work` as [`CallCx::start`] does, for a listener's loop: work
+    /// that waits for events for the VM's life (`Storage.on`'s,
+    /// `UrlScheme.on`'s). The app is not busy with it: it can be idle
+    /// while it waits (`Core::async_calls_pending`).
+    pub(crate) fn listen(&self, work: impl Future<Output = ()> + 'static) {
+        self.host.start_task(listener_task(work));
     }
 
     /// Runs `f` when what owns the call in JS goes: the reactive owner it

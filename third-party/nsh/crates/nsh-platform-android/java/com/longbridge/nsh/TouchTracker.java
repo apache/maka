@@ -352,11 +352,18 @@ final class TouchTracker {
     /** `PanActivation::EDGE_WIDTH`: how far from its edge a finger goes down to start an edge pan (points). */
     private static final float EDGE_WIDTH = 20;
 
+    /** What pointer {@code i} of {@code e} is: 0 a finger, 1 a pen, 2 a mouse (a touchpad too). */
+    static int pointerKind(MotionEvent e, int i) {
+        int tool = e.getToolType(i);
+        if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) return 1;
+        return tool == MotionEvent.TOOL_TYPE_MOUSE ? 2 : 0;
+    }
+
     /** The pressure, tilt, kind and pen buttons of pointer {@code i} of {@code e}. */
     private static void pointer(Tracked t, MotionEvent e, int i) {
         int tool = e.getToolType(i);
         boolean pen = tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER;
-        t.kind = pen ? 1 : tool == MotionEvent.TOOL_TYPE_MOUSE ? 2 : 0;
+        t.kind = pointerKind(e, i);
         t.eraser = tool == MotionEvent.TOOL_TYPE_ERASER;
         t.barrel = pen && (e.getButtonState() & MotionEvent.BUTTON_STYLUS_PRIMARY) != 0;
         t.pressure = Math.max(0f, Math.min(1f, e.getPressure(i)));

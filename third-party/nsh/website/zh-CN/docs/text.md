@@ -210,6 +210,9 @@ text("Made with ")
 | `textShadow` | CSS 的 `text-shadow`，字形后面的阴影：`"2px 2px 4px rgb(0 0 0 / 0.6)"`（偏移、模糊、颜色），或以数字写出的各层，`[{ x: 2, y: 2, blur: 4, color: "#00000099" }]`；多层按最宽的一层绘制 | `.text_shadow([TextShadow { .. }])`、`.text_shadow_sm()` 等、`.text_shadow_color(..)` |
 | `fontVariant` | OpenType 特性：`["tabular-nums"]`、`"small-caps"`、`"oldstyle-nums"`、`"lining-nums"`、`"proportional-nums"` | `.tabular_nums()`、`.small_caps()`、`.oldstyle_nums()`、`.lining_nums()`、`.proportional_nums()` |
 | `writingDirection` | `"auto"`、`"ltr"`、`"rtl"`：段落的基础方向 | `.writing_direction(WritingDirection::Rtl)` |
+| `fontSmoothing` | 字形渲染方式，会继承。默认值 `"auto"` 使用平台原有的渲染方式。选用 `"antialiased"` 可在 macOS 上开启灰度抗锯齿，笔画看起来更轻。 | `.font_smoothing(FontSmoothing::Antialiased)` |
+
+这个设置在 macOS 的浏览器上生效。Web 上的文本和 `<Input>` 未设置时遵循 CSS 继承。设置 `"auto"`（或使用 `subpixel-antialiased` 类）可重置继承的值。macOS 的原生 `<Input>` 由 AppKit 渲染。
 
 文本元素同时也是视图：它支持背景、边框、圆角、内边距以及其他[视图样式](./styling.md)。
 
@@ -253,7 +256,7 @@ text(file_path).number_of_lines(1).text_overflow(EllipsizeMode::Middle)
 | 样式键 / 属性 | Rust | 说明 |
 |---|---|---|
 | `numberOfLines`（样式） | `.number_of_lines(n)` | 最多显示的行数；`0`（默认）显示全部行 |
-| `textOverflow`（样式） | `.text_overflow(EllipsizeMode::Middle)` | 放不下时如何截断：省略号在末尾（`"ellipsis"`，默认）、开头（`"ellipsis-start"`）或中间（`"ellipsis-middle"`），或者 `"clip"` 直接裁掉 |
+| `textOverflow`（样式） | `.text_overflow(EllipsizeMode::Middle)` | 放不下时如何截断：省略号在末尾（`"ellipsis"`，默认；紧跟最后一个显示的字或词，前面不留空格）、开头（`"ellipsis-start"`）或中间（`"ellipsis-middle"`），或者 `"clip"` 直接裁掉 |
 | `adjustsFontSizeToFit` | `.shrink_to_fit(min_scale)` | 缩小字号，直到文字能放进其行数和框内 |
 | `minimumFontScale` | | `adjustsFontSizeToFit` 最多能缩小到的比例（0–1） |
 
@@ -273,7 +276,7 @@ text(move || total.get())
 
 Tailwind 类 `line-clamp-*`、`text-ellipsis` 和 `text-clip` 设置同样的键，`truncate`（`.truncate()`）是单行并以省略号截断；作为样式键，它们也能用在状态样式和变体中。
 
-`whitespace-nowrap`（`.whitespace_nowrap()`）让文本保持一行；加上 `overflow-hidden text-ellipsis` 时，这一行末尾显示省略号，与 `truncate` 相同。`text-pretty`（`.text_pretty()`）换行时不让末行只剩一两个字：末行短于宽度四分之一时，在不增加行数的前提下从上面几行挪字过来。`whitespace-normal`（`.whitespace_normal()`）按常规换行。设在视图上时，它们会像 CSS 的 `white-space` 一样作用到其中的文本：
+`whitespace-nowrap`（`.whitespace_nowrap()`）让文本保持一行；加上 `overflow-hidden text-ellipsis` 时，这一行末尾显示省略号，与 `truncate` 相同。`text-pretty`（`.text_pretty()`）换行时不让末行只剩一两个字：末行短于宽度四分之一时，在不增加行数的前提下从上面几行挪字过来。同时设了 `line-clamp-*` 时，文本在行数上限内放得下就照样处理，超过上限被截断的保持原样。`whitespace-normal`（`.whitespace_normal()`）按常规换行。设在视图上时，它们会像 CSS 的 `white-space` 一样作用到其中的文本：
 
 ```tsx tabs
 <Text class="text-pretty">{description}</Text>

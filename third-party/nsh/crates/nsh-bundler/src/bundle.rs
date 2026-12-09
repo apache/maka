@@ -44,6 +44,10 @@ pub struct BundleOptions {
     pub asset_root_from: Option<PathBuf>,
     /// Explicit BCP 47 locales whose CLDR formatting data (nsh-i18n) is bundled into the runtime.
     pub locales: Option<Vec<String>>,
+    /// Validate JS and regular-expression syntax on the emitted entry and
+    /// chunks during the `NativeUse` pass (used when QuickJS bytecode
+    /// compilation is skipped, e.g. `nsh package --target web`).
+    pub validate_output: bool,
 }
 
 /// The app's identity a build gives it in place of `nsh.json`'s (what a
@@ -480,6 +484,31 @@ pub fn theme_tokens(dir: &std::path::Path) -> Result<nsh_core::element::Tokens, 
     }
 }
 
+/// The Tailwind theme classes are checked against: `nsh.json`'s
+/// `"tailwind"` with the tokens of its `"theme"` (the default's without
+/// one), as [`tailwind_setup`] reads them, without its warnings.
+pub(crate) fn class_theme(dir: &std::path::Path) -> Result<nsh_core::tailwind::Theme, BundleError> {
+    let mut theme = nsh_core::tailwind::Theme::default();
+    let mut tokens = nsh_base::Theme::default().into_tokens();
+    if let Ok(text) = crate::app_dir::read(&dir.join("nsh.json")) {
+        let config: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| BundleError::other(format!("nsh.json: {e}")))?;
+        if let Some(tailwind) = config.get("tailwind") {
+            theme = nsh_core::tailwind::Theme::from_json_lenient(&tailwind.to_string())
+                .map_err(|e| BundleError::other(format!("nsh.json: tailwind: {e}")))?
+                .0;
+        }
+        if let Some(json) = theme_json(dir, &config)? {
+            tokens = nsh_base::Theme::from_json_lenient(&json)
+                .map_err(|e| BundleError::other(format!("nsh.json: theme: {e}")))?
+                .0
+                .into_tokens();
+        }
+    }
+    theme.set_tokens(&tokens);
+    Ok(theme)
+}
+
 /// `nsh.json`'s `"theme"`: shadcn's `cssVars` in a file (a path relative
 /// to `nsh.json`) or in place.
 fn theme_json(
@@ -662,10 +691,26 @@ fn warn_ignored(section: &str, ignored: &[String]) {
 
 /// Bundles an app, blocking the current thread.
 pub fn bundle(options: &BundleOptions) -> Result<Bundle, BundleError> {
+    bundle_blocking(options, None)
+}
+
+/// Instruments sources below the canonical `root` for `nsh test`.
+#[doc(hidden)]
+pub fn bundle_with_coverage(
+    options: &BundleOptions,
+    root: &std::path::Path,
+) -> Result<Bundle, BundleError> {
+    bundle_blocking(options, Some(root))
+}
+
+fn bundle_blocking(
+    options: &BundleOptions,
+    coverage_root: Option<&std::path::Path>,
+) -> Result<Bundle, BundleError> {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .map_err(BundleError::other)?
-        .block_on(bundle_async(options))
+        .block_on(bundle_impl(options, coverage_root))
 }
 
 /// Path spelling passed into Rolldown / `oxc_resolver` (`InputItem.import`,
@@ -719,6 +764,13 @@ fn ordinary_unc_candidate(path: &std::path::Path) -> Option<PathBuf> {
 
 /// Bundles an app.
 pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError> {
+    bundle_impl(options, None).await
+}
+
+async fn bundle_impl(
+    options: &BundleOptions,
+    coverage_root: Option<&std::path::Path>,
+) -> Result<Bundle, BundleError> {
     let start = Instant::now();
     let entry = dunce::canonicalize(&options.entry).map_err(|e| {
         BundleError::other(format!("entry not found: {}: {e}", options.entry.display()))
@@ -820,12 +872,17 @@ pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError
             error: plugin_error.clone(),
             assets: assets.clone(),
             hot: false,
+            coverage: coverage_root.map(|root| crate::coverage::Modules {
+                root: bundler_path(root),
+                sources: Mutex::default(),
+            }),
             tailwind,
             entry: entry.clone(),
             entry_import,
             natives: natives.clone(),
             preloads: None,
             left_out: Arc::new(resolve.left_out(&modules)),
+            aliased: Arc::new(resolve.alias.iter().map(|(from, _)| from.clone()).collect()),
             modules,
         })],
     )
@@ -879,16 +936,27 @@ pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError
     }
     let is_native = |specifier: &str| natives.contains(specifier);
     let mut entry_native_use = crate::NativeUse::default();
-    entry_native_use.add(&code, is_native);
+    if options.validate_output {
+        entry_native_use
+            .add_checked("bundle.js", &code, is_native)
+            .map_err(BundleError::other)?;
+    } else {
+        entry_native_use.add(&code, is_native);
+    }
     let mut native_use = entry_native_use.clone();
     let mut chunk_native_use = std::collections::BTreeMap::new();
     for chunk in &chunks {
         let mut uses = crate::NativeUse::default();
-        uses.add(&chunk.code, is_native);
+        if options.validate_output {
+            uses.add_checked(&chunk.id, &chunk.code, is_native)
+                .map_err(BundleError::other)?;
+        } else {
+            uses.add(&chunk.code, is_native);
+        }
         native_use.merge(&uses);
         chunk_native_use.insert(chunk.id.clone(), uses);
     }
-    let watch_files = asset_watch_files(&bundler, &watch_root, &asset_root, &assets);
+    let watch_files = watch_files(&bundler, &watch_root, &asset_root, &assets);
     Ok(Bundle {
         code,
         source_map,
@@ -924,7 +992,12 @@ fn entry_dependencies(mut pending: Vec<String>, chunks: &[Chunk]) -> Vec<String>
     seen.into_iter().collect()
 }
 
-fn watch_files(bundler: &rolldown::Bundler, dir: &std::path::Path) -> Vec<PathBuf> {
+fn watch_files(
+    bundler: &rolldown::Bundler,
+    dir: &std::path::Path,
+    asset_root: &std::path::Path,
+    assets: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = bundler
         .watch_files()
         .iter()
@@ -932,9 +1005,21 @@ fn watch_files(bundler: &rolldown::Bundler, dir: &std::path::Path) -> Vec<PathBu
         .filter(|path| path.is_file())
         .map(|path| dunce::canonicalize(&path).unwrap_or(path))
         .collect();
+    // Assets handled by `NshPlugin::load` (images and their density variants,
+    // fonts, audio, video, `?url`) bypass Rolldown's disk reader, so Rolldown
+    // does not add them to `bundler.watch_files()`.
+    files.extend(
+        assets
+            .iter()
+            .map(|rel| asset_root.join(rel))
+            .map(|path| dunce::canonicalize(&path).unwrap_or(path)),
+    );
     // The app's `nsh.json` itself, which may be above the entry's directory
     // (`"entry"`) and so outside what the development server watches.
     if let Ok(path) = dunce::canonicalize(dir.join("nsh.json")) {
+        files.push(path);
+    }
+    if let Ok(path) = dunce::canonicalize(dir.join(crate::nshm::LOCK)) {
         files.push(path);
     }
     if let Ok(config) = crate::app_dir::read(&dir.join("nsh.json"))
@@ -945,20 +1030,11 @@ fn watch_files(bundler: &rolldown::Bundler, dir: &std::path::Path) -> Vec<PathBu
         files.push(path);
     }
     // The app's translations: a change rebuilds it.
-    files.extend(nsh_i18n::locale_files(dir));
-    files.sort();
-    files.dedup();
-    files
-}
-
-fn asset_watch_files(
-    bundler: &rolldown::Bundler,
-    dir: &std::path::Path,
-    root: &std::path::Path,
-    assets: &[PathBuf],
-) -> Vec<PathBuf> {
-    let mut files = watch_files(bundler, dir);
-    files.extend(assets.iter().map(|asset| root.join(asset)));
+    files.extend(
+        nsh_i18n::locale_files(dir)
+            .into_iter()
+            .map(|path| dunce::canonicalize(&path).unwrap_or(path)),
+    );
     files.sort();
     files.dedup();
     files
@@ -1279,12 +1355,14 @@ pub async fn bundle_hot_async(
             error: plugin_error.clone(),
             assets: assets.clone(),
             hot: true,
+            coverage: None,
             tailwind,
             entry: entry.clone(),
             entry_import,
             natives: natives.clone(),
             preloads: Some(preloads.clone()),
             left_out: Arc::new(resolve.left_out(&modules)),
+            aliased: Arc::new(resolve.alias.iter().map(|(from, _)| from.clone()).collect()),
             modules,
             split: false,
         })],
@@ -1379,7 +1457,7 @@ pub async fn bundle_hot_async(
     ) {
         log::warn!(target: "nsh::build", "{warning}");
     }
-    let watch_files = asset_watch_files(&bundler, &app, &app, &assets);
+    let watch_files = watch_files(&bundler, &app, &app, &assets);
     Ok(HotBundle {
         modules,
         natives: natives.into_iter().collect(),
@@ -1991,6 +2069,60 @@ mod tests {
     }
 
     #[test]
+    fn imported_assets_config_and_locales_are_watched() {
+        let dir = app("assets-watch");
+        let mut png_1x = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png_1x.extend(4u32.to_be_bytes());
+        png_1x.extend(4u32.to_be_bytes());
+        png_1x.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let mut png_2x = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png_2x.extend(8u32.to_be_bytes());
+        png_2x.extend(8u32.to_be_bytes());
+        png_2x.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        std::fs::create_dir_all(dir.join("img")).unwrap();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("locales")).unwrap();
+        std::fs::write(dir.join("img/logo.png"), &png_1x).unwrap();
+        std::fs::write(dir.join("img/logo@2x.png"), &png_2x).unwrap();
+        std::fs::write(dir.join("data/payload.bin"), b"\0\x01").unwrap();
+        std::fs::write(
+            dir.join("theme.json"),
+            r#"{"cssVars":{"theme":{},"light":{},"dark":{}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{"theme":"theme.json"}"#).unwrap();
+        std::fs::write(dir.join("locales/en.json"), r#"{"hello":"Hello"}"#).unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { Image, mount } from 'nsh';\n\
+             import logo from './img/logo.png';\n\
+             import payload from './data/payload.bin?url';\n\
+             console.log(payload);\n\
+             mount(() => <Image src={logo} />);\n",
+        )
+        .unwrap();
+        let built = bundle_app(&dir, false);
+        let hot = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        for files in [&built.watch_files, &hot.watch_files] {
+            for expected in [
+                "img/logo.png",
+                "img/logo@2x.png",
+                "data/payload.bin",
+                "nsh.json",
+                "theme.json",
+                "locales/en.json",
+            ] {
+                let canonical = dunce::canonicalize(dir.join(expected)).unwrap();
+                assert!(
+                    files.contains(&canonical),
+                    "missing {expected} from watch_files: {files:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn bundles_ignore_the_apps_tsconfig() {
         // As an app is before any nsh command wrote `.nsh/tsconfig.json`, with
         // `paths` only the type checker may follow.
@@ -2176,6 +2308,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Node's builtins are no modules of nsh; an alias gives one a stand-in.
+    #[test]
+    fn a_node_builtin_takes_its_stand_in_from_an_alias() {
+        let dir = single(
+            "alias-builtin",
+            "import { readFileSync } from \"node:fs\";\n\
+             import { mount, Text } from \"nsh\";\n\
+             mount(() => <Text>{String(readFileSync)}</Text>);\n",
+        );
+        std::fs::write(dir.join("fs-shim.ts"), "export const readFileSync = 1;\n").unwrap();
+        let build = |alias: bool| {
+            let nsh_json = if alias {
+                r#"{ "resolve": { "alias": { "node:fs": "./fs-shim.ts" } } }"#
+            } else {
+                "{}"
+            };
+            std::fs::write(dir.join("nsh.json"), nsh_json).unwrap();
+            bundle(&BundleOptions {
+                entry: dir.join("App.tsx"),
+                ..Default::default()
+            })
+        };
+        let error = build(false).unwrap_err().plain;
+        assert!(error.contains("nsh has no module `node:fs`"), "{error}");
+        build(true).unwrap();
+    }
+
     /// An nshm's Rust module, which `nsh.lock` names: imported natively
     /// where the build's hosts serve it, refused where its target leaves
     /// it out (`nsh.json` `"dependencies"` `"targets"`), unless an alias
@@ -2307,7 +2466,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            crate::classes::check(code, oxc::span::SourceType::tsx(), &setup.theme),
+            crate::classes::check_source(code, oxc::span::SourceType::tsx(), &setup.theme),
             []
         );
         // An app of its own in a directory of another keeps its own.

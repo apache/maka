@@ -30,6 +30,12 @@ const CURSORS = [
   "se-resize",
   "ne-resize",
   "sw-resize",
+  "ew-resize",
+  "ns-resize",
+  "n-resize",
+  "e-resize",
+  "s-resize",
+  "w-resize",
 ] as const;
 
 function App() {

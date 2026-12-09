@@ -226,7 +226,7 @@ function Proposal(props: { file: string; current: string; proposed: string; onAp
 
 ## 方法
 
-`ref={diff}` 提供视图的方法（`DiffViewRef`）。返回值的方法（`hunks()`、`stats()`）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const changes = await diff.hunks()`。要在界面上显示的统计数字，由 `onStatsChange` 在变化时报告。方法收到差异中没有的改动、分隔处或文件时什么也不改变，并在日志中记一条警告，写明方法和那个值。
+`ref={diff}` 提供视图的方法（`DiffViewRef`）。返回值的方法（`hunks()`、`stats()`）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const changes = await diff.hunks()`。要在界面上显示的统计数字，由 `onStatsChange` 在变化时报告。方法收到差异中没有的改动、分隔处或文件时什么也不改变，并在日志中记一条警告，写明方法和那个值。在视图首次布局之前（例如挂载时对 ref 的 effect 里）调用 `goToHunk` 和 `scrollToFile`，会在视图有了尺寸后直接滚动过去（不带动画）；以最后一次调用为准，`setScrollOffset` 会取消尚未执行的那次。
 
 | 方法 | 说明 |
 |---|---|

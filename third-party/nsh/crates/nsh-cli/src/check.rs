@@ -130,6 +130,81 @@ pub(crate) fn warn_locales(entry: &Path) {
     }
 }
 
+/// Warns of each unknown class in the static `class`, `classList` and
+/// `contentContainerClass` values of the app's TSX and JSX modules, with
+/// its position, as building the app does: the type check takes any
+/// string (#5123).
+pub(crate) fn warn_classes(entry: &Path) {
+    let app = nsh_bundler::app_dir::app_dir_of(entry);
+    let root = match entry.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    match nsh_bundler::unknown_class_warnings(&app, root) {
+        Ok(warnings) => {
+            for warning in warnings {
+                crate::ui::warn(warning);
+            }
+        }
+        Err(err) => crate::ui::warn(err),
+    }
+}
+
+/// Warns about each `capabilities.fs` root of the app's `nsh.json` that
+/// grants nothing on some platform because it names a path only another
+/// one has (#4851).
+pub(crate) fn warn_fs_roots(entry: &Path) {
+    let app = nsh_bundler::app_dir::app_dir_of(entry);
+    let Ok(text) = std::fs::read_to_string(app.join("nsh.json")) else {
+        return;
+    };
+    for warning in fs_root_warnings(&text) {
+        crate::ui::warn(warning);
+    }
+}
+
+/// [`warn_fs_roots`]'s warnings for manifest text `text`.
+fn fs_root_warnings(text: &str) -> Vec<String> {
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    for key in ["read", "write"] {
+        let roots = manifest
+            .pointer(&format!("/capabilities/fs/{key}"))
+            .and_then(|v| v.as_array());
+        for root in roots.into_iter().flatten().filter_map(|v| v.as_str()) {
+            if let Some(platforms) = root_unavailable_on(root) {
+                warnings.push(format!(
+                    "capabilities.fs.{key} root `{root}` grants nothing on {platforms}: \
+                     use `/` for the whole file system, or `${{homeDir}}`, `${{dataDir}}` \
+                     or a path in the app for a folder every platform has"
+                ));
+            }
+        }
+    }
+    warnings
+}
+
+/// The platforms on which manifest root `root` grants nothing because it
+/// names a path only another platform has: a drive (`C:/`) or a share
+/// (`\\srv`) off Windows, a rooted path other than `/` (`/Users`) on
+/// Windows.
+fn root_unavailable_on(root: &str) -> Option<&'static str> {
+    if root.starts_with("${") {
+        return None;
+    }
+    let bytes = root.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if drive || root.starts_with("\\\\") || root.starts_with('\\') {
+        Some("macOS, Linux, iOS and Android")
+    } else if root.starts_with('/') && root != "/" {
+        Some("Windows")
+    } else {
+        None
+    }
+}
+
 /// Checks the crates of `app` with `cargo check --all-targets` (their
 /// tests and examples too), each in its own directory, so it builds in the
 /// workspace and target directory `cargo` there uses; fails on the first
@@ -149,6 +224,15 @@ pub(crate) fn cargo_check(app: &RustApp) -> anyhow::Result<()> {
         }
         let mut cmd = krate.cargo("check");
         cmd.arg("--all-targets");
+        // An SVG the crate ships in its `assets/` makes its `assets!()`
+        // expand the core's `__require_svg!`, which fails the build
+        // without the core's `svg` feature: this `cargo check` runs in
+        // the crate's own directory, where the app's manifest decides the
+        // dependency's features, so `nsh` turns it on here, as it does
+        // for the generated describe and test crates.
+        if krate.ships_svgs() && krate.declares_nsh_core() {
+            cmd.args(["--features", "nsh-core/svg"]);
+        }
         crate::ui::cargo_as(&mut cmd, ["checking", "checked"], krate.package())?;
     }
     Ok(())
@@ -264,5 +348,34 @@ mod tests {
                 "{integrity}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod fs_root_tests {
+    use super::{fs_root_warnings, root_unavailable_on};
+
+    #[test]
+    fn roots_only_one_platform_has_are_named() {
+        for root in ["/", "${homeDir}/docs", "${dataDir}", "assets", "./x"] {
+            assert_eq!(root_unavailable_on(root), None, "{root}");
+        }
+        for root in ["C:/", "D:\\data", "C:", "\\\\srv\\share", "\\Users"] {
+            assert_eq!(
+                root_unavailable_on(root),
+                Some("macOS, Linux, iOS and Android"),
+                "{root}"
+            );
+        }
+        for root in ["/Users", "/home/a", "/etc/hosts"] {
+            assert_eq!(root_unavailable_on(root), Some("Windows"), "{root}");
+        }
+        let warnings = fs_root_warnings(
+            r#"{"capabilities": {"fs": {"read": ["/", "C:/"], "write": ["/tmp"]}}}"#,
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("fs.read root `C:/`"));
+        assert!(warnings[1].contains("fs.write root `/tmp`") && warnings[1].contains("Windows"));
+        assert!(fs_root_warnings("not json").is_empty());
     }
 }

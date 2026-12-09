@@ -143,6 +143,9 @@ pub mod deps {
     pub const DEVICE: u16 = 4096;
     /// The platform (`ios:`, `android:`, `web:`).
     pub const PLATFORM: u16 = 8192;
+    /// The width of an ancestor `@container` (`@md:`, `@max-[480px]:`),
+    /// known after layout: the core resolves them again when it changes.
+    pub const CONTAINER: u16 = 16384;
 }
 
 /// CSS's `ch` where no font is known ([`ClassList::apply`]): half a `rem`,
@@ -162,6 +165,7 @@ pub(crate) struct CurrentColor {
 
 /// The platform classes run on (`ios:`, `android:`, `web:`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Platform {
     /// iOS and Mac Catalyst.
     #[default]
@@ -170,6 +174,9 @@ pub enum Platform {
     Android,
     /// A web browser.
     Web,
+    /// Any other platform (macOS, Windows, Linux): no platform variant
+    /// applies.
+    Other,
 }
 
 /// How precise the primary pointer is (`pointer-fine:`, `pointer-coarse:`),
@@ -222,12 +229,24 @@ pub struct Context<'a> {
 /// named (without `data-`): `data-range-start:`, `group-data-range-start:`.
 /// Components set them on their parts (`Interactive::project_data`); only
 /// the core has them, so they stay out of the public [`Context`].
-pub(crate) type Data<'a> = &'a dyn Fn(Option<&str>, &str) -> bool;
-
-/// No `data-*` attribute: what classes resolved outside a tree see.
-pub(crate) fn no_data(_: Option<&str>, _: &str) -> bool {
-    false
+///
+/// [`Tree::container`] is the content width of the nearest ancestor
+/// `@container` with this name (`""`: any), `None` without one: what
+/// `@md:` and `@[480px]:` compare against. Only the core has the layout.
+pub(crate) struct Tree<'a> {
+    pub(crate) data: &'a dyn Fn(Option<&str>, &str) -> bool,
+    pub(crate) container: &'a dyn Fn(&str) -> Option<f32>,
 }
+
+/// What a node's tree gives its classes ([`Tree`]).
+pub(crate) type Data<'a> = &'a Tree<'a>;
+
+/// No `data-*` attribute and no container: what classes resolved outside
+/// a tree see.
+pub(crate) const NO_TREE: Tree<'static> = Tree {
+    data: &|_, _| false,
+    container: &|_| None,
+};
 
 /// Conditions of one rule (all must hold).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -249,6 +268,11 @@ pub(crate) struct Condition {
     group: Option<(Box<str>, u16)>,
     /// `data-*` attributes the node must have (`data-<name>:`), by name.
     data: Vec<Box<str>>,
+    /// The `@container` queried (`@md/sidebar:`; `""`: the nearest), and
+    /// the content widths its own must be at least and below.
+    container: Option<Box<str>>,
+    container_min: Option<f32>,
+    container_max: Option<f32>,
     /// `data-*` attributes the group of [`Condition::group`] must have
     /// (`group-data-<name>:`).
     group_data: Vec<Box<str>>,
@@ -283,14 +307,25 @@ impl Condition {
         if self.position != 0 && cx.position & self.position == 0 {
             return false;
         }
-        if !self.data.iter().all(|d| data(None, d)) {
+        if !self.data.iter().all(|d| (data.data)(None, d)) {
             return false;
         }
         if let Some((name, states)) = &self.group
             && ((cx.group)(name) & states != *states
-                || !self.group_data.iter().all(|d| data(Some(name), d)))
+                || !self.group_data.iter().all(|d| (data.data)(Some(name), d)))
         {
             return false;
+        }
+        if let Some(name) = &self.container {
+            // As CSS: without such a container the query does not match.
+            let Some(w) = (data.container)(name) else {
+                return false;
+            };
+            if self.container_min.is_some_and(|m| w < m)
+                || self.container_max.is_some_and(|m| w >= m)
+            {
+                return false;
+            }
         }
         true
     }
@@ -354,6 +389,9 @@ impl Condition {
         }
         if !self.data.is_empty() {
             d |= deps::DATA;
+        }
+        if self.container.is_some() {
+            d |= deps::CONTAINER;
         }
         if self.position != 0 {
             d |= deps::POSITION;
@@ -487,6 +525,11 @@ pub(crate) mod rank {
     pub(crate) const MAX: u16 = 50;
     /// Breakpoints and `min-*`, narrowest first.
     pub(crate) const MIN: u16 = 51;
+    /// `@max-*` container queries, widest first (Tailwind registers them
+    /// after the breakpoints).
+    pub(crate) const CONTAINER_MAX: u16 = 52;
+    /// `@*` and `@min-*` container queries, narrowest first.
+    pub(crate) const CONTAINER_MIN: u16 = 53;
     pub(crate) const PORTRAIT: Key = Key::new(60);
     pub(crate) const LANDSCAPE: Key = Key::new(61);
     pub(crate) const LTR: Key = Key::new(62);
@@ -679,8 +722,28 @@ pub struct ClassList {
     flags: u8,
     /// The view is a `group` (`""`) or named groups (`group/item`).
     groups: Vec<Box<str>>,
+    /// The groups its `group-*:` variants read ([`GroupRead`]), one entry
+    /// per name: a group's state change restyles only the views that read
+    /// the bits it changed.
+    group_reads: Vec<GroupRead>,
+    /// The view is an `@container` (`""`) or named ones
+    /// (`@container/sidebar`).
+    containers: Vec<Box<str>>,
     /// Classes that are not known utilities.
     unknown: Vec<Box<str>>,
+}
+
+/// What a view's `group-*:` variants read of the nearest ancestor group
+/// named [`GroupRead::name`] ([`ClassList::group_reads`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GroupRead {
+    /// The group's name (`""`: an unnamed `group`).
+    pub(crate) name: Box<str>,
+    /// The [`state`] bits its variants require (`group-hover/<name>:`).
+    pub(crate) states: u16,
+    /// Its variants read the group's `data-*` attributes
+    /// (`group-data-<name>/<group>:`).
+    pub(crate) data: bool,
 }
 
 /// Interaction states do not match a disabled view.
@@ -704,9 +767,29 @@ impl ClassList {
         self.tracked
     }
 
+    /// Whether any rule writes native stacking. Rows with one can change
+    /// stack rank when moving changes their position or joining a parent
+    /// changes their group and direction.
+    pub(crate) fn may_set_stack_rank(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.decls.iter().any(Decl::affects_stack_rank))
+    }
+
     /// Group names this view defines (`""`: an unnamed `group`).
     pub fn groups(&self) -> &[Box<str>] {
         &self.groups
+    }
+
+    /// What this view's `group-*:` variants read, by group name.
+    pub(crate) fn group_reads(&self) -> &[GroupRead] {
+        &self.group_reads
+    }
+
+    /// Container names this view defines (`""`: an unnamed `@container`):
+    /// descendants' `@md:` classes read its content width.
+    pub fn containers(&self) -> &[Box<str>] {
+        &self.containers
     }
 
     /// Classes that are not known utilities or variants.
@@ -733,7 +816,7 @@ impl ClassList {
     ) {
         self.apply_with(
             cx,
-            &no_data,
+            &NO_TREE,
             theme,
             CurrentColor::default(),
             DEFAULT_CH,
@@ -967,6 +1050,20 @@ impl ClassList {
     fn add(&mut self, rule: Rule) {
         let rule = normalized(rule);
         self.deps |= rule.cond.deps();
+        if let Some((name, states)) = &rule.cond.group {
+            let data = !rule.cond.group_data.is_empty();
+            match self.group_reads.iter_mut().find(|r| r.name == *name) {
+                Some(read) => {
+                    read.states |= states;
+                    read.data |= data;
+                }
+                None => self.group_reads.push(GroupRead {
+                    name: name.clone(),
+                    states: *states,
+                    data,
+                }),
+            }
+        }
         self.tracked |= rule.cond.states & !(state::DISABLED | state::ACCESSIBILITY);
         if rule.cond.states & state::FOCUS_WITHIN != 0 {
             self.tracked |= state::FOCUS_WITHIN;
@@ -1005,6 +1102,11 @@ impl ClassList {
         }
         list.deps |= over.deps;
         list.groups.extend(over.groups.iter().cloned());
+        for name in &over.containers {
+            if !list.containers.contains(name) {
+                list.containers.push(name.clone());
+            }
+        }
         list.unknown.extend(over.unknown.iter().cloned());
         list.tracked |= over.tracked;
         list.rules
@@ -1150,6 +1252,11 @@ fn parse_tokens(classes: &str, mut parse_token: impl FnMut(&str) -> Option<Token
                 list.tracked |= state::PRESSED | state::HOVERED | state::FOCUS_WITHIN;
                 list.groups.push(name);
             }
+            Some(Token::Container(name)) => {
+                if !list.containers.contains(&name) {
+                    list.containers.push(name);
+                }
+            }
             Some(Token::Ignored) => {}
             Some(Token::UnknownThemed) => {
                 list.deps |= deps::THEME;
@@ -1170,7 +1277,9 @@ enum Token {
     /// A utility naming theme tokens: one rule, or one per appearance.
     Themed(Rule, Option<Box<Rule>>),
     Group(Box<str>),
-    /// Accepted, but has no effect natively (`antialiased`; [`ignored`]).
+    /// `@container`, `@container/name`.
+    Container(Box<str>),
+    /// Accepted, but has no effect natively (`isolation-auto`; [`ignored`]).
     Ignored,
     /// A utility naming theme tokens whose substituted values do not parse.
     UnknownThemed,
@@ -1261,6 +1370,15 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
         if let Some(name) = utility.strip_prefix("group/") {
             return Some(Token::Group(name.into()));
         }
+        if utility == "@container" {
+            return Some(Token::Container("".into()));
+        }
+        if let Some(name) = utility
+            .strip_prefix("@container/")
+            .filter(|n| !n.is_empty())
+        {
+            return Some(Token::Container(name.into()));
+        }
     }
     let mut cond = Condition::default();
     let mut rank = Rank::default();
@@ -1294,9 +1412,7 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
 fn ignored(utility: &str) -> bool {
     matches!(
         utility,
-        "antialiased"
-            | "subpixel-antialiased"
-            | "isolation-auto"
+        "isolation-auto"
             | "appearance-none"
             | "appearance-auto"
             | "will-change-auto"
@@ -1586,6 +1702,9 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                 group.add_group(&inner, name);
                 return group.0.pop();
             }
+            if let Some(query) = v.strip_prefix('@') {
+                return container_variant(theme, query, cond);
+            }
             // Breakpoints: `md:`, `max-md:`, `min-[600px]:`, `max-[600px]:`.
             let (max, name) = match v.strip_prefix("max-") {
                 Some(n) => (true, n),
@@ -1593,27 +1712,10 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
             };
             // Tailwind orders breakpoints by their unit's name, then by
             // their value (`max-*` widest first).
-            let (width, unit, value) =
-                match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
-                    Some(arbitrary) => {
-                        let arbitrary = arbitrary.trim();
-                        let digits = arbitrary
-                            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-                            .unwrap_or(arbitrary.len());
-                        let unit = BREAKPOINT_UNITS
-                            .iter()
-                            .position(|u| *u == &arbitrary[digits..])?;
-                        let value = crate::css::number(&arbitrary[..digits])?;
-                        (crate::css::length(arbitrary)?, unit, value)
-                    }
-                    None => {
-                        let b = theme.breakpoints.iter().find(|b| *b.0 == *name)?;
-                        match b.2 {
-                            true => (b.1, 3, b.1 / theme.rem),
-                            false => (b.1, 2, b.1),
-                        }
-                    }
-                };
+            let (width, unit, value) = width_query(theme, name, |name| {
+                let b = theme.breakpoints.iter().find(|b| *b.0 == *name)?;
+                Some((b.1, b.2))
+            })?;
             let thousandths = (f64::from(value) * 1000.0).round() as i64;
             let key = |order, value| Key {
                 order,
@@ -1629,6 +1731,80 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                 key(rank::MIN, thousandths)
             }
         }
+    })
+}
+
+/// A breakpoint's width (points), its unit's place in
+/// [`BREAKPOINT_UNITS`] and its value in that unit: `[600px]`, or `name`
+/// in `named` (width, whether the theme gave it in `rem`).
+fn width_query(
+    theme: &Theme,
+    name: &str,
+    named: impl FnOnce(&str) -> Option<(f32, bool)>,
+) -> Option<(f32, usize, f32)> {
+    match name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+        Some(arbitrary) => {
+            let arbitrary = arbitrary.trim();
+            let digits = arbitrary
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(arbitrary.len());
+            let unit = BREAKPOINT_UNITS
+                .iter()
+                .position(|u| *u == &arbitrary[digits..])?;
+            let value = crate::css::number(&arbitrary[..digits])?;
+            Some((crate::css::length(arbitrary)?, unit, value))
+        }
+        None => {
+            let (width, rem) = named(name)?;
+            Some(match rem {
+                true => (width, 3, width / theme.rem),
+                false => (width, 2, width),
+            })
+        }
+    }
+}
+
+/// A container query (`@md`, `@max-md`, `@min-[480px]`, `@[480px]`, each
+/// with an optional `/name`), without its `@`: Tailwind 4's, against the
+/// content width of the nearest ancestor `@container` (of that name).
+fn container_variant(theme: &Theme, query: &str, cond: &mut Condition) -> Option<Key> {
+    // The name follows the last `/` outside the brackets (`@[30rem]/main`).
+    let (query, name) = match query.rfind('/') {
+        Some(i) if !query[i..].contains(']') => (&query[..i], &query[i + 1..]),
+        _ => (query, ""),
+    };
+    if name.contains(['[', ']']) || query.ends_with('/') {
+        return None;
+    }
+    // One container per rule: `@md/a:@max-lg/b:` cannot hold at once.
+    match &cond.container {
+        Some(n) if **n != *name => return None,
+        _ => {}
+    }
+    let (max, size) = match query.strip_prefix("max-") {
+        Some(n) => (true, n),
+        None => (false, query.strip_prefix("min-").unwrap_or(query)),
+    };
+    if size.is_empty() {
+        return None;
+    }
+    // The theme's container sizes are in `rem` (`--container-md: 28rem`).
+    let (width, unit, value) =
+        width_query(theme, size, |n| theme.containers.get(n).map(|w| (*w, true)))?;
+    let thousandths = (f64::from(value) * 1000.0).round() as i64;
+    cond.container = Some(name.into());
+    let key = |order, value| Key {
+        order,
+        unit: unit as u8,
+        value,
+        name: (!name.is_empty()).then(|| name.into()),
+    };
+    Some(if max {
+        cond.container_max = Some(cond.container_max.map_or(width, |w| w.min(width)));
+        key(rank::CONTAINER_MAX, -thousandths)
+    } else {
+        cond.container_min = Some(cond.container_min.map_or(width, |w| w.max(width)));
+        key(rank::CONTAINER_MIN, thousandths)
     })
 }
 

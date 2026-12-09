@@ -23,3 +23,13 @@ test("open's modules stand in for the crate's module", async () => {
   await app.waitFor("Rate: 25%");
   expect(calls).toEqual([[]]);
 });
+
+test("`network` routes answer the requests a Rust export makes", async () => {
+  // `Ledger.fetchText` runs the crate (no stand-in): its `fetch` goes
+  // through the engine's network, which the routes replace.
+  const app = await open("./Fetched.tsx", {
+    network: { "GET https://api.example.com/note": { body: "from the route" } },
+  });
+  await app.press("Fetch text");
+  await app.waitFor("Fetched: from the route");
+});

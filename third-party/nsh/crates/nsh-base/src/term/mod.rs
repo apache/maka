@@ -429,11 +429,8 @@ impl Term {
     }
 
     fn paste(&self, text: &str) {
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        match self.emu.borrow().modes().bracketed_paste {
-            true => self.send(&format!("\x1b[200~{text}\x1b[201~")),
-            false => self.send(&text),
-        }
+        let bracketed = self.emu.borrow().modes().bracketed_paste;
+        self.send(&keys::encode_paste(text, bracketed));
     }
 
     fn bind_keys(&self) {
@@ -489,6 +486,32 @@ fn font_family(family: Option<SharedString>) -> SharedString {
         .unwrap_or_else(|| "monospace".into())
 }
 
+/// How much the core grows the terminal's font sizes: the user's text size
+/// (`fontScale`), 1 in a terminal (its Cells stay as they are).
+fn text_scale() -> f32 {
+    match crate::terminal::is_terminal() {
+        true => 1.0,
+        false => nsh_core::element::font_scale(),
+    }
+}
+
+fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height: Points) {
+    if frame.size.width.0 <= 0.0
+        || frame.size.height.0 <= 0.0
+        || cell_width.0 <= 0.0
+        || line_height.0 <= 0.0
+    {
+        return;
+    }
+    let cols = (frame.size.width.0 / cell_width.0)
+        .floor()
+        .clamp(1.0, u16::MAX as f32) as u16;
+    let rows = (frame.size.height.0 / line_height.0)
+        .floor()
+        .clamp(1.0, u16::MAX as f32) as u16;
+    term.resize(TerminalSize::new(cols, rows));
+}
+
 /// A terminal: a program's output drawn with the platform's text engine,
 /// the user's keys sent back to it. It owns the emulation, the scrollback
 /// (scrolled like a list, following the end while the user is there), the
@@ -525,12 +548,17 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     term.bind_keys();
 
     let family = move || font_family(props.font_family.get());
-    let font = computed(move || font_css(&family(), props.font_size.get()));
-    let cell_width = computed(move || {
-        let css = font_css(&family(), props.font_size.get());
-        measure_text(&css, "0000000000") / 10.0
-    });
-    let lh = move || props.line_height.get();
+    let font = computed(move || font_css(&family(), props.font_size.get() * text_scale()));
+    let cell_width = computed(move || measure_text(&font.get(), "0000000000") / 10.0);
+    let lh = computed(move || crate::terminal::row_height(props.line_height.get() * text_scale()));
+
+    {
+        let term = term.clone();
+        effect(move || {
+            let (cw, lh) = (cell_width.get(), lh.get());
+            fit_cells(&term, term.rows_frame.get_untracked(), cw, lh);
+        });
+    }
 
     let count = {
         let term = term.clone();
@@ -541,10 +569,10 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     };
     let row_term = term.clone();
     let rows = list(count, move |at| {
-        row(row_term.clone(), props, font, cell_width, at)
+        row(row_term.clone(), props, font, cell_width, lh, at)
     })
     .alignment(ListAlignment::Bottom)
-    .estimated_item_size(props.line_height.get_untracked());
+    .estimated_item_size(lh.get_untracked());
 
     let (layout_term, press_term) = (term.clone(), term.clone());
     view()
@@ -565,16 +593,12 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
                     if layout_term.rows_frame.get_untracked() != *b {
                         layout_term.rows_frame.set(*b);
                     }
-                    let (cw, lh) = (
+                    fit_cells(
+                        &layout_term,
+                        *b,
                         cell_width.get_untracked(),
-                        props.line_height.get_untracked(),
+                        lh.get_untracked(),
                     );
-                    if cw.0 <= 0.0 || lh.0 <= 0.0 {
-                        return;
-                    }
-                    let cols = (b.size.width.0 / cw.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-                    let rows = (b.size.height.0 / lh.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-                    layout_term.resize(TerminalSize::new(cols, rows));
                 }),
         )
         .child(sink(term, props, cell_width, lh))
@@ -586,6 +610,7 @@ fn row(
     props: TerminalProps,
     font: Memo<String>,
     cell_width: Memo<Points>,
+    lh: Memo<Points>,
     at: Position,
 ) -> impl IntoElement {
     let line = {
@@ -631,7 +656,7 @@ fn row(
     });
     let backgrounds = line;
     view()
-        .h(move || Length::from(props.line_height.get()))
+        .h(move || Length::from(lh.get()))
         .justify_center()
         // The cells' backgrounds fill the whole row, as a terminal's do
         // (a span's background would only cover the glyphs' ink).
@@ -693,6 +718,7 @@ fn row(
                         .map(|(i, part)| {
                             text("")
                                 .select_text()
+                                .whitespace_nowrap()
                                 .when(i > 0, |t| t.continues_text(true))
                                 .absolute()
                                 .left(px(part.x))
@@ -942,7 +968,7 @@ fn sink(
     term: Term,
     props: TerminalProps,
     cell_width: Memo<Points>,
-    lh: impl Fn() -> Points + 'static,
+    lh: Memo<Points>,
 ) -> impl IntoElement {
     let (change, compose, paste, focus, blur, submit, key) = (
         term.clone(),
@@ -962,7 +988,7 @@ fn sink(
             term.rev.get();
             let at = term.emu.borrow().cursor_position();
             let frame = term.rows_frame.get();
-            let lh = props.line_height.get();
+            let lh = lh.get();
             let rows = term.size.get().unwrap_or_default().rows as f32;
             let above = (frame.size.height - lh * rows).max(Points(0.0));
             point(
@@ -977,7 +1003,7 @@ fn sink(
         .left(move || Length::from(place.get().x))
         .top(move || Length::from(place.get().y))
         .w(px(1.0))
-        .h(move || Length::from(lh()))
+        .h(move || Length::from(lh.get()))
         .pointer_events(PointerEvents::None)
         .p_0()
         .border(px(0.0))

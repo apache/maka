@@ -145,7 +145,7 @@ pub(crate) fn window_moved(surface: &Surface) {
 /// Whether `view` is an overlay the core placed for a panel of its own.
 fn shows_beyond(view: &NshView) -> bool {
     let s = view.state();
-    s.props.beyond_root && s.props.overlay_anchor.is_some() && !s.style.hidden
+    s.props().beyond_root && s.props().overlay_anchor.is_some() && !s.style().hidden
 }
 
 /// Gives each root view the visible area of its window's screen, in its
@@ -337,7 +337,7 @@ fn drawn(view: &NshView) -> [f32; 4] {
         let s = view.state();
         let (w, h) = (s.frame.size.width.0, s.frame.size.height.0);
         let mut area = [0.0, 0.0, w, h];
-        let outline = s.style.outline;
+        let outline = s.style().outline;
         if outline.is_visible() {
             let o = (outline.offset + outline.width).0.max(0.0);
             area = [
@@ -347,7 +347,7 @@ fn drawn(view: &NshView) -> [f32; 4] {
                 area[3].max(h + o),
             ];
         }
-        if let Some(e) = &s.style.effects {
+        if let Some(e) = &s.style().effects {
             for b in e.box_shadows.iter().filter(|b| !b.inset && b.is_visible()) {
                 let reach = b.spread.0 + 1.5 * b.blur.0.max(0.0);
                 area = [
@@ -366,7 +366,7 @@ fn drawn(view: &NshView) -> [f32; 4] {
     for child in view.child_views() {
         let origin = {
             let s = child.state();
-            if s.style.hidden {
+            if s.style().hidden {
                 continue;
             }
             s.frame.origin
@@ -923,8 +923,13 @@ impl PopupHost {
         host
     }
 
+    /// The surface key and root node id this popup host forwards to.
+    pub(crate) fn root_key(&self) -> (u64, NodeId) {
+        (self.ivars().surface, self.ivars().root)
+    }
+
     /// The root view whose overlay the host holds.
-    fn root(&self) -> Option<NshView> {
+    pub(crate) fn root(&self) -> Option<NshView> {
         let surface = Surface::with_key(self.ivars().surface)?;
         crate::window::root_view(&surface, self.ivars().root)
     }
@@ -958,8 +963,17 @@ impl PopupHost {
         };
         let outer = crate::view::superview(self);
         let p = self.convertPoint_fromView(point, outer.as_deref());
-        let Some(native) = crate::input::native_at(&root, p.x as f32, p.y as f32) else {
-            return me();
+        let native = match crate::input::hit_target(&root, p.x as f32, p.y as f32) {
+            Some(crate::input::HitTarget::Native(native)) => native,
+            Some(crate::input::HitTarget::InteractiveGlass(content)) => {
+                if crate::view::interactive_glass_event(self.mtm())
+                    && content.window().as_deref() == self.window().as_deref()
+                {
+                    return content;
+                }
+                return me();
+            }
+            None => return me(),
         };
         // Only a view of this panel: the root's own are in its window.
         if native.window().as_deref() != self.window().as_deref() {

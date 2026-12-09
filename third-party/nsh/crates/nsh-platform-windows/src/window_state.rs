@@ -170,10 +170,16 @@ fn frame_margins(hwnd: HWND, rect: RECT) -> Option<Margins> {
 /// rectangle) gives and takes. A maximized or full screen window's frame
 /// is not its normal one; what it was the last time the window was in
 /// the normal mode is ([`crate::window::normal_margins`]), else what the
-/// system's frame leaves invisible.
+/// system's frame leaves invisible. A window not shown yet has no frame
+/// in the compositor (its extended frame bounds are its whole rectangle),
+/// so its answer is not asked for.
 fn normal_margins(hwnd: HWND) -> Margins {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
     let dpi = window::dpi(hwnd);
-    if !zoomed(hwnd)
+    // SAFETY: a plain query of a window handle.
+    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    if visible
+        && !zoomed(hwnd)
         && !window::is_full_screen(hwnd)
         && let Some(m) = window_rect(hwnd).and_then(|rect| frame_margins(hwnd, rect))
     {
@@ -519,6 +525,16 @@ pub(crate) fn set_placement(hwnd: HWND, placement: WindowPlacement) {
     if !top_level(hwnd) {
         return;
     }
+    // Moved to a monitor of another scale, Windows rescales it
+    // (`WM_DPICHANGED`), even hidden: place it again at the new scale.
+    let dpi = window::dpi(hwnd);
+    place(hwnd, placement);
+    if window::dpi(hwnd) != dpi {
+        place(hwnd, placement);
+    }
+}
+
+fn place(hwnd: HWND, placement: WindowPlacement) {
     let Some(mut native) = placement_of(hwnd) else {
         return;
     };
@@ -869,5 +885,77 @@ mod tests {
         assert!((state.placement.bounds.origin.x.0 - 120.0).abs() < 1.0);
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn a_window_placed_on_a_monitor_of_another_scale_keeps_its_size() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        // Per-monitor aware, as the app is (`app.rs`).
+        // SAFETY: a plain call; the context is put back below.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        refresh();
+        let surface = Surface::new(Default::default());
+        let hwnd = window::create(
+            &surface,
+            "NSH placement scale test",
+            (300, 200),
+            None,
+            false,
+        )
+        .unwrap();
+        let start = window::dpi(hwnd);
+        let other = displays().into_iter().find(|display| {
+            let at = display.visible_bounds;
+            let probe = Bounds::new(at.origin, size(px(1.0), px(1.0)));
+            with_screens(|screens| screens.logical_screen(probe).map(|s| s.scale))
+                .is_some_and(|scale| (scale * 96.0).round() as u32 != start)
+        });
+        if let Some(display) = other {
+            let area = display.visible_bounds;
+            let bounds = Bounds::new(
+                point(area.origin.x + px(40.0), area.origin.y + px(40.0)),
+                size(px(434.0), px(287.0)),
+            );
+            let placed = |label: &str| {
+                let state = state(hwnd).unwrap();
+                assert_ne!(window::dpi(hwnd), start, "{label}: the window did not move");
+                let got = state.placement.bounds;
+                assert!(
+                    (got.size.width.0 - bounds.size.width.0).abs() < 1.0
+                        && (got.size.height.0 - bounds.size.height.0).abs() < 1.0
+                        && (got.origin.x.0 - bounds.origin.x.0).abs() < 1.0
+                        && (got.origin.y.0 - bounds.origin.y.0).abs() < 1.0,
+                    "{label}: placed at {got:?}, asked for {bounds:?}"
+                );
+            };
+            set_placement(hwnd, WindowPlacement::new(WindowMode::Normal, bounds));
+            assert!(hidden(hwnd), "the window was shown");
+            placed("hidden");
+            // SAFETY: the test's own window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            placed("shown");
+            let home = Bounds::new(point(px(40.0), px(40.0)), size(px(434.0), px(287.0)));
+            set_placement(hwnd, WindowPlacement::new(WindowMode::Normal, home));
+            assert_eq!(window::dpi(hwnd), start);
+            let got = state(hwnd).unwrap().placement.bounds;
+            assert!(
+                (got.size.width.0 - 434.0).abs() < 1.0 && (got.size.height.0 - 287.0).abs() < 1.0,
+                "back: placed at {got:?}"
+            );
+        }
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+            SetThreadDpiAwarenessContext(previous);
+        }
+        refresh();
     }
 }

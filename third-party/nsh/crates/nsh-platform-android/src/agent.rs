@@ -386,6 +386,23 @@ impl Native for AndroidNative {
         }
     }
 
+    fn compose(&self, text: &str) -> Result<(), String> {
+        if self.focused().is_none() {
+            return Err("no input has the focus".into());
+        }
+        self.call(|env, class, view| {
+            let s = env.new_string(text)?;
+            env.call_static_method(
+                class,
+                "compose",
+                "(Lcom/longbridge/nsh/NshView;Ljava/lang/String;)V",
+                &[JValue::Object(view), JValue::Object(&s)],
+            )
+            .map(drop)
+        });
+        Ok(())
+    }
+
     fn key(&self, key: Key) {
         let (code, meta) = match key {
             Key::Return => (KEYCODE_ENTER, 0),

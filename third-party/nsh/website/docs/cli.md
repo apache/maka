@@ -135,7 +135,7 @@ Use `nsh dev --server-only` with an app that embeds the development SDK (`Native
 ## nsh test
 
 ```sh
-nsh test [PATH] [--filter <NAME>] [--release] [--trace] [--fps] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--attach[=<PORT>]]
+nsh test [PATH] [--filter <NAME>] [--release] [--coverage] [--trace] [--fps] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--attach[=<PORT>]]
 ```
 
 Runs the app's tests headless ([Testing](./testing-and-trace.md)): the test files (`*.test.tsx`, `*.test.ts`, importing `nsh/test`) in `PATH`, a directory (default: the current one; hidden directories, `node_modules`, `target` and what Git ignores are skipped, unless `PATH` is that directory), or the test file `PATH`. Given a directory of an app with Rust crates of its own (`nsh.json` `"rust"`: a Rust app or a TSX app with a crate), it first runs `cargo test` for each crate in the directory, in the crate's own directory, and shows and counts each Rust test with the TypeScript tests, under the file of its test target (`src/lib.rs › tests::adds`); a Rust app with only Rust tests is tested this way too. Each test file runs on an engine of its own and each app its tests open on another, fresh one. It prints a line per test, and for a failure what was thrown, where in the test file and the texts on screen; any failure makes it exit with a non-zero code. Given the app's entry (`nsh test App.tsx`; a Rust app's: `nsh test nsh.json`), it opens the app on the network, lets it run for 1.2 s and takes the steps standard input gives (`await app.press("Add")`, with `app` the app). A TSX app runs in the CLI's own process; an app with Rust crates of its own runs in a headless runner built with them, which the CLI builds the entries for. Headless runs behave as iOS unless a test opens the app as Android (`open`'s `platform`): `platform.os` is `"ios"`, and `ios:` classes and `ios={{…}}` props apply.
@@ -149,6 +149,7 @@ Runs the app's tests headless ([Testing](./testing-and-trace.md)): the test file
 |---|---|
 | `--filter <NAME>` | Runs only the tests whose name (after the names of the `describe` blocks it is in) contains `NAME`; for the crates, `cargo test <NAME>`. |
 | `--release` | Minifies and strips debug info from the app bundles under test. For an app with Rust crates (`nsh.json` `"rust"` or a Rust nshm), also runs `cargo test --release` on its crates and builds its headless runner and development hosts optimized (`--release`), as in a package. |
+| `--coverage` | Collects line and function coverage during headless tests. |
 | `--trace` | Prints every mount batch of the apps the tests open, under the step it came in (`── press(Add): 7 items`), and the time of every commit: what the first frame, a step or a frame of scrolling costs. With `--target`, the host's batches and timings. |
 | `--fps` | With `--target linux`, `macos`, `windows` or `ios`: the host logs its performance monitor's readings once a second (frame rate, frame phases, commits, CPU, memory), shown with `-v`. |
 | `--junit <FILE>` | Also writes the results to `FILE` as a JUnit XML report, the format CI services show test results from: a `testsuite` per test file, a `testcase` per test. |
@@ -160,6 +161,16 @@ Runs the app's tests headless ([Testing](./testing-and-trace.md)): the test file
 | `--foreground` | With `--target macos`, `windows`, `gpui` or `linux`: the apps become the active app, as they do for a user. By default they run in the background: their windows show, the keyboard stays with the app you type in, and the tests' clicks, keys and shortcuts go to the windows directly. On a Linux desktop the background keys are typed into the widgets, as on Wayland; a test of Tab, the arrow keys or an input method runs with `--foreground` there. On a display nobody types on (Xvfb), Linux apps run as in the foreground either way. A test that depends on the app being active (`lifecycle()` follows whether the app is active) or a measurement such as `examples/gallery/tools/perf.py` (which passes it) should run with it. |
 | `--attach[=<PORT>]` | Drives the app of a running `nsh run` or `nsh dev` session in its window, as it is, instead of opening one: the session on `PORT`, else the one running on this machine (this app's, when several run). Takes the steps of standard input, or a test file whose `open` attaches to the app; the app keeps running after. From this machine only ([Driving a running session](./testing-and-trace.md#driving-a-running-session)). |
 | `--web-host <JS>` | The web page's host module the apps opened headless get (default: `nsh.json` `web.host`; it exports `createHost(player)`): it answers their [`host`](../modules/nsh.md#host) calls and its `player.hostEvent` reaches `host.on` ([Testing](./testing-and-trace.md#the-pages-host)). Headless runs only; `--target web` runs `nsh.json`'s `web.host`. |
+
+### Coverage
+
+Run `nsh test --coverage` to write `.nsh/coverage/lcov.info` in the app directory. The terminal prints the report path and the line coverage percentage when it has lines to count, then one line for each file that is not fully covered (at most 20), with its missed line ranges and uncalled functions:
+
+```
+  src/cart.tsx  18/24 lines  missed 31-35,48  uncalled clearCart
+```
+
+The report includes local `.tsx`, `.ts`, `.jsx` and `.js` modules loaded by the tests or the apps they open. It omits test files, generated files under `.nsh`, `node_modules` and Native Shell modules. The page host module set by `web.host` in `nsh.json` also does not count. Source paths in the report are relative to the app directory. `--coverage` supports `--jobs` and requires a headless run without `--release`, `--target` or `--attach`.
 
 ## nsh check
 

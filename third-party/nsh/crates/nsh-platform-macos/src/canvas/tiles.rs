@@ -48,7 +48,7 @@ use nsh_core::{
     },
     geometry::{Bounds, Point, Points, Size, size},
 };
-use nsh_platform_apple::canvas_image::bitmap_context;
+use nsh_platform_apple::{canvas_colors::DrawingColors, canvas_image::bitmap_context};
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::NSView;
 use objc2_core_foundation::{CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
@@ -230,6 +230,7 @@ struct Snapshot {
     id: u64,
     drawing: Arc<Drawing>,
     images: FxHashMap<Arc<str>, Option<CanvasBitmap>>,
+    colors: Arc<DrawingColors>,
     args: Vec<Option<AnimationValue>>,
     pz: PanZoom,
     /// Built by the first job that needs it, off the main thread.
@@ -299,8 +300,8 @@ pub(super) struct Done {
 // SAFETY: a job is moved to one thread and used there, its result moved
 // back to the main thread. Its `Snapshot` is shared by the jobs of an
 // epoch, read concurrently on several threads: that holds only immutable
-// data (drawings and slot values are plain data; Core Graphics images are
-// immutable and thread-safe; the paint index is built once behind a
+// data (drawings and slot values are plain data; Core Graphics images and
+// colors are immutable and thread-safe; the paint index is built once behind a
 // `OnceLock`) and Core Foundation's reference counts are atomic, so sharing
 // it is as sound as if it were `Sync`. The caches' pool hands each set to
 // one job at a time, behind a mutex; a set moves between threads with
@@ -383,7 +384,15 @@ impl Job {
                 .peekable()
         });
         let caches = TileCaches::take(&self.caches, s);
-        let mut replay = Replay::with(cx, &s.args, &s.images, &caches.parts, &caches.text, base);
+        let mut replay = Replay::with(
+            cx,
+            &s.args,
+            &s.images,
+            &caches.parts,
+            &caches.text,
+            &s.colors,
+            base,
+        );
         // What comes before the pan only sets the state (`pan_zoom`).
         for op in &ops[..s.pz.index] {
             replay.op(op);
@@ -479,6 +488,7 @@ impl CanvasState {
             drawing,
             args,
             images,
+            colors,
             tiled,
             ..
         } = self;
@@ -579,6 +589,7 @@ impl CanvasState {
                         id: t.snapshots,
                         drawing: drawing.clone(),
                         images: images.clone(),
+                        colors: colors.clone(),
                         args: t.shown_args.clone(),
                         pz: t.pz,
                         index: OnceLock::new(),

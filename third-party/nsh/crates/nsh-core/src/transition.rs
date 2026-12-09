@@ -33,7 +33,7 @@ use std::sync::Arc;
 use crate::{
     AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, Gradient,
     KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points, Transform,
-    Transition, TransitionProps, ViewStyle,
+    TransformKind, Transition, TransitionProps, ViewStyle,
     geometry::{Percentage, Point, Radians, Size, deg},
 };
 
@@ -122,6 +122,51 @@ impl Live {
             && !self.color.running()
             && self.presence.is_none()
             && self.keyframes.is_none()
+    }
+
+    /// When this `Live` is actively animating only a pure 2D translation,
+    /// returns `Some((target_dx, target_dy))` — the remaining point delta from
+    /// `current.transform` to the style track's resting target (`(0, 0)` when
+    /// only a same-size frame move or vertical-shift keyframe runs).
+    /// Returns `None` if idle or if any active track changes opacity, color,
+    /// size, non-transform style properties, scale, rotation, skew, or
+    /// perspective.
+    #[doc(hidden)]
+    pub fn pure_translation(&self, current: &ViewStyle) -> Option<(Points, Points)> {
+        if self.idle()
+            || self.color.running()
+            || self.presence.is_some()
+            || self.opacity != 1.0
+            || self.extra.scale != 1.0
+            || self.extra.rotate.0 != 0.0
+        {
+            return None;
+        }
+        if self
+            .keyframes
+            .as_ref()
+            .is_some_and(|run| !matches!(run.animation.keyframes, Keyframes::Bounce))
+        {
+            return None;
+        }
+        if let Some(ft) = &self.frame
+            && ft.from.size != ft.to.size
+        {
+            return None;
+        }
+        let (cur_tx, cur_ty) = pure_2d_translation(&current.transform)?;
+        let (mut dx, mut dy) = (0.0f32, 0.0f32);
+        if let Some(st) = &self.style {
+            let non_transform = TransitionProps(st.props.0 & !TransitionProps::TRANSFORM);
+            if differs(&st.from, &st.to, non_transform) {
+                return None;
+            }
+            let _ = pure_2d_translation(&st.from.transform)?;
+            let (to_tx, to_ty) = pure_2d_translation(&st.to.transform)?;
+            dx += to_tx - cur_tx;
+            dy += to_ty - cur_ty;
+        }
+        Some((Points(dx), Points(dy)))
     }
 
     /// When what animates next ends (ms, the clock [`Live::step`] is
@@ -888,6 +933,22 @@ pub(crate) fn lerp_color(a: Color, b: Color, t: f32) -> Color {
         channel(p[2] / alpha),
         channel(alpha),
     )
+}
+
+/// Total `(tx, ty)` when `t` evaluates to a pure 2D translation (no scale,
+/// rotation, skew, perspective, or unresolved size fractions).
+fn pure_2d_translation(t: &Transform) -> Option<(f32, f32)> {
+    let mut tx = 0.0f32;
+    let mut ty = 0.0f32;
+    for op in t.ops() {
+        match op.kind {
+            TransformKind::TranslateX => tx += op.value,
+            TransformKind::TranslateY => ty += op.value,
+            _ if op.value == op.kind.identity() => {}
+            _ => return None,
+        }
+    }
+    Some((tx, ty))
 }
 
 /// Interpolates transform lists entry by entry when their kinds match (an
@@ -2093,5 +2154,80 @@ mod tests {
         assert!(color.step(1200.0));
         assert!(!color.running() && color.value().is_none());
         assert!(!color.step(1216.0));
+    }
+
+    #[test]
+    fn pure_translation_accepts_only_pure_2d_translation_tracks() {
+        let mut from_style = ViewStyle {
+            background_color: Color::rgba(255, 255, 255, 255),
+            transition: Some(Transition {
+                properties: TransitionProps(TransitionProps::ALL),
+                duration: 200.0,
+                delay: 0.0,
+                easing: [0.0, 0.0, 1.0, 1.0],
+                spring: None,
+            }),
+            ..ViewStyle::default()
+        };
+        let _ = from_style.transform.push(TransformKind::TranslateX, 0.0);
+
+        // Pure translateX transition reports remaining delta.
+        let mut to_style = Box::new(from_style.clone());
+        to_style.transform = Transform::IDENTITY;
+        let _ = to_style.transform.push(TransformKind::TranslateX, 80.0);
+        let mut live = Live::default();
+        live.restyle(restyle(&from_style, &mut to_style, false).expect("transitions"));
+        assert_eq!(
+            live.pure_translation(&to_style),
+            Some((Points(80.0), Points(0.0)))
+        );
+        let mut frame = Bounds::default();
+        live.step(0.0, &mut frame, &mut to_style);
+        live.step(100.0, &mut frame, &mut to_style);
+        assert_eq!(
+            live.pure_translation(&to_style),
+            Some((Points(40.0), Points(0.0)))
+        );
+        live.step(200.0, &mut frame, &mut to_style);
+        assert!(live.idle());
+        assert_eq!(live.pure_translation(&to_style), None);
+
+        // Concurrent color transition rejects pure translation.
+        let mut colored = Box::new(from_style.clone());
+        colored.transform = Transform::IDENTITY;
+        let _ = colored.transform.push(TransformKind::TranslateX, 80.0);
+        colored.background_color = Color::BLACK;
+        let mut live = Live::default();
+        live.restyle(restyle(&from_style, &mut colored, false).expect("transitions"));
+        assert_eq!(live.pure_translation(&colored), None);
+
+        // Concurrent rotation rejects pure translation.
+        let mut rotated = Box::new(from_style.clone());
+        let _ = rotated.transform.push(TransformKind::Rotate, 45.0);
+        let mut live = Live::default();
+        live.restyle(restyle(&from_style, &mut rotated, false).expect("transitions"));
+        assert_eq!(live.pure_translation(&rotated), None);
+
+        // Same-size frame move is pure translation; resize is not.
+        let mut live = Live::default();
+        let f0 = Bounds::new(
+            point(Points(0.0), Points(0.0)),
+            size(Points(100.0), Points(50.0)),
+        );
+        let f1 = Bounds::new(
+            point(Points(40.0), Points(10.0)),
+            size(Points(100.0), Points(50.0)),
+        );
+        let f2 = Bounds::new(
+            point(Points(40.0), Points(10.0)),
+            size(Points(120.0), Points(50.0)),
+        );
+        live.move_frame(f0, f1, LayoutTransition::new(LayoutCurve::Linear, 200.0));
+        assert_eq!(
+            live.pure_translation(&from_style),
+            Some((Points(0.0), Points(0.0)))
+        );
+        live.move_frame(f0, f2, LayoutTransition::new(LayoutCurve::Linear, 200.0));
+        assert_eq!(live.pure_translation(&from_style), None);
     }
 }

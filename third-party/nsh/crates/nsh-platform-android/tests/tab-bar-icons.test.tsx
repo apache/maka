@@ -1,4 +1,5 @@
-// Run with --target android to exercise Material 3 tab selection in both appearances.
+// Run with --target android to exercise Material 3 tab selection in both appearances, each tab's
+// selected icon (an SVG, an SVG with a fallback, a drawable) swapping in as the selection moves.
 import { open, test } from "nsh/test";
 
 test("SVG tabs are selectable in light and dark mode", async () => {

@@ -521,6 +521,10 @@ impl<'a> Tracer<'a> {
     pub fn new(mark: &'a mut dyn FnMut(&dyn CallbackHandle)) -> Self {
         Self { mark }
     }
+
+    pub(crate) fn mark(&mut self, handle: &dyn CallbackHandle) {
+        (self.mark)(handle);
+    }
 }
 
 impl fmt::Debug for Tracer<'_> {

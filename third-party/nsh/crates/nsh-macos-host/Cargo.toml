@@ -12,6 +12,14 @@ repository.workspace = true
 [lints]
 workspace = true
 
+# The official nshm a TSX app runs without building Rust (`nsh-cli`
+# `runtime_nshm.rs`): `nsh-extra` with every module and `nsh-icon`'s
+# `<Icon>`. Off by default: an app's generated workspace builds this host
+# with its own nshm, at the features the app turns on; the distribution's
+# host (`cargo xtask dist`) turns it on.
+[features]
+nshm = ["dep:nsh-core", "dep:nsh-extra", "dep:nsh-icon"]
+
 [dependencies]
 log.workspace = true
 
@@ -20,3 +28,6 @@ nsh-base.workspace = true
 nsh-platform-macos = { workspace = true, features = ["dev"] }
 nsh-dev.workspace = true
 nsh-engine = { workspace = true, features = ["js"] }
+nsh-core = { workspace = true, optional = true }
+nsh-extra = { workspace = true, optional = true, features = ["camera", "location", "photos", "push", "share", "speech"] }
+nsh-icon = { workspace = true, optional = true }

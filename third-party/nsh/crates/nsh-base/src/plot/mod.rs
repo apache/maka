@@ -956,6 +956,9 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         Axis::X => xs.get(),
         Axis::Y | Axis::Y2 => y_map.get().ticks(data.with(|rows| rows.len()), None),
     });
+    // The same, sorted by place, for the pointer to find its nearest row
+    // by halving on each move instead of scanning every row.
+    let rows_sorted = computed(move || rows_at.with(|rows| sorted_places(rows)));
 
     // The appear: from the first frame with a size, and again for each new
     // generation, over `motion.appear`; at once without one or with reduced
@@ -1345,13 +1348,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
                 }
                 false => e.position.x.0,
             };
-            let nearest = rows_at.with_untracked(|rows| {
-                rows.iter()
-                    .enumerate()
-                    .filter(|(_, x)| x.is_finite())
-                    .min_by(|(_, a), (_, b)| (*a - at).abs().total_cmp(&(*b - at).abs()))
-                    .map(|(i, _)| i as u32)
-            });
+            let nearest = rows_sorted.with_untracked(|sorted| nearest_row(sorted, at));
             follow(nearest, None, false);
         })
         .on_mouse_leave(move |_: &MouseEvent| {
@@ -1686,6 +1683,64 @@ fn dot_anchor(x: &impl Animated, y: &impl Animated, fade: &impl Animated) -> Vie
         .bind_opacity(fade)
 }
 
+/// The finite places of `rows` (by row) with their rows, sorted by place,
+/// then by row, for [`nearest_row`].
+fn sorted_places(rows: &[f32]) -> Vec<(f32, u32)> {
+    let mut out: Vec<(f32, u32)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.is_finite())
+        // `-0.0` and `0.0` are one place to the search's `<`; adding
+        // `0.0` makes them one to the sort's `total_cmp` too.
+        .map(|(i, x)| (*x + 0.0, i as u32))
+        .collect();
+    // The places of a band or time scale are in order already, which the
+    // stable sort finds in one pass.
+    out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    out
+}
+
+/// The row whose place is nearest to `at` among `sorted`
+/// ([`sorted_places`]), the first row on a tie, as a scan of the rows
+/// finds it, in logarithmic time: the places on either side of `at` are
+/// found by halving, and the distance only grows away from `at`, so the
+/// search stops at the first place farther than the nearest so far. A
+/// place several rows share counts once, by its first row.
+fn nearest_row(sorted: &[(f32, u32)], at: f32) -> Option<u32> {
+    let split = sorted.partition_point(|(x, _)| *x < at);
+    let mut best: Option<(f32, u32)> = None;
+    // Whether a place `d` from `at` stops the search on its side, and
+    // takes the lead when it is nearer (or as near, with a lower row).
+    let mut visit = |d: f32, row: u32| -> bool {
+        match best {
+            Some((bd, _)) if d.total_cmp(&bd).is_gt() => return true,
+            Some((bd, br)) if d.total_cmp(&bd).is_eq() && br <= row => {}
+            _ => best = Some((d, row)),
+        }
+        false
+    };
+    // Before `at`, back to front, a place at a time: a place's first row
+    // is where its run starts.
+    let mut end = split;
+    while end > 0 {
+        let x = sorted[end - 1].0;
+        let start = sorted[..end].partition_point(|(y, _)| *y < x);
+        if visit((x - at).abs(), sorted[start].1) {
+            break;
+        }
+        end = start;
+    }
+    // From `at` on, front to back.
+    let mut start = split;
+    while let Some(&(x, row)) = sorted.get(start) {
+        if visit((x - at).abs(), row) {
+            break;
+        }
+        start += sorted[start..].partition_point(|(y, _)| *y <= x);
+    }
+    best.map(|(_, row)| row)
+}
+
 /// A mark's layer: it fills the plot.
 fn layer() -> View {
     view().absolute().inset(px(0.0))
@@ -1771,9 +1826,121 @@ fn mark_canvas_with(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        hint::black_box,
+        time::{Duration, Instant},
+    };
+
     use nsh_core::geometry::{point, px};
 
-    use super::{Curve, reach};
+    use super::{Curve, nearest_row, reach, sorted_places};
+
+    /// [`nearest_row`] as a scan of the rows finds it: the first row of
+    /// the least distance.
+    fn scan_nearest(rows: &[f32], at: f32) -> Option<u32> {
+        rows.iter()
+            .enumerate()
+            .filter(|(_, x)| x.is_finite())
+            .min_by(|(_, a), (_, b)| (*a - at).abs().total_cmp(&(*b - at).abs()))
+            .map(|(i, _)| i as u32)
+    }
+
+    /// The row nearest to the pointer is the one a scan finds, places
+    /// shared, out of order, not finite, signed zeros and distances that
+    /// round to the same included.
+    #[test]
+    fn the_nearest_row_is_the_one_a_scan_finds() {
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize
+        };
+        let pick = [
+            0.0,
+            -0.0,
+            1.0,
+            1.5,
+            2.0,
+            2.0,
+            3.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e-30,
+            -1e-30,
+            1e8,
+            1e8 + 8.0,
+        ];
+        let ats = [
+            -2.0, -0.0, 0.0, 0.5, 1.0, 1.25, 1.75, 2.5, 3.0, 4.0, 1e-30, 5e7, 1e8, 1e9,
+        ];
+        for len in 0..40 {
+            for _ in 0..25 {
+                let rows: Vec<f32> = (0..len).map(|_| pick[next() % pick.len()]).collect();
+                let sorted = sorted_places(&rows);
+                for at in ats {
+                    assert_eq!(
+                        nearest_row(&sorted, at),
+                        scan_nearest(&rows, at),
+                        "{rows:?} at {at}"
+                    );
+                }
+            }
+        }
+        // In order, as a band or time scale's places are.
+        let rows: Vec<f32> = (0..1000).map(|i| i as f32 * 3.5).collect();
+        let sorted = sorted_places(&rows);
+        for i in 0..4000 {
+            let at = i as f32 - 10.0;
+            assert_eq!(nearest_row(&sorted, at), scan_nearest(&rows, at), "at {at}");
+        }
+    }
+
+    /// The pointer's lookup of its nearest row, for one move per row of
+    /// `n`: halving, then scanning.
+    fn bench_hover(n: usize) -> [Duration; 2] {
+        let rows: Vec<f32> = (0..n).map(|i| i as f32 * 1.5).collect();
+        let at = |i: usize| (i * 7919 % n) as f32 * 1.5 + 0.4;
+        let indexed = {
+            let t = Instant::now();
+            let sorted = sorted_places(&rows);
+            for i in 0..n {
+                black_box(nearest_row(&sorted, black_box(at(i))));
+            }
+            t.elapsed()
+        };
+        let scanned = {
+            let t = Instant::now();
+            for i in 0..n {
+                black_box(scan_nearest(&rows, black_box(at(i))));
+            }
+            t.elapsed()
+        };
+        [indexed, scanned]
+    }
+
+    /// The plot marks' lookups at a size where a scan per item shows: each
+    /// indexed (or halving) against the scan it replaced, over `n` items.
+    /// Run with `cargo test -p nsh-base --release --lib bench_plot_lookups
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a micro-benchmark; run it in release with --ignored --nocapture"]
+    fn bench_plot_lookups() {
+        for n in [1_000, 10_000] {
+            let results = [
+                ("hover", bench_hover(n)),
+                ("pie", super::pie::tests::bench_lookups(n)),
+                ("dot", super::dot::tests::bench_lookups(n)),
+                ("bar", super::bar::tests::bench_lookups(n)),
+                ("sankey", super::sankey::tests::bench_lookups(n)),
+                ("treemap", super::treemap::tests::bench_lookups(n)),
+            ];
+            for (name, [indexed, scanned]) in results {
+                println!("{name:>8} n={n:>6}: {indexed:>12.2?} indexed, {scanned:>12.2?} scanned");
+            }
+        }
+    }
 
     /// What a mark draws past the plot's top and bottom edges: nothing for
     /// straight segments inside it; a smooth curve that rises to the top

@@ -214,6 +214,46 @@ mod tests {
             ),
             "Ali、Ayşe、Mehmet"
         );
+        // Persian's separators carry a right-to-left mark.
+        assert_eq!(
+            joint(
+                &["Ali", "Ayşe", "Mehmet"],
+                Type::Conjunction,
+                Style::Long,
+                "fa"
+            ),
+            "Ali،\u{200f} Ayşe، و Mehmet"
+        );
+        assert_eq!(
+            joint(&["Ali", "Ayşe"], Type::Conjunction, Style::Long, "fa"),
+            "Ali و Ayşe"
+        );
+        assert_eq!(
+            joint(
+                &["Ali", "Ayşe", "Mehmet"],
+                Type::Disjunction,
+                Style::Long,
+                "fa"
+            ),
+            "Ali،\u{200f} Ayşe، یا Mehmet"
+        );
+        assert_eq!(
+            joint(
+                &["Ali", "Ayşe", "Mehmet"],
+                Type::Conjunction,
+                Style::Narrow,
+                "fa"
+            ),
+            "Ali،\u{200f} Ayşe،\u{200f} Mehmet"
+        );
+        assert_eq!(
+            joint(&["10", "m", "s"], Type::Unit, Style::Short, "fa"),
+            "10،\u{200f} m، و s"
+        );
+        assert_eq!(
+            joint(&["10", "m", "s"], Type::Unit, Style::Narrow, "fa"),
+            "10 m s"
+        );
     }
 
     #[test]

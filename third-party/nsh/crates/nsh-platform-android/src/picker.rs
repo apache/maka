@@ -4,12 +4,23 @@
 //! Rust code (an app's crate, an nshm) that brings images of its own, a photo
 //! a camera app wrote ([`crate::activity::output_file`]), prepares them the
 //! same way ([`prepare_image`]).
+//!
+//! Picked and pasted files of any size come from `Picker.java` opened, not
+//! read: the Java heap holds far less than a pick reads, so Rust reads their
+//! bytes from the descriptors straight into native memory, once
+//! ([`read_opened_files`]), as the other platforms read a picked path.
 
-use std::path::Path;
+use std::{
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    mem::ManuallyDrop,
+    os::fd::{FromRawFd, RawFd},
+    path::Path,
+};
 
 use jni::{
     JNIEnv,
-    objects::{JByteArray, JClass, JIntArray, JObjectArray, JString, JValue},
+    objects::{JByteArray, JClass, JIntArray, JLongArray, JObjectArray, JString, JValue},
     signature::ReturnType,
 };
 use nsh_core::{
@@ -186,5 +197,250 @@ impl PickedSource for Picked<'_, '_, '_> {
             .inspect_err(|err| log::warn!("cannot encode the picked image: {err}"))
             .ok()
             .flatten()
+    }
+}
+
+/// A file `Picker.java` opened (`Picker.Opened`), read ([`read_opened_files`]).
+pub(crate) struct OpenedFile {
+    pub name: String,
+    /// Its type as its provider says; empty: none.
+    pub mime: String,
+    pub read: Opened,
+}
+
+/// What reading an opened file gave ([`read_opened`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Opened {
+    /// Its bytes.
+    Read(Vec<u8>),
+    /// Not read, larger than the read allows or than memory could be had
+    /// for: its size in bytes.
+    TooLarge(u64),
+}
+
+/// The files `Picker.Handles` describes, each read up to `max` bytes
+/// ([`read_opened`]); one that cannot be read (its provider failed) is
+/// logged and left out, as on the other platforms. Their descriptors stay
+/// open: Java closes them after the call.
+pub(crate) fn read_opened_files(
+    env: &mut JNIEnv<'_>,
+    names: &JObjectArray<'_>,
+    types: &JObjectArray<'_>,
+    fds: &JIntArray<'_>,
+    offsets: &JLongArray<'_>,
+    lengths: &JLongArray<'_>,
+    max: u64,
+) -> Vec<OpenedFile> {
+    let count = env.get_array_length(fds).unwrap_or(0).max(0) as usize;
+    let mut descriptors = vec![-1; count];
+    let mut starts = vec![0; count];
+    let mut lens = vec![-1; count];
+    if let Err(err) = env
+        .get_int_array_region(fds, 0, &mut descriptors)
+        .and_then(|()| env.get_long_array_region(offsets, 0, &mut starts))
+        .and_then(|()| env.get_long_array_region(lengths, 0, &mut lens))
+    {
+        log::warn!("cannot take the opened files: {err}");
+        return Vec::new();
+    }
+    let mut files = Vec::with_capacity(count);
+    for i in 0..count {
+        let name = string_at(env, names, i);
+        let mime = string_at(env, types, i);
+        match read_opened(descriptors[i], starts[i], lens[i], max) {
+            Ok(read) => files.push(OpenedFile { name, mime, read }),
+            Err(err) => log::warn!("cannot read the picked {name}: {err}"),
+        }
+    }
+    files
+}
+
+/// The string at `i` of `array`; empty when there is none.
+fn string_at(env: &mut JNIEnv<'_>, array: &JObjectArray<'_>, i: usize) -> String {
+    let Ok(value) = env.get_object_array_element(array, i as i32) else {
+        return String::new();
+    };
+    // Up to `MAX_PICKED` files: their references go as they are read.
+    let value = env.auto_local(value);
+    if value.is_null() {
+        return String::new();
+    }
+    let value: &JString<'_> = value.as_ref().into();
+    env.get_string(value).map(String::from).unwrap_or_default()
+}
+
+/// The bytes a reading of an unknown length grows by at first.
+const CHUNK: usize = 64 * 1024;
+
+/// The bytes of descriptor `fd` from `offset`: `length` of them (negative:
+/// unknown, to its end), at most `max`. One larger answers
+/// [`Opened::TooLarge`] with its size, told before reading or else counted
+/// past `max` without keeping the bytes; so does one whose memory cannot be
+/// had, instead of aborting. A known length is allocated once and read
+/// into in place; an unknown one (a provider's pipe) grows as it comes.
+/// The descriptor is borrowed: it stays open.
+pub(crate) fn read_opened(fd: RawFd, offset: i64, length: i64, max: u64) -> io::Result<Opened> {
+    if fd < 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no descriptor"));
+    }
+    // SAFETY: Java keeps `fd` open for the whole call (`Picker.Handles`)
+    // and closes it after; `ManuallyDrop` never closes it here.
+    let borrowed = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+    let mut file: &File = &borrowed;
+    // From `offset` whatever the descriptor read before; a pipe, which
+    // cannot seek, starts where it is.
+    let offset = u64::try_from(offset).unwrap_or(0);
+    if let Err(err) = file.seek(SeekFrom::Start(offset))
+        && offset > 0
+    {
+        return Err(err);
+    }
+    match u64::try_from(length) {
+        Ok(length) => read_at_most(&mut file.take(length), Some(length), max),
+        Err(_) => read_at_most(&mut file, None, max),
+    }
+}
+
+/// [`read_opened`]'s reading of `source`, `length` bytes when known.
+fn read_at_most(source: &mut impl Read, length: Option<u64>, max: u64) -> io::Result<Opened> {
+    if let Some(length) = length.filter(|&length| length > max) {
+        return Ok(Opened::TooLarge(length));
+    }
+    let mut bytes = Vec::new();
+    let mut filled = 0;
+    loop {
+        if filled == bytes.len() {
+            // A known length is all there is: `source` ends with it.
+            if length.is_some_and(|length| filled as u64 == length) {
+                break;
+            }
+            // One byte past `max` tells a source longer than it.
+            let room = (max - filled as u64).saturating_add(1);
+            let grow = match length {
+                Some(length) => length - filled as u64,
+                None => (filled.max(CHUNK) as u64).min(room),
+            };
+            let reserved = usize::try_from(grow)
+                .ok()
+                .filter(|&grow| bytes.try_reserve_exact(grow).is_ok());
+            let Some(grow) = reserved else {
+                log::warn!(
+                    "no memory for a picked file's {} bytes",
+                    filled as u64 + grow
+                );
+                drop(bytes);
+                return match length {
+                    Some(length) => Ok(Opened::TooLarge(length)),
+                    None => too_large(source, filled as u64),
+                };
+            };
+            bytes.resize(filled + grow, 0);
+        }
+        match source.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+        if filled as u64 > max {
+            drop(bytes);
+            return too_large(source, filled as u64);
+        }
+    }
+    bytes.truncate(filled);
+    Ok(Opened::Read(bytes))
+}
+
+/// A source whose first `read` bytes were let go: its size, the rest
+/// counted without holding it.
+fn too_large(source: &mut impl Read, read: u64) -> io::Result<Opened> {
+    let rest = io::copy(source, &mut io::sink())?;
+    Ok(Opened::TooLarge(read + rest))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsRawFd;
+
+    use super::*;
+
+    /// A provider's pipe: bytes in pieces, its length untold.
+    struct Pieces {
+        left: u64,
+        piece: usize,
+    }
+
+    impl Read for Pieces {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = (self.left.min(self.piece as u64) as usize).min(buf.len());
+            buf[..n].fill(7);
+            self.left -= n as u64;
+            Ok(n)
+        }
+    }
+
+    fn pieces(len: u64) -> Pieces {
+        Pieces {
+            left: len,
+            piece: 1000,
+        }
+    }
+
+    #[test]
+    fn a_known_length_is_read_whole() {
+        let bytes = vec![3; 200_000];
+        let read = read_at_most(&mut &bytes[..], Some(200_000), 200_000).unwrap();
+        assert_eq!(read, Opened::Read(bytes));
+        let empty = read_at_most(&mut &[][..], Some(0), 10).unwrap();
+        assert_eq!(empty, Opened::Read(Vec::new()));
+    }
+
+    #[test]
+    fn a_known_length_over_the_limit_is_not_read() {
+        let mut source = pieces(11);
+        assert_eq!(
+            read_at_most(&mut source, Some(11), 10).unwrap(),
+            Opened::TooLarge(11)
+        );
+        assert_eq!(source.left, 11);
+    }
+
+    #[test]
+    fn a_source_shorter_than_told_keeps_what_came() {
+        let read = read_at_most(&mut pieces(5), Some(8), 10).unwrap();
+        assert_eq!(read, Opened::Read(vec![7; 5]));
+    }
+
+    #[test]
+    fn an_unknown_length_grows_up_to_the_limit() {
+        let len = 3 * CHUNK as u64 + 17;
+        let read = read_at_most(&mut pieces(len), None, len).unwrap();
+        assert_eq!(read, Opened::Read(vec![7; len as usize]));
+        let over = read_at_most(&mut pieces(len + 1), None, len).unwrap();
+        assert_eq!(over, Opened::TooLarge(len + 1));
+        let far_over = read_at_most(&mut pieces(10 * len), None, 10).unwrap();
+        assert_eq!(far_over, Opened::TooLarge(10 * len));
+    }
+
+    #[test]
+    fn a_descriptor_is_read_from_its_offset_and_stays_open() {
+        let path = std::env::temp_dir().join(format!("nsh-opened-{}", std::process::id()));
+        std::fs::write(&path, b"headerpayload").unwrap();
+        let file = File::open(&path).unwrap();
+        let fd = file.as_raw_fd();
+        assert_eq!(
+            read_opened(fd, 6, 7, 100).unwrap(),
+            Opened::Read(b"payload".to_vec())
+        );
+        assert_eq!(
+            read_opened(fd, 0, -1, 100).unwrap(),
+            Opened::Read(b"headerpayload".to_vec())
+        );
+        assert_eq!(read_opened(fd, 0, -1, 5).unwrap(), Opened::TooLarge(13));
+        // Still Java's to close.
+        assert!(file.metadata().is_ok());
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+        assert!(read_opened(-1, 0, -1, 5).is_err());
     }
 }

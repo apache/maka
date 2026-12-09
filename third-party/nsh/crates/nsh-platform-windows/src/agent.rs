@@ -353,11 +353,8 @@ impl Native for WindowsNative {
 
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
         let (x, y) = (at.x.0, at.y.0);
-        match self.in_target(move |s| crate::file_drop::drop_uris(s, x, y, uris)) {
-            Some(true) => Ok(()),
-            Some(false) => Err("no view there listens to `onFileDrop`".into()),
-            None => Err(self.gone()),
-        }
+        self.in_target(move |s| crate::file_drop::drop_uris(s, x, y, uris))
+            .unwrap_or_else(|| Err(self.gone()))
     }
 
     fn hold_keys(&self, keys: &str, down: bool) -> Result<(), String> {

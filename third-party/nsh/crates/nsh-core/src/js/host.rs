@@ -57,6 +57,14 @@ pub trait HostInput: Sized {
             .and_then(|v| v.as_number())
             .map(|n| n as crate::animation::NodeId)
     }
+    /// A decoded canvas path with constant coordinates, shared by a native
+    /// recorder. Paths with animated slots must be decoded for each drawing:
+    /// their slot indices belong to that drawing alone. Runtime plumbing
+    /// between `nsh-js` and this decoder, not an app-facing API.
+    #[doc(hidden)]
+    fn canvas_path(&self) -> Option<crate::canvas::Path> {
+        None
+    }
 }
 
 /// A JS array, read by index.
@@ -123,7 +131,7 @@ pub fn element_bits(tag: crate::Tag) -> u32 {
             Tag::InputAccessory => on::INPUT_ACCESSORY,
             Tag::View | Tag::GpuView => on::VIEW,
             Tag::Shader => on::VIEW | on::SHADER | on::FILL,
-            Tag::ShaderEffect => on::VIEW | on::SHADER | on::EFFECT,
+            Tag::ShaderEffect => on::VIEW | on::SHADER | on::EFFECT | on::SHADER_EFFECT,
             Tag::ShaderTransition => on::VIEW | on::SHADER | on::TRANSITION,
             Tag::ScreenEffect => on::SHADER | on::EFFECT,
             Tag::ScreenTransition => on::SHADER | on::TRANSITION,
@@ -275,6 +283,8 @@ pub mod on {
     /// `<Shader>` only (a shader that fills its box, not an effect or a
     /// transition).
     pub const FILL: u32 = 1 << 17;
+    /// `<ShaderEffect>` only (not `ScreenEffect`).
+    pub const SHADER_EFFECT: u32 = 1 << 18;
     /// Set by the runtime itself, not part of the elements' types.
     pub const INTERNAL: u32 = 1 << 31;
 }
@@ -568,6 +578,12 @@ export interface KeyEvent {
   repeat: boolean;
   /** The mounted `captureKeys` policy decided this transition: the platform runs no native default and types no text. It is this transition's decision, observed as the DOM's `defaultPrevented` is; a listener cannot veto handling after the fact. */
   defaultPrevented: boolean;
+  /** When the key went down or came up, in milliseconds since an arbitrary origin: the time the platform recorded, not when the listener ran, so `up.timestamp - down.timestamp` is how long the key was held. On the clock of the platform's touch events (a `TouchPoint`'s `timestamp`). The terminal, GPUI and synthetic input give the time the host received the key: a delay before that is not taken out, a wait for JS after it still is. */
+  timestamp: number;
+  /** Whether the platform cancelled this key release rather than ending the press normally (for example Android's `FLAG_CANCELED` or `onBackCancelled`). Always `false` on `onKeyDown`. */
+  cancelled: boolean;
+  /** Whether an input method is composing when this transition happened (matching the W3C `KeyboardEvent.isComposing` flag). `false` when no composition is active. */
+  isComposing: boolean;
 }
 
 /** Where the core placed an overlay: the payload of `onPosition`. */
@@ -616,7 +632,7 @@ export interface MouseEvent {
   pressedButton: MouseButton | null;
   /** The button that changed at this event: the released one on `onMouseUp`, `null` on a move. */
   button: MouseButton | null;
-  /** `"mouse"`, or `"pen"` for a pen over a tablet. */
+  /** `"mouse"`, or `"pen"` for a pen over a tablet; `"touch"` for a hover Android reports with a finger. */
   pointerType: PointerType;
   /** How hard it presses, 0 to 1 (`PointerEvent.pressure`): 0.5 with a button down and 0 without on a device without pressure. */
   pressure: number;
@@ -835,20 +851,20 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
     (
         EventKind::FileDragEnter,
         on::ALL,
-        "(e: { uris: string[]; mimeTypes: string[] }) => void",
-        "A local file drag entered this destination (desktops, iOS and Android) with its offered file URLs and each one's MIME type by its name (`\"\"` when the name says none); no file is read. GTK waits for its file-list preload; iOS and Android read files only on drop, so they offer no URLs; the Web offers no URLs, only the types the browser shows.",
+        "(e: { uris: string[]; mimeTypes: string[]; links: string[] }) => void",
+        "A drag of local files or web links entered this destination (desktops, iOS and Android) with its offered file URLs and each one's MIME type by its name (`\"\"` when the name says none), and its `http:`/`https:` `links` (a link or an image dragged out of a web page); no file is read. GTK waits for its file-list preload; iOS and Android read files only on drop, so they offer no URLs; the Web offers no URLs, only the types the browser shows.",
     ),
     (
         EventKind::FileDragLeave,
         on::ALL,
         "() => void",
-        "A local file drag left this destination (desktops, iOS, Android and the Web).",
+        "A drag of local files or web links left this destination (desktops, iOS, Android and the Web).",
     ),
     (
         EventKind::FileDrop,
         on::ALL,
-        "(e: { uris: string[]; mimeTypes: string[]; pagePosition?: { x: number; y: number }; files: { file: File | null; name: string; type: string; size: number; status: \"read\" | \"tooLarge\" }[] }) => void",
-        "Local file URLs dropped on this destination (desktops, iOS, Android and the Web), with each one's MIME type by its name (`\"\"` when the name says none); `pagePosition`: where, in the window's coordinates as a mouse event's (macOS, Windows, Linux, iOS, Android and the Web; absent on the GPUI backend). On the Web `uris` is empty and `files` holds the dropped regular files with their contents (`status` `\"tooLarge\"` past 512 MiB a drop; at most 100); elsewhere `files` is empty.",
+        "(e: { uris: string[]; mimeTypes: string[]; pagePosition?: { x: number; y: number }; files: { file: File | null; name: string; type: string; size: number; status: \"read\" | \"tooLarge\" }[]; links: string[] }) => void",
+        "Local file URLs or web links dropped on this destination (desktops, iOS, Android and the Web), with each one's MIME type by its name (`\"\"` when the name says none); `pagePosition`: where, in the window's coordinates as a mouse event's (macOS, Windows, Linux, iOS, Android and the Web; absent on the GPUI backend). On the Web `uris` is empty and `files` holds the dropped regular files with their contents (`status` `\"tooLarge\"` past 512 MiB a drop; at most 100); elsewhere `files` is empty. `links` holds the `http:` and `https:` links dropped (a link or an image dragged out of a web page), never in `uris`; an item also offered as a file arrives as that file only.",
     ),
     (
         EventKind::Layout,
@@ -946,6 +962,18 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         on::IMAGE | on::WEBVIEW | on::VIDEO,
         "(e: { message: string; code?: string }) => void",
         "The source failed to load. `code` is `\"ERR_ACCESS_DENIED\"` when the app's capabilities do not grant it (an image's or video's URL: `network`; a web view's page or `html`: `webview`), `\"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM\"` for a web view where the platform shows none (`WebView.available()`), and `\"ERR_NSH_WEBVIEW_TERMINATED\"` when a web view's web content process ended (it shows no page until `reload()`, `load()` or a new source).",
+    ),
+    (
+        EventKind::Error,
+        on::FILL,
+        "(e: { message: string }) => void",
+        "The device refused this fill's pipeline. Fires once for the current source.",
+    ),
+    (
+        EventKind::Ready,
+        on::FILL | on::SHADER_EFFECT,
+        "() => void",
+        "The first frame for the current source was drawn. Fires once for each source; not after a refusal (`onError`).",
     ),
     (
         EventKind::LoadEnd,
@@ -1073,13 +1101,13 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::KeyDown,
         on::ALL,
         "(e: KeyEvent) => void",
-        "A hardware key went down on the focused view or a view inside it on desktop and Web. It bubbles to enabled listening ancestors within the same native window. `defaultPrevented` is the mounted `captureKeys` decision for this transition.",
+        "A hardware key went down on the focused view or a view inside it on desktop and Web. It bubbles to enabled listening ancestors within the same native window. `defaultPrevented` is the mounted `captureKeys` decision for this transition. A focused native input reports none, to itself or around it: it keeps the keys that edit it. Bind the keys a hidden input's component reacts to with `keymap.bind` and `forFocus` while it has the focus, or read `onKeyPress`.",
     ),
     (
         EventKind::KeyUp,
         on::ALL,
         "(e: KeyEvent) => void",
-        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision; it bubbles as `onKeyDown` does. A window that loses the focus invents no releases, so not every key down gets its up: when `lifecycle()` leaves `active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released.",
+        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision and `cancelled` when the platform cancelled the release (for example Android's `FLAG_CANCELED`); it bubbles as `onKeyDown` does. A window that loses the focus invents no releases, so not every key down gets its up: when `lifecycle()` leaves `active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports none.",
     ),
     (
         EventKind::CompositionChange,
@@ -1188,6 +1216,9 @@ pub const INTERNAL_EVENTS: &[EventKind] = &[
     EventKind::ViewableItemsChange,
     // Text dropped on a Rust component (`RichEditor` inserts it).
     EventKind::TextDrop,
+    // The keyboard's trackpad over a Rust component's input (`RichEditor`
+    // moves its caret).
+    EventKind::FloatingCursor,
     // `NavPage`'s `onDismiss` / `onBackPress` and `Dialog`'s `onClose` /
     // `onCancel` / `onOpenChange` / `onOpen`: the navigation's handlers
     // (`nsh-js` `navigation.rs`), declared with its components.
@@ -1230,6 +1261,9 @@ const GROUPS: &[(u32, &str, &str)] = &[
 /// of `nsh` (`WebView`, `Video`, ...) extend, and the options the refs'
 /// methods take (`RevealOptions`).
 pub fn declarations() -> String {
+    if !crate::element::DECLARATIONS {
+        return String::new();
+    }
     use std::fmt::Write as _;
     let mut types = TsTypes::default();
     let mut specs = Vec::new();

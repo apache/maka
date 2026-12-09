@@ -102,6 +102,10 @@ pub struct NativeUse {
     /// Windows' runner leaves Media Foundation out when the app makes
     /// none and imports neither `Sound` nor `AudioPlayer`.
     pub video: bool,
+    /// It may read image headers (`imagesize`): it spells `image` (the tag
+    /// compiled `<Image>` passes to `nsh:rt`'s `element`) in a string or
+    /// template, or `onFileDrop` as a key, member, or string.
+    pub image_header: bool,
 }
 
 impl NativeUse {
@@ -110,20 +114,53 @@ impl NativeUse {
     pub fn add(&mut self, code: &str, is_native: impl Fn(&str) -> bool) {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
+        self.add_program(&parsed.program, &is_native);
+    }
+
+    /// Like [`Self::add`], while also validating JS and regular-expression
+    /// syntax of emitted entry and lazy chunks so builds that skip QuickJS
+    /// bytecode compilation (such as web packages) still reject unparseable
+    /// output.
+    #[cfg(feature = "bundle")]
+    pub(crate) fn add_checked(
+        &mut self,
+        name: &str,
+        code: &str,
+        is_native: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, code, SourceType::mjs())
+            .with_options(oxc::parser::ParseOptions {
+                parse_regular_expression: true,
+                ..oxc::parser::ParseOptions::default()
+            })
+            .parse();
+        if let Some(err) = parsed.diagnostics.into_iter().next() {
+            return Err(format!("{name}: {err}"));
+        }
+        self.add_program(&parsed.program, &is_native);
+        Ok(())
+    }
+
+    fn add_program(
+        &mut self,
+        program: &oxc::ast::ast::Program<'_>,
+        is_native: &impl Fn(&str) -> bool,
+    ) {
         // Fills in the ids of the bindings and references namespaces are
         // told apart by.
         let scoping = SemanticBuilder::new()
-            .build(&parsed.program)
+            .build(program)
             .semantic
             .into_scoping();
         let mut finder = Finder {
-            namespaces: Namespace::of(&parsed.program, &is_native),
+            namespaces: Namespace::of(program, is_native),
             uses: self,
-            is_native: &is_native,
+            is_native,
             scoping: &scoping,
             eval: false,
         };
-        finder.visit_program(&parsed.program);
+        finder.visit_program(program);
         let Finder {
             namespaces,
             eval,
@@ -160,6 +197,7 @@ impl NativeUse {
         self.scrollbar_theme |= other.scrollbar_theme;
         self.web_view |= other.web_view;
         self.video |= other.video;
+        self.image_header |= other.image_header;
     }
 
     fn import(&mut self, specifier: &str) -> &mut Imported {
@@ -267,6 +305,9 @@ impl<F> Finder<'_, F> {
         }
         if value == "video" {
             self.uses.video = true;
+        }
+        if matches!(value, "image" | "onFileDrop") {
+            self.uses.image_header = true;
         }
     }
 
@@ -495,6 +536,9 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
         }
         if it.name == "scrollbar" {
             self.uses.scrollbar_theme = true;
+        }
+        if it.name == "onFileDrop" {
+            self.uses.image_header = true;
         }
     }
 
@@ -893,6 +937,22 @@ mod tests {
         assert!(uses("_$setProp(el, \"scrollbar\", theme);").scrollbar_theme);
         assert!(uses("view.scrollbar = theme;").scrollbar_theme);
         assert!(!uses("const bar = view;").scrollbar_theme);
+    }
+
+    #[test]
+    fn image_tag_and_file_drop_count_as_image_header() {
+        assert!(uses("_$element(\"image\", {});").image_header);
+        assert!(uses("u(`image`);").image_header);
+        assert!(uses("_$c(View, { onFileDrop: f });").image_header);
+        assert!(uses("_$c(View, { onFileDrop });").image_header);
+        assert!(uses("_$setProp(el, \"onFileDrop\", f);").image_header);
+        assert!(!uses("_$c(Input, { onPaste: f });").image_header);
+        assert!(!uses("const image = view;").image_header);
+        assert!(!uses("_$element(\"view\", { class: \"bg-red-500\" });").image_header);
+        let mut merged = uses("_$element(\"view\", {});");
+        assert!(!merged.image_header);
+        merged.merge(&uses("_$element(\"image\", {});"));
+        assert!(merged.image_header);
     }
 
     #[test]

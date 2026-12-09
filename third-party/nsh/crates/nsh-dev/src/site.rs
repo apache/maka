@@ -6,7 +6,7 @@ use std::{io, net::SocketAddr, path::PathBuf, sync::Arc};
 use axum::{
     Router,
     extract::State,
-    http::{HeaderMap, Method, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Redirect, Response},
 };
 
@@ -16,6 +16,9 @@ use axum::{
 /// on every load, so a new release shows on the next one. A file's
 /// precompressed copy (`<file>.br`, `<file>.gz`, which `nsh package`
 /// writes) is sent in its place when the browser accepts its encoding. A
+/// request for one range of a file's bytes (`Range`, as browsers play
+/// video) gets those bytes of the file itself, never of a precompressed
+/// copy; files are read from disk as they are sent (`crate::range`). A
 /// browser loading one of the app's own paths (`/sports/football`) gets
 /// `index.html`, as a host's rewrite rule for single-page apps gives it.
 pub struct SiteServer {
@@ -122,43 +125,43 @@ async fn file(
         "no-cache"
     };
     let content_type = nsh_core::platform::content_type(&file.to_string_lossy());
-    let accepted = headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    for encoding in ["br", "gzip"] {
-        if !accepts(accepted, encoding) {
-            continue;
-        }
-        let ext = if encoding == "br" { "br" } else { "gz" };
-        let mut copy = file.clone().into_os_string();
-        copy.push(".");
-        copy.push(ext);
-        if let Ok(bytes) = tokio::fs::read(&copy).await {
-            return (
-                [
-                    (header::CONTENT_TYPE, content_type),
-                    (header::CACHE_CONTROL, cache),
-                    (header::CONTENT_ENCODING, encoding),
-                    (header::VARY, "Accept-Encoding"),
-                ],
-                bytes,
-            )
-                .into_response();
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    // A range counts bytes of the file itself: a precompressed copy's are
+    // other bytes, so it answers only requests for the whole file.
+    if range.is_none() {
+        let accepted = headers
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        for encoding in ["br", "gzip"] {
+            if !accepts(accepted, encoding) {
+                continue;
+            }
+            let ext = if encoding == "br" { "br" } else { "gz" };
+            let mut copy = file.clone().into_os_string();
+            copy.push(".");
+            copy.push(ext);
+            if let Ok(bytes) = tokio::fs::read(&copy).await {
+                return (
+                    [
+                        (header::CONTENT_TYPE, content_type),
+                        (header::CACHE_CONTROL, cache),
+                        (header::CONTENT_ENCODING, encoding),
+                        (header::VARY, "Accept-Encoding"),
+                    ],
+                    bytes,
+                )
+                    .into_response();
+            }
         }
     }
-    match tokio::fs::read(&file).await {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::CACHE_CONTROL, cache),
-                (header::VARY, "Accept-Encoding"),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+    let mut response = HeaderMap::new();
+    response.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    response.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    crate::range::file_response(&file, range, response)
+        .await
+        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
 /// Whether an `Accept-Encoding` value accepts `encoding` (named, with a

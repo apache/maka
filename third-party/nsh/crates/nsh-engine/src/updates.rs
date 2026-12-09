@@ -308,8 +308,7 @@ fn open(
         .verify(&bytes, crate::BYTECODE_VERSION)
         .map_err(|e| e.to_string())?;
     check_app(&package.app, shipped)?;
-    drop(package);
-    crate::verify_package(trust, &bytes, packages)
+    crate::unpack_verified_package(package, packages)
 }
 
 fn check_app(app: &nsh_package::App, shipped: &Shipped) -> Result<(), String> {

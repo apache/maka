@@ -179,11 +179,13 @@ define_class!(
         /// The same stop is a UIKit focus item, so the system's own Tab
         /// traversal reaches it from the window's initial focus (where
         /// available) and the focus engine follows the responder where it
-        /// is visible: the engine passes over a transparent one, as Tab
-        /// does.
+        /// is visible: the engine passes over a transparent one, and one
+        /// inside a `disabled` view, as Tab does.
         #[unsafe(method(canBecomeFocused))]
         fn can_become_focused(&self) -> bool {
-            self.is_focus_stop() && crate::keyboard::visible(self)
+            self.is_focus_stop()
+                && crate::keyboard::visible(self)
+                && !crate::keyboard::in_disabled_subtree(self)
         }
 
         /// UIKit focus entered or left this item: the first responder
@@ -898,6 +900,9 @@ fn traits(props: &ViewProps) -> UIAccessibilityTraits {
                 UIAccessibilityTraitHeader
             }
             AccessibilityRole::Summary => UIAccessibilityTraitSummaryElement,
+            // UIKit has no status trait; a view given the role keeps no trait of
+            // its own (unlike `Summary`, which marks an app-launch summary).
+            AccessibilityRole::Status => UIAccessibilityTraitNone,
             AccessibilityRole::Progressbar | AccessibilityRole::Timer => {
                 UIAccessibilityTraitUpdatesFrequently
             }
@@ -1048,6 +1053,8 @@ mod tests {
         assert_eq!(traits_of(AccessibilityRole::Adjustable, &[]), adjustable);
         // UIKit has no text field trait to give a text box.
         assert_eq!(traits_of(AccessibilityRole::Textbox, &[]), 0);
+        // UIKit has no status trait to give a status element.
+        assert_eq!(traits_of(AccessibilityRole::Status, &[]), 0);
         // Without them every role keeps its traits.
         assert_eq!(traits_of(AccessibilityRole::Image, &[]), image);
         assert_eq!(

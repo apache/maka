@@ -1,0 +1,63 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createNavigation } from "./navigation.js";
+
+/** Navigation on a plain, synchronous reactive fake: each element records the props set on it. */
+function fakeNavigation() {
+  const signal = (value) => {
+    const read = () => value;
+    read.set = (next) => { value = next; };
+    read.update = (fn) => { value = fn(value); };
+    return read;
+  };
+  const reactive = {
+    signal,
+    computed: (fn) => fn,
+    effect: (fn) => fn(),
+    untracked: (fn) => fn(),
+    batch: (fn) => fn(),
+    split: (props, keys) => [
+      Object.fromEntries(Object.entries(props).filter(([k]) => keys.includes(k))),
+      Object.fromEntries(Object.entries(props).filter(([k]) => !keys.includes(k))),
+    ],
+  };
+  const rt = {
+    element: (tag) => ({ tag, props: {}, children: [] }),
+    spread: (el, props) => Object.assign(el.props, props),
+    prop: (el, name, value) => { el.props[name] = value; },
+    bindProp: (el, name, read) => { el.props[name] = read(); },
+    cond: (when, make) => (when() ? make() : null),
+    insert: (el, children) => el.children.push(children),
+  };
+  const listeners = new Map();
+  const dom = { rt, listen: (el, event, fn) => listeners.set(`${el.tag}:${event}`, fn) };
+  const environment = {
+    api: { reduceMotion: () => true, windowSize: () => ({ height: 800 }), safeArea: () => ({ top: 0, right: 0, bottom: 0, left: 0 }) },
+    insets: { Provider: (p) => p.children },
+  };
+  return { nav: createNavigation(reactive, dom, environment, {}), listeners };
+}
+
+test("a dialog's backdrop takes the pointer's presses but is no stop of Tab and nothing for assistive technologies", () => {
+  const { nav } = fakeNavigation();
+  const reasons = [];
+  const modal = nav.Dialog({ open: true, backdropClass: "bg-black/50", onOpenChange: (e) => reasons.push(e.reason), children: null })();
+  const [backdrop] = modal.children[0];
+  assert.equal(backdrop.props.focusable, false);
+  assert.equal(backdrop.props.accessibilityElementsHidden, true);
+  // A press of the pointer still closes it.
+  backdrop.props.onPress();
+  assert.deepEqual(reasons, ["backdropPress"]);
+  // So does Escape (the platform's close request), on another dialog.
+  const escaped = [];
+  const other = fakeNavigation();
+  other.nav.Dialog({ open: true, backdropClass: "bg-black/50", onOpenChange: (e) => escaped.push(e.reason), children: null })();
+  other.listeners.get("modal:onRequestClose")({ reason: "cancel" });
+  assert.deepEqual(escaped, ["cancel"]);
+});
+
+test("a dialog is a dialog for assistive technologies unless the app gives it another role", () => {
+  const { nav } = fakeNavigation();
+  assert.equal(nav.Dialog({ open: true, accessibilityLabel: "Search", children: null })().props.role, "dialog");
+  assert.equal(nav.Dialog({ open: true, role: "alertdialog", accessibilityLabel: "Delete?", children: null })().props.role, "alertdialog");
+});

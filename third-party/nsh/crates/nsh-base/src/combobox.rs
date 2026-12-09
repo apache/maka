@@ -621,7 +621,8 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             if !props.multiple.get_untracked() && !typed.get_untracked() {
                 let title = untracked(chosen_title);
                 if !title.is_empty() {
-                    field.set_selection(0, title.chars().count() as u32);
+                    let end = u32::try_from(title.encode_utf16().count()).unwrap_or(u32::MAX);
+                    field.set_selection(0, end);
                 }
             }
         })

@@ -16,9 +16,12 @@
 //! A view keyed with `sharedBounds` (`View::shared_bounds`) is a container
 //! whose content differs at its two ends (a card opening as its detail):
 //! its bounds move the same way, and the content crossfades: the new view
-//! fades in from the old one's corners to its own while the old one, when
-//! it is the view taken out, fades out (a layout animation's delete phase)
-//! moving onto the new bounds, as Compose's `sharedBounds` does.
+//! fades in from the old one's corners to its own while the old one fades
+//! out (a layout animation's delete phase) moving onto the new bounds, as
+//! Compose's `sharedBounds` does. The old one is drawn from the first frame
+//! where it showed, above the views around it, also when it leaves with a
+//! view it was in: the nearest view it was in that stays holds it, and
+//! its deletion waits until the move settles.
 //!
 //! While it moves, the view draws above the views around it: it and each
 //! view it is in that its move goes out of go on top of their siblings (as
@@ -68,9 +71,15 @@ struct Leaving {
     name: Arc<str>,
     /// Where it showed in the window.
     frame: Bounds<Points>,
-    /// Its parent (key and id), where it moves to its pair's bounds.
-    parent: (Key, NodeId),
+    /// The views it was in (key and id), its parent first: for
+    /// `sharedBounds`, the first still in the window after the commit
+    /// holds it while it fades.
+    ancestors: Vec<(Key, NodeId)>,
     id: NodeId,
+    /// It and the views in it: their deletion waits for its fade.
+    subtree: Vec<NodeId>,
+    /// The view taken out with it in it (itself, or a view it was in).
+    taken: NodeId,
     /// Its style as mounted (corners for `sharedBounds`).
     style: Box<ViewStyle>,
 }
@@ -108,6 +117,9 @@ pub(super) struct SharedElements {
 #[derive(Debug)]
 struct Move {
     lifts: Vec<NodeId>,
+    /// The released views of its `sharedBounds` pair, fading out: deleted
+    /// when it settles.
+    fading: Vec<NodeId>,
     _settled: Task<()>,
 }
 
@@ -169,25 +181,40 @@ impl<M: TextEngine> Core<M> {
     /// in its subtree show is noted for views coming with their keys in
     /// this commit.
     pub(super) fn shared_leaving(&mut self, key: Key) {
+        let taken = self.nodes[key as usize].id;
         let mut pending = vec![key];
         while let Some(k) = pending.pop() {
-            pending.extend_from_slice(&self.nodes[k as usize].children);
+            for &c in &self.nodes[k as usize].children {
+                if self.nodes.get(c as usize).is_some_and(|n| n.parent == k) {
+                    pending.push(c);
+                }
+            }
             let Some(name) = self.shared.views.get(&k).and_then(|s| s.key.clone()) else {
                 continue;
             };
             if let Some(frame) = self.window_frame(k) {
-                let node = &self.nodes[k as usize];
-                let id = node.id;
-                let parent = (
-                    node.parent,
-                    self.nodes.get(node.parent as usize).map_or(id, |p| p.id),
-                );
+                let id = self.nodes[k as usize].id;
+                let mut ancestors = Vec::new();
+                let mut a = self.nodes[k as usize].parent;
+                while a != NO_KEY {
+                    ancestors.push((a, self.nodes[a as usize].id));
+                    a = self.nodes[a as usize].parent;
+                }
+                let mut subtree = Vec::new();
+                let mut inside = vec![k];
+                while let Some(v) = inside.pop() {
+                    let node = &self.nodes[v as usize];
+                    subtree.push(node.id);
+                    inside.extend(node.children.iter().rev());
+                }
                 let style = self.mounted_view_style(k);
                 self.shared.leaving.push(Leaving {
                     name,
                     frame,
-                    parent,
+                    ancestors,
                     id,
+                    subtree,
+                    taken,
                     style,
                 });
             }
@@ -246,13 +273,8 @@ impl<M: TextEngine> Core<M> {
             };
             let transition = s.transition.unwrap_or(DEFAULT_SHARED_TRANSITION);
             let bounds = s.bounds;
-            let Leaving {
-                frame: from,
-                parent: old_parent,
-                id: old,
-                style: old_style,
-                ..
-            } = leaving.swap_remove(at);
+            let old = leaving.swap_remove(at);
+            let from = old.frame;
             if reduce {
                 continue;
             }
@@ -290,26 +312,20 @@ impl<M: TextEngine> Core<M> {
                 MountItem::Frame { id, frame: target },
                 MountItem::LayoutAnimation(LayoutAnimation::default()),
             ]);
-            if bounds {
-                // Where the old view goes in its parent (as laid out now):
-                // onto the new one's bounds.
-                let old_target = self.in_parent(
-                    old_parent,
-                    Bounds {
-                        origin: point(origin.x + target.origin.x, origin.y + target.origin.y),
-                        size: target.size,
-                    },
-                );
-                self.crossfade(key, id, old, old_target, &old_style, transition);
-            }
             // The window area it crosses: from its pair's frame to its own
             // (through its parent's scroll offset and zoom).
             let to = self.window_frame_unclipped(key).unwrap_or(Bounds {
                 origin: point(origin.x + target.origin.x, origin.y + target.origin.y),
                 size: target.size,
             });
+            // Its pair's old view moves onto its bounds while it fades.
+            let fading = if bounds {
+                self.crossfade(key, id, &old, to, transition)
+            } else {
+                Vec::new()
+            };
             let path = union(&from, &to);
-            self.lift_shared(key, id, path, &transition);
+            self.lift_shared(key, id, path, &transition, fading);
         }
     }
 
@@ -320,13 +336,15 @@ impl<M: TextEngine> Core<M> {
     /// them: when the large view opening out of a row of tiles moves while
     /// the tiles left in the row shift a little, the shifting tiles lift
     /// no more than themselves, and so never put the row back over the
-    /// view the large one opens in (NSH #4247).
+    /// view the large one opens in (NSH #4247). `fading`: the released
+    /// views of its `sharedBounds` pair, deleted when it settles.
     fn lift_shared(
         &mut self,
         key: Key,
         id: NodeId,
         path: Bounds<Points>,
         transition: &LayoutTransition,
+        fading: Vec<NodeId>,
     ) {
         // A move it was still making gives way to this one.
         self.settle_shared(id);
@@ -366,17 +384,21 @@ impl<M: TextEngine> Core<M> {
             id,
             Move {
                 lifts,
+                fading,
                 _settled: settled,
             },
         );
     }
 
     /// Shared element `id` has settled (or moves again): the views it
-    /// lifted go back among their siblings.
+    /// lifted go back among their siblings, and the old views that faded
+    /// out over it are deleted.
     pub(super) fn settle_shared(&mut self, id: NodeId) {
         let Some(m) = self.shared.moving.remove(&id) else {
             return;
         };
+        self.mount
+            .extend(m.fading.into_iter().map(|id| MountItem::Delete { id }));
         for node_id in m.lifts {
             // Gone from the table once released.
             let Some(lifted) = self.shared.lifted.get_mut(&node_id) else {
@@ -404,36 +426,33 @@ impl<M: TextEngine> Core<M> {
     /// putting it back costs the platform a pass over its whole subtree.
     fn set_shared_z(&mut self, key: Key, z: i32) {
         let parent = self.nodes[key as usize].parent;
-        let placed = |core: &Self| (parent != NO_KEY).then(|| core.native_before(parent, key));
-        let was = placed(self);
+        let was = (parent != NO_KEY).then(|| self.native_before(parent, key));
         self.nodes[key as usize].z_index = z;
-        if placed(self) == was {
-            self.rank_noted(key);
-        } else {
+        self.sync_rank(key, None);
+        let now = (parent != NO_KEY).then(|| self.native_before(parent, key));
+        if now != was {
             self.restack(key);
         }
     }
 
     /// `sharedBounds`: the new view `id` fades in from the old one's
-    /// corners to its own while the old one `old` fades out moving to
-    /// `old_target` (the new view's bounds in its parent), both with
-    /// `transition`. The old one fades and moves only when it is the view
-    /// taken out (it goes with its parent otherwise); its content keeps
-    /// its layout, as its frame alone moves.
+    /// corners to its own while the old one fades out, its frame moving
+    /// onto `bounds` (the new view's, in the window), both with
+    /// `transition`. Returns the old views whose deletion waits for the
+    /// fade.
     fn crossfade(
         &mut self,
         key: Key,
         id: NodeId,
-        old: NodeId,
-        old_target: Option<Bounds<Points>>,
-        old_style: &ViewStyle,
+        old: &Leaving,
+        bounds: Bounds<Points>,
         transition: LayoutTransition,
-    ) {
+    ) -> Vec<NodeId> {
         let to = self.mounted_view_style(key);
         let mut start = to.clone();
         start.opacity = 0.0;
-        start.border_radius = old_style.border_radius;
-        start.corner_radius = old_style.corner_radius;
+        start.border_radius = old.style.border_radius;
+        start.corner_radius = old.style.corner_radius;
         start.transition = None;
         let mut end = to;
         end.transition = Some(style_transition(&transition));
@@ -443,15 +462,65 @@ impl<M: TextEngine> Core<M> {
             MountItem::ViewStyle { id, style: start },
             MountItem::ViewStyle { id, style: end },
         ]);
-        let Some(at) = self
+        self.fade_out(old, bounds, transition)
+    }
+
+    /// The old view of a `sharedBounds` pair shows where it showed, above
+    /// the views around it, and fades out while its frame moves onto
+    /// `bounds` (in the window; its content keeps its layout). The new
+    /// view starts transparent, so until the old one is drawn nothing of
+    /// the element would show: it is kept natively whether it was the view
+    /// taken out or went with a view it was in. The nearest view it was in
+    /// that stays in the window holds it, and the deletion of its views
+    /// waits until the move settles, since a platform deleting a view ends
+    /// its removal animation at once. Returns those views.
+    fn fade_out(
+        &mut self,
+        old: &Leaving,
+        bounds: Bounds<Points>,
+        transition: LayoutTransition,
+    ) -> Vec<NodeId> {
+        let released = self
             .mount
             .iter()
-            .position(|m| matches!(m, MountItem::Remove { id: r } if *r == old))
+            .any(|m| matches!(m, MountItem::Delete { id } if *id == old.id));
+        if !released {
+            // Kept by the app: it stays natively where the core has it,
+            // and only goes on its own when it is the view taken out and
+            // is out of the window (not moved elsewhere).
+            let placed = self.key(old.id).is_ok_and(|k| self.in_tree(k));
+            if old.taken != old.id || placed {
+                return Vec::new();
+            }
+        }
+        let Some(host) = old
+            .ancestors
+            .iter()
+            .copied()
+            .find(|&(k, a)| self.key(a).is_ok_and(|key| key == k) && self.in_tree(k))
         else {
-            return;
+            return Vec::new();
         };
-        // The layout animation the batch had there goes on after it.
-        let before = self.mount[..at]
+        let (Some(start), Some(end)) = (
+            self.in_parent(host, old.frame),
+            self.in_parent(host, bounds),
+        ) else {
+            return Vec::new();
+        };
+        let mut inside = old.subtree.clone();
+        inside.sort_unstable();
+        let mut fading = Vec::new();
+        self.mount.retain(|m| match *m {
+            MountItem::Delete { id } if inside.binary_search(&id).is_ok() => {
+                fading.push(id);
+                false
+            }
+            MountItem::Remove { id } => id != old.id,
+            _ => true,
+        });
+        // The layout animation the batch ends with goes on after it.
+        let before = self
+            .mount
             .iter()
             .rev()
             .find_map(|m| match m {
@@ -461,20 +530,34 @@ impl<M: TextEngine> Core<M> {
             .unwrap_or_default();
         // It moves onto the new bounds (an update) as it fades (a delete).
         let fade = LayoutAnimation {
-            update: old_target.map(|_| transition).or(before.update),
+            update: Some(transition),
             delete: Some(LayoutTransition {
                 property: LayoutProperty::Opacity,
                 ..transition
             }),
-            ..before
+            ..LayoutAnimation::default()
         };
-        self.mount
-            .insert(at + 1, MountItem::LayoutAnimation(before));
-        self.mount.splice(
-            at..at,
-            std::iter::once(MountItem::LayoutAnimation(fade))
-                .chain(old_target.map(|frame| MountItem::Frame { id: old, frame })),
-        );
+        self.mount.extend([
+            MountItem::LayoutAnimation(LayoutAnimation::default()),
+            // Over what the batch put in its holder, at its own frame.
+            MountItem::Insert {
+                parent: host.1,
+                child: old.id,
+                before: None,
+            },
+            MountItem::Frame {
+                id: old.id,
+                frame: start,
+            },
+            MountItem::LayoutAnimation(fade),
+            MountItem::Frame {
+                id: old.id,
+                frame: end,
+            },
+            MountItem::Remove { id: old.id },
+            MountItem::LayoutAnimation(before),
+        ]);
+        fading
     }
 
     /// The view a page `screen` zooms from (`ios={{ zoomTransition }}`):
@@ -594,7 +677,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(scroll) = node.scroll.as_deref()
             && !node.list.as_ref().is_some_and(|l| l.parent)
         {
-            let (dx, dy) = self.content_offset(scroll, node.list.as_deref());
+            let (dx, dy) = self.content_offset(node, scroll);
             let z = if scroll.zoom > 0.0 { scroll.zoom } else { 1.0 };
             x = (x + dx) / z;
             y = (y + dy) / z;
@@ -609,7 +692,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Where `key`'s frame lies in the window, its viewports not cutting
     /// it (the coordinates its children are placed in).
-    fn window_frame_unclipped(&self, key: Key) -> Option<Bounds<Points>> {
+    pub(super) fn window_frame_unclipped(&self, key: Key) -> Option<Bounds<Points>> {
         self.window_frame_in(key, false)
     }
 
@@ -629,7 +712,7 @@ impl<M: TextEngine> Core<M> {
             if let Some(scroll) = n.scroll.as_deref()
                 && !n.list.as_ref().is_some_and(|l| l.parent)
             {
-                let (x, y) = self.content_offset(scroll, n.list.as_deref());
+                let (x, y) = self.content_offset(n, scroll);
                 let z = scroll.zoom;
                 frame.origin = point(px(frame.origin.x.0 * z - x), px(frame.origin.y.0 * z - y));
                 frame.size.width = px(frame.size.width.0 * z);

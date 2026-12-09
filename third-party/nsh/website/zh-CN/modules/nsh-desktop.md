@@ -197,7 +197,7 @@ let Some(doc) = open_window(
 | 分组 | 属性 | 说明 |
 |---|---|---|
 | 窗口外框 | `title` | 显示在标题栏、任务栏、窗口切换器中，也提供给辅助技术。浏览器中没有窗口：页面的标题来自 [`Head`](./nsh-web.md#head)，显示在标签页上。 |
-| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controlsOffset`（`{ x, y? }`）设置隐藏标题栏中 macOS 红绿灯的位置（省略 `y` 时继续在 `height` 中垂直居中）；在 Windows（标题按钮固定在右上角）和 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
+| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controlsOffset`（`{ x, y? }`）设置隐藏标题栏中 macOS 红绿灯的位置（省略 `y` 时继续在 `height` 中垂直居中）；在 Windows 上把标题按钮从右上角向左移 `x`、向下移 `y`，下方留同样的间距，让 hover 背景留在内缩的标题区里；在 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
 | | `frame` | `"default"`，或 `"none"`：没有标题栏和边框，由应用绘制全部内容。 |
 | 尺寸 | `minSize`、`maxSize` | 用户能调整到的最小和最大内容尺寸，`{ width, height }`，单位为点；`null` 清除。 |
 | | `aspectRatio` | 用户调整大小时内容保持的比例：宽除以高（`16 / 9`），用户拖动边或角时视频、画布始终铺满窗口。`null` 清除。只限制用户的调整：`setBounds`、`sizeToContent` 和最大化不受它约束；设置后窗口保持当前尺寸，直到用户调整。Windows 和 macOS 支持（GPUI 应用只有 macOS）；Linux 暂不支持（[见下文](#宽高比)）。 |
@@ -209,10 +209,10 @@ let Some(doc) = open_window(
 | | `closeOnEscape`、`closeOnBlur` | 按 Escape 或失去焦点时关闭。 |
 | 层级 | `level` | `"normal"`、`"floating"`（在普通窗口之上）、`"aboveDock"`（在 Dock 和任务栏之上）或 `"desktopIcon"`（macOS 的桌面图标层级，出现在所有空间；Windows 上移到 z 序底部）。 |
 | | `taskbar` | 它在任务栏上有按钮（Windows）。 |
-| | `workspaces` | `"current"` 或 `"all"`：它出现在哪些工作区（macOS 的空间）。 |
+| | `workspaces` | `"current"` 或 `"all"`：它出现在哪些工作区（macOS 的空间）。在 macOS 上，只有不激活应用的窗口（`kind` 为 `"panel"`、`"popup"` 或 `"overlay"` 且 `activate: false`，面板和浮层默认如此）才会显示在其他应用的全屏空间里；`"normal"` 窗口和会激活应用的弹出窗口只留在桌面的空间。 |
 | | `pointerEvents` | `"auto"`；`"none"`：点击穿透它到达下面的内容；或 `"box-none"`：它的根视图如同视图的 `box-none`，点在它的视图上的点击由它接收，其余的穿透下去，适合放在较大透明窗口里的小面板（[见下文](#点击穿过空白区域)）。`"none"` 和 `"box-none"` 需要 `windows` 权限的 `overlay`。 |
 | 外观 | `transparent` | 背景透明：只显示应用的视图。 |
-| | `backdrop` | 内容背后的系统材质：`"none"`、`"window"`、`"sidebar"`、`"popover"` 或 `"hud"`。各平台映射到自己的材质（macOS 的视觉效果材质，Windows 11 的 Mica 和 Acrylic）。 |
+| | `backdrop` | 内容背后的系统材质：`"none"`、`"window"`、`"sidebar"`、`"popover"` 或 `"hud"`。各平台映射到自己的材质（macOS 的视觉效果材质，Windows 11 22H2 的 Mica 和 Acrylic）；更早的 Windows 和 Linux 上，窗口保留自身的背景。 |
 | | `shadow` | 窗口周围的系统阴影。 |
 | 任务栏 | `progress` | `{ value?, state? }` 或 `null`：任务栏按钮或 Dock 图标上的进度；`value` 从 0 到 1，`state` 为 `"normal"`、`"indeterminate"`、`"paused"` 或 `"error"`。 |
 

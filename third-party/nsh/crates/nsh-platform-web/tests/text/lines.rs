@@ -1,6 +1,6 @@
 //! Line breaking (`wrap::fill`) and its line start and end rules.
 
-use crate::wrap::{Item, Line, Piece, breaks_between, fill, fill_from, is_cjk};
+use crate::wrap::{Item, Line, Piece, breaks_between, fill, fill_from, is_cjk, wide_words};
 
 /// A piece as `WebTextEngine::prepare` cuts text: words, runs of spaces
 /// and CJK characters one by one, each character 10 wide.
@@ -206,6 +206,169 @@ fn break_opportunities() {
     assert!(!breaks_between(&a("foo("), &a("中")));
     assert!(breaks_between(&space, &a("。")));
     assert!(!breaks_between(&a("中"), &space));
-    assert!(breaks_between(&object, &a("。")));
-    assert!(breaks_between(&a("「"), &object));
+    assert!(breaks_between(&object, &a("文")));
+    assert!(breaks_between(&a("文"), &object));
+    assert!(breaks_between(&object, &object));
+    // Around attachments the line start and end rules hold as around text.
+    assert!(!breaks_between(&object, &a("。")));
+    assert!(!breaks_between(&object, &a("；")));
+    assert!(!breaks_between(&object, &a(",")));
+    assert!(!breaks_between(&a("「"), &object));
+    assert!(!breaks_between(&a("("), &object));
+    assert!(!breaks_between(&object, &a("\u{2060}")));
+    assert!(!breaks_between(&a("\u{a0}"), &object));
+}
+
+/// Punctuation after an inline attachment (a formula in a sentence) moves to
+/// the next line with it rather than starting that line alone.
+#[test]
+fn punctuation_after_an_attachment_does_not_start_a_line() {
+    // Where each line starts, in pieces (an attachment draws no text).
+    let starts = |text: &str| -> Vec<usize> {
+        fill(&atoms(text), Some(40.0))
+            .iter()
+            .map(|line| line.start)
+            .collect()
+    };
+    // "取值为" and the attachment (piece 3) fill the 40 wide line; "；"
+    // would start the next one, so the attachment goes down with it.
+    assert_eq!(starts("取值为\u{fffc}；再"), [0, 3]);
+    // An opening bracket before an attachment does not end a line either.
+    assert_eq!(starts("取值为（\u{fffc}）"), [0, 3]);
+    // With nothing held on, the line breaks right after the attachment.
+    assert_eq!(starts("取值为\u{fffc}再"), [0, 4]);
+}
+
+/// No-break spaces and word joiners hold on both sides where the text is
+/// cut into pieces anyway: at the edge of a styled run ("Total:\u{a0}" in
+/// one run, a bold "$660" after it) and beside a CJK character.
+#[test]
+fn no_break_spaces_and_word_joiners_never_wrap_where_pieces_meet() {
+    let a = |s: &str| Atom(s.to_owned(), Piece::Text);
+    let space = Atom(" ".to_owned(), Piece::Space);
+    for glue in [
+        '\u{a0}', '\u{202f}', '\u{2007}', '\u{2011}', '\u{2060}', '\u{feff}',
+    ] {
+        let alone = glue.to_string();
+        assert!(
+            !breaks_between(&a(&format!("Total:{glue}")), &a("$660")),
+            "{glue:?} ending a run"
+        );
+        assert!(
+            !breaks_between(&a("Total:"), &a(&format!("{glue}$660"))),
+            "{glue:?} starting a run"
+        );
+        assert!(!breaks_between(&a("中"), &a(&alone)), "{glue:?} after CJK");
+        assert!(!breaks_between(&a(&alone), &a("文")), "{glue:?} before CJK");
+        // A space before it is still a break.
+        assert!(breaks_between(&space, &a(&format!("{glue}$660"))));
+    }
+    // "one two\u{a0}" then a run "three": the line breaks at the space,
+    // and "two\u{a0}" goes to the next line with "three".
+    let runs = [
+        a("one"),
+        Atom(" ".to_owned(), Piece::Space),
+        a("two\u{a0}"),
+        a("three"),
+    ];
+    let filled: Vec<_> = fill(&runs, Some(100.0))
+        .iter()
+        .map(|l| (l.start, l.end))
+        .collect();
+    assert_eq!(filled, [(0, 2), (2, 4)]);
+    // Inside one run, beside CJK characters (each its own piece).
+    assert_eq!(lines("一二三\u{2060}四", 40.0), ["一二", "三\u{2060}四"]);
+}
+
+/// A word whose style changes inside it (a highlighted "re" in "rebounded")
+/// is several pieces; the line never breaks between them, as it does not
+/// inside the word in one style. Where a text is cut for a break anyway
+/// (beside a CJK character, after a hyphen) it still may.
+#[test]
+fn a_style_change_inside_a_word_is_no_break_opportunity() {
+    let a = |s: &str| Atom(s.to_owned(), Piece::Text);
+    let space = || Atom(" ".to_owned(), Piece::Space);
+    assert!(!breaks_between(&a("re"), &a("bounded")));
+    assert!(!breaks_between(&a("foo"), &a("-bar")));
+    assert!(!breaks_between(&a("v2."), &a("1")));
+    assert!(breaks_between(&a("foo-"), &a("bar")));
+    assert!(breaks_between(&a("abc"), &a("中")));
+    assert!(breaks_between(&a("中"), &a("abc")));
+    assert!(breaks_between(&a("中"), &a("文")));
+    // "the rebounded" with "re" highlighted: the word moves to the next
+    // line whole instead of leaving "re" at the end of the first.
+    let runs = [a("the"), space(), a("re"), a("bounded")];
+    let filled: Vec<_> = fill(&runs, Some(60.0))
+        .iter()
+        .map(|l| (l.start, l.end))
+        .collect();
+    assert_eq!(filled, [(0, 2), (2, 4)]);
+    // A style change at a space breaks there as before.
+    let runs = [a("the"), space(), a("rebounded"), space(), a("words")];
+    let filled: Vec<_> = fill(&runs, Some(130.0))
+        .iter()
+        .map(|l| (l.start, l.end))
+        .collect();
+    assert_eq!(filled, [(0, 4), (4, 5)]);
+    // CJK characters still break one by one.
+    assert_eq!(lines("一二三四五", 30.0), ["一二三", "四五"]);
+    // A word that fits a line but not the indented first one overflows it
+    // whole, as in one style, rather than breaking where its style changes.
+    let runs = [a("re"), a("bounded")];
+    let filled: Vec<_> = fill_from(&runs, Some(100.0), 20.0, 0, |_| false)
+        .lines
+        .iter()
+        .map(|l| (l.start, l.end))
+        .collect();
+    assert_eq!(filled, [(0, 2)]);
+}
+
+/// A character of a word wider than a line.
+struct Split(&'static str);
+
+impl Item for Split {
+    fn piece(&self) -> Piece {
+        Piece::Text
+    }
+    fn width(&self) -> f32 {
+        10.0
+    }
+    fn text(&self) -> &str {
+        self.0
+    }
+    fn in_wide_word(&self) -> bool {
+        true
+    }
+}
+
+/// A word is wider than a line as a whole, its style changes included, and
+/// is then cut into characters the line may break between (except around
+/// punctuation and glue).
+#[test]
+fn a_word_cut_by_style_changes_is_as_wide_as_all_its_pieces() {
+    let a = |s: &str| Atom(s.to_owned(), Piece::Text);
+    let space = || Atom(" ".to_owned(), Piece::Space);
+    let runs = [
+        a("the"),
+        space(),
+        a("re"),
+        a("bounded"),
+        space(),
+        a("中"),
+        a("文"),
+    ];
+    let wide = |max| -> Vec<_> {
+        wide_words(&runs, max)
+            .iter()
+            .map(|r| (r.start, r.end))
+            .collect()
+    };
+    assert_eq!(wide(80.0), [(2, 4)]);
+    assert!(wide(90.0).is_empty());
+    assert_eq!(wide(15.0), [(0, 1), (2, 4)]);
+    assert!(breaks_between(&Split("r"), &Split("e")));
+    assert!(breaks_between(&a("the"), &Split("r")));
+    assert!(!breaks_between(&Split("a"), &Split(".")));
+    assert!(!breaks_between(&Split("("), &Split("a")));
+    assert!(!breaks_between(&Split("a"), &Split("\u{a0}")));
 }

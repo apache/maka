@@ -1723,10 +1723,12 @@ pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
 }
 
 /// Shows a context menu of `items` at the pointer (TS: `Menu.popup`). The
-/// chosen item's [`MenuItem::on_select`] runs under the current owner. The
-/// answer comes once the menu closes, chosen or dismissed (at once off
-/// desktops), so a button that opened it can look pressed until then; it
-/// need not be awaited.
+/// chosen item's [`MenuItem::on_select`] runs under the current owner; the
+/// menu closes, nothing chosen, if that owner goes while it is open (show
+/// it under a wider owner to keep it across a refresh of the view that
+/// opened it). The answer comes once the menu closes, chosen or dismissed
+/// (at once off desktops), so a button that opened it can look pressed
+/// until then; it need not be awaited.
 pub fn popup_menu(items: Vec<MenuItem>) -> Answer<()> {
     popup(items, None)
 }
@@ -1772,8 +1774,18 @@ fn popup(items: Vec<MenuItem>, at: Option<Point<Points>>) -> Answer<()> {
             let mut m = menus.borrow_mut();
             if m.popup_generation == generation {
                 let old = std::mem::take(&mut m.popup);
+                // Still open: its choices can no longer run, so it closes
+                // rather than stay on screen, inert (#4484).
+                let open = m.closed.is_some();
+                m.settle_popup();
                 drop(m);
                 drop(old);
+                if open {
+                    super::ambient::act_if_running(super::task::Action::Command(
+                        crate::ROOT_ID,
+                        Command::Desktop(Box::new(DesktopCommand::ClosePopupMenu)),
+                    ));
+                }
             }
         }
     });

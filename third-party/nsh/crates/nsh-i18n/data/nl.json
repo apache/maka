@@ -11,6 +11,10 @@
     "compactShort": [[3, "K"], [6, " mln."], [9, " mld."], [12, " bln."]],
     "compactLong": [[3, " duizend"], [6, " miljoen"], [9, " miljard"], [12, " biljoen"]]
   },
+  "currencies": {"AFN": ["AFN", "؋"], "ARS": ["ARS", "$"], "AUD": ["AU$", "$"], "BRL": "R$", "CAD": ["C$", "$"], "CHF": ["CHF", "Fr."], "CLP": ["CLP", "$"], "CNY": ["CN¥", "¥"], "COP": ["COP", "$"], "DKK": ["DKK", "kr"], "EUR": "€", "GBP": "£", "HKD": ["HK$", "$"], "IDR": ["IDR", "Rp"], "ILS": "₪", "INR": "₹", "JPY": ["JP¥", "¥"], "KRW": "₩", "MXN": ["MX$", "$"], "MYR": ["MYR", "RM"], "NGN": ["NGN", "₦"], "NOK": ["NOK", "kr"], "NZD": ["NZ$", "$"], "PHP": ["PHP", "₱"], "PLN": ["PLN", "zł"], "RUB": ["RUB", "₽"], "SEK": ["SEK", "kr"], "SGD": ["SGD", "$"], "THB": "฿", "TRY": ["TRY", "₺"], "TWD": "NT$", "UAH": ["UAH", "₴"], "USD": ["US$", "$"], "VND": "₫", "ZAR": ["ZAR", "R"]},
+  "numberingSystems": {
+    "arab": {"percent": " ٪؜"}
+  },
   "dates": {
     "hour12": false,
     "padHour24": true,

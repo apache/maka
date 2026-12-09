@@ -171,6 +171,141 @@ fn bundles_errors_and_logs_round_trip() {
     assert_eq!(gone.as_deref(), Some("test-device"));
 }
 
+/// A development build's hot update reaches the hosts while its bytecode
+/// compiles; a build of the same source keeps the last bytecode, also past
+/// a build error; one whose bytecode fails still went out as an update.
+#[test]
+fn a_hot_update_goes_out_before_its_bytecode_compiles() {
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server
+        .publish_hot(
+            "source v1".into(),
+            None,
+            AppInfo::default(),
+            None,
+            Vec::new(),
+            |_| Ok::<_, String>(vec![1]),
+        )
+        .unwrap();
+    let url = format!("ws://{}{WS_PATH}", server.local_addr());
+    let (tx, rx) = mpsc::channel();
+    let _client = DevClient::start(url, host("test-device", "bc-1"), move |e| {
+        let _ = tx.send(e);
+    })
+    .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Bundle { version: 1, .. }
+    ));
+
+    // The update is out before the bytecode compiles.
+    server.building();
+    server
+        .publish_hot(
+            "source v2".into(),
+            None,
+            AppInfo::default(),
+            Some(("patch v2".into(), None)),
+            Vec::new(),
+            |source| {
+                assert_eq!(source, "source v2");
+                match next_non_status(&rx) {
+                    DevEvent::Patch {
+                        version: 2,
+                        base: 1,
+                        code,
+                        ..
+                    } => assert_eq!(code, "patch v2"),
+                    other => panic!("{other:?}"),
+                }
+                Ok::<_, String>(vec![2])
+            },
+        )
+        .unwrap();
+    match next_non_status(&rx) {
+        DevEvent::Bundle {
+            version: 2, bytes, ..
+        } => assert_eq!(bytes, [2]),
+        other => panic!("{other:?}"),
+    }
+
+    // The same source again, after a build error: its bytecode is kept.
+    server.publish_error("syntax error");
+    assert!(matches!(next_non_status(&rx), DevEvent::BuildFailed(_)));
+    server
+        .publish_hot(
+            "source v2".into(),
+            None,
+            AppInfo::default(),
+            Some(("true".into(), None)),
+            Vec::new(),
+            |_| -> Result<Vec<u8>, String> { panic!("the same source compiled again") },
+        )
+        .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Patch {
+            version: 3,
+            base: 2,
+            ..
+        }
+    ));
+    match next_non_status(&rx) {
+        DevEvent::Bundle {
+            version: 3, bytes, ..
+        } => assert_eq!(bytes, [2]),
+        other => panic!("{other:?}"),
+    }
+
+    // Bytecode that does not compile: the update went out, the error comes
+    // back, and the next build's update applies to it.
+    let err = server
+        .publish_hot(
+            "source v4".into(),
+            None,
+            AppInfo::default(),
+            Some(("patch v4".into(), None)),
+            Vec::new(),
+            |_| Err::<Vec<u8>, _>("no bytecode".to_owned()),
+        )
+        .unwrap_err();
+    assert_eq!(err, "no bytecode");
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Patch {
+            version: 4,
+            base: 3,
+            ..
+        }
+    ));
+    server.publish_error(err);
+    assert!(matches!(next_non_status(&rx), DevEvent::BuildFailed(m) if m == "no bytecode"));
+    server
+        .publish_hot(
+            "source v5".into(),
+            None,
+            AppInfo::default(),
+            Some(("patch v5".into(), None)),
+            Vec::new(),
+            |_| Ok::<_, String>(vec![5]),
+        )
+        .unwrap();
+    assert!(matches!(
+        next_non_status(&rx),
+        DevEvent::Patch {
+            version: 5,
+            base: 4,
+            ..
+        }
+    ));
+    match next_non_status(&rx) {
+        DevEvent::Bundle {
+            version: 5, bytes, ..
+        } => assert_eq!(bytes, [5]),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Build numbers start at 1 in each run of the server: a host still running
 /// build 1 of an earlier run tells the new run's build 1 apart by its
 /// session.
@@ -944,6 +1079,86 @@ fn a_site_deployed_under_a_path_is_served_there() {
     assert!(get(addr, "/nsh.0123456789.js", "*/*").0.contains("404"));
     drop(server);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The head (status line and headers, lowercased) and the body of
+/// `GET path` with the `headers` (lines ending with `\r\n`), over a plain
+/// HTTP/1.1 connection.
+fn exchange(addr: std::net::SocketAddr, path: &str, headers: &str) -> (String, Vec<u8>) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{headers}\r\n"
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let at = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a head");
+    let head = String::from_utf8_lossy(&response[..at]).to_ascii_lowercase();
+    (head, response[at + 4..].to_vec())
+}
+
+/// Both servers read files by ranges with the same reader; the packaged
+/// site sends a precompressed copy only for a whole file.
+#[test]
+fn assets_and_a_packaged_site_answer_ranges() {
+    let dir = std::env::temp_dir().join(format!("nsh-dev-ranges-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.html"), "<p>site</p>").unwrap();
+    std::fs::write(dir.join("clip.mp4"), b"0123456789").unwrap();
+    // A precompressed copy, as `nsh package` writes them.
+    std::fs::write(dir.join("clip.mp4.br"), b"compressed").unwrap();
+
+    let server = DevServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        "bc-1",
+        Some(dir.clone()),
+        |_| {},
+    )
+    .unwrap();
+    let addr = server.local_addr();
+    let (head, body) = exchange(addr, "/assets/clip.mp4", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("accept-ranges: bytes"), "{head}");
+    assert!(head.contains("content-length: 10"), "{head}");
+    assert_eq!(body, b"0123456789");
+    let (head, body) = exchange(addr, "/assets/clip.mp4", "Range: bytes=2-5\r\n");
+    assert!(head.starts_with("http/1.1 206"), "{head}");
+    assert!(head.contains("content-range: bytes 2-5/10"), "{head}");
+    assert_eq!(body, b"2345");
+    let (head, _) = exchange(addr, "/assets/clip.mp4", "Range: bytes=10-\r\n");
+    assert!(head.starts_with("http/1.1 416"), "{head}");
+    assert!(head.contains("content-range: bytes */10"), "{head}");
+    drop(server);
+
+    let site = nsh_dev::SiteServer::start("127.0.0.1:0".parse().unwrap(), dir.clone()).unwrap();
+    let addr = site.local_addr();
+    // The whole file: its precompressed copy, to a browser that takes it.
+    let (head, body) = exchange(addr, "/clip.mp4", "Accept-Encoding: br\r\n");
+    assert!(head.contains("content-encoding: br"), "{head}");
+    assert_eq!(body, b"compressed");
+    // A range: bytes of the file itself.
+    let (head, body) = exchange(
+        addr,
+        "/clip.mp4",
+        "Accept-Encoding: br\r\nRange: bytes=-4\r\n",
+    );
+    assert!(head.starts_with("http/1.1 206"), "{head}");
+    assert!(head.contains("content-range: bytes 6-9/10"), "{head}");
+    assert!(!head.contains("content-encoding"), "{head}");
+    assert_eq!(body, b"6789");
+    let (head, body) = exchange(addr, "/clip.mp4", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("accept-ranges: bytes"), "{head}");
+    assert_eq!(body, b"0123456789");
+    drop(site);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A TCP relay in front of the server whose connection can be cut, as a

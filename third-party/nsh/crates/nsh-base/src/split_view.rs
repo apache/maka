@@ -71,9 +71,8 @@ use crate::dock::{
     DockPanelOptions, DockPlacement, DockRegion, area_view,
 };
 
-/// The sidebar's width outside iOS (iPadOS's default for a split view's
-/// primary column).
-pub(crate) const SIDEBAR_WIDTH: Points = px(320.0);
+/// The sidebar's width outside iOS (a compact desktop sidebar column).
+pub(crate) const SIDEBAR_WIDTH: Points = px(200.0);
 
 /// The content column's width outside iOS (iPadOS's default for a split
 /// view's supplementary column).

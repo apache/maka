@@ -22,10 +22,12 @@ use std::rc::Rc;
 
 use gtk4::{self as gtk, gdk, glib, graphene, prelude::*};
 use nsh_core::{
-    Command, EventKind, EventPayload, Point, Points, ScrollBehavior, Size, StickyCell, ViewKind,
+    Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size, StickyCell,
+    ViewKind,
     geometry::{Percentage, Radians, point},
     scroll::{self as shared, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
 };
+use rustc_hash::FxHashSet;
 
 use crate::{
     surface::{Next, Surface},
@@ -80,6 +82,7 @@ impl ScrollHost for Host<'_> {
     }
 
     fn moved(&self, offset: Point<Points>) {
+        self.view.invalidate_culled();
         self.view.queue_allocate();
         self.view.queue_draw();
         pin_sticky(self.surface, self.view);
@@ -106,6 +109,7 @@ impl ScrollHost for Host<'_> {
     }
 
     fn relayout(&self) {
+        self.view.invalidate_culled();
         self.view.queue_allocate();
     }
 
@@ -238,35 +242,51 @@ pub(crate) fn pin_animated_sticky(surface: &Surface) {
     }
 }
 
+/// Whether scroll view `view` currently has any sticky cells.
+pub(crate) fn has_sticky(view: &NshView) -> bool {
+    view.state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| !s.sticky.is_empty())
+}
+
 /// Keeps the sticky cells last among `view`'s children, so they draw (and
 /// take pointers) above the other cells.
-fn front_sticky(view: &NshView) {
+pub(crate) fn front_sticky(view: &NshView) {
     let cells = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
             return;
         }
+        let sticky_set = (s.sticky.len() > 8).then(|| {
+            s.sticky
+                .iter()
+                .map(|c| c.cell)
+                .collect::<FxHashSet<NodeId>>()
+        });
         let is_sticky = |w: &gtk::Widget| {
-            w.downcast_ref::<NshView>()
-                .is_some_and(|v| s.sticky.iter().any(|c| c.cell == v.id()))
+            w.downcast_ref::<NshView>().is_some_and(|v| {
+                let id = v.id();
+                match &sticky_set {
+                    Some(set) => set.contains(&id),
+                    None => s.sticky.iter().any(|c| c.cell == id),
+                }
+            })
         };
-        // Reorder only when a sticky cell is not among the last children.
-        let mut at_end = 0;
-        let mut child = view.last_child();
-        while let Some(w) = child.filter(is_sticky) {
-            at_end += 1;
-            child = w.prev_sibling();
-        }
+        // Reorder only when a non-sticky child follows a sticky cell.
         let mut cells = Vec::new();
+        let mut needs_reorder = false;
         let mut child = view.first_child();
         while let Some(w) = child {
             child = w.next_sibling();
             if is_sticky(&w) {
                 cells.push(w);
+            } else if !cells.is_empty() {
+                needs_reorder = true;
             }
         }
-        if at_end == cells.len() {
+        if !needs_reorder {
             return;
         }
         cells
@@ -274,12 +294,6 @@ fn front_sticky(view: &NshView) {
     for cell in cells {
         cell.insert_before(view, None::<&gtk::Widget>);
     }
-}
-
-/// A child was inserted into scroll view `view` (mounting): new cells must
-/// not cover the pinned ones.
-pub(crate) fn child_inserted(view: &NshView) {
-    front_sticky(view);
 }
 
 // Mount items.
@@ -317,12 +331,14 @@ pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
     shared::scroll_by(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
-/// `StickyCells`.
-pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) {
+/// `StickyCells`. Returns whether `view` now has any sticky cells (caller
+/// defers [`front_sticky`] to the end of the batch).
+pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) -> bool {
+    let has_sticky = !cells.is_empty();
     let old = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
-            return;
+            return false;
         };
         std::mem::replace(&mut s.sticky, cells)
     };
@@ -340,8 +356,8 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCel
             });
         }
     }
-    front_sticky(view);
     pin_sticky(surface, view);
+    has_sticky
 }
 
 /// `ScrollBehavior`.
@@ -487,9 +503,11 @@ pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
 }
 
 /// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
-/// each axis: in the view's own lines (`wheelLineHeight`), and gliding on
-/// a `smoothWheel` view unless the system reduces motion. `None` once it
-/// glides, else the notch for the platform's own wheel to take.
+/// each axis: in the view's own lines (`wheelLineHeight`), gliding on a
+/// `smoothWheel` view or on discrete whole-notch steps unless the system
+/// reduces motion (while fractional high-resolution deltas stay direct).
+/// `None` once it glides, else the notch for the platform's own wheel to
+/// take.
 pub(crate) fn wheel_notch(
     surface: &Rc<Surface>,
     view: &NshView,
@@ -499,7 +517,14 @@ pub(crate) fn wheel_notch(
 ) -> Option<(f32, f32)> {
     let host = Host::new(surface, view);
     let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
-    if !surface.environment.get().reduce_motion && shared::smooth_wheel(&host) {
+    let discrete = (line.x.0 > 0.0 && dx.abs() >= line.x.0 * 0.999)
+        || (line.y.0 > 0.0 && dy.abs() >= line.y.0 * 0.999);
+    let can_glide = host
+        .scroll(|s, _| !s.zooms() && !s.behavior.snaps() && !s.behavior.paging)
+        .unwrap_or(false);
+    if !surface.environment.get().reduce_motion
+        && (shared::smooth_wheel(&host) || (discrete && can_glide))
+    {
         shared::wheel_smooth(&host, d);
         return None;
     }
@@ -754,5 +779,323 @@ mod tests {
         assert_eq!(key_move(Key::End, M::empty()), Some((false, KeyMove::End)));
         assert_eq!(key_move(Key::Left, M::ALT_MASK), None);
         assert_eq!(key_move(Key::a, M::empty()), None);
+    }
+
+    #[test]
+    fn discrete_wheel_notches_glide_by_default_while_hi_res_fractions_stay_direct() {
+        use nsh_core::{MountItem, ROOT_ID, geometry::size};
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 300.0, 400.0),
+                    },
+                    MountItem::ScrollContent {
+                        id: 2,
+                        size: size(Points(300.0), Points(2000.0)),
+                    },
+                ],
+            );
+            let scroll = view(&surface, 2);
+            let line = point(Points(40.0), Points(50.0));
+
+            // Whole discrete notch glides by default when reduce_motion is off.
+            assert_eq!(wheel_notch(&surface, &scroll, 0.0, 50.0, line), None);
+
+            // Fractional hi-res wheel step (1/8 notch) stays direct unless smoothWheel is set.
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 6.25, line),
+                Some((0.0, 6.25))
+            );
+
+            // Explicit smoothWheel glides fractional steps too.
+            let smooth = ScrollBehavior {
+                smooth_wheel: true,
+                ..Default::default()
+            };
+            behavior(&surface, &scroll, &smooth);
+            assert_eq!(wheel_notch(&surface, &scroll, 0.0, 6.25, line), None);
+
+            // Paging disables smooth gliding so notches snap directly.
+            let paging = ScrollBehavior {
+                paging: true,
+                ..Default::default()
+            };
+            behavior(&surface, &scroll, &paging);
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+                Some((0.0, 50.0))
+            );
+
+            // reduce_motion disables gliding on discrete notches too.
+            behavior(&surface, &scroll, &ScrollBehavior::default());
+            let mut env = surface.environment.get();
+            env.reduce_motion = true;
+            surface.environment.set(env);
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+                Some((0.0, 50.0))
+            );
+        });
+    }
+
+    fn sticky_cell(cell: nsh_core::NodeId, start: f32, end: f32) -> StickyCell {
+        let mut s = StickyCell::default();
+        s.cell = cell;
+        s.start = Points(start);
+        s.end = Points(end);
+        s
+    }
+
+    #[test]
+    fn sticky_cells_stay_on_top_after_batch_inserts() {
+        use nsh_core::{MountItem, NodeId, ROOT_ID};
+
+        use crate::gtk_test::{run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            let apply_batch = |items: &[MountItem]| {
+                let mut mounter = surface.mounter.borrow_mut();
+                for item in items {
+                    mounter.apply(&surface, item);
+                }
+                mounter.end_batch(&surface);
+            };
+            let child_ids = |scroll: &NshView| -> Vec<NodeId> {
+                let mut ids = Vec::new();
+                let mut cur = scroll.first_child();
+                while let Some(w) = cur {
+                    if let Some(v) = w.downcast_ref::<NshView>() {
+                        ids.push(v.id());
+                    }
+                    cur = w.next_sibling();
+                }
+                ids
+            };
+
+            // Mount scroll view 2 with sticky header 10, normal row 11, and built-in bar 12.
+            apply_batch(&[
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 10,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: 11,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 11,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: 12,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 12,
+                    before: None,
+                },
+                MountItem::StickyCells {
+                    id: 2,
+                    cells: vec![sticky_cell(10, 0.0, 200.0), sticky_cell(12, 0.0, 1000.0)],
+                },
+            ]);
+            let scroll = view(&surface, 2);
+            assert_eq!(child_ids(&scroll), vec![11, 10, 12]);
+
+            // Insert new rows before the bar and at the end in one batch: sticky cells stay on
+            // top in their relative order, with the bar last.
+            apply_batch(&[
+                MountItem::Create {
+                    id: 13,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 13,
+                    before: Some(12),
+                },
+                MountItem::Create {
+                    id: 14,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 14,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: 15,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 15,
+                    before: None,
+                },
+            ]);
+            assert_eq!(child_ids(&scroll), vec![11, 13, 14, 15, 10, 12]);
+
+            // Clearing StickyCells leaves future inserts in normal order.
+            apply_batch(&[
+                MountItem::StickyCells {
+                    id: 2,
+                    cells: Vec::new(),
+                },
+                MountItem::Create {
+                    id: 16,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 16,
+                    before: None,
+                },
+            ]);
+            assert_eq!(child_ids(&scroll), vec![11, 13, 14, 15, 10, 12, 16]);
+        });
+    }
+
+    #[test]
+    #[ignore = "benchmark: sticky scroll batch inserts"]
+    fn bench_sticky_insert_batch() {
+        use std::time::Instant;
+
+        use nsh_core::{MountItem, NodeId, ROOT_ID};
+
+        use crate::gtk_test::{run, surface, view};
+
+        let ran = run(|| {
+            let apply_batch = |surface: &Rc<Surface>, items: &[MountItem]| {
+                let mut mounter = surface.mounter.borrow_mut();
+                for item in items {
+                    mounter.apply(surface, item);
+                }
+                mounter.end_batch(surface);
+            };
+            let run_case = |rows: usize, stickies: usize, append_rows: usize| {
+                let surface = surface();
+                let mut init = vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                ];
+                let mut cells = Vec::with_capacity(stickies);
+                for s in 0..stickies {
+                    let id = 10 + s as NodeId;
+                    init.push(MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    });
+                    init.push(MountItem::Insert {
+                        parent: 2,
+                        child: id,
+                        before: None,
+                    });
+                    cells.push(sticky_cell(id, (s * 200) as f32, ((s + 1) * 200) as f32));
+                }
+                init.push(MountItem::StickyCells { id: 2, cells });
+                apply_batch(&surface, &init);
+
+                let base = 10 + stickies as NodeId;
+                let mut batch = Vec::with_capacity(rows * 2);
+                for i in 0..rows {
+                    let id = base + i as NodeId;
+                    batch.push(MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    });
+                    batch.push(MountItem::Insert {
+                        parent: 2,
+                        child: id,
+                        before: None,
+                    });
+                }
+                let t0 = Instant::now();
+                apply_batch(&surface, &batch);
+                let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                let scroll = view(&surface, 2);
+                let mut last = scroll.last_child();
+                for expected in (10..10 + stickies as NodeId).rev() {
+                    let got = last
+                        .as_ref()
+                        .and_then(|w| w.downcast_ref::<NshView>())
+                        .map(NshView::id);
+                    assert_eq!(got, Some(expected));
+                    last = last.and_then(|w| w.prev_sibling());
+                }
+
+                let mut append = Vec::with_capacity(append_rows * 2);
+                let append_base = base + rows as NodeId;
+                for i in 0..append_rows {
+                    let id = append_base + i as NodeId;
+                    append.push(MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    });
+                    append.push(MountItem::Insert {
+                        parent: 2,
+                        child: id,
+                        before: None,
+                    });
+                }
+                let t1 = Instant::now();
+                apply_batch(&surface, &append);
+                let append_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                (mount_ms, append_ms)
+            };
+
+            // Warm up GTK types once.
+            let _ = run_case(20, 4, 10);
+            for (rows, stickies, append_rows) in [(1_000, 20, 200), (2_000, 20, 200)] {
+                let (mount_ms, append_ms) = run_case(rows, stickies, append_rows);
+                println!(
+                    "linux_gtk rows={rows} sticky={stickies} mount_ms={mount_ms:.3} append_{append_rows}_ms={append_ms:.3}"
+                );
+            }
+        });
+        assert!(
+            ran.is_some(),
+            "GTK display required (run under xvfb-run -a)"
+        );
     }
 }

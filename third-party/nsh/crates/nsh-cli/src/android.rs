@@ -81,6 +81,20 @@ pub(crate) struct Sdk {
     build_tools: PathBuf,
 }
 
+/// Where Android Studio installs the SDK by default on this platform.
+fn default_sdk_root() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
+    } else {
+        let sub = if cfg!(target_os = "macos") {
+            "Library/Android/sdk"
+        } else {
+            "Android/Sdk"
+        };
+        env::var_os("HOME").map(|h| PathBuf::from(h).join(sub))
+    }
+}
+
 impl Sdk {
     pub(crate) fn find() -> anyhow::Result<Sdk> {
         let root = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
@@ -88,13 +102,7 @@ impl Sdk {
             .find_map(env::var_os)
             .map(PathBuf::from)
             // Android Studio's default place.
-            .or_else(|| {
-                if cfg!(windows) {
-                    env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
-                } else {
-                    env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Android/sdk"))
-                }
-            })
+            .or_else(default_sdk_root)
             .filter(|p| p.exists())
             .context("Android SDK not found: install it and set ANDROID_HOME")?;
         let build_tools = newest(&root.join("build-tools"))
@@ -198,15 +206,10 @@ impl Sdk {
                 &clang,
             )
             .env(format!("BINDGEN_EXTRA_CLANG_ARGS_{env_triple}"), extra);
-        // Use the NDK's own libclang when it carries one (r27+ do not);
-        // setting LIBCLANG_PATH otherwise would cut clang-sys's discovery off.
-        let ndk_libclang = bin.join(if cfg!(windows) {
-            "libclang.dll"
-        } else {
-            "libclang.so"
-        });
-        if ndk_libclang.exists() {
-            cmd.env("LIBCLANG_PATH", &bin);
+        // Use the NDK's own libclang when it carries one; setting
+        // LIBCLANG_PATH otherwise would cut clang-sys's discovery off.
+        if let Some(dir) = ndk_libclang_dir(&toolchain) {
+            cmd.env("LIBCLANG_PATH", dir);
         }
         Ok(cmd)
     }
@@ -260,6 +263,22 @@ impl Sdk {
         }
         self.build_tools.join(name)
     }
+}
+
+/// The directory of the NDK's own libclang (for bindgen's `LIBCLANG_PATH`),
+/// when the NDK carries one: in `bin` on Windows, in `lib` elsewhere.
+fn ndk_libclang_dir(toolchain: &Path) -> Option<PathBuf> {
+    let library = if cfg!(windows) {
+        "libclang.dll"
+    } else if cfg!(target_os = "macos") {
+        "libclang.dylib"
+    } else {
+        "libclang.so"
+    };
+    ["bin", "lib"]
+        .into_iter()
+        .map(|dir| toolchain.join(dir))
+        .find(|dir| dir.join(library).exists())
 }
 
 fn newest(dir: &Path) -> Option<PathBuf> {
@@ -1610,9 +1629,7 @@ fn debug_keystore() -> anyhow::Result<PathBuf> {
 
 fn resize_png(src: &Path, dest: &Path, size: u32) -> anyhow::Result<()> {
     let image = image::open(src).with_context(|| format!("read {}", src.display()))?;
-    image
-        .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
-        .save(dest)?;
+    crate::icon_resize::resize_exact(&image, size, size).save(dest)?;
     Ok(())
 }
 
@@ -1981,7 +1998,53 @@ pub(crate) fn adb(sdk: &Sdk, serial: &str, args: &[&str]) -> anyhow::Result<Stri
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn default_sdk_root_follows_android_studio() {
+        let Some(root) = super::default_sdk_root() else {
+            return;
+        };
+        let expected = if cfg!(windows) {
+            "Android/Sdk"
+        } else if cfg!(target_os = "macos") {
+            "Library/Android/sdk"
+        } else {
+            "Android/Sdk"
+        };
+        assert!(root.ends_with(expected), "{}", root.display());
+    }
     use super::{AdbDevice, Chosen, Wanted, choose_device, dev_start, parse_devices};
+
+    /// The NDK's libclang is in `lib` (Linux and macOS, as of NDK 27) or in
+    /// `bin`; an NDK without one leaves bindgen's own discovery alone.
+    #[test]
+    fn the_ndk_libclang_is_found_in_lib_or_bin() {
+        let library = if cfg!(windows) {
+            "libclang.dll"
+        } else if cfg!(target_os = "macos") {
+            "libclang.dylib"
+        } else {
+            "libclang.so"
+        };
+        let toolchain =
+            std::env::temp_dir().join(format!("nsh-cli-libclang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&toolchain);
+        for dir in ["bin", "lib"] {
+            std::fs::create_dir_all(toolchain.join(dir)).unwrap();
+        }
+        assert_eq!(super::ndk_libclang_dir(&toolchain), None);
+        std::fs::write(toolchain.join("lib").join(library), "").unwrap();
+        assert_eq!(
+            super::ndk_libclang_dir(&toolchain),
+            Some(toolchain.join("lib"))
+        );
+        std::fs::write(toolchain.join("bin").join(library), "").unwrap();
+        assert_eq!(
+            super::ndk_libclang_dir(&toolchain),
+            Some(toolchain.join("bin"))
+        );
+        let _ = std::fs::remove_dir_all(&toolchain);
+    }
 
     fn devices(list: &[(&str, &str)]) -> Vec<AdbDevice> {
         list.iter()

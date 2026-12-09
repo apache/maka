@@ -106,7 +106,7 @@ const sectionOf = (p: Page) => label(SECTIONS.find((s) => s.id === p.section)!.l
     <Toc headings={headings} lang={lang} title={machine ? ui(locale, 'toc') : undefined} />
   </div>
 
-  <SiteFooter lang={lang} />
+  <SiteFooter lang={lang} locale={locale} />
 </BaseLayout>
 
 <script>

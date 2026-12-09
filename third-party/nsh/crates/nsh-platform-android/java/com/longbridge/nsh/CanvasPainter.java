@@ -42,6 +42,19 @@ final class CanvasPainter {
     private float[] slots = new float[0];
     /** Images it draws, by URI, once loaded. */
     final HashMap<String, Images.Image> images = new HashMap<>();
+    void putImage(String uri, Images.Image image) {
+        Images.Image old = images.put(uri, image.retain());
+        if (old != null) old.release();
+    }
+
+    void keepImages(java.util.Collection<String> uris) {
+        images.entrySet().removeIf(entry -> {
+            if (uris.contains(entry.getKey())) return false;
+            entry.getValue().release();
+            return true;
+        });
+    }
+
     /** Composite operations or clearRect: the drawing gets a layer of its own. */
     private boolean needsLayer;
     /** The drawing sets a shadow (see {@link CanvasBox}). */
@@ -168,7 +181,14 @@ final class CanvasPainter {
     private int i;
     private State s;
     private final ArrayDeque<State> stack = new ArrayDeque<>();
-    private Path path = new Path();
+    private final Path path = new Path();
+    /**
+     * Paths a replay reuses instead of allocating one per operation: a recording canvas keeps its own copy of each
+     * path it draws (Skia's paths copy on write), so the next operation may rewind them.
+     */
+    private final Path operand = new Path(), rect = new Path(), strokeLocal = new Path();
+    private final Matrix inverse = new Matrix(), identity = new Matrix();
+    private final float[] corners = new float[8];
     /** The path being built has a current point: `curX`, `curY` (view space), its subpath starting at `startX`, `startY`. */
     private boolean hasPoint;
     private float curX, curY, startX, startY;
@@ -193,7 +213,8 @@ final class CanvasPainter {
         if (code.length == 0) return;
         s = new State();
         stack.clear();
-        path = new Path();
+        path.rewind();
+        path.setFillType(Path.FillType.WINDING);
         hasPoint = false;
         int base = canvas.save();
         // A canvas draws within its bounds (parents do not clip children).
@@ -224,7 +245,7 @@ final class CanvasPainter {
             case 4: s.ctm.preRotate((float) Math.toDegrees(num())); return true;
             case 5: { Matrix m = matrix(); s.ctm.preConcat(m); return true; }
             case 6: { Matrix m = matrix(); s.ctm.set(m); return true; }
-            case 7: path = new Path(); hasPoint = false; return true;
+            case 7: path.rewind(); hasPoint = false; return true;
             case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16: case 17:
                 i--;
                 return pathOp(path, s.ctm);
@@ -321,8 +342,9 @@ final class CanvasPainter {
     /** A path operand: -1 is the current path, else a list of operations. */
     private Path readPath() {
         int n = code[i++];
-        if (n < 0) return new Path(path);
-        Path p = new Path();
+        if (n < 0) return path;
+        Path p = operand;
+        p.rewind();
         // A Path2D has a current point of its own.
         boolean had = hasPoint;
         float cx = curX, cy = curY, sx = startX, sy = startY;
@@ -337,8 +359,10 @@ final class CanvasPainter {
     /** The rectangle of fillRect / strokeRect / clearRect (not the current path). */
     private Path rectPath() {
         float x = num(), y = num(), w = num(), h = num();
-        Path p = new Path();
-        float[] q = {x, y, x + w, y, x + w, y + h, x, y + h};
+        Path p = rect;
+        p.rewind();
+        float[] q = corners;
+        q[0] = x; q[1] = y; q[2] = x + w; q[3] = y; q[4] = x + w; q[5] = y + h; q[6] = x; q[7] = y + h;
         s.ctm.mapPoints(q);
         p.moveTo(q[0], q[1]);
         p.lineTo(q[2], q[3]);
@@ -636,9 +660,8 @@ final class CanvasPainter {
     }
 
     private void stroke(Canvas canvas, Path p) {
-        Matrix inverse = new Matrix();
         if (!s.ctm.invert(inverse)) return;
-        Path local = new Path();
+        Path local = strokeLocal;
         p.transform(inverse, local);
         paint.reset();
         paint.setAntiAlias(true);
@@ -652,7 +675,7 @@ final class CanvasPainter {
             for (float d : s.dash) total += d;
             if (total > 0) paint.setPathEffect(new DashPathEffect(s.dash, s.dashOffset));
         }
-        applyStyle(false, new Matrix());
+        applyStyle(false, identity);
         compositing();
         canvas.save();
         canvas.concat(s.ctm);
@@ -692,7 +715,7 @@ final class CanvasPainter {
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(s.lineWidth);
         }
-        applyStyle(!stroke, new Matrix());
+        applyStyle(!stroke, identity);
         compositing();
         canvas.save();
         canvas.concat(s.ctm);

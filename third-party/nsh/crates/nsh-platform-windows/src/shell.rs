@@ -265,6 +265,24 @@ pub(crate) fn restyled(current: (u32, u32), next: (u32, u32)) -> (u32, u32) {
     )
 }
 
+/// The first build of Windows 11 22H2, the first to draw a window's system
+/// backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`).
+const SYSTEM_BACKDROP_BUILD: u32 = 22621;
+
+/// The backdrop the system draws behind a window that asks for `backdrop`:
+/// none before Windows 11 22H2, where the window keeps its own background.
+pub(crate) fn system_backdrop(backdrop: Backdrop) -> Backdrop {
+    system_backdrop_for(backdrop, crate::system::os_build())
+}
+
+fn system_backdrop_for(backdrop: Backdrop, build: u32) -> Backdrop {
+    if build >= SYSTEM_BACKDROP_BUILD {
+        backdrop
+    } else {
+        Backdrop::None
+    }
+}
+
 /// The system backdrop for `backdrop` (`DWMWA_SYSTEMBACKDROP_TYPE`'s
 /// values: none 1, Mica 2, Acrylic 3, Mica Alt 4).
 pub(crate) fn backdrop_type(backdrop: Backdrop) -> i32 {
@@ -694,16 +712,17 @@ pub(crate) fn sync(surface: &Surface, hwnd: HWND, before: Option<Attrs>, after: 
             set_tab(hwnd, after.taskbar);
         }
     }
+    let backdrop = system_backdrop(after.backdrop);
     if changed(&|b| {
-        b.backdrop != after.backdrop
+        system_backdrop(b.backdrop) != backdrop
             || b.shadow != after.shadow
             || b.frameless() != after.frameless()
-    }) && (before.is_some() || after.backdrop != Backdrop::None || after.frameless())
+    }) && (before.is_some() || backdrop != Backdrop::None || after.frameless())
     {
         set_material(hwnd, &after);
         // The background a composed window clears to follows its backdrop
         // ([`crate::surface::Surface::transparent`]).
-        if before.is_some_and(|b| b.backdrop != after.backdrop) {
+        if before.is_some_and(|b| system_backdrop(b.backdrop) != backdrop) {
             surface.invalidate();
         }
     }
@@ -871,7 +890,8 @@ fn set_tab(hwnd: HWND, show: bool) {
 ///
 /// A zoomed window has no use for its shadow or rounded corners either.
 fn bare_when_zoomed(attrs: &Attrs) -> bool {
-    attrs.frameless() || (attrs.hidden_title_bar() && attrs.backdrop != Backdrop::None)
+    attrs.frameless()
+        || (attrs.hidden_title_bar() && system_backdrop(attrs.backdrop) != Backdrop::None)
 }
 
 /// The system backdrop (Windows 11 22H2's Mica and Acrylic; nothing
@@ -893,7 +913,7 @@ fn set_material(hwnd: HWND, attrs: &Attrs) {
         cyTopHeight: margin,
         cyBottomHeight: margin,
     };
-    let kind = backdrop_type(attrs.backdrop);
+    let kind = backdrop_type(system_backdrop(attrs.backdrop));
     // No shadow and square corners: a frameless window without a shadow
     // (or see-through) is only what the app draws.
     let bare = frameless && (!attrs.shadow || attrs.transparent);
@@ -1226,11 +1246,29 @@ mod tests {
         attrs.title_bar.style = TitleBarStyle::Hidden;
         assert!(!bare_when_zoomed(&attrs), "hidden, over no backdrop");
         attrs.backdrop = Backdrop::Window;
-        assert!(bare_when_zoomed(&attrs), "hidden, over a backdrop");
+        assert_eq!(
+            bare_when_zoomed(&attrs),
+            system_backdrop(Backdrop::Window) != Backdrop::None,
+            "hidden, with a system backdrop requested"
+        );
         attrs.title_bar.style = TitleBarStyle::Default;
         assert!(!bare_when_zoomed(&attrs), "the system's, over a backdrop");
         attrs.frame = WindowFrameStyle::None;
         assert!(bare_when_zoomed(&attrs), "frameless");
+    }
+
+    #[test]
+    fn system_backdrops_require_windows_11_22h2() {
+        for backdrop in [
+            Backdrop::None,
+            Backdrop::Window,
+            Backdrop::Sidebar,
+            Backdrop::Popover,
+            Backdrop::Hud,
+        ] {
+            assert_eq!(system_backdrop_for(backdrop, 22620), Backdrop::None);
+            assert_eq!(system_backdrop_for(backdrop, 22621), backdrop);
+        }
     }
 
     #[test]

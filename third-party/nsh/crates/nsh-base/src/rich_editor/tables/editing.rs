@@ -18,7 +18,9 @@ use super::{
     CellSelection, TableRole,
     map::{Axis, TableMap},
     table_node_types, table_role,
-    util::{cell_around, in_same_table, next_cell},
+    util::{
+        cell_around, in_same_table, next_cell_in, next_cell_in_state, points_at_cell, table_of,
+    },
 };
 use crate::rich_editor::{
     commands::{BoxCommand, command},
@@ -123,7 +125,7 @@ pub fn arrow(axis: Axis, dir: i32) -> BoxCommand {
                     let Some(cell) = resolve(state.doc(), end) else {
                         return false;
                     };
-                    match next_cell(&cell, axis, dir) {
+                    match next_cell_in_state(state, &cell, axis, dir) {
                         Some(next) => Selection::near(&next, 1),
                         None => {
                             // Out of the table, before or after it.
@@ -161,25 +163,34 @@ pub fn arrow(axis: Axis, dir: i32) -> BoxCommand {
 pub fn shift_arrow(axis: Axis, dir: i32) -> BoxCommand {
     command(move |state, dispatch| {
         let selection = state.selection();
-        let cells = match selection.as_custom::<CellSelection>() {
-            Some(cells) => cells.clone(),
-            None => {
+        let (anchor_cell, head_cell, table, table_start, map) =
+            if let Some(cells) = selection.as_custom::<CellSelection>() {
+                let (map, table_start, _) = cells.rect();
+                (
+                    cells.anchor_cell().clone(),
+                    cells.head_cell().clone(),
+                    cells.table(),
+                    table_start,
+                    map,
+                )
+            } else {
                 let Some(end) = at_end_of_cell(state, dir) else {
                     return false;
                 };
                 let Some(cell) = resolve(state.doc(), end) else {
                     return false;
                 };
-                let Some(cells) = CellSelection::new(cell.clone(), cell) else {
+                if !points_at_cell(&cell) {
                     return false;
-                };
-                cells
-            }
-        };
-        let Some(head) = next_cell(cells.head_cell(), axis, dir) else {
+                }
+                let (table, table_start) = table_of(&cell);
+                let map = state.table_map(&table);
+                (cell.clone(), cell, table, table_start, map)
+            };
+        let Some(head) = next_cell_in(&map, &head_cell, axis, dir) else {
             return false;
         };
-        let Some(next) = CellSelection::new(cells.anchor_cell().clone(), head) else {
+        let Some(next) = CellSelection::new_in(anchor_cell, head, &table, table_start, map) else {
             return false;
         };
         let next: Selection = next.into();
@@ -316,20 +327,57 @@ pub fn normalize_selection(
     selection: &Selection,
     allow_table_node_selection: bool,
 ) -> Option<Selection> {
+    normalize_selection_with(doc, selection, allow_table_node_selection, None)
+}
+
+fn normalize_selection_with(
+    doc: &Node,
+    selection: &Selection,
+    allow_table_node_selection: bool,
+    state: Option<&EditorState>,
+) -> Option<Selection> {
+    let map_of = |table: &Node| -> Arc<TableMap> {
+        match state {
+            Some(s) => s.table_map(table),
+            None => TableMap::get(table),
+        }
+    };
     match selection.kind() {
         SelectionKind::Node(node) => {
             let from = selection.from();
             match table_role(node.node().ty())? {
-                TableRole::Cell | TableRole::HeaderCell => CellSelection::create(doc, from, None),
+                TableRole::Cell | TableRole::HeaderCell => {
+                    let cell = resolve(doc, from)?;
+                    if !points_at_cell(&cell) {
+                        return None;
+                    }
+                    let (table, table_start) = table_of(&cell);
+                    CellSelection::new_in(cell.clone(), cell, &table, table_start, map_of(&table))
+                        .map(Into::into)
+                }
                 TableRole::Row => {
                     let cell = resolve(doc, from + 1)?;
-                    CellSelection::row_selection(cell.clone(), cell).map(Into::into)
+                    if !points_at_cell(&cell) {
+                        return None;
+                    }
+                    let (table, table_start) = table_of(&cell);
+                    CellSelection::row_selection_in(
+                        cell.clone(),
+                        cell,
+                        &table,
+                        table_start,
+                        map_of(&table),
+                    )
+                    .map(Into::into)
                 }
                 TableRole::Table if !allow_table_node_selection => {
-                    let map = TableMap::get(node.node());
+                    let map = map_of(node.node());
                     let start = from + 1;
                     let last = start + *map.map.last()?;
-                    CellSelection::create(doc, start + 1, Some(last))
+                    let first_cell = resolve(doc, start + 1)?;
+                    let last_cell = resolve(doc, last)?;
+                    CellSelection::new_in(first_cell, last_cell, node.node(), start, map)
+                        .map(Into::into)
                 }
                 TableRole::Table => None,
             }
@@ -349,7 +397,9 @@ pub fn normalize_selection(
             let anchor = cell_around(selection.resolved_anchor())?;
             let head = cell_around(selection.resolved_head())?;
             if anchor.pos != head.pos && in_same_table(&anchor, &head) {
-                return CellSelection::new(anchor, head).map(Into::into);
+                let (table, table_start) = table_of(&anchor);
+                return CellSelection::new_in(anchor, head, &table, table_start, map_of(&table))
+                    .map(Into::into);
             }
             None
         }
@@ -373,10 +423,11 @@ impl PluginSpec for TableEditing {
         _old: &EditorState,
         new: &EditorState,
     ) -> Option<Transaction> {
-        let selection = normalize_selection(
+        let selection = normalize_selection_with(
             new.doc(),
             new.selection(),
             self.options.allow_table_node_selection,
+            Some(new),
         )?;
         let mut tr = new.tr();
         tr.set_selection(selection);

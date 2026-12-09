@@ -6,7 +6,7 @@ use nsh_core::{
     GestureValues, MAX_TRANSFORMS, MountItem, Transform,
     animation::{AnimationProp, AnimationValue, Finished, Graph, NodeId},
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 // Java-side property codes (`Mounter.java`).
 const OPACITY: f32 = 0.0;
@@ -65,6 +65,35 @@ struct Gestures {
     start: [f32; 4],
 }
 
+/// What [`UiAnimation::outputs`] last emitted for each bound slot of one view.
+#[derive(Default)]
+struct SentView {
+    opacity: Option<u32>,
+    background: Option<u32>,
+    border_color: Option<u32>,
+    color: Option<u32>,
+    transform: Option<[u32; 8]>,
+    canvas: FxHashMap<u16, u32>,
+    component: FxHashMap<u16, AnimationValue>,
+}
+
+fn anim_value_eq(a: AnimationValue, b: AnimationValue) -> bool {
+    match (a, b) {
+        (AnimationValue::Number(x), AnimationValue::Number(y)) => x.to_bits() == y.to_bits(),
+        (AnimationValue::Color(x), AnimationValue::Color(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn update_bits(slot: &mut Option<u32>, value: f32) -> bool {
+    let bits = value.to_bits();
+    if *slot == Some(bits) {
+        return false;
+    }
+    *slot = Some(bits);
+    true
+}
+
 #[derive(Default)]
 pub(crate) struct UiAnimation {
     graph: Graph,
@@ -77,11 +106,23 @@ pub(crate) struct UiAnimation {
     gestures: FxHashMap<u32, Gestures>,
     /// Scroll view id -> (value node, horizontal).
     scrolls: FxHashMap<u32, (NodeId, bool)>,
+    /// Scroll view id -> the offset it last reported (points). Java applies
+    /// a batch before handing its items here (`Native.afterBatch`): a
+    /// scroll view that moves while the batch binding its scroll value is
+    /// applied (a looping carousel placed on its middle copy) reports
+    /// before the value is bound, and the value starts from this offset.
+    offsets: FxHashMap<u32, (f32, f32)>,
     /// Vertical scroll view id -> pull value node.
     pulls: FxHashMap<u32, NodeId>,
     /// Scroll view id -> its sticky cells that stick an animated value
     /// further in, with that value's node.
     sticky: FxHashMap<u32, Vec<(u32, NodeId)>>,
+    /// Scroll view ids currently configured with `mirrored: true`.
+    mirrored: FxHashSet<u32>,
+    /// View id -> last emitted animated values for diffing in [`Self::outputs`].
+    sent: FxHashMap<u32, SentView>,
+    /// Sticky cell id -> last emitted sticky offset (`f32::to_bits`).
+    sent_sticky: FxHashMap<u32, u32>,
     /// The shader views, whose animated slots are written here.
     pub(crate) shaders: crate::shader::Shaders,
     /// Target Choreographer vsync timestamp (seconds) for the next capped-rate
@@ -91,6 +132,13 @@ pub(crate) struct UiAnimation {
 }
 
 impl UiAnimation {
+    /// Forgets all cached last-sent values so the next [`Self::outputs`]
+    /// re-emits every bound property (e.g. after a display density change).
+    pub(crate) fn invalidate_sent(&mut self) {
+        self.sent.clear();
+        self.sent_sticky.clear();
+    }
+
     /// Forgets the running app's state (a new app runs), keeping the
     /// shaders' GPU device.
     pub(crate) fn reset(&mut self) {
@@ -114,9 +162,13 @@ impl UiAnimation {
                 } else {
                     self.bindings.insert(id, bindings);
                 }
+                self.sent.remove(&id);
             }
             MountItem::ViewStyle { id, style } => {
                 self.statics.insert(id, style.transform);
+                // A new static transform changes the one composed with the
+                // bound entries: the view's bound values go again.
+                self.sent.remove(&id);
             }
             MountItem::Gestures { id, values } => {
                 if values.is_empty() {
@@ -130,11 +182,33 @@ impl UiAnimation {
                 horizontal,
                 scroll_value,
                 pull_value,
+                mirrored,
                 ..
             } => {
+                let was_mirrored = self.mirrored.contains(&id);
+                if was_mirrored != mirrored {
+                    if mirrored {
+                        self.mirrored.insert(id);
+                    } else {
+                        self.mirrored.remove(&id);
+                    }
+                    // Mirroring flips transforms on the scroll view and its cells.
+                    self.invalidate_sent();
+                }
                 match scroll_value {
                     Some(node) => {
-                        self.scrolls.insert(id, (node, horizontal));
+                        let bound = self.scrolls.insert(id, (node, horizontal));
+                        // Newly bound: the value starts where the view is.
+                        if bound != Some((node, horizontal))
+                            && let Some(&(x, y)) = self.offsets.get(&id)
+                        {
+                            self.next_tick = None;
+                            self.graph.set(
+                                node,
+                                if horizontal { x } else { y },
+                                &mut self.finished,
+                            );
+                        }
                     }
                     None => {
                         self.scrolls.remove(&id);
@@ -150,10 +224,21 @@ impl UiAnimation {
                 }
             }
             MountItem::StickyCells { id, cells } => {
+                // `ScrollBox.setSticky` forgets offsets for previous and new
+                // cells and may reset translation on unstuck cells.
+                if let Some(prev) = self.sticky.get(&id) {
+                    for &(cell, _) in prev {
+                        self.sent_sticky.remove(&cell);
+                        self.sent.remove(&cell);
+                    }
+                }
                 let animated: Vec<(u32, NodeId)> = cells
                     .iter()
                     .filter_map(|c| Some((c.cell, c.offset?)))
                     .collect();
+                for &(cell, _) in &animated {
+                    self.sent_sticky.remove(&cell);
+                }
                 if animated.is_empty() {
                     self.sticky.remove(&id);
                 } else {
@@ -168,8 +253,16 @@ impl UiAnimation {
                 self.statics.remove(&id);
                 self.gestures.remove(&id);
                 self.scrolls.remove(&id);
+                self.offsets.remove(&id);
                 self.pulls.remove(&id);
-                self.sticky.remove(&id);
+                self.mirrored.remove(&id);
+                if let Some(prev) = self.sticky.remove(&id) {
+                    for (cell, _) in prev {
+                        self.sent_sticky.remove(&cell);
+                    }
+                }
+                self.sent.remove(&id);
+                self.sent_sticky.remove(&id);
             }
             _ => {}
         }
@@ -243,6 +336,7 @@ impl UiAnimation {
 
     /// A scroll view moved: feeds its scroll value.
     pub(crate) fn scrolled(&mut self, id: u32, x: f32, y: f32) -> bool {
+        self.offsets.insert(id, (x, y));
         let Some(&(node, horizontal)) = self.scrolls.get(&id) else {
             return false;
         };
@@ -349,17 +443,18 @@ impl UiAnimation {
         }
     }
 
-    /// `[animating, (view, prop, value)*]` for every bound property; the
-    /// shader views' bound values are written into them instead, and keep
-    /// frames coming (`animating`) while one has a frame to render.
-    /// Component slots accepted by `take_component_slot` are handled in
-    /// Rust and skipped from the Java float stream.
+    /// `[animating, (view, prop, value)*]` for every bound property that
+    /// changed since it was last emitted (or whose view was newly bound,
+    /// restyled, or invalidated); the shader views' bound values are written
+    /// into them instead, and keep frames coming (`animating`) while one has a
+    /// frame to render. Component slots accepted by `take_component_slot` are
+    /// handled in Rust and skipped from the Java float stream.
     pub(crate) fn outputs(
         &mut self,
         mut take_component_slot: impl FnMut(u32, u16, AnimationValue) -> bool,
     ) -> Vec<f32> {
         self.write_shader_slots();
-        let mut out = Vec::with_capacity(1 + self.bindings.len() * 12);
+        let mut out = Vec::with_capacity(16);
         out.push(if self.animating() || self.shaders.wants_frame() {
             1.0
         } else {
@@ -367,35 +462,43 @@ impl UiAnimation {
         });
         for (&view, bindings) in &self.bindings {
             let v = f32::from_bits(view);
+            let sent = self.sent.entry(view).or_default();
             let mut overrides = [None; MAX_TRANSFORMS];
             let mut transformed = false;
             for &(prop, node) in bindings {
                 match prop {
-                    AnimationProp::BorderColor | AnimationProp::Color => {
-                        let code = if prop == AnimationProp::Color {
-                            TEXT_COLOR
-                        } else {
-                            BORDER_COLOR
-                        };
-                        out.extend_from_slice(&[v, code, argb(self.graph.eval(node))]);
+                    AnimationProp::BorderColor => {
+                        let val = argb(self.graph.eval(node));
+                        if update_bits(&mut sent.border_color, val) {
+                            out.extend_from_slice(&[v, BORDER_COLOR, val]);
+                        }
+                    }
+                    AnimationProp::Color => {
+                        let val = argb(self.graph.eval(node));
+                        if update_bits(&mut sent.color, val) {
+                            out.extend_from_slice(&[v, TEXT_COLOR, val]);
+                        }
                     }
                     AnimationProp::Opacity => {
-                        out.extend_from_slice(&[v, OPACITY, self.graph.eval(node).number()]);
+                        let val = self.graph.eval(node).number();
+                        if update_bits(&mut sent.opacity, val) {
+                            out.extend_from_slice(&[v, OPACITY, val]);
+                        }
                     }
                     AnimationProp::BackgroundColor => {
-                        let value = match self.graph.eval(node) {
-                            AnimationValue::Color(c) => f32::from_bits(c.rotate_right(8)),
-                            other => other.number(),
-                        };
-                        out.extend_from_slice(&[v, BACKGROUND, value]);
+                        let value = argb(self.graph.eval(node));
+                        if update_bits(&mut sent.background, value) {
+                            out.extend_from_slice(&[v, BACKGROUND, value]);
+                        }
                     }
                     AnimationProp::CanvasArg(_) if self.shaders.contains(view) => {}
                     AnimationProp::CanvasArg(k) => {
-                        let value = match self.graph.eval(node) {
-                            AnimationValue::Color(c) => f32::from_bits(c.rotate_right(8)),
-                            other => other.number(),
-                        };
-                        out.extend_from_slice(&[v, CANVAS_ARG + k as f32, value]);
+                        let value = argb(self.graph.eval(node));
+                        let bits = value.to_bits();
+                        if sent.canvas.get(&k) != Some(&bits) {
+                            sent.canvas.insert(k, bits);
+                            out.extend_from_slice(&[v, CANVAS_ARG + k as f32, value]);
+                        }
                     }
                     AnimationProp::Transform(i) => {
                         if let Some(o) = overrides.get_mut(i as usize) {
@@ -408,6 +511,14 @@ impl UiAnimation {
                     // Handled directly in Rust for Rust-crate components, or via Java for Java ones.
                     AnimationProp::ComponentSlot(k) => {
                         let value = self.graph.eval(node);
+                        if sent
+                            .component
+                            .get(&k)
+                            .is_some_and(|&prev| anim_value_eq(prev, value))
+                        {
+                            continue;
+                        }
+                        sent.component.insert(k, value);
                         if !take_component_slot(view, k, value) {
                             match value {
                                 AnimationValue::Color(c) => out.extend_from_slice(&[
@@ -432,8 +543,27 @@ impl UiAnimation {
                     .copied()
                     .unwrap_or(Transform::IDENTITY);
                 let values = view_transform(&statics, |i| overrides[i]);
-                for (code, value) in TRANSFORM_CODES.iter().zip(values) {
-                    out.extend_from_slice(&[v, *code, value]);
+                let bits = values.map(f32::to_bits);
+                match sent.transform {
+                    Some(prev) if prev == bits => {}
+                    Some(prev) => {
+                        for ((code, value), (old_b, new_b)) in TRANSFORM_CODES
+                            .iter()
+                            .zip(values)
+                            .zip(prev.iter().zip(bits.iter()))
+                        {
+                            if old_b != new_b {
+                                out.extend_from_slice(&[v, *code, value]);
+                            }
+                        }
+                        sent.transform = Some(bits);
+                    }
+                    None => {
+                        for (code, value) in TRANSFORM_CODES.iter().zip(values) {
+                            out.extend_from_slice(&[v, *code, value]);
+                        }
+                        sent.transform = Some(bits);
+                    }
                 }
             }
         }
@@ -441,7 +571,11 @@ impl UiAnimation {
         for cells in self.sticky.values() {
             for &(cell, node) in cells {
                 let value = self.graph.eval(node).number();
-                out.extend_from_slice(&[f32::from_bits(cell), STICKY_OFFSET, value]);
+                let bits = value.to_bits();
+                if self.sent_sticky.get(&cell) != Some(&bits) {
+                    self.sent_sticky.insert(cell, bits);
+                    out.extend_from_slice(&[f32::from_bits(cell), STICKY_OFFSET, value]);
+                }
             }
         }
         out
@@ -506,6 +640,64 @@ mod tests {
         assert!(anim.should_tick(1.0423));
     }
 
+    fn scroll_config(id: u32, scroll_value: Option<u32>) -> MountItem {
+        MountItem::ScrollConfig {
+            id,
+            horizontal: true,
+            scrollbar_visible: false,
+            replaced: false,
+            scroll_value,
+            pull_value: None,
+            keyboard_dismiss: Default::default(),
+            mirrored: false,
+        }
+    }
+
+    /// Java scrolls a looping carousel to its middle copy while it applies
+    /// the batch, before `afterBatch` binds the scroll value here: the value
+    /// starts at that offset, not at 0 (pages translated out of view, #4496).
+    #[test]
+    fn a_scroll_value_bound_after_its_view_moved_starts_at_the_offset() {
+        let mut anim = UiAnimation::default();
+        assert!(!anim.scrolled(4, 2862.0, 0.0));
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 1,
+            value: 0.0,
+        }));
+        anim.apply(scroll_config(4, Some(1)));
+        assert_eq!(anim.graph.value(1), Some(2862.0));
+        // Configured again with the same value: it is not set again.
+        assert!(anim.scrolled(4, 3000.0, 0.0));
+        anim.graph.set(1, 5.0, &mut anim.finished);
+        anim.apply(scroll_config(4, Some(1)));
+        assert_eq!(anim.graph.value(1), Some(5.0));
+        // A deleted view's offset is forgotten.
+        anim.apply(MountItem::Delete { id: 4 });
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 2,
+            value: 0.0,
+        }));
+        anim.apply(scroll_config(4, Some(2)));
+        assert_eq!(anim.graph.value(2), Some(0.0));
+        // A vertical view's value starts at its y offset.
+        assert!(!anim.scrolled(5, 0.0, 120.0));
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 3,
+            value: 0.0,
+        }));
+        anim.apply(MountItem::ScrollConfig {
+            id: 5,
+            horizontal: false,
+            scrollbar_visible: true,
+            replaced: false,
+            scroll_value: Some(3),
+            pull_value: None,
+            keyboard_dismiss: Default::default(),
+            mirrored: false,
+        });
+        assert_eq!(anim.graph.value(3), Some(120.0));
+    }
+
     #[test]
     fn preserves_average_cadence_for_non_divisible_rates() {
         for (display_hz, requested_hz, expected_min, expected_max) in [
@@ -544,5 +736,88 @@ mod tests {
                 "display={display_hz} Hz requested={requested_hz} Hz produced {ticks} ticks in 10s"
             );
         }
+    }
+
+    #[test]
+    fn outputs_emit_only_changed_and_invalidated_entries() {
+        use nsh_core::{Points, StickyCell, TransformKind, ViewStyle, animation::AnimationProp};
+
+        let mut anim = UiAnimation::default();
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 1,
+            value: 0.5,
+        }));
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 2,
+            value: 12.0,
+        }));
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 3,
+            value: 20.0,
+        }));
+        let mut style = ViewStyle::default();
+        style.transform.push(TransformKind::TranslateX, 0.0);
+        anim.apply(MountItem::ViewStyle {
+            id: 11,
+            style: Box::new(style),
+        });
+        anim.apply(MountItem::AnimationBindings {
+            id: 10,
+            bindings: vec![(AnimationProp::Opacity, 1)],
+        });
+        anim.apply(MountItem::AnimationBindings {
+            id: 11,
+            bindings: vec![(AnimationProp::Transform(0), 2)],
+        });
+        let mut sticky = StickyCell::default();
+        sticky.cell = 13;
+        sticky.start = Points(0.0);
+        sticky.end = Points(100.0);
+        sticky.offset = Some(3);
+        anim.apply(MountItem::StickyCells {
+            id: 12,
+            cells: vec![sticky],
+        });
+
+        let pairs = |out: &[f32]| -> Vec<(u32, i32, u32)> {
+            let mut entries: Vec<_> = out[1..]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|c| (c[0].to_bits(), c[1] as i32, c[2].to_bits()))
+                .collect();
+            entries.sort_unstable();
+            entries
+        };
+
+        // First call emits opacity (1), all 8 transform channels (8), and sticky offset (1).
+        let first = anim.outputs(|_, _, _| false);
+        assert_eq!(first[0], 0.0);
+        assert_eq!(pairs(&first).len(), 10);
+
+        // Unchanged second call emits only the animating flag.
+        let second = anim.outputs(|_, _, _| false);
+        assert_eq!(second, vec![0.0]);
+
+        // Updating only translateX emits only transform code 1 (translateX), not all 8.
+        anim.apply(MountItem::Animation(AnimationOp::Set {
+            node: 2,
+            value: 40.0,
+        }));
+        let moved = anim.outputs(|_, _, _| false);
+        assert_eq!(pairs(&moved), vec![(11, 1, 40.0f32.to_bits())]);
+
+        // Restyling view 10 re-emits view 10's opacity (Java's applyDynamic resets it).
+        anim.apply(MountItem::ViewStyle {
+            id: 10,
+            style: Box::new(ViewStyle::default()),
+        });
+        let restyled = anim.outputs(|_, _, _| false);
+        assert_eq!(pairs(&restyled), vec![(10, 0, 0.5f32.to_bits())]);
+
+        // Density change invalidation re-emits every bound property and sticky offset.
+        anim.invalidate_sent();
+        let rescaled = anim.outputs(|_, _, _| false);
+        assert_eq!(pairs(&rescaled).len(), 10);
     }
 }

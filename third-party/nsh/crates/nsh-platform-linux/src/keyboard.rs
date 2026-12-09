@@ -302,7 +302,9 @@ fn effective_modifiers(
 /// A real key came up: clear its hold in `window` (whatever view heard its
 /// press) and report `KeyUp` to the view focused now, if any. A held
 /// modifier is tracked even when nothing has the focus or the key went to
-/// a native widget: the next raw event must carry it.
+/// a native widget: the next raw event must carry it. `event` is GDK's
+/// event of the release, which times it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn released(
     surface: &Surface,
     window: Option<&gtk::Window>,
@@ -311,6 +313,7 @@ pub(crate) fn released(
     keycode: u32,
     state: gdk::ModifierType,
     group: i32,
+    event: Option<&gdk::Event>,
 ) {
     track_modifiers(surface, keyval, keycode, false);
     // Only the window the key was pressed in loses its hold (another
@@ -336,8 +339,11 @@ pub(crate) fn released(
     }
     // The view focused now hears the release, even when the press went to
     // another view; its capture decision is the mounted policy now.
+    let time = crate::input::event_time(surface, event);
     let mut event = key_event(surface, keyval, keycode, state, KeyPhase::Up);
+    event.timestamp = time;
     event.default_prevented = captures(surface, view, &event, keycode, state, group);
+    event.is_composing = crate::text_input::is_composing(view);
     notify(surface, view, EventKind::KeyUp, event);
 }
 

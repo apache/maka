@@ -23,7 +23,7 @@ NSH 所说的 Native 有两层：平台的基础设施，以及平台的交互�
 | iOS | UIKit | CoreText | 系统的文本框与文本视图 |
 | Android | Android 视图 | `StaticLayout` | `EditText` |
 | macOS | AppKit、Core Animation | CoreText | `NSTextField`、`NSTextView` |
-| Windows | 用 Direct2D 绘制的 Win32 窗口 | DirectWrite | NSH 的编辑器，配合系统输入法（IMM32） |
+| Windows | 用 Direct2D 绘制的 Win32 窗口 | DirectWrite | Windows 的无窗口 RichEdit，配合系统输入法（IMM32、TSF） |
 | Linux | GTK 4 | Pango | GTK 的 `Text` 与 `TextView` |
 | Web | 用 CSS 设置样式的 HTML 元素 | 浏览器的字体 | 浏览器的输入框 |
 
@@ -194,7 +194,7 @@ NSH 为用 AI 编写的软件而设计，完整的应用和生成的界面都是
 - **每个平台一套应用模型。** 模型只需学会一种编写界面的方式，结果就能运行在手机、桌面和 Web 上；NSH 按平台适配交互，不需要把同一个界面生成六遍。
 - **TSX，在值得的地方用 Rust。** 应用、界面、插件和按请求生成的界面用 TSX；TSX 导入的性能关键模块或完整应用用 Rust——运行在同一个引擎上。
 - **精确、自动生成的契约。** 每个元素、属性、样式键和模块都有从 Rust 源码生成的 TypeScript 声明（`.nsh/types`），Rust API 本身是类型化的，因此生成的代码都由编译器检查。这些文档也以纯文本形式提供给模型（[`llms.txt`](/llms.txt)、[`llms-full.txt`](/llms-full.txt)），`npx skills add longbridge/nsh` 则把编码指南和设计指南安装为编程智能体的技能。在 Claude 或 ChatGPT 里，[NSH MCP 服务器](./mcp.md)能把一句需求变成对话里可交互的 NSH 预览。
-- **一个命令行覆盖整个循环。** Agent 通过 `nsh` 创建应用、构建、在目标平台上运行、执行测试、读取结果、修复并打包。`nsh test` 无需设备、无界面地运行，并报告错误和生成的视图；编译器还能在进程内（`nsh_bundler::compile_module`）和浏览器里运行（[Playground](/playground)）。
+- **一个命令行覆盖整个循环。** Agent 通过 `nsh` 创建应用、构建、在目标平台上运行、执行测试、读取结果、修复并打包。`nsh test` 无需设备、无界面地运行，并报告错误和生成的视图；编译器还能在进程内（`nsh_bundler::compile_module`）和浏览器里运行（[Playground](/zh-CN/playground)）。
 - **不可信也能安全运行。** 运行时下发的生成代码是不可信代码：它带着签名到达，运行在有限制的虚拟机里，只能使用宿主授予的能力。
 
 ## 运行平台

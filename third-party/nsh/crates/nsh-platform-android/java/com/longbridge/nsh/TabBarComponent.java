@@ -9,8 +9,10 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Insets;
 import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -26,10 +28,13 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Future;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * {@code nsh/mobile}'s {@code TabBar} on Android: Material 3 Expressive's
@@ -75,8 +80,8 @@ final class TabBarComponent implements NshComponent {
     private Future<?> iconLoad;
     private int iconGeneration;
     /**
-     * The drawn SVG icons of the current tabs by markup (null: it could not be drawn), all at the
-     * icon slot's pixel size: a new list reuses them at once, so a change of a badge or a title
+     * The drawn SVG icons of the current tabs, selected ones included, by markup (null: it could not
+     * be drawn), all at the icon slot's pixel size: a new list reuses them at once, so a change of a badge or a title
      * does not blank the icons while they are drawn again.
      */
     private Map<String, Bitmap> svgIcons = new HashMap<>();
@@ -261,27 +266,43 @@ final class TabBarComponent implements NshComponent {
         bar.removeAllViews();
         items.clear();
         Map<String, Bitmap> drawn = new HashMap<>();
-        List<Item> vectorItems = new ArrayList<>();
+        // Each SVG not drawn yet, the icon of a tab it fills in once drawn, and that tab.
         List<String> documents = new ArrayList<>();
+        List<Consumer<Bitmap>> targets = new ArrayList<>();
+        List<Item> owners = new ArrayList<>();
         if (tabs != null) {
             for (int i = 0; i < tabs.size(); i++) {
                 Object tab = tabs.get(i);
                 Map<?, ?> fields = tab instanceof Map ? (Map<?, ?>) tab : java.util.Collections.emptyMap();
+                String selectedSvg = string(fields.get("selectedSvg"));
+                String selectedIcon = string(fields.get("selectedIcon"));
                 Item item = new Item(context, i, string(fields.get("title")), string(fields.get("icon")),
+                        selectedSvg.isEmpty() && selectedIcon.isEmpty() ? null : selectedIcon,
                         fields.get("badge") instanceof String ? (String) fields.get("badge") : null);
                 String svg = string(fields.get("svg"));
-                if (svg.isEmpty()) {
-                    item.setIcon(null);
-                } else if (svgIcons.containsKey(svg)) {
-                    Bitmap icon = svgIcons.get(svg);
-                    drawn.put(svg, icon);
-                    item.setIcon(icon);
-                } else {
-                    // Keep the named fallback visible while the SVG is being drawn.
-                    item.setIcon(null);
-                    vectorItems.add(item);
-                    documents.add(svg);
+                if (!svg.isEmpty()) {
+                    if (svgIcons.containsKey(svg)) {
+                        item.svgIcon = svgIcons.get(svg);
+                        drawn.put(svg, item.svgIcon);
+                    } else {
+                        // Keep the named fallback visible while the SVG is being drawn.
+                        documents.add(svg);
+                        targets.add(icon -> item.svgIcon = icon);
+                        owners.add(item);
+                    }
                 }
+                if (!selectedSvg.isEmpty()) {
+                    if (svgIcons.containsKey(selectedSvg)) {
+                        item.selectedSvgIcon = svgIcons.get(selectedSvg);
+                        drawn.put(selectedSvg, item.selectedSvgIcon);
+                    } else {
+                        // Its named fallback (else the icon) shows while it is being drawn.
+                        documents.add(selectedSvg);
+                        targets.add(icon -> item.selectedSvgIcon = icon);
+                        owners.add(item);
+                    }
+                }
+                item.showIcon();
                 items.add(item);
                 bar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
             }
@@ -296,10 +317,16 @@ final class TabBarComponent implements NshComponent {
             iconLoad = images.loadSvgIcons(documents.toArray(new String[0]), px(ICON_DP), icons -> {
                 if (generation != iconGeneration) return;
                 iconLoad = null;
+                // A tab whose two SVGs both arrive shows them once.
+                Set<Item> filled = new LinkedHashSet<>();
                 for (int i = 0; i < icons.length; i++) {
                     svgIcons.put(documents.get(i), icons[i]);
-                    if (icons[i] != null) vectorItems.get(i).setIcon(icons[i]);
+                    if (icons[i] != null) {
+                        targets.get(i).accept(icons[i]);
+                        filled.add(owners.get(i));
+                    }
                 }
+                for (Item item : filled) item.showIcon();
             });
         }
     }
@@ -379,6 +406,14 @@ final class TabBarComponent implements NshComponent {
         }
 
         @Override
+        public void setVisibility(int visibility) {
+            boolean changed = visibility != getVisibility();
+            super.setVisibility(visibility);
+            // Its box draws the element's look only while the bar is there ({@link ComponentBox#draw}).
+            if (changed && getParent() instanceof View) ((View) getParent()).invalidate();
+        }
+
+        @Override
         public WindowInsets onApplyWindowInsets(WindowInsets insets) {
             // The insets it keeps clear of are read as it lays out: one that
             // comes in later (a side navigation bar after a rotation, a
@@ -396,10 +431,8 @@ final class TabBarComponent implements NshComponent {
             int bottom = 0, left = 0, right = 0;
             WindowInsets insets = getRootWindowInsets();
             if (insets != null && getRootView() != null) {
-                int[] at = new int[2];
-                getLocationInWindow(at);
-                // Measure against the un-translated bounds so a slide-in keeps its bottom inset.
-                int reach = at[1] - Math.round(getTranslationY()) + getHeight();
+                int[] at = laidOutAt();
+                int reach = at[1] + getHeight();
                 int window = getRootView().getHeight();
                 int nav = navigationInset(insets);
                 if (nav > 0 && reach >= window - nav) bottom = nav;
@@ -421,6 +454,28 @@ final class TabBarComponent implements NshComponent {
                 // The tabs were just laid out with the old padding: once more.
                 post(this::requestLayout);
             }
+        }
+
+        /**
+         * Where the layout puts the bar in its window (px: x, y): its frame and its ancestors', without their
+         * translations or other transforms. The insets are read only as the bar lays out, and moving a view does not
+         * lay it out again: measured from where it is drawn ({@code getLocationInWindow}), a bar that lays out while
+         * it slides in, or while a screen that holds it is pushed aside (a side drawer moving the content a screen
+         * width over), would keep the insets of that moment once the move ends: no bottom inset, or a side padding as
+         * wide as the bar, which leaves the tabs no room.
+         */
+        private int[] laidOutAt() {
+            int x = 0, y = 0;
+            View view = this;
+            while (true) {
+                x += view.getLeft();
+                y += view.getTop();
+                if (!(view.getParent() instanceof View)) break;
+                view = (View) view.getParent();
+                x -= view.getScrollX();
+                y -= view.getScrollY();
+            }
+            return new int[] {x, y};
         }
 
         @Override
@@ -530,11 +585,20 @@ final class TabBarComponent implements NshComponent {
         final GradientDrawable pill = new GradientDrawable();
         final GradientDrawable badgePill = new GradientDrawable();
         final String iconName;
+        /**
+         * The selected state's drawable name ("" for none), or null when the tab has no selected icon and keeps
+         * {@link #iconName} for both states.
+         */
+        final String selectedIconName;
+        /** The drawn SVGs of either state, null while there is none (the named one shows). */
+        Bitmap svgIcon;
+        Bitmap selectedSvgIcon;
 
-        Item(Context context, int index, String title, String iconName, String badgeText) {
+        Item(Context context, int index, String title, String iconName, String selectedIconName, String badgeText) {
             super(context);
             this.index = index;
             this.iconName = iconName;
+            this.selectedIconName = selectedIconName;
             setOrientation(VERTICAL);
             setGravity(Gravity.CENTER_HORIZONTAL);
             setPadding(0, px(TOP_DP), 0, px(BOTTOM_DP));
@@ -610,12 +674,35 @@ final class TabBarComponent implements NshComponent {
             addView(label, lp);
         }
 
-        void setIcon(Bitmap svg) {
-            if (svg != null) {
-                icon.setImageBitmap(svg);
-            } else {
-                icon.setImageDrawable(drawable(getContext(), iconName));
+        /**
+         * Shows its icon, and with a selected icon both as one drawable that picks by the selected state, which the
+         * tab passes down to its views ({@link #setSelected}): the selection changes the icon with no new items.
+         * A selected icon that is not there yet (its SVG being drawn with no named fallback) or cannot be found
+         * leaves the icon for both states.
+         */
+        void showIcon() {
+            if (selectedIconName == null) {
+                if (svgIcon != null) {
+                    icon.setImageBitmap(svgIcon);
+                } else {
+                    icon.setImageDrawable(drawable(getContext(), iconName));
+                }
+                return;
             }
+            Drawable normal = svgIcon != null
+                    ? new BitmapDrawable(getResources(), svgIcon)
+                    : drawable(getContext(), iconName);
+            Drawable on = selectedSvgIcon != null
+                    ? new BitmapDrawable(getResources(), selectedSvgIcon)
+                    : drawable(getContext(), selectedIconName);
+            if (on == null) {
+                icon.setImageDrawable(normal);
+                return;
+            }
+            StateListDrawable states = new StateListDrawable();
+            states.addState(new int[] {android.R.attr.state_selected}, on);
+            if (normal != null) states.addState(android.util.StateSet.WILD_CARD, normal);
+            icon.setImageDrawable(states);
         }
 
         /**

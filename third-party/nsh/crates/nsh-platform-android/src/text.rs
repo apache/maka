@@ -23,11 +23,12 @@ use nsh_core::{
     TextLayout, TextPosition,
     geometry::{point, px},
 };
+use rustc_hash::FxHashMap;
 
 use crate::java::{java, with_env};
 
 /// Ints per span: start, end, weight, flags, color, decoration color,
-/// family index, font variant bits, decoration style, background color,
+/// family index, feature settings index, decoration style, background color,
 /// background node.
 const SPAN_INTS: usize = 11;
 /// Floats per span: size, line height, letter spacing, decoration
@@ -94,6 +95,31 @@ pub(crate) struct AndroidTextEngine {
     pub(crate) density: Density,
 }
 
+/// Android Paint feature syntax, with explicit settings overriding variants.
+pub(crate) fn font_features(style: &nsh_core::ResolvedTextStyle) -> Option<String> {
+    use std::fmt::Write;
+    if (style.font_variant, style.font_feature_settings) == Default::default() {
+        return None;
+    }
+    let mut settings = String::new();
+    for (tag, value) in style.font_feature_settings.effective(style.font_variant) {
+        if !settings.is_empty() {
+            settings.push_str(", ");
+        }
+        let tag = std::str::from_utf8(&tag).expect("validated ASCII tag");
+        let _ = write!(settings, "'{tag}' {value}");
+    }
+    (!settings.is_empty()).then_some(settings)
+}
+
+fn string_index(strings: &mut Vec<Arc<str>>, value: Arc<str>) -> i32 {
+    if let Some(i) = strings.iter().position(|s| *s == value) {
+        return i as i32;
+    }
+    strings.push(value);
+    strings.len() as i32 - 1
+}
+
 /// `TextLayouts.prepare` for `text`: the styled text, laid out at any width
 /// (see [`TextEngine::prepare`]).
 fn prepare_options(
@@ -104,19 +130,24 @@ fn prepare_options(
 ) -> Prepared {
     let mut ints = Vec::with_capacity(text.spans.len() * SPAN_INTS);
     let mut floats = Vec::with_capacity(text.spans.len() * SPAN_FLOATS);
-    let mut families: Vec<Arc<str>> = Vec::new();
+    let mut strings: Vec<Arc<str>> = Vec::new();
+    // Look up the typed settings before formatting: spans that differ only
+    // in color, size, etc. can share the same Paint feature string.
+    let mut feature_indices = FxHashMap::default();
     for span in &text.spans {
         let s = &span.style;
         let family = s.font_family.map_or(-1, |f| {
             let name = f.name();
-            match families.iter().position(|n| *n == name) {
-                Some(i) => i as i32,
-                None => {
-                    families.push(name);
-                    families.len() as i32 - 1
-                }
-            }
+            string_index(&mut strings, name)
         });
+        let key = (s.font_variant, s.font_feature_settings);
+        let features = if key == Default::default() {
+            -1
+        } else {
+            *feature_indices.entry(key).or_insert_with(|| {
+                font_features(s).map_or(-1, |features| string_index(&mut strings, features.into()))
+            })
+        };
         let mut flags = 0;
         if s.italic {
             flags |= ITALIC;
@@ -144,7 +175,7 @@ fn prepare_options(
             argb(s.color),
             argb(s.decoration_color.unwrap_or(s.color)),
             family,
-            s.font_variant.0 as i32,
+            features,
             match s.decoration_style {
                 nsh_core::DecorationStyle::Solid => 0,
                 nsh_core::DecorationStyle::Double => 1,
@@ -210,11 +241,11 @@ fn prepare_options(
         env.set_int_array_region(&int_array, 0, &ints)?;
         let float_array = env.new_float_array(floats.len() as i32)?;
         env.set_float_array_region(&float_array, 0, &floats)?;
-        let family_array =
-            env.new_object_array(families.len() as i32, "java/lang/String", JObject::null())?;
-        for (i, name) in families.iter().enumerate() {
+        let string_array =
+            env.new_object_array(strings.len() as i32, "java/lang/String", JObject::null())?;
+        for (i, name) in strings.iter().enumerate() {
             let name = env.new_string(&**name)?;
-            env.set_object_array_element(&family_array, i as i32, name)?;
+            env.set_object_array_element(&string_array, i as i32, name)?;
         }
         let attachment_array = env.new_float_array(attachments.len() as i32)?;
         env.set_float_array_region(&attachment_array, 0, &attachments)?;
@@ -226,7 +257,7 @@ fn prepare_options(
             JValue::Object(&string).as_jni(),
             JValue::Object(&int_array).as_jni(),
             JValue::Object(&float_array).as_jni(),
-            JValue::Object(&family_array).as_jni(),
+            JValue::Object(&string_array).as_jni(),
             JValue::Int(align).as_jni(),
             JValue::Int(text.max_lines as i32).as_jni(),
             JValue::Int(ellipsize).as_jni(),

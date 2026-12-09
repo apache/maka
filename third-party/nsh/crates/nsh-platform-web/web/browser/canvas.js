@@ -89,10 +89,15 @@ export function createCanvas(invoke, reactive, dom, live, wake, request = () => 
     restore(){const r=data(this);if(r.stack.length){r.state=r.stack.pop();record(this,1,[]);}},
     resetTransform(){record(this,6,[1,0,0,1,0,0]);},
     setLineDash(segments){const dash=Array.isArray(segments)?segments.map(Number):[];data(this).state.lineDash=dash;record(this,30,[dash]);},
-    getLineDash(){return [...(data(this).state.lineDash??[])];},
+    getLineDash(){const dash=[...(data(this).state.lineDash??[])];return dash.length%2?[...dash,...dash]:dash;},
     fill(first,rule){fillLike(this,18,first,rule);},clip(first,rule){fillLike(this,20,first,rule);},stroke(path){record(this,19,[isPath(path)?path:null]);},
     fillText(text,x,y,maxWidth){record(this,40,[String(text),x,y,maxWidth??null]);},strokeText(text,x,y,maxWidth){record(this,41,[String(text),x,y,maxWidth??null]);},
-    measureText(text){return {width:call(603,[this.font,this.fontVariantNumeric,typeof text==="string"?text:""])};},
+    measureText(text){
+      const font=this.font,width=call(603,[font,this.fontVariantNumeric,String(text)]);
+      // The line's extents in `font`, as text lays it out, read when asked (as `nsh-js`'s `TextMetrics`).
+      let extent=null;const box=()=>extent??=call(606,[font]);
+      return {width,get fontBoundingBoxAscent(){return box()[0];},get fontBoundingBoxDescent(){return box()[1];}};
+    },
     isPointInPath(...args){const path=isPath(args[0])?snapshot(args.shift()):null;return call(602,[data(this).out,path,Number(args[0]),Number(args[1]),args[2],false]);},
     isPointInStroke(...args){const path=isPath(args[0])?snapshot(args.shift()):null;return call(602,[data(this).out,path,Number(args[0]),Number(args[1]),undefined,true]);},
     createLinearGradient(...args){return gradient(0,args,4);},createRadialGradient(...args){return gradient(1,args,6);},createConicGradient(...args){return gradient(2,args,3);},

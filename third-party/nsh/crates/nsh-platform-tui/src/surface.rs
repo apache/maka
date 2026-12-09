@@ -238,7 +238,7 @@ impl Surface {
         tree.animator
             .tick(now.duration_since(self.animation_start).as_secs_f64());
         let views = &mut tree.views;
-        tree.animator.write(Some, |id, values, args| {
+        tree.animator.write_dirty(Some, |id, values, args| {
             if let Some(view) = views.get_mut(id as usize).and_then(Option::as_mut) {
                 view.animated = values;
                 if let Some(canvas) = &mut view.canvas {

@@ -539,6 +539,19 @@ pub(crate) fn field(
         });
     });
 
+    // Turning disabled while focused drops the keyboard focus immediately so
+    // no platform can leave a stale focus behind.
+    effect(move || {
+        if config.disabled.get() {
+            untracked(|| {
+                if focused.get() {
+                    focused.set(false);
+                    field_ref.blur();
+                }
+            });
+        }
+    });
+
     let edit: Edit = Rc::new(move |f| {
         let mut e = editor.get_untracked();
         let (min, max) = untracked(|| bounds(config));
@@ -564,6 +577,19 @@ pub(crate) fn field(
             if let Some(task) = correction.replace(None) {
                 task.cancel();
             }
+            if config.disabled.get_untracked() {
+                let now = untracked(shown);
+                if text_now.get_untracked() != now {
+                    text_now.set(now);
+                } else if now != text {
+                    text_now.set(text.to_owned());
+                    let task = spawn(async move {
+                        text_now.set(now);
+                    });
+                    correction.replace(Some(task));
+                }
+                return;
+            }
             let before = text_now.get_untracked();
             let (deleted, inserted) = diff(&before, text);
             if inserted.is_empty() && deleted > 0 {
@@ -585,7 +611,9 @@ pub(crate) fn field(
             text_now.set(text.to_owned());
             let task = spawn(async move {
                 text_now.set(now.clone());
-                field_ref.set_selection(utf16_len(&now), utf16_len(&now));
+                if !config.disabled.get_untracked() {
+                    field_ref.set_selection(utf16_len(&now), utf16_len(&now));
+                }
             });
             correction.replace(Some(task));
         }
@@ -674,18 +702,30 @@ pub(crate) fn field(
         .keyboard_type(KeyboardType::Number)
         .auto_correct(false)
         .auto_capitalize(AutoCapitalize::None)
+        // A disabled field takes no edits either (the platforms' text
+        // fields stay editable under a disabled view).
+        .readonly(config.disabled)
         .disabled(config.disabled)
         .optional_label(config.accessibility_label)
         .accessibility_described_by_target(config.accessibility_described_by)
         .value(move || text_now.get())
         .on_change(move |text: &str| typed(text))
         .on_selection_change(move |selection: &Selection| {
+            if config.disabled.get_untracked() {
+                return;
+            }
             let end = utf16_len(&text_now.get_untracked());
             if (selection.start, selection.end) != (end, end) {
                 field_ref.set_selection(end, end);
             }
         })
-        .on_focus(move || focused.set(true))
+        .on_focus(move || {
+            if config.disabled.get_untracked() {
+                field_ref.blur();
+                return;
+            }
+            focused.set(true);
+        })
         .on_blur(move || {
             focused.set(false);
             commit(&SegmentEditor::hold);

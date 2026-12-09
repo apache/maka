@@ -52,7 +52,8 @@
   component's own props (`AnimationProp::ComponentSlot(slot)`, `docs/dev/embedding.md`: the component is handed the value,
   a number or an ARGB color, on the frames it changes). iOS shapes the decoration with a bound
   border color (and the layers for it even while it is transparent: `bound_style`), then sets the colors on those
-  layers each frame; Android and web get them as properties. Driven on the main thread by `CADisplayLink`,
+  layers each frame; Android and web get them as properties, and a bound value shows over the view's own style
+  motion (a transition's or keyframes' frames, a layout animation). Driven on the main thread by `CADisplayLink`,
   paused while nothing animates.
 - **Deadlines** (frames draw, time ends): every driver is a function of the time elapsed, so what an animation's end
   does (its `{ finished }` to JS, a transition detaching a view, a screen transition settling and sending `Dismiss` /
@@ -173,6 +174,9 @@
   text (`transition::recolor` decides) on a display link that runs only while one moves (`interaction.rs`
   `TextColors`); on Android the `TEXT` item carries the text's one color (`uniform_color`) and `TextBox.recolor`
   runs a `ValueAnimator` on the view's transition (reduced motion: animators off, at once).
+  Infinite style keyframes on Android views pause while the view, an ancestor, or its window is hidden, and
+  resume from the held position when shown again. Finite keyframes keep their timing, and scroll clipping
+  does not pause a keyframe.
 - **Web**: animated values run in Rust as elsewhere; layout animations, transitions, keyframes and screen transitions
   are Web Animations and CSS made to match the Linux backend (`web.md` "Animation"); a text's color is a CSS
   transition of its element's `color`, which its runs inherit.

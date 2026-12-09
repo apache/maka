@@ -2006,6 +2006,7 @@ postcard@1.1.3 (MIT OR Apache-2.0); authors declared by package: James Munns <ja
 rayon-core@1.13.0 (MIT OR Apache-2.0)
 rayon@1.12.0 (MIT OR Apache-2.0)
 regex-automata@0.4.19 (MIT OR Apache-2.0); authors declared by package: The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
+regex-cursor@0.1.5 (MIT OR Apache-2.0)
 regex-lite@0.1.9 (MIT OR Apache-2.0); authors declared by package: The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
 regex-syntax@0.8.12 (MIT OR Apache-2.0); authors declared by package: The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
 regex@1.13.2 (MIT OR Apache-2.0); authors declared by package: The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
@@ -2244,6 +2245,7 @@ https://crates.io/api/v1/crates/postcard/1.1.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/rayon-core/1.13.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/rayon/1.12.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/regex-automata/0.4.19/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/regex-cursor/0.1.5/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/regex-lite/0.1.9/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/regex-syntax/0.8.12/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/regex/1.13.2/download :: LICENSE-APACHE
@@ -4172,7 +4174,7 @@ json-strip-comments@3.1.2 (Apache-2.0)
 kurbo@0.13.1 (Apache-2.0 OR MIT)
 lru-slab@0.1.3 (MIT OR Apache-2.0 OR Zlib); authors declared by package: Benjamin Saunders <ben.e.saunders@gmail.com>
 nohash-hasher@0.2.0 (Apache-2.0 OR MIT); authors declared by package: Parity Technologies <admin@parity.io>
-nsh-js@0.8.0 (Apache-2.0)
+nsh-js@0.9.0 (Apache-2.0)
 ntapi@0.4.3 (Apache-2.0 OR MIT); authors declared by package: MSxDOS <melcodos@gmail.com>
 numtoa@0.2.4 (MIT OR Apache-2.0); authors declared by package: Michael Aaron Murphy <mmstickman@gmail.com>
 polycool@0.4.0 (MIT OR Apache-2.0)
@@ -19305,12 +19307,12 @@ DEALINGS IN THE SOFTWARE.
 
 getrandom@0.2.17 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers
 getrandom@0.3.4 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers
-getrandom@0.4.3 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers
+getrandom@0.4.4 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers
 rand_chacha@0.3.1 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors
 
 https://crates.io/api/v1/crates/getrandom/0.2.17/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/getrandom/0.3.4/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/getrandom/0.4.3/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/getrandom/0.4.4/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/rand_chacha/0.3.1/download :: LICENSE-APACHE
 
 Apache License
@@ -19550,9 +19552,9 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-getrandom@0.4.3 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers
+getrandom@0.4.4 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers
 
-https://crates.io/api/v1/crates/getrandom/0.4.3/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/getrandom/0.4.4/download :: LICENSE-MIT
 
 Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
@@ -28129,9 +28131,9 @@ For these and/or other purposes and motivations, and without any expectation of 
 
 ================================================================================
 
-nsh-base@0.8.0 (Apache-2.0)
+nsh-base@0.9.0 (Apache-2.0)
 
-https://github.com/longbridge/nsh#d0b7aff3f29c5b11fe50768da7b8a1e170b57d79 (adapted; third-party/nsh/crates/nsh-base) :: fonts/katex.LICENSE.txt
+https://github.com/longbridge/nsh#e5dddd00330542ae7f1d0543913ec7e40a168841 (adapted; third-party/nsh/crates/nsh-base) :: fonts/katex.LICENSE.txt
 
 The KaTeX fonts in katex.pack.zst (KaTeX_*.ttf of https://github.com/KaTeX/KaTeX,
 unmodified, packed in one zstd-compressed file):
@@ -28231,9 +28233,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ================================================================================
 
-nsh-base@0.8.0 (Apache-2.0)
+nsh-base@0.9.0 (Apache-2.0)
 
-https://github.com/longbridge/nsh#d0b7aff3f29c5b11fe50768da7b8a1e170b57d79 (adapted; third-party/nsh/crates/nsh-base) :: src/emoji_picker/emoji.LICENSE.txt
+https://github.com/longbridge/nsh#e5dddd00330542ae7f1d0543913ec7e40a168841 (adapted; third-party/nsh/crates/nsh-base) :: src/emoji_picker/emoji.LICENSE.txt
 
 emoji.tsv is generated from emojibase-data (https://github.com/milesj/emojibase),
 whose names and keywords come from the Unicode Common Locale Data Repository.
@@ -28306,25 +28308,26 @@ authorization of the copyright holder.
 
 ================================================================================
 
-nsh-base@0.8.0 (Apache-2.0)
-nsh-bundler@0.8.0 (Apache-2.0)
-nsh-core@0.8.0 (Apache-2.0)
-nsh-engine@0.8.0 (Apache-2.0)
-nsh-i18n@0.8.0 (Apache-2.0)
-nsh-js@0.8.0 (Apache-2.0)
-nsh-macros@0.8.0 (Apache-2.0)
-nsh-package@0.8.0 (Apache-2.0)
-nsh-platform-apple@0.8.0 (Apache-2.0)
-nsh-platform-linux@0.8.0 (Apache-2.0)
-nsh-platform-macos@0.8.0 (Apache-2.0)
-nsh-platform-tui@0.8.0 (Apache-2.0)
-nsh-platform-windows@0.8.0 (Apache-2.0)
-nsh-updater@0.8.0 (Apache-2.0)
+nsh-base@0.9.0 (Apache-2.0)
+nsh-bundler@0.9.0 (Apache-2.0)
+nsh-core@0.9.0 (Apache-2.0)
+nsh-engine@0.9.0 (Apache-2.0)
+nsh-i18n@0.9.0 (Apache-2.0)
+nsh-js@0.9.0 (Apache-2.0)
+nsh-macros@0.9.0 (Apache-2.0)
+nsh-package@0.9.0 (Apache-2.0)
+nsh-platform-apple@0.9.0 (Apache-2.0)
+nsh-platform-linux@0.9.0 (Apache-2.0)
+nsh-platform-macos@0.9.0 (Apache-2.0)
+nsh-platform-tui@0.9.0 (Apache-2.0)
+nsh-platform-windows@0.9.0 (Apache-2.0)
+nsh-updater@0.9.0 (Apache-2.0)
 
 https://raw.githubusercontent.com/longbridge/nsh/3f8ecd8b3c55ad6274c6babbf7ee55c4cd4ae359/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/708105de3c4e94eac4c7c49e2e931b0c3af55124/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/d01cd3cce6645391c65a379d6230c2d2e651d55f/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/d0b7aff3f29c5b11fe50768da7b8a1e170b57d79/LICENSE-APACHE
+https://raw.githubusercontent.com/longbridge/nsh/e5dddd00330542ae7f1d0543913ec7e40a168841/LICENSE-APACHE
 
 Copyright 2026 Longbridge <https://longbridge.com>
 
@@ -38566,6 +38569,38 @@ Apache License, version 2.0
       of your accepting any such warranty or additional liability.
 
    END OF TERMS AND CONDITIONS
+
+================================================================================
+
+regex-cursor@0.1.5 (MIT OR Apache-2.0)
+
+https://crates.io/api/v1/crates/regex-cursor/0.1.5/download :: LICENSE-MIT
+
+Copyright (c) 2024 Pascal Kuthe
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 

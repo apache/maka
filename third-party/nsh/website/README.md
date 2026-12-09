@@ -29,7 +29,7 @@ Set `PUBLIC_SITE_BASE=/sub/path/` to build for a sub-path.
 
 This repository holds English and Chinese only, and a change updates only those.
 Every other language is machine translated in
-[longbridge/nsh-website-translates](https://github.com/longbridge/nsh-website-translates),
+[native-shell/nsh-website-translates](https://github.com/native-shell/nsh-website-translates),
 which also lists the languages and runs the translation. The published root clones
 it to `translations/` (git-ignored); older versions, pull requests and local builds
 do without. The home page is translated too: its words are `src/home/en.json`

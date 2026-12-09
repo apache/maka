@@ -540,3 +540,55 @@ fn its_help_line_is_read_on_the_field() {
     // The field under the segments takes the focus, not their row.
     assert_eq!(screen.accessibility_described_by("id:start"), Ok(None));
 }
+
+#[component]
+fn ToggleDisabledTime() -> impl IntoElement {
+    let disabled = signal(false);
+    let changes = signal(Vec::<String>::new());
+    view()
+        .child(
+            time_field()
+                .test_id("field")
+                .accessibility_label("Alarm")
+                .default_value(at(9, 30).unwrap())
+                .disabled(disabled)
+                .on_change(move |t: &TimeOfDay| {
+                    changes.update(|list| list.push(t.0.to_string()));
+                }),
+        )
+        .child(
+            view()
+                .test_id("toggle")
+                .on_press(move || disabled.update(|d| *d = !*d))
+                .child(text("toggle")),
+        )
+        .child(text(move || format!("Log: {}", changes.get().join(" "))))
+}
+
+#[test]
+fn disabled_time_field_blocks_edits_and_drops_focus() {
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ToggleDisabledTime>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("text:09").unwrap();
+
+    // Focus the field and verify an edit works while enabled.
+    app.press("text:09").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:10").unwrap();
+    assert_eq!(log(&app), "10:30:00");
+
+    // Disable while focused: further text and key events must not edit or emit.
+    app.press("id:toggle").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    let _ = app.type_text("label:Alarm", "12:45");
+    app.press_key("up").unwrap();
+    app.press_key("5").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.screen().shows("10"));
+    assert!(app.screen().shows("30"));
+    assert_eq!(log(&app), "10:30:00");
+}

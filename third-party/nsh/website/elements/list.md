@@ -101,7 +101,7 @@ touches and UI tests meet each row once.
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `each` | `list(count, ..)` | `readonly T[]` | | The items. |
+| `each` | `list(count, ..)` | `readonly T[] \| ReadonlyListSource<T>` | | The items, or an immutable indexed snapshot whose rows are read lazily via `at(index)`. |
 | `children` | `list(.., \|at\| row)` | `(item: () => T, index: () => number) => JSX.Element` | | Renders one row. |
 | `estimatedItemSize` | `.estimated_item_size(px(..))` | `number` | `50` | The size of items not measured yet, in points. Close estimates keep the scroll bar steady. |
 | `horizontal` | `.horizontal()` | `boolean` | `false` | Scrolls sideways. |

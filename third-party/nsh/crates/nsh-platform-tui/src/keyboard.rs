@@ -899,6 +899,25 @@ impl Keyboard {
         command_key: bool,
         control: &EngineControl,
     ) -> bool {
+        let found = self.find(tree, stroke, repeat, command_key);
+        if let Some(id) = found.fired() {
+            control.dispatch_event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(id as f64)),
+            );
+        }
+        found.consumed()
+    }
+
+    /// Whether one of the app's bindings would take `stroke` (fire it or
+    /// hear it), without firing it.
+    #[cfg(feature = "dev")]
+    pub(crate) fn binds(&self, tree: &Mounter, stroke: Keystroke, command_key: bool) -> bool {
+        !matches!(self.find(tree, stroke, false, command_key), KeyMatch::None)
+    }
+
+    fn find(&self, tree: &Mounter, stroke: Keystroke, repeat: bool, command_key: bool) -> KeyMatch {
         let editing = self
             .focused
             .and_then(|id| tree.get(id))
@@ -922,14 +941,7 @@ impl Keyboard {
                 .keymap
                 .find_at(ROOT_ID, command, editing, focused_control, repeat);
         }
-        if let Some(id) = found.fired() {
-            control.dispatch_event(
-                ROOT_ID,
-                EventKind::KeyCommand,
-                EventPayload::Value(PayloadValue::Number(id as f64)),
-            );
-        }
-        found.consumed()
+        found
     }
 
     /// A key no binding took (`stroke`, or none the keymap can name) that
@@ -959,11 +971,8 @@ impl Keyboard {
             .is_some_and(|v| v.kind == ViewKind::Input);
         let focused_control = self.has_focused_control(tree);
         // A binding passing the key through took it.
-        if stroke.is_some_and(|stroke| {
-            tree.keymap
-                .find_at(ROOT_ID, stroke, editing, focused_control, repeat)
-                != KeyMatch::None
-        }) {
+        if stroke.is_some_and(|stroke| tree.keymap.find(stroke, editing, repeat) != KeyMatch::None)
+        {
             return false;
         }
         let mut focus = nsh_core::keymap::KeyFocus::default();

@@ -509,7 +509,7 @@ impl Dv {
     /// Scrolls `y` (in row coordinates) to the top of the view (as far as the
     /// content goes), with an animation: to change `hunk`, which navigation
     /// goes on from.
-    pub(crate) fn scroll_to_y(&self, y: Points, hunk: Option<usize>) {
+    pub(crate) fn scroll_to_y(&self, y: Points, hunk: Option<usize>, animated: bool) {
         let top = self.content_inset_untracked().top;
         let offset = (y + top).clamp(Points::ZERO, self.scroll_range_end());
         self.nav.set(hunk.map(|hunk| Nav {
@@ -518,7 +518,7 @@ impl Dv {
             inset_top: top,
             reached: (self.content_scroll_y.get_untracked() - offset).abs() < px(1.0),
         }));
-        self.vscroll.scroll_to(point(px(0.0), offset), true);
+        self.vscroll.scroll_to(point(px(0.0), offset), animated);
     }
 
     /// The view scrolled to `y`: a navigation got there, or the user
@@ -592,6 +592,8 @@ impl Dv {
 
     /// Scrolls `y` to the top of the view (as far as the content goes) at once.
     pub(crate) fn set_scroll_offset(&self, y: Points) {
+        // The last scroll asked for wins over a jump still waiting.
+        self.drop_pending_jump();
         let y = y.clamp(Points::ZERO, self.scroll_range_end());
         // The rows in view follow now; the scroll view reports `y` back.
         self.content_scroll_y.set(y);

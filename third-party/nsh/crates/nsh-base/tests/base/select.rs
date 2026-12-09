@@ -227,6 +227,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(
             view()
                 .test_id("elsewhere")
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
                 .w(px(40.0))
                 .h(px(40.0))
                 .on_press(|| {}),
@@ -2033,4 +2036,68 @@ fn a_keys_highlight_stays_when_the_pointer_leaves_the_row_it_had_highlighted() {
     assert_eq!(app.highlighted().as_deref(), Some("Blueberry"));
     app.key("enter");
     app.see("Value: blueberry");
+}
+
+const LONG: &str = "A very long option label that runs well past the width of the list it sits in, so it must be cut";
+
+/// An open select whose rows are `flex-row px-3`, an item far longer than
+/// the screen, drawn by `renderItem` as a shrinking row around a one-line
+/// text.
+#[component]
+fn NarrowSelect() -> impl IntoElement {
+    select()
+        .items(vec![
+            SelectItem::new("long", LONG),
+            SelectItem::new("short", "Short"),
+        ])
+        .default_open(true)
+        .accessibility_label("Narrow")
+        .item_class("flex-row px-3 py-2")
+        .trigger(view().w(px(160.0)).h(px(30.0)).child(text("Pick")))
+        .render_item(|e: &SelectEntry| {
+            view()
+                .test_id(&format!("content-{}", e.value))
+                .flex_row()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    text(e.title.clone())
+                        .test_id(&format!("text-{}", e.value))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1),
+                )
+        })
+        .w(px(200.0))
+}
+
+#[test]
+fn render_item_content_is_held_to_its_row() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NarrowSelect>())
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("role:option[Short]").unwrap();
+    app.idle(Duration::from_millis(400)).unwrap();
+    let screen = app.screen();
+    let row = screen
+        .layout(&format!("role:option[{LONG}]"))
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        row.size.width.0 <= 390.0,
+        "the row is within the screen: {row:?}"
+    );
+    for id in ["id:content-long", "id:text-long"] {
+        let inner = screen.layout(id).unwrap().unwrap().bounds;
+        assert!(inner.origin.x >= row.origin.x, "{id}: {inner:?} in {row:?}");
+        assert!(
+            inner.origin.x.0 + inner.size.width.0 <= row.origin.x.0 + row.size.width.0 - 12.0 + 0.5,
+            "{id}: {inner:?} in {row:?}"
+        );
+    }
 }

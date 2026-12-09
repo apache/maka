@@ -166,6 +166,9 @@ pub struct Graph {
     index: FxHashMap<NodeId, u32>,
     /// Slots of released nodes, for the next nodes made.
     free: Vec<u32>,
+    /// Reverse edges for inputs that are not live yet (forward references or
+    /// released inputs whose readers are still live): `input_id -> readers`.
+    pending_dependents: FxHashMap<NodeId, Vec<NodeId>>,
     /// Value nodes with a running animation.
     animating: Vec<NodeId>,
     /// Running composite animations.
@@ -185,9 +188,18 @@ pub struct Graph {
     baselines: Vec<(u32, Vec<(NodeId, f32)>)>,
     /// `diffClamp` nodes settling at a bound.
     snaps: Vec<NodeId>,
-    /// Which state of the graph the nodes' evaluated values are of: a change to
-    /// the graph (an op, a value set, a frame) moves on to the next.
-    generation: u64,
+    /// Monotonic stamp incremented for each dirty propagation pass.
+    epoch: u64,
+    /// Reusable DFS stack for dirty propagation.
+    dirty_stack: Vec<u32>,
+    /// Whether this graph records invalidated node ids in `dirty_nodes` for
+    /// an owner ([`super::Animator`]) that drains them.
+    track_dirty: bool,
+    /// Node ids invalidated since the last [`Graph::drain_dirty`].
+    dirty_nodes: Vec<NodeId>,
+    /// `epoch` at the last [`Graph::drain_dirty`]; slots with
+    /// `dirty_epoch > drained_epoch` are already recorded in `dirty_nodes`.
+    drained_epoch: u64,
     /// The evaluation under way reached a node deeper than `MAX_DEPTH`:
     /// what it gave stands for a cycle, not for a value to keep.
     cut: Cell<bool>,
@@ -198,10 +210,62 @@ pub struct Graph {
 struct Slot {
     id: NodeId,
     node: Node,
-    /// The value evaluated, with the generation of the graph it is of: a
-    /// node read by many (the time, a shared track) is evaluated once a
-    /// frame, not once for each reader.
-    value: Cell<(u64, AnimationValue)>,
+    /// The value last evaluated; valid while `!dirty.get()`.
+    value: Cell<AnimationValue>,
+    /// True when this node or a transitive input changed since `value` was
+    /// last evaluated.
+    dirty: Cell<bool>,
+    /// Stamp of the latest propagation that marked this slot dirty.
+    dirty_epoch: u64,
+    /// Slot indices of live nodes that directly read this node.
+    dependents: Vec<u32>,
+}
+
+impl Node {
+    /// Calls `f` once for each distinct input node id read by this node.
+    fn for_each_input(&self, mut f: impl FnMut(NodeId)) {
+        match self {
+            Node::Value { .. } => {}
+            Node::Interpolate { input, .. } => f(input.id),
+            Node::DiffClamp {
+                input, min, max, ..
+            } => {
+                f(input.id);
+                if let Arg::Node(n) = min
+                    && n.id != input.id
+                {
+                    f(n.id);
+                }
+                if let Arg::Node(n) = max
+                    && n.id != input.id
+                    && !matches!(min, Arg::Node(m) if m.id == n.id)
+                {
+                    f(n.id);
+                }
+            }
+            Node::Math { a, b, .. } => {
+                if let Arg::Node(n) = a {
+                    f(n.id);
+                }
+                if let Arg::Node(n) = b
+                    && !matches!(a, Arg::Node(m) if m.id == n.id)
+                {
+                    f(n.id);
+                }
+            }
+        }
+    }
+
+    /// The distinct input node ids read by this node (at most 3).
+    fn inputs(&self) -> ([Option<NodeId>; 3], usize) {
+        let mut out = [None; 3];
+        let mut len = 0;
+        self.for_each_input(|id| {
+            out[len] = Some(id);
+            len += 1;
+        });
+        (out, len)
+    }
 }
 
 /// A running composite animation.
@@ -948,17 +1012,102 @@ fn composite_has_run(spec: &Composite) -> bool {
 }
 
 impl Graph {
-    /// Applies an op. Interrupted animations are pushed to `finished`.
-    pub fn apply(&mut self, op: AnimationOp, finished: &mut Vec<Finished>) {
-        self.changed();
-        self.apply_op(op, finished);
-        self.route_leaf_ends(finished);
-        self.changed();
+    /// A graph that records invalidated node ids for [`Graph::drain_dirty`].
+    pub(super) fn new_tracked() -> Self {
+        Self {
+            track_dirty: true,
+            ..Self::default()
+        }
     }
 
-    /// Values evaluated before now are of a graph that changed.
-    fn changed(&mut self) {
-        self.generation += 1;
+    /// Moves the node ids invalidated since the last call into `out`.
+    pub(super) fn drain_dirty(&mut self, out: &mut Vec<NodeId>) {
+        self.drained_epoch = self.epoch;
+        out.append(&mut self.dirty_nodes);
+    }
+
+    /// Applies an op. Interrupted animations are pushed to `finished`.
+    pub fn apply(&mut self, op: AnimationOp, finished: &mut Vec<Finished>) {
+        self.apply_op(op, finished);
+        self.route_leaf_ends(finished);
+    }
+
+    /// Marks `id` and every node that transitively depends on it dirty.
+    fn mark_dirty(&mut self, id: NodeId) {
+        if let Some(&slot) = self.index.get(&id) {
+            self.mark_dirty_slot(slot);
+        }
+    }
+
+    /// Marks the node at `root` and all of its transitive dependents dirty.
+    /// Skips subtrees that are already dirty (and already recorded since the
+    /// last [`Graph::drain_dirty`] when `track_dirty` is enabled).
+    fn mark_dirty_slot(&mut self, root: u32) {
+        let Some(slot) = self.slots.get(root as usize).and_then(Option::as_ref) else {
+            return;
+        };
+        let track = self.track_dirty;
+        if slot.dirty.get() && (!track || slot.dirty_epoch > self.drained_epoch) {
+            return;
+        }
+        self.epoch += 1;
+        let epoch = self.epoch;
+        self.dirty_stack.clear();
+        self.dirty_stack.push(root);
+        while let Some(s) = self.dirty_stack.pop() {
+            let Some(slot) = self.slots.get_mut(s as usize).and_then(Option::as_mut) else {
+                continue;
+            };
+            if slot.dirty.get() && (!track || slot.dirty_epoch > self.drained_epoch) {
+                continue;
+            }
+            slot.dirty.set(true);
+            if track && slot.dirty_epoch <= self.drained_epoch {
+                self.dirty_nodes.push(slot.id);
+            }
+            slot.dirty_epoch = epoch;
+            self.dirty_stack.extend_from_slice(&slot.dependents);
+        }
+    }
+
+    /// Adds reverse edge `input_id -> (dep_slot, dep_id)`.
+    fn add_edge(&mut self, input_id: NodeId, dep_slot: u32, dep_id: NodeId) {
+        if input_id == dep_id {
+            return;
+        }
+        if let Some(&in_slot) = self.index.get(&input_id) {
+            if let Some(slot) = self.slots[in_slot as usize].as_mut()
+                && !slot.dependents.contains(&dep_slot)
+            {
+                slot.dependents.push(dep_slot);
+            }
+        } else {
+            let deps = self.pending_dependents.entry(input_id).or_default();
+            if !deps.contains(&dep_id) {
+                deps.push(dep_id);
+            }
+        }
+    }
+
+    /// Removes reverse edge `input_id -> (dep_slot, dep_id)`.
+    fn remove_edge(&mut self, input_id: NodeId, dep_slot: u32, dep_id: NodeId) {
+        if input_id == dep_id {
+            return;
+        }
+        if let Some(&in_slot) = self.index.get(&input_id) {
+            if let Some(slot) = self.slots[in_slot as usize].as_mut()
+                && let Some(pos) = slot.dependents.iter().position(|&d| d == dep_slot)
+            {
+                slot.dependents.swap_remove(pos);
+            }
+        } else if let Some(deps) = self.pending_dependents.get_mut(&input_id) {
+            if let Some(pos) = deps.iter().position(|&d| d == dep_id) {
+                deps.swap_remove(pos);
+            }
+            if deps.is_empty() {
+                self.pending_dependents.remove(&input_id);
+            }
+        }
     }
 
     /// Ends of composite steps go to their programs, not to JS.
@@ -1076,14 +1225,17 @@ impl Graph {
                 }
             }
             AnimationOp::SetOutput { node, output } => {
-                if let Some(Node::Interpolate {
-                    input_range,
-                    output: current,
-                    ..
-                }) = self.node_mut(node)
+                if let Some(&i) = self.index.get(&node)
+                    && let Some(slot) = self.slots[i as usize].as_mut()
+                    && let Node::Interpolate {
+                        input_range,
+                        output: current,
+                        ..
+                    } = &mut slot.node
                     && output_len(&output) == input_range.len()
                 {
                     *current = output;
+                    self.mark_dirty_slot(i);
                 }
             }
             AnimationOp::Start {
@@ -1160,18 +1312,31 @@ impl Graph {
                 self.remove(node);
             }
             AnimationOp::SetOffset { node, offset: new } => {
-                if let Some(Node::Value { offset, .. }) = self.node_mut(node) {
+                if let Some(&i) = self.index.get(&node)
+                    && let Some(slot) = self.slots[i as usize].as_mut()
+                    && let Node::Value { offset, .. } = &mut slot.node
+                    && offset.to_bits() != new.to_bits()
+                {
                     *offset = new;
+                    self.mark_dirty_slot(i);
                 }
             }
             AnimationOp::FlattenOffset { node } => {
-                if let Some(Node::Value { value, offset, .. }) = self.node_mut(node) {
+                if let Some(&i) = self.index.get(&node)
+                    && let Some(slot) = self.slots[i as usize].as_mut()
+                    && let Node::Value { value, offset, .. } = &mut slot.node
+                {
                     *value += std::mem::take(offset);
+                    self.mark_dirty_slot(i);
                 }
             }
             AnimationOp::ExtractOffset { node } => {
-                if let Some(Node::Value { value, offset, .. }) = self.node_mut(node) {
+                if let Some(&i) = self.index.get(&node)
+                    && let Some(slot) = self.slots[i as usize].as_mut()
+                    && let Node::Value { value, offset, .. } = &mut slot.node
+                {
                     *offset += std::mem::take(value);
+                    self.mark_dirty_slot(i);
                 }
             }
             AnimationOp::Read { node, request } => finished.push(Finished {
@@ -1233,15 +1398,49 @@ impl Graph {
     }
 
     fn insert(&mut self, id: NodeId, node: Node) {
+        let (new_inputs, new_len) = node.inputs();
+        if let Some(&i) = self.index.get(&id) {
+            let (old_inputs, old_len) = self.slots[i as usize]
+                .as_ref()
+                .map_or(([None; 3], 0), |s| s.node.inputs());
+            for input_id in old_inputs[..old_len].iter().flatten() {
+                self.remove_edge(*input_id, i, id);
+            }
+            let (dependents, dirty_epoch) = self.slots[i as usize]
+                .take()
+                .map_or_else(|| (Vec::new(), 0), |old| (old.dependents, old.dirty_epoch));
+            self.slots[i as usize] = Some(Slot {
+                id,
+                node,
+                value: Cell::new(AnimationValue::Number(0.0)),
+                dirty: Cell::new(false),
+                dirty_epoch,
+                dependents,
+            });
+            for input_id in new_inputs[..new_len].iter().flatten() {
+                self.add_edge(*input_id, i, id);
+            }
+            self.mark_dirty_slot(i);
+            return;
+        }
+        let mut dependents = Vec::new();
+        if let Some(pending) = self.pending_dependents.remove(&id) {
+            for dep_id in pending {
+                if let Some(&dep_slot) = self.index.get(&dep_id)
+                    && !dependents.contains(&dep_slot)
+                {
+                    dependents.push(dep_slot);
+                }
+            }
+        }
         let slot = Slot {
             id,
             node,
-            value: Cell::new((u64::MAX, AnimationValue::Number(0.0))),
+            value: Cell::new(AnimationValue::Number(0.0)),
+            dirty: Cell::new(false),
+            dirty_epoch: 0,
+            dependents,
         };
-        if let Some(&i) = self.index.get(&id) {
-            self.slots[i as usize] = Some(slot);
-            return;
-        }
         let i = match self.free.pop() {
             Some(i) => {
                 self.slots[i as usize] = Some(slot);
@@ -1253,30 +1452,69 @@ impl Graph {
             }
         };
         self.index.insert(id, i);
+        for input_id in new_inputs[..new_len].iter().flatten() {
+            self.add_edge(*input_id, i, id);
+        }
+        self.mark_dirty_slot(i);
     }
 
     /// Releases node `id`; once most slots are free, the nodes move
     /// together and give back what a crowd of nodes, since released, took.
     fn remove(&mut self, id: NodeId) {
-        let Some(i) = self.index.remove(&id) else {
+        let Some(&i) = self.index.get(&id) else {
             return;
         };
-        self.slots[i as usize] = None;
+        // Readers of `id` will now evaluate it to 0, and any binding directly
+        // referencing `id` sees the change too.
+        self.mark_dirty_slot(i);
+        self.index.remove(&id);
+        let Some(slot) = self.slots[i as usize].take() else {
+            return;
+        };
+        let (old_inputs, old_len) = slot.node.inputs();
+        for input_id in old_inputs[..old_len].iter().flatten() {
+            self.remove_edge(*input_id, i, id);
+        }
+        if !slot.dependents.is_empty() {
+            let mut pending = Vec::with_capacity(slot.dependents.len());
+            for dep_slot in slot.dependents {
+                if let Some(dep) = self.slots.get(dep_slot as usize).and_then(Option::as_ref) {
+                    pending.push(dep.id);
+                }
+            }
+            if !pending.is_empty() {
+                self.pending_dependents.insert(id, pending);
+            }
+        }
         self.free.push(i);
         let live = self.index.len();
         if self.slots.len() > 4 * live.max(16) {
             // Readers find a moved input by its id, once, on their next
-            // evaluation.
-            self.slots.retain(Option::is_some);
+            // evaluation; reverse edges are remapped in place here.
+            let mut remap = vec![u32::MAX; self.slots.len()];
+            let mut write = 0usize;
+            for (read, mapped) in remap.iter_mut().enumerate() {
+                if self.slots[read].is_some() {
+                    if write != read {
+                        self.slots.swap(write, read);
+                    }
+                    *mapped = write as u32;
+                    let slot = self.slots[write].as_ref().expect("checked");
+                    self.index.insert(slot.id, write as u32);
+                    write += 1;
+                }
+            }
+            self.slots.truncate(write);
+            for slot in self.slots.iter_mut().flatten() {
+                for dep in &mut slot.dependents {
+                    *dep = remap[*dep as usize];
+                }
+            }
             self.slots.shrink_to(2 * live);
             self.free.clear();
             self.free.shrink_to(live);
-            for (i, slot) in self.slots.iter().enumerate() {
-                if let Some(slot) = slot {
-                    self.index.insert(slot.id, i as u32);
-                }
-            }
             self.index.shrink_to(2 * live);
+            self.pending_dependents.shrink_to(live);
         }
     }
 
@@ -1315,21 +1553,27 @@ impl Graph {
             .capacity()
             .max(self.index.capacity())
             .max(self.free.capacity())
+            .max(self.pending_dependents.capacity())
     }
 
     /// Sets a value directly (gestures, scroll offsets, JS `set`), stopping
     /// its animation.
     pub fn set(&mut self, node: NodeId, new: f32, finished: &mut Vec<Finished>) {
-        self.changed();
         self.interrupt_pending(node, PreserveVelocity::None, finished);
         self.stop(node, finished);
         self.route_leaf_ends(finished);
-        if let Some(Node::Value {
-            value, velocity, ..
-        }) = self.node_mut(node)
+        if let Some(&i) = self.index.get(&node)
+            && let Some(slot) = self.slots[i as usize].as_mut()
+            && let Node::Value {
+                value, velocity, ..
+            } = &mut slot.node
         {
+            let changed = value.to_bits() != new.to_bits();
             *value = new;
             *velocity = 0.0;
+            if changed {
+                self.mark_dirty_slot(i);
+            }
         }
     }
 
@@ -1472,7 +1716,6 @@ impl Graph {
     /// only once its input reached `max` (a page scrolled less than a
     /// bar's height shows the whole bar). True if one starts settling.
     pub fn settle(&mut self, source: NodeId) -> bool {
-        self.changed();
         let mut started = false;
         let at = self.eval(source).number();
         // In the order of their ids, as they were made.
@@ -1531,7 +1774,7 @@ impl Graph {
                     }));
                 }
                 // Read from now on as settling.
-                self.changed();
+                self.mark_dirty(i);
                 if !self.snaps.contains(&i) {
                     self.snaps.push(i);
                 }
@@ -1573,15 +1816,18 @@ impl Graph {
 
     /// Moves the settling `diffClamp` nodes to `now`. True if one moved.
     fn run_snaps(&mut self, now: f64) -> bool {
-        let mut changed = false;
+        let mut moved = Vec::new();
         let (index, slots) = (&self.index, &self.slots);
         self.snaps.retain(|&node| {
-            let Some(Some(Slot {
+            let Some(&slot_idx) = index.get(&node) else {
+                return false;
+            };
+            let Some(Slot {
                 node: Node::DiffClamp {
                     state, snapping, ..
                 },
                 ..
-            })) = index.get(&node).map(|&i| &slots[i as usize])
+            }) = slots[slot_idx as usize].as_ref()
             else {
                 return false;
             };
@@ -1593,18 +1839,21 @@ impl Graph {
             let p = ((now - start) / SNAP_SECONDS).clamp(0.0, 1.0) as f32;
             let out = snap.from + (snap.to - snap.from) * ease(Easing::EaseOut, p);
             state.set(Some((snap.input, out)));
-            changed = true;
+            moved.push(slot_idx);
             snap.done = p >= 1.0;
             snapping.set(Some(snap));
             !snap.done
         });
+        let changed = !moved.is_empty();
+        for slot_idx in moved {
+            self.mark_dirty_slot(slot_idx);
+        }
         changed
     }
 
     /// Advances all animations to `now` (seconds, monotonic). Completed
     /// animations are pushed to `finished`. Returns true if a value changed.
     pub fn tick(&mut self, now: f64, finished: &mut Vec<Finished>) -> bool {
-        self.changed();
         let mut changed = false;
         let mut i = 0;
         while i < self.animating.len() {
@@ -1626,7 +1875,6 @@ impl Graph {
         if !self.snaps.is_empty() {
             changed |= self.run_snaps(now);
         }
-        self.changed();
         changed
     }
 
@@ -1664,15 +1912,16 @@ impl Graph {
     /// Steps the animation of `node` to `now`: `(value changed, ended)`.
     /// Ends of composite steps go to `leaf_ends`, with their exact time.
     fn step_node(&mut self, node: NodeId, now: f64, finished: &mut Vec<Finished>) -> (bool, bool) {
+        let Some(&slot_idx) = self.index.get(&node) else {
+            return (false, true);
+        };
         let Some(Node::Value {
             value,
             velocity,
             running: running @ Some(_),
             ..
-        }) = self
-            .index
-            .get(&node)
-            .and_then(|&i| self.slots[i as usize].as_mut())
+        }) = self.slots[slot_idx as usize]
+            .as_mut()
             .map(|slot| &mut slot.node)
         else {
             return (false, true);
@@ -1680,6 +1929,7 @@ impl Graph {
         let r = running.as_mut().expect("checked");
         let (v, vel, done) = r.step(now);
         let changed = v != *value;
+        let bits_changed = v.to_bits() != value.to_bits();
         *value = v;
         *velocity = vel;
         if done {
@@ -1694,6 +1944,9 @@ impl Graph {
                 finished.push(end);
             }
             *running = None;
+        }
+        if bits_changed {
+            self.mark_dirty_slot(slot_idx);
         }
         (changed, done)
     }
@@ -1777,17 +2030,18 @@ impl Graph {
         }
     }
 
-    /// The value of the node in `slot`, evaluated once for this generation
-    /// of the graph and kept (unless a cycle cut it short).
+    /// The value of the node in `slot`, evaluated once until invalidated
+    /// by a change to itself or an upstream input (unless a cycle cut it
+    /// short).
     fn eval_slot(&self, slot: &Slot, depth: u32) -> AnimationValue {
-        let (generation, value) = slot.value.get();
-        if generation == self.generation {
-            return value;
+        if !slot.dirty.get() {
+            return slot.value.get();
         }
         let outer = self.cut.replace(false);
         let value = self.compute(&slot.node, depth);
         if !self.cut.get() {
-            slot.value.set((self.generation, value));
+            slot.value.set(value);
+            slot.dirty.set(false);
         }
         self.cut.set(outer || self.cut.get());
         value
@@ -4678,5 +4932,431 @@ mod tests {
         assert!((g.value(1).unwrap() - 50.0).abs() < 0.5, "{:?}", g.value(1));
         g.tick_frame(from + 0.2 + 1e-6, &mut f);
         assert!(f.iter().any(|e| e.animation == 5 && e.finished));
+    }
+
+    fn anim_bits_eq(a: AnimationValue, b: AnimationValue) -> bool {
+        match (a, b) {
+            (AnimationValue::Number(x), AnimationValue::Number(y)) => x.to_bits() == y.to_bits(),
+            (AnimationValue::Color(x), AnimationValue::Color(y)) => x == y,
+            _ => false,
+        }
+    }
+
+    /// Evaluates `nodes` on a cloned copy whose every slot is forced dirty,
+    /// verifying bit-exact equivalence with incremental dirty propagation.
+    fn assert_matches_full_eval(g: &Graph, nodes: &[NodeId]) {
+        let full = g.clone();
+        for slot in full.slots.iter().flatten() {
+            slot.dirty.set(true);
+        }
+        for &node in nodes {
+            let inc = g.eval(node);
+            let brute = full.eval(node);
+            assert!(
+                anim_bits_eq(inc, brute),
+                "node {node}: dirty eval {inc:?} != brute-force {brute:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dirty_propagation_matches_full_evaluation_across_drivers_and_ops() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+
+        // Active subgraph A: timing (1) -> interpolate (10) -> math (11) -> color interpolate (12)
+        // Active subgraph B: spring (2) -> math with A (13)
+        // Active subgraph C: decay (3) -> diffClamp with dynamic max (4 -> 14)
+        // Idle subgraph D: value (5) -> interpolate (20) -> math (21)
+        let setup = [
+            AnimationOp::CreateValue {
+                node: 1,
+                value: 0.0,
+            },
+            AnimationOp::CreateValue {
+                node: 2,
+                value: 0.0,
+            },
+            AnimationOp::CreateValue {
+                node: 3,
+                value: 0.0,
+            },
+            AnimationOp::CreateValue {
+                node: 4,
+                value: 40.0,
+            },
+            AnimationOp::CreateValue {
+                node: 5,
+                value: 7.0,
+            },
+            AnimationOp::CreateInterpolate {
+                node: 10,
+                input: 1,
+                input_range: vec![0.0, 1.0],
+                output: Output::Numbers(vec![0.0, 100.0]),
+                extrapolate_left: Extrapolate::Clamp,
+                extrapolate_right: Extrapolate::Clamp,
+                easing: Easing::EaseInOut,
+            },
+            AnimationOp::CreateMath {
+                node: 11,
+                op: MathOp::Mul,
+                a: Operand::Node(10),
+                b: Operand::Const(0.5),
+            },
+            AnimationOp::CreateInterpolate {
+                node: 12,
+                input: 11,
+                input_range: vec![0.0, 50.0],
+                output: Output::Colors(vec![0x0000_00ff, 0xff80_40ff]),
+                extrapolate_left: Extrapolate::Clamp,
+                extrapolate_right: Extrapolate::Clamp,
+                easing: Easing::Linear,
+            },
+            AnimationOp::CreateMath {
+                node: 13,
+                op: MathOp::Add,
+                a: Operand::Node(2),
+                b: Operand::Node(11),
+            },
+            AnimationOp::CreateDiffClamp {
+                node: 14,
+                input: 3,
+                min: Operand::Const(0.0),
+                max: Operand::Node(4),
+                snap: false,
+            },
+            AnimationOp::CreateInterpolate {
+                node: 20,
+                input: 5,
+                input_range: vec![0.0, 10.0],
+                output: Output::Numbers(vec![0.0, 200.0]),
+                extrapolate_left: Extrapolate::Extend,
+                extrapolate_right: Extrapolate::Extend,
+                easing: Easing::Linear,
+            },
+            AnimationOp::CreateMath {
+                node: 21,
+                op: MathOp::Add,
+                a: Operand::Node(20),
+                b: Operand::Const(3.0),
+            },
+        ];
+        for op in setup {
+            g.apply(op, &mut f);
+        }
+
+        let all = [1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 20, 21];
+        assert_matches_full_eval(&g, &all);
+
+        // Start timing on 1, spring on 2, decay on 3.
+        g.apply(
+            AnimationOp::Start {
+                node: 1,
+                animation: 1,
+                driver: Driver::Timing {
+                    to: 1.0,
+                    duration_ms: 500.0,
+                    easing: Easing::EaseOut,
+                    delay_ms: 0.0,
+                    frame_rate: None,
+                },
+            },
+            &mut f,
+        );
+        g.apply(
+            AnimationOp::Start {
+                node: 2,
+                animation: 2,
+                driver: Driver::Spring {
+                    to: 50.0,
+                    stiffness: 180.0,
+                    damping: 18.0,
+                    mass: 1.0,
+                    velocity: Some(10.0),
+                    frame_rate: None,
+                },
+            },
+            &mut f,
+        );
+        g.apply(
+            AnimationOp::Start {
+                node: 3,
+                animation: 3,
+                driver: Driver::Decay {
+                    velocity: Some(400.0),
+                    deceleration: 0.995,
+                    clamp: Some((0.0, 120.0)),
+                    bounce: 0.3,
+                    frame_rate: None,
+                },
+            },
+            &mut f,
+        );
+
+        for step in 0..40 {
+            let t = step as f64 / 60.0;
+            g.tick(t, &mut f);
+            // Idle subgraph D must stay clean across active ticks.
+            assert!(!g.slot(5).unwrap().dirty.get());
+            assert!(!g.slot(20).unwrap().dirty.get());
+            assert!(!g.slot(21).unwrap().dirty.get());
+            assert_matches_full_eval(&g, &all);
+        }
+
+        // Dynamic max bound change invalidates diffClamp (14) without touching D.
+        g.set(4, 25.0, &mut f);
+        assert!(g.slot(14).unwrap().dirty.get());
+        assert!(!g.slot(21).unwrap().dirty.get());
+        assert_matches_full_eval(&g, &all);
+
+        // Offset ops and SetOutput propagate to dependents only.
+        g.apply(
+            AnimationOp::SetOffset {
+                node: 1,
+                offset: 0.25,
+            },
+            &mut f,
+        );
+        assert!(g.slot(12).unwrap().dirty.get());
+        assert!(!g.slot(21).unwrap().dirty.get());
+        assert_matches_full_eval(&g, &all);
+
+        g.apply(AnimationOp::FlattenOffset { node: 1 }, &mut f);
+        assert_matches_full_eval(&g, &all);
+
+        g.apply(AnimationOp::ExtractOffset { node: 1 }, &mut f);
+        assert_matches_full_eval(&g, &all);
+
+        g.apply(
+            AnimationOp::SetOutput {
+                node: 10,
+                output: Output::Numbers(vec![10.0, 90.0]),
+            },
+            &mut f,
+        );
+        assert!(g.slot(10).unwrap().dirty.get());
+        assert!(g.slot(13).unwrap().dirty.get());
+        assert!(!g.slot(21).unwrap().dirty.get());
+        assert_matches_full_eval(&g, &all);
+    }
+
+    #[test]
+    fn forward_references_overwrites_cycles_and_releases_maintain_reverse_edges() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+
+        // Forward reference: derived node 3 created before input node 1.
+        g.apply(add(3, 1, Operand::Const(2.0)), &mut f);
+        g.apply(add(5, 3, Operand::Const(10.0)), &mut f);
+        assert_eq!(g.eval(5), AnimationValue::Number(12.0));
+        assert!(!g.slot(5).unwrap().dirty.get());
+
+        // Creating node 1 later connects pending edge and dirties 3 and 5.
+        g.apply(
+            AnimationOp::CreateValue {
+                node: 1,
+                value: 4.0,
+            },
+            &mut f,
+        );
+        assert!(g.slot(3).unwrap().dirty.get());
+        assert!(g.slot(5).unwrap().dirty.get());
+        assert_eq!(g.eval(5), AnimationValue::Number(16.0));
+
+        // Releasing node 1 dirties surviving dependents (now read 0).
+        g.apply(AnimationOp::Release { node: 1 }, &mut f);
+        assert!(g.slot(3).unwrap().dirty.get());
+        assert!(g.slot(5).unwrap().dirty.get());
+        assert_eq!(g.eval(5), AnimationValue::Number(12.0));
+
+        // Re-creating node 1 reconnects pending dependents cleanly.
+        g.apply(
+            AnimationOp::CreateValue {
+                node: 1,
+                value: 9.0,
+            },
+            &mut f,
+        );
+        assert_eq!(g.eval(5), AnimationValue::Number(21.0));
+
+        // Overwriting node 3 to read a new node 7 detaches edge from 1.
+        g.apply(
+            AnimationOp::CreateValue {
+                node: 7,
+                value: 100.0,
+            },
+            &mut f,
+        );
+        g.apply(add(3, 7, Operand::Const(1.0)), &mut f);
+        assert_eq!(g.eval(5), AnimationValue::Number(111.0));
+        // Updating old input 1 must no longer dirty 3 or 5.
+        g.set(1, 50.0, &mut f);
+        assert!(!g.slot(3).unwrap().dirty.get());
+        assert!(!g.slot(5).unwrap().dirty.get());
+
+        // Cycles terminate without hanging (returning at MAX_DEPTH) and never
+        // cache cut values.
+        g.apply(add(30, 31, Operand::Const(1.0)), &mut f);
+        g.apply(add(31, 30, Operand::Const(1.0)), &mut f);
+        assert_eq!(g.eval(30), AnimationValue::Number((MAX_DEPTH + 1) as f32));
+        assert!(g.slot(30).unwrap().dirty.get());
+
+        // Self-reference terminates cleanly without caching cut values.
+        g.apply(add(40, 40, Operand::Const(1.0)), &mut f);
+        assert_eq!(g.eval(40), AnimationValue::Number((MAX_DEPTH + 1) as f32));
+        assert!(g.slot(40).unwrap().dirty.get());
+
+        // Releasing all readers clears pending edges with no leaks.
+        for n in [5, 3, 7, 1, 30, 31, 40] {
+            g.apply(AnimationOp::Release { node: n }, &mut f);
+        }
+        assert!(g.pending_dependents.is_empty());
+    }
+
+    #[test]
+    fn tracked_dirty_nodes_deduplicate_and_drain_only_affected_subgraph() {
+        let mut g = Graph::new_tracked();
+        let mut f = Vec::new();
+        g.apply(
+            AnimationOp::CreateValue {
+                node: 1,
+                value: 1.0,
+            },
+            &mut f,
+        );
+        g.apply(add(2, 1, Operand::Const(1.0)), &mut f);
+        g.apply(add(3, 1, Operand::Const(2.0)), &mut f);
+        g.apply(add(4, 2, Operand::Node(3)), &mut f);
+        g.apply(
+            AnimationOp::CreateValue {
+                node: 10,
+                value: 5.0,
+            },
+            &mut f,
+        );
+        g.apply(add(11, 10, Operand::Const(1.0)), &mut f);
+
+        let mut dirty = Vec::new();
+        g.drain_dirty(&mut dirty);
+        dirty.sort_unstable();
+        assert_eq!(dirty, vec![1, 2, 3, 4, 10, 11]);
+        assert_eq!(g.eval(4), AnimationValue::Number(5.0));
+        assert_eq!(g.eval(11), AnimationValue::Number(6.0));
+
+        // Multiple mutations to node 1 before draining emit each node in A once.
+        g.set(1, 2.0, &mut f);
+        g.set(1, 3.0, &mut f);
+        dirty.clear();
+        g.drain_dirty(&mut dirty);
+        dirty.sort_unstable();
+        assert_eq!(dirty, vec![1, 2, 3, 4]);
+
+        // Unchanged set emits nothing.
+        g.set(1, 3.0, &mut f);
+        dirty.clear();
+        g.drain_dirty(&mut dirty);
+        assert!(dirty.is_empty());
+    }
+
+    /// 1,000 idle animation chains + 1 active driver ticked for 1,000 frames:
+    /// `cargo test --release -p nsh-core bench_animation_dirty_eval -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_animation_dirty_eval() {
+        use crate::{
+            MountItem,
+            animation::{AnimationProp, Animator},
+        };
+
+        let idle_chains = 1_000u32;
+        let mut a = Animator::default();
+        let mut next = 1u32;
+        let mut build_chain =
+            |a: &mut Animator, view_id: u32, start_val: f32| -> (NodeId, NodeId) {
+                let root = next;
+                let interp1 = next + 1;
+                let scaled = next + 2;
+                let out = next + 3;
+                next += 4;
+                a.apply(&MountItem::Animation(AnimationOp::CreateValue {
+                    node: root,
+                    value: start_val,
+                }));
+                a.apply(&MountItem::Animation(AnimationOp::CreateInterpolate {
+                    node: interp1,
+                    input: root,
+                    input_range: vec![0.0, 0.5, 1.0],
+                    output: Output::Numbers(vec![0.0, 50.0, 100.0]),
+                    extrapolate_left: Extrapolate::Clamp,
+                    extrapolate_right: Extrapolate::Clamp,
+                    easing: Easing::EaseInOut,
+                }));
+                a.apply(&MountItem::Animation(AnimationOp::CreateMath {
+                    node: scaled,
+                    op: MathOp::Mul,
+                    a: Operand::Node(interp1),
+                    b: Operand::Const(0.01),
+                }));
+                a.apply(&MountItem::Animation(AnimationOp::CreateInterpolate {
+                    node: out,
+                    input: scaled,
+                    input_range: vec![0.0, 1.0],
+                    output: Output::Numbers(vec![0.2, 1.0]),
+                    extrapolate_left: Extrapolate::Clamp,
+                    extrapolate_right: Extrapolate::Clamp,
+                    easing: Easing::Linear,
+                }));
+                a.apply(&MountItem::AnimationBindings {
+                    id: view_id,
+                    bindings: vec![(AnimationProp::Opacity, out)],
+                });
+                (root, out)
+            };
+
+        for i in 0..idle_chains {
+            build_chain(&mut a, i + 1, 0.5);
+        }
+        let (active_root, _active_out) = build_chain(&mut a, idle_chains + 1, 0.0);
+
+        // Initial write flushes all 1,001 newly bound views.
+        let mut init_writes = 0usize;
+        a.write_dirty(Some, |_, _, _| init_writes += 1);
+        assert_eq!(init_writes, idle_chains as usize + 1);
+
+        a.apply(&MountItem::Animation(AnimationOp::Start {
+            node: active_root,
+            animation: 1,
+            driver: Driver::Timing {
+                to: 1.0,
+                duration_ms: 20_000.0,
+                easing: Easing::Linear,
+                delay_ms: 0.0,
+                frame_rate: None,
+            },
+        }));
+
+        let frames = 1_000u32;
+        let start = std::time::Instant::now();
+        let mut total_writes = 0usize;
+        let mut checksum = 0.0f32;
+        for f in 0..frames {
+            a.tick(f as f64 / 60.0);
+            a.write_dirty(Some, |_id, values, _| {
+                total_writes += 1;
+                checksum += values.opacity.unwrap_or(0.0);
+            });
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "bench_animation_dirty_eval: {} idle chains + 1 active x {} frames = {:?} ({:?}/frame, {} writes, checksum={checksum})",
+            idle_chains,
+            frames,
+            elapsed,
+            elapsed / frames,
+            total_writes,
+        );
+        // Frame 0 starts at 0.0 (unchanged), frames 1..1000 move only the 1 active view.
+        assert!(total_writes <= frames as usize);
     }
 }

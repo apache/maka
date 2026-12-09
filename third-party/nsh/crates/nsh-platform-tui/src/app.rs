@@ -1179,8 +1179,31 @@ impl AppView {
         #[cfg(feature = "dev")]
         let interrupt = matches!(&input, Input::Key { key, modifiers, .. }
             if key == "c" && modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.cmd);
+        // A key the app binds (`keymap.bind("ctrl+h", …)`) is the app's,
+        // even the diagnostics prefix: the prefix only takes keys no binding
+        // asks for (#4602).
         #[cfg(feature = "dev")]
-        if (self.dev.is_some() || self.diagnostics.log_path.is_some())
+        let app_binds = !self.diagnostics.engaged()
+            && match &input {
+                Input::Key {
+                    key,
+                    modifiers,
+                    release: false,
+                }
+                | Input::KeyRepeat { key, modifiers } => {
+                    crate::key_scheme::keystroke(key, *modifiers).is_some_and(|stroke| {
+                        self.keyboard.binds(
+                            &self.tree,
+                            stroke,
+                            self.options.capabilities.command_key,
+                        )
+                    })
+                }
+                _ => false,
+            };
+        #[cfg(feature = "dev")]
+        if !app_binds
+            && (self.dev.is_some() || self.diagnostics.log_path.is_some())
             && !interrupt
             && self.focused
             && (self.diagnostics.open
@@ -1645,6 +1668,7 @@ impl AppView {
                 stroke.as_ref(),
                 Phase::Up,
                 captured,
+                self.pointer.epoch.now(),
                 &control,
             );
             return if captured {
@@ -1722,6 +1746,7 @@ impl AppView {
                 stroke.as_ref(),
                 phase,
                 captured,
+                self.pointer.epoch.now(),
                 &control,
             );
             if captured {
@@ -1816,7 +1841,9 @@ impl AppView {
 
     /// Reports a key transition to `id`, which the engine bubbles to its
     /// ancestors within its window, carrying the capture decision made for
-    /// this transition.
+    /// this transition and its `timestamp` (when it arrived, on the
+    /// touches' clock: [`crate::input::Epoch`]).
+    #[allow(clippy::too_many_arguments)]
     fn notify_key(
         id: nsh_core::NodeId,
         key: &str,
@@ -1824,10 +1851,12 @@ impl AppView {
         stroke: Option<&nsh_core::keymap::Keystroke>,
         phase: Phase,
         captured: bool,
+        timestamp: f64,
         control: &nsh_engine::EngineControl,
     ) {
         let mut event = key_event::event(key, modifiers, stroke, phase);
         event.default_prevented = captured;
+        event.timestamp = timestamp;
         control.dispatch_event(id, phase.kind(), nsh_core::EventPayload::Key(event));
     }
 

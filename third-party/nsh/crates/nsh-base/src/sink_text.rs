@@ -45,6 +45,22 @@ pub(crate) fn sink_edit(old: &str, caret: usize, new: &str) -> SinkEdit {
     }
 }
 
+/// The text of `old` that `edit` deletes, before the caret and after it:
+/// `edit` is [`sink_edit`] of `old`, with the caret at byte `caret`, to
+/// `new`, which keeps what the two share at their start and at their end.
+#[cfg(any(feature = "rich-editor", test))]
+pub(crate) fn deleted_text<'a>(
+    old: &'a str,
+    caret: usize,
+    new: &str,
+    edit: &SinkEdit,
+) -> (&'a str, &'a str) {
+    let caret = floor_char(old, caret.min(old.len()));
+    let start = edit.caret - edit.inserted.len();
+    let end = old.len() - (new.len() - edit.caret);
+    (&old[start..caret], &old[caret..end])
+}
+
 /// A deletion the platform said it makes in `old` (`range`, UTF-16), with
 /// the editor's caret at byte `caret` of `old`, if `new` is `old` without
 /// that range: as many Backspaces at the caret as it took graphemes, which
@@ -83,6 +99,23 @@ pub(crate) fn exact_deletion(
     Some((edit, aligned))
 }
 
+/// Whether `new` is `old` with its `range` (UTF-16) replaced by `text`: a
+/// replacement the platform said it makes (a correction, on iOS), borne out
+/// by the text it reports after it. False for a range past the end of
+/// `old` or inside a character of it.
+#[cfg(any(feature = "rich-editor", test))]
+pub(crate) fn is_replacement(old: &str, range: (usize, usize), text: &str, new: &str) -> bool {
+    let (Some(start), Some(end)) = (utf16_to_byte(old, range.0), utf16_to_byte(old, range.1))
+    else {
+        return false;
+    };
+    start <= end
+        && new.len() == start + text.len() + (old.len() - end)
+        && new.starts_with(&old[..start])
+        && new.ends_with(&old[end..])
+        && new.get(start..start + text.len()) == Some(text)
+}
+
 /// The byte offset of UTF-16 offset `units` in `text`, or `None` past its
 /// end or inside a character.
 pub(crate) fn utf16_to_byte(text: &str, units: usize) -> Option<usize> {
@@ -107,6 +140,30 @@ pub(crate) fn common_prefix(a: &str, b: &str) -> usize {
         .find(|((_, x), y)| x != y)
         .map(|((i, _), _)| i)
         .unwrap_or_else(|| a.len().min(b.len()))
+}
+
+/// What of an input method's composition `composed` the editor draws at
+/// its caret: the part the document does not hold yet. The sink holds
+/// `held`, the composition at its end, over `set`, the text before the
+/// caret the editor set it to (Android, iOS): a keyboard that composes
+/// the word before the caret again (FlorisBoard's `setComposingRegion`
+/// over "notes" in "Release notes") marks text the document already
+/// shows, which drawn whole after the caret reads twice ("notesnotes").
+/// The document takes the composition's change when it ends, from `held`.
+#[cfg(any(feature = "rich-editor", test))]
+pub(crate) fn composed_beyond<'a>(set: &str, held: &str, composed: &'a str) -> &'a str {
+    let Some(start) = held.len().checked_sub(composed.len()) else {
+        return composed;
+    };
+    if !held.ends_with(composed) {
+        return composed;
+    }
+    let kept = common_prefix(set, held);
+    // `kept` stands on a character boundary of `held`, past `start`, which
+    // is one too: so the cut is one of `composed`.
+    composed
+        .get(kept.saturating_sub(start)..)
+        .unwrap_or(composed)
 }
 
 /// The length in bytes of the common end of `a` and `b`, on a character
@@ -168,6 +225,24 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_reads_the_text_it_deletes() {
+        let replaced = |old: &str, caret: usize, new: &str| {
+            let edit = sink_edit(old, caret, new);
+            let (before, after) = deleted_text(old, caret, new, &edit);
+            [before.to_owned(), after.to_owned(), edit.inserted]
+        };
+        // Autocorrection: the end of the word before the caret, or all of it.
+        assert_eq!(replaced("x teh", 5, "x the"), ["eh", "", "he"]);
+        assert_eq!(replaced("x hte", 5, "x the"), ["hte", "", "the"]);
+        // On either side of a caret the platform moved.
+        assert_eq!(replaced("abc", 1, "axc"), ["", "b", "x"]);
+        assert_eq!(replaced("abcd", 2, "aXYd"), ["b", "c", "XY"]);
+        // Typing deletes nothing; a deletion, whole graphemes.
+        assert_eq!(replaced("ab", 2, "abc"), ["", "", "c"]);
+        assert_eq!(replaced("a👍🏽", 9, "a"), ["👍🏽", "", ""]);
+    }
+
+    #[test]
     fn deleting_counts_graphemes() {
         // A thumbs up with a skin tone modifier, a decomposed accented
         // letter and a family (joined by ZWJ) are one grapheme each.
@@ -226,6 +301,28 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_the_platform_announced_is_borne_out_by_the_text() {
+        // Corrections, one sharing nothing with the word it replaces.
+        assert!(is_replacement("i", (0, 1), "I", "I"));
+        assert!(is_replacement("hte you", (0, 3), "the", "the you"));
+        assert!(is_replacement("x teh", (2, 5), "the", "x the"));
+        // UTF-16 offsets: an emoji is two units (a surrogate pair), a
+        // Chinese character one.
+        assert!(is_replacement("a😀b", (1, 3), "x", "axb"));
+        assert!(is_replacement("你好", (1, 2), "们", "你们"));
+        // A text the replacement does not make: the word typed after the
+        // one it would replace, or not replaced.
+        assert!(!is_replacement("i", (0, 1), "I", "iI"));
+        assert!(!is_replacement("hte", (0, 3), "the", "hte"));
+        assert!(!is_replacement("x teh", (2, 5), "the", "x thee"));
+        // A range inside the surrogate pair, past the text's end, or
+        // reversed.
+        assert!(!is_replacement("a😀b", (1, 2), "x", "axb"));
+        assert!(!is_replacement("hte", (0, 4), "the", "the"));
+        assert!(!is_replacement("ab", (2, 1), "x", "axb"));
+    }
+
+    #[test]
     fn utf16_offsets() {
         assert_eq!(utf16_to_byte("（中）", 1), Some(3));
         assert_eq!(utf16_to_byte("（中）", 3), Some(9));
@@ -233,6 +330,34 @@ mod tests {
         assert_eq!(utf16_to_byte("a😀b", 2), None);
         assert_eq!(utf16_to_byte("a😀b", 3), Some(5));
         assert_eq!(utf16_to_byte("", 0), Some(0));
+    }
+
+    #[test]
+    fn a_composition_over_held_text_draws_only_what_is_new() {
+        // FlorisBoard composes the word before the caret again.
+        assert_eq!(
+            composed_beyond("Release notes", "Release notes", "notes"),
+            ""
+        );
+        // Then types on it.
+        assert_eq!(
+            composed_beyond("Release notes", "Release notesx", "notesx"),
+            "x"
+        );
+        // Or deletes in it: what it deleted shows until the commit.
+        assert_eq!(composed_beyond("Release notes", "Release note", "note"), "");
+        // A composition typed after the text the sink was set to is drawn whole.
+        assert_eq!(composed_beyond("Release ", "Release no", "no"), "no");
+        assert_eq!(composed_beyond("aa", "aaa", "a"), "a");
+        assert_eq!(composed_beyond("", "にほ", "にほ"), "にほ");
+        assert_eq!(composed_beyond("中文", "中文字", "文字"), "字");
+        // A composition the sink does not hold at its end (reported before
+        // its text) is drawn whole.
+        assert_eq!(
+            composed_beyond("Release notes", "Release notes", "notesx"),
+            "notesx"
+        );
+        assert_eq!(composed_beyond("ab", "ab", "abc"), "abc");
     }
 
     #[test]

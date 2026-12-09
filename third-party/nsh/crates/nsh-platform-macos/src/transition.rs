@@ -211,8 +211,20 @@ const SUPPORTED_PROPS: nsh_core::TransitionProps =
 pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &ViewStyle) {
     let reduce = reduce_motion(surface);
     // The old values show until the first frame of a transition.
-    let restyle =
-        transition::restyle_supported(old, &mut view.state_mut().style, reduce, SUPPORTED_PROPS);
+    let restyle = {
+        let mut s = view.state_mut();
+        if s.style.is_none() && old.animation.is_none() {
+            None
+        } else {
+            let was_none = s.style.is_none();
+            let restyle =
+                transition::restyle_supported(old, s.style_box_mut(), reduce, SUPPORTED_PROPS);
+            if was_none && s.style.as_deref() == Some(crate::view::ViewState::default_style()) {
+                s.style = None;
+            }
+            restyle
+        }
+    };
     let Some(restyle) = restyle else {
         if let Some(live) = view.state_mut().live.as_deref_mut() {
             live.stop_style();
@@ -231,7 +243,7 @@ pub(crate) fn text_changed(
     old: &AttributedText,
     text: &AttributedText,
 ) {
-    let recolor = transition::recolor(old, text, &view.state().style, reduce_motion(surface));
+    let recolor = transition::recolor(old, text, view.state().style(), reduce_motion(surface));
     if recolor.starts() {
         animate(surface, view, |live| live.recolor(recolor));
     } else if let Some(live) = view.state_mut().live.as_deref_mut() {
@@ -270,7 +282,12 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         if inherited {
             live.leave_with_ancestor();
         }
-        let step = live.step(now, &mut s.frame, &mut s.style);
+        let was_none = s.style.is_none();
+        let style = s.style.get_or_insert_with(Box::default);
+        let step = live.step(now, &mut s.frame, style);
+        if was_none && !step.restyled {
+            s.style = None;
+        }
         let deadline = live.deadline(now);
         if !live.idle() {
             s.live = Some(live);

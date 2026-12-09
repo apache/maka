@@ -38,7 +38,9 @@ test('a drag beside a text\'s lines and a triple click select as on a page', { s
       body { margin:0; font:16px/20px sans-serif; }
       #root, #text { position:absolute; left:0; top:0; width:400px; height:200px; }
       .nsh-run { position:absolute; white-space:pre; user-select:text; }
-    </style><div id="root"><div id="text" class="nsh-selectable"></div></div>
+      .nsh-rtl { direction:rtl; unicode-bidi:bidi-override; }
+      #mixed { position:absolute; left:0; top:300px; width:400px; height:30px; }
+    </style><div id="root"><div id="text" class="nsh-selectable"></div><div id="mixed" class="nsh-selectable"></div></div>
     <script type="module">
       import { Player, textCaretAt, paragraphRuns } from '${module}';
       try {
@@ -76,6 +78,24 @@ test('a drag beside a text\'s lines and a triple click select as on a page', { s
         // Over a line, in the gap above its glyphs: the character there.
         const at = textCaretAt(text, box(0).left + 1, box(0).top - 2);
         if (!at || at[0] !== first(0) || at[1] > 1) throw Error('over line 1: ' + (at && at[1]));
+        // A left-to-right line that starts with a right-to-left run (whose own
+        // direction is not the line's): past its right edge is still its end,
+        // left of it its start.
+        const mixed = document.querySelector('#mixed');
+        let left = 20;
+        const mixedRuns = ['\u05d0\u05d1 ', 'abc'].map((s, i) => {
+          const run = document.createElement('span');
+          run.className = i ? 'nsh-run' : 'nsh-run nsh-rtl';
+          run.style.cssText = 'top:0;left:' + left + 'px';
+          run.textContent = s;
+          mixed.append(run);
+          left += run.getBoundingClientRect().width;
+          return run;
+        });
+        const row = mixedRuns[1].getBoundingClientRect();
+        const rowMiddle = (row.top + row.bottom) / 2;
+        same(textCaretAt(mixed, row.right + 50, rowMiddle), mixedRuns[1].firstChild, 3, 'past the end of a mixed line');
+        same(textCaretAt(mixed, 5, rowMiddle), mixedRuns[0].firstChild, 0, 'left of a mixed line');
         // A paragraph runs from the run after a hard break to the next hard break.
         const pair = (a, b, what) => {
           const [from, to] = paragraphRuns(runs[a]);

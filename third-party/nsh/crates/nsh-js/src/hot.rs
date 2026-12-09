@@ -211,6 +211,11 @@ pub(crate) fn undo_on_rerun(cx: Ctx, f: V) {
     });
 }
 
+/// Whether a module's top-level code runs now (in a development bundle).
+pub(crate) fn running(cx: Ctx) -> bool {
+    with(cx, |h| h.current.is_some())
+}
+
 /// Takes `f` back from what undoes a module's run ([`undo_on_rerun`]):
 /// what it undoes ended by itself.
 pub(crate) fn forget_undo(cx: Ctx, f: Raw) -> Option<V> {

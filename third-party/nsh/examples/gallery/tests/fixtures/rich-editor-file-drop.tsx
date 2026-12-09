@@ -24,8 +24,9 @@ function App() {
         testID="composer"
         accessibilityLabel="Composer"
         class="h-40 text-foreground"
-        onFileDrop={({ uris, mimeTypes, pagePosition }) => {
-          attached.set(`${uris.join(" ")} [${mimeTypes.join(" ")}]`);
+        onFileDrop={({ uris, mimeTypes, pagePosition, links }) => {
+          const linked = links.length > 0 ? ` links: ${links.join(" ")}` : "";
+          attached.set(`${uris.join(" ")} [${mimeTypes.join(" ")}]${linked}`);
           droppedAt.set(pagePosition ? `${Math.round(pagePosition.x)} ${Math.round(pagePosition.y)}` : "none");
         }}
       />

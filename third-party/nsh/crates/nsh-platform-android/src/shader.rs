@@ -72,6 +72,9 @@ pub(crate) struct Shaders {
     /// no device, and shader views show nothing of their own).
     renderer: Option<Option<Renderer>>,
     views: FxHashMap<u32, ShaderView>,
+    /// The `TextureView` windows fill shaders present to, by view id
+    /// ([`Shaders::set_window`]); after `views`, whose surfaces go first.
+    windows: FxHashMap<u32, NativeWindow>,
     /// What Java was last told of each view: whether frames replace the
     /// children, and the hash of its last backdrop ([`compared`]).
     told: FxHashMap<u32, (bool, u64)>,
@@ -133,6 +136,7 @@ impl Shaders {
     /// the frames they left itself (`NshView.endShaders`).
     pub(crate) fn clear(&mut self) {
         self.views.clear();
+        self.windows.clear();
         self.told.clear();
         self.nav.clear();
         self.navs.clear();
@@ -298,9 +302,43 @@ impl Shaders {
         }
     }
 
+    /// View `id`'s frames are presented to `window` (its `TextureView`'s),
+    /// or read back again (`None`); whether they are presented to it.
+    pub(crate) fn set_window(&mut self, id: u32, window: Option<NativeWindow>) -> bool {
+        self.renderer();
+        if window.is_none() && !self.views.contains_key(&id) {
+            self.windows.remove(&id);
+            return false;
+        }
+        let Some(Some(renderer)) = &self.renderer else {
+            return false;
+        };
+        let view = self.views.entry(id).or_default();
+        let on = match &window {
+            // SAFETY: the window is kept in `windows` until the view lets
+            // go of it (below, `delete`, `clear`).
+            Some(w) => unsafe { view.show_on_window(renderer, Some(w.0)) },
+            None => {
+                // SAFETY: no window.
+                unsafe { view.show_on_window(renderer, None) };
+                false
+            }
+        };
+        match window.filter(|_| on) {
+            Some(w) => {
+                self.windows.insert(id, w);
+            }
+            None => {
+                self.windows.remove(&id);
+            }
+        }
+        on
+    }
+
     /// View `id` is gone.
     pub(crate) fn delete(&mut self, id: u32) {
         self.views.remove(&id);
+        self.windows.remove(&id);
         self.told.remove(&id);
         self.nav.remove(&id);
         self.navs.remove(&id);
@@ -326,7 +364,11 @@ impl Shaders {
     /// One `Choreographer` frame: renders the views that have a frame due,
     /// hands those that came back to `nsh_view` (the `NshView`); whether
     /// one wants another frame.
-    pub(crate) fn render(&mut self, nsh_view: &JObject<'_>) -> bool {
+    pub(crate) fn render(
+        &mut self,
+        nsh_view: &JObject<'_>,
+        refusals: &mut Vec<(u32, u64, bool)>,
+    ) -> bool {
         let Some(Some(renderer)) = &self.renderer else {
             return false;
         };
@@ -373,8 +415,15 @@ impl Shaders {
             let told = self.told.entry(id).or_default();
             let flipped = told.0 != replaces;
             told.0 = replaces;
-            let fresh = view.wants_frame() && view.render(renderer, now);
-            if fresh || flipped {
+            let fresh = view.wants_frame()
+                && view.render_with_refusal(renderer, now, &mut |revision| {
+                    refusals.push((id, revision, false));
+                });
+            if let Some(revision) = view.take_first_frame() {
+                refusals.push((id, revision, true));
+            }
+            // Presented to its window: Java has nothing to copy or draw.
+            if (fresh && !view.on_window()) || flipped {
                 let frame = view.frame();
                 deliver(
                     nsh_view,
@@ -390,6 +439,43 @@ impl Shaders {
             self.end_nav(id);
         }
         more
+    }
+}
+
+/// An `ANativeWindow` acquired from a `Surface`, released when dropped.
+pub(crate) struct NativeWindow(std::ptr::NonNull<std::ffi::c_void>);
+
+// SAFETY: an `ANativeWindow` reference may be released on any thread; it is
+// only used on the UI thread.
+unsafe impl Send for NativeWindow {}
+
+#[cfg(target_os = "android")]
+#[link(name = "android")]
+unsafe extern "C" {
+    fn ANativeWindow_fromSurface(
+        env: *mut jni::sys::JNIEnv,
+        surface: jni::sys::jobject,
+    ) -> *mut std::ffi::c_void;
+    fn ANativeWindow_release(window: *mut std::ffi::c_void);
+}
+
+impl NativeWindow {
+    /// The window of `surface` (an `android.view.Surface`), acquired.
+    #[cfg(target_os = "android")]
+    pub(crate) fn from_surface(env: &jni::JNIEnv<'_>, surface: &JObject<'_>) -> Option<Self> {
+        // SAFETY: a live env and a live `Surface` reference.
+        let window = unsafe { ANativeWindow_fromSurface(env.get_raw(), surface.as_raw()) };
+        std::ptr::NonNull::new(window).map(Self)
+    }
+}
+
+impl Drop for NativeWindow {
+    fn drop(&mut self) {
+        // SAFETY: acquired by `ANativeWindow_fromSurface`, released once.
+        #[cfg(target_os = "android")]
+        unsafe {
+            ANativeWindow_release(self.0.as_ptr())
+        };
     }
 }
 

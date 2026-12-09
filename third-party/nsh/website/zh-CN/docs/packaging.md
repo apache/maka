@@ -1195,7 +1195,7 @@ Rust 应用的包就是它的 runner：用你的 crate 构建，挂载好根组�
 
 ## 查找运行时
 
-Rust 应用构建自己的 runner；机器上有 Cargo 时，TSX 应用打包也会构建自己的 runner。它们用生成工作区的 `runner` profile 构建，即 `release` 加 fat LTO、单个 codegen unit，并去掉符号表：改动后重新链接要几分钟而不是几秒，换来更小的可执行文件。去掉符号表后，打包出的应用的崩溃报告和 `RUST_BACKTRACE` 回溯只显示地址，不显示 Rust 函数名（panic 的消息和源码位置照样写入日志）；需要保留时，打包时设置 `CARGO_PROFILE_RUNNER_STRIP=false`。对 TSX 应用，`nsh package` 会在 CLI 旁边查找预构建运行时（发行包中的 `bin/../runtime`）。在 NSH 的源码仓库中，它使用
+Rust 应用构建自己的 runner；机器上有 Cargo 时，TSX 应用打包也会构建自己的 runner。它们用生成工作区的 `runner` profile 构建，即 `release` 加 fat LTO、单个 codegen unit，并去掉符号表：改动后重新链接要几分钟而不是几秒，换来更小的可执行文件。去掉符号表后，打包出的应用的崩溃报告和 `RUST_BACKTRACE` 回溯只显示地址，不显示 Rust 函数名（panic 的消息和源码位置照样写入日志）；需要保留时，打包时设置 `CARGO_PROFILE_RUNNER_STRIP=false`。Android 的 `libnsh.so` 例外：APK 里的是去掉符号表的副本，带符号表的完整库留在 `symbols/<abi>/`，供 `ndk-stack` 和 Play Console 使用（见 [Android](./android.md#打包)）。对 TSX 应用，`nsh package` 会在 CLI 旁边查找预构建运行时（发行包中的 `bin/../runtime`）。在 NSH 的源码仓库中，它使用
 `target/<triple>/<profile>` 和 `target/android/<profile>`，profile 与 CLI 自身一致（debug 版 CLI 使用 debug 版运行时）：用
 `cargo build -p nsh-ios-app --target aarch64-apple-ios-sim`（真机用 `aarch64-apple-ios`）和 `cargo xtask android`
 构建它们（release 版 CLI 需加上 `--release`）；`nsh-macos-app`（在 macOS 上）、`nsh-linux-app`（在 Linux 上）和 `nsh-windows-app`（在 Windows 上）为本机构建，位于 `target/<profile>`（`cargo build -p nsh-macos-app`、`cargo build -p nsh-linux-app`、`cargo build -p nsh-windows-app`）；Web 运行时不论 CLI 的 profile 如何，都以 `web` profile 构建，位于 `target/wasm32-unknown-unknown/web/`。环境变量 `NSH_RUNTIME` 可以让 CLI 改用另一个目录，其结构与发行包的

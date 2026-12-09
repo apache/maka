@@ -633,8 +633,11 @@ fn cut(doc: &Document, from: usize, to: usize) -> Document {
     let mut cut = Cut { pos: 0, from, to };
     let mut blocks = Vec::new();
     let notes = doc.footnotes.iter().flat_map(|f| f.children.iter());
-    for (i, block) in doc.blocks.iter().chain(notes).enumerate() {
-        if i > 0 {
+    for block in doc.blocks.iter().chain(notes) {
+        // Match `Document::plain_text` (`!out.is_empty()`): only separate once
+        // prior blocks emitted text, so leading empty-text blocks do not shift
+        // offsets.
+        if cut.pos > 0 {
             cut.advance("\n\n");
         }
         blocks.extend(cut.block(block));
@@ -1539,5 +1542,98 @@ mod tests {
         assert_eq!(doc.plain_text(), "one\ntwo");
         assert_eq!(to_html(&doc), "<p>one<br>two</p>");
         assert_eq!(to_markdown(&doc), "one\\\ntwo");
+    }
+
+    #[test]
+    fn leading_empty_text_blocks_do_not_shift_selection_offsets() {
+        for md in [
+            "---\n\nHello **world**",
+            "![](banner.png)\n\nHello **world**",
+            "---\n\n---\n\nHello **world**",
+            "---\n\n![](banner.png)\n\nHello **world**",
+        ] {
+            assert_eq!(
+                sel(md, "He", TextSelectionFormat::Markdown),
+                "He",
+                "markdown: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "He", TextSelectionFormat::Html),
+                "<p>He</p>",
+                "html: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "world", TextSelectionFormat::Markdown),
+                "**world**",
+                "markdown: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "world", TextSelectionFormat::Html),
+                "<p><strong>world</strong></p>",
+                "html: {md:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_text_blocks_between_paragraphs_keep_selection_offsets() {
+        for md in [
+            "Hello\n\n---\n\n**world**",
+            "---\n\nHello\n\n---\n\n**world**\n\n---",
+        ] {
+            assert_eq!(
+                sel(md, "He", TextSelectionFormat::Markdown),
+                "He",
+                "markdown: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "He", TextSelectionFormat::Html),
+                "<p>He</p>",
+                "html: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "world", TextSelectionFormat::Markdown),
+                "**world**",
+                "markdown: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "world", TextSelectionFormat::Html),
+                "<p><strong>world</strong></p>",
+                "html: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "llo\nwor", TextSelectionFormat::Markdown),
+                "llo\n\n---\n\n**wor**",
+                "markdown: {md:?}"
+            );
+            assert_eq!(
+                sel(md, "llo\nwor", TextSelectionFormat::Html),
+                "<p>llo</p>\n<hr>\n<p><strong>wor</strong></p>",
+                "html: {md:?}"
+            );
+        }
+
+        let with_image = "Hello\n\n![](banner.png)\n\n**world**";
+        assert_eq!(sel(with_image, "He", TextSelectionFormat::Markdown), "He");
+        assert_eq!(
+            sel(with_image, "He", TextSelectionFormat::Html),
+            "<p>He</p>"
+        );
+        assert_eq!(
+            sel(with_image, "world", TextSelectionFormat::Markdown),
+            "**world**"
+        );
+        assert_eq!(
+            sel(with_image, "world", TextSelectionFormat::Html),
+            "<p><strong>world</strong></p>"
+        );
+        assert_eq!(
+            sel(with_image, "llo\nwor", TextSelectionFormat::Markdown),
+            "llo\n\n![](banner.png)\n\n**wor**"
+        );
+        assert_eq!(
+            sel(with_image, "llo\nwor", TextSelectionFormat::Html),
+            "<p>llo</p>\n<p><img src=\"banner.png\" alt=\"\"></p>\n<p><strong>wor</strong></p>"
+        );
     }
 }

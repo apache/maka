@@ -31,11 +31,20 @@ fn themed(hex: &str) -> Theme {
 }
 
 fn start(app_theme: Option<Theme>, host_theme: Option<Theme>) -> (Engine, Receiver<MountBatch>) {
-    let (tx, rx) = crossbeam_channel::unbounded();
     let mut root = Root::new::<Swatch>(|| ());
     if let Some(theme) = app_theme {
         root = root.tokens(theme.into_tokens());
     }
+    start_root(root, host_theme.map(Theme::into_tokens))
+}
+
+/// Starts the Rust app `root` with the embedding app's tokens `host` sent
+/// before the start.
+fn start_root(
+    root: Root,
+    host: Option<nsh_core::element::Tokens>,
+) -> (Engine, Receiver<MountBatch>) {
+    let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         app: App::Rust(root),
         viewport: Size::new(px(390.0), px(844.0)),
@@ -71,8 +80,8 @@ fn start(app_theme: Option<Theme>, host_theme: Option<Theme>) -> (Engine, Receiv
         || ApproxTextEngine,
         ChannelSink(tx),
         |control| {
-            if let Some(theme) = host_theme {
-                control.set_tokens(Some(theme.into_tokens()));
+            if host.is_some() {
+                control.set_tokens(host);
             }
         },
     )
@@ -298,6 +307,52 @@ fn a_hosts_theme_overrides_win_over_the_apps_tokens_they_set_and_keep_the_rest()
     engine.control().set_tokens(None);
     assert!(colors(backgrounds_by_id(&rx)).contains(&Color(0x0000ffff)));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Squares of the theme's `ring` and `accent`, in that order.
+#[component]
+fn DerivedSwatches() -> impl IntoElement {
+    view()
+        .child(view().size_10().bg(move || theme().ring))
+        .child(view().size_10().bg(move || theme().accent))
+}
+
+/// The host's overrides go over the app's theme as written (#4234): the
+/// app's `ring: var(--primary)` follows the host's `primary`, and the
+/// host's `accent: var(--brand)` is the app's `brand`, in the first frame
+/// and as the overrides change.
+#[test]
+fn a_hosts_theme_overrides_reach_what_the_apps_theme_derives_from_them() {
+    let app = Theme::from_json(
+        r##"{ "cssVars": { "light": {
+            "primary": "#0000ff", "ring": "var(--primary)", "brand": "#00ff00"
+        } } }"##,
+    )
+    .unwrap();
+    let app_accent = Color::from(app.accent.light);
+    let overrides = nsh_base::theme_overrides(
+        r##"{ "cssVars": { "light": { "primary": "#ff0000", "accent": "var(--brand)" } } }"##,
+    )
+    .unwrap();
+    let root = Root::new::<DerivedSwatches>(|| ()).tokens(app.into_tokens());
+    let (engine, rx) = start_root(root, Some(overrides));
+    let colors = |seen: BTreeMap<u32, Color>| seen.into_values().collect::<Vec<_>>();
+    assert_eq!(
+        colors(backgrounds_by_id(&rx)),
+        vec![Color(0xff0000ff), Color(0x00ff00ff)]
+    );
+    // Changed live: `ring` follows the new primary, `accent` is the app's.
+    engine.control().set_tokens(Some(
+        nsh_base::theme_overrides(r##"{ "cssVars": { "light": { "primary": "#00ffff" } } }"##)
+            .unwrap(),
+    ));
+    assert_eq!(
+        colors(backgrounds_by_id(&rx)),
+        vec![Color(0x00ffffff), app_accent]
+    );
+    // Cleared: the app's own derivation again.
+    engine.control().set_tokens(None);
+    assert!(colors(backgrounds_by_id(&rx)).contains(&Color(0x0000ffff)));
 }
 
 /// The texts of a batch.
@@ -551,6 +606,11 @@ setTimeout(() => {
     { cssVars: { light: { brand: "rgb(255 0 0)inset-x" } } },
     { cssVars: { light: { brand: "color-mix(in srgb, rgb(255 0 0) 50%, blue)garbage" } } },
     { cssVars: { light: { brand: "var(--primary)garbage" } } },
+    { cssVars: { theme: { "radius-card": "calc(var(--missing) + 4px)" } } },
+    { cssVars: { theme: { "radius-card": "calc(100% - 4px)" } } },
+    { cssVars: { theme: { "radius-card": "calc(10px / 0)" } } },
+    { cssVars: { light: { brand: "rgb(255 0 0))" } } },
+    { cssVars: { theme: { "radius-card": "calc(var(--radius) + 4px))" } } },
   ];
   const results = invalid.map(theme => {
     setTheme({ cssVars: { light: { brand: "#00ff00" } } });
@@ -564,7 +624,7 @@ mount(() => <View><View class="h-4 bg-brand" /><Text>{status()}</Text></View>);
     let config = r##"{ "theme": { "cssVars": { "light": { "brand": "#123456" } } } }"##;
     let (_engine, rx) =
         crate::components::start_with(source, Environment::default(), None, Some(config));
-    let expected = ["TypeError kept #00ff00ff"; 13].join("; ");
+    let expected = ["TypeError kept #00ff00ff"; 18].join("; ");
     let batches = crate::components::until(&rx, |b| crate::components::shows(b, &expected));
     let texts: Vec<&str> = batches
         .iter()
@@ -597,4 +657,126 @@ mount(() => <View><View class="h-4 bg-brand" /><Text>{status()}</Text></View>);
         .collect();
     backgrounds.dedup();
     assert_eq!(backgrounds, [Color(0x123456ff), Color(0x00ff00ff)]);
+}
+
+#[test]
+fn set_theme_resolves_number_var_and_calc_tokens() {
+    let source = r##"import { mount, setTheme, signal, Text, token, View } from "nsh";
+const status = signal("start");
+setTimeout(() => {
+  setTheme({
+    cssVars: {
+      theme: {
+        radius: "0.5rem",
+        "radius-card": "var(--radius)",
+        "radius-popover": "calc(var(--radius) + 4px)",
+      },
+    },
+  });
+  status.set(`numbers ${token("radius")} ${token("radius-card")} ${token("radius-popover")}`);
+}, 100);
+mount(() => (
+  <View>
+    <View class="h-4 w-4 rounded-(--radius-popover)" />
+    <Text>{status()}</Text>
+  </View>
+));
+"##;
+    let config = r##"{ "theme": { "cssVars": { "theme": { "radius-popover": "4px" } } } }"##;
+    let (_engine, rx) =
+        crate::components::start_with(source, Environment::default(), None, Some(config));
+    let batches = crate::components::until(&rx, |b| crate::components::shows(b, "numbers 8 8 12"));
+    let texts: Vec<&str> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|item| match item {
+            MountItem::Text { text, .. } => Some(&*text.text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["start", "numbers 8 8 12"]);
+    let mut radii: Vec<f32> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|item| match item {
+            MountItem::ViewStyle { style, .. } if style.border_radius.0 > 0.0 => {
+                Some(style.border_radius.0)
+            }
+            _ => None,
+        })
+        .collect();
+    radii.dedup();
+    assert_eq!(radii, [4.0, 12.0]);
+}
+
+#[test]
+fn arbitrary_calc_classes_follow_runtime_theme_overrides_and_set_theme() {
+    let source = r##"import { mount, setTheme, signal, Text, View } from "nsh";
+const status = signal("start");
+setTimeout(() => {
+  setTheme({
+    cssVars: {
+      theme: {
+        "radius-ui": "15px",
+      },
+    },
+  });
+  status.set("updated");
+}, 100);
+mount(() => (
+  <View>
+    <View class="h-4 w-4 rounded-[calc(var(--radius-ui)*0.8)]" />
+    <Text>{status()}</Text>
+  </View>
+));
+"##;
+    let config = r##"{ "theme": { "cssVars": { "theme": { "radius-ui": "10px" } } } }"##;
+    let (engine, rx) =
+        crate::components::start_with(source, Environment::default(), None, Some(config));
+    let batches = crate::components::until(&rx, |b| crate::components::shows(b, "updated"));
+    let mut radii: Vec<f32> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|item| match item {
+            MountItem::ViewStyle { style, .. } if style.border_radius.0 > 0.0 => {
+                Some(style.border_radius.0)
+            }
+            _ => None,
+        })
+        .collect();
+    radii.dedup();
+    assert_eq!(radii, [8.0, 12.0]);
+
+    // Host theme overrides also re-evaluate `calc(var(--radius-ui)*0.8)`.
+    engine.control().set_tokens(Some(
+        nsh_base::theme_overrides(r##"{ "cssVars": { "theme": { "radius-ui": "20px" } } }"##)
+            .unwrap(),
+    ));
+    let mut host_radii = Vec::new();
+    while let Ok(batch) = rx.recv_timeout(Duration::from_millis(300)) {
+        for item in &batch.items {
+            if let MountItem::ViewStyle { style, .. } = item
+                && style.border_radius.0 > 0.0
+            {
+                host_radii.push(style.border_radius.0);
+            }
+        }
+    }
+    host_radii.dedup();
+    assert_eq!(host_radii, [16.0]);
+
+    // Clearing host overrides returns to the active `setTheme` value (15px * 0.8 = 12px).
+    engine.control().set_tokens(None);
+    let mut restored_radii = Vec::new();
+    while let Ok(batch) = rx.recv_timeout(Duration::from_millis(300)) {
+        for item in &batch.items {
+            if let MountItem::ViewStyle { style, .. } = item
+                && style.border_radius.0 > 0.0
+            {
+                restored_radii.push(style.border_radius.0);
+            }
+        }
+    }
+    restored_radii.dedup();
+    assert_eq!(restored_radii, [12.0]);
 }

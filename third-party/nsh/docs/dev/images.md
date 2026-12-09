@@ -2,7 +2,12 @@
 
 - **Images**: background NSURLSession / file read → ImageIO downsampling decode at the view's pixel size → `NSCache` (purged under memory pressure);
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
-  `BitmapFactory` power-of-two sampling → `LruCache`, same coalescing). During development `asset:/path` goes through the dev
+  `BitmapFactory` power-of-two sampling, same coalescing). Android's reusable bitmaps are entries of the process
+  image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
+  its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,
+  baked shadows and menu icons (`Caches.java`). Run the ARM64 device regression with
+  `python3 crates/nsh-platform-android/tests/image-budget/run.py` (Android SDK 35, NDK, JDK 17 and the
+  `aarch64-linux-android` Rust target; `ANDROID_SERIAL` selects a device). During development `asset:/path` goes through the dev
   server's `/assets/`; `nsh build` copies assets to `out/assets/`, `nsh package` puts them in the app. Cache keys include the decode
   size and the blur radius. `blurRadius` is a stack blur on the decoding thread (`blur.rs`, `Blur.java`: the same algorithm, in
   pixels). `placeholder` loads after the image request and shows until the image arrives; the image then fades in over
@@ -60,11 +65,16 @@
   (`nsh-platform-windows` `image.rs`; type-checked, not run): the same, posting back to the UI thread
   that asked with `UiThread::invoke`; WIC decodes and its scaler (Fant) shrinks to the bucket, the `image` crate for animations and what
   WIC cannot read; a `Frame` keeps its premultiplied BGRA pixels and makes its Direct2D bitmap when first drawn,
-  which then adds its bytes to the entry (`add_cost`, once: one made again after a device loss replaces it);
+  which then adds its bytes to the entry (`add_cost`, once: one made again after a device loss or `gfx::trim` replaces it);
+  `gfx::trim` drops cached bitmaps while every window on the thread is hidden and they are recreated lazily on redraw;
   evicting the entry releases its bitmaps (`on_evict`). macOS (`nsh-platform-macos` `image.rs`): ImageIO thumbnails
   (`CGImageSourceCreateThumbnailAtIndex`, `ThumbnailMaxPixelSize` the bucket's side when it shrinks) and the bucket's
-  SVG raster; each frame reserves two page-rounded stores at its actual CGImage row stride,
-  for the decoded pixels and Core Animation's display copy (a conservative estimate, not a process footprint cap);
+  SVG raster; static single-frame 8-bit sRGB / Display P3 images (and SVG / transparent RGBA decodes) are backed by a
+  single non-volatile `'BGRA'` `IOSurface` handed directly to Core Animation (tagged with `kIOSurfaceColorSpace`),
+  reserving one page-rounded store instead of two; animated, HDR / >8-bit, non-sRGB/P3, zero-copy opaque RGBA, and
+  filtered pictures keep `CGImage` backing and reserve two page-rounded stores per frame (decoded pixels plus Core
+  Animation's display copy, a conservative estimate, not a process footprint cap); a tint mask shows the same surface;
+  secondary consumers (filters, canvas, menu icons) materialize a `CGImage` on demand;
   a blur and the view's color matrix are baked into a variant (an entry of its own in the same budget, keyed by the decoded entry
   and the look) on a GCD queue; a view starts once its decoration sees a size and loads a larger bucket when it
   grows; it downloads through `UrlSession` (the shared `NSURLSession`, a task delegate per download handing the
@@ -72,8 +82,10 @@
   `MAX_BYTES`; every redirect checked by `loader::redirect`, at most `MAX_REDIRECTS`). GPUI (`nsh-platform-gpui` `image.rs`): the decoded `RenderImage` and, on the main thread, its picture
   (`PICTURES`, dropped when the entry is evicted, so its textures leave the atlases once no view shows them); the
   atlas copy (once drawn) and each variant (its pixels and their atlas copy, given back when trimmed) count in the
-  entry through `add_cost`. glibc keeps freed heap pages, so the budget has the allocator give memory back
-  (`malloc_trim(0)`, glibc only) after `Budget::clear` and after every 64 MiB evicted. Measured with
+  entry through `add_cost`. Allocators retain freed heap pages (glibc in resident memory; Apple's
+  libmalloc in magazine and large-cache pages counted in `phys_footprint`), so the budget has the
+  allocator give memory back (`malloc_trim(0)` on glibc, `malloc_zone_pressure_relief(NULL, 0)` on
+  Apple targets) after `Budget::clear` and after every 64 MiB evicted. Measured with
   `heap_while_scrolling_remote_photos` (ignored; `cargo test -p nsh-platform-linux heap_while -- --ignored
   --nocapture`): 1,000 4000×3000 JPEGs (4.8 MB each) from a local server, 200×150-point thumbnails at 2×, a row every
   100 ms (`NSH_IMAGE_ROWS` rows on screen, `NSH_IMAGE_BUDGET_MIB` the budget). With the default budget (256 MiB
@@ -177,8 +189,9 @@
   Windows, macOS, Linux and GPUI take the pixels in their decoder closures (`from_rgba`: no decode or
   downsampling). macOS scans the alpha bytes: fully opaque buffers become sRGB `NoneSkipLast` CGImages over a
   data provider holding the original `ImageData`, with no pixel copy or premultiplication; the provider releases
-  its source when its last image reference goes away. Buffers with transparency still copy and premultiply into
-  bitmap storage. The existing budget reservation remains conservative (backing storage plus a display copy).
+  its source when its last image reference goes away (reserving backing storage plus a display copy). Buffers with
+  transparency premultiply directly into an sRGB `'BGRA'` `IOSurface` (reserving a single page-rounded store, falling
+  back to bitmap storage if surface allocation fails).
   The other backends copy into their own format; every other path
   reading `ImageData::bytes()` (iOS's `NSData`, Android's `Native.imageBytes`, the web's `image_bytes`, `getSize`)
   gets an uncompressed PNG (stored deflate blocks) built once on first use. Old frames leave the caches as any
@@ -217,9 +230,11 @@
   desktops reuse the open dialog of `file_dialog` (`FilePickRequest::dialog`) and read the paths on a thread
   (`read_picked_files`); iOS: `UIDocumentPickerViewController` `asCopy` (`UTType` by extension, `public.data` for any
   file; UniformTypeIdentifiers loaded with `dlopen`); Android: `ACTION_OPEN_DOCUMENT` from the same headless fragment,
-  `EXTRA_MIME_TYPES` from `MimeTypeMap` unless an extension has no type; web: an `<input type=file>` without a canvas.
-  The bytes and the name stay as they are (`finish_files`: no `fill_in`, whose renames serve images); a file larger
-  than `MAX_PICKED_FILE_BYTES` (512 MiB) is left out and logged, since its bytes must all fit in memory.
+  `EXTRA_MIME_TYPES` from `MimeTypeMap` unless an extension has no type, the files handed to Rust opened
+  (`Native.pickedFiles`), which reads their bytes into native memory, never through the Java heap; web: an
+  `<input type=file>` without a canvas. The bytes and the name stay as they are (`finish_files`: no `fill_in`, whose
+  renames serve images); a file larger than the request reads (at most `MAX_PICKED_FILE_BYTES`, 512 MiB, since its
+  bytes must all fit in memory) answers with its name and size only (`PickedStatus::TooLarge`).
 - **Pixel-density variants**: an `ImageSource` carries `scales` (`ImageScales`, a `Copy` bitmask over `IMAGE_SCALES`,
   `[1, 1.5, 2, 3, 4]`) when a bundled asset ships `@Nx` siblings (of a JS `scales` list, the first `SCALES_READ`
   entries). The core picks the variant when it emits `MountItem::Image` (`ImageSource::uri_for`, for the source and the
@@ -312,10 +327,3 @@ An already executing platform decode can finish and release its temporary pixels
 Callers must bound encoded size and pixel dimensions at their ingress and coalesce
 their transport to the latest frame, rather than enqueue a frame history. This is
 an image preview path, not a video codec or a browser WebCodecs pipeline.
-
-Desktop live previews may opt into Image.retainPrevious (Rust: retain_previous):
-keep the decoded picture and its budget lease while a nonempty replacement loads,
-then swap in the decoded replacement on the same node. Empty source, load failure
-and unmount clear the picture. Callers must clear or remount when changing the
-pixel owner; the renderer does not infer session or target identity. The default
-is false. LiveImage enables it inside its immutable authority lifetime.

@@ -266,30 +266,36 @@
 :is([aria-pressed="true"], [aria-checked="true"], [aria-selected="true"]) > [data-slot="toggle-count"] { @apply text-muted-foreground; }
 
 /* --------------------------------------------------------------------
-   Tabs, and a segmented ToggleGroup: a sunken track, the selected item a
-   raised thumb (the gallery's `Segmented`). Sizes `default`, `sm`, `xs`.
+   Tabs, and a segmented ToggleGroup: a flat track, the selected item a
+   flat thumb with a soft shadow. Sizes `default`, `sm`, `xs`. The thumb's
+   radius is the track's less its 2px padding, so the corners are concentric.
    -------------------------------------------------------------------- */
 
 :is([data-slot="tabs-list"], [data-slot="toggle-group"][data-variant="segmented"]) {
-  @apply inline-flex h-9 w-fit flex-nowrap items-center justify-center gap-0.5 rounded-lg border finish-track p-0.5 text-muted-foreground;
+  @apply inline-flex h-9 w-fit flex-nowrap items-center justify-center gap-0.5 rounded-lg bg-(--nsh-gallery-track) p-0.5 text-muted-foreground;
   &[data-size="sm"] { @apply h-8; }
-  &[data-size="xs"] { @apply h-7; }
+  &[data-size="xs"] { @apply h-7 rounded-[6px]; }
 }
 :is([data-slot="tabs-trigger"], [data-slot="toggle-group"][data-variant="segmented"] > [data-slot="toggle-group-item"]) {
   @apply inline-flex h-full min-w-0 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md border border-transparent bg-transparent px-2.5 text-sm font-medium whitespace-nowrap text-muted-foreground transition-[color,background-color,border-color,box-shadow] duration-150 focus-ring hover:bg-transparent hover:text-foreground disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5;
   font-family: inherit;
   line-height: 1;
-  &:is([aria-selected="true"], [aria-checked="true"], [aria-pressed="true"], [data-state="active"], [data-state="on"]) { @apply finish-raised text-foreground; }
+  &:is([aria-selected="true"], [aria-checked="true"], [aria-pressed="true"], [data-state="active"], [data-state="on"]) {
+    @apply text-foreground shadow-[0_1px_2px_rgb(0_0_0/10%)];
+    background-color: var(--background);
+    background-image: none;
+    border-color: transparent;
+  }
   /* An icon alone is a square. */
   &:has(> svg:only-child) { @apply aspect-square flex-none px-0; }
 }
 :is([data-slot="tabs-list"], [data-slot="toggle-group"][data-variant="segmented"])[data-size="sm"] > * { @apply px-2.5 text-[0.8125rem]; }
-:is([data-slot="tabs-list"], [data-slot="toggle-group"][data-variant="segmented"])[data-size="xs"] > * { @apply rounded-[5px] px-2 text-xs; }
+:is([data-slot="tabs-list"], [data-slot="toggle-group"][data-variant="segmented"])[data-size="xs"] > * { @apply rounded-[4px] px-2 text-xs; }
 
 /* --------------------------------------------------------------------
-   Kbd: a key, raised.
+   Kbd: a key, a flat tint.
    -------------------------------------------------------------------- */
 
 [data-slot="kbd"] {
-  @apply pointer-events-none inline-flex h-5 w-fit min-w-5 items-center justify-center gap-1 rounded-sm border finish-raised px-1 font-mono text-[0.6875rem] font-medium text-muted-foreground select-none;
+  @apply pointer-events-none inline-flex h-5 w-fit min-w-5 items-center justify-center gap-1 rounded-sm bg-(--nsh-gallery-track) px-1 font-mono text-[0.6875rem] font-medium text-muted-foreground select-none;
 }

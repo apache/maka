@@ -16,7 +16,12 @@ function App() {
   const list = signal<ViewRef>();
   return (
     <View style={{ flex: 1, paddingTop: 20, gap: 4 }}>
-      <Button testID="button" accessibilityDescription="Deletes the draft" accessibilityLevel={2}>
+      <Button
+        testID="button"
+        accessibilityControls={error() && list() ? [error()!, list()!] : []}
+        accessibilityDescription="Deletes the draft"
+        accessibilityLevel={2}
+      >
         <Text>Delete</Text>
       </Button>
       <Collapsible

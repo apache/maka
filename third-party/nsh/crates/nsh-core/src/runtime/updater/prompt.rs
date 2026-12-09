@@ -140,7 +140,7 @@ impl UpdatePrompt {
         let progress = Box::new(move |p: UpdateProgress| {
             on_progress(p.received as u64, p.total.map(|t| t as u64))
         });
-        let done = native::download(self.sys.clone(), Some(progress));
+        let done = native::download(self.sys.clone(), Some(progress), None);
         async move { done.await.map_err(message) }
     }
 
@@ -286,7 +286,7 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
         Next::Nothing => return,
         Next::InstallOnQuit => {
             let installed = async {
-                native::download(sys.clone(), None).await?;
+                native::download(sys.clone(), None, None).await?;
                 native::install_on_quit(sys.clone()).await
             };
             match installed.await {

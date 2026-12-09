@@ -1244,6 +1244,45 @@ For each change, the agent should be able to name:
 Generated code must be reviewed and tested by a person. "Compiles" is not a UI quality bar, and a broad refactor that
 merely makes generated code look tidy is not a substitute for matching the app's architecture.
 
+## When NSH itself is wrong
+
+When an error, a bug or a performance problem comes from NSH rather than from the app, fix NSH and open a pull request
+to [`longbridge/nsh`](https://github.com/longbridge/nsh). NSH maintainers respond to user reports quickly and merge
+well-prepared fixes fast, and a fix on `main` reaches the [nightly build](./installation.md#installing-the-nightly-build)
+the next night. A workaround in the app hides the defect from every other app; a fix upstream removes it for all. This
+applies to people and coding agents alike: an agent that finds an NSH defect should offer to fix it upstream, not only
+work around it.
+
+It is an NSH problem when, with the app following these guides and the documented API:
+
+- the `nsh` CLI, bundler, runtime, engine or a platform backend panics, crashes, hangs or reports an internal error;
+- an element, module or style behaves differently from its documentation or types, or differently across platforms
+  where the docs promise the same behavior;
+- rendering, layout, text, input, focus, scrolling or animation is wrong in a way the app's code does not explain;
+- frames, start-up, memory or package size are slow or large, and `nsh test --trace` or a profile puts the time in NSH,
+  not in the app's code.
+
+A feature the app wants and NSH lacks is not a defect: build it in the app or an [nshm](./nshm.md) ([CONTRIBUTING.md](https://github.com/longbridge/nsh/blob/main/CONTRIBUTING.md),
+"Scope: what NSH accepts"), and open an issue if many apps need it.
+
+Then:
+
+1. **Confirm and reduce.** Search the open issues and pull requests first. Reproduce it in the smallest app or test
+   you can, on the project's NSH version, then on the nightly build or `main`: it may already be fixed.
+2. **Keep the app moving.** If the app cannot wait, add the narrowest workaround, with a comment that names the defect
+   (link the issue or pull request once there is one) so it can be removed later.
+3. **Fix it in an NSH checkout.** Clone `longbridge/nsh` (or your fork) outside the app's directory and branch from
+   `main`. Read its [`AGENTS.md`](https://github.com/longbridge/nsh/blob/main/AGENTS.md), `CONTRIBUTING.md` and the `docs/dev/` page for the area before changing code. Turn the
+   repro into a failing test at the layer that owns the behavior, fix the root cause (not a guard or a retry), and run
+   the checks `AGENTS.md` names for that area. For performance, measure before and after with the same command and
+   keep the numbers.
+4. **Open the pull request.** One fix per pull request, titled `<area>: <What the change does>` as CONTRIBUTING.md
+   describes, with the repro, the root cause, the fix, the tests and the platforms checked in the body. Do not add or
+   change public API as part of a fix. An agent confirms with its user before pushing, since the pull request
+   publishes under the user's GitHub account. If you cannot fix it, open an issue with the minimal repro, versions and
+   platform instead.
+5. **Follow up.** Once a release or the nightly build includes the fix, remove the workaround from the app.
+
 ## Implementation checklist
 
 Before opening a change for review, confirm that:

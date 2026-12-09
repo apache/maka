@@ -108,3 +108,12 @@ Compare the presses' commits. The core's own control is
 `jank/` is the end-to-end jank benchmark: startup to the first frame, and the frame gaps while animations run and a
 10,000-row List scrolls, on the desktop's development host (`python3 examples/bench/jank/jank.py`). It fails over the
 budgets in `docs/dev/performance.md` (End-to-end jank), where its baselines are.
+
+`push-sidebar/` pushes a dense 72 × 28 formatted 2D-scrollable grid (2,016 cells, 8,064 text runs, bordered status pills,
+vector gridlines `<Canvas>`, and `<Input>` formula bar) aside with Left (240 pt) and Right (260 pt) sidebars over native
+360 ms `translateX` transitions in a 1280 × 800 desktop window. Run with `--fps -v --release` to measure idle, active
+sliding, and post-settle paint cost and memory:
+
+```sh
+nsh test examples/bench/push-sidebar/slide.test.tsx --target windows --fps -v --release
+```

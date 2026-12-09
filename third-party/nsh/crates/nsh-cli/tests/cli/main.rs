@@ -2,6 +2,8 @@
 #[cfg(unix)]
 mod check;
 #[cfg(unix)]
+mod nshm;
+#[cfg(unix)]
 mod runtime;
 #[cfg(unix)]
 mod tui;

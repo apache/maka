@@ -89,7 +89,7 @@ list(move || messages.with(|m| m.len()), move |at| {
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `each` | `list(count, ..)` | `readonly T[]` | | 条目。 |
+| `each` | `list(count, ..)` | `readonly T[] \| ReadonlyListSource<T>` | | 条目数组，或通过 `at(index)` 按需读取行的不可变索引快照。 |
 | `children` | `list(.., \|at\| row)` | `(item: () => T, index: () => number) => JSX.Element` | | 渲染一行。 |
 | `estimatedItemSize` | `.estimated_item_size(px(..))` | `number` | `50` | 尚未测量的条目尺寸（点）。估值越接近，滚动条越稳定。 |
 | `horizontal` | `.horizontal()` | `boolean` | `false` | 横向滚动。 |

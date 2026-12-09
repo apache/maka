@@ -13,8 +13,10 @@
 //!
 //! The rules a tab group's chrome follows are here too ([`Area::groups`]):
 //! a group with nothing beside it in its tree and one visible panel cannot
-//! give that panel away (dragging or closing it would empty the region),
-//! and a locked or zoomed area rearranges nothing.
+//! close that panel, nor drag it out of the center (that would empty the
+//! region); a dock's last panel can be dragged out, and the dock, empty,
+//! then takes no room ([`Area::is_dock_empty`]). A locked or zoomed area
+//! rearranges nothing.
 
 use std::collections::{HashMap, HashSet};
 
@@ -60,10 +62,14 @@ impl Default for Area {
 pub(crate) struct GroupRules {
     /// Nothing sits beside it in its tree.
     pub(crate) alone: bool,
-    /// Its tabs can be dragged out and closed (`gpui-base`'s
-    /// `TabGroup::draggable`): not locked, and not the last visible panel
-    /// of a group alone in its tree.
+    /// Its tabs can be dragged out: not locked, and not the last visible
+    /// panel of a group alone in the center's tree. A dock's last panel
+    /// can leave it, as a panel's last view leaves it on the desktops'
+    /// editors; `gpui-base`'s `TabGroup::draggable` keeps it in any region.
     pub(crate) draggable: bool,
+    /// Its tabs can be closed (`gpui-base`'s rule): not locked, and not the
+    /// last visible panel of a group alone in its tree.
+    pub(crate) closable: bool,
     /// Panels can be dropped on it.
     pub(crate) droppable: bool,
 }
@@ -193,9 +199,11 @@ impl Area {
             return GroupRules::default();
         };
         let shown = group.panels.iter().filter(|p| visible(p)).count();
+        let last = group.alone && shown <= 1;
         GroupRules {
             alone: group.alone,
-            draggable: !locked && !(group.alone && shown <= 1),
+            draggable: !locked && !(last && group.placement == DockPlacement::Center),
+            closable: !locked && !last,
             droppable: !locked,
         }
     }
@@ -375,6 +383,18 @@ impl Area {
         let before = pane.dock;
         pane.dock.set_size(size);
         pane.dock != before
+    }
+
+    /// Whether the dock at `placement` shows no panel (its last visible
+    /// one was dragged out or removed; `visible` says which panels show):
+    /// it then takes no room, whether open or not, until one comes back.
+    pub(crate) fn is_dock_empty(
+        &self,
+        placement: DockPlacement,
+        visible: impl Fn(&PanelId) -> bool,
+    ) -> bool {
+        self.tree(placement)
+            .is_none_or(|tree| !tree.panels().any(|p| visible(&p)))
     }
 
     /// Whether the dock at `placement` is open (a dock the area does not
@@ -561,15 +581,53 @@ mod tests {
     }
 
     #[test]
-    fn the_last_panel_of_a_lone_group_stays() {
-        let area = area();
+    fn the_last_panel_of_a_lone_group_stays_unless_dragged_out_of_a_dock() {
+        let mut area = area();
         let files = group_of(&area, "files");
         let rules = area.rules(files, false, |_| true);
         assert!(rules.alone);
-        assert!(!rules.draggable);
+        assert!(rules.draggable, "a dock's last panel can leave it");
+        assert!(!rules.closable);
+        assert!(!area.rules(files, true, |_| true).draggable);
         let ab = group_of(&area, "a");
         assert!(area.rules(ab, false, |_| true).draggable);
+        assert!(area.rules(ab, false, |_| true).closable);
         assert!(!area.rules(ab, true, |_| true).draggable);
+        // The center's last panel stays.
+        area.remove_panel("c");
+        area.remove_panel("a");
+        let b = group_of(&area, "b");
+        let rules = area.rules(b, false, |_| true);
+        assert!(rules.alone);
+        assert!(!rules.draggable);
+        assert!(!rules.closable);
+    }
+
+    #[test]
+    fn a_dock_s_last_panel_dragged_out_leaves_it_empty() {
+        let mut area = area();
+        assert!(!area.is_dock_empty(DockPlacement::Left, |_| true));
+        let c = group_of(&area, "c");
+        let target = InsertTarget::Tabs {
+            node: c,
+            ix: None,
+            activate: true,
+        };
+        assert!(area.move_panel("files".into(), target));
+        assert!(
+            area.group(c)
+                .unwrap()
+                .panels
+                .contains(&PanelId::from("files"))
+        );
+        // The dock stays, open and empty, so a panel added to it shows it
+        // again at its size.
+        assert!(area.is_dock_empty(DockPlacement::Left, |_| true));
+        assert!(area.is_dock_open(DockPlacement::Left));
+        assert!(area.add_panel("outline".into(), DockPlacement::Left, None));
+        assert!(!area.is_dock_empty(DockPlacement::Left, |_| true));
+        // A dock whose panels are all hidden shows nothing either.
+        assert!(area.is_dock_empty(DockPlacement::Left, |p| p.as_str() != "outline"));
     }
 
     #[test]

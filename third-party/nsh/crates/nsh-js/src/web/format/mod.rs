@@ -18,7 +18,13 @@
 //! `nsh-i18n`'s `data/`), which the bundle registers before the app runs
 //! (`nsh:rt`'s `i18n`, [`add_languages`]). A locale without data resolves
 //! to the next requested one, then the device's (`Environment::locale`),
-//! then `en-US`. Local time is
+//! then `en-US`. A language's data may say it writes numbers with digits
+//! of its own (Persian's `arabext`), and a tag's numbering system
+//! (`fa-u-nu-latn`, `en-US-u-nu-arab`) is honored where CLDR has its
+//! digits: numbers and dates are written with them and with the symbols
+//! the language has for that system, as browsers do (`locale.rs`).
+//! `resolvedOptions().numberingSystem` names the system and `locale` the
+//! tag with it. Local time is
 //! `Date`'s, and is named as the zone it is computed in: as the C library
 //! computing it reads that zone (`TZ`, `/etc/localtime`; the browser's on
 //! the web), or where that is out of its sight (Windows, Android) as the
@@ -43,14 +49,16 @@
 //! `Intl.Locale`; named time
 //! zones the app does not ship, long zone names of languages other than
 //! English;
-//! calendars other than the Gregorian, non-Latin digits, `currencySign:
-//! "accounting"` (written as `standard`) and currency names (written as
-//! codes). The constructors need `new`.
+//! calendars other than the Gregorian, `NumberFormat`'s `numberingSystem`
+//! option (the tag's extension is honored),
+//! `currencySign: "accounting"` (written as `standard`) and currency names
+//! (written as codes). The constructors need `new`.
 
 mod date;
 mod list;
 mod locale;
 mod number;
+mod numbering;
 mod relative;
 mod zone;
 
@@ -110,17 +118,28 @@ fn requested(cx: Ctx, locales: Raw) -> R<Vec<String>> {
     };
     let mut out = Vec::with_capacity(tags.len());
     for tag in tags {
-        match nsh_core::platform::Locale::parse(&tag) {
-            Some(t) if !out.iter().any(|o: &String| o == t.as_str()) => {
-                out.push(t.as_str().to_owned())
-            }
-            Some(_) => {}
-            None => {
-                return Err(js::range_error(
-                    cx,
-                    &format!("Incorrect locale information provided: {tag}"),
-                ));
-            }
+        let Some(t) = nsh_core::platform::Locale::parse(&tag) else {
+            return Err(js::range_error(
+                cx,
+                &format!("Incorrect locale information provided: {tag}"),
+            ));
+        };
+        // A calendar this formats and a numbering system the tag asks for
+        // stay in the canonical tag (keywords in order), as browsers keep
+        // them in `getCanonicalLocales` and `supportedLocalesOf`.
+        let calendar = locale::unicode_keyword(&tag, "ca")
+            .and_then(locale::Calendar::named)
+            .map(|c| format!("ca-{}", c.name()));
+        let system =
+            locale::numbering_keyword(&tag).map(|s| format!("nu-{}", s.to_ascii_lowercase()));
+        let keywords: Vec<String> = calendar.into_iter().chain(system).collect();
+        let canonical = if keywords.is_empty() {
+            t.as_str().to_owned()
+        } else {
+            format!("{}-u-{}", t.as_str(), keywords.join("-"))
+        };
+        if !out.contains(&canonical) {
+            out.push(canonical);
         }
     }
     Ok(out)
@@ -438,12 +457,7 @@ fn format_number(cx: Ctx, this: Raw, value: Raw) -> R<Vec<Part>> {
         (nf.locale.clone(), nf.format.clone())
     };
     let value = number_value(cx, value)?;
-    Ok(number::format(
-        &value,
-        &format,
-        &locale.numbers,
-        locale.tag.as_str(),
-    ))
+    Ok(number::format(&value, &format, &locale.numbers))
 }
 
 native!(
@@ -485,8 +499,11 @@ native!(
         let o = js::new_object(cx)?;
         let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
         let text = |s: &str| js::string(cx, s);
-        set("locale", text(locale.tag.as_str())?)?;
-        set("numberingSystem", text("latn")?)?;
+        set("locale", text(&locale.name)?)?;
+        set(
+            "numberingSystem",
+            text(locale.numbers.numbering.system.as_str())?,
+        )?;
         match &f.style {
             Style::Decimal => set("style", text("decimal")?)?,
             Style::Percent => set("style", text("percent")?)?,
@@ -833,10 +850,13 @@ native!(
         let o = js::new_object(cx)?;
         let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
         let text = |s: &str| js::string(cx, s);
-        set("locale", text(locale.tag.as_str())?)?;
+        set("locale", text(&locale.name)?)?;
         set("style", text(format.style.name())?)?;
         set("numeric", text(format.numeric.name())?)?;
-        set("numberingSystem", text("latn")?)?;
+        set(
+            "numberingSystem",
+            text(locale.numbers.numbering.system.as_str())?,
+        )?;
         Ok(o)
     }
 );
@@ -1058,6 +1078,7 @@ fn date_format(
         _ => None,
     };
     const NUMS: &[&str] = &["2-digit", "numeric"];
+    let calendar = calendar_option(cx, &o)?;
     let hour12 = bool_option(cx, &o, "hour12")?;
     let hour_cycle = string_option(cx, &o, "hourCycle", &["h11", "h12", "h23", "h24"])?;
     let zone = zone_option(cx, &o)?;
@@ -1128,6 +1149,8 @@ fn date_format(
         fraction,
         hour_cycle,
         zone_name,
+        calendar,
+        date_style: None,
     };
     let any_field = weekday.is_some()
         || year.is_some()
@@ -1168,9 +1191,38 @@ fn date_format(
     Ok((f, zone, None))
 }
 
+/// The `calendar` option: one of the calendars this formats, `None` for
+/// another (the language's then, as browsers do with one they lack). A
+/// value that is not a calendar's name (`ca` keyword's `type`) throws.
+fn calendar_option(cx: Ctx, o: &Option<V>) -> R<Option<locale::Calendar>> {
+    let v = get(cx, o, "calendar")?;
+    if v.is_undefined() {
+        return Ok(None);
+    }
+    let s = js::to_string(cx, v.raw())?;
+    let a_type = !s.is_empty()
+        && s.split('-').all(|part| {
+            (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    if !a_type {
+        return Err(js::range_error(cx, &format!("Invalid calendar : {s}")));
+    }
+    Ok(locale::Calendar::named(&s))
+}
+
+/// The calendar `f` writes in, for `locale`: the `calendar` option, else
+/// the tag's `-u-ca-`, where the language can write it, else its own.
+fn calendar(f: &mut date::Format, locale: &Locale) {
+    f.calendar = Some(locale::Calendar::resolve(
+        f.calendar.or(locale.calendar),
+        &locale.dates,
+    ));
+}
+
 /// The fields of `dateStyle` / `timeStyle` for a locale.
 fn styled(f: &mut date::Format, (date_style, time_style): Styles, locale: &Locale) {
     use date::{Month, Num, Text};
+    f.date_style = (!date_style.is_empty()).then_some(date_style);
     match date_style {
         "short" => {
             f.year = Some(if locale.dates.short_year_2digit {
@@ -1275,7 +1327,7 @@ fn format_date(
         abbr.as_deref(),
         long.as_deref(),
         f,
-        &locale.dates,
+        locale,
     ))
 }
 
@@ -1336,6 +1388,7 @@ native!(
         if let Some(styles) = styles {
             styled(&mut format, styles, &locale);
         }
+        calendar(&mut format, &locale);
         instance(cx, this, Class::DateTimeFormat, DateTimeFormat { locale, format, zone, styles, bound: None })
     }
 );
@@ -1371,9 +1424,12 @@ native!(
         let o = js::new_object(cx)?;
         let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
         let text = |s: &str| js::string(cx, s);
-        set("locale", text(locale.tag.as_str())?)?;
-        set("calendar", text("gregory")?)?;
-        set("numberingSystem", text("latn")?)?;
+        set("locale", text(&locale.name)?)?;
+        set("calendar", text(f.calendar.unwrap_or(locale.dates.calendar).name())?)?;
+        set(
+            "numberingSystem",
+            text(locale.numbers.numbering.system.as_str())?,
+        )?;
         let zone = match zone {
             Zone::Utc => "UTC".to_owned(),
             Zone::Offset(m) => format!("{}{:02}:{:02}", if m < 0 { '-' } else { '+' }, m.abs() / 60, m.abs() % 60),
@@ -1460,7 +1516,7 @@ native!(
         };
         let locale = resolve(cx, args.get(0))?;
         let format = number_format(cx, args.get(1))?;
-        let parts = number::format(&value, &format, &locale.numbers, locale.tag.as_str());
+        let parts = number::format(&value, &format, &locale.numbers);
         js::string(cx, &join(&parts))
     }
 );
@@ -1479,6 +1535,7 @@ fn date_to_locale(cx: Ctx, this: Raw, args: js::Args<'_>, defaults: Defaults) ->
     if let Some(styles) = styles {
         styled(&mut format, styles, &locale);
     }
+    calendar(&mut format, &locale);
     let parts = format_date(cx, &locale, &format, zone, ms)?;
     js::string(cx, &join(&parts))
 }

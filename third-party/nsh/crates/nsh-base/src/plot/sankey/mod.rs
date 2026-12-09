@@ -18,9 +18,10 @@ use nsh_core::{
     geometry::Percentage,
     prelude::*,
 };
+use rustc_hash::FxHashMap;
 
 use self::{
-    layout::{Error, Generator, Graph, Link, LinkLayout, NodeLayout, Ribbon},
+    layout::{Error, Generator, Graph, Link, NodeLayout, Ribbon},
     pose::{Moves, Pose},
 };
 use super::{
@@ -372,29 +373,48 @@ enum Problem {
 /// target, and how many links between the two come before it.
 type LinkKey = (u32, u32, u32);
 
-/// The keys of `graph`'s links that carry something (`gpui-component`
-/// draws no ribbon for the others).
-fn link_keys(graph: &Graph) -> Vec<LinkKey> {
-    let mut seen = std::collections::HashMap::<(usize, usize), u32>::new();
-    let mut keys = Vec::new();
-    for link in &graph.links {
-        let k = seen.entry((link.source, link.target)).or_insert(0);
-        if link.value > 0.0 {
-            keys.push((link.source as u32, link.target as u32, *k));
-        }
-        *k += 1;
-    }
-    keys
-}
-
-/// The link of `graph` that `key` names.
-fn find(graph: &Graph, key: LinkKey) -> Option<&LinkLayout> {
-    let (source, target, k) = (key.0 as usize, key.1 as usize, key.2 as usize);
+/// The key of each of `graph`'s links, with its place in `graph.links`,
+/// in the links' order.
+fn all_link_keys(graph: &Graph) -> Vec<(LinkKey, usize)> {
+    let mut seen = FxHashMap::<(usize, usize), u32>::default();
     graph
         .links
         .iter()
-        .filter(|l| l.source == source && l.target == target)
-        .nth(k)
+        .enumerate()
+        .map(|(i, link)| {
+            let k = seen.entry((link.source, link.target)).or_insert(0);
+            let key = (link.source as u32, link.target as u32, *k);
+            *k += 1;
+            (key, i)
+        })
+        .collect()
+}
+
+/// The keys of `graph`'s links that carry something (`gpui-component`
+/// draws no ribbon for the others), with their places in `graph.links`,
+/// in the links' order (the order the ribbons draw in).
+fn link_keys(graph: &Graph) -> Vec<(LinkKey, usize)> {
+    let mut keys = all_link_keys(graph);
+    keys.retain(|(_, i)| graph.links[*i].value > 0.0);
+    keys
+}
+
+/// The places in `graph.links` of all its links, sorted by key for
+/// [`find`]: a ribbon's canvas looks its link up by key on each drawing,
+/// so a scan of the links per ribbon would be quadratic in them.
+fn link_index(graph: &Graph) -> Shared<[(LinkKey, usize)]> {
+    let mut keys = all_link_keys(graph);
+    // The keys are distinct: the last part counts the links between the
+    // same two nodes.
+    keys.sort_unstable_by_key(|(key, _)| *key);
+    keys.into()
+}
+
+/// The place in `graph.links` of the link `key` names, by `index`
+/// ([`link_index`]).
+fn find(index: &[(LinkKey, usize)], key: LinkKey) -> Option<usize> {
+    let at = index.binary_search_by_key(&key, |(k, _)| *k).ok()?;
+    Some(index[at].1)
 }
 
 /// How much flows through each of `count` nodes: the most into or out of
@@ -641,7 +661,7 @@ pub fn Sankey(props: SankeyProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let link_items = computed(move || {
         let dim = dim.get().0.clamp(0.0, 1.0).to_bits();
         graph.with(|g| match g {
-            Some(g) => link_keys(g).into_iter().map(|k| (k, dim)).collect(),
+            Some(g) => link_keys(g).into_iter().map(|(k, _)| (k, dim)).collect(),
             None => Vec::new(),
         })
     });
@@ -662,9 +682,11 @@ pub fn Sankey(props: SankeyProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         move || classes.with(|c| c.as_ref().and_then(|c| c.get(i).cloned()))
     };
     // A link's classes: those of its place in `links` now.
+    let links_by_key = computed(move || graph.with(|g| g.as_deref().map(link_index)));
     let link_class_of = move |classes: Signal<Option<Shared<[SharedString]>>>, key: LinkKey| {
         move || {
-            let i = graph.with(|g| find(g.as_ref()?, key).map(|l| l.index))?;
+            let at = links_by_key.with(|index| find(index.as_deref()?, key))?;
+            let i = graph.with(|g| g.as_ref()?.links.get(at).map(|l| l.index))?;
             classes.with(|c| c.as_ref().and_then(|c| c.get(i).cloned()))
         }
     };
@@ -802,8 +824,125 @@ pub fn Sankey(props: SankeyProps, _cx: Scope<NoEvent>) -> impl IntoElement {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::SankeyLinks;
+pub(in crate::plot) mod tests {
+    use std::{
+        collections::HashMap,
+        hint::black_box,
+        time::{Duration, Instant},
+    };
+
+    use super::{
+        Generator, Graph, Link, LinkKey, NodeLayout, Pose, Ribbon, SankeyLinks, find,
+        layout::LinkLayout, link_index, link_keys,
+    };
+
+    /// The place in `graph.links` of the link `key` names, as a scan of
+    /// the links finds it.
+    fn scan(graph: &Graph, key: LinkKey) -> Option<usize> {
+        let (source, target, k) = (key.0 as usize, key.1 as usize, key.2 as usize);
+        graph
+            .links
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.source == source && l.target == target)
+            .nth(k)
+            .map(|(i, _)| i)
+    }
+
+    /// A link found by its key is the one a scan of the links finds (the
+    /// `k`th between its source and target, links worth nothing included);
+    /// the keys are those of the links worth something, in their order;
+    /// and a pose's ribbon of each key is its link's.
+    #[test]
+    fn links_are_found_by_key() {
+        let links: Vec<Link> = [
+            (0, 1, 5.0),
+            (0, 1, 0.0),
+            (1, 2, 2.0),
+            (0, 1, 3.0),
+            (0, 2, 1.0),
+            (1, 2, 4.0),
+        ]
+        .into_iter()
+        .map(|(source, target, value)| Link {
+            source,
+            target,
+            value,
+        })
+        .collect();
+        let graph = Generator {
+            x1: 100.0,
+            y1: 100.0,
+            ..Generator::default()
+        }
+        .layout(3, &links)
+        .unwrap();
+        let index = link_index(&graph);
+        for key in (0..4).flat_map(|s| (0..4).flat_map(move |t| (0..5).map(move |k| (s, t, k)))) {
+            assert_eq!(find(&index, key), scan(&graph, key), "{key:?}");
+        }
+        // The keys as they were made before: a count per pair of nodes.
+        let mut seen = HashMap::<(usize, usize), u32>::new();
+        let mut expected = Vec::new();
+        for (i, link) in graph.links.iter().enumerate() {
+            let k = seen.entry((link.source, link.target)).or_insert(0);
+            if link.value > 0.0 {
+                expected.push(((link.source as u32, link.target as u32, *k), i));
+            }
+            *k += 1;
+        }
+        let keys = link_keys(&graph);
+        assert_eq!(keys, expected);
+        let pose = Pose::of(&graph, 1.0);
+        for &(key, i) in &keys {
+            assert_eq!(
+                pose.ribbon(key),
+                Some(Ribbon::of(&graph, &graph.links[i], 1.0))
+            );
+        }
+        // The link worth nothing draws no ribbon.
+        assert_eq!(pose.ribbon((0, 1, 1)), None);
+        assert_eq!(pose.ribbon((2, 0, 0)), None);
+    }
+
+    /// Every ribbon's lookup of its link in a graph of `n` links: by key,
+    /// then scanning (`bench_plot_lookups`).
+    pub(in crate::plot) fn bench_lookups(n: usize) -> [Duration; 2] {
+        let links = (0..n)
+            .map(|i| LinkLayout {
+                index: i,
+                source: (i * 7) % 32,
+                target: 32 + (i * 13) % 32,
+                value: 1.0,
+                y0: 0.0,
+                y1: 0.0,
+                width: 1.0,
+                source_width: 1.0,
+                target_width: 1.0,
+            })
+            .collect();
+        let graph = Graph {
+            nodes: vec![NodeLayout::default(); 64],
+            links,
+        };
+        let keys: Vec<LinkKey> = link_keys(&graph).into_iter().map(|(k, _)| k).collect();
+        let indexed = {
+            let t = Instant::now();
+            let index = link_index(&graph);
+            for &key in &keys {
+                black_box(find(&index, black_box(key)));
+            }
+            t.elapsed()
+        };
+        let scanned = {
+            let t = Instant::now();
+            for &key in &keys {
+                black_box(scan(&graph, black_box(key)));
+            }
+            t.elapsed()
+        };
+        [indexed, scanned]
+    }
 
     /// Links read as the layout takes them: indices as numbers, a value
     /// that is no number or below zero carrying nothing; a source or target

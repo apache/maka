@@ -381,7 +381,7 @@ struct PiePose {
 impl PiePose {
     /// The pose of row `row`'s slice, if it has one.
     fn slice(&self, row: u32) -> Option<ArcPose> {
-        let s = self.slices.iter().find(|s| s.index == row)?;
+        let s = find_slice(&self.slices, row)?;
         Some(ArcPose::new(self.inner, self.outer, s.start, s.end))
     }
 
@@ -922,17 +922,23 @@ impl<P: Pose> Update<P> {
 /// slice before it ended (the pie's `start` for the first), so it opens
 /// as its neighbours make room.
 fn slice_from(from: &[Slice], row: u32, start: f32) -> (f32, f32) {
-    match from.iter().find(|s| s.index == row) {
-        Some(s) => (s.start, s.end),
-        None => {
-            let at = from
-                .iter()
-                .rev()
-                .find(|s| s.index < row)
-                .map_or(start, |s| s.end);
+    // The slices are in the rows' order (`arcs`, kept by `lerp`): the
+    // first at or after `row` is found by halving, not by a scan, which
+    // every slice's lookup would make quadratic in the rows.
+    let at = from.partition_point(|s| s.index < row);
+    match from.get(at) {
+        Some(s) if s.index == row => (s.start, s.end),
+        _ => {
+            let at = at.checked_sub(1).map_or(start, |i| from[i].end);
             (at, at)
         }
     }
+}
+
+/// Row `row`'s slice among `slices`, in the rows' order (`arcs`).
+fn find_slice(slices: &[Slice], row: u32) -> Option<&Slice> {
+    let at = slices.binary_search_by_key(&row, |s| s.index).ok()?;
+    Some(&slices[at])
 }
 
 /// The edges of the slices of a ring whose gaps are `pad` wide at the
@@ -1186,7 +1192,7 @@ pub fn Pie(props: PieProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         },
         move |row| {
             slices.with_untracked(|all| {
-                let slice = all.iter().find(|s| s.index == row)?;
+                let slice = find_slice(all, row)?;
                 Some(ring.get_untracked().middle(slice))
             })
         },
@@ -1625,12 +1631,75 @@ pub fn Arc(props: ArcProps, _cx: Scope<NoEvent>) -> impl IntoElement {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+pub(in crate::plot) mod tests {
+    use std::{
+        f32::consts::{FRAC_PI_2, PI, TAU},
+        hint::black_box,
+        time::{Duration, Instant},
+    };
 
     use nsh_core::geometry::{AbsoluteLength, DefiniteLength, Percentage, point, px, size};
 
-    use super::{ArcPose, Edges, Outline, PiePose, Pose, Radius, Ring, Shape, Slice, arcs};
+    use super::{
+        ArcPose, Edges, Outline, PiePose, Pose, Radius, Ring, Shape, Slice, arcs, find_slice,
+        slice_from,
+    };
+
+    /// [`slice_from`] as a scan of the slices finds it.
+    fn scan_from(from: &[Slice], row: u32, start: f32) -> (f32, f32) {
+        match from.iter().find(|s| s.index == row) {
+            Some(s) => (s.start, s.end),
+            None => {
+                let at = from
+                    .iter()
+                    .rev()
+                    .find(|s| s.index < row)
+                    .map_or(start, |s| s.end);
+                (at, at)
+            }
+        }
+    }
+
+    /// A slice found by halving the rows' order is the one a scan finds:
+    /// a row's own angles, or for a row with no slice, none where the
+    /// slice before it ends (the pie's start before the first).
+    #[test]
+    fn slice_lookups_match_a_scan() {
+        let values = [0.0, 3.0, f64::NAN, 1.0, 0.0, 0.0, 2.0, -1.0, 5.0, 0.0];
+        let all = arcs(&values, 0.5, TAU + 0.5);
+        for slices in [&all[..], &all[..0], &all[..1], &all[2..], &all[1..3]] {
+            for row in 0..values.len() as u32 + 2 {
+                assert_eq!(
+                    slice_from(slices, row, 0.5),
+                    scan_from(slices, row, 0.5),
+                    "row {row}"
+                );
+                assert_eq!(
+                    find_slice(slices, row),
+                    slices.iter().find(|s| s.index == row),
+                    "row {row}"
+                );
+            }
+        }
+    }
+
+    /// The slices' lookups for every row of a pie of `n` rows: halving,
+    /// then scanning (`bench_plot_lookups`).
+    pub(in crate::plot) fn bench_lookups(n: usize) -> [Duration; 2] {
+        let values: Vec<f64> = (0..n).map(|i| (i % 7) as f64).collect();
+        let slices = arcs(&values, 0.0, TAU);
+        let time = |f: &dyn Fn(u32) -> (f32, f32)| {
+            let t = Instant::now();
+            for row in 0..n as u32 {
+                black_box(f(black_box(row)));
+            }
+            t.elapsed()
+        };
+        [
+            time(&|row| slice_from(&slices, row, 0.0)),
+            time(&|row| scan_from(&slices, row, 0.0)),
+        ]
+    }
 
     fn radius(length: DefiniteLength) -> Radius {
         Radius::of(length)

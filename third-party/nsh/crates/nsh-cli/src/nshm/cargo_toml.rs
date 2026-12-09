@@ -159,6 +159,56 @@ pub(crate) fn relative(from: &Path, to: &Path) -> String {
     }
 }
 
+/// The manifest `text` as its entries: an entry spanning several lines (an
+/// inline table or array opened on its first line) is one item, with its
+/// trimmed lines joined by spaces and its raw lines.
+fn entries(text: &str) -> Vec<(String, Vec<&str>)> {
+    let mut out: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut depth = 0i32;
+    for l in text.lines() {
+        if depth > 0
+            && let Some((joined, raw)) = out.last_mut()
+        {
+            joined.push(' ');
+            joined.push_str(l.trim());
+            raw.push(l);
+        } else {
+            out.push((l.trim().to_owned(), vec![l]));
+        }
+        depth = (depth + open_brackets(l)).max(0);
+    }
+    out
+}
+
+/// How many more `{`/`[` than `}`/`]` the TOML `line` has outside strings
+/// and comments; table headers (`[dependencies]`) balance themselves.
+fn open_brackets(line: &str) -> i32 {
+    let mut depth = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for c in line.chars() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '#' => break,
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth -= 1,
+                _ => {}
+            },
+        }
+    }
+    depth
+}
+
 /// The manifest `text` depending on `package` as `dependency` says, or
 /// `None` when it does already; an error when it takes `package` from
 /// elsewhere.
@@ -172,8 +222,8 @@ pub(crate) fn with_dependency(
     let mut features = dependency.features.clone();
     let mut default_features = true;
     let mut table = String::new();
-    for l in text.lines() {
-        let t = l.trim();
+    for (t, _) in entries(text) {
+        let t = t.as_str();
         if t.starts_with('[') {
             table = t.to_owned();
         }
@@ -199,8 +249,8 @@ pub(crate) fn with_dependency(
     let mut out = Vec::new();
     let mut found = false;
     let mut table = String::new();
-    for l in text.lines() {
-        let t = l.trim();
+    for (t, lines) in entries(text) {
+        let t = t.as_str();
         if t.starts_with('[') {
             table = t.to_owned();
         }
@@ -211,7 +261,7 @@ pub(crate) fn with_dependency(
             }
             bail!("Cargo.toml: [dependencies] already has {package} from elsewhere: `{t}`");
         }
-        out.push(l.to_owned());
+        out.extend(lines.iter().map(|l| (*l).to_owned()));
         if t == "[dependencies]" && !found {
             out.push(line.clone());
             found = true;
@@ -232,16 +282,15 @@ pub(crate) fn without_dependency(text: &str, package: &str) -> Option<String> {
     let mut table = String::new();
     let mut found = false;
     let mut out = Vec::new();
-    for l in text.lines() {
-        let t = l.trim();
+    for (t, lines) in entries(text) {
         if t.starts_with('[') {
-            table = t.to_owned();
+            table = t.clone();
         }
         if table == "[dependencies]" && t.split(['=', ' ']).next() == Some(package) {
             found = true;
             continue;
         }
-        out.push(l);
+        out.extend(lines);
     }
     found.then(|| out.join("\n") + "\n")
 }
@@ -410,5 +459,29 @@ mod tests {
             "[package]\nname = \"app\"\n\n[dependencies]\nnsh-core = \"0.6\"\n"
         );
         assert_eq!(without_dependency(text, "acme"), None);
+    }
+
+    /// #5149: a multi-line inline table is replaced whole, keeping its
+    /// features, and the manifest stays valid TOML.
+    #[test]
+    fn a_multi_line_dependency_is_replaced_whole() {
+        let manifest = "[package]\nname = \"repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nnsh-extra = { version = \"0.8.1\", features = [\n\t\"speech\",\n\t\"camera\",\n\t\"photos\",\n\t\"share\",\n] }\nnsh-core = \"0.8.1\"\nnsh-base = \"0.8.1\"\n";
+        let krate = Dependency {
+            place: Place::Crate {
+                version: "0.9.0".into(),
+            },
+            features: vec![],
+        };
+        let new = with_dependency(manifest, "nsh-extra", &krate)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            new,
+            "[package]\nname = \"repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nnsh-extra = { version = \"0.9.0\", features = [\"speech\", \"camera\", \"photos\", \"share\"] }\nnsh-core = \"0.8.1\"\nnsh-base = \"0.8.1\"\n"
+        );
+        assert_eq!(
+            without_dependency(manifest, "nsh-extra").unwrap(),
+            "[package]\nname = \"repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nnsh-core = \"0.8.1\"\nnsh-base = \"0.8.1\"\n"
+        );
     }
 }

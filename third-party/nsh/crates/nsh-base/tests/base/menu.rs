@@ -2323,3 +2323,101 @@ fn a_held_finger_on_a_nested_trigger_opens_the_inner_menu_alone() {
     app.app.wait_for("Row item").unwrap();
     assert!(!app.app.shows("Chip item"));
 }
+
+/// An enabled `ContextMenu`'s trigger, a disabled one's and a plain view
+/// listening to `onContextMenu`.
+#[component]
+fn LinkTriggers() -> impl IntoElement {
+    let trigger = |label: &'static str| view().w(px(80.0)).h(px(30.0)).child(text(label));
+    view()
+        .child(
+            context_menu()
+                .trigger(trigger("Enabled"))
+                .child(menu_item().child(text("Open"))),
+        )
+        .child(
+            context_menu()
+                .disabled(true)
+                .trigger(trigger("Disabled"))
+                .child(menu_item().child(text("Open"))),
+        )
+        .child(trigger("Plain").on_context_menu(|_: &ContextMenuEvent| {}))
+}
+
+#[test]
+fn the_web_marks_an_enabled_context_menus_trigger_only() {
+    // The web's `contextMenu` gives the trigger the menu of a link inside
+    // it; the other backends have no link menu, so no mark is sent.
+    for (os, marked) in [(Os::Web, 1), (Os::MacOs, 0)] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<LinkTriggers>());
+        config.environment.os = os;
+        let mut app = Headless::start(config).unwrap();
+        let seen = Arc::new(Mutex::new(HashMap::<NodeId, bool>::new()));
+        let log = seen.clone();
+        app.observe(move |_: &str, batch: &nsh_core::MountBatch| {
+            for item in &batch.items {
+                if let MountItem::ViewProps { id, props } = item {
+                    log.lock().unwrap().insert(*id, props.context_menu_trigger);
+                }
+            }
+        });
+        app.first_render().unwrap();
+        app.wait_for("Plain").unwrap();
+        let marks = seen.lock().unwrap().values().filter(|on| **on).count();
+        assert_eq!(marks, marked, "{os:?}");
+    }
+}
+
+/// The warnings logged while the tests run (no other test here logs).
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Capture;
+
+impl log::Log for Capture {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        LOGGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record.args().to_string());
+    }
+
+    fn flush(&self) {}
+}
+
+fn warned_of_no_trigger() -> usize {
+    LOGGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|m| m.contains("`ContextMenu` has no `trigger`"))
+        .count()
+}
+
+#[component]
+fn MenuWithoutTrigger() -> impl IntoElement {
+    // The row passed as children: a slip that type checks.
+    view().child(context_menu().child(view().test_id("row").child(text("Row"))))
+}
+
+#[test]
+fn a_context_menu_without_a_trigger_warns_and_one_with_does_not() {
+    static LOGGER: Capture = Capture;
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Warn);
+    let before = warned_of_no_trigger();
+    let _app = start_on(nsh_testing::windowed_root::<PressableRow>(), Os::Web);
+    assert_eq!(
+        warned_of_no_trigger(),
+        before,
+        "a menu with a trigger warns"
+    );
+    let _app = start_on(nsh_testing::windowed_root::<MenuWithoutTrigger>(), Os::Web);
+    assert!(
+        warned_of_no_trigger() > before,
+        "a menu without a trigger is silent"
+    );
+}

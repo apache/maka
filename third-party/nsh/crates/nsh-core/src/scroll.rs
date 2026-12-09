@@ -145,8 +145,11 @@ enum Phase {
     /// A touch-style drag: `start` is the offset it began at, `moved` how
     /// far the pointer went since (content follows it).
     Drag { start: Offset, moved: Offset },
-    /// The mouse drags the indicator as a scroll bar's thumb, from offset
-    /// `start`.
+    /// The mouse drags the indicator as a scroll bar's thumb, grabbed
+    /// `start` points along its travel ([`thumb_place`]). The place, not
+    /// the offset: a list measuring the rows the drag reaches changes the
+    /// content's length mid-drag, and the thumb stays under the pointer
+    /// only if each move maps the pointer's place to the range of now.
     Thumb { start: f32 },
     /// Wheel or touchpad input: the last at `last` (ms), `total` points
     /// so far; `gesture` for touchpads (begin / end), not mouse wheels.
@@ -487,6 +490,17 @@ fn span(viewport: f32, total: f32, offset: f32, before: f32, after: f32) -> Opti
     Some((before + INDICATOR_MARGIN + (track - len) * t, len))
 }
 
+/// Where along its `travel` the thumb of a view scrolled to `offset` of
+/// `range` is: the inverse of [`thumb_scroll`], held to the travel (an
+/// overscroll leaves it at an end).
+pub fn thumb_place(offset: Points, range: Points, travel: Points) -> Points {
+    if range.0 > 0.0 {
+        Points((offset.0 / range.0).clamp(0.0, 1.0) * travel.0)
+    } else {
+        Points(0.0)
+    }
+}
+
 /// How far the offset moves when the thumb moves by `d`: the thumb's
 /// `travel` (`track - length`) spans the whole scroll `range`.
 pub fn thumb_scroll(d: Points, range: Points, travel: Points) -> Points {
@@ -500,15 +514,14 @@ pub fn thumb_scroll(d: Points, range: Points, travel: Points) -> Points {
 /// A gesture or animation in flight when the core moves the content by
 /// `d` (`ScrollBy`) moves along, so that it continues from the content it
 /// was on.
-fn shifted(phase: Phase, d: Offset, horizontal: bool) -> Phase {
+fn shifted(phase: Phase, d: Offset) -> Phase {
     match phase {
         Phase::Drag { start, moved } => Phase::Drag {
             start: start + d,
             moved,
         },
-        Phase::Thumb { start } => Phase::Thumb {
-            start: start + d.along(horizontal),
-        },
+        // The thumb stays under the pointer: the next move scrolls to
+        // where it points, past the shift.
         Phase::Animate {
             from,
             to,
@@ -1707,7 +1720,7 @@ pub fn scroll_by(host: &impl ScrollHost, delta: Point<Points>) {
         } else {
             Offset::default().with(s.horizontal, if s.horizontal { dx } else { dy })
         };
-        s.live.phase = shifted(s.live.phase, d, s.horizontal);
+        s.live.phase = shifted(s.live.phase, d);
         s.live.report = true;
         (s.pos(), d)
     }) else {
@@ -2139,8 +2152,11 @@ pub fn hovered(host: &impl ScrollHost) {
 /// The mouse grabbed the view's indicator ([`ScrollState::grabs_thumb`]).
 pub fn thumb_begin(host: &impl ScrollHost) {
     interrupt(host);
-    let grabbed = host.scroll_mut(|s, _| {
-        s.live.phase = Phase::Thumb { start: s.offset() };
+    let grabbed = host.scroll_mut(|s, size| {
+        let travel = s.thumb(size).map_or(Points(0.0), |(_, travel)| travel);
+        let (_, max) = s.limits(size);
+        let start = thumb_place(Points(s.offset()), Points(max), travel).0;
+        s.live.phase = Phase::Thumb { start };
         s.live.shown = host.now();
         s.live.alpha = 1.0;
         s.live.dark = host.dark();
@@ -2154,7 +2170,9 @@ pub fn thumb_begin(host: &impl ScrollHost) {
 
 /// The grabbed indicator was dragged by `moved` since it was grabbed: the
 /// content moves the other way, so the thumb follows the pointer (a
-/// content drag moves the content with it).
+/// content drag moves the content with it). It goes to the offset of the
+/// thumb's place in the range and travel of now, which a list measuring
+/// its rows changes mid-drag.
 pub fn thumb_move(host: &impl ScrollHost, moved: Point<Points>) {
     let (dx, dy) = (moved.x.0, moved.y.0);
     let Phase::Thumb { start } = phase(host) else {
@@ -2170,8 +2188,8 @@ pub fn thumb_move(host: &impl ScrollHost, moved: Point<Points>) {
         } else {
             dx
         };
-        let d = thumb_scroll(Points(d), Points(max), travel).0;
-        Some((start + d).clamp(min, max.max(min)))
+        let to = thumb_scroll(Points(start + d), Points(max), travel).0;
+        Some(to.clamp(min, max.max(min)))
     }) else {
         return;
     };
@@ -3083,7 +3101,6 @@ mod tests {
                 moved: y(5.0),
             },
             y(30.0),
-            false,
         );
         assert_eq!(
             drag,
@@ -3100,14 +3117,15 @@ mod tests {
             momentum: false,
             end: true,
         };
-        let Phase::Animate { from, to, .. } = shifted(anim, y(-20.0), false) else {
+        let Phase::Animate { from, to, .. } = shifted(anim, y(-20.0)) else {
             panic!()
         };
         assert_eq!((from, to), (y(-20.0), y(80.0)));
-        assert_eq!(shifted(Phase::Idle, y(5.0), false), Phase::Idle);
+        assert_eq!(shifted(Phase::Idle, y(5.0)), Phase::Idle);
+        // The thumb stays where the pointer holds it.
         assert_eq!(
-            shifted(Phase::Thumb { start: 10.0 }, y(30.0), false),
-            Phase::Thumb { start: 40.0 }
+            shifted(Phase::Thumb { start: 10.0 }, y(30.0)),
+            Phase::Thumb { start: 10.0 }
         );
     }
 
@@ -3806,6 +3824,33 @@ mod tests {
         let y = host.state.borrow().y.0;
         assert!(reveal(&host, Points(490.0), Points(32.0)).0 > 0.0);
         assert!(host.state.borrow().goal() > y);
+    }
+
+    #[test]
+    fn the_thumb_stays_under_the_pointer_when_the_content_grows_mid_drag() {
+        // A list measures the rows a thumb drag reaches taller than it
+        // guessed: its content doubles mid-drag. The thumb, grabbed half
+        // way down, stays where the pointer holds it (10 points further),
+        // not where the old offset plus the move would put it in the
+        // longer range (near a quarter of the way).
+        let mut s = scroll_state((300.0, 10_000.0), false);
+        s.y = Points(5000.0);
+        let host = TestHost::new(s);
+        let place = |host: &TestHost| {
+            host.scroll(|s, size| {
+                let (_, travel) = s.thumb(size).unwrap();
+                let (_, max) = s.limits(size);
+                thumb_place(s.y, Points(max), travel).0
+            })
+            .unwrap()
+        };
+        let grabbed = place(&host);
+        thumb_begin(&host);
+        host.state.borrow_mut().content = sz(300.0, 20_000.0);
+        thumb_move(&host, pt(0.0, 10.0));
+        let now = place(&host);
+        assert!((now - (grabbed + 10.0)).abs() < 0.5, "{grabbed} -> {now}");
+        thumb_end(&host);
     }
 
     #[test]

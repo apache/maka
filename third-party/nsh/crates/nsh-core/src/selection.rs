@@ -797,34 +797,108 @@ pub fn copy_offset(texts: &impl SelectionTexts, pos: TextPosition) -> u32 {
     if texts.is_empty() || (pos.text == 0 && pos.offset == 0) {
         return 0;
     }
-    let copied = |to: TextPosition| {
-        let before = SelectionModel {
-            anchor: Some(TextPosition { text: 0, offset: 0 }),
-            focus: Some(to),
-            ..SelectionModel::default()
-        };
-        utf16_len(&before.text(texts))
-    };
     if pos.offset > 0 || pos.text >= texts.len() {
-        return copied(pos);
+        return copied_utf16_len_up_to(texts, pos, true);
     }
     // The start of a text: where its part begins in a copy up to its end
     // (after the break before it, a line, a blank line or a tab, and
     // before its marker).
-    let end = utf16_len(texts.content(pos.text));
-    if end > 0 {
-        let own = SelectionModel {
-            anchor: Some(pos),
-            focus: Some(TextPosition::new(pos.text, end)),
-            ..SelectionModel::default()
-        };
-        return copied(TextPosition::new(pos.text, end)) - utf16_len(&own.text(texts));
+    if !texts.content(pos.text).is_empty() {
+        return copied_utf16_len_up_to(texts, TextPosition::new(pos.text, u32::MAX), false);
     }
     // An empty text: a line after what comes before it.
-    match copied(pos) {
+    match copied_utf16_len_up_to(texts, pos, true) {
         0 => 0,
         len => len + 1,
     }
+}
+
+/// The UTF-16 length of the copy of `texts` from `(0, 0)` up to `to`,
+/// matching `utf16_len(&SelectionModel::text)` without building intermediate
+/// row vectors or strings. When `include_last_part` is false, the last
+/// included text's own part (marker and content) is omitted while keeping
+/// the separator before it and its effect on row cell counts.
+fn copied_utf16_len_up_to(
+    texts: &impl SelectionTexts,
+    to: TextPosition,
+    include_last_part: bool,
+) -> u32 {
+    let last_idx = to.text.min(texts.len() - 1);
+    let Some(last) = (0..=last_idx)
+        .rev()
+        .find(|&i| !texts.content(i).is_empty() && (i != to.text || to.offset > 0))
+    else {
+        return 0;
+    };
+
+    let mut total = 0u32;
+    let mut previous: Option<(usize, Bounds<Points>)> = None;
+    let mut prev_row_cells = 0u32;
+    let mut cur_row_cells = 0u32;
+    let mut cur_row_gap = false;
+
+    for i in 0..=last {
+        let content = texts.content(i);
+        let empty = content.is_empty();
+        if empty && previous.is_none() {
+            continue;
+        }
+        let frame = texts.frame(i);
+        let part_len = if empty || (!include_last_part && i == last) {
+            0
+        } else {
+            let mut len = texts.marker(i).map_or(0, |m| utf16_len(m) + 1);
+            len += match texts.attributed(i) {
+                Some(text) => {
+                    let end = if i == to.text { to.offset } else { u32::MAX };
+                    text.copied_utf16_len(0..end)
+                }
+                None => {
+                    let content_len = utf16_len(content);
+                    let end = if i == to.text {
+                        to.offset.min(content_len)
+                    } else {
+                        content_len
+                    };
+                    utf16_len(&texts.copied(i, 0..end))
+                }
+            };
+            len
+        };
+
+        match previous {
+            Some((before, _)) if before + 1 == i && continues(texts, i) => {
+                total += part_len;
+            }
+            Some((_, prev_frame))
+                if prev_frame.top() < frame.bottom() && frame.top() < prev_frame.bottom() =>
+            {
+                cur_row_cells += 1;
+                total += 1 + part_len;
+            }
+            Some((_, prev_frame)) => {
+                if cur_row_gap && cur_row_cells == 1 && prev_row_cells == 1 {
+                    total += 1;
+                }
+                prev_row_cells = cur_row_cells;
+                cur_row_cells = 1;
+                cur_row_gap = frame.top() - prev_frame.bottom() >= BLOCK_BREAK;
+                total += 1 + part_len;
+            }
+            None => {
+                prev_row_cells = 0;
+                cur_row_cells = 1;
+                cur_row_gap = false;
+                total += part_len;
+            }
+        }
+        previous = Some((i, frame));
+    }
+
+    if cur_row_gap && cur_row_cells == 1 && prev_row_cells == 1 {
+        total += 1;
+    }
+    total
 }
 
 /// The payload keys of a selectable view's `onSelectionChange` that carry
@@ -1005,14 +1079,61 @@ pub fn list_texts<T: TextTree>(tree: &T, root: &T::View) -> Vec<ListedText<T::Vi
 /// the order stays; else the texts' indices in their new order, from the
 /// first run's start.
 pub fn reading_order(runs: &[(Bounds<Points>, Range<usize>)]) -> Option<Vec<usize>> {
-    let runs: Vec<_> = runs.iter().filter(|(_, r)| !r.is_empty()).collect();
-    let stacked = runs.iter().enumerate().all(|(i, (a, _))| {
-        runs[i + 1..]
-            .iter()
-            .all(|(b, _)| a.bottom() <= b.top() || b.bottom() <= a.top())
-    });
-    let mut order: Vec<usize> = (0..runs.len()).collect();
-    if stacked {
+    // Zero-allocation O(N) fast path:
+    // - If two adjacent non-empty runs share a row (overlap vertically),
+    //   they do not stack and mount order stands immediately.
+    // - If every non-empty run has `top <= bottom` and sits at or below the
+    //   previous run's bottom, all pairs are non-overlapping and already in
+    //   reading order.
+    let mut prev: Option<(Points, Points)> = None;
+    let mut non_empty = 0usize;
+    let mut in_order = true;
+    let mut all_valid = true;
+    for (frame, range) in runs {
+        if range.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        let top = frame.top();
+        let bottom = frame.bottom();
+        all_valid &= top <= bottom;
+        if let Some((prev_top, prev_bottom)) = prev {
+            if prev_bottom <= top {
+                // Non-overlapping and already in reading order.
+            } else if bottom <= prev_top {
+                in_order = false;
+            } else {
+                return None;
+            }
+        }
+        prev = Some((top, bottom));
+    }
+    if non_empty <= 1 || (in_order && all_valid) {
+        return None;
+    }
+
+    let mut order: Vec<usize> = Vec::with_capacity(non_empty);
+    let mut total_texts = 0usize;
+    for (i, (_, r)) in runs.iter().enumerate() {
+        if !r.is_empty() {
+            order.push(i);
+            total_texts += r.len();
+        }
+    }
+
+    if !all_valid {
+        // Degenerate frames (NaN or negative height): fall back to the exact
+        // pairwise check so semantics match unconditionally.
+        let stacked = order.iter().enumerate().all(|(i, &ai)| {
+            let a = runs[ai].0;
+            order[i + 1..].iter().all(|&bi| {
+                let b = runs[bi].0;
+                a.bottom() <= b.top() || b.bottom() <= a.top()
+            })
+        });
+        if !stacked {
+            return None;
+        }
         order.sort_by(|&a, &b| {
             runs[a]
                 .0
@@ -1020,11 +1141,49 @@ pub fn reading_order(runs: &[(Bounds<Points>, Range<usize>)]) -> Option<Vec<usiz
                 .partial_cmp(&runs[b].0.top())
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+    } else {
+        // Stable sort by `top` in O(M log M), then verify in O(M) that no two
+        // runs overlap vertically (at most one positive-height run per `top`,
+        // and each group's max bottom <= the next group's `top`).
+        order.sort_by(|&a, &b| {
+            runs[a]
+                .0
+                .top()
+                .partial_cmp(&runs[b].0.top())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let first = runs[order[0]].0;
+        let mut cur_top = first.top();
+        let mut max_bottom = first.bottom();
+        for &idx in &order[1..] {
+            let f = runs[idx].0;
+            let top = f.top();
+            let bottom = f.bottom();
+            if top == cur_top {
+                if bottom > cur_top {
+                    if max_bottom > cur_top {
+                        return None;
+                    }
+                    max_bottom = bottom;
+                }
+            } else {
+                if max_bottom > top {
+                    return None;
+                }
+                cur_top = top;
+                max_bottom = bottom;
+            }
+        }
     }
-    if order.iter().enumerate().all(|(i, &o)| i == o) {
+
+    if order.windows(2).all(|w| w[0] < w[1]) {
         return None;
     }
-    Some(order.into_iter().flat_map(|i| runs[i].1.clone()).collect())
+    let mut out = Vec::with_capacity(total_texts);
+    for i in order {
+        out.extend(runs[i].1.clone());
+    }
+    Some(out)
 }
 
 /// Puts `items[start..]` in `order` ([`reading_order`]'s indices).
@@ -1420,15 +1579,39 @@ fn unit_at(
             // copy joins them): a word a wrap cut, or a token whose parts
             // are texts of their own, runs on into the parts around it.
             let (first, last) = line_of(texts, pos.text);
-            let mut line = String::new();
+            if first == last {
+                let mut at = pos.offset;
+                if pos.offset > 0 && pos.offset == utf16_len(content) {
+                    let before = content.chars().next_back().map_or(0, char::len_utf16);
+                    at -= before as u32;
+                }
+                let range = word_range(content, at, granularity == Unit::Token);
+                if range.is_empty() {
+                    return (pos, pos);
+                }
+                return (
+                    TextPosition::new(pos.text, range.start),
+                    TextPosition::new(pos.text, range.end),
+                );
+            }
+            let total_bytes: usize = (first..=last).map(|i| texts.content(i).len()).sum();
+            let mut line = String::with_capacity(total_bytes);
             let mut starts = Vec::with_capacity(last - first + 1);
+            let mut total = 0u32;
+            let mut content_len = 0u32;
             for i in first..=last {
-                starts.push(utf16_len(&line));
-                line.push_str(texts.content(i));
+                starts.push(total);
+                let part = texts.content(i);
+                let part_len = utf16_len(part);
+                if i == pos.text {
+                    content_len = part_len;
+                }
+                total += part_len;
+                line.push_str(part);
             }
             let mut at = starts[pos.text - first] + pos.offset;
             // At a text's end, the character before it, as in a text alone.
-            if pos.offset > 0 && pos.offset == utf16_len(content) {
+            if pos.offset > 0 && pos.offset == content_len {
                 let before = content.chars().next_back().map_or(0, char::len_utf16);
                 at -= before as u32;
             }
@@ -1585,6 +1768,9 @@ fn step(texts: &impl SelectionTexts, pos: TextPosition, forward: bool) -> TextPo
 /// The character after `pos` (`forward`) or before it, and the position on
 /// its other side: a line break between two texts unless the second
 /// continues the first. `None` at the end or the start of the texts.
+/// [`word_step`]'s walk before it carried its byte index; the tests
+/// check the walk against it.
+#[cfg(test)]
 fn char_beside(
     texts: &impl SelectionTexts,
     pos: TextPosition,
@@ -1631,25 +1817,81 @@ fn char_beside(
 /// run of letters, digits and `_`, or one ideograph or kana.
 fn word_step(texts: &impl SelectionTexts, pos: TextPosition, forward: bool) -> TextPosition {
     let is_word = |c: char| CharKind::of(c) == CharKind::Word;
-    let mut at = pos;
-    while let Some((c, next)) = char_beside(texts, at, forward) {
+    // The walk carries its byte index along, so each step costs the
+    // character it passes, not a scan of the text from its start.
+    let mut at = Walk::new(texts, pos);
+    while let Some((c, next)) = at.beside(texts, forward) {
         if is_word(c) || is_spaceless_script(c) {
             break;
         }
         at = next;
     }
-    if let Some((c, next)) = char_beside(texts, at, forward)
+    if let Some((c, next)) = at.beside(texts, forward)
         && is_spaceless_script(c)
     {
-        return next;
+        return next.pos;
     }
-    while let Some((c, next)) = char_beside(texts, at, forward) {
+    while let Some((c, next)) = at.beside(texts, forward) {
         if !is_word(c) {
             break;
         }
         at = next;
     }
-    at
+    at.pos
+}
+
+/// A position with its text's UTF-8 index, for walking character by
+/// character: [`char_beside`] without finding the index again each step.
+#[derive(Clone, Copy)]
+struct Walk {
+    pos: TextPosition,
+    byte: usize,
+}
+
+impl Walk {
+    fn new(texts: &impl SelectionTexts, pos: TextPosition) -> Self {
+        let byte = byte_offset(texts.content(pos.text), pos.offset);
+        Walk { pos, byte }
+    }
+
+    /// As [`char_beside`].
+    fn beside(self, texts: &impl SelectionTexts, forward: bool) -> Option<(char, Walk)> {
+        let content = texts.content(self.pos.text);
+        let c = if forward {
+            content[self.byte..].chars().next()
+        } else {
+            content[..self.byte].chars().next_back()
+        };
+        if let Some(c) = c {
+            let width = c.len_utf16() as u32;
+            let (offset, byte) = if forward {
+                (self.pos.offset + width, self.byte + c.len_utf8())
+            } else {
+                (self.pos.offset - width, self.byte - c.len_utf8())
+            };
+            let pos = TextPosition::new(self.pos.text, offset);
+            return Some((c, Walk { pos, byte }));
+        }
+        let to = if forward {
+            (self.pos.text + 1 < texts.len()).then(|| Walk {
+                pos: TextPosition::new(self.pos.text + 1, 0),
+                byte: 0,
+            })?
+        } else {
+            let i = self.pos.text.checked_sub(1)?;
+            let content = texts.content(i);
+            Walk {
+                pos: TextPosition::new(i, utf16_len(content)),
+                byte: content.len(),
+            }
+        };
+        let joined = continues(texts, if forward { to.pos.text } else { self.pos.text });
+        if joined {
+            to.beside(texts, forward)
+        } else {
+            Some(('\n', to))
+        }
+    }
 }
 
 /// The caret at `pos` (a box of no width, line high, in the texts'
@@ -1997,6 +2239,9 @@ fn grow_token(chars: &[(u32, char)], index: usize, query: bool) -> Option<(usize
 
 /// `text`'s length in UTF-16 code units.
 fn utf16_len(text: &str) -> u32 {
+    if text.is_ascii() {
+        return text.len() as u32;
+    }
     text.chars().map(|c| c.len_utf16() as u32).sum()
 }
 
@@ -2037,6 +2282,145 @@ fn clamp_position(texts: &impl SelectionTexts, pos: TextPosition) -> TextPositio
 mod tests {
     use super::*;
     use crate::geometry::{bounds, point, px, size};
+
+    /// [`word_step`] as it was, finding each character from its text's
+    /// start: the reference the walk must agree with.
+    fn word_step_by_scan(
+        texts: &impl SelectionTexts,
+        pos: TextPosition,
+        forward: bool,
+    ) -> TextPosition {
+        let is_word = |c: char| CharKind::of(c) == CharKind::Word;
+        let mut at = pos;
+        while let Some((c, next)) = char_beside(texts, at, forward) {
+            if is_word(c) || is_spaceless_script(c) {
+                break;
+            }
+            at = next;
+        }
+        if let Some((c, next)) = char_beside(texts, at, forward)
+            && is_spaceless_script(c)
+        {
+            return next;
+        }
+        while let Some((c, next)) = char_beside(texts, at, forward) {
+            if !is_word(c) {
+                break;
+            }
+            at = next;
+        }
+        at
+    }
+
+    /// Mixed scripts, surrogate pairs, punctuation and line breaks over
+    /// texts that join and texts that do not.
+    fn word_texts() -> Fake {
+        let parts = [
+            "hello",
+            " ",
+            "wörld",
+            ", ",
+            "日本語",
+            "😀😀",
+            "foo_bar",
+            "\n",
+            "  ",
+            "a1",
+            "—",
+            "かな",
+            "x",
+            "\u{fffc}",
+            "end.",
+        ];
+        let mut seed = 7u32;
+        let mut texts = Vec::new();
+        for _ in 0..6 {
+            let mut text = String::new();
+            for _ in 0..40 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                text.push_str(parts[(seed >> 16) as usize % parts.len()]);
+            }
+            texts.push(text);
+        }
+        texts.push(String::new());
+        Fake(
+            texts
+                .into_iter()
+                .map(|t| {
+                    (
+                        t,
+                        bounds(point(px(0.0), px(0.0)), size(px(100.0), px(20.0))),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Word movement walks with its byte index; it lands where finding
+    /// each character from the text's start did, from every caret stop.
+    #[test]
+    fn word_steps_agree_with_scanning_each_character() {
+        let texts = word_texts();
+        for i in 0..texts.len() {
+            let content = texts.content(i);
+            let stops: Vec<u32> = std::iter::once(0)
+                .chain(content.chars().scan(0u32, |at, c| {
+                    *at += c.len_utf16() as u32;
+                    Some(*at)
+                }))
+                .collect();
+            for &offset in &stops {
+                let pos = TextPosition::new(i, offset);
+                for forward in [true, false] {
+                    assert_eq!(
+                        word_step(&texts, pos, forward),
+                        word_step_by_scan(&texts, pos, forward),
+                        "text {i} offset {offset} forward {forward}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Times a word step across a 10k-character text, the walk against
+    /// the scan: `cargo test -p nsh-core --release word_step_timing --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn word_step_timing() {
+        let frame = bounds(point(px(0.0), px(0.0)), size(px(100.0), px(20.0)));
+        for (name, word, gap) in [
+            ("ascii", "word", " "),
+            ("ascii punct", "w", " -- ,, .. ;; !! "),
+            ("cjk+latin", "naïve", "。 "),
+        ] {
+            let mut text = String::new();
+            while text.chars().count() < 10_000 {
+                text.push_str(word);
+                text.push_str(gap);
+            }
+            let texts = Fake(vec![(text.clone(), frame)]);
+            let len = utf16_len(&text);
+            let run = |f: &dyn Fn(TextPosition) -> TextPosition| {
+                let start = std::time::Instant::now();
+                let mut steps = 0u32;
+                let mut pos = TextPosition::new(0, 0);
+                while pos.offset < len {
+                    pos = f(pos);
+                    steps += 1;
+                }
+                (start.elapsed(), steps)
+            };
+            let (walk, steps) = run(&|p| word_step(&texts, p, true));
+            let (scan, scan_steps) = run(&|p| word_step_by_scan(&texts, p, true));
+            assert_eq!(steps, scan_steps);
+            println!(
+                "{name}: {steps} word steps over {len} units; per step walk {:?}, scan {:?}",
+                walk / steps,
+                scan / steps
+            );
+        }
+    }
 
     /// Texts set in a monospace font: each character is 8pt wide, lines
     /// break at '\n' and are 20pt high.
@@ -3477,5 +3861,637 @@ mod tests {
             model.text(&texts),
             "ide section title above two tags\nStatus:\tReady"
         );
+    }
+
+    #[test]
+    fn reading_order_matches_pairwise_reference_across_edge_cases() {
+        fn reference(runs: &[(Bounds<Points>, Range<usize>)]) -> Option<Vec<usize>> {
+            let runs: Vec<_> = runs.iter().filter(|(_, r)| !r.is_empty()).collect();
+            let stacked = runs.iter().enumerate().all(|(i, (a, _))| {
+                runs[i + 1..]
+                    .iter()
+                    .all(|(b, _)| a.bottom() <= b.top() || b.bottom() <= a.top())
+            });
+            let mut order: Vec<usize> = (0..runs.len()).collect();
+            if stacked {
+                order.sort_by(|&a, &b| {
+                    runs[a]
+                        .0
+                        .top()
+                        .partial_cmp(&runs[b].0.top())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            if order.iter().enumerate().all(|(i, &o)| i == o) {
+                return None;
+            }
+            Some(order.into_iter().flat_map(|i| runs[i].1.clone()).collect())
+        }
+
+        type Run = (Bounds<Points>, Range<usize>);
+        let f = |y: f32, h: f32| bounds(point(px(0.0), px(y)), size(px(100.0), px(h)));
+        let cases: &[(&str, Vec<Run>)] = &[
+            ("empty", vec![]),
+            (
+                "only_empty_ranges",
+                vec![(f(20.0, 10.0), 0..0), (f(0.0, 10.0), 0..0)],
+            ),
+            ("single", vec![(f(10.0, 20.0), 0..3)]),
+            ("single_nan", vec![(f(f32::NAN, 10.0), 0..2)]),
+            (
+                "non_adjacent_overlap",
+                vec![
+                    (f(0.0, 10.0), 0..1),
+                    (f(20.0, 10.0), 1..2),
+                    (f(5.0, 10.0), 2..3),
+                ],
+            ),
+            (
+                "zero_height_after_tall_same_top_in_order",
+                vec![(f(10.0, 10.0), 0..1), (f(10.0, 0.0), 1..2)],
+            ),
+            (
+                "zero_height_before_tall_same_top_in_order",
+                vec![(f(10.0, 0.0), 0..1), (f(10.0, 10.0), 1..2)],
+            ),
+            (
+                "zero_height_after_tall_same_top_reordered_preserves_stability",
+                vec![
+                    (f(10.0, 10.0), 0..2),
+                    (f(10.0, 0.0), 2..3),
+                    (f(0.0, 5.0), 3..4),
+                ],
+            ),
+            (
+                "zero_height_before_tall_same_top_reordered",
+                vec![
+                    (f(10.0, 0.0), 0..1),
+                    (f(10.0, 10.0), 1..3),
+                    (f(0.0, 5.0), 3..4),
+                ],
+            ),
+            (
+                "zero_height_tie_with_overlapping_third",
+                vec![
+                    (f(10.0, 10.0), 0..1),
+                    (f(10.0, 0.0), 1..2),
+                    (f(15.0, 10.0), 2..3),
+                ],
+            ),
+            (
+                "two_tall_same_top_with_earlier_third",
+                vec![
+                    (f(10.0, 10.0), 0..1),
+                    (f(10.0, 5.0), 1..2),
+                    (f(0.0, 5.0), 2..3),
+                ],
+            ),
+            (
+                "neg_zero_and_pos_zero_stability",
+                vec![
+                    (f(0.0, 0.0), 0..1),
+                    (f(-0.0, 10.0), 1..2),
+                    (f(-10.0, 5.0), 2..3),
+                ],
+            ),
+            (
+                "negative_height_degenerate",
+                vec![(f(50.0, -10.0), 0..1), (f(10.0, 10.0), 1..2)],
+            ),
+            (
+                "nan_height_stacked_below",
+                vec![(f(20.0, f32::NAN), 0..1), (f(0.0, 10.0), 1..2)],
+            ),
+            (
+                "nan_top",
+                vec![(f(0.0, 10.0), 0..1), (f(f32::NAN, 10.0), 1..2)],
+            ),
+            (
+                "infinities",
+                vec![(f(10.0, 5.0), 0..1), (f(f32::NEG_INFINITY, 0.0), 1..2)],
+            ),
+        ];
+        for (name, runs) in cases {
+            assert_eq!(reading_order(runs), reference(runs), "case {name}");
+        }
+
+        // Randomized equivalence check across 500 cases.
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..500 {
+            let count = (next() % 10) as usize;
+            let mut runs = Vec::with_capacity(count);
+            let mut cursor = 0usize;
+            for _ in 0..count {
+                let len = match next() % 5 {
+                    0 => 0,
+                    1 => 2,
+                    _ => 1,
+                };
+                let top = ((next() % 12) as f32 - 2.0) * 5.0;
+                let h = match next() % 6 {
+                    0 => 0.0,
+                    1 => 5.0,
+                    2 => 10.0,
+                    _ => 4.0,
+                };
+                runs.push((f(top, h), cursor..cursor + len));
+                cursor += len;
+            }
+            assert_eq!(
+                reading_order(&runs),
+                reference(&runs),
+                "random case {case}: {runs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unit_at_matches_across_continued_segments_and_unicode() {
+        // Single-text fast path: ASCII, CJK, emoji surrogate pairs, line end, empty.
+        let single = Fake::new(&[
+            ("hello 世界 😀world", (0.0, 0.0, 300.0, 20.0)),
+            ("", (0.0, 20.0, 300.0, 20.0)),
+        ]);
+        assert_eq!(
+            unit_at(&single, pos(0, 2), Unit::Word),
+            (pos(0, 0), pos(0, 5))
+        );
+        assert_eq!(
+            unit_at(&single, pos(0, 6), Unit::Word),
+            (pos(0, 6), pos(0, 7))
+        );
+        // Emoji at UTF-16 offset 9..11, "world" at 11..16; end of text selects "world".
+        assert_eq!(
+            unit_at(&single, pos(0, 9), Unit::Word),
+            (pos(0, 9), pos(0, 11))
+        );
+        assert_eq!(
+            unit_at(&single, pos(0, 16), Unit::Word),
+            (pos(0, 11), pos(0, 16))
+        );
+        assert_eq!(
+            unit_at(&single, pos(1, 0), Unit::Word),
+            (pos(1, 0), pos(1, 0))
+        );
+
+        // Multi-segment continued line with emoji and an empty middle segment.
+        let wrapped = Wrapped(
+            Fake::new(&[
+                ("pre https://ex", (0.0, 0.0, 120.0, 20.0)),
+                ("", (0.0, 20.0, 120.0, 20.0)),
+                ("ample.com/a-b 😀tail", (0.0, 40.0, 160.0, 20.0)),
+            ]),
+            vec![false, true, true],
+        );
+        assert_eq!(
+            unit_at(&wrapped, pos(0, 13), Unit::Token),
+            (pos(0, 4), pos(2, 13))
+        );
+        assert_eq!(
+            unit_at(&wrapped, pos(0, 14), Unit::Word),
+            (pos(0, 12), pos(2, 5))
+        );
+        assert_eq!(
+            unit_at(&wrapped, pos(2, 20), Unit::Word),
+            (pos(2, 16), pos(2, 20))
+        );
+    }
+
+    #[test]
+    fn copied_utf16_len_matches_copied_text() {
+        let mut plain_ascii = AttributedText::default();
+        plain_ascii.push("Hello, world! 123", crate::ResolvedTextStyle::default());
+
+        let mut unicode = AttributedText::default();
+        unicode.push("a😀中🚀b", crate::ResolvedTextStyle::default());
+
+        let mut attachments_only = AttributedText::default();
+        attachments_only.push("a\u{FFFC}😀\u{FFFC}b", crate::ResolvedTextStyle::default());
+
+        let mut with_copies_and_hidden = AttributedText::default();
+        let shown = crate::ResolvedTextStyle::default();
+        let hidden = crate::ResolvedTextStyle {
+            hidden: true,
+            ..Default::default()
+        };
+        with_copies_and_hidden.push("a", shown);
+        with_copies_and_hidden.push("\u{FFFC}x", hidden);
+        with_copies_and_hidden.push("😀\u{FFFC}", shown);
+        with_copies_and_hidden.push("\u{FFFC}", shown);
+        with_copies_and_hidden.push("hide", hidden);
+        with_copies_and_hidden.push("z", shown);
+        with_copies_and_hidden.copy_texts = vec![
+            crate::text::AttachmentCopyText {
+                index: 1,
+                text: "hidden_copy".into(),
+            },
+            crate::text::AttachmentCopyText {
+                index: 5,
+                text: "$x^2$🚀".into(),
+            },
+        ];
+
+        for (name, text) in [
+            ("ascii", &plain_ascii),
+            ("unicode", &unicode),
+            ("attachments_only", &attachments_only),
+            ("copies_and_hidden", &with_copies_and_hidden),
+        ] {
+            let max = utf16_len(&text.text) + 2;
+            for start in 0..=max {
+                for end in 0..=max {
+                    let expected = utf16_len(&text.copied_text(start..end));
+                    let actual = text.copied_utf16_len(start..end);
+                    assert_eq!(actual, expected, "{name} range {start}..{end}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_offset_matches_model_text_across_layouts_and_rich_texts() {
+        fn reference(texts: &impl SelectionTexts, pos: TextPosition) -> u32 {
+            if texts.is_empty() || (pos.text == 0 && pos.offset == 0) {
+                return 0;
+            }
+            let copied = |to: TextPosition| {
+                let before = SelectionModel {
+                    anchor: Some(TextPosition { text: 0, offset: 0 }),
+                    focus: Some(to),
+                    ..SelectionModel::default()
+                };
+                utf16_len(&before.text(texts))
+            };
+            if pos.offset > 0 || pos.text >= texts.len() {
+                return copied(pos);
+            }
+            let end = utf16_len(texts.content(pos.text));
+            if end > 0 {
+                let own = SelectionModel {
+                    anchor: Some(pos),
+                    focus: Some(TextPosition::new(pos.text, end)),
+                    ..SelectionModel::default()
+                };
+                return copied(TextPosition::new(pos.text, end)) - utf16_len(&own.text(texts));
+            }
+            match copied(pos) {
+                0 => 0,
+                len => len + 1,
+            }
+        }
+
+        struct ComplexEntry {
+            text: AttributedText,
+            frame: Bounds<Points>,
+            continues: bool,
+            marker: Option<&'static str>,
+        }
+        struct Complex {
+            entries: Vec<ComplexEntry>,
+            expose_attributed: bool,
+        }
+        impl SelectionTexts for Complex {
+            fn len(&self) -> usize {
+                self.entries.len()
+            }
+            fn content(&self, i: usize) -> &str {
+                &self.entries[i].text.text
+            }
+            fn copied(&self, i: usize, range: Range<u32>) -> String {
+                self.entries[i].text.copied_text(range)
+            }
+            fn attributed(&self, i: usize) -> Option<&AttributedText> {
+                self.expose_attributed.then_some(&self.entries[i].text)
+            }
+            fn frame(&self, i: usize) -> Bounds<Points> {
+                self.entries[i].frame
+            }
+            fn offset_at(&self, _: usize, _: Point<Points>) -> u32 {
+                0
+            }
+            fn continues(&self, i: usize) -> bool {
+                self.entries[i].continues
+            }
+            fn marker(&self, i: usize) -> Option<&str> {
+                self.entries[i].marker
+            }
+        }
+
+        let plain = |s: &str| {
+            let mut t = AttributedText::default();
+            t.push(s, crate::ResolvedTextStyle::default());
+            t
+        };
+        let mut rich_hidden_attach = AttributedText::default();
+        rich_hidden_attach.push("A", crate::ResolvedTextStyle::default());
+        rich_hidden_attach.push(
+            "secret",
+            crate::ResolvedTextStyle {
+                hidden: true,
+                ..Default::default()
+            },
+        );
+        rich_hidden_attach.push("\u{FFFC}😀", crate::ResolvedTextStyle::default());
+        rich_hidden_attach
+            .copy_texts
+            .push(crate::text::AttachmentCopyText {
+                index: 7,
+                text: "[img]".into(),
+            });
+
+        let fr = |x: f32, y: f32, w: f32, h: f32| bounds(point(px(x), px(y)), size(px(w), px(h)));
+        let make_entries = || {
+            vec![
+                // Leading empty text
+                ComplexEntry {
+                    text: plain(""),
+                    frame: fr(0.0, 0.0, 200.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+                // Bullet item with marker
+                ComplexEntry {
+                    text: plain("First item"),
+                    frame: fr(20.0, 30.0, 200.0, 20.0),
+                    continues: false,
+                    marker: Some("•"),
+                },
+                // Continuation of bullet item
+                ComplexEntry {
+                    text: plain(" continued"),
+                    frame: fr(20.0, 50.0, 200.0, 20.0),
+                    continues: true,
+                    marker: None,
+                },
+                // Empty text between non-empty texts (with block gap)
+                ComplexEntry {
+                    text: plain(""),
+                    frame: fr(0.0, 90.0, 200.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+                // Rich text with hidden span, attachment copy_text, and emoji (block gap above)
+                ComplexEntry {
+                    text: rich_hidden_attach.clone(),
+                    frame: fr(0.0, 130.0, 200.0, 20.0),
+                    continues: false,
+                    marker: Some("2."),
+                },
+                // Table row with block gap above: cell 1 and cell 2 share a row
+                ComplexEntry {
+                    text: plain("Col1"),
+                    frame: fr(0.0, 170.0, 80.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+                ComplexEntry {
+                    text: plain("Col2"),
+                    frame: fr(100.0, 170.0, 80.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+                // Single-cell row with block gap after 2-cell row (no blank line!)
+                ComplexEntry {
+                    text: plain("After table"),
+                    frame: fr(0.0, 210.0, 200.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+                // Attachment-only non-empty content whose copied() is empty, with marker
+                ComplexEntry {
+                    text: plain("\u{FFFC}"),
+                    frame: fr(0.0, 250.0, 200.0, 20.0),
+                    continues: false,
+                    marker: Some("-"),
+                },
+                // Trailing empty texts
+                ComplexEntry {
+                    text: plain(""),
+                    frame: fr(0.0, 290.0, 200.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+                ComplexEntry {
+                    text: plain(""),
+                    frame: fr(0.0, 330.0, 200.0, 20.0),
+                    continues: false,
+                    marker: None,
+                },
+            ]
+        };
+
+        for expose_attributed in [true, false] {
+            let texts = Complex {
+                entries: make_entries(),
+                expose_attributed,
+            };
+            for t in 0..=texts.len() {
+                let max_off = if t < texts.len() {
+                    utf16_len(texts.content(t)) + 2
+                } else {
+                    2
+                };
+                for off in 0..=max_off {
+                    let p = pos(t, off);
+                    assert_eq!(
+                        copy_offset(&texts, p),
+                        reference(&texts, p),
+                        "expose_attributed={expose_attributed}, pos={p:?}"
+                    );
+                }
+            }
+        }
+
+        // Edge case: all empty texts, and attachment-only followed by empty text.
+        let all_empty = Fake::new(&[
+            ("", (0.0, 0.0, 100.0, 20.0)),
+            ("", (0.0, 30.0, 100.0, 20.0)),
+        ]);
+        for t in 0..=2 {
+            for off in 0..=2 {
+                let p = pos(t, off);
+                assert_eq!(copy_offset(&all_empty, p), reference(&all_empty, p));
+            }
+        }
+        let attach_then_empty = Fake::new(&[
+            ("\u{FFFC}", (0.0, 0.0, 100.0, 20.0)),
+            ("", (0.0, 30.0, 100.0, 20.0)),
+        ]);
+        for t in 0..=2 {
+            for off in 0..=2 {
+                let p = pos(t, off);
+                assert_eq!(
+                    copy_offset(&attach_then_empty, p),
+                    reference(&attach_then_empty, p)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_selection_hot_paths() {
+        use std::{hint::black_box, time::Instant};
+
+        fn bench_us(label: &str, min_iters: usize, mut f: impl FnMut()) {
+            // Warmup once
+            f();
+            let mut samples = Vec::new();
+            let mut batch = 1usize;
+            // Calibrate batch size so each sample takes at least ~5 ms
+            loop {
+                let start = Instant::now();
+                for _ in 0..batch {
+                    f();
+                }
+                let elapsed = start.elapsed();
+                if elapsed.as_micros() >= 5_000 || batch >= 100_000 {
+                    samples.push(elapsed.as_secs_f64() * 1e6 / batch as f64);
+                    break;
+                }
+                batch = (batch * 4).min(100_000);
+            }
+            let target_samples = min_iters.max(7);
+            for _ in 1..target_samples {
+                let start = Instant::now();
+                for _ in 0..batch {
+                    f();
+                }
+                let elapsed = start.elapsed();
+                samples.push(elapsed.as_secs_f64() * 1e6 / batch as f64);
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let median = samples[samples.len() / 2];
+            let min = samples[0];
+            eprintln!(
+                "{label:<46} median={median:>10.3} us  min={min:>10.3} us  (batch={batch}, n={})",
+                samples.len()
+            );
+        }
+
+        let frame = |x: f32, y: f32, h: f32| bounds(point(px(x), px(y)), size(px(300.0), px(h)));
+
+        for &n in &[500usize, 2_000, 5_000, 20_000] {
+            let in_order: Vec<_> = (0..n)
+                .map(|i| (frame(0.0, i as f32 * 24.0, 20.0), i..i + 1))
+                .collect();
+            bench_us(&format!("reading_order/stacked_in_order/{n}"), 7, || {
+                black_box(reading_order(black_box(&in_order)));
+            });
+        }
+
+        for &n in &[500usize, 2_000, 5_000, 20_000] {
+            // Recycled cells: rotated by n/3 so every cell is stacked but out of mount order.
+            let rotated: Vec<_> = (0..n)
+                .map(|i| {
+                    let row = (i + n / 3) % n;
+                    (frame(0.0, row as f32 * 24.0, 20.0), i..i + 1)
+                })
+                .collect();
+            bench_us(&format!("reading_order/stacked_recycled/{n}"), 7, || {
+                black_box(reading_order(black_box(&rotated)));
+            });
+        }
+
+        for &n in &[500usize, 2_000, 20_000] {
+            let row: Vec<_> = (0..n)
+                .map(|i| (frame(i as f32 * 40.0, 0.0, 20.0), i..i + 1))
+                .collect();
+            bench_us(&format!("reading_order/horizontal_row/{n}"), 7, || {
+                black_box(reading_order(black_box(&row)));
+            });
+        }
+
+        // unit_at: single text vs long continued wrapped line
+        let single = Fake::new(&[(
+            "The quick brown fox jumps over the lazy dog in a selectable view paragraph.",
+            (0.0, 0.0, 600.0, 20.0),
+        )]);
+        bench_us("unit_at/single_text_word", 9, || {
+            black_box(unit_at(black_box(&single), pos(0, 22), Unit::Word));
+        });
+
+        for &segs in &[200usize, 1_000, 4_000] {
+            let parts: Vec<(&str, Frame, bool)> = (0..segs)
+                .map(|i| {
+                    (
+                        "segment_word_16 ",
+                        (0.0, i as f32 * 20.0, 200.0, 20.0),
+                        i > 0,
+                    )
+                })
+                .collect();
+            let wrapped = Wrapped(
+                Fake::new(&parts.iter().map(|&(s, f, _)| (s, f)).collect::<Vec<_>>()),
+                parts.iter().map(|&(_, _, c)| c).collect(),
+            );
+            let mid = TextPosition::new(segs / 2, 4);
+            bench_us(&format!("unit_at/continued_segments/{segs}"), 7, || {
+                black_box(unit_at(black_box(&wrapped), mid, Unit::Word));
+            });
+        }
+
+        // copy_offset on Rich (AttributedText, production path on macOS/Linux/Windows/iOS/CellTexts)
+        for &n in &[500usize, 2_000, 5_000] {
+            let items: Vec<_> = (0..n)
+                .map(|i| {
+                    let s = format!("Message #{i}: This is a selectable chat line with text.");
+                    let mut t = AttributedText::default();
+                    t.push(&s, crate::ResolvedTextStyle::default());
+                    (t, if i % 5 == 0 { Some("•") } else { None })
+                })
+                .collect();
+            let rich_texts = Rich(items, 10.0);
+            bench_us(&format!("copy_offset/rich_ascii_start/{n}"), 7, || {
+                black_box(copy_offset(black_box(&rich_texts), pos(n - 1, 0)));
+            });
+            bench_us(&format!("copy_offset/rich_ascii_mid/{n}"), 7, || {
+                black_box(copy_offset(black_box(&rich_texts), pos(n - 1, 15)));
+            });
+        }
+
+        {
+            let n = 2_000usize;
+            let items: Vec<_> = (0..n)
+                .map(|i| {
+                    let s = format!("第{i}条消息：你好世界 😀 这是一段中文和emoji混合的测试文本");
+                    let mut t = AttributedText::default();
+                    t.push(&s, crate::ResolvedTextStyle::default());
+                    (t, None)
+                })
+                .collect();
+            let rich_cjk = Rich(items, 10.0);
+            bench_us("copy_offset/rich_cjk_start/2000", 7, || {
+                black_box(copy_offset(black_box(&rich_cjk), pos(n - 1, 0)));
+            });
+            bench_us("copy_offset/rich_cjk_mid/2000", 7, || {
+                black_box(copy_offset(black_box(&rich_cjk), pos(n - 1, 12)));
+            });
+        }
+
+        {
+            let n = 2_000usize;
+            let owned: Vec<String> = (0..n)
+                .map(|i| format!("Message #{i}: This is a selectable chat line with text."))
+                .collect();
+            let spec: Vec<(&str, Frame)> = owned
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.as_str(), (0.0, i as f32 * 30.0, 400.0, 20.0)))
+                .collect();
+            let fake_texts = Fake::new(&spec);
+            bench_us("copy_offset/fake_non_attr_start/2000", 7, || {
+                black_box(copy_offset(black_box(&fake_texts), pos(n - 1, 0)));
+            });
+            bench_us("copy_offset/fake_non_attr_mid/2000", 7, || {
+                black_box(copy_offset(black_box(&fake_texts), pos(n - 1, 15)));
+            });
+        }
     }
 }

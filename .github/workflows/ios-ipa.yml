@@ -38,6 +38,7 @@ on:
       - "products/maka/workbench/app/composerCommands.ts"
       - "platform/remote-*/**"
       - "third-party/nsh/**"
+      - "third-party/nsh-system-controls/**"
       - "third-party/reqwest/**"
       - "third-party/image-webp/**"
       - "tools/ui-build/**"

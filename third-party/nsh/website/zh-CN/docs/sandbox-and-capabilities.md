@@ -256,6 +256,10 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 
 `"audio": true` 允许应用出声（[`Sound` 和 `AudioPlayer`](../modules/nsh.md#sound)）。远程音源还需要 `network` 授权其主机。
 
+### `mediaLibrary`
+
+`"mediaLibrary": true` 允许图片、视频和声音的来源使用 Android MediaStore 条目（`content://media/…`），例如相册应用列出的照片和视频。Android 仍会按应用自己的媒体权限（`READ_MEDIA_*`）逐项检查，所以这项能力不会多给系统没有授予的访问。其他 `content://` 提供方仍被拒绝，因为它们可能暴露其他应用的文件。没有 `capabilities` 的应用本来就能加载这些条目。
+
 ### `notifications`
 
 `"notifications": true` 允许应用显示系统通知并设置应用图标的角标（[`Notifications`](../modules/nsh.md#notifications)）。需要询问的系统仍会向用户请求一次权限。

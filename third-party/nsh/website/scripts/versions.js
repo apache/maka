@@ -23,7 +23,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fetchReleases, releasesDigest } from '../src/lib/releases.js';
+import { fetchAllReleases, releasesDigest } from '../src/lib/releases.js';
 
 const website = fileURLToPath(new URL('..', import.meta.url));
 const root = resolve(website, '..');
@@ -88,7 +88,7 @@ if (!catalog && process.env.NSH_REQUIRE_SHOWCASES) {
 }
 
 // The release notes: an edited note has to reach the root's page too.
-const notes = releasesDigest(await fetchReleases());
+const notes = releasesDigest((await fetchAllReleases()).filter((item) => !item.draft));
 
 // Machine translations are the root's alone (`src/lib/locales.ts`).
 const translations = (() => {

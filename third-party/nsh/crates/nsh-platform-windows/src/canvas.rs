@@ -3806,10 +3806,16 @@ mod tests {
             let whole = record(&gfx, &ops, 0, &args, &images, &mut text).unwrap();
             let head = record(&gfx, &ops[..at], 0, &args, &images, &mut text).unwrap();
             let tail = record(&gfx, &ops, at, &args, &images, &mut text).unwrap();
-            assert_eq!(
-                pixels(&gfx, &[&head, &tail]),
-                pixels(&gfx, &[&whole]),
-                "alpha {alpha}, color {color:#010x}"
+            // The tail's clip is a layer: its pixels are rounded to 8 bits
+            // before they blend over the head's, where the whole drawing
+            // blends first. A half-covered pixel is then a step apart on a
+            // hardware device (127 and 128), and the same on WARP.
+            let (halves, whole) = (pixels(&gfx, &[&head, &tail]), pixels(&gfx, &[&whole]));
+            let apart = halves.iter().zip(&whole).map(|(a, b)| a.abs_diff(*b));
+            let apart = apart.max().unwrap_or(0);
+            assert!(
+                apart <= 1,
+                "alpha {alpha}, color {color:#010x}: {apart} apart"
             );
         }
         // At zero the transparent stroke paints nothing; the later stroke

@@ -564,31 +564,88 @@ export function LiveImage(props: {
   onError?(event: { message: string }): void;
   style?: StyleProp<ViewStyle>;
 }) {
-  const src = () => {
-    const frame = props.frame;
-    if (!frame || !frame.mimeType || !frame.dataBase64) return '';
-    return `data:${frame.mimeType};base64,${frame.dataBase64}`;
+  const slots = [signal(''), signal('')];
+  const shown = signal<number | null>(null);
+  let shownSlot: number | null = null;
+  let pendingSlot: number | null = null;
+  const slotSrc = ['', ''];
+
+  const setSlot = (idx: number, uri: string) => {
+    slotSrc[idx] = uri;
+    slots[idx].set(uri);
   };
-  return (
-    <Image
-      src={src()}
-      fadeDuration={0}
-      retainPrevious
-      style={[
-        { width: '100%', height: '100%' },
-        { objectFit: 'contain' },
-        props.style as StyleProp<ImageStyle>,
-      ]}
-      onLoad={({ size }) => {
-        if (props.frame) {
+  const clearAll = () => {
+    pendingSlot = null;
+    shownSlot = null;
+    shown.set(null);
+    setSlot(0, '');
+    setSlot(1, '');
+  };
+
+  effect(() => {
+    const frame = props.frame;
+    if (!frame || !frame.mimeType || !frame.dataBase64) {
+      clearAll();
+      return;
+    }
+    const target = shownSlot === 0 ? 1 : 0;
+    pendingSlot = target;
+    setSlot(target, `data:${frame.mimeType};base64,${frame.dataBase64}`);
+  });
+
+  const renderSlot = (idx: 0 | 1) => {
+    const other = idx === 0 ? 1 : 0;
+    return (
+      <Image
+        src={slots[idx]()}
+        fadeDuration={0}
+        style={[
+          {
+            position: 'absolute',
+            top: 0,
+            right: 0,
+            bottom: 0,
+            left: 0,
+            width: '100%',
+            height: '100%',
+            objectFit: 'contain',
+            pointerEvents: 'none',
+            opacity: shown() === idx ? 1 : 0,
+          },
+          props.style as StyleProp<ImageStyle>,
+        ]}
+        onLoad={({ size }) => {
+          if (!slotSrc[idx]) return;
+          if (pendingSlot === idx) {
+            pendingSlot = null;
+            shownSlot = idx;
+            shown.set(idx);
+            setSlot(other, '');
+          } else if (shownSlot !== idx) {
+            return;
+          }
           props.onLoad?.({ width: size.width, height: size.height });
-        }
-      }}
-      onError={({ message }) => {
-        if (props.frame) {
-          props.onError?.({ message });
-        }
-      }}
-    />
+        }}
+        onError={({ message }) => {
+          if (!slotSrc[idx]) return;
+          if (pendingSlot === idx || shownSlot === idx) {
+            clearAll();
+            props.onError?.({ message });
+          }
+        }}
+      />
+    );
+  };
+
+  return (
+    <View
+      style={[
+        { width: '100%', height: '100%', position: 'relative', overflow: 'hidden' },
+        props.style,
+      ]}
+    >
+      {renderSlot(0)}
+      {renderSlot(1)}
+    </View>
   );
 }

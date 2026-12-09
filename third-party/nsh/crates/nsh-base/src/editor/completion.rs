@@ -488,28 +488,163 @@ struct SnippetSession {
 }
 
 impl SnippetSession {
-    /// Whether every change is inside a placeholder (an insertion at its
-    /// edge included): the walk goes on. An edit outside them ends it.
-    fn contains(&self, changes: &[Change]) -> bool {
-        let stops = match self.implicit_final {
-            true => &self.stops[..self.stops.len().saturating_sub(1)],
-            false => &self.stops[..],
-        };
-        changes.iter().all(|change| {
-            stops
-                .iter()
-                .flatten()
-                .any(|range| change.range.start >= range.start && change.range.end <= range.end)
-        })
+    /// The stops that are real placeholders (excluding an implicit final caret
+    /// at the snippet's end).
+    fn placeholder_stop_count(&self) -> usize {
+        match self.implicit_final {
+            true => self.stops.len().saturating_sub(1),
+            false => self.stops.len(),
+        }
     }
 
-    /// The placeholders moved with `changes`.
-    fn update(&mut self, changes: &[Change]) {
-        for range in self.stops.iter_mut().flatten() {
-            let start = map_offset(changes, range.start, Bias::Right);
-            let end = map_offset(changes, range.end, Bias::Left);
-            *range = start.min(end)..start.max(end);
+    /// Whether `change` (in the text just before it) falls inside a placeholder
+    /// (an insertion at its edge included).
+    fn contains_change(&self, change: &Change) -> bool {
+        self.stops[..self.placeholder_stop_count()]
+            .iter()
+            .flatten()
+            .any(|range| change.range.start >= range.start && change.range.end <= range.end)
+    }
+
+    /// Applies `changes` in order: returns `false` if any change falls outside
+    /// the placeholders (ending the walk), otherwise updates every stop's
+    /// ranges.
+    fn apply(&mut self, changes: &[Change]) -> bool {
+        // An implicit final stop is a caret position after the last placeholder,
+        // never an editable placeholder: typing once the walk reaches it ends
+        // the session immediately, even when the last placeholder touches it.
+        if self.implicit_final && self.at >= self.placeholder_stop_count() {
+            return false;
         }
+        // Forward edits and redo advance monotonically (`c[1].start >=
+        // c[0].start + c[0].new_len` via `Buffer::edit`'s floor); undo replays
+        // edits right-to-left so the second change starts at or before the end
+        // of the first. When touching linked placeholders share an insertion
+        // point, this selects the matching side first.
+        let reversed = changes.len() >= 2
+            && changes[1].range.start < changes[0].range.start + changes[0].new_len;
+        let mut last_owner: Option<(usize, usize)> = None;
+        for change in changes {
+            if !self.contains_change(change) {
+                return false;
+            }
+            if change.range.is_empty() && change.new_len == 0 {
+                continue;
+            }
+            last_owner = self.update_change(change, reversed, last_owner);
+        }
+        true
+    }
+
+    /// Moves every stop's ranges through one `change` (in the text just before
+    /// it). Returns the `(stop_idx, range_idx)` placeholder that owned the
+    /// change, if any.
+    fn update_change(
+        &mut self,
+        change: &Change,
+        reversed: bool,
+        last_owner: Option<(usize, usize)>,
+    ) -> Option<(usize, usize)> {
+        let one = std::slice::from_ref(change);
+        let placeholder_stops = self.placeholder_stop_count();
+        let active_stop = (self.at < placeholder_stops).then_some(self.at);
+
+        // Non-empty replacements/deletions map exact boundaries regardless of
+        // bias; only offsets strictly inside the replaced span depend on it.
+        if !change.range.is_empty() {
+            let contains =
+                |r: &Range<usize>| change.range.start >= r.start && change.range.end <= r.end;
+            let owner = active_stop
+                .and_then(|s| self.stops[s].iter().position(contains).map(|i| (s, i)))
+                .or_else(|| {
+                    (0..placeholder_stops)
+                        .filter(|&s| s != self.at)
+                        .find_map(|s| self.stops[s].iter().position(contains).map(|i| (s, i)))
+                });
+            for range in self.stops.iter_mut().flatten() {
+                let start = map_offset(one, range.start, Bias::Right);
+                let end = map_offset(one, range.end, Bias::Left);
+                *range = start..end.max(start);
+            }
+            return owner;
+        }
+
+        // Empty insertion at `pos`: at most one placeholder expands to include
+        // it (preferring the active stop, falling back to any other real
+        // placeholder containing `pos`); all other ranges stay disjoint.
+        let pos = change.range.start;
+        let pick_in = |stop: usize, skip_last: bool| -> Option<(usize, usize)> {
+            let mut iter = self.stops[stop].iter().enumerate().filter_map(|(i, r)| {
+                ((!skip_last || Some((stop, i)) != last_owner) && (r.start..=r.end).contains(&pos))
+                    .then_some((stop, i))
+            });
+            if reversed {
+                iter.next_back()
+            } else {
+                iter.next()
+            }
+        };
+        let pick_other = |skip_last: bool| -> Option<(usize, usize)> {
+            let mut stops = (0..placeholder_stops).filter(|&s| s != self.at);
+            if reversed {
+                stops.rev().find_map(|s| pick_in(s, skip_last))
+            } else {
+                stops.find_map(|s| pick_in(s, skip_last))
+            }
+        };
+        // When touching linked placeholders share `pos`, prefer one that did
+        // not own the previous change in the same batch.
+        let owner = active_stop
+            .and_then(|s| pick_in(s, true).or_else(|| pick_in(s, false)))
+            .or_else(|| pick_other(true))
+            .or_else(|| pick_other(false));
+        let owner_stop = owner.map_or(self.at, |(stop, _)| stop);
+        let owner_range = owner.map(|(stop, i)| self.stops[stop][i].clone());
+
+        for (stop_idx, stop) in self.stops.iter_mut().enumerate() {
+            let is_implicit_final = self.implicit_final && stop_idx >= placeholder_stops;
+            for (range_idx, range) in stop.iter_mut().enumerate() {
+                let is_owner = owner == Some((stop_idx, range_idx));
+                let (start_bias, end_bias) = if is_owner {
+                    // Expand the owning placeholder inward at both edges
+                    // (including when it is currently empty).
+                    (Bias::Left, Bias::Right)
+                } else if range.start < range.end {
+                    // Non-owning non-empty range: stay clear of adjacent
+                    // insertions (shift right at `start`, do not stretch at
+                    // `end`).
+                    (Bias::Right, Bias::Left)
+                } else if is_implicit_final {
+                    // The implicit final caret never expands; it shifts past
+                    // text inserted at or before it.
+                    (Bias::Right, Bias::Right)
+                } else {
+                    // Non-owner empty range: stay zero-width and outside the
+                    // expanding owner range.
+                    let bias = match &owner_range {
+                        // Owner is non-empty and inserting at its start: stay
+                        // left so we are not pushed inside it.
+                        Some(o) if !o.is_empty() && o.start == pos => Bias::Left,
+                        // Owner is non-empty and inserting at its end: shift
+                        // right so we stay after it.
+                        Some(o) if !o.is_empty() && o.end == pos => Bias::Right,
+                        // Owner is empty at the same point (or no owner):
+                        // earlier stops stay left, later ones move right.
+                        _ if stop_idx < owner_stop
+                            || owner.is_some_and(|(s, o)| stop_idx == s && range_idx < o) =>
+                        {
+                            Bias::Left
+                        }
+                        _ => Bias::Right,
+                    };
+                    (bias, bias)
+                };
+                let start = map_offset(one, range.start, start_bias);
+                let end = map_offset(one, range.end, end_bias);
+                *range = start..end;
+            }
+        }
+        owner
     }
 }
 
@@ -834,8 +969,7 @@ impl Ed {
             let Some(snippet) = inner.snippet.as_mut() else {
                 return;
             };
-            if snippet.contains(changes) {
-                snippet.update(changes);
+            if snippet.apply(changes) {
                 None
             } else {
                 inner.snippet = None;
@@ -1269,7 +1403,7 @@ impl Ed {
             inner.inline_waiting = true;
         }
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             loop {
                 let due = ed.completion.inner.borrow().inline_due;
                 let Some(due) = due else { break };
@@ -1930,5 +2064,442 @@ mod tests {
             edits,
             vec![(0..2, "foo".to_string()), (3..5, "foo".to_string())]
         );
+    }
+
+    struct SnippetWalk {
+        st: State,
+        session: Option<SnippetSession>,
+    }
+
+    impl SnippetWalk {
+        fn new(prefix: &str, source: &str) -> SnippetWalk {
+            let parsed = snippet::Parsed::parse(source);
+            let at = prefix.len();
+            let st = state(&format!("{prefix}{}", parsed.text));
+            let stops: Vec<Vec<Range<usize>>> = parsed
+                .stops()
+                .into_iter()
+                .map(|stop| {
+                    stop.into_iter()
+                        .map(|range| at + range.start..at + range.end)
+                        .collect()
+                })
+                .collect();
+            let first = stops[0].clone();
+            let mut walk = SnippetWalk {
+                st,
+                session: Some(SnippetSession {
+                    stops,
+                    at: 0,
+                    implicit_final: !parsed.has_final(),
+                }),
+            };
+            walk.select(first);
+            walk
+        }
+
+        fn select(&mut self, ranges: impl IntoIterator<Item = Range<usize>>) {
+            let all = ranges
+                .into_iter()
+                .map(|range| Selection::new(range.start, range.end))
+                .collect();
+            self.st.selections = Selections::new(all, 0);
+        }
+
+        fn apply_outcome(&mut self, outcome: Outcome) {
+            if let Outcome::Edited(changes) = outcome {
+                self.st.changed(&changes);
+                if !changes.is_empty()
+                    && self
+                        .session
+                        .as_mut()
+                        .is_some_and(|session| !session.apply(&changes))
+                {
+                    self.session = None;
+                }
+            }
+        }
+
+        fn type_chars(&mut self, text: &str) {
+            for c in text.chars() {
+                let mut buf = [0u8; 4];
+                let s = c.encode_utf8(&mut buf);
+                let outcome = self.st.editing(1, |e| e.insert(s));
+                self.apply_outcome(outcome);
+            }
+        }
+
+        fn run(&mut self, command: super::super::commands::Command) {
+            let outcome = self.st.editing(1, |e| e.run(command));
+            self.apply_outcome(outcome);
+        }
+
+        fn tab(&mut self, back: bool) {
+            let mut end = false;
+            let ranges = {
+                let Some(session) = self.session.as_mut() else {
+                    return;
+                };
+                if back {
+                    if session.at == 0 {
+                        return;
+                    }
+                    session.at -= 1;
+                    Some(session.stops[session.at].clone())
+                } else if session.at + 1 >= session.stops.len() {
+                    end = true;
+                    None
+                } else {
+                    session.at += 1;
+                    Some(session.stops[session.at].clone())
+                }
+            };
+            if end {
+                self.session = None;
+            } else if let Some(ranges) = ranges {
+                self.select(ranges);
+            }
+        }
+
+        fn text(&self) -> String {
+            self.st.buffer.text()
+        }
+
+        fn selected_ranges(&self) -> Vec<Range<usize>> {
+            self.st
+                .selections
+                .all()
+                .iter()
+                .map(Selection::range)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn snippet_placeholder_expands_while_typing_at_either_edge() {
+        use super::super::commands::Command;
+        let mut w = SnippetWalk::new("", "fn ${1:name}(${2:arg}) {}");
+        // Character-by-character replacement and trailing insertions keep the
+        // session alive and expand the active placeholder.
+        w.type_chars("compute");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "fn compute(arg) {}");
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![11..14]);
+        w.tab(true);
+        assert_eq!(w.selected_ranges(), vec![3..10]);
+
+        // Inserting at `range.start` keeps the new prefix inside the active
+        // placeholder rather than pushing its start past the typed chars.
+        w.run(Command::Left { select: false });
+        assert_eq!(w.selected_ranges(), vec![3..3]);
+        w.type_chars("re_");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "fn re_compute(arg) {}");
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![14..17]);
+        w.tab(true);
+        assert_eq!(w.selected_ranges(), vec![3..13]);
+
+        // Appending at `range.end` expands the active placeholder further.
+        w.run(Command::Right { select: false });
+        w.type_chars("_v2");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "fn re_compute_v2(arg) {}");
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![17..20]);
+        w.tab(true);
+        assert_eq!(w.selected_ranges(), vec![3..16]);
+    }
+
+    #[test]
+    fn adjacent_empty_snippet_placeholders_stay_disjoint() {
+        use super::super::commands::Command;
+        // `$1$2` both start at 3..3: typing in `$1` shifts `$2` to 6..6 without
+        // swallowing it, then typing in `$2` leaves `$1` at 3..6.
+        let mut w = SnippetWalk::new("fn ", "$1$2");
+        w.type_chars("foo");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "fn foo");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![3..6], vec![6..6], vec![6..6]]
+        );
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![6..6]);
+        w.type_chars("bar");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "fn foobar");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![3..6], vec![6..9], vec![9..9]]
+        );
+        w.tab(true);
+        assert_eq!(w.selected_ranges(), vec![3..6]);
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![6..9]);
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![9..9]);
+
+        // Skipping empty `$1` to type in `$2` keeps `$1` to the left of `$2`.
+        let mut w = SnippetWalk::new("fn ", "$1$2");
+        w.tab(false);
+        w.type_chars("bar");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![3..3], vec![3..6], vec![6..6]]
+        );
+        w.tab(true);
+        w.type_chars("foo");
+        assert_eq!(w.text(), "fn foobar");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![3..6], vec![6..9], vec![9..9]]
+        );
+
+        // An inactive empty stop immediately before a non-empty active stop
+        // stays outside when inserting at the active stop's start.
+        let mut w = SnippetWalk::new("", "$2${1:a}");
+        w.run(Command::Left { select: false });
+        w.type_chars("xy");
+        assert_eq!(w.text(), "xya");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![0..3], vec![0..0], vec![3..3]]
+        );
+    }
+
+    #[test]
+    fn linked_snippet_placeholders_expand_together_including_touching_ones() {
+        use super::super::commands::Command;
+        // Separated linked placeholders expand together through multi-cursor
+        // edits and remain accurately selected across Tab / Shift+Tab.
+        let mut w = SnippetWalk::new("", "${1:name} = ${1:name}; $2");
+        w.type_chars("item_1");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "item_1 = item_1; ");
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![17..17]);
+        w.type_chars("ok");
+        assert_eq!(w.text(), "item_1 = item_1; ok");
+        w.tab(true);
+        assert_eq!(w.selected_ranges(), vec![0..6, 9..15]);
+
+        // Touching linked placeholders expanding at their trailing edges stay
+        // disjoint rather than overlapping at the shared boundary.
+        let mut w = SnippetWalk::new("", "${1:a}${1:a}");
+        w.type_chars("xyz");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "xyzxyz");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![0..3, 3..6], vec![6..6]]
+        );
+
+        // Touching linked placeholders expanding at their leading edges also
+        // stay disjoint.
+        let mut w = SnippetWalk::new("", "${1:a}${1:a}");
+        w.run(Command::Left { select: false });
+        assert_eq!(w.selected_ranges(), vec![0..0, 1..1]);
+        w.type_chars("bc");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "bcabca");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![0..3, 3..6], vec![6..6]]
+        );
+
+        // Undoing a multi-cursor deletion emits empty insertions right-to-left
+        // and restores both touching placeholder bounds cleanly.
+        let mut w = SnippetWalk::new("", "${1:ab}${1:ab}");
+        w.run(Command::Left { select: false });
+        w.run(Command::Delete);
+        assert_eq!(w.text(), "bb");
+        w.run(Command::Undo);
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "abab");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![0..2, 2..4], vec![4..4]]
+        );
+
+        // Clearing touching linked placeholders to empty (`0..0, 0..0`) and
+        // undoing emits `[0..0 +1, 0..0 +1]`, which must restore both ranges.
+        let mut w = SnippetWalk::new("", "${1:a}${1:a}");
+        w.run(Command::Backspace);
+        assert_eq!(w.text(), "");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![0..0, 0..0], vec![0..0]]
+        );
+        w.run(Command::Undo);
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "aa");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![0..1, 1..2], vec![2..2]]
+        );
+
+        // Two consecutive `Delete`s that empty touching linked placeholders
+        // coalesce into one undo step (`[0..0 +3, 0..0 +1]`); undoing still
+        // keeps both placeholders disjoint and non-empty rather than collapsing
+        // the second one to `4..4`.
+        let mut w = SnippetWalk::new("", "${1:ab}${1:ab}");
+        w.run(Command::Left { select: false });
+        w.run(Command::Delete);
+        w.run(Command::Delete);
+        assert_eq!(w.text(), "");
+        w.run(Command::Undo);
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "abab");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![0..1, 1..4], vec![4..4]]
+        );
+
+        // With separate undo steps, two `Undo`s restore the exact bounds.
+        let mut w = SnippetWalk::new("", "${1:ab}${1:ab}");
+        w.run(Command::Left { select: false });
+        w.run(Command::Delete);
+        w.st.buffer.break_undo_group();
+        w.run(Command::Delete);
+        assert_eq!(w.text(), "");
+        w.run(Command::Undo);
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![0..1, 1..2], vec![2..2]]
+        );
+        w.run(Command::Undo);
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "abab");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![0..2, 2..4], vec![4..4]]
+        );
+    }
+
+    #[test]
+    fn cleared_snippet_placeholder_keeps_expanding_when_retyped() {
+        use super::super::commands::Command;
+        let mut w = SnippetWalk::new("", "fn ${1:name}(${2:arg})");
+        // Clearing the whole default text shrinks the placeholder to 3..3.
+        w.run(Command::Backspace);
+        assert!(w.session.is_some());
+        assert_eq!(w.session.as_ref().unwrap().stops[0], vec![3..3]);
+        w.type_chars("bar");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "fn bar(arg)");
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![7..10]);
+        w.tab(true);
+        assert_eq!(w.selected_ranges(), vec![3..6]);
+
+        // Deleting one char at a time down to 3..3 and typing again keeps the
+        // session alive; deleting past the placeholder's start ends it.
+        w.run(Command::Right { select: false });
+        for _ in 0..3 {
+            w.run(Command::Backspace);
+        }
+        assert!(w.session.is_some());
+        assert_eq!(w.session.as_ref().unwrap().stops[0], vec![3..3]);
+        w.type_chars("quux");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "fn quux(arg)");
+        assert_eq!(w.session.as_ref().unwrap().stops[0], vec![3..7]);
+
+        w.tab(false);
+        w.tab(true);
+        w.run(Command::Backspace);
+        assert!(w.session.is_some());
+        w.run(Command::Backspace);
+        assert!(w.session.is_none());
+    }
+
+    #[test]
+    fn implicit_final_snippet_stop_shifts_without_expanding() {
+        // When a placeholder sits at the end of the snippet, the implicit final
+        // stop shifts past typed text as a zero-width caret and never expands.
+        let mut w = SnippetWalk::new("", "fn ${1:name}");
+        w.type_chars("hello");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "fn hello");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![3..8], vec![8..8]]
+        );
+        // Reaching the implicit final stop still allows Shift+Tab back before
+        // editing, but typing there ends the session immediately.
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![8..8]);
+        w.tab(true);
+        assert_eq!(w.selected_ranges(), vec![3..8]);
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![8..8]);
+        w.type_chars("!");
+        assert!(w.session.is_none());
+
+        // When the implicit final stop is past trailing text, typing there ends
+        // the session immediately.
+        let mut w = SnippetWalk::new("", "fn ${1:name}()");
+        w.type_chars("hello");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![3..8], vec![10..10]]
+        );
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![10..10]);
+        w.type_chars(";");
+        assert!(w.session.is_none());
+
+        // An explicit `$0` stop is a real placeholder and does expand.
+        let mut w = SnippetWalk::new("", "fn ${1:name}() { $0 }");
+        w.type_chars("go");
+        w.tab(false);
+        w.type_chars("ret");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "fn go() { ret }");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![3..5], vec![10..13]]
+        );
+        w.tab(true);
+        assert_eq!(w.selected_ranges(), vec![3..5]);
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![10..13]);
+    }
+
+    #[test]
+    fn editing_an_inactive_snippet_placeholder_expands_it() {
+        // Moving the selection manually to `$2` while `at == 0` and typing 3+
+        // characters expands `$2` and keeps the session alive.
+        let mut w = SnippetWalk::new("", "fn ${1:name}(${2:arg}) {}");
+        w.select(std::iter::once(8..11));
+        w.type_chars("value");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "fn name(value) {}");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![3..7], vec![8..13], vec![17..17]]
+        );
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![8..13]);
+        w.tab(true);
+        assert_eq!(w.selected_ranges(), vec![3..7]);
+
+        // Moving to an inactive empty placeholder adjacent to a later empty
+        // stop expands only the first and pushes the later one right.
+        let mut w = SnippetWalk::new("", "${1:name} $2$3");
+        w.select(std::iter::once(5..5));
+        w.type_chars("foo");
+        assert!(w.session.is_some());
+        assert_eq!(w.text(), "name foo");
+        assert_eq!(
+            w.session.as_ref().unwrap().stops,
+            vec![vec![0..4], vec![5..8], vec![8..8], vec![8..8]]
+        );
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![5..8]);
+        w.tab(false);
+        assert_eq!(w.selected_ranges(), vec![8..8]);
     }
 }

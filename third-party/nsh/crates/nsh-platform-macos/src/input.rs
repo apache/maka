@@ -414,7 +414,7 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
 /// handlers must not run.
 pub(crate) fn removed(surface: &Surface, view: &NshView) {
     let input = &surface.input;
-    if view.state().style.cursor == Cursor::Grabbing {
+    if view.state().style().cursor == Cursor::Grabbing {
         input.cursor_dirty.set(true);
     }
     let inside = |v: &NshView| v.is_within(view.ns());
@@ -532,7 +532,8 @@ pub(crate) fn events_changed(surface: &Rc<Surface>, view: &NshView) {
 /// The view's props changed (`pointerEvents`, `windowResize`, `disabled`).
 pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView, old: &nsh_core::ViewProps) {
     let cursor_affected = {
-        let new = &view.state().props;
+        let s = view.state();
+        let new = s.props();
         old.pointer_events != new.pointer_events
             || old.window_resize != new.window_resize
             || old.accessibility.state.disabled != new.accessibility.state.disabled
@@ -563,9 +564,9 @@ fn release_invalid_control_focus(surface: &Surface, view: &NshView) {
 /// A batch is applied: the keyboard focus leaves a stop, or a field (an
 /// input's, a hosted view) in a view of ours, that it hid
 /// ([`NshView::seen_by_keys`]: `display: none` or `visibility: hidden`
-/// around it), for the root of its window, as it leaves a screen that
-/// hides. AppKit keeps a hidden view focused, and the keys would still act
-/// on what the user cannot see.
+/// around it) or disabled a view around, for the root of its window, as it
+/// leaves a screen that hides. AppKit keeps a hidden view focused, and the
+/// keys would still act on what the user cannot see.
 pub(crate) fn release_hidden_focus(surface: &Surface) {
     for root in std::iter::once(surface.root.clone()).chain(crate::window::roots(surface)) {
         let Some(window) = root.ns().window() else {
@@ -605,7 +606,8 @@ pub(crate) fn release_hidden_focus(surface: &Surface) {
 pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &nsh_core::ViewStyle) {
     release_invalid_control_focus(surface, view);
     let cursor_affected = {
-        let new = &view.state().style;
+        let s = view.state();
+        let new = s.style();
         old.cursor != new.cursor || old.hidden != new.hidden
     };
     if cursor_affected {
@@ -636,7 +638,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             }
             if *block && let Mode::Pan(view) = &p.mode {
                 let view = view.clone();
-                pan_end(surface, &view, &p, false);
+                pan_end(surface, &view, &p, false, false);
                 p.mode = Mode::Free;
             }
             put(surface, p);
@@ -659,10 +661,15 @@ fn cursor_of(cursor: Cursor) -> Option<Cursor> {
 /// The AppKit cursor of `cursor` (AppKit has no public wait, progress or
 /// help cursors: those show the arrow).
 fn ns_cursor(cursor: Cursor) -> Retained<NSCursor> {
-    // Zoom and diagonal resize cursors need macOS 15. They are class
+    // Zoom and frame resize cursors need macOS 15. They are class
     // methods: the metaclass answers for them (the class itself answers
     // for its instances' methods).
     let supported = |sel| NSCursor::class().metaclass().responds_to(sel);
+    if let Some((position, directions)) = frame_resize(cursor)
+        && supported(sel!(frameResizeCursorFromPosition:inDirections:))
+    {
+        return NSCursor::frameResizeCursorFromPosition_inDirections(position, directions);
+    }
     match cursor {
         Cursor::Pointer => NSCursor::pointingHandCursor(),
         Cursor::Text => NSCursor::IBeamCursor(),
@@ -672,29 +679,57 @@ fn ns_cursor(cursor: Cursor) -> Retained<NSCursor> {
         Cursor::NotAllowed => NSCursor::operationNotAllowedCursor(),
         Cursor::ZoomIn if supported(sel!(zoomInCursor)) => NSCursor::zoomInCursor(),
         Cursor::ZoomOut if supported(sel!(zoomOutCursor)) => NSCursor::zoomOutCursor(),
-        // Their replacements are macOS 15's.
+        // The dividers' cursors (arrows on both sides of a bar); their
+        // replacements are macOS 15's. Before macOS 15 the edges' cursors
+        // fall back to them, or to the single arrows.
         #[allow(deprecated)]
-        Cursor::ColResize => NSCursor::resizeLeftRightCursor(),
+        Cursor::ColResize | Cursor::EwResize => NSCursor::resizeLeftRightCursor(),
         #[allow(deprecated)]
-        Cursor::RowResize => NSCursor::resizeUpDownCursor(),
-        Cursor::NwseResize | Cursor::NeswResize
-            if supported(sel!(frameResizeCursorFromPosition:inDirections:)) =>
-        {
-            let position = if cursor == Cursor::NwseResize {
-                NSCursorFrameResizePosition::TopLeft
-            } else {
-                NSCursorFrameResizePosition::TopRight
-            };
-            NSCursor::frameResizeCursorFromPosition_inDirections(
-                position,
-                NSCursorFrameResizeDirections::All,
-            )
-        }
+        Cursor::RowResize | Cursor::NsResize => NSCursor::resizeUpDownCursor(),
+        #[allow(deprecated)]
+        Cursor::NResize => NSCursor::resizeUpCursor(),
+        #[allow(deprecated)]
+        Cursor::SResize => NSCursor::resizeDownCursor(),
+        #[allow(deprecated)]
+        Cursor::EResize => NSCursor::resizeRightCursor(),
+        #[allow(deprecated)]
+        Cursor::WResize => NSCursor::resizeLeftCursor(),
         // macOS 14 keeps the move cursor used before diagonal axes were distinct.
-        Cursor::NwseResize | Cursor::NeswResize => NSCursor::openHandCursor(),
+        Cursor::NwseResize
+        | Cursor::NeswResize
+        | Cursor::NeResize
+        | Cursor::NwResize
+        | Cursor::SeResize
+        | Cursor::SwResize => NSCursor::openHandCursor(),
         Cursor::None => invisible_cursor(),
         _ => NSCursor::arrowCursor(),
     }
+}
+
+/// The macOS 15 frame resize cursor of an edge or corner resize `cursor`:
+/// the edge or corner it moves and whether it goes both ways (CSS's
+/// `ew-resize`) or only outward (`e-resize`). The dividers' `col-resize`
+/// and `row-resize` keep their barred cursors.
+fn frame_resize(
+    cursor: Cursor,
+) -> Option<(NSCursorFrameResizePosition, NSCursorFrameResizeDirections)> {
+    use NSCursorFrameResizeDirections as D;
+    use NSCursorFrameResizePosition as P;
+    Some(match cursor {
+        Cursor::EwResize => (P::Right, D::All),
+        Cursor::NsResize => (P::Top, D::All),
+        Cursor::NwseResize => (P::TopLeft, D::All),
+        Cursor::NeswResize => (P::TopRight, D::All),
+        Cursor::NResize => (P::Top, D::Outward),
+        Cursor::EResize => (P::Right, D::Outward),
+        Cursor::SResize => (P::Bottom, D::Outward),
+        Cursor::WResize => (P::Left, D::Outward),
+        Cursor::NeResize => (P::TopRight, D::Outward),
+        Cursor::NwResize => (P::TopLeft, D::Outward),
+        Cursor::SeResize => (P::BottomRight, D::Outward),
+        Cursor::SwResize => (P::BottomLeft, D::Outward),
+        _ => return None,
+    })
 }
 
 /// A cursor that shows nothing (`cursor: none`).
@@ -719,8 +754,8 @@ fn cursor_at(hit: &Hit) -> Cursor {
         .iter()
         .find_map(|v| {
             let s = v.state();
-            cursor_of(s.style.cursor)
-                .or_else(|| s.props.window_resize.map(resize_cursor))
+            cursor_of(s.style().cursor)
+                .or_else(|| s.props().window_resize.map(resize_cursor))
                 .or_else(|| crate::text::selectable(&s).then_some(Cursor::Text))
                 .or_else(|| {
                     (v == &hit.view
@@ -738,7 +773,7 @@ fn cursor_at(hit: &Hit) -> Cursor {
 fn over_link(surface: &Surface, view: &NshView, x: f32, y: f32) -> bool {
     {
         let s = view.state();
-        if cursor_of(s.style.cursor).is_some()
+        if cursor_of(s.style().cursor).is_some()
             || s.text.as_ref().is_none_or(|t| t.text.links.is_empty())
         {
             return false;
@@ -1195,7 +1230,7 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         x,
         y,
     };
-    let time = event.timestamp() * 1000.0;
+    let time = event_time(event);
     let input = &surface.input;
     // Every button's press and release puts the mouse there, the secondary
     // ones' too: a menu the app opens on a right click without a place
@@ -1434,7 +1469,7 @@ fn context_menu_hop(state: &crate::view::ViewState) -> input::ContextMenuHop {
         listens: state.events.contains(EventKind::ContextMenu),
         field: state.kind == ViewKind::Input,
         selectable_text: crate::text::selectable(state),
-        selectable_view: state.props.selectable_view,
+        selectable_view: state.props().selectable_view,
         press_outside: state.events.contains(EventKind::PressOutside),
     }
 }
@@ -1536,8 +1571,8 @@ fn explicitly_focusable(view: &NshView) -> bool {
     let state = view.state();
     view.id() != ROOT_ID
         && state.kind != ViewKind::Input
-        && !state.props.accessibility.state.disabled
-        && state.props.focusable == Some(true)
+        && !state.props().accessibility.state.disabled
+        && state.props().focusable == Some(true)
         && view.can_target()
 }
 
@@ -1548,7 +1583,7 @@ pub(crate) fn is_key_stop(view: &NshView) -> bool {
     let is_stop = view.try_state().is_some_and(|state| {
         state.kind != ViewKind::Input
             && state
-                .props
+                .props()
                 .focus_stop(state.events.contains(EventKind::Press))
     });
     is_stop && view.can_reach() && view.seen_by_keys()
@@ -1667,16 +1702,16 @@ fn activate(surface: &Surface, node: nsh_core::NodeId, events: nsh_core::EventMa
 pub(crate) fn takes_accessibility_press(surface: &Surface, view: &NshView) -> bool {
     {
         let s = view.state();
-        if s.props.window_control.is_some() && !s.props.accessibility.state.disabled {
+        if s.props().window_control.is_some() && !s.props().accessibility.state.disabled {
             return true;
         }
-        if s.props.accessibility.state.disabled {
+        if s.props().accessibility.state.disabled {
             return false;
         }
         // An `activate` action takes the press, as it does on the other
         // platforms.
         let activate = s
-            .props
+            .props()
             .accessibility
             .actions
             .iter()
@@ -1700,7 +1735,7 @@ pub(crate) fn accessibility_press(surface: &Surface, view: &NshView) -> bool {
         return true;
     }
     // A view standing for a window button acts as that button.
-    let control = view.state().props.window_control;
+    let control = view.state().props().window_control;
     if let Some(control) = control
         && let Some(window) = view.ns().window()
         && let Some(surface) = Surface::with_key(surface.key())
@@ -1723,7 +1758,7 @@ pub(crate) fn accessibility_span_events(
         return None;
     }
     let state = view.try_state()?;
-    if state.props.accessibility.state.disabled {
+    if state.props().accessibility.state.disabled {
         return None;
     }
     state
@@ -1904,6 +1939,22 @@ struct Hit {
     /// The hosted AppKit view the point is on, as picking found it in its
     /// host's stacking order and coordinates.
     native: Option<Retained<objc2_app_kit::NSView>>,
+    /// The innermost active interactive Liquid Glass `contentView` along the
+    /// winning hit path (populated while unwinding `pick_in` only when a node
+    /// hosts glass content, avoiding any extra ancestor walk on ordinary hits).
+    interactive_glass: Option<Retained<objc2_app_kit::NSView>>,
+    /// Set once unwinding `pick_in` passes a `ViewKind::Modal` boundary so
+    /// hits inside a modal never attach to interactive glass behind it.
+    in_modal: bool,
+}
+
+/// Non-default AppKit view target picked at a root coordinate for `root_hit` /
+/// `PopupHost::hit`.
+pub(crate) enum HitTarget {
+    /// A hosted AppKit view (`NSTextField`, `WKWebView`, ...).
+    Native(Retained<objc2_app_kit::NSView>),
+    /// An active interactive `NSGlassEffectView.contentView` container.
+    InteractiveGlass(Retained<objc2_app_kit::NSView>),
 }
 
 /// Whether a press at `(x, y)` (root coordinates) lands on a view in
@@ -1937,19 +1988,22 @@ fn pick(root: &NshView, x: f32, y: f32) -> Option<Hit> {
 fn raised_above(root: &NshView, overlay: &NshView, p: (f32, f32)) -> Option<Hit> {
     let sub = root
         .state()
-        .natives
+        .natives()
         .iter()
         .rev()
         .find(|n| {
             n.above
-                .as_deref()
-                .is_some_and(|a| std::ptr::eq(a, overlay.ns()))
+                .as_ref()
+                .and_then(|a| a.load())
+                .is_some_and(|a| std::ptr::eq(&*a, overlay.ns()))
                 && native_contains(n, p)
         })
         .map(|n| n.view.clone())?;
     Some(Hit {
         view: crate::text_input::pad_owner(&sub).unwrap_or_else(|| root.clone()),
         native: Some(sub),
+        interactive_glass: None,
+        in_modal: false,
     })
 }
 
@@ -1962,16 +2016,29 @@ fn view_hit(view: &NshView, p: (f32, f32)) -> (PointerEvents, bool, bool) {
     } = input::hit_area(
         at,
         s.frame.size,
-        s.props.hit_slop,
-        s.overflow,
-        s.clips(),
+        s.props().hit_slop,
+        s.overflow(),
+        s.clips() || view.has_glass_content(),
         laid_out(s.kind, s.id),
     )
-    .clipped(s.style.clip_path(), at, s.frame.size);
-    (s.props.pointer_events, in_slop, children)
+    .clipped(s.style().clip_path(), at, s.frame.size);
+    (s.props().pointer_events, in_slop, children)
 }
 
 fn pick_in(view: &NshView, p: (f32, f32)) -> Option<Hit> {
+    let mut hit = pick_in_node(view, p)?;
+    if hit.native.is_none() && hit.interactive_glass.is_none() && !hit.in_modal {
+        if view.has_glass_content() {
+            hit.interactive_glass = view.interactive_glass_content();
+        }
+        if view.kind() == ViewKind::Modal {
+            hit.in_modal = true;
+        }
+    }
+    Some(hit)
+}
+
+fn pick_in_node(view: &NshView, p: (f32, f32)) -> Option<Hit> {
     // Hidden (screens under the top one, `hidden`), animating out, or
     // `pointerEvents: none`: neither it nor its subtree.
     if !view.can_target() {
@@ -1982,6 +2049,8 @@ fn pick_in(view: &NshView, p: (f32, f32)) -> Option<Hit> {
         (pe != PointerEvents::BoxNone && in_slop).then(|| Hit {
             view: view.clone(),
             native: None,
+            interactive_glass: None,
+            in_modal: false,
         })
     };
     if !children {
@@ -1996,7 +2065,7 @@ fn pick_in(view: &NshView, p: (f32, f32)) -> Option<Hit> {
         // hosted views are usually above the children, but not always (a
         // modal is above the image of one leaving, which the root hosts).
         let container = view.container_view();
-        let subviews: Vec<_> = view.ns().subviews().iter().collect();
+        let subviews: Vec<_> = view.with_body(|v| v.subviews()).iter().collect();
         for sub in subviews.into_iter().rev() {
             if container.as_deref() == Some(&*sub) {
                 if let Some(hit) = pick_children(view, p) {
@@ -2048,12 +2117,14 @@ fn pick_children(view: &NshView, p: (f32, f32)) -> Option<Hit> {
 /// Test geometry in the host, but dispatch from the input when its pad is lifted.
 fn native_hit(view: &NshView, sub: &objc2_app_kit::NSView, p: (f32, f32)) -> Option<Hit> {
     view.state()
-        .natives
+        .natives()
         .iter()
         .any(|n| &*n.view == sub && native_contains(n, p))
         .then(|| Hit {
             view: crate::text_input::pad_owner(sub).unwrap_or_else(|| view.clone()),
             native: Some(Retained::from(sub)),
+            interactive_glass: None,
+            in_modal: false,
         })
 }
 
@@ -2336,7 +2407,7 @@ fn down(
             && selecting.is_none()
             && !views.iter().any(|view| {
                 let state = view.state();
-                state.kind == ViewKind::Input || state.props.focusable == Some(false)
+                state.kind == ViewKind::Input || state.props().focusable == Some(false)
             });
         if leaves_field {
             // The window first: a focusable view under an editing field
@@ -2410,7 +2481,7 @@ fn down(
             pressed.push(v.clone());
         }
         // A pointer away from an edge pan's edge starts neither of its pans.
-        let activation = s.props.pan_activation;
+        let activation = s.props().pan_activation;
         if activation.is_some_and(|a| !a.starts_at(point(Points(x), Points(y)), root_size)) {
             continue;
         }
@@ -2685,10 +2756,10 @@ fn window_part(surface: &Surface, x: f32, y: f32) -> Option<(NshView, WindowPart
     while let Some(v) = view {
         {
             let s = v.state();
-            if let Some(control) = s.props.window_control {
+            if let Some(control) = s.props().window_control {
                 return Some((v.clone(), WindowPart::Control(control)));
             }
-            if let Some(edge) = s.props.window_resize {
+            if let Some(edge) = s.props().window_resize {
                 return Some((v.clone(), WindowPart::Resize(edge)));
             }
             if s.kind == ViewKind::Input
@@ -2814,8 +2885,8 @@ pub(crate) fn resized_frame(
 /// The cursor over a `windowResize` view.
 fn resize_cursor(edge: ResizeEdge) -> Cursor {
     match edge {
-        ResizeEdge::Left | ResizeEdge::Right => Cursor::ColResize,
-        ResizeEdge::Top | ResizeEdge::Bottom => Cursor::RowResize,
+        ResizeEdge::Left | ResizeEdge::Right => Cursor::EwResize,
+        ResizeEdge::Top | ResizeEdge::Bottom => Cursor::NsResize,
         ResizeEdge::TopLeft | ResizeEdge::BottomRight => Cursor::NwseResize,
         ResizeEdge::TopRight | ResizeEdge::BottomLeft => Cursor::NeswResize,
     }
@@ -2867,7 +2938,7 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
     match mode {
         Mode::Pan(view) => {
             pan_move(surface, &view, p.x - p.start.0, p.y - p.start.1);
-            pan_end(surface, &view, &p, true);
+            pan_end(surface, &view, &p, true, cancelled);
         }
         Mode::Thumb(view, _) => crate::scroll::thumb_end(surface, &view),
         Mode::Idle | Mode::Free | Mode::Select(_) => {
@@ -3122,7 +3193,7 @@ fn find_press(
                 target.clone(),
                 link.node,
                 link.events,
-                s.props.long_press_delay,
+                s.props().long_press_delay,
                 generation,
             ));
         }
@@ -3134,8 +3205,8 @@ fn find_press(
                 v.clone(),
                 s.id,
                 s.events,
-                s.props.long_press_delay,
-                s.props.accessibility.state.disabled,
+                s.props().long_press_delay,
+                s.props().accessibility.state.disabled,
             )
         }),
         generation,
@@ -3177,6 +3248,12 @@ fn cancel_press(surface: &Rc<Surface>, p: &mut Pointer) {
     }
 }
 
+/// When `event` happened, in milliseconds since startup: the time of the
+/// touches and keys an event reports, so the two can be compared.
+pub(crate) fn event_time(event: &NSEvent) -> f64 {
+    event.timestamp() * 1000.0
+}
+
 /// The modifier keys of AppKit's `flags`.
 pub(crate) fn modifiers(flags: NSEventModifierFlags) -> nsh_core::keymap::Modifiers {
     nsh_core::keymap::Modifiers {
@@ -3196,22 +3273,61 @@ fn released_inside(surface: &Surface, view: &NshView, x: f32, y: f32) -> bool {
     input::released_inside(
         point(Points(lx), Points(ly)),
         s.frame.size,
-        s.props.hit_slop,
+        s.props().hit_slop,
     )
 }
 
 // --- Pans ---------------------------------------------------------------------------
 
-fn pan_payload(surface: &Surface, id: NodeId, p: &Pointer, t: (f32, f32)) -> EventPayload {
+fn pan_payload(
+    surface: &Surface,
+    id: NodeId,
+    p: &Pointer,
+    t: (f32, f32),
+    cancelled: bool,
+) -> EventPayload {
     let (value_x, value_y) = surface.anim.borrow().pan_values(id);
-    let v = p.velocity.velocity();
-    EventPayload::Pan {
-        origin: point(Points(p.start.0), Points(p.start.1)),
-        translation: point(Points(t.0), Points(t.1)),
-        velocity_x: v.0,
-        velocity_y: v.1,
-        value_x: value_x.map(Points),
-        value_y: value_y.map(Points),
+    pan_event(
+        p.start,
+        t,
+        p.velocity.velocity(),
+        value_x,
+        value_y,
+        cancelled,
+    )
+}
+
+fn pan_event(
+    origin: (f32, f32),
+    translation: (f32, f32),
+    velocity: (f32, f32),
+    value_x: Option<f32>,
+    value_y: Option<f32>,
+    cancelled: bool,
+) -> EventPayload {
+    let origin = point(Points(origin.0), Points(origin.1));
+    let translation = point(Points(translation.0), Points(translation.1));
+    let (velocity_x, velocity_y) = velocity;
+    let value_x = value_x.map(Points);
+    let value_y = value_y.map(Points);
+    if cancelled {
+        EventPayload::PanCancelled {
+            origin,
+            translation,
+            velocity_x,
+            velocity_y,
+            value_x,
+            value_y,
+        }
+    } else {
+        EventPayload::Pan {
+            origin,
+            translation,
+            velocity_x,
+            velocity_y,
+            value_x,
+            value_y,
+        }
     }
 }
 
@@ -3222,7 +3338,7 @@ fn pan_start(surface: &Rc<Surface>, view: &NshView, p: &Pointer) {
     };
     surface.anim.borrow_mut().pan_began(id);
     if events.contains(EventKind::PanStart) {
-        let payload = pan_payload(surface, id, p, (0.0, 0.0));
+        let payload = pan_payload(surface, id, p, (0.0, 0.0), false);
         surface.event(id, EventKind::PanStart, payload);
     }
 }
@@ -3236,7 +3352,7 @@ fn pan_move(surface: &Rc<Surface>, view: &NshView, tx: f32, ty: f32) {
 
 /// Reports the end of a pan (`write`: the values may be written now; not
 /// while a batch is applied).
-fn pan_end(surface: &Rc<Surface>, view: &NshView, p: &Pointer, write: bool) {
+fn pan_end(surface: &Rc<Surface>, view: &NshView, p: &Pointer, write: bool, cancelled: bool) {
     let (id, events) = {
         let s = view.state();
         (s.id, s.events)
@@ -3246,7 +3362,7 @@ fn pan_end(surface: &Rc<Surface>, view: &NshView, p: &Pointer, write: bool) {
     }
     if events.contains(EventKind::PanEnd) {
         let t = (p.x - p.start.0, p.y - p.start.1);
-        let payload = pan_payload(surface, id, p, t);
+        let payload = pan_payload(surface, id, p, t, cancelled);
         surface.event(id, EventKind::PanEnd, payload);
     }
 }
@@ -4036,7 +4152,7 @@ fn wheel_event(
                 |v| v.kind() == ViewKind::Scroll,
             )?;
             let along = input::wheel_along(
-                view.state().props.pan_activation,
+                view.state().props().pan_activation,
                 dx.abs() > dy.abs(),
                 event
                     .modifierFlags()
@@ -4139,7 +4255,7 @@ fn embedded(root: &objc2_app_kit::NSView) -> bool {
 /// gesture, its glide, or wheel steps latched to a view.
 pub(crate) fn scrolling(surface: &Surface, event: &NSEvent) -> bool {
     let input = &surface.input;
-    let time = event.timestamp() * 1000.0;
+    let time = event_time(event);
     let horizontal = event.scrollingDeltaX().abs() > event.scrollingDeltaY().abs();
     input.wheel.borrow().is_some()
         || (input.momentum.borrow().is_some() && time - input.momentum_last.get() < TOUCHPAD_IDLE)
@@ -4177,7 +4293,7 @@ pub(crate) fn begin_gesture(surface: &Rc<Surface>, ns_event: &NSEvent) {
         root.ns()
             .convertPoint_fromView(ns_event.locationInWindow(), None)
     });
-    let time = ns_event.timestamp() * 1000.0;
+    let time = event_time(ns_event);
     gesture_event(
         surface,
         NSEventPhase::Began,
@@ -4428,7 +4544,7 @@ pub(crate) fn window_drag(surface: &Surface, x: f32, y: f32) -> bool {
     while let Some(v) = view {
         {
             let s = v.state();
-            if let Some(drag) = s.props.window_drag {
+            if let Some(drag) = s.props().window_drag {
                 return drag;
             }
             if s.kind == ViewKind::Input
@@ -4475,6 +4591,17 @@ pub(crate) fn native_at(root: &NshView, x: f32, y: f32) -> Option<Retained<objc2
     pick(root, x, y)?.native
 }
 
+/// The hosted AppKit view or active interactive glass container under `(x, y)`
+/// in `root` coordinates, computed during the single `pick` traversal.
+pub(crate) fn hit_target(root: &NshView, x: f32, y: f32) -> Option<HitTarget> {
+    let hit = pick(root, x, y)?;
+    if let Some(native) = hit.native {
+        Some(HitTarget::Native(native))
+    } else {
+        hit.interactive_glass.map(HitTarget::InteractiveGlass)
+    }
+}
+
 /// The closest file-drop listener under the pointer, within its modal root.
 pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
     let mut view = pick(&event_root(surface), x, y)?.view;
@@ -4491,6 +4618,33 @@ pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshV
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cancelled_pan_reports_cancellation_with_its_final_values() {
+        let payload = pan_event(
+            (12.0, 30.0),
+            (4.0, 150.0),
+            (0.0, 900.0),
+            None,
+            Some(150.0),
+            true,
+        );
+        assert_eq!(
+            payload,
+            EventPayload::PanCancelled {
+                origin: point(Points(12.0), Points(30.0)),
+                translation: point(Points(4.0), Points(150.0)),
+                velocity_x: 0.0,
+                velocity_y: 900.0,
+                value_x: None,
+                value_y: Some(Points(150.0)),
+            }
+        );
+        assert!(matches!(
+            pan_event((0.0, 0.0), (1.0, 2.0), (3.0, 4.0), None, None, false),
+            EventPayload::Pan { .. }
+        ));
+    }
+
     #[test]
     fn inline_context_menu_ignores_hover_only_nested_spans() {
         let link = |start, end, node, kind| {

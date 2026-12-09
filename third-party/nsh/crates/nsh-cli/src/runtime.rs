@@ -86,7 +86,7 @@ pub(crate) enum Platform {
 }
 
 impl Platform {
-    fn dir(self) -> &'static str {
+    pub(crate) fn dir(self) -> &'static str {
         match self {
             Platform::IphoneOs => "ios/iphoneos",
             Platform::IphoneSimulator => "ios/iphonesimulator",
@@ -421,7 +421,7 @@ impl WebKind {
     /// The features `nsh-platform-web` is built with for it.
     pub(crate) fn features(self) -> &'static [&'static str] {
         match self {
-            WebKind::Browser => &["--no-default-features", "--features", "browser,linkable"],
+            WebKind::Browser => &["--no-default-features", "--features", "published-page"],
             WebKind::Dev => &["--no-default-features", "--features", "dev"],
         }
     }
@@ -618,6 +618,11 @@ pub(crate) fn locate(
         // a placeholder instead (#2377).
         if matches!(platform, Platform::Linux) && !runner && !linux_web_views() {
             args.push("--no-default-features");
+        }
+        // The macOS host serves the official nshm (`runtime_nshm`), as
+        // the distribution's does.
+        if matches!(platform, Platform::MacOs) && !runner {
+            args.extend(["--features", "nshm"]);
         }
         // GPUI has its own workspace. Run there so Cargo reads its config,
         // and ask Cargo where it builds rather than imposing the CLI's target.
@@ -1413,7 +1418,7 @@ mod tests {
         use super::WebKind;
         assert_eq!(
             WebKind::Browser.features(),
-            ["--no-default-features", "--features", "browser,linkable"]
+            ["--no-default-features", "--features", "published-page"]
         );
         assert_eq!(WebKind::Browser.file(), "nsh-browser.wasm");
     }

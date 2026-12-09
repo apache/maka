@@ -153,6 +153,7 @@ impl Host for Runtime {
                 prop,
                 key,
                 value,
+                inline,
                 func,
             } => self.event(
                 "render",
@@ -165,6 +166,8 @@ impl Host for Runtime {
                         // Whether the value (an array) is the function's
                         // arguments: an `InContext`'s.
                         Value(if value.spread() { 3 } else { 2 }),
+                        // Whether the holder is an inline `text` span (`renderInline`).
+                        Value(if inline { 3 } else { 2 }),
                     ];
                     // The function the component holds itself, else none
                     // (JS calls the prop's).

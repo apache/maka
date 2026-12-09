@@ -252,24 +252,43 @@ impl ModuleSpec {
                 params: f
                     .params
                     .iter()
-                    .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
+                    .map(|(n, ts, optional)| {
+                        (
+                            *n,
+                            if super::DECLARATIONS {
+                                ts(&mut types)
+                            } else {
+                                String::new()
+                            },
+                            *optional,
+                        )
+                    })
                     .collect(),
-                returns: f.returns.map(|ts| ts(&mut types)),
+                returns: f.returns.map(|ts| {
+                    if super::DECLARATIONS {
+                        ts(&mut types)
+                    } else {
+                        String::new()
+                    }
+                }),
                 kind: f.call.kind(),
                 call: f.call,
                 getter: f.getter,
-                overloads: f
-                    .overloads
-                    .iter()
-                    .map(|o| {
-                        let params = o
-                            .params
-                            .iter()
-                            .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
-                            .collect();
-                        (params, o.returns.map(|ts| ts(&mut types)))
-                    })
-                    .collect(),
+                overloads: if super::DECLARATIONS {
+                    f.overloads
+                        .iter()
+                        .map(|o| {
+                            let params = o
+                                .params
+                                .iter()
+                                .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
+                                .collect();
+                            (params, o.returns.map(|ts| ts(&mut types)))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             })
             .collect();
         Self {

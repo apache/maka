@@ -40,6 +40,7 @@ on:
       - "examples/tasks/**"
       - "examples/tasks-rs/**"
       - "examples/extra/**"
+      - ".github/ci/wasi-test.mjs"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
@@ -178,7 +179,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown, wasm32-wasip1
       # The script of the page `nsh package --target web` writes.
       - name: Test the packaged page's script
         run: node --test crates/nsh-cli/src/web/start.test.mjs
@@ -193,6 +194,18 @@ jobs:
       # empty.
       - name: Clippy nsh-extra for the web
         run: cargo clippy -p nsh-extra --target wasm32-unknown-unknown --features nsh-extra/location,nsh-extra/share,nsh-extra/speech --locked -- -D warnings
+      # The web runtime's unit tests (what it encodes for the page): the
+      # crate is wasm32 only, so they run under Node's WASI. A panic aborts
+      # the run, so the first failure ends it, and only uncaptured output
+      # shows its message. zstd's C code builds against its own headers and
+      # clang's: Ubuntu's clang would otherwise take the host's libc headers
+      # for wasm32-wasip1 (there is no WASI sysroot).
+      - name: Test the web runtime
+        env:
+          AR_wasm32_wasip1: llvm-ar
+          CFLAGS_wasm32_wasip1: -nostdlibinc
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: node ${{ github.workspace }}/.github/ci/wasi-test.mjs
+        run: cargo test -p nsh-platform-web --target wasm32-wasip1 --lib --locked -- --nocapture
       - name: Build the command line
         run: cargo build -p nsh-cli --locked
       - name: Publish the Rust gallery for the web
@@ -220,8 +233,14 @@ jobs:
           # bundler or parser. Neither builds what only the hosts need: the
           # app's crate uses `nsh-platform-linux`, whose web views (WebKitGTK,
           # not installed here) the Linux host turns on.
+          # `nsh check` writes its workspace to `.nsh/rust-describe`, `nsh
+          # test` to `.nsh/rust` (each keyed by whether it unifies features).
           check() {
-            cargo tree --manifest-path examples/gallery-rs/.nsh/rust/Cargo.toml \
+            case "$1" in
+              describe) workspace=rust-describe ;;
+              *) workspace=rust ;;
+            esac
+            cargo tree --manifest-path "examples/gallery-rs/.nsh/$workspace/Cargo.toml" \
               -p "nsh-app-gallery-native-$1" -e normal --target all \
               > "$RUNNER_TEMP/$1-dependencies.txt"
             if grep -E "$2" "$RUNNER_TEMP/$1-dependencies.txt"; then
@@ -246,9 +265,11 @@ jobs:
       - name: Type-check the generated declarations
         run: ./target/debug/nsh check examples/counter -- --skipLibCheck false
       # The smoke set (`examples/gallery/tests/smoke.test.tsx`: typing, the
-      # focus a press gives, the keymap's shortcuts) in Chrome on pull
-      # requests that touch the web backend, the components or the test
-      # runner; the full set below runs on main.
+      # focus a press gives, the keymap's shortcuts; and
+      # `crates/nsh-testing/tests/testing/clock-navigation`: a wait's clock
+      # step runs the engine on the page) in Chrome on pull requests that
+      # touch the web backend, the components or the test runner; the full
+      # set below runs on main.
       - name: Check whether the web smoke set applies
         if: github.event_name == 'pull_request'
         id: web-smoke
@@ -261,7 +282,9 @@ jobs:
           fi
       - name: Run the smoke set in Chrome
         if: github.event_name != 'pull_request' || steps.web-smoke.outputs.run == 'true'
-        run: ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target web
+        run: |
+          ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target web
+          ./target/debug/nsh test crates/nsh-testing/tests/testing/clock-navigation --target web
       # The same tests in the runner's Chrome, headless, with the browser's
       # trusted input (`nsh test --target web`): those a real platform runs
       # (real time). The slowest part of the job: main's scheduled runs only.
@@ -299,3 +322,9 @@ jobs:
           ls "$site"/app.*.js
           node crates/nsh-platform-web/web/browser/package-size.mjs "$site" --require-browser
           grep -q rust-exports/native "$site"/nsh.*.wasm
+      - name: Check that a blank web runtime leaves url and idna out
+        run: |
+          # Packaging a TSX app builds the linkable `nsh-browser.wasm`; verify
+          # a blank page's pruned runtime does not pull `url`, `idna` or ICU back in.
+          ./target/debug/nsh package examples/counter --target web -o target/counter-web
+          cargo test -p nsh-cli --bin nsh blank_page_leaves_out_url_and_idna --locked -- --ignored

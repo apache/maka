@@ -11,11 +11,23 @@ import { NavPage, NavStack, createNavStack } from "nsh/base";
 const pages = createNavStack<string>(["page"]);
 
 const brand = { cssVars: { light: { up: "#2563eb" }, dark: { up: "#93c5fd" } } };
+const derived = {
+  cssVars: {
+    theme: {
+      "radius-base": "0.5rem",
+      radius: "calc(var(--radius-base) + 4px)",
+      "radius-card": "var(--radius)",
+    },
+    light: { up: "#2563eb" },
+    dark: { up: "#93c5fd" },
+  },
+};
 const malformed = [
   ["bad-structure", '{"cssVars":null}'],
   ["bad-function", '{"cssVars":{"light":{"up":"rgb(255 0 0"}}}'],
   ["bad-length", '{"cssVars":{"light":{"up":"#zz"},"dark":{"up":"12px"}}}'],
   ["bad-suffix", '{"cssVars":{"light":{"up":"rgb(255 0 0)garbage"}}}'],
+  ["bad-calc", '{"cssVars":{"theme":{"radius-card":"calc(100% - 4px)"}}}'],
 ] as const;
 
 function BaseSetTheme() {
@@ -31,7 +43,8 @@ function BaseSetTheme() {
       <Text>{`theme primary ${token("primary")}`}</Text>
       <Text>{`theme radius-card ${token("radius-card")}`}</Text>
       <Text>{`theme result ${result()}`}</Text>
-      <View testID="themed" class="h-4 bg-up" />
+      <View testID="themed" class="h-4 bg-up rounded-(--radius)" />
+      <View testID="themed-calc" class="h-4 rounded-[calc(var(--radius)*0.5)]" />
       <NavStack state={pages} style={{ height: 40 }}>
         {() => (
           <NavPage {...{ testID: "page" }} title="Themed page" headerClass="bg-up">
@@ -82,6 +95,15 @@ function BaseSetTheme() {
           <Text>{id}</Text>
         </View>
       ))}
+      <View
+        testID="set-derived"
+        onPress={() => {
+          setTheme(derived);
+          result.set(`derived ${token("radius-card")}`);
+        }}
+      >
+        <Text>Set a derived theme</Text>
+      </View>
       <View
         testID="built"
         onPress={() => {

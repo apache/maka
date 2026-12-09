@@ -13,7 +13,7 @@
 //! (`fill(path)`, `fillStyle = gradient`), as a browser draws at once.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     ffi::{CStr, CString, c_int, c_void},
     ptr,
     rc::Rc,
@@ -22,7 +22,9 @@ use std::{
 
 use nsh_core::{
     EventKind, FontVariant, Op, Tag,
-    canvas::{CanvasFont, CanvasOp, FillRule, PathOp, point_in_path, point_in_stroke},
+    canvas::{
+        CanvasFont, CanvasOp, FillRule, Path, PathOp, point_in_path, point_in_stroke, svg_path,
+    },
     element::TsTypes,
     js::{
         canvas::*,
@@ -54,8 +56,20 @@ pub(crate) enum Rec {
     Num(f64),
     Str(Rc<str>),
     List(Rc<Vec<Rec>>),
+    /// `Path2D(svg)` data: the source, parsed on the path's first use and
+    /// then shared by its snapshots, copies and redraws. A path that is never
+    /// drawn is never parsed. Only constants: animated path operations are
+    /// recorded separately.
+    Svg(Rc<SvgPath>),
     /// A native animation node (`AnimatedNode.__av`).
     Node(nsh_core::animation::NodeId),
+}
+
+/// The SVG path data of a `Path2D`, parsed lazily.
+#[derive(Debug)]
+pub(crate) struct SvgPath {
+    source: Rc<str>,
+    parsed: OnceCell<Path>,
 }
 
 /// A recorded list, read by index.
@@ -101,6 +115,7 @@ impl HostInput for Rec {
     fn as_string(&self) -> Option<String> {
         match self {
             Rec::Str(s) => Some(s.to_string()),
+            Rec::Svg(svg) => Some(svg.source.to_string()),
             _ => None,
         }
     }
@@ -129,6 +144,7 @@ impl HostInput for Rec {
             Rec::Bool(b) => *b,
             Rec::Num(n) => *n != 0.0 && !n.is_nan(),
             Rec::Str(s) => !s.is_empty(),
+            Rec::Svg(svg) => !svg.source.is_empty(),
             Rec::List(_) | Rec::Node(_) => true,
         }
     }
@@ -136,6 +152,13 @@ impl HostInput for Rec {
     fn animated_node(&self) -> Option<nsh_core::animation::NodeId> {
         match self {
             Rec::Node(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn canvas_path(&self) -> Option<Path> {
+        match self {
+            Rec::Svg(svg) => Some(svg.parsed.get_or_init(|| svg_path(&svg.source)).clone()),
             _ => None,
         }
     }
@@ -1227,10 +1250,13 @@ unsafe extern "C" fn path_2d(
     let from = arg(argc, argv, 0);
     // SAFETY: an inline tag check.
     if unsafe { qjs::JS_IsString(from) } {
-        let svg = rc_str(cx, from);
+        let source = rc_str(cx, from);
         if let Some(r) = recording(cx, path) {
             r.out.push(Rec::Num(CV_SVG_PATH as f64));
-            r.out.push(Rec::Str(svg));
+            r.out.push(Rec::Svg(Rc::new(SvgPath {
+                source,
+                parsed: OnceCell::new(),
+            })));
         }
     } else if is_path(cx, from) {
         append_path(cx, path, from);

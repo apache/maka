@@ -29,8 +29,8 @@ impl Natural {
         if crate::svg::sniff(bytes) {
             return crate::svg::size(bytes).ok().map(Natural::Vector);
         }
-        let size = imagesize::blob_size(bytes).ok()?;
-        let side = |n: usize| u32::try_from(n).ok().filter(|n| *n > 0);
-        Some(Natural::Pixels(side(size.width)?, side(size.height)?))
+        let (width, height) = crate::image::header::blob_size(bytes)?;
+        let side = |n: u32| (n > 0).then_some(n);
+        Some(Natural::Pixels(side(width)?, side(height)?))
     }
 }

@@ -158,8 +158,29 @@ impl Clicks {
     }
 }
 
+/// The origin of the input's timestamps: when the app's input began. A
+/// terminal reports no time with its input, so a touch or key is timed when
+/// it arrives, in milliseconds since then.
+#[derive(Clone, Copy)]
+pub(crate) struct Epoch(std::time::Instant);
+
+impl Default for Epoch {
+    fn default() -> Self {
+        Epoch(std::time::Instant::now())
+    }
+}
+
+impl Epoch {
+    /// Now, in milliseconds since the origin.
+    pub(crate) fn now(&self) -> f64 {
+        self.0.elapsed().as_secs_f64() * 1000.0
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Pointer {
+    /// The origin of the touches' and keys' timestamps.
+    pub(crate) epoch: Epoch,
     clicks: Clicks,
     pressed: Option<(Press<NodeId>, Point<Points>)>,
     backdrop: Option<NodeId>,
@@ -175,6 +196,8 @@ struct Drag {
     start: Point<Points>,
     page: Point<Points>,
     started: std::time::Instant,
+    /// The origin of its touches' timestamps ([`Pointer::epoch`]).
+    epoch: Epoch,
     path: Vec<NodeId>,
     candidates: Vec<(NodeId, nsh_core::input::Candidate)>,
     gate: Option<nsh_core::input::Gate>,
@@ -196,7 +219,7 @@ impl Drag {
             EventKind::Touch,
             EventPayload::Touch(Box::new(nsh_core::TouchEvent {
                 phase,
-                timestamp: self.started.elapsed().as_secs_f64() * 1000.0,
+                timestamp: self.epoch.now(),
                 modifiers: self.modifiers,
                 activated: self.activated,
                 points: vec![nsh_core::TouchPoint {
@@ -277,6 +300,7 @@ impl Pointer {
             start: page,
             page,
             started: std::time::Instant::now(),
+            epoch: self.epoch,
             path,
             candidates: Vec::new(),
             gate: None,
@@ -738,6 +762,7 @@ impl Pointer {
                             start: page,
                             page,
                             started: std::time::Instant::now(),
+                            epoch: self.epoch,
                             path: grab.path,
                             candidates: grab.candidates,
                             gate: grab.gate,

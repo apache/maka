@@ -1,5 +1,11 @@
 # Scrolling and lists
 
+- **Android sheet detents**: a vertical `ScrollBox` inside a bottom `Sheet` with movable detents keeps the drag.
+  Its native pre-scroll gives upward motion to the panel until its largest detent, and downward motion to the
+  panel only after the content reaches the top. The pre-scroll reports both the consumed distance and the
+  scroll view's window offset as the panel moves. The panel's existing pan end settles it; scroll momentum stays
+  in the scroll view.
+
 - **A resize keeps what a scroll view shows** (`core/resize_anchor.rs`): as a browser's scroll anchoring, in the layout
   after a change of the viewport a plain vertical scroll view past its start scrolls by as much as the first view it
   shows moved, with a `ScrollBy` in the same batch, clamped to its content. Text above the viewport wrapping onto more
@@ -121,6 +127,10 @@
   distance from the end (the bottom) only while it is at its start, where item 0 shows (a chat's new message);
   scrolled away from it, a splice or a measurement before the viewport keeps the visible rows in place as on other
   lists (`ListState::loads_at_start`, `keeps_visible_rows`; `measured` returns what cancels `anchor_end`'s scroll).
+  There a measured row that changes size again and ends below the viewport's top (the newest one cut by the bottom,
+  a reply streaming into it, or one whole in view) keeps its top, as rows read from their top: the rows above it stay
+  and those below it move, as in a list that is not inverted; a row measured for the first time (scrolled in at the
+  top) and one the top cuts through grow upwards, keeping the rows under them.
 - **Spare list cells** (recycled cells without an item) keep their last row. The core hides them (`Core::set_spare`:
   `visibility: hidden` and `accessibilityElementsHidden`) when they lie in the render window, were never placed or
   the items changed, and shows them as it places them; the few the window leaves behind while scrolling stay shown.

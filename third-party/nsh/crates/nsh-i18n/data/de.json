@@ -11,6 +11,10 @@
     "compactShort": [[6, " Mio."], [9, " Mrd."], [12, " Bio."]],
     "compactLong": [[3, " Tausend"], [6, " Millionen"], [9, " Milliarden"], [12, " Billionen"]]
   },
+  "currencies": {"AFN": ["AFN", "؋"], "ARS": ["ARS", "$"], "AUD": ["AU$", "$"], "BRL": "R$", "CAD": ["CA$", "$"], "CHF": ["CHF", "Fr."], "CLP": ["CLP", "$"], "CNY": ["CN¥", "¥"], "COP": ["COP", "$"], "DKK": ["DKK", "kr"], "EUR": "€", "GBP": "£", "HKD": ["HK$", "$"], "IDR": ["IDR", "Rp"], "ILS": "₪", "INR": "₹", "JPY": "¥", "KRW": "₩", "MXN": ["MX$", "$"], "MYR": ["MYR", "RM"], "NGN": ["NGN", "₦"], "NOK": ["NOK", "kr"], "NZD": ["NZ$", "$"], "PHP": ["PHP", "₱"], "PLN": ["PLN", "zł"], "RUB": ["RUB", "₽"], "SEK": ["SEK", "kr"], "SGD": ["SGD", "$"], "THB": "฿", "TRY": ["TRY", "₺"], "TWD": "NT$", "UAH": ["UAH", "₴"], "USD": "$", "VND": "₫", "ZAR": ["ZAR", "R"]},
+  "currencyRegions": {
+    "CH": {"EUR": "EUR"}
+  },
   "dates": {
     "hour12": false,
     "padHour24": true,
@@ -110,7 +114,7 @@
     }
   },
   "regions": {
-    "CH": {"numbers": {"group": "’", "decimal": ".", "currencyBefore": true, "currencySpace": " "}},
-    "AT": {"numbers": {"group": " ", "currencyBefore": true}}
+    "CH": {"numbers": {"group": "'", "percent": "%", "decimal": ".", "currencyBefore": true, "currencySpace": " "}},
+    "AT": {"numbers": {"group": " ", "currencyGroup": ".", "currencyBefore": true}}
   }
 }

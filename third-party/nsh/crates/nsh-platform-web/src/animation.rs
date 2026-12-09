@@ -2,14 +2,14 @@
 //! `requestAnimationFrame` ticks, drags and scroll offsets update it;
 //! bound view properties go to the DOM as `["a", view, prop, value]`
 //! items (the Android animator's design, `nsh-platform-android/src/animation.rs`).
-//! After a batch every bound value goes; on a frame or a gesture only the
-//! ones that changed since they last went ([`UiAnimation::outputs`]).
+//! Only properties that changed since they last went (or whose view was newly
+//! bound, restyled, or re-inserted) are emitted ([`UiAnimation::outputs`]).
 
 use nsh_core::{
     Color, GestureValues, MAX_TRANSFORMS, MountItem, Transform,
     animation::{AnimationProp, AnimationValue, Finished, Graph, NodeId},
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::encode::{Out, css_color, css_transform};
 
@@ -20,25 +20,44 @@ struct Gestures {
     start: [f32; 4],
 }
 
-/// A bound property a value was sent for ([`UiAnimation::outputs`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Slot {
-    BorderColor,
-    Color,
-    Opacity,
-    BackgroundColor,
-    Canvas(u16),
-    Transform,
-    /// A sticky cell's offset (on the cell).
-    Sticky,
+/// What [`UiAnimation::outputs`] last sent for each bound slot of one view.
+#[derive(Default)]
+struct SentView {
+    opacity: Option<AnimationValue>,
+    background_color: Option<AnimationValue>,
+    border_color: Option<AnimationValue>,
+    color: Option<AnimationValue>,
+    transform: Option<[Option<f32>; MAX_TRANSFORMS]>,
+    sticky: Option<AnimationValue>,
+    canvas: FxHashMap<u16, AnimationValue>,
 }
 
-/// What was last sent for a slot: a value, or a transform's animated
-/// entries (its static ones come with the view's style, in a batch).
-#[derive(Clone, Copy, PartialEq)]
-enum Sent {
-    Value(AnimationValue),
-    Transform([Option<f32>; MAX_TRANSFORMS]),
+fn anim_value_eq(a: AnimationValue, b: AnimationValue) -> bool {
+    match (a, b) {
+        (AnimationValue::Number(x), AnimationValue::Number(y)) => x.to_bits() == y.to_bits(),
+        (AnimationValue::Color(x), AnimationValue::Color(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn opt_f32_eq(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn transforms_eq(a: &[Option<f32>; MAX_TRANSFORMS], b: &[Option<f32>; MAX_TRANSFORMS]) -> bool {
+    a.iter().zip(b.iter()).all(|(&x, &y)| opt_f32_eq(x, y))
+}
+
+fn update_value(slot: &mut Option<AnimationValue>, value: AnimationValue, all: bool) -> bool {
+    if !all && slot.is_some_and(|last| anim_value_eq(last, value)) {
+        return false;
+    }
+    *slot = Some(value);
+    true
 }
 
 #[derive(Default)]
@@ -64,30 +83,11 @@ pub(crate) struct UiAnimation {
     sticky: FxHashMap<u32, Vec<(u32, NodeId)>>,
     /// View id -> what [`UiAnimation::outputs`] last sent for each of its
     /// slots.
-    sent: FxHashMap<u32, Vec<(Slot, Sent)>>,
-}
-
-/// Whether `value` goes for `view`'s `slot`: always when `all`, else when
-/// it differs from what went last. It is what went last from then on.
-fn changed(
-    sent: &mut FxHashMap<u32, Vec<(Slot, Sent)>>,
-    view: u32,
-    slot: Slot,
-    value: Sent,
-    all: bool,
-) -> bool {
-    let slots = sent.entry(view).or_default();
-    match slots.iter_mut().find(|(s, _)| *s == slot) {
-        Some((_, last)) if !all && *last == value => false,
-        Some((_, last)) => {
-            *last = value;
-            true
-        }
-        None => {
-            slots.push((slot, value));
-            true
-        }
-    }
+    sent: FxHashMap<u32, SentView>,
+    /// Views removed from the DOM without being deleted yet: if re-inserted,
+    /// `nsh.js` skipped `op_a` updates while they (or their descendants) were
+    /// off-page, so their bound values are re-sent.
+    detached: FxHashSet<u32>,
 }
 
 /// The CSS property `nsh.js` writes a bound property into (`op_a`), for
@@ -138,7 +138,32 @@ impl UiAnimation {
                 self.sent.remove(id);
             }
             MountItem::ViewStyle { id, style } => {
-                self.statics.insert(*id, style.transform);
+                let prev = self.statics.insert(*id, style.transform);
+                if prev != Some(style.transform)
+                    && let Some(sv) = self.sent.get_mut(id)
+                {
+                    sv.transform = None;
+                }
+            }
+            MountItem::Canvas { id, .. } | MountItem::Shader { id, .. } => {
+                if let Some(sv) = self.sent.get_mut(id) {
+                    sv.canvas.clear();
+                }
+            }
+            MountItem::ModalConfig { id, .. } | MountItem::ScreenConfig { id, .. } => {
+                self.sent.remove(id);
+            }
+            MountItem::Remove { id } => {
+                self.detached.insert(*id);
+            }
+            MountItem::Insert { child, .. } => {
+                if self.detached.remove(child) {
+                    // A previously detached subtree may contain bound
+                    // descendants whose updates `nsh.js` skipped while off-page.
+                    self.sent.clear();
+                } else if self.bindings.contains_key(child) {
+                    self.sent.remove(child);
+                }
             }
             MountItem::Gestures { id, values } => {
                 if values.is_empty() {
@@ -172,10 +197,22 @@ impl UiAnimation {
                 }
             }
             MountItem::StickyCells { id, cells } => {
+                if let Some(prev) = self.sticky.get(id) {
+                    for &(cell, _) in prev {
+                        if let Some(sv) = self.sent.get_mut(&cell) {
+                            sv.sticky = None;
+                        }
+                    }
+                }
                 let animated: Vec<(u32, NodeId)> = cells
                     .iter()
                     .filter_map(|c| Some((c.cell, c.offset?)))
                     .collect();
+                for &(cell, _) in &animated {
+                    if let Some(sv) = self.sent.get_mut(&cell) {
+                        sv.sticky = None;
+                    }
+                }
                 if animated.is_empty() {
                     self.sticky.remove(id);
                 } else {
@@ -188,6 +225,14 @@ impl UiAnimation {
                 self.gestures.remove(id);
                 self.scrolls.remove(id);
                 self.pulls.remove(id);
+                self.detached.remove(id);
+                if let Some(prev) = self.sticky.remove(id) {
+                    for (cell, _) in prev {
+                        if let Some(sv) = self.sent.get_mut(&cell) {
+                            sv.sticky = None;
+                        }
+                    }
+                }
                 self.sent.remove(id);
             }
             _ => {}
@@ -315,76 +360,81 @@ impl UiAnimation {
     }
 
     /// The bound properties' current values, after clearing the ones bound
-    /// no more (`nsh.js` removes an inline property set to ""). `all` after
-    /// a batch: every value, so views it inserted (again) and inline styles
-    /// navigation wrote get theirs. Otherwise (a frame, a gesture, a scroll)
-    /// only the values that changed since they last went: a page whose
-    /// views hold many bound values, most of them still, costs the frame
-    /// only what moves.
+    /// no more (`nsh.js` removes an inline property set to ""). When `all`
+    /// is true every bound value goes; otherwise only values that changed
+    /// since they last went (or whose view was newly bound, restyled, or
+    /// re-inserted) are emitted.
     pub(crate) fn outputs(&mut self, out: &mut Out, all: bool) {
         for (view, css) in self.unbound.drain(..) {
             out.animation(view, css, "");
         }
         for (&view, bindings) in &self.bindings {
+            let sent = self.sent.entry(view).or_default();
             let mut overrides = [None; MAX_TRANSFORMS];
             let mut transformed = false;
             for &(prop, node) in bindings {
                 let value = self.graph.eval(node);
-                let (slot, css) = match prop {
+                match prop {
                     // `nsh.js` puts these on the border overlay and the
                     // text's runs.
-                    AnimationProp::BorderColor => (Slot::BorderColor, "border-color"),
-                    AnimationProp::Color => (Slot::Color, "color"),
-                    AnimationProp::Opacity => (Slot::Opacity, "opacity"),
-                    AnimationProp::BackgroundColor => (Slot::BackgroundColor, "background-color"),
+                    AnimationProp::BorderColor => {
+                        if update_value(&mut sent.border_color, value, all) {
+                            out.animation(view, "border-color", &value_css(value));
+                        }
+                    }
+                    AnimationProp::Color => {
+                        if update_value(&mut sent.color, value, all) {
+                            out.animation(view, "color", &value_css(value));
+                        }
+                    }
+                    AnimationProp::Opacity => {
+                        if update_value(&mut sent.opacity, value, all) {
+                            out.animation(view, "opacity", &value.number().to_string());
+                        }
+                    }
+                    AnimationProp::BackgroundColor => {
+                        if update_value(&mut sent.background_color, value, all) {
+                            out.animation(view, "background-color", &value_css(value));
+                        }
+                    }
                     AnimationProp::CanvasArg(k) => {
-                        if changed(
-                            &mut self.sent,
-                            view,
-                            Slot::Canvas(k),
-                            Sent::Value(value),
-                            all,
-                        ) {
+                        let same = !all
+                            && sent
+                                .canvas
+                                .get(&k)
+                                .is_some_and(|&last| anim_value_eq(last, value));
+                        if !same {
+                            sent.canvas.insert(k, value);
                             out.animation(view, &format!("canvas:{k}"), &value_css(value));
                         }
-                        continue;
                     }
                     AnimationProp::Transform(i) => {
                         if let Some(o) = overrides.get_mut(i as usize) {
                             *o = Some(value.number());
                             transformed = true;
                         }
-                        continue;
                     }
                     // The scroll view's (`sticky` below), never bound.
-                    AnimationProp::StickyTop | AnimationProp::StickyLeft => continue,
+                    AnimationProp::StickyTop | AnimationProp::StickyLeft => {}
                     // No registered native components on the web.
-                    AnimationProp::ComponentSlot(_) => continue,
-                };
-                if changed(&mut self.sent, view, slot, Sent::Value(value), all) {
-                    let text = match prop {
-                        AnimationProp::Opacity => value.number().to_string(),
-                        _ => value_css(value),
-                    };
-                    out.animation(view, css, &text);
+                    AnimationProp::ComponentSlot(_) => {}
                 }
             }
-            if transformed
-                && changed(
-                    &mut self.sent,
-                    view,
-                    Slot::Transform,
-                    Sent::Transform(overrides),
-                    all,
-                )
-            {
-                let statics = self
-                    .statics
-                    .get(&view)
-                    .copied()
-                    .unwrap_or(Transform::IDENTITY);
-                let css = css_transform(&statics, |i| overrides[i]);
-                out.animation(view, "transform", css.trim_end());
+            if transformed {
+                let same = !all
+                    && sent
+                        .transform
+                        .is_some_and(|last| transforms_eq(&last, &overrides));
+                if !same {
+                    sent.transform = Some(overrides);
+                    let statics = self
+                        .statics
+                        .get(&view)
+                        .copied()
+                        .unwrap_or(Transform::IDENTITY);
+                    let css = css_transform(&statics, |i| overrides[i]);
+                    out.animation(view, "transform", css.trim_end());
+                }
             }
         }
         // Sticky cells that stick an animated value further in (`nsh.js`
@@ -392,7 +442,8 @@ impl UiAnimation {
         for cells in self.sticky.values() {
             for &(cell, node) in cells {
                 let value = self.graph.eval(node);
-                if changed(&mut self.sent, cell, Slot::Sticky, Sent::Value(value), all) {
+                let sent = self.sent.entry(cell).or_default();
+                if update_value(&mut sent.sticky, value, all) {
                     out.animation(cell, "sticky-offset", &value.number().to_string());
                 }
             }

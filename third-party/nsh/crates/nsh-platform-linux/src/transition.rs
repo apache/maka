@@ -236,13 +236,18 @@ fn tick(view: &NshView, now: f64) -> Next {
     // is decided once the batch is applied).
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
     let inherited = starting_out && ancestor_dying(view);
+    let was_draw_extra = view.uses_draw_extra();
 
-    let (step, deadline) = {
+    let (step, deadline, frame_moved, style_placed, old_extra, new_extra) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         let Some(mut live) = s.live.take() else {
             return Next::Done;
         };
+        let old_frame = s.frame;
+        let old_extra = live.extra();
+        let old_transform = s.style.transform;
+        let old_origin = s.style.transform_origin;
         if inherited {
             live.leave_with_ancestor();
         }
@@ -250,10 +255,21 @@ fn tick(view: &NshView, now: f64) -> Next {
         // callback.
         let step = live.step(now, &mut s.frame, &mut s.style);
         let deadline = live.deadline(now);
+        let new_extra = live.extra();
         if !live.idle() {
             s.live = Some(live);
         }
-        (step, deadline)
+        let frame_moved = s.frame != old_frame;
+        let style_placed =
+            s.style.transform != old_transform || s.style.transform_origin != old_origin;
+        (
+            step,
+            deadline,
+            frame_moved,
+            style_placed,
+            old_extra,
+            new_extra,
+        )
     };
 
     if step.removed {
@@ -266,11 +282,24 @@ fn tick(view: &NshView, now: f64) -> Next {
         }
         return Next::Done;
     }
+    let is_draw_extra = view.uses_draw_extra();
+    if was_draw_extra != is_draw_extra {
+        view.sync_overflow();
+    }
     if step.resized {
         view.queue_allocate();
         crate::shader::resized(view);
     }
-    view.moved();
+    // Only request a parent layout pass (`moved`) when the frame or the
+    // allocation-time transform changed. Pure opacity/color ticks and
+    // draw-time keyframe transforms (`uses_draw_extra`) only redraw `view`.
+    let old_alloc_extra = if was_draw_extra { None } else { old_extra };
+    let new_alloc_extra = if is_draw_extra { None } else { new_extra };
+    if frame_moved || style_placed || old_alloc_extra != new_alloc_extra {
+        view.moved();
+    } else {
+        view.changed();
+    }
     match deadline {
         _ if step.finished => Next::Done,
         Some(ms) => Next::At(ms / 1000.0),

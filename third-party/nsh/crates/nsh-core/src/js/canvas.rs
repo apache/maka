@@ -65,7 +65,7 @@ use crate::{
     canvas::{
         CanvasFont, CanvasGradient, CanvasImage, CanvasOp, CanvasTextAlign, CanvasTextBaseline,
         Composite, Drawing, FillRule, GradientShape, LineCap, LineJoin, Num, Paint, Path, PathOp,
-        parse_svg_path,
+        ViewPaint, parse_svg_path,
     },
     element::TsTypes,
     geometry::{Bounds, Percentage, Points, Radians, ScaledPixels, point, size},
@@ -82,6 +82,32 @@ pub fn decode<L: HostList<Item: HostInput>>(
     let mut r = OpReader::new(list, start, end);
     while r.more() {
         let code = r.code()?;
+        // `currentColor` is the canvas view's text color (as a browser's
+        // canvas takes its element's `color`), filled in as the view's
+        // style resolves and again when it changes.
+        if (code == CV_FILL_STYLE || code == CV_STROKE_STYLE)
+            && r
+                .peek()
+                .and_then(|v| v.as_string())
+                .is_some_and(|s| crate::css::is_current_color(&s))
+        {
+            r.arg()?;
+            let at = drawing.ops.len() as u32;
+            let (op, view) = if code == CV_FILL_STYLE {
+                (
+                    CanvasOp::FillStyle(Paint::Color(Color::BLACK)),
+                    ViewPaint::FillCurrentColor,
+                )
+            } else {
+                (
+                    CanvasOp::StrokeStyle(Paint::Color(Color::BLACK)),
+                    ViewPaint::StrokeCurrentColor,
+                )
+            };
+            drawing.ops.push(op);
+            drawing.view_paints.push((at, view));
+            continue;
+        }
         match CanvasOp::decode(code, &mut r, &mut drawing)? {
             Some(Some(op)) => drawing.ops.push(op),
             Some(None) => {}
@@ -128,7 +154,19 @@ impl OpArg<Drawing> for Option<Path> {
         while path.more() {
             let code = path.code()?;
             if code == CV_SVG_PATH {
-                ops.extend(parse_svg_path(&path.arg()?.as_string().unwrap_or_default()));
+                let value = path.arg()?;
+                if let Some(parsed) = value.canvas_path() {
+                    // A path made from SVG alone keeps its parsed geometry
+                    // across drawings. Appended operations still decode here,
+                    // with any animated values bound to this drawing's slots.
+                    if ops.is_empty() && !path.more() {
+                        return Ok(Some(Some(parsed)));
+                    }
+                    ops.extend_from_slice(&parsed);
+                } else {
+                    // Browser recordings and existing hosts keep the source.
+                    ops.extend(parse_svg_path(&value.as_string().unwrap_or_default()));
+                }
                 continue;
             }
             match PathOp::decode(code, &mut path, drawing)? {
@@ -352,6 +390,9 @@ pub(crate) fn line_dash<L: HostList<Item: HostInput>>(
 /// declares the canvas's classes; `nsh-js` records natively from the same
 /// specs).
 pub fn declarations() -> String {
+    if !crate::element::DECLARATIONS {
+        return String::new();
+    }
     use std::fmt::Write as _;
     let mut types = TsTypes::default();
     let (mut path, mut context, mut properties) = (Vec::new(), Vec::new(), Vec::new());

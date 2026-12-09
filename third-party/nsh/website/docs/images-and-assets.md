@@ -153,7 +153,7 @@ image(move || user.with(|u| u.avatar_url.clone()))
 - **Give remote images a size.** Their size is unknown until they load, so without a width and height (or one of them and an aspect ratio) they collapse to no height.
 - **A background color** shows while the image loads, or use a placeholder (below).
 - Downloads are shared: several views showing the same URL download it once, also when they decode it at different sizes. A download nobody waits for any more is cancelled.
-- Decoded images are cached in memory (the cache is purged under memory pressure), keyed by URL, decode size and blur radius.
+- Decoded images are cached in memory (the cache is purged under memory pressure), keyed by URL, decode size and blur radius. On Android, reusable bitmaps share the Rust image budget. Lowering the limit evicts idle entries in order of last use. Images being displayed stay available.
 - When the app declares [capabilities](./sandbox-and-capabilities.md), the image's host must be allowed under `network`; a refused image fails with its error event. A local file (an absolute path or a `file:` URL, as `onFileDrop`, the clipboard and `import.meta.url` give on the desktops) needs an `fs.read` root that holds it, and loads on every native platform.
 
 ### Kept on disk

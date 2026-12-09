@@ -77,19 +77,36 @@ const LATE: f64 = 0.05;
 /// input came since its last frame.
 type AnsweredClock = (glib::WeakRef<gdk::FrameClock>, Rc<Cell<bool>>);
 
+/// How long a frame with refresh interval `refresh_us` waits for the engine's
+/// answer to input ([`Surface::answer_before_paint`]).
+///
+/// While animations or scroll glides are ticking (`animating`), the wait stays
+/// tight (at most 3 ms and 40% of the refresh) so the frame still makes its
+/// refresh. When the window is idle, waiting up to 75% of the refresh
+/// (clamped to 4–6 ms) lets single-shot click/key responses land in the same
+/// frame instead of spilling into the next.
+fn answer_budget_for(refresh_us: u64, animating: bool) -> Duration {
+    if animating {
+        let budget = Duration::from_millis(3);
+        if refresh_us == 0 {
+            return budget;
+        }
+        return budget.min(Duration::from_micros(refresh_us * 2 / 5));
+    }
+    if refresh_us == 0 {
+        return Duration::from_millis(6);
+    }
+    Duration::from_micros((refresh_us * 3 / 4).clamp(4_000, 6_000))
+}
+
 /// How long a frame of `clock` waits for the engine's answer to input
-/// ([`Surface::answer_before_paint`]): 3 ms, at most 40% of the display's
-/// refresh, so a frame that waits still makes its refresh.
-fn answer_budget(clock: &gdk::FrameClock) -> Duration {
-    let budget = Duration::from_millis(3);
+/// ([`Surface::answer_before_paint`]).
+fn answer_budget(clock: &gdk::FrameClock, animating: bool) -> Duration {
     let refresh = clock
         .current_timings()
         .map_or(0, |t| t.refresh_interval())
         .max(0) as u64;
-    if refresh == 0 {
-        return budget;
-    }
-    budget.min(Duration::from_micros(refresh * 2 / 5))
+    answer_budget_for(refresh, animating)
 }
 
 /// Forwards batches from the engine thread to the main thread.
@@ -182,6 +199,8 @@ pub(crate) struct Surface {
     /// The view the screen reader's focus is on while the keyboard focus
     /// is elsewhere ([`crate::access::focus`]).
     pub(crate) reader_focus: RefCell<glib::WeakRef<NshView>>,
+    /// Views naming controlled elements ([`crate::access`]).
+    pub(crate) relations: RefCell<crate::access::Relations>,
     /// Pointer input state ([`crate::input`]).
     pub(crate) input: crate::input::Input,
     pub(crate) file_drop: crate::file_drop::State,
@@ -333,6 +352,7 @@ impl Surface {
             standalone: Cell::new(false),
             popups: Default::default(),
             reader_focus: RefCell::default(),
+            relations: Default::default(),
             input: Default::default(),
             file_drop: Default::default(),
             engine: RefCell::new(None),
@@ -598,15 +618,20 @@ impl Surface {
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
         self.rx.borrow_mut().take();
+        // The dialogs first, while the windows they show on are known; then
+        // the windows, each taking its root view out of its overlay while
+        // the view is alive. The mounter unparenting it under the overlay
+        // and dropping it left the overlay a freed child (#4690).
+        crate::system::clear(self);
+        crate::window::clear(self);
         self.mounter.borrow_mut().clear();
         self.native.clear();
-        crate::system::clear(self);
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
         crate::input::reset(self);
+        crate::access::reset(self);
         crate::selectable_view::reset(self);
         crate::keymap::clear(self);
-        crate::window::clear(self);
         crate::keyboard::reset(self);
         self.js_frame.set(false);
     }
@@ -767,6 +792,7 @@ impl Surface {
         if self.answer_late.load(Ordering::Acquire) {
             return;
         }
+        crate::text_input::flush_pending();
         let (tx, rx) = crossbeam_channel::bounded(1);
         let late = self.answer_late.clone();
         match &*self.control.borrow() {
@@ -776,7 +802,10 @@ impl Surface {
             }),
             None => return,
         }
-        if rx.recv_timeout(answer_budget(clock)).is_err() {
+        if rx
+            .recv_timeout(answer_budget(clock, self.wants_frames()))
+            .is_err()
+        {
             // The callback clears it once the engine gets there.
             self.answer_late.store(true, Ordering::Release);
             if rx.try_recv().is_err() {
@@ -787,6 +816,46 @@ impl Surface {
         // Batches applied here are laid out and painted by this frame; what
         // they ask of the window itself (a size, a task) comes next frame.
         self.drain();
+    }
+
+    /// A resize of the window whose frames `clock` runs reached the
+    /// engine: waits up to [`answer_budget`] for it to lay the app out at
+    /// the new size and applies that batch, so the frame being laid out
+    /// shows the new size with its own layout. Without it the frame showed
+    /// the new size with the old layout and the engine's answer took a
+    /// second frame, a refresh later, for every step of a live resize. An
+    /// engine that misses the budget is not waited for again until it
+    /// answers, as with input. A window that is not realized yet (one a
+    /// batch opens, resized while that batch is being applied) has no
+    /// clock and is not waited for, so batches never drain out of order.
+    pub(crate) fn answer_resize(&self, clock: Option<gdk::FrameClock>) {
+        if self.testing() || self.answer_late.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(clock) = clock else {
+            return;
+        };
+        let Some(surface) = SURFACES.with(|s| s.borrow().get(&self.key).and_then(Weak::upgrade))
+        else {
+            return;
+        };
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let late = self.answer_late.clone();
+        match &*self.control.borrow() {
+            Some(control) => control.flush(move |_| {
+                late.store(false, Ordering::Release);
+                let _ = tx.send(());
+            }),
+            None => return,
+        }
+        if rx.recv_timeout(answer_budget(&clock, true)).is_err() {
+            self.answer_late.store(true, Ordering::Release);
+            if rx.try_recv().is_err() {
+                return;
+            }
+            self.answer_late.store(false, Ordering::Release);
+        }
+        surface.drain();
     }
 
     /// Sends an event to JS.
@@ -849,6 +918,7 @@ impl Surface {
         }
         crate::shader::resized(&self.root);
         self.control(|c| c.resize(Size::new(Points(width), Points(height))));
+        self.answer_resize(self.root.frame_clock());
         crate::system::window_environment(self);
         crate::navigation::surface_resized(self, width, height);
         crate::system::surface_resized(self, width, height);
@@ -927,13 +997,91 @@ impl Surface {
     fn apply(self: &Rc<Self>, batch: &MountBatch) {
         crate::access::prepare(batch);
         crate::text_input::begin_batch(self);
-        for item in &batch.items {
+        use nsh_core::{Command, ViewKind};
+
+        // Only the latest focus request can still be pending. Remember its last
+        // setup item once, rather than rescanning the remaining batch on every item.
+        let mut deferred: Option<(NodeId, usize, &MountItem)> = None;
+        let mut dismiss_keyboard = false;
+        for (idx, item) in batch.items.iter().enumerate() {
             self.anim.borrow_mut().apply(item);
+            if let MountItem::Command {
+                id,
+                command: Command::Focus,
+            } = item
+            {
+                deferred = None;
+                dismiss_keyboard = false;
+                let ready = self.mounter.borrow().views.get(id).is_some_and(|v| {
+                    v.root().is_some()
+                        && (v.kind() == ViewKind::Input || crate::key_focus::is_stop(v))
+                });
+                if !ready
+                    && let Some(last) = batch.items[idx + 1..].iter().rposition(|later| {
+                        matches!(later,
+                        MountItem::Create { id: target, .. }
+                        | MountItem::Insert { child: target, .. }
+                        | MountItem::ViewProps { id: target, .. }
+                        | MountItem::Events { id: target, .. } if target == id)
+                    })
+                {
+                    deferred = Some((*id, idx + 1 + last, item));
+                    continue;
+                }
+            }
             if !matches!(
                 item,
                 MountItem::Animation(_) | MountItem::AnimationBindings { .. }
             ) {
                 self.mounter.borrow_mut().apply(self, item);
+            }
+            let Some((target, last, focus)) = deferred else {
+                continue;
+            };
+            if let MountItem::Command { id, command } = item {
+                let mounter = self.mounter.borrow();
+                let view = mounter.views.get(id);
+                let superseded = match command {
+                    Command::Blur if *id == ROOT_ID => {
+                        // dismiss_keyboard ends editing, not keyboard focus on a button.
+                        dismiss_keyboard = true;
+                        false
+                    }
+                    Command::Blur => *id == target,
+                    // SelectAll can take physical focus on the containing selectable
+                    // area, even when the command targets one of its text descendants.
+                    Command::SelectAll => view
+                        .and_then(crate::selectable_view::area_of)
+                        .is_some_and(|area| {
+                            area.is_focus() && crate::selectable_view::has_selection(self, &area)
+                        }),
+                    // A reader-only focus leaves the physical keyboard focus alone.
+                    Command::AccessibilityFocus => view.is_some_and(|v| {
+                        v.is_focus()
+                            || (v.kind() == ViewKind::Input
+                                && v.root()
+                                    .and_then(|r| r.focus())
+                                    .is_some_and(|w| w.is_ancestor(v)))
+                    }),
+                    _ => false,
+                };
+                if superseded {
+                    deferred = None;
+                    continue;
+                }
+            }
+            if idx == last {
+                let input = || {
+                    self.mounter
+                        .borrow()
+                        .views
+                        .get(&target)
+                        .is_some_and(|v| v.kind() == ViewKind::Input)
+                };
+                if !dismiss_keyboard || !input() {
+                    self.mounter.borrow_mut().apply(self, focus);
+                }
+                deferred = None;
             }
         }
         self.mounter.borrow_mut().end_batch(self);
@@ -1444,5 +1592,647 @@ mod tests {
             painting.remove();
             assert!(asked, "the request waited for the paints to end");
         });
+    }
+
+    #[test]
+    fn focus_command_in_same_batch_as_replacement_focuses_the_new_view() {
+        use gtk::prelude::{GtkWindowExt, WidgetExt};
+        use nsh_core::{Command, MountBatch, MountItem, ViewKind, ViewProps};
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = gtk_test::show(&surface);
+            let focusable_props = |id| {
+                let props = ViewProps {
+                    focusable: Some(true),
+                    ..Default::default()
+                };
+                MountItem::ViewProps {
+                    id,
+                    props: Box::new(props),
+                }
+            };
+
+            // Mount and focus the initial view (id 2).
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    focusable_props(2),
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                ],
+            });
+            let first = gtk_test::view(&surface, 2);
+            assert!(first.is_focus(), "initial view should hold focus");
+
+            // Replace view 2 with view 3 in a single batch where Command::Focus arrives
+            // before ViewProps/Delete, matching ElementRef::focus() during a swap.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::Focus,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 3,
+                        before: None,
+                    },
+                    focusable_props(3),
+                    MountItem::Delete { id: 2 },
+                ],
+            });
+            let replacement = gtk_test::view(&surface, 3);
+            assert!(
+                replacement.is_focus(),
+                "replacement view should hold focus after same-batch swap, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+        });
+    }
+
+    #[test]
+    fn focus_then_select_all_on_existing_views_preserves_order() {
+        use gtk::prelude::{GtkWindowExt, WidgetExt};
+        use nsh_core::{
+            AttributedText, Command, MountBatch, MountItem, TextLayout, ViewKind, ViewProps,
+        };
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = gtk_test::show(&surface);
+            let a_props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            let b_props = ViewProps {
+                selectable_view: true,
+                ..Default::default()
+            };
+
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::Text,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 3,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: 3,
+                        child: 4,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(a_props),
+                    },
+                    MountItem::ViewProps {
+                        id: 3,
+                        props: Box::new(b_props),
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(0.0, 50.0, 200.0, 40.0),
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: gtk_test::frame(0.0, 0.0, 200.0, 40.0),
+                    },
+                    MountItem::Text {
+                        id: 4,
+                        text: Arc::new(AttributedText {
+                            text: "Selectable text".into(),
+                            ..Default::default()
+                        }),
+                        layout: TextLayout(Arc::new(())),
+                        content: gtk_test::frame(0.0, 0.0, 200.0, 40.0),
+                    },
+                ],
+            });
+
+            // On existing targets, Focus(A) followed by SelectAll(B) must preserve command order
+            // so B (not A) ends up focused.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::SelectAll,
+                    },
+                ],
+            });
+            let a = gtk_test::view(&surface, 2);
+            let b = gtk_test::view(&surface, 3);
+            assert!(
+                !a.is_focus(),
+                "Focus(A) before SelectAll(B) must not steal focus back to A"
+            );
+            assert!(
+                b.is_focus(),
+                "SelectAll(B) after Focus(A) should hold focus on B, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            // Adding an unrelated Remove/Delete(C) in the same batch must not reorder
+            // Focus(A) behind SelectAll(B).
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::ClearSelection,
+                    },
+                    MountItem::Create {
+                        id: 5,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 5,
+                        before: None,
+                    },
+                ],
+            });
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::SelectAll,
+                    },
+                    MountItem::Remove { id: 5 },
+                    MountItem::Delete { id: 5 },
+                ],
+            });
+            assert!(
+                !a.is_focus(),
+                "Focus(A); SelectAll(B); Delete(C) must not steal focus back to A"
+            );
+            assert!(
+                b.is_focus(),
+                "Focus(A); SelectAll(B); Delete(C) should hold focus on B, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            // A genuinely deferred Focus must not steal focus back from the
+            // selectable area containing the text targeted by SelectAll.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::ClearSelection,
+                    },
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                ],
+            });
+            assert!(a.is_focus());
+            let props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 6,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id: 6,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 4,
+                        command: Command::SelectAll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 6,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 6,
+                        props: Box::new(props),
+                    },
+                ],
+            });
+            assert!(crate::selectable_view::has_selection(&surface, &b));
+            assert!(b.is_focus(), "the text selection keeps physical focus");
+        });
+    }
+
+    #[test]
+    fn focus_command_keeps_inline_insert_text_before_read_only_and_unrelated_delete() {
+        use nsh_core::{Command, InputConfig, MountBatch, MountItem, ROOT_ID, ViewKind, ViewProps};
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = gtk_test::show(&surface);
+            let a_props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(a_props),
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 3,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(0.0, 50.0, 200.0, 40.0),
+                    },
+                    MountItem::Input {
+                        id: 3,
+                        config: Box::new(InputConfig::default()),
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 4,
+                        before: None,
+                    },
+                ],
+            });
+
+            // Focusing A while inserting text into B, making B read-only, and deleting
+            // unrelated C in the same batch must run InsertText(B) inline before B becomes
+            // read-only rather than deferring the edit past the config change.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::InsertText("kept".into()),
+                    },
+                    MountItem::Input {
+                        id: 3,
+                        config: Box::new(InputConfig {
+                            editable: false,
+                            ..Default::default()
+                        }),
+                    },
+                    MountItem::Remove { id: 4 },
+                    MountItem::Delete { id: 4 },
+                ],
+            });
+
+            let a = gtk_test::view(&surface, 2);
+            let b = gtk_test::view(&surface, 3);
+            let mut child = b.first_child();
+            let mut text = None;
+            while let Some(w) = child {
+                if let Ok(editable) = w.clone().downcast::<gtk::Editable>() {
+                    text = Some(editable.text().to_string());
+                    break;
+                }
+                child = w.next_sibling();
+            }
+            assert_eq!(
+                text.as_deref(),
+                Some("kept"),
+                "InsertText(B) must run inline before B becomes read-only"
+            );
+            assert!(
+                a.is_focus(),
+                "Focus(A) should hold focus after unrelated Delete(C), window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+        });
+    }
+
+    #[test]
+    fn focus_a_then_focus_b_then_view_props_a_keeps_focus_on_b() {
+        use nsh_core::{Command, MountBatch, MountItem, ROOT_ID, ViewKind, ViewProps};
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = gtk_test::show(&surface);
+            let focusable = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(focusable.clone()),
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 3,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 3,
+                        props: Box::new(focusable.clone()),
+                    },
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(0.0, 50.0, 100.0, 40.0),
+                    },
+                ],
+            });
+
+            // 1. Ready target A (GTK is_focusable() is still false until focused) followed by
+            //    Focus(B) and ViewProps(A, still focusable): A must focus inline before B and
+            //    must not be deferred past Focus(B) to steal focus back.
+            let a = gtk_test::view(&surface, 2);
+            let b = gtk_test::view(&surface, 3);
+            assert!(
+                !a.is_focusable() && crate::key_focus::is_stop(&a),
+                "mounted stop A starts with GTK is_focusable() == false"
+            );
+            let focus_log: Rc<RefCell<Vec<NodeId>>> = Rc::new(RefCell::new(Vec::new()));
+            let log_ref = focus_log.clone();
+            window.connect_focus_widget_notify(move |win| {
+                if let Some(widget) = GtkWindowExt::focus(win)
+                    && let Ok(view) = widget.downcast::<crate::view::NshView>()
+                {
+                    log_ref.borrow_mut().push(view.id());
+                }
+            });
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::Focus,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(focusable.clone()),
+                    },
+                ],
+            });
+            assert_eq!(
+                *focus_log.borrow(),
+                vec![2, 3],
+                "ready A must focus inline before B"
+            );
+            assert!(
+                !a.is_focus() && b.is_focus(),
+                "Focus(A); Focus(B); ViewProps(A) must keep focus on B, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            // 2. Genuinely deferred Focus(C) superseded by Focus(B) before C is mounted:
+            //    newer focus intent on B must not be overridden when C finishes mounting.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id: 4,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::Focus,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 4,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 4,
+                        props: Box::new(focusable.clone()),
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: gtk_test::frame(0.0, 100.0, 100.0, 40.0),
+                    },
+                ],
+            });
+            let c = gtk_test::view(&surface, 4);
+            assert!(
+                !c.is_focus() && b.is_focus(),
+                "deferred Focus(C) superseded by Focus(B) must keep focus on B, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            // 3. Deferred Focus(D) must survive an unrelated Blur(B) and a no-op SelectAll(B)
+            //    on non-input B, then focus D once D finishes mounting.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 5,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id: 5,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::Blur,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::SelectAll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 5,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 5,
+                        props: Box::new(focusable),
+                    },
+                    MountItem::Frame {
+                        id: 5,
+                        frame: gtk_test::frame(0.0, 150.0, 100.0, 40.0),
+                    },
+                ],
+            });
+            let d = gtk_test::view(&surface, 5);
+            assert!(
+                d.is_focus() && !b.is_focus(),
+                "deferred Focus(D) must survive unrelated Blur(B) and no-op SelectAll(B), window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            let props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            let pending_button = |id, command| MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id,
+                        command: Command::Focus,
+                    },
+                    command,
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props.clone()),
+                    },
+                ],
+            };
+            let command = |id, command| MountItem::Command { id, command };
+
+            // Dismissing the keyboard only blurs an editor. It must not
+            // swallow an already-requested focus on a newly mounted button.
+            surface.apply(&pending_button(6, command(ROOT_ID, Command::Blur)));
+            assert!(gtk_test::view(&surface, 6).is_focus());
+
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 7,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 7,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 7,
+                        frame: gtk_test::frame(100.0, 0.0, 100.0, 30.0),
+                    },
+                    MountItem::Input {
+                        id: 7,
+                        config: Box::default(),
+                    },
+                ],
+            });
+            let field = gtk_test::view(&surface, 7);
+            let editor = crate::text_input::editor(&field).expect("the input has a native editor");
+            assert!(gtk_test::wait_until(|| editor.is_mapped()));
+            surface.apply(&pending_button(8, command(7, Command::AccessibilityFocus)));
+            assert!(
+                GtkWindowExt::focus(&window).is_some_and(|w| w.is_ancestor(&field)),
+                "accessibility focus on an editor takes physical focus"
+            );
+        });
+    }
+
+    #[test]
+    fn answer_budget_gives_idle_windows_more_headroom_than_animating_ones() {
+        // 144 Hz (6_944 us): animating stays at 40% (2_777 us); idle gets 75% (~5_208 us).
+        assert_eq!(
+            answer_budget_for(6_944, true),
+            Duration::from_micros(6_944 * 2 / 5)
+        );
+        assert_eq!(
+            answer_budget_for(6_944, false),
+            Duration::from_micros(6_944 * 3 / 4)
+        );
+        // 60 Hz (16_667 us): animating caps at 3 ms; idle caps at 6 ms.
+        assert_eq!(answer_budget_for(16_667, true), Duration::from_millis(3));
+        assert_eq!(answer_budget_for(16_667, false), Duration::from_millis(6));
+        // 240 Hz (4_167 us): animating stays at 40%; idle floors at 4 ms.
+        assert_eq!(
+            answer_budget_for(4_167, true),
+            Duration::from_micros(4_167 * 2 / 5)
+        );
+        assert_eq!(answer_budget_for(4_167, false), Duration::from_millis(4));
+        // Unknown refresh (0): 3 ms animating, 6 ms idle.
+        assert_eq!(answer_budget_for(0, true), Duration::from_millis(3));
+        assert_eq!(answer_budget_for(0, false), Duration::from_millis(6));
     }
 }

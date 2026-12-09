@@ -1,0 +1,95 @@
+package com.longbridge.nsh;
+
+/**
+ * Coverage for {@link SafeInsets}: display cutout safe insets stay included
+ * across SDK levels and when system bars are hidden. Plain JDK, no Android
+ * runtime classes loaded:
+ *
+ * <pre>
+ * javac -d target/java-tests \
+ *   -classpath "$ANDROID_HOME/platforms/android-35/android.jar" \
+ *   crates/nsh-platform-android/java/com/longbridge/nsh/SafeInsets.java \
+ *   crates/nsh-platform-android/tests/java/com/longbridge/nsh/SafeInsetsTest.java
+ * java -cp target/java-tests com.longbridge.nsh.SafeInsetsTest
+ * </pre>
+ */
+public final class SafeInsetsTest {
+    public static void main(String[] args) {
+        // SDK level boundaries.
+        check("no cutout before API 28", !SafeInsets.hasDisplayCutout(27));
+        check("cutout since API 28", SafeInsets.hasDisplayCutout(28));
+        check("cutout on API 29", SafeInsets.hasDisplayCutout(29));
+        check("cutout on API 30", SafeInsets.hasDisplayCutout(30));
+
+        check("no typed insets before API 30", !SafeInsets.hasTypedInsets(29));
+        check("typed insets since API 30", SafeInsets.hasTypedInsets(30));
+        check("typed insets on API 35", SafeInsets.hasTypedInsets(35));
+
+        // API 30+: landscape with hidden status bar and left camera cutout
+        // where getInsets(systemBars() | displayCutout()) drops the cutout.
+        same("API 30+ landscape hidden status bar, left cutout",
+                SafeInsets.merge(0, 0, 48, 0, 0, 0, 0, 110, 0, 0, 0, 110),
+                0, 0, 48, 110);
+
+        // API 30+: landscape rotated 180 degrees with right camera cutout.
+        same("API 30+ landscape hidden status bar, right cutout",
+                SafeInsets.merge(0, 0, 48, 0, 0, 110, 0, 0, 0, 110, 0, 0),
+                0, 110, 48, 0);
+
+        // API 30+: portrait with hidden status bar and top notch.
+        same("API 30+ portrait hidden status bar, top notch",
+                SafeInsets.merge(0, 0, 48, 0, 96, 0, 0, 0, 96, 0, 0, 0),
+                96, 0, 48, 0);
+
+        // API 30+: hidden status bar on a device without a cutout.
+        same("API 30+ hidden status bar without cutout",
+                SafeInsets.merge(0, 0, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                0, 0, 48, 0);
+
+        // API 30+: cutout reported only by DisplayCutout.
+        same("API 30+ cutout only from DisplayCutout",
+                SafeInsets.merge(0, 0, 0, 0, 0, 0, 0, 0, 88, 0, 0, 0),
+                88, 0, 0, 0);
+
+        // API 30+: cutout reported only by getInsetsIgnoringVisibility.
+        same("API 30+ cutout only from getInsetsIgnoringVisibility",
+                SafeInsets.merge(0, 0, 0, 0, 0, 0, 0, 92, 0, 0, 0, 0),
+                0, 0, 0, 92);
+
+        // API 30+: distinct values per edge with mixed winners across all 3 sources.
+        same("API 30+ edge-wise max preserves top, right, bottom, left order",
+                SafeInsets.merge(120, 10, 72, 20, 80, 40, 15, 95, 90, 35, 30, 110),
+                120, 40, 72, 110);
+
+        // API 28-29: hidden status bar with top notch.
+        same("API 28-29 hidden status bar with top notch",
+                SafeInsets.merge(0, 0, 48, 0, 84, 0, 0, 0),
+                84, 0, 48, 0);
+
+        // API 28-29: landscape left cutout with right 3-button navigation bar.
+        same("API 28-29 landscape left cutout and right nav bar",
+                SafeInsets.merge(0, 126, 0, 0, 0, 0, 0, 96),
+                0, 126, 0, 96);
+
+        // API 28-29: device without cutout (null DisplayCutout -> zeros).
+        same("API 28-29 without cutout",
+                SafeInsets.merge(72, 0, 48, 0, 0, 0, 0, 0),
+                72, 0, 48, 0);
+
+        // API 28-29: distinct values per edge with mixed winners.
+        same("API 28-29 edge-wise max preserves top, right, bottom, left order",
+                SafeInsets.merge(10, 200, 30, 400, 100, 20, 300, 40),
+                100, 200, 300, 400);
+
+        System.out.println("SafeInsetsTest: ok");
+    }
+
+    private static void same(String what, int[] got, int top, int right, int bottom, int left) {
+        check(what + " (got " + java.util.Arrays.toString(got) + ")",
+                got[0] == top && got[1] == right && got[2] == bottom && got[3] == left);
+    }
+
+    private static void check(String what, boolean ok) {
+        if (!ok) throw new AssertionError(what);
+    }
+}

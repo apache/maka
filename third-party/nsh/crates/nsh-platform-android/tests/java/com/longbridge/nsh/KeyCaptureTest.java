@@ -89,6 +89,24 @@ public final class KeyCaptureTest {
                 KeyCaptures.matches(policy(KeyCaptures.KEYS, 1, 'k', 0),
                         KeyCaptures.eventKey(39, 'л'), 0));
 
+        // The keypad's operators: `+` and `*` are `shift+=` and `shift+8`
+        // as on the main keyboard; `-`, `/` and `.` are themselves (#5083).
+        check("the keypad's +", KeyCaptures.eventKey(157, '+') == '='
+                && KeyCaptures.eventModifiers(157, '+', 0) == KeyCaptures.SHIFT);
+        check("the keypad's *", KeyCaptures.eventKey(155, '*') == '8'
+                && KeyCaptures.eventModifiers(155, '*', 0) == KeyCaptures.SHIFT);
+        check("the keypad's -", KeyCaptures.eventKey(156, '-') == '-'
+                && KeyCaptures.eventModifiers(156, '-', 0) == 0);
+        check("the keypad's /", KeyCaptures.eventKey(154, '/') == '/');
+        check("the keypad's . without Num Lock", KeyCaptures.eventKey(158, 0) == '.');
+        check("held modifiers stay on the keypad's +",
+                KeyCaptures.eventModifiers(157, '+', ctrl) == (KeyCaptures.CTRL | KeyCaptures.SHIFT));
+        check("a shift+= rule captures the keypad's +",
+                KeyCaptures.matches(policy(KeyCaptures.KEYS, 1, '=', KeyCaptures.SHIFT),
+                        KeyCaptures.eventKey(157, '+'), KeyCaptures.eventModifiers(157, '+', 0)));
+        check("the main keyboard's = stays unshifted",
+                KeyCaptures.eventModifiers(70, '=', 0) == 0);
+
         check("modifiers use the core's wire names",
                 KeyCaptures.modifiers(shift | alt | ctrl | meta) == 0b1111);
         check("caps lock is no modifier",

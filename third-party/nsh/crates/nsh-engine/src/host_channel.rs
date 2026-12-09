@@ -36,7 +36,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, SendError, Sender};
 #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
 use nsh_core::host_channel::HostBridge;
 use nsh_core::{
@@ -207,14 +207,16 @@ impl HostChannel {
         check_name(&name)?;
         let mut inner = self.lock();
         inner.configured = true;
-        if let Some((_, engine)) = &inner.engine
-            && engine
-                .tx
-                .send(Message::HostEvent(name.clone(), data.clone()))
-                .is_ok()
-        {
-            return Ok(());
-        }
+        // The event moves to the engine; a closed queue hands it back to be
+        // kept for the next app.
+        let (name, data) = match &inner.engine {
+            Some((_, engine)) => match engine.tx.send(Message::HostEvent(name, data)) {
+                Ok(()) => return Ok(()),
+                Err(SendError(Message::HostEvent(name, data))) => (name, data),
+                Err(SendError(_)) => unreachable!("send hands back the message it was given"),
+            },
+            None => (name, data),
+        };
         if let Some((dropped, _)) = inner.pending.push(name, data) {
             log::warn!(
                 "nsh/host: no app ran to take the embedding app's events; the oldest (\"{dropped}\") was dropped"
@@ -281,14 +283,56 @@ impl HostChannel {
             .insert(name.into(), Arc::new(handler));
     }
 
-    #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
-    fn handler(&self, name: &str) -> Option<Handler> {
-        self.lock().handlers.get(name).cloned()
+    /// The handler of `name` (of the stand-ins' calls with `fake`) with the
+    /// caller its call would see from the engine whose queue is `tx`, and
+    /// whether the channel is configured: one lock for all three.
+    #[allow(clippy::type_complexity)]
+    fn lookup(
+        &self,
+        name: &str,
+        fake: bool,
+        tx: &Sender<Message>,
+    ) -> (Option<(Handler, Option<Arc<Caller>>)>, bool) {
+        let inner = self.lock();
+        let handlers = if fake {
+            &inner.fake_handlers
+        } else {
+            &inner.handlers
+        };
+        let found = handlers
+            .get(name)
+            .map(|handler| (handler.clone(), self.caller_locked(&inner, tx)));
+        (found, inner.configured)
     }
 
-    #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
-    fn fake_handler(&self, name: &str) -> Option<Handler> {
-        self.lock().fake_handlers.get(name).cloned()
+    /// Runs `handler` with call `id` of `name`, answered back through `tx`:
+    /// to the core (`Message::CoreHostReply`) with `to_core`, else to JS.
+    fn start_call(
+        &self,
+        (handler, caller): (Handler, Option<Arc<Caller>>),
+        id: u64,
+        name: String,
+        data: JsonValue,
+        tx: &Sender<Message>,
+        to_core: bool,
+    ) {
+        self.calls.in_flight.fetch_add(1, Ordering::SeqCst);
+        let reply = HostReply {
+            id,
+            name: name.clone(),
+            tx: Some(tx.clone()),
+            calls: Some(self.calls.clone()),
+            to_core,
+        };
+        run_handler(
+            &handler,
+            HostCall {
+                name,
+                data,
+                reply: Some(reply),
+                caller,
+            },
+        );
     }
 
     /// Hands a call or post of the core (the app's Rust, or JS's without
@@ -302,20 +346,18 @@ impl HostChannel {
         request: HostRequest,
         tx: &Sender<Message>,
     ) -> Result<(), HostRefusal> {
-        let (handler, configured) = {
-            let inner = self.lock();
-            let name = match &request {
-                HostRequest::Call { name, .. } | HostRequest::Post { name, .. } => name,
-                _ => return Err(HostRefusal::Unconfigured(request)),
-            };
-            (inner.handlers.get(name).cloned(), inner.configured)
+        let (found, configured) = match &request {
+            HostRequest::Call { name, .. } | HostRequest::Post { name, .. } => {
+                self.lookup(name, false, tx)
+            }
+            _ => return Err(HostRefusal::Unconfigured(request)),
         };
         if !configured {
             return Err(HostRefusal::Unconfigured(request));
         }
         match request {
             HostRequest::Call { id, name, args } => {
-                let Some(handler) = handler else {
+                let Some(found) = found else {
                     return Err(HostRefusal::NoHandler(
                         id,
                         HostError::Failed(format!(
@@ -323,32 +365,16 @@ impl HostChannel {
                         )),
                     ));
                 };
-                self.calls.in_flight.fetch_add(1, Ordering::SeqCst);
-                let reply = HostReply {
-                    id,
-                    name: name.clone(),
-                    tx: Some(tx.clone()),
-                    calls: Some(self.calls.clone()),
-                    to_core: true,
-                };
-                run_handler(
-                    &handler,
-                    HostCall {
-                        name,
-                        data: args,
-                        reply: Some(reply),
-                        caller: self.caller(tx),
-                    },
-                );
+                self.start_call(found, id, name, args, tx, true);
             }
-            HostRequest::Post { name, args } => match handler {
-                Some(handler) => run_handler(
+            HostRequest::Post { name, args } => match found {
+                Some((handler, caller)) => run_handler(
                     &handler,
                     HostCall {
                         name,
                         data: args,
                         reply: None,
-                        caller: self.caller(tx),
+                        caller,
                     },
                 ),
                 None => log::debug!(
@@ -394,6 +420,7 @@ impl HostChannel {
     /// The attached engine as the calls of the engine whose queue is `tx`
     /// see it: `None` (their senders closed) when another engine runs the
     /// view, or none does.
+    #[cfg(test)]
     fn caller(&self, tx: &Sender<Message>) -> Option<Arc<Caller>> {
         self.caller_locked(&self.lock(), tx)
     }
@@ -540,24 +567,15 @@ pub(crate) struct EngineBridge {
 
 #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
 impl EngineBridge {
-    /// Runs `handler` with call `id` of `name`, answered back to this
-    /// engine.
-    fn start(&self, handler: &Handler, id: u64, name: &str, data: JsonValue) {
-        let calls = self.channel.calls.clone();
-        calls.in_flight.fetch_add(1, Ordering::SeqCst);
-        let call = HostCall {
-            name: name.to_owned(),
-            data,
-            reply: Some(HostReply {
-                id,
-                name: name.to_owned(),
-                tx: Some(self.tx.clone()),
-                calls: Some(calls),
-                to_core: false,
-            }),
-            caller: self.channel.caller(&self.tx),
+    /// Runs the handler of call `id` of `name` (of the stand-ins' calls
+    /// with `fake`), answered back to this engine; `false` without one.
+    fn start(&self, fake: bool, id: u64, name: &str, data: JsonValue) -> bool {
+        let (Some(found), _) = self.channel.lookup(name, fake, &self.tx) else {
+            return false;
         };
-        run_handler(handler, call);
+        self.channel
+            .start_call(found, id, name.to_owned(), data, &self.tx, false);
+        true
     }
 }
 
@@ -572,12 +590,11 @@ impl HostBridge for EngineBridge {
     }
 
     fn call(&self, id: u64, name: &str, data: JsonValue) -> Result<(), String> {
-        let Some(handler) = self.channel.handler(name) else {
+        if !self.start(false, id, name, data) {
             return Err(format!(
                 "host.call(\"{name}\"): the embedding app handles no \"{name}\""
             ));
-        };
-        self.start(&handler, id, name, data);
+        }
         Ok(())
     }
 
@@ -590,22 +607,21 @@ impl HostBridge for EngineBridge {
     }
 
     fn call_module_fake(&self, id: u64, name: &str, data: JsonValue) -> Result<(), String> {
-        let Some(handler) = self.channel.fake_handler(name) else {
+        if !self.start(true, id, name, data) {
             return Err(format!("no stand-in answers \"{name}\""));
-        };
-        self.start(&handler, id, name, data);
+        }
         Ok(())
     }
 
     fn post(&self, name: &str, data: JsonValue) {
-        match self.channel.handler(name) {
-            Some(handler) => run_handler(
+        match self.channel.lookup(name, false, &self.tx).0 {
+            Some((handler, caller)) => run_handler(
                 &handler,
                 HostCall {
                     name: name.to_owned(),
                     data,
                     reply: None,
-                    caller: self.channel.caller(&self.tx),
+                    caller,
                 },
             ),
             None => log::debug!(

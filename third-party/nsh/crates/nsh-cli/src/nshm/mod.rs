@@ -269,7 +269,7 @@ pub(crate) fn patch_table(id: &str) -> Option<Option<&str>> {
 
 /// The app `nsh add` run in `dir` adds to: the nearest directory, `dir`
 /// or one above it, with `nsh.json` (as `cargo add` finds `Cargo.toml`).
-fn app_dir(dir: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn app_dir(dir: &Path) -> anyhow::Result<PathBuf> {
     dir.ancestors()
         .find(|d| d.join("nsh.json").is_file())
         .map(Path::to_path_buf)
@@ -478,6 +478,9 @@ pub(crate) fn add(cwd: &Path, added: Added) -> anyhow::Result<()> {
     let result = add_to(&mut app, &mut backup, added);
     if result.is_err() {
         backup.restore()?;
+    } else if let Ok(exe) = std::env::current_exe() {
+        // The next `nsh run` finds the nshm built.
+        rust_app::spawn_prebuild(&exe, &app.dir);
     }
     result.map_err(|e| e.context(format!("nsh add: nsh.json and {LOCK} are unchanged")))
 }
@@ -693,7 +696,13 @@ pub(crate) fn update(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
         }
     }
     if raised.is_empty() {
-        return relock(cwd, names);
+        let result = relock(cwd, names);
+        if result.is_ok()
+            && let Ok(exe) = std::env::current_exe()
+        {
+            rust_app::spawn_prebuild(&exe, &app.dir);
+        }
+        return result;
     }
     let config = app.dir.join("nsh.json");
     let original = fs::read(&config)?;
@@ -704,6 +713,9 @@ pub(crate) fn update(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
     } else {
         for r in raised {
             status("Raised", r);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            rust_app::spawn_prebuild(&exe, &app.dir);
         }
     }
     result

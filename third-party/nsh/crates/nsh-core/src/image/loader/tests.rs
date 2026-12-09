@@ -977,11 +977,22 @@ fn ureq_downloads_end_at_a_refused_redirect() {
     let server = std::thread::spawn({
         let requested = requested.clone();
         move || {
-            // One request: the granted URL's.
+            // One request: the granted URL's. The headers past the request
+            // line are drained too: closing with them unread turns the
+            // close into a reset on Windows (the client then fails with
+            // 10054 before it reads the reply), rather than a graceful FIN.
             let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
             let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
+            reader.read_line(&mut line).unwrap();
             requested.lock().unwrap().push(line.trim().to_owned());
+            let mut drained = String::new();
+            loop {
+                drained.clear();
+                if reader.read_line(&mut drained).unwrap() == 0 || drained.trim().is_empty() {
+                    break;
+                }
+            }
             let reply = format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/private/b.png\r\n\
                  Content-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1046,12 +1057,23 @@ fn a_cached_copy_is_not_served_past_a_redirect_no_longer_granted() {
     let server = std::thread::spawn({
         let requested = requested.clone();
         move || {
-            // The URL, where it redirects to, then the URL again.
+            // The URL, where it redirects to, then the URL again. The
+            // headers past the request line are drained before the close
+            // (see the first server), which on Windows keeps the close a
+            // graceful FIN instead of a reset the client fails on.
             for _ in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
-                BufReader::new(&stream).read_line(&mut line).unwrap();
+                reader.read_line(&mut line).unwrap();
                 let line = line.trim().to_owned();
+                let mut drained = String::new();
+                loop {
+                    drained.clear();
+                    if reader.read_line(&mut drained).unwrap() == 0 || drained.trim().is_empty() {
+                        break;
+                    }
+                }
                 let reply: &[u8] = if line.starts_with("GET /public/") {
                     b"HTTP/1.1 302 Found\r\nLocation: /cdn/b.png\r\n\
                       Content-Length: 0\r\nConnection: close\r\n\r\n"

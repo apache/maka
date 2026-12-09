@@ -722,6 +722,296 @@ fn a_search_finds_its_matches_and_replace_all_replaces_them() {
     see(&mut app, "baz bar baz");
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct ReplaceProps {
+    text: String,
+    query: String,
+    replacement: String,
+    read_only: bool,
+}
+
+#[component]
+fn ReplaceHarness(props: ReplaceProps) -> impl IntoElement {
+    let value = signal(props.text.clone());
+    let changes = signal(0u32);
+    let selections = signal(String::from("0:0"));
+    let matches = signal(String::from("-"));
+    let replaced = signal(None::<u32>);
+    let calls = signal(0u32);
+    let reads = signal(0u32);
+    let api_state = signal(String::new());
+    let search = signal(None::<EditorSearch>);
+    let ed = component_ref::<Editor>();
+    let api = move |f: &dyn Fn(&EditorApi)| {
+        if let Some(api) = ed.api::<EditorApi>() {
+            f(&api);
+        }
+    };
+    let button = move |id: &str, f: Box<dyn Fn(&EditorApi)>| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || api(&*f))
+    };
+    let read_only = props.read_only;
+    let query = props.query;
+    let replacement_all = props.replacement.clone();
+    let replacement = props.replacement;
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                editor()
+                    .default_value(props.text)
+                    .read_only(read_only)
+                    .search(move || search.get())
+                    .on_change(move |text: &SharedString| {
+                        value.set(text.to_string());
+                        changes.update(|n| *n += 1);
+                    })
+                    .on_selection_change(move |all: &Vec<EditorSelection>| {
+                        selections.set(selections_text(all));
+                    })
+                    .on_search_change(move |r: &EditorSearchResult| {
+                        let current = r.current.map_or("-".to_string(), |c| c.to_string());
+                        matches.set(format!("{} {current}", r.count));
+                    })
+                    .component_ref(&ed)
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Value {:?}", value.get())))
+        .child(text(move || format!("Changes {}", changes.get())))
+        .child(text(move || format!("Sel {}", selections.get())))
+        .child(text(move || format!("Matches {}", matches.get())))
+        .child(text(move || match replaced.get() {
+            Some(n) => format!("Replaced {n}"),
+            None => "Replaced -".into(),
+        }))
+        .child(text(move || format!("Calls {}", calls.get())))
+        .child(text(move || format!("Api {}", api_state.get())))
+        .child(
+            view()
+                .flex_row()
+                .child(
+                    view()
+                        .test_id("search")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || search.set(Some(EditorSearch::new(query.clone())))),
+                )
+                .child(button(
+                    "find-next",
+                    Box::new(|a| a.run(EditorCommand::FindNext)),
+                ))
+                .child(button(
+                    "replace",
+                    Box::new(move |a| {
+                        a.replace(replacement.clone());
+                        calls.update(|n| *n += 1);
+                    }),
+                ))
+                .child(button(
+                    "replace-all",
+                    Box::new(move |a| {
+                        let count = a.replace_all(replacement_all.clone()).count;
+                        replaced.set(Some(count));
+                    }),
+                ))
+                .child(button(
+                    "read-api",
+                    Box::new(move |a| {
+                        let n = reads.get_untracked() + 1;
+                        reads.set(n);
+                        api_state.set(format!(
+                            "{n} {:?} {}",
+                            a.value(),
+                            selections_text(&a.selections())
+                        ));
+                    }),
+                )),
+        )
+}
+
+fn start_replace(props: ReplaceProps) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ReplaceHarness>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Changes 0").unwrap();
+    app
+}
+
+#[test]
+fn replace_advances_past_matches_inside_the_replacement() {
+    // Match at the start of the replacement ("foo" -> "foobar"): advancing
+    // past the replaced range selects the second match instead of re-selecting
+    // the new prefix.
+    let mut app = start_replace(ReplaceProps {
+        text: "foo bar foo".into(),
+        query: "foo".into(),
+        replacement: "foobar".into(),
+        read_only: false,
+    });
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 2 -");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Matches 2 0");
+    see(&mut app, "Sel 0:0-0:3");
+    app.press("id:replace").unwrap();
+    see(&mut app, &value("foobar bar foo"));
+    see(&mut app, "Matches 2 1");
+    see(&mut app, "Sel 0:11-0:14");
+    app.press("id:replace").unwrap();
+    see(&mut app, &value("foobar bar foobar"));
+    see(&mut app, "Matches 2 0");
+    see(&mut app, "Sel 0:0-0:3");
+
+    // Match at the end of the replacement ("foo" -> "my_foo", as in
+    // "log" -> "console.log").
+    let mut app = start_replace(ReplaceProps {
+        text: "foo bar foo".into(),
+        query: "foo".into(),
+        replacement: "my_foo".into(),
+        read_only: false,
+    });
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 2 -");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Sel 0:0-0:3");
+    app.press("id:replace").unwrap();
+    see(&mut app, &value("my_foo bar foo"));
+    see(&mut app, "Matches 2 1");
+    see(&mut app, "Sel 0:11-0:14");
+    app.press("id:replace").unwrap();
+    see(&mut app, &value("my_foo bar my_foo"));
+    see(&mut app, "Matches 2 0");
+    see(&mut app, "Sel 0:3-0:6");
+
+    // Replacement with "\r\n" normalized to "\n": the next match starts
+    // immediately after the normalized replacement ("foofoo" -> "foo\nbarfoo"),
+    // so using the unnormalized byte length would skip it.
+    let mut app = start_replace(ReplaceProps {
+        text: "foofoo".into(),
+        query: "foo".into(),
+        replacement: "foo\r\nbar".into(),
+        read_only: false,
+    });
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 2 -");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Sel 0:0-0:3");
+    app.press("id:replace").unwrap();
+    see(&mut app, &value("foo\nbarfoo"));
+    see(&mut app, "Matches 2 1");
+    see(&mut app, "Sel 1:3-1:6");
+    app.press("id:replace").unwrap();
+    see(&mut app, &value("foo\nbarfoo\nbar"));
+    see(&mut app, "Matches 2 0");
+    see(&mut app, "Sel 0:0-0:3");
+
+    // No-op replacement ("foo" -> "foo" in a case-insensitive search over
+    // "foo bar FOO"): the first replace emits no change yet still advances to
+    // "FOO", which the second replace edits.
+    let mut app = start_replace(ReplaceProps {
+        text: "foo bar FOO".into(),
+        query: "foo".into(),
+        replacement: "foo".into(),
+        read_only: false,
+    });
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 2 -");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Matches 2 0");
+    see(&mut app, "Sel 0:0-0:3");
+    app.press("id:replace").unwrap();
+    see(&mut app, "Matches 2 1");
+    see(&mut app, "Sel 0:8-0:11");
+    assert!(app.shows("Changes 0"));
+    assert!(app.shows(&value("foo bar FOO")));
+    app.press("id:replace").unwrap();
+    see(&mut app, &value("foo bar foo"));
+    see(&mut app, "Changes 1");
+    see(&mut app, "Matches 2 0");
+    see(&mut app, "Sel 0:0-0:3");
+}
+
+#[test]
+fn replace_all_counts_only_actual_edits() {
+    let mut app = start_replace(ReplaceProps {
+        text: "foo bar FOO".into(),
+        query: "foo".into(),
+        replacement: "foo".into(),
+        read_only: false,
+    });
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 2 -");
+
+    // Only "FOO" changes; the already-matching "foo" is skipped.
+    app.press("id:replace-all").unwrap();
+    see(&mut app, "Replaced 1");
+    see(&mut app, &value("foo bar foo"));
+    see(&mut app, "Changes 1");
+    see(&mut app, "Matches 2 -");
+
+    // A second pass changes nothing and returns 0 without emitting a change.
+    app.press("id:replace-all").unwrap();
+    see(&mut app, "Replaced 0");
+    assert!(app.shows("Changes 1"));
+    assert!(app.shows(&value("foo bar foo")));
+}
+
+#[test]
+fn a_read_only_editor_ignores_replace_and_replace_all() {
+    let mut app = start_replace(ReplaceProps {
+        text: "foo bar foo".into(),
+        query: "foo".into(),
+        replacement: "baz".into(),
+        read_only: true,
+    });
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 2 -");
+
+    // Calling replace off a match does not move the selection or edit.
+    app.press("id:replace").unwrap();
+    see(&mut app, "Calls 1");
+    app.press("id:read-api").unwrap();
+    see(&mut app, "Api 1 \"foo bar foo\" 0:0");
+    assert!(app.shows(&value("foo bar foo")));
+    assert!(app.shows("Changes 0"));
+    assert!(app.shows("Sel 0:0"));
+    assert!(app.shows("Matches 2 -"));
+
+    // Selecting a match still works, and replace on it leaves text and
+    // selection unchanged.
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Matches 2 0");
+    see(&mut app, "Sel 0:0-0:3");
+    app.press("id:replace").unwrap();
+    see(&mut app, "Calls 2");
+    app.press("id:read-api").unwrap();
+    see(&mut app, "Api 2 \"foo bar foo\" 0:0-0:3");
+    assert!(app.shows(&value("foo bar foo")));
+    assert!(app.shows("Changes 0"));
+    assert!(app.shows("Sel 0:0-0:3"));
+    assert!(app.shows("Matches 2 0"));
+
+    // replace_all returns 0 and leaves text and selection unchanged.
+    app.press("id:replace-all").unwrap();
+    see(&mut app, "Replaced 0");
+    app.press("id:read-api").unwrap();
+    see(&mut app, "Api 3 \"foo bar foo\" 0:0-0:3");
+    assert!(app.shows(&value("foo bar foo")));
+    assert!(app.shows("Changes 0"));
+    assert!(app.shows("Sel 0:0-0:3"));
+    assert!(app.shows("Matches 2 0"));
+}
+
 #[test]
 fn folding_through_the_ref_hides_the_rows_under_a_line() {
     let mut app = start(props("fn a() {\n    one\n    two\n}\nend"));
@@ -1656,4 +1946,118 @@ fn a_touch_selection_s_handles_have_stems_along_the_line_on_ios() {
     app.long_press("text:alpha beta gamma").unwrap();
     see(&mut app, "Sel 0:6-0:10");
     assert_eq!(handle_stems(&app), []);
+}
+
+/// A reveal the ref asks for once the editor mounts, before its first
+/// layout (an app's effect on the ref), scrolls there once the editor has
+/// a size, as the same call made later does: `revealPosition`,
+/// `scrollToLine` and `goToLine` alike.
+#[test]
+fn a_reveal_asked_before_the_first_layout_applies_once_laid_out() {
+    #[derive(Clone, PartialEq, Props)]
+    struct EarlyProps {
+        /// 0: `revealPosition` centered, 1: `scrollToLine`, 2: `goToLine`.
+        call: u32,
+    }
+
+    #[component]
+    fn Early(props: EarlyProps) -> impl IntoElement {
+        let offset = signal(String::from("-"));
+        let ed = component_ref::<Editor>();
+        let call = props.call;
+        // As a TSX effect on the ref: the editor is rendered, not laid out.
+        nsh_core::element::after_render(move || {
+            let Some(api) = ed.api::<EditorApi>() else {
+                return;
+            };
+            match call {
+                0 => api.reveal_position(nsh_base::EditorPosition::new(150, 0), true),
+                1 => api.scroll_to_line(150),
+                _ => api.go_to_line(150),
+            }
+        });
+        let text = (0..300)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        view()
+            .w(px(400.0))
+            .h(px(340.0))
+            .child(text_view(offset))
+            .child(
+                view()
+                    .test_id("read")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || {
+                        if let Some(api) = ed.api::<EditorApi>() {
+                            offset.set(format!("{}", api.scroll_offset().y.0));
+                        }
+                    }),
+            )
+            .child(
+                view().w(px(400.0)).h(px(300.0)).child(
+                    editor()
+                        .component_ref(&ed)
+                        .default_value(text)
+                        .read_only(true)
+                        .size_full(),
+                ),
+            )
+    }
+
+    fn text_view(offset: Signal<String>) -> impl IntoElement {
+        text(move || format!("Offset {}", offset.get()))
+    }
+
+    for call in 0..3u32 {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(400.0), px(340.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<Early>(move || {
+                EarlyProps { call }
+            }))
+        };
+        config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.wait_for("text:Offset -").unwrap();
+        app.wait(Duration::from_millis(300)).unwrap();
+        app.press("id:read").unwrap();
+        let y: f32 = app
+            .screen()
+            .texts()
+            .iter()
+            .find_map(|t| t.trim().strip_prefix("Offset ")?.parse().ok())
+            .expect("the offset reads");
+        assert!(y > 0.0, "call {call}: the early reveal scrolled ({y})");
+        assert!(
+            app.screen().texts().iter().any(|t| t.trim() == "line 150"),
+            "call {call}: line 150 shows"
+        );
+    }
+}
+
+#[test]
+fn triple_click_on_the_last_line_excludes_the_previous_newline() {
+    let mut app = start(HarnessProps {
+        text: "alpha\nbeta\ngamma".into(),
+        ..Default::default()
+    });
+    // Triple-clicking the first line still selects through its trailing newline.
+    for _ in 0..3 {
+        app.press_at("text:alpha", point(px(5.0), px(5.0))).unwrap();
+    }
+    see(&mut app, "Sel 0:0-1:0");
+
+    // Wait past the multi-click interval, then triple-click the last line.
+    app.wait(Duration::from_secs(1)).unwrap();
+    for _ in 0..3 {
+        app.press_at("text:gamma", point(px(5.0), px(5.0))).unwrap();
+    }
+    see(&mut app, "Sel 2:0-2:5");
+
+    // Deleting the selection must clear only the last line, keeping the
+    // newline after the previous line intact.
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &value("alpha\nbeta\n"));
 }

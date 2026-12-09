@@ -145,3 +145,28 @@ fn the_generated_js_event_payload_names_the_composing_state() {
         "{declarations}"
     );
 }
+
+/// Android keyboards compose the word before the caret again when it
+/// lands there (FlorisBoard's `setComposingRegion` over "notes" in
+/// "Release notes", which the sink holds as the caret's context): the
+/// document shows that word already, so the composition draws only what
+/// it adds, not the word a second time after the caret.
+#[test]
+fn a_composition_over_the_word_before_the_caret_draws_it_once() {
+    let mut app = start_on(paragraphs(&["Release notes"]), Os::Android, false);
+    app.type_text("id:editor", "").unwrap();
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 14-14");
+    compose(&mut app, true, "notes");
+    see(&mut app, "Release notes");
+    assert!(!app.shows("Release notesnotes"), "the word reads twice");
+    // Typing on it: the composition is reported before the text holding it.
+    compose(&mut app, true, "notesx");
+    sink_text(&mut app, "Release notesx");
+    see(&mut app, "Release notesx");
+    assert!(!app.shows("Release notesnotesx"), "the word reads twice");
+    see(&mut app, &doc("Release notes"));
+    compose(&mut app, false, "");
+    see(&mut app, &doc("Release notesx"));
+    see(&mut app, "Sel 15-15");
+}

@@ -431,6 +431,11 @@ fn app_split<'a>(
             lazy.retain(used);
         }
     }
+    if !keep.contains(&SHADER_GATE) && !lazy.contains(&SHADER_GATE) {
+        keep.retain(|name| {
+            *name != "nsh_shader_pipeline_refused" && *name != "nsh_shader_first_frame"
+        });
+    }
     Ok((keep, lazy))
 }
 
@@ -471,9 +476,9 @@ fn side_urls(sides: &serde_json::Map<String, serde_json::Value>, names: &[String
 /// imported later (`chunkSides`, the page's `prepareChunk`) or the first
 /// formula (`loadData("math")`) needs: every one is `onDemand`, which
 /// `prefetchSides` and `preloadSides` leave alone, and is fetched by the
-/// load that needs it, after the side modules it `needs`. In a shared
-/// runtime the entry's gates are side modules too, which the page loads
-/// before the app starts (`entrySides`).
+/// load that needs it, with the side modules it `needs` (it is instantiated
+/// after them). In a shared runtime the entry's gates are side modules too,
+/// which the page loads before the app starts (`entrySides`).
 fn side_entry(side: &prune::split::Side, url: &str) -> serde_json::Value {
     let mut entry = serde_json::json!({ "url": url, "needs": side.needs, "onDemand": true });
     if let Some(gate) = &side.gate {
@@ -503,6 +508,16 @@ fn rust_on_demand(name: &str) -> bool {
 /// Shaders: the core's compiler of their sources and their translation to
 /// GLSL ES (`nsh-platform-web`'s `shader.rs`).
 const SHADER_GATE: &str = "nsh_feature_shader";
+/// The decoder of WOFF and WOFF2 fonts (`nsh_core::woff`), which a font
+/// the app ships or registers needs ([`GatePlan::place_woff`]).
+const WOFF_GATE: &str = "nsh_feature_woff";
+/// Image header inspection (`imagesize`, `nsh_core::image_header`), which
+/// `<Image>`, `Image.getSize`, `Picker`, and `onFileDrop` need.
+const IMAGESIZE_GATE: &str = "nsh_feature_imagesize";
+/// `Sound` and `AudioPlayer` (`nsh_core::runtime::audio`): linked when the
+/// app imports either from `nsh` (or `nsh` whole), or uses its own Rust UI
+/// sets whose components may call `nsh_core::element`'s audio API.
+const AUDIO_GATE: &str = "nsh_feature_audio";
 /// `EmojiPicker`'s emoji, which the page fetches for the first picker.
 const EMOJI_FILE: &str = "nsh-emoji.bin";
 
@@ -912,6 +927,11 @@ struct GatePlan {
     /// By set, the components every import of it links though the app
     /// imports only some of them ([`kept_with_set`]).
     kept_with_set: BTreeMap<String, KeptWithSet>,
+    /// Whether the app may register a WOFF or WOFF2 font while it runs
+    /// ([`registers_fonts`]): the decoder's gate ([`WOFF_GATE`]) is then a
+    /// side module the runtime asks for with the first such font, unless
+    /// `main` has it ([`GatePlan::place_woff`]).
+    woff_later: bool,
 }
 
 /// Components of one of an app's UI sets that every import of the set
@@ -1108,13 +1128,16 @@ impl GatePlan {
                 unmatched_imports(uses, app_sets, &mut unmatched);
             }
             let uses: Vec<&nsh_bundler::NativeUse> = built.native_use.iter().collect();
-            return Self {
+            let mut plan = Self {
                 main: linked_gates_of(built.native_use.as_ref(), app_sets),
                 chunks: BTreeMap::new(),
                 whole,
                 unmatched,
                 kept_with_set: kept_with_set(&uses, app_sets),
+                woff_later: false,
             };
+            plan.place_woff(built, &uses, app_sets, false);
+            return plan;
         };
         let mut whole = whole_because(entry).map(|why| Whole {
             why,
@@ -1132,12 +1155,43 @@ impl GatePlan {
                 }
             }
         }
-        let main = linked_gates_of(Some(&first), app_sets);
+        let mut main = linked_gates_of(Some(&first), app_sets);
         let mut unmatched = BTreeMap::new();
         unmatched_imports(entry, app_sets, &mut unmatched);
         let every: Vec<&nsh_bundler::NativeUse> = std::iter::once(entry)
             .chain(chunks.iter().map(|(_, uses)| *uses))
             .collect();
+        // When any chunk has a computed `import(name)` or imports `fs/promises`
+        // whole (`import * as fs`, `await import("fs/promises")`) or for side
+        // effects only (`import "fs/promises"`), static facade linking is off or
+        // `nativeExports` omits `fs/promises`, so `runtime.js` builds the startup
+        // import map from `namespaces`; keep `nsh_std_fs` in `main` so
+        // `"fs/promises"` is registered before the import map is built.
+        let fs_needs_startup_map = chunks.iter().any(|(_, uses)| {
+            uses.computed_import
+                || ["fs/promises", "node:fs/promises"].iter().any(|spec| {
+                    match uses.imports.get(*spec) {
+                        Some(nsh_bundler::Imported::All) => true,
+                        Some(nsh_bundler::Imported::Names(names)) => names.is_empty(),
+                        None => false,
+                    }
+                })
+        });
+        if fs_needs_startup_map && !main.iter().any(|g| g == "nsh_std_fs") {
+            main.push("nsh_std_fs".into());
+        }
+        // When any chunk takes `nsh` whole (`import * as`, `import("nsh")`) or
+        // uses a computed `import(name)`, `nsh` is not in `nativeExports` and
+        // `runtime.js` builds its startup facade from the namespace keys
+        // present before lazy chunks run. Promote `nsh_feature_audio` into
+        // `main` so `Sound` and `AudioPlayer` are present in that facade.
+        let audio_needs_startup = every.iter().any(|uses| {
+            uses.computed_import
+                || matches!(uses.imports.get("nsh"), Some(nsh_bundler::Imported::All))
+        });
+        if audio_needs_startup && !main.iter().any(|g| g == AUDIO_GATE) {
+            main.push(AUDIO_GATE.to_owned());
+        }
         let kept_with_set = kept_with_set(&every, app_sets);
         let mut plan = BTreeMap::new();
         for (id, uses) in chunks {
@@ -1153,13 +1207,58 @@ impl GatePlan {
                 plan.insert(id.to_owned(), gates);
             }
         }
-        Self {
+        let mut plan = Self {
             main,
             chunks: plan,
             whole,
             unmatched,
             kept_with_set,
+            woff_later: false,
+        };
+        plan.place_woff(built, &every, app_sets, true);
+        plan
+    }
+
+    /// Places the WOFF decoder's gate ([`WOFF_GATE`]) for `built`, whose
+    /// code uses `uses` (`per_chunk`: each chunk's gates are known). The
+    /// fonts the app ships are read synchronously as it starts or imports
+    /// them, so the decoder is there first: in `main` for a WOFF or WOFF2
+    /// file the entry or a chunk it imports statically names, or no code
+    /// names (a UI set's, registered as the app starts); with the chunk
+    /// that names one otherwise. A font the app registers while it runs
+    /// ([`registers_fonts`]) loads the gate on demand ([`GatePlan::lazy`]).
+    /// An app that does neither leaves the decoder out.
+    fn place_woff(
+        &mut self,
+        built: &Built,
+        uses: &[&nsh_bundler::NativeUse],
+        app_sets: &[AppSet],
+        per_chunk: bool,
+    ) {
+        if self.main.iter().any(|g| g == WOFF_GATE) {
+            return;
         }
+        let woff: Vec<String> = built
+            .assets_for(Some(nsh_core::platform::Os::Web))
+            .filter(|asset| is_font(&asset.path) && is_woff_file(&asset.source))
+            .map(|asset| asset.path.clone())
+            .collect();
+        let (eager, by_chunk) = font_loads(&woff, &built.code, &built.chunks);
+        let at_start = !eager.is_empty()
+            || by_chunk
+                .keys()
+                .any(|id| !per_chunk || built.entry_imports.iter().any(|e| e == id));
+        if at_start {
+            self.main.push(WOFF_GATE.to_owned());
+            return;
+        }
+        for id in by_chunk.keys() {
+            let gates = self.chunks.entry(id.clone()).or_default();
+            if !gates.iter().any(|g| g == WOFF_GATE) {
+                gates.push(WOFF_GATE.to_owned());
+            }
+        }
+        self.woff_later = uses.iter().any(|u| registers_fonts(u, app_sets));
     }
 
     /// Every gate some chunk loads later, each once, sorted.
@@ -1169,6 +1268,10 @@ impl GatePlan {
         // view is.
         if set.contains(TEXT_VIEW_GATE) || self.main.iter().any(|g| g == TEXT_VIEW_GATE) {
             set.insert(MATH_GATE);
+        }
+        // The WOFF decoder: asked for by the first font that needs it.
+        if self.woff_later && !self.main.iter().any(|g| g == WOFF_GATE) {
+            set.insert(WOFF_GATE);
         }
         set.into_iter().collect()
     }
@@ -1212,9 +1315,11 @@ impl GatePlan {
 /// The gates ([`is_gate`]) a runtime linked for an app that uses `uses` of
 /// the native modules keeps: `nsh/base`'s core, the part of each other
 /// name it imports from `nsh/base` (`nsh/base/plot` is the plot part's),
-/// `zlib`'s operations when it imports `zlib`, and shaders when it may
-/// make a shader view (`NativeUse::shader`, or an import of one of
-/// [`SHADER_EXPORTS`]). What the bundler cannot tell apart (no analysis,
+/// `zlib`'s operations when it imports `zlib`, shaders when it may
+/// make a shader or GPU view (`NativeUse::shader`, or an import of one of
+/// [`SHADER_EXPORTS`]), and image header inspection (`IMAGESIZE_GATE`) when
+/// it may render images, pick files, or handle file drops. What the bundler
+/// cannot tell apart (no analysis,
 /// `import * as` of a namespace used other than by reading its members by
 /// name, an `import()` of a computed specifier) keeps everything,
 /// so a runtime never lacks what an app needs.
@@ -1458,7 +1563,11 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
         gates.push("nsh_std_zlib".into());
         gates.push("nsh_std_crypto".into());
         gates.push("nsh_std_url".into());
+        gates.push("nsh_std_fs".into());
         gates.push("nsh_feature_shader".into());
+        gates.push(WOFF_GATE.into());
+        gates.push(IMAGESIZE_GATE.into());
+        gates.push(AUDIO_GATE.into());
         gates.extend(app_sets.iter().flat_map(AppSet::every_gate));
         gates
     };
@@ -1476,6 +1585,9 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
     if uses.shader {
         gates.push("nsh_feature_shader".into());
     }
+    if uses.image_header {
+        gates.push(IMAGESIZE_GATE.into());
+    }
     let mut add = |gate: String| {
         if !gates.contains(&gate) {
             gates.push(gate);
@@ -1487,12 +1599,26 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
             "crypto" | "node:crypto" => add("nsh_std_crypto".into()),
             // `domainToASCII` and `domainToUnicode`; `URL` is the browser's.
             "url" | "node:url" => add("nsh_std_url".into()),
-            // Shaders are `nsh`'s shader elements.
+            "fs/promises" | "node:fs/promises" => add("nsh_std_fs".into()),
+            // Shaders, GPU views, `Image`, `Picker`, and audio are `nsh`'s exports.
             "nsh" => match imported {
-                nsh_bundler::Imported::All => add("nsh_feature_shader".into()),
+                nsh_bundler::Imported::All => {
+                    add("nsh_feature_shader".into());
+                    add(IMAGESIZE_GATE.into());
+                    add(AUDIO_GATE.into());
+                }
                 nsh_bundler::Imported::Names(names) => {
                     if names.iter().any(|n| SHADER_EXPORTS.contains(&n.as_str())) {
                         add("nsh_feature_shader".into());
+                    }
+                    if names
+                        .iter()
+                        .any(|n| matches!(n.as_str(), "Image" | "Picker"))
+                    {
+                        add(IMAGESIZE_GATE.into());
+                    }
+                    if names.iter().any(|n| AUDIO_EXPORTS.contains(&n.as_str())) {
+                        add(AUDIO_GATE.into());
                     }
                 }
             },
@@ -1501,8 +1627,14 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
             nsh_base::SPECIFIER => {
                 if let nsh_bundler::Imported::Names(names) = imported {
                     for name in names {
+                        if name == "Avatar" {
+                            add(IMAGESIZE_GATE.into());
+                        }
                         if let Some(part) = part_of(name) {
                             add(format!("nsh_part_{part}"));
+                            if matches!(part, "rich_editor" | "text_view") {
+                                add(IMAGESIZE_GATE.into());
+                            }
                         }
                     }
                 }
@@ -1512,6 +1644,9 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
                     for gate in set.gates_of(module, imported) {
                         add(gate);
                     }
+                    add(IMAGESIZE_GATE.into());
+                    // The app's own Rust components may call `nsh_core::element`'s audio API.
+                    add(AUDIO_GATE.into());
                 }
             }
         }
@@ -1534,15 +1669,46 @@ fn needs_base_core(uses: &nsh_bundler::NativeUse, app_sets: &[AppSet]) -> bool {
         })
 }
 
-/// `nsh`'s exports whose views a shader draws: an import of one keeps the
-/// shader compiler.
+/// `nsh`'s exports whose views the GPU draws, on the shader feature: an
+/// import of one keeps the shader compiler.
 const SHADER_EXPORTS: &[&str] = &[
     "Shader",
     "ShaderEffect",
     "ShaderTransition",
     "ScreenEffect",
     "ScreenTransition",
+    "gpuView",
 ];
+
+/// `nsh`'s audio classes, on the audio gate: an import of either keeps
+/// `Sound` and `AudioPlayer` and their web command/event codecs.
+const AUDIO_EXPORTS: &[&str] = &["Sound", "AudioPlayer"];
+
+/// Whether code that uses `uses` may register a font while it runs, which
+/// may be a WOFF or WOFF2 file: it imports `registerFont` from `nsh` (or
+/// `nsh` whole), or one of the app's own UI sets, whose Rust code may
+/// (`register_font`).
+fn registers_fonts(uses: &nsh_bundler::NativeUse, app_sets: &[AppSet]) -> bool {
+    uses.imports
+        .iter()
+        .any(|(module, imported)| match module.as_str() {
+            "nsh" => match imported {
+                nsh_bundler::Imported::All => true,
+                nsh_bundler::Imported::Names(names) => names.iter().any(|n| n == "registerFont"),
+            },
+            module => app_sets.iter().any(|s| s.serves(module)),
+        })
+}
+
+/// Whether the file at `path` is a WOFF or WOFF2 font, by its signature
+/// (what the core's decoder reads, whatever the file is named).
+fn is_woff_file(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut signature = [0; 4];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut signature))
+        .is_ok_and(|()| matches!(&signature, b"wOFF" | b"wOF2"))
+}
 
 /// The part of `nsh/base` beyond its core that exports `name`.
 fn part_of(name: &str) -> Option<&'static str> {
@@ -2463,6 +2629,243 @@ mod tests {
     }
 
     #[test]
+    fn only_an_app_that_links_shaders_keeps_the_refusal_callback() {
+        let callback = "nsh_shader_pipeline_refused";
+        let mut built = crate::build::rust_root();
+        let wasm = prune::tests::module_exporting(SHADER_GATE, callback, "no_shader_view");
+        let exports = prune::exports(&wasm).unwrap();
+        let split =
+            |built: &Built| app_split(built, &GatePlan::of(built), &wasm, &exports).unwrap();
+        let (keep, lazy) = split(&built);
+        assert!(keep.is_empty() && lazy.is_empty(), "an unused Rust gate");
+
+        built.rust_root = false;
+        built.entry_native_use = Some(uses(&[("nsh", Some(&["View"]))]));
+        let (keep, lazy) = split(&built);
+        assert!(keep.is_empty() && lazy.is_empty(), "no shader imports");
+        let mut later = chunk("Later.js", "");
+        later.native_use = Some(uses(&[("nsh", Some(&["Shader"]))]));
+        built.chunks.push(later);
+        let (keep, lazy) = split(&built);
+        assert_eq!(keep, [callback]);
+        assert_eq!(lazy, [SHADER_GATE]);
+        built.entry_imports.push("Later.js".into());
+        let (keep, lazy) = split(&built);
+        assert_eq!(keep, [SHADER_GATE, callback]);
+        assert!(lazy.is_empty());
+    }
+
+    #[test]
+    fn the_woff_decoder_is_linked_only_for_an_app_that_ships_or_registers_a_woff_font() {
+        let dir = std::env::temp_dir().join(format!("nsh-web-woff-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Only the signature is read.
+        let woff2 = dir.join("Brand.woff2");
+        fs::write(&woff2, b"wOF2\0\x01\0\0").unwrap();
+        let ttf = dir.join("Body.ttf");
+        fs::write(&ttf, b"\0\x01\0\0").unwrap();
+        let asset = |path: &str, source: &Path| crate::build::Asset {
+            path: path.to_owned(),
+            source: source.to_owned(),
+            targets: Vec::new(),
+        };
+        let wasm = prune::tests::module_named(WOFF_GATE, "nsh_core::text::woff::decode");
+        let exports = prune::exports(&wasm).unwrap();
+        let split = |built: &Built| {
+            let (keep, lazy) = app_split(built, &GatePlan::of(built), &wasm, &exports).unwrap();
+            (
+                keep.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                lazy.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+            )
+        };
+        let blank = || {
+            let mut built = crate::build::rust_root();
+            built.rust_root = false;
+            built.assets.clear();
+            built.entry_native_use = Some(uses(&[("nsh", Some(&["Text", "View"]))]));
+            built.native_use = built.entry_native_use.clone();
+            built
+        };
+        // What the main module keeps and what is a side module.
+        let none: (Vec<String>, Vec<String>) = (vec!["a".into()], Vec::new());
+        let linked: (Vec<String>, Vec<String>) = (vec![WOFF_GATE.into(), "a".into()], Vec::new());
+        let on_demand: (Vec<String>, Vec<String>) = (vec!["a".into()], vec![WOFF_GATE.into()]);
+
+        // A blank app (`nsh init --template ts`): no decoder, not even a
+        // side module.
+        let mut built = blank();
+        let plan = GatePlan::of(&built);
+        assert!(!plan.main.iter().any(|g| g == WOFF_GATE));
+        assert!(!plan.lazy().contains(&WOFF_GATE));
+        assert_eq!(split(&built), none);
+
+        // A TrueType font needs none either.
+        built.assets.push(asset("fonts/Body.ttf", &ttf));
+        built.code = r#"font("asset:/fonts/Body.ttf")"#.into();
+        assert_eq!(split(&built), none);
+
+        // A WOFF2 font the entry imports is read as the app starts: the
+        // decoder is in the main module.
+        built.assets.push(asset("fonts/Brand.woff2", &woff2));
+        built.code = r#"font("asset:/fonts/Brand.woff2")"#.into();
+        assert_eq!(split(&built), linked);
+
+        // One only a chunk loaded later imports: the chunk's side module,
+        // loaded before it runs.
+        built.code = String::new();
+        let mut later = chunk("Later.js", r#"font("asset:/fonts/Brand.woff2")"#);
+        later.native_use = Some(uses(&[("nsh", Some(&["Text"]))]));
+        built.chunks.push(later);
+        let plan = GatePlan::of(&built);
+        assert_eq!(plan.chunks["Later.js"], [WOFF_GATE]);
+        assert_eq!(split(&built), on_demand);
+        // Imported by the entry, it is read as the app starts.
+        built.entry_imports.push("Later.js".into());
+        assert_eq!(split(&built), linked);
+        // So is one no code names, which a UI set registers.
+        built.entry_imports.clear();
+        built.chunks.clear();
+        assert_eq!(split(&built), linked);
+
+        // An app that registers fonts while it runs, without one of its own:
+        // the runtime asks for the decoder with the first WOFF font.
+        for registers in [
+            uses(&[("nsh", Some(&["Text", "registerFont"]))]),
+            uses(&[("nsh", None)]),
+        ] {
+            let mut built = blank();
+            built.entry_native_use = Some(registers.clone());
+            built.native_use = Some(registers);
+            assert_eq!(split(&built), on_demand);
+        }
+        // So does one that registers fonts only in a chunk it loads later.
+        let mut built = blank();
+        let mut later = chunk("Later.js", "");
+        later.native_use = Some(uses(&[("nsh", Some(&["registerFont"]))]));
+        built.chunks.push(later);
+        let plan = GatePlan::of(&built);
+        assert!(plan.chunks.is_empty(), "the chunk itself loads no gate");
+        assert_eq!(split(&built), on_demand);
+
+        // A shared runtime has the gate as a side module, which the page
+        // loads before the app starts when its first screen reads a WOFF
+        // font.
+        let mut built = blank();
+        built.assets.push(asset("fonts/Brand.woff2", &woff2));
+        built.code = r#"font("asset:/fonts/Brand.woff2")"#.into();
+        let plan = GatePlan::of(&built);
+        let (keep, lazy) = shared_split(&exports);
+        assert_eq!((keep, lazy), (vec!["a"], vec![WOFF_GATE]));
+        let published = BTreeSet::from([WOFF_GATE.to_owned()]);
+        assert_eq!(plan.entry_sides(&published, false), [WOFF_GATE]);
+        // Without one, the page loads it the first time a font needs it.
+        let plan = GatePlan::of(&blank());
+        assert!(plan.entry_sides(&published, false).is_empty());
+
+        // A build whose use is unknown keeps it, as every gate.
+        let mut built = blank();
+        built.entry_native_use = None;
+        built.native_use = None;
+        assert_eq!(split(&built), linked);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn imagesize_is_linked_only_for_apps_that_use_images_pickers_or_file_drop() {
+        let wasm = prune::tests::module_named(IMAGESIZE_GATE, "nsh_core::image::header::read_size");
+        let exports = prune::exports(&wasm).unwrap();
+        let split = |built: &Built| {
+            let (keep, lazy) = app_split(built, &GatePlan::of(built), &wasm, &exports).unwrap();
+            (
+                keep.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                lazy.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+            )
+        };
+        let blank = || {
+            let mut built = crate::build::rust_root();
+            built.rust_root = false;
+            built.assets.clear();
+            built.entry_native_use = Some(uses(&[("nsh", Some(&["Text", "View"]))]));
+            built.native_use = built.entry_native_use.clone();
+            built
+        };
+        let none: (Vec<String>, Vec<String>) = (vec!["a".into()], Vec::new());
+        let linked: (Vec<String>, Vec<String>) =
+            (vec![IMAGESIZE_GATE.into(), "a".into()], Vec::new());
+        let on_demand: (Vec<String>, Vec<String>) = (vec!["a".into()], vec![IMAGESIZE_GATE.into()]);
+
+        // A blank app leaves `imagesize` out completely.
+        assert_eq!(split(&blank()), none);
+
+        // Entry uses `<Image>` / `onFileDrop`, `Image`, `Picker`, `Avatar`,
+        // `RichEditor`, `TextView`, or `"nsh"` whole: linked in main.
+        let mut with_tag = blank();
+        with_tag.entry_native_use.as_mut().unwrap().image_header = true;
+        with_tag.native_use = with_tag.entry_native_use.clone();
+        assert_eq!(split(&with_tag), linked);
+
+        for entry in [
+            uses(&[("nsh", Some(&["Image"]))]),
+            uses(&[("nsh", Some(&["Picker"]))]),
+            uses(&[("nsh", None)]),
+            uses(&[("nsh/base", Some(&["Avatar"]))]),
+            uses(&[("nsh/base", Some(&["RichEditor"]))]),
+            uses(&[("nsh/base", Some(&["TextView"]))]),
+        ] {
+            let mut built = blank();
+            built.entry_native_use = Some(entry.clone());
+            built.native_use = Some(entry);
+            assert_eq!(split(&built), linked);
+        }
+
+        // Only a lazy chunk uses images/pickers/file drop: split into a side module.
+        let mut built = blank();
+        let mut later = chunk("Gallery.js", "");
+        let mut later_use = uses(&[("nsh", Some(&["View"]))]);
+        later_use.image_header = true;
+        later.native_use = Some(later_use);
+        built.chunks.push(later);
+        let plan = GatePlan::of(&built);
+        assert_eq!(plan.chunks["Gallery.js"], [IMAGESIZE_GATE]);
+        assert_eq!(split(&built), on_demand);
+
+        // If the entry statically imports that chunk, `imagesize` is linked in main.
+        built.entry_imports.push("Gallery.js".into());
+        assert_eq!(split(&built), linked);
+
+        // A shared runtime splits the gate as a side module and lists it in
+        // `entrySides` when the entry uses it.
+        let (keep, lazy) = shared_split(&exports);
+        assert_eq!((keep, lazy), (vec!["a"], vec![IMAGESIZE_GATE]));
+        let published = BTreeSet::from([IMAGESIZE_GATE.to_owned()]);
+        assert_eq!(
+            GatePlan::of(&with_tag).entry_sides(&published, false),
+            [IMAGESIZE_GATE]
+        );
+        assert!(
+            GatePlan::of(&blank())
+                .entry_sides(&published, false)
+                .is_empty()
+        );
+
+        // A Rust app keeps `imagesize` in main (`unused_gates` does not drop it).
+        let mut rust_app = crate::build::rust_root();
+        rust_app.assets.clear();
+        assert_eq!(split(&rust_app), linked);
+
+        // Importing an app UI set keeps `imagesize`.
+        let set = AppSet {
+            specifier: "app/media".into(),
+            parts: Vec::new(),
+            linked_with_set: Vec::new(),
+            split_changes: false,
+            foreign: false,
+        };
+        let gates = linked_gates_of(Some(&uses(&[("app/media", Some(&["PhotoCard"]))])), &[set]);
+        assert!(gates.iter().any(|g| g == IMAGESIZE_GATE));
+    }
+
+    #[test]
     fn names_carry_the_digest_of_the_content() {
         let a = hashed_name("assets/img/logo@2x.png", b"one");
         assert!(a.starts_with("assets/img/logo@2x."), "{a}");
@@ -3155,7 +3558,12 @@ mod tests {
                 ("nsh/base", Some(&["TextView"])),
                 ("zlib", Some(&["gzipSync"]))
             ]),
-            ["nsh_part_core", "nsh_part_text_view", "nsh_std_zlib"]
+            [
+                "nsh_feature_imagesize",
+                "nsh_part_core",
+                "nsh_part_text_view",
+                "nsh_std_zlib"
+            ]
         );
         assert_eq!(
             gates(&[("nsh/base/plot", Some(&["Plot"]))]),
@@ -3165,12 +3573,236 @@ mod tests {
             gates(&[("nsh", Some(&["mount", "Shader"]))]),
             ["nsh_feature_shader"]
         );
-        let every = nsh_base::parts::ALL.len() + 4;
+        // GPU views run on the shader feature too (`nsh_engine::gpu`).
+        assert_eq!(
+            gates(&[("nsh", Some(&["mount", "gpuView"]))]),
+            ["nsh_feature_shader"]
+        );
+        // The parts, the four standard modules, shaders, the WOFF decoder,
+        // image header inspection (`imagesize`), and audio.
+        let every = nsh_base::parts::ALL.len() + 8;
         assert_eq!(gates(&[("nsh/base", None)]).len(), every);
         let mut computed = uses(&[]);
         computed.computed_import = true;
         assert_eq!(linked_gates(Some(&computed)).len(), every);
         assert_eq!(linked_gates(None).len(), every);
+    }
+
+    #[test]
+    fn fs_is_linked_only_for_apps_that_import_fs_promises() {
+        let blank = uses(&[("nsh", Some(&["View", "Text", "mount"]))]);
+        assert!(linked_gates(Some(&blank)).is_empty());
+
+        for spec in ["fs/promises", "node:fs/promises"] {
+            assert_eq!(
+                linked_gates(Some(&uses(&[(spec, Some(&["readFile"]))]))),
+                ["nsh_std_fs"],
+                "{spec}"
+            );
+            assert_eq!(
+                linked_gates(Some(&uses(&[(spec, Some(&["default"]))]))),
+                ["nsh_std_fs"],
+                "{spec} default"
+            );
+            assert_eq!(
+                linked_gates(Some(&uses(&[(spec, None)]))),
+                ["nsh_std_fs"],
+                "{spec} namespace"
+            );
+        }
+
+        let built_with = |entry: nsh_bundler::NativeUse,
+                          chunks: Vec<(&str, nsh_bundler::NativeUse)>| {
+            let mut built = crate::build::rust_root();
+            built.rust_root = false;
+            let mut all = entry.clone();
+            built.entry_native_use = Some(entry);
+            built.chunks = chunks
+                .into_iter()
+                .map(|(id, u)| {
+                    all.merge(&u);
+                    crate::build::BuiltChunk {
+                        id: id.to_owned(),
+                        code: String::new(),
+                        bytecode: Vec::new(),
+                        source_map: None,
+                        native_use: Some(u),
+                    }
+                })
+                .collect();
+            built.native_use = Some(all);
+            built
+        };
+
+        // Named import only in a lazy chunk splits `nsh_std_fs` into a side module.
+        let lazy_named = built_with(
+            blank.clone(),
+            vec![("Lazy.js", uses(&[("fs/promises", Some(&["readFile"]))]))],
+        );
+        let plan = GatePlan::of(&lazy_named);
+        assert!(plan.main.is_empty());
+        assert_eq!(plan.chunks.get("Lazy.js").unwrap(), &["nsh_std_fs"]);
+        assert_eq!(plan.lazy(), ["nsh_std_fs"]);
+
+        // Entry-imported chunk keeps `nsh_std_fs` in `main`.
+        let mut eager_chunk = lazy_named;
+        eager_chunk.entry_imports.push("Lazy.js".into());
+        let plan = GatePlan::of(&eager_chunk);
+        assert_eq!(plan.main, ["nsh_std_fs"]);
+        assert!(plan.chunks.is_empty());
+
+        // Whole-namespace `import * as fs` / `await import("fs/promises")` in a
+        // lazy chunk keeps `nsh_std_fs` in `main` so `"fs/promises"` is in the
+        // startup import map, for both `fs/promises` and `node:fs/promises`
+        // (even when mixed with a named import in the same chunk).
+        for chunk_uses in [
+            uses(&[("fs/promises", None)]),
+            uses(&[("node:fs/promises", None)]),
+            uses(&[
+                ("fs/promises", Some(&["readFile"])),
+                ("node:fs/promises", None),
+            ]),
+            uses(&[("fs/promises", Some(&[]))]),
+        ] {
+            let lazy_all = built_with(blank.clone(), vec![("Lazy.js", chunk_uses)]);
+            let plan = GatePlan::of(&lazy_all);
+            assert_eq!(plan.main, ["nsh_std_fs"]);
+            assert!(plan.chunks.is_empty());
+        }
+
+        // A lazy chunk with a computed `import(name)` disables static facades
+        // globally, so `nsh_std_fs` also stays in `main`.
+        let mut computed_chunk = uses(&[]);
+        computed_chunk.computed_import = true;
+        let lazy_computed = built_with(blank.clone(), vec![("Lazy.js", computed_chunk)]);
+        let plan = GatePlan::of(&lazy_computed);
+        assert!(plan.main.iter().any(|g| g == "nsh_std_fs"));
+
+        // Shared runtime puts `nsh_std_fs` in `entrySides` when entry uses it.
+        let lazy_all = built_with(blank, vec![("Lazy.js", uses(&[("fs/promises", None)]))]);
+        let plan = GatePlan::of(&lazy_all);
+        let published: BTreeSet<String> = ["nsh_std_fs".to_owned()].into_iter().collect();
+        assert_eq!(plan.entry_sides(&published, false), ["nsh_std_fs"]);
+        assert!(!rust_on_demand("nsh_std_fs"));
+    }
+
+    #[test]
+    fn audio_is_linked_only_for_apps_that_import_sound_or_audio_player() {
+        let uses = |entries: &[(&str, Option<&[&str]>)]| {
+            let mut u = nsh_bundler::NativeUse::default();
+            for &(module, names) in entries {
+                u.imports.insert(
+                    module.to_owned(),
+                    match names {
+                        Some(names) => nsh_bundler::Imported::Names(
+                            names.iter().map(|n| (*n).to_owned()).collect(),
+                        ),
+                        None => nsh_bundler::Imported::All,
+                    },
+                );
+            }
+            u
+        };
+        let chunk = |id: &str, u: nsh_bundler::NativeUse| crate::build::BuiltChunk {
+            id: id.to_owned(),
+            code: String::new(),
+            bytecode: Vec::new(),
+            source_map: None,
+            native_use: Some(u),
+        };
+        let built_with = |entry: nsh_bundler::NativeUse, chunks: Vec<crate::build::BuiltChunk>| {
+            let mut built = crate::build::rust_root();
+            built.rust_root = false;
+            built.entry_native_use = Some(entry);
+            built.chunks = chunks;
+            built
+        };
+
+        // Blank app leaves `nsh_feature_audio` out.
+        let blank = built_with(uses(&[("nsh", Some(&["mount", "View"]))]), Vec::new());
+        let plan = GatePlan::of(&blank);
+        assert!(!plan.main.iter().any(|g| g == AUDIO_GATE));
+        assert!(!plan.lazy().contains(&AUDIO_GATE));
+
+        // Eager `Sound` or `AudioPlayer` links it into `main`.
+        for export in ["Sound", "AudioPlayer"] {
+            let eager = built_with(uses(&[("nsh", Some(&["mount", export]))]), Vec::new());
+            let plan = GatePlan::of(&eager);
+            assert!(plan.main.iter().any(|g| g == AUDIO_GATE));
+            assert!(!plan.lazy().contains(&AUDIO_GATE));
+        }
+
+        // Only a lazy chunk importing named `Sound`/`AudioPlayer` splits it into a side module.
+        let lazy_named = built_with(
+            uses(&[("nsh", Some(&["mount", "View"]))]),
+            vec![chunk("LazyAudio.js", uses(&[("nsh", Some(&["Sound"]))]))],
+        );
+        let plan = GatePlan::of(&lazy_named);
+        assert!(!plan.main.iter().any(|g| g == AUDIO_GATE));
+        assert_eq!(
+            plan.chunks.get("LazyAudio.js"),
+            Some(&vec![AUDIO_GATE.to_owned()])
+        );
+        assert!(plan.lazy().contains(&AUDIO_GATE));
+
+        // Lazy `import * as nsh` / `await import("nsh")` promotes it into `main`
+        // so `Sound` and `AudioPlayer` exist when `runtime.js` builds the startup facade.
+        let lazy_all = built_with(
+            uses(&[("nsh", Some(&["mount", "View"]))]),
+            vec![chunk("LazyAll.js", uses(&[("nsh", None)]))],
+        );
+        let plan = GatePlan::of(&lazy_all);
+        assert!(plan.main.iter().any(|g| g == AUDIO_GATE));
+        assert!(!plan.lazy().contains(&AUDIO_GATE));
+
+        // Lazy computed `import(name)` also promotes it into `main`.
+        let mut computed = uses(&[("nsh", Some(&["View"]))]);
+        computed.computed_import = true;
+        let lazy_computed = built_with(
+            uses(&[("nsh", Some(&["mount", "View"]))]),
+            vec![chunk("LazyComputed.js", computed)],
+        );
+        let plan = GatePlan::of(&lazy_computed);
+        assert!(plan.main.iter().any(|g| g == AUDIO_GATE));
+        assert!(!plan.lazy().contains(&AUDIO_GATE));
+
+        // Importing one of the app's own Rust UI sets keeps `nsh_feature_audio`
+        // for `nsh_core::element`'s audio API.
+        let app_sets = vec![AppSet {
+            specifier: "app/custom".into(),
+            ..AppSet::default()
+        }];
+        let with_app_set = uses(&[
+            ("nsh", Some(&["mount", "View"])),
+            ("app/custom", Some(&["Widget"])),
+        ]);
+        let gates = linked_gates_of(Some(&with_app_set), &app_sets);
+        assert!(gates.iter().any(|g| g == AUDIO_GATE));
+
+        // Shared runtime splits `nsh_feature_audio` off and selects it in `entry_sides`
+        // only when `main` needs it.
+        let exports = vec![
+            "nsh_start".to_owned(),
+            AUDIO_GATE.to_owned(),
+            "nsh_part_core".to_owned(),
+        ];
+        let (keep, lazy) = shared_split(&exports);
+        assert_eq!(keep, ["nsh_start"]);
+        assert_eq!(lazy, [AUDIO_GATE, "nsh_part_core"]);
+        let published: BTreeSet<String> = lazy.into_iter().map(str::to_owned).collect();
+        let eager_sound = built_with(uses(&[("nsh", Some(&["mount", "Sound"]))]), Vec::new());
+        assert!(
+            GatePlan::of(&eager_sound)
+                .entry_sides(&published, false)
+                .iter()
+                .any(|g| g == AUDIO_GATE)
+        );
+        assert!(
+            !GatePlan::of(&blank)
+                .entry_sides(&published, false)
+                .iter()
+                .any(|g| g == AUDIO_GATE)
+        );
     }
 
     #[test]
@@ -3256,14 +3888,20 @@ mod tests {
                     "Docs.js".to_owned(),
                     vec![
                         "nsh_part_editor".to_owned(),
-                        "nsh_part_text_view".to_owned()
+                        "nsh_part_text_view".to_owned(),
+                        "nsh_feature_imagesize".to_owned(),
                     ]
                 ),
             ])
         );
         assert_eq!(
             plan.lazy(),
-            ["nsh_feature_math", "nsh_part_editor", "nsh_part_text_view"]
+            [
+                "nsh_feature_imagesize",
+                "nsh_feature_math",
+                "nsh_part_editor",
+                "nsh_part_text_view",
+            ]
         );
         // The page's map: only gates with a published side module.
         let published = BTreeSet::from(["nsh_part_editor".to_owned()]);

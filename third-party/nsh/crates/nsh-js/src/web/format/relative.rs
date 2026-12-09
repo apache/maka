@@ -218,7 +218,7 @@ fn category(language: &str, value: f64) -> Category {
             }
         }
         // These count 0 as one.
-        "fr" | "hi" | "pt" => {
+        "fa" | "fr" | "hi" | "pt" => {
             if n <= 1 {
                 Category::One
             } else {
@@ -268,12 +268,7 @@ pub(crate) fn format(value: f64, unit: Unit, format: &Format, locale: &Locale) -
         rounding: number::Rounding::Fraction { min: 0, max: 3 },
         strip_if_integer: false,
     };
-    let number_parts = number::format(
-        &number,
-        &number_format,
-        &locale.numbers,
-        locale.tag.as_str(),
-    );
+    let number_parts = number::format(&number, &number_format, &locale.numbers);
     let (before, after) = pattern.split_once("{0}").unwrap_or((pattern, ""));
     let mut parts = Vec::with_capacity(number_parts.len() + 2);
     if !before.is_empty() {
@@ -398,6 +393,69 @@ mod tests {
             text("ja", 0.0, Unit::Day, Style::Long, Numeric::Auto),
             "今日"
         );
+    }
+
+    /// Persian as ICU 78 formats it: its own digits and a word for the
+    /// day after tomorrow. CLDR counts 0 as one for Persian, and every
+    /// unit's `one` form is also its `other`, so `category` follows that
+    /// rule without changing any output.
+    #[test]
+    fn persian_relative_times_like_browsers() {
+        for (value, unit, style, numeric, expected) in [
+            (
+                -5.0,
+                Unit::Minute,
+                Style::Long,
+                Numeric::Always,
+                "۵ دقیقه پیش",
+            ),
+            (
+                1234.0,
+                Unit::Second,
+                Style::Long,
+                Numeric::Always,
+                "۱٬۲۳۴ ثانیه بعد",
+            ),
+            (
+                1.5,
+                Unit::Hour,
+                Style::Long,
+                Numeric::Always,
+                "۱٫۵ ساعت بعد",
+            ),
+            (
+                -1.5,
+                Unit::Hour,
+                Style::Long,
+                Numeric::Always,
+                "۱٫۵ ساعت پیش",
+            ),
+            (
+                -1000.0,
+                Unit::Year,
+                Style::Long,
+                Numeric::Always,
+                "۱٬۰۰۰ سال پیش",
+            ),
+            (0.0, Unit::Year, Style::Long, Numeric::Always, "۰ سال بعد"),
+            (2.0, Unit::Day, Style::Long, Numeric::Always, "۲ روز دیگر"),
+            (2.0, Unit::Day, Style::Short, Numeric::Always, "۲ روز دیگر"),
+            (2.0, Unit::Day, Style::Narrow, Numeric::Always, "۲ روز بعد"),
+            (-1.0, Unit::Day, Style::Long, Numeric::Auto, "دیروز"),
+            (1.0, Unit::Day, Style::Long, Numeric::Auto, "فردا"),
+            (-2.0, Unit::Day, Style::Long, Numeric::Auto, "پریروز"),
+            (2.0, Unit::Day, Style::Long, Numeric::Auto, "پس\u{200c}فردا"),
+            (3.0, Unit::Second, Style::Long, Numeric::Auto, "۳ ثانیه بعد"),
+            (0.0, Unit::Second, Style::Long, Numeric::Auto, "اکنون"),
+            (0.0, Unit::Minute, Style::Long, Numeric::Auto, "همین دقیقه"),
+            (0.0, Unit::Hour, Style::Long, Numeric::Auto, "همین ساعت"),
+        ] {
+            assert_eq!(
+                text("fa", value, unit, style, numeric),
+                expected,
+                "{value} {unit:?} {style:?} {numeric:?}"
+            );
+        }
     }
 
     #[test]

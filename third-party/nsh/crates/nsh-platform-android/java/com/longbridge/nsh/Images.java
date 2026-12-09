@@ -16,7 +16,9 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 
 /**
  * Loads images off the UI thread, decoded at (about) their display size,
@@ -52,6 +54,27 @@ final class Images {
         /** Unrounded intrinsic SVG size in points, used for drawing. */
         final float intrinsicWidth, intrinsicHeight;
 
+        // Only reusable bitmaps enter the shared budget. All owners change on the UI thread.
+        private String cacheKey;
+        private int owners;
+        private long lease;
+
+        Image retain() {
+            if (cacheKey != null) {
+                if (owners == 0) lease = Native.holdImage(cacheKey, this, ((Bitmap) content).getAllocationByteCount());
+                owners++;
+            }
+            return this;
+        }
+
+        void release() {
+            if (cacheKey != null && --owners == 0 && lease != 0) {
+                long held = lease;
+                lease = 0;
+                Native.releaseImage(held);
+            }
+        }
+
         Image(Object content, int width, int height) {
             this(content, width, height, false, 0, 0);
         }
@@ -71,32 +94,49 @@ final class Images {
         byte[] read(String uri);
     }
 
-    /** Checks a redirect against the app's capabilities: the URL to go on to, or null. */
+    /**
+     * Retains the surface's native handle for one download ({@link Native#retain}; 0: none), on the UI thread, where
+     * {@link NshView#destroy} frees it. The download's hooks below get it, and the download releases it after its
+     * last use ({@link Native#release}), so the image threads never hold a handle destroy frees. Set by the mounter;
+     * until then downloads have none.
+     */
+    LongSupplier retain = () -> 0;
+
+    /**
+     * Checks a redirect against the app's capabilities: the URL to go on to, or null. {@code handle}: the download's
+     * own ({@link #retain}), or 0.
+     */
     interface Redirects {
-        String next(String base, String location);
+        String next(long handle, String base, String location);
     }
 
     /** Set by the mounter; until then no redirect is followed. */
-    volatile Redirects redirects = (base, location) -> null;
+    volatile Redirects redirects = (handle, base, location) -> null;
 
-    /** The bytes of an in-memory image ({@code data:} URIs, {@code blob:} URLs), or null. */
+    /**
+     * The bytes of an in-memory image ({@code data:} URIs, {@code blob:} URLs), or null. {@code handle}: the
+     * download's own ({@link #retain}), or 0.
+     */
     interface Inline {
-        byte[] bytes(String uri);
+        byte[] bytes(long handle, String uri);
     }
 
     /** Set by the mounter; until then in-memory images fail. */
-    volatile Inline inline = uri -> null;
+    volatile Inline inline = (handle, uri) -> null;
 
-    /** The running app's disk cache of downloaded images ({@link Native#imageCacheLookup}). */
+    /**
+     * The running app's disk cache of downloaded images ({@link Native#imageCacheLookup}). {@code handle}: the
+     * download's own ({@link #retain}), or 0.
+     */
     interface DiskCache {
         /** Fresh bytes ({@code byte[]}), a stale copy's conditional headers ({@code String[]}), or null. */
-        Object lookup(String url);
+        Object lookup(long handle, String url);
 
         /**
          * Ends a download (status 0: failed) that was redirected to {@code redirects} (null: none); the cached
          * bytes to show, or null.
          */
-        byte[] complete(String url, int status, String[] headers, byte[] body, String[] redirects);
+        byte[] complete(long handle, String url, int status, String[] headers, byte[] body, String[] redirects);
     }
 
     /** Set by the mounter; until then nothing is kept on disk. */
@@ -108,21 +148,14 @@ final class Images {
     };
 
     private static final int MAX_REDIRECTS = 20;
+    /** The only {@code content:} URIs an image source reads: MediaStore items, as the core grants them. */
+    private static final String MEDIA_STORE = "content://media/";
 
     private static final ExecutorService POOL = Executors.newFixedThreadPool(4, r -> {
         Thread t = new Thread(r, "nsh-images");
         t.setDaemon(true);
         return t;
     });
-    /** Bitmaps only. */
-    private static final LruCache<String, Image> CACHE =
-            new LruCache<String, Image>((int) Math.min(Runtime.getRuntime().maxMemory() / 8, 96L << 20)) {
-                @Override
-                protected int sizeOf(String key, Image image) {
-                    return ((Bitmap) image.content).getAllocationByteCount();
-                }
-            };
-
     /** Encoded images kept for `Image.prefetch` / `getSize` until a view decodes them. */
     private static final LruCache<String, byte[]> DATA = new LruCache<String, byte[]>(32 << 20) {
         @Override
@@ -130,11 +163,18 @@ final class Images {
             return bytes.length;
         }
     };
+    /** Drops prefetched encoded bytes. Decoded bitmaps are trimmed by the shared Rust budget. */
+    static void clearCaches() {
+        DATA.evictAll();
+    }
+
     /** Progress reports at most this often (ms). */
     private static final long PROGRESS_INTERVAL = 100;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AssetReader assets;
+    /** Opens MediaStore items ({@code content://media/…}); null where there is none (a test). */
+    private final android.content.ContentResolver resolver;
     /** Decodes waiting for their bytes, or decoding, by cache key. */
     private final HashMap<String, Inflight> inflight = new HashMap<>();
     /** Downloads (or reads), one per URI. */
@@ -160,10 +200,21 @@ final class Images {
         final List<Inflight> requests = new ArrayList<>();
         final List<InfoCallback> infos = new ArrayList<>();
         Future<?> task;
+        /**
+         * The download's own native handle ({@link #retain}; 0: none), released once: by its task, which takes it as
+         * it starts and releases it when it ends, or by a cancel that comes first (the task then never runs, or finds
+         * 0).
+         */
+        final AtomicLong handle = new AtomicLong();
     }
 
     Images(AssetReader assets) {
+        this(assets, null);
+    }
+
+    Images(AssetReader assets, android.content.ContentResolver resolver) {
         this.assets = assets;
+        this.resolver = resolver;
     }
 
     /** Fits SVG documents in a square icon slot on the image threads. */
@@ -209,7 +260,7 @@ final class Images {
     Image request(String uri, int maxPx, int blurPx, boolean cacheable, Callback callback) {
         String key = key(uri, maxPx, blurPx);
         if (cacheable) {
-            Image cached = CACHE.get(key);
+            Image cached = Native.cachedImage(key);
             if (cached != null) return cached;
         }
         Inflight existing = inflight.get(key);
@@ -240,15 +291,19 @@ final class Images {
         Download download = downloads.get(uri);
         if (download == null) {
             download = new Download();
+            download.handle.set(retain.getAsLong());
             downloads.put(uri, download);
             Download started = download;
             download.task = POOL.submit(() -> {
+                long handle = started.handle.getAndSet(0);
                 byte[] bytes = null;
                 String error = null;
                 try {
-                    bytes = read(uri, started);
+                    bytes = read(uri, started, handle);
                 } catch (Exception e) {
                     error = String.valueOf(e);
+                } finally {
+                    if (handle != 0) Native.release(handle);
                 }
                 byte[] result = bytes;
                 String message = error;
@@ -547,6 +602,9 @@ final class Images {
         if (download.requests.isEmpty() && download.infos.isEmpty()) {
             download.task.cancel(true);
             downloads.remove(uri);
+            // A task cancelled before it started never takes its handle.
+            long handle = download.handle.getAndSet(0);
+            if (handle != 0) Native.release(handle);
         }
     }
 
@@ -554,27 +612,35 @@ final class Images {
         if (inflight.get(request.key) != request) return;
         inflight.remove(request.key);
         if (request.cacheable && image != null && image.content instanceof Bitmap) {
-            CACHE.put(request.key, image);
+            // Another surface may have finished the same variant while this one decoded.
+            Image cached = Native.cachedImage(request.key);
+            if (cached != null) image = cached;
+            image.cacheKey = request.key;
+            image.retain();
         }
         // Shown now: the encoded bytes are not needed any more.
         if (image != null) DATA.remove(request.uri);
-        for (int i = 0; i < request.waiters.size(); i++) {
-            Image shared = image;
-            // Each view plays its own animation.
-            if (i > 0 && image != null && image.content instanceof android.graphics.drawable.Drawable) {
-                android.graphics.drawable.Drawable.ConstantState state =
-                        ((android.graphics.drawable.Drawable) image.content).getConstantState();
-                if (state != null) shared = new Image(state.newDrawable(), image.width, image.height);
+        try {
+            for (int i = 0; i < request.waiters.size(); i++) {
+                Image shared = image;
+                // Each view plays its own animation.
+                if (i > 0 && image != null && image.content instanceof android.graphics.drawable.Drawable) {
+                    android.graphics.drawable.Drawable.ConstantState state =
+                            ((android.graphics.drawable.Drawable) image.content).getConstantState();
+                    if (state != null) shared = new Image(state.newDrawable(), image.width, image.height);
+                }
+                request.waiters.get(i).done(shared, error);
             }
-            request.waiters.get(i).done(shared, error);
+        } finally {
+            if (image != null) image.release();
         }
     }
 
-    /** Reads `uri` (off the UI thread), reporting download progress. */
-    private byte[] read(String uri, Download download) throws Exception {
+    /** Reads `uri` (off the UI thread) with the download's own native `handle` (0: none), reporting progress. */
+    private byte[] read(String uri, Download download, long handle) throws Exception {
         // Their bytes are in the engine, which hands them over by URI.
         if (uri.startsWith("data:") || uri.startsWith("blob:")) {
-            byte[] bytes = inline.bytes(uri);
+            byte[] bytes = inline.bytes(handle, uri);
             if (bytes == null) {
                 throw new java.io.IOException(uri.startsWith("blob:")
                         ? "no blob for " + uri + " (revoked?)"
@@ -591,7 +657,7 @@ final class Images {
             // Through the disk cache: a fresh copy is all it takes, a stale
             // one is revalidated (its conditions sent).
             DiskCache disk = this.disk;
-            Object cached = disk != null ? disk.lookup(uri) : null;
+            Object cached = disk != null ? disk.lookup(handle, uri) : null;
             if (cached instanceof byte[]) return (byte[]) cached;
             String[] conditions = cached instanceof String[] ? (String[]) cached : null;
             HttpURLConnection c = null;
@@ -615,7 +681,7 @@ final class Images {
                         code = c.getResponseCode();
                     } catch (java.io.IOException e) {
                         // Offline: a stale copy may serve.
-                        byte[] stale = disk != null ? disk.complete(uri, 0, null, null, null) : null;
+                        byte[] stale = disk != null ? disk.complete(handle, uri, 0, null, null, null) : null;
                         if (stale != null) return stale;
                         throw e;
                     }
@@ -623,11 +689,11 @@ final class Images {
                     String location = c.getHeaderField("Location");
                     c.disconnect();
                     if (location == null || hops >= MAX_REDIRECTS) throw new java.io.IOException("redirect from " + url);
-                    String next = redirects.next(url, location);
+                    String next = redirects.next(handle, url, location);
                     if (next == null) {
                         // The disk cache's copy of the URL came through this
                         // redirect too: it drops it (a 3xx ends the load).
-                        if (disk != null) disk.complete(uri, code, null, null, null);
+                        if (disk != null) disk.complete(handle, uri, code, null, null, null);
                         throw new java.io.IOException("redirect to " + location + " is not granted");
                     }
                     url = next;
@@ -636,7 +702,9 @@ final class Images {
                 String[] hops = followed.isEmpty() ? null : followed.toArray(new String[0]);
                 int status = c.getResponseCode();
                 if (status == 304 || status >= 400) {
-                    byte[] served = disk != null ? disk.complete(uri, status, cacheHeaders(c), null, hops) : null;
+                    byte[] served = disk != null
+                            ? disk.complete(handle, uri, status, cacheHeaders(c), null, hops)
+                            : null;
                     if (served != null) return served;
                     throw new java.io.IOException("HTTP " + status);
                 }
@@ -655,10 +723,25 @@ final class Images {
                     }
                 }
                 byte[] bytes = out.toByteArray();
-                if (disk != null) disk.complete(uri, status, cacheHeaders(c), bytes, hops);
+                if (disk != null) disk.complete(handle, uri, status, cacheHeaders(c), bytes, hops);
                 return bytes;
             } finally {
                 if (c != null) c.disconnect();
+            }
+        }
+        if (uri.regionMatches(true, 0, "content:", 0, 8)) {
+            // MediaStore items only, as the core grants them (#4075): the
+            // provider checks the app's own READ_MEDIA_* permission. Any other
+            // provider's URI is refused here too, never read as a path.
+            if (resolver == null || !uri.regionMatches(true, 0, MEDIA_STORE, 0, MEDIA_STORE.length())) {
+                throw new java.io.FileNotFoundException(uri);
+            }
+            // The core matches the prefix in any case; the resolver needs it
+            // as Android writes it.
+            android.net.Uri item = android.net.Uri.parse(uri).buildUpon().scheme("content").authority("media").build();
+            try (InputStream in = resolver.openInputStream(item)) {
+                if (in == null) throw new java.io.FileNotFoundException(uri);
+                return Net.readAll(in);
             }
         }
         String path = uri;

@@ -790,7 +790,7 @@ impl Selection {
         let map_from = tr.steps.len();
         let mut content = Some(content);
         for (i, range) in self.ranges().iter().enumerate() {
-            let mapping = tr.mapping.slice(map_from, tr.mapping.maps.len());
+            let mapping = tr.mapping.slice_from_ref(map_from);
             let from = mapping.map(pos_of(&range.from), 1);
             let to = mapping.map(pos_of(&range.to), 1);
             let slice = content.take().unwrap_or_else(Slice::empty);
@@ -808,7 +808,7 @@ impl Selection {
         let bias = if node.is_inline() { -1 } else { 1 };
         let mut node = Some(node);
         for (i, range) in self.ranges().iter().enumerate() {
-            let mapping = tr.mapping.slice(map_from, tr.mapping.maps.len());
+            let mapping = tr.mapping.slice_from_ref(map_from);
             let from = mapping.map(pos_of(&range.from), 1);
             let to = mapping.map(pos_of(&range.to), 1);
             match node.take() {

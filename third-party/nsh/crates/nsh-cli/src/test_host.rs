@@ -153,8 +153,10 @@ pub(crate) fn host_target(target: Target) -> nsh_testing::HostTarget {
 struct TestHost {
     server: DevServer,
     child: Child,
-    /// The app's data directory, fresh for it and removed after it.
-    data: std::path::PathBuf,
+    /// The app's data directory, fresh for it and removed after it: as it
+    /// drops, once `drop` has seen the host go.
+    #[expect(dead_code, reason = "kept for its Drop guard")]
+    data: DataDir,
 }
 
 impl Host for TestHost {
@@ -170,6 +172,7 @@ impl Host for TestHost {
 impl Drop for TestHost {
     fn drop(&mut self) {
         // It quits after the test's `Quit`; a host that does not goes.
+        // Its data directory goes after this, either way (`DataDir`).
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
@@ -179,7 +182,6 @@ impl Drop for TestHost {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.data);
     }
 }
 
@@ -217,11 +219,11 @@ fn start(
         .env("NSH_DEV_APP_DIR", dir)
         .args(["--dev-server", &url])
         .arg("--data-dir")
-        .arg(&data)
+        .arg(data.path())
         .stdin(Stdio::null());
     if target == Target::Tui {
         command.arg("--headless");
-        command.arg("--log-file").arg(data.join("host.log"));
+        command.arg("--log-file").arg(data.path().join("host.log"));
         let config = crate::package::read_config(&entry).map_err(|e| e.to_string())?;
         if let Some(cells) = config.tui.points_per_cell {
             crate::run::parse_points_per_cell(&cells)?;
@@ -285,7 +287,9 @@ fn start(
             ));
         }
         if Instant::now() >= deadline {
+            // Gone before its data directory is.
             let _ = child.kill();
+            let _ = child.wait();
             return Err(format!(
                 "the host did not connect in {} s{}",
                 CONNECT.as_secs(),
@@ -407,15 +411,36 @@ pub(crate) fn serve(
 }
 
 /// A data directory of its own for an app a test opens: what the app
-/// keeps (its storage) starts empty in every test, as headless runs' does.
-pub(crate) fn fresh_data_dir() -> Result<std::path::PathBuf, String> {
+/// keeps (its storage) starts empty in every test, as headless runs' does,
+/// and goes when the test is done with it ([`DataDir`]).
+pub(crate) fn fresh_data_dir() -> Result<DataDir, String> {
     let data = std::env::temp_dir().join(format!(
         "nsh-test-{}-{}",
         std::process::id(),
         NEXT_APP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&data).map_err(|e| format!("cannot make {}: {e}", data.display()))?;
-    Ok(data)
+    Ok(DataDir(data))
+}
+
+/// An app's data directory for one test ([`fresh_data_dir`]), removed
+/// with what the app wrote there when it drops: after the host closed or
+/// quit, and when it fails to start. Its owner stops the host first (a
+/// struct's fields drop after its own `drop`), so nothing writes there
+/// as it goes.
+pub(crate) struct DataDir(std::path::PathBuf);
+
+impl DataDir {
+    /// Where it is, for the host's `--data-dir`.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The apps started so far: each gets a data directory of its own.
@@ -573,5 +598,52 @@ mod tests {
                 "{target:?}"
             );
         }
+    }
+
+    /// An app's data directory goes with what the app wrote there when it
+    /// drops; each app has one of its own.
+    #[test]
+    fn a_data_directory_goes_when_it_drops() {
+        let data = fresh_data_dir().unwrap();
+        let other = fresh_data_dir().unwrap();
+        assert_ne!(data.path(), other.path());
+        std::fs::write(data.path().join("storage.json"), "{}").unwrap();
+        let path = data.path().to_owned();
+        drop(data);
+        assert!(!path.exists());
+        assert!(other.path().is_dir());
+    }
+
+    /// A host that quit by itself, as hosts do after the test's `Quit`,
+    /// leaves no data directory behind: `TestHost`'s `drop` returns early
+    /// then.
+    #[test]
+    fn a_host_that_quit_leaves_no_data_directory() {
+        let data = fresh_data_dir().unwrap();
+        std::fs::write(data.path().join("storage.json"), "{}").unwrap();
+        let path = data.path().to_owned();
+        // A process that exits by itself at once: this test binary listing
+        // its tests.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let server = DevServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            nsh_js::BYTECODE_VERSION,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        drop(TestHost {
+            server,
+            child,
+            data,
+        });
+        assert!(!path.exists());
     }
 }

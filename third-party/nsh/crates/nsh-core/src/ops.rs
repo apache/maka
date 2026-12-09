@@ -193,7 +193,7 @@ events! {
     LoadMore = "onLoadMore": "A list was scrolled close to its end.",
     ScrollEnd = "onScrollEnd": "Scrolling came to rest (payload: [`EventPayload::Scroll`]).",
     Load = "onLoad": "An image loaded (payload: [`EventPayload::Image`]).",
-    Error = "onError": "An image failed to load (payload: [`EventPayload::Error`]).",
+    Error = "onError": "A source failed to load or a shader fill's pipeline was refused.",
     ChangeText = "onChangeText" as "onChange": "The user edited an input (payload: [`EventPayload::Text`]).",
     SubmitEditing = "onSubmitEditing" as "onSubmit": "The return key was pressed in an input (payload: [`EventPayload::Text`]).",
     Focus = "onFocus": "An input, or a view that takes presses, took the keyboard focus.",
@@ -238,9 +238,9 @@ events! {
     Menu = "onMenu": "A menu item was chosen: the application menu's or a context menu's (root only; desktops; payload: `id`), or a context menu closed (`closed`: true, after its item).",
     MouseEnter = "onMouseEnter": "The mouse came over the view or a view inside it (never on touches; payload: [`EventPayload::Mouse`]).",
     MouseLeave = "onMouseLeave": "The mouse left the view and the views inside it, or the window (payload: [`EventPayload::Mouse`], where it was last).",
-    FileDragEnter = "onFileDragEnter": "A local file drag entered an eligible drop destination, on desktops, iOS and Android (payload: [`EventPayload::FileDrop`]).",
-    FileDragLeave = "onFileDragLeave": "A local file drag left its drop destination, on desktops, iOS and Android.",
-    FileDrop = "onFileDrop": "Local files were dropped (payload: [`EventPayload::FileDropAt`] with where they were let go, or [`EventPayload::FileDrop`] where the backend gives no point).",
+    FileDragEnter = "onFileDragEnter": "A drag of local files or web links entered an eligible drop destination, on desktops, iOS and Android (payload: [`EventPayload::FileDrop`], or [`EventPayload::FileContents`] for contents and web links).",
+    FileDragLeave = "onFileDragLeave": "A drag of local files or web links left its drop destination, on desktops, iOS and Android.",
+    FileDrop = "onFileDrop": "Local files or web links were dropped (payload: [`EventPayload::FileDropAt`] with where they were let go, or [`EventPayload::FileDrop`] where the backend gives no point; [`EventPayload::FileContents`] for contents and web links).",
     MouseMove = "onMouseMove": "The mouse moved over the view or a view inside it, with or without a button down, or a modifier key changed while it rests there with none down (payload: [`EventPayload::Mouse`]; at most one per frame).",
     ContextMenu = "onContextMenu": "The secondary button was pressed over the view (payload: [`EventPayload::ContextMenu`]): the nearest listener around the view under the pointer hears it, unless a text input or selectable text is nearer.",
     CompositionChange = "onCompositionChange": "An input method's composition in an input started, changed or ended (payload: `composing`, `text`: the text being composed, empty once it ends; after the `onChange` of the committed text).",
@@ -269,8 +269,8 @@ events! {
     WebEvaluation = "onWebEvaluation" as "": "A native WebView evaluation reply (internal; payload: id and a JSON envelope string data).",
     MouseUp = "onMouseUp": "A mouse button was released over the view or a view inside it (payload: [`EventPayload::Mouse`], its `button` naming the released one, with where and the modifiers). The primary button's release also reports `onPressUp`.",
     CanvasImage = "onCanvasImage": "A [`Command::RenderCanvas`] request finished (root only; payload: [`EventPayload::CanvasImage`]).",
-    KeyDown = "onKeyDown": "A hardware key went down on the focused view or a view inside it (payload: [`EventPayload::Key`]). Notifications bubble to enabled listening ancestors within the same native window; returning from the listener cannot change handling, and `default_prevented` reports the mounted capture policy's decision for this transition.",
-    KeyUp = "onKeyUp": "A hardware key came up on the focused view (payload: [`EventPayload::Key`]), with `default_prevented` as the capture policy decided for this transition. It bubbles to enabled ancestors as `onKeyDown` does. Not every key down gets its up: when `lifecycle()` leaves `Active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released.",
+    KeyDown = "onKeyDown": "A hardware key went down on the focused view or a view inside it (payload: [`EventPayload::Key`]). Notifications bubble to enabled listening ancestors within the same native window; returning from the listener cannot change handling, and `default_prevented` reports the mounted capture policy's decision for this transition. A focused native input reports none: it keeps the keys that edit it.",
+    KeyUp = "onKeyUp": "A hardware key came up on the focused view (payload: [`EventPayload::Key`]), with `default_prevented` as the capture policy decided for this transition and `cancelled` when the platform cancelled the release (for example Android's `FLAG_CANCELED`). It bubbles to enabled ancestors as `onKeyDown` does. Not every key down gets its up: when `lifecycle()` leaves `Active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports none.",
     WebViewReply = "onWebViewReply" as "": "A [`Command::WebViewRequest`] was carried out (the web view it was sent to; payload: [`EventPayload::Json`], `{ id, ok, value }` or `{ id, ok, error }`; the core answers the request's typed result and it reaches no listener).",
     DownloadPending = "onDownloadPending" as "": "A web view's page asked to download a file and waits for the app's destination (payload: [`EventPayload::Json`]; handed to Rust's `WebView::on_download_pending`, not to a JS listener).",
     DownloadOffer = "onDownloadOffer" as "": "A platform holds a download for the core (payload: [`EventPayload::Json`], [`crate::webview::DownloadOffer`]; never reaches a listener).",
@@ -284,6 +284,8 @@ events! {
     BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
     ScrollIntent = "onScrollIntent": "The user requested scrolling before the offset changes (payload: `intent`: `\"start\"`, `\"end\"` or `\"scroll\"`, optional signed main-axis `delta` on macOS wheel and end-edge trackpad input; programmatic scrolling does not emit it).",
     FrameCapture = "onFrameCapture": "A [`Command::CaptureFrame`] request finished on a `<Video>` (payload: `request`, plus `uri`, `width`, `height` on success or `error` on failure).",
+    FloatingCursor = "onFloatingCursor" as "": "The keyboard's trackpad (UIKit's floating cursor: the space bar held, two fingers on an iPad's keyboard) started, moved or ended on an input that listens, and leaves the input's own caret where it is: a Rust component that draws the caret itself, such as `RichEditor`, moves it (iOS 17 and later; payload: `phase`, `\"start\"`, `\"move\"` or `\"end\"`; `position`, but at the end, the trackpad's point in the input, which moves as the finger does).",
+    Ready = "onReady": "A shader fill or effect drew its first frame for the current source (no payload; reported by the backend, once per source).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -524,7 +526,8 @@ pub struct MouseEvent {
     /// The button that changed at this event: the released one on
     /// [`EventKind::MouseUp`], none on a move.
     pub button: Option<MouseButton>,
-    /// What the pointer is: the mouse, or a pen over a tablet.
+    /// What the pointer is: the mouse, or a pen over a tablet (on Android
+    /// also a finger, for a hover the system reports with one).
     pub pointer_type: PointerType,
     /// How hard the pointer presses, from 0 to 1, as the DOM's
     /// `PointerEvent.pressure`: 0.5 with a button down and 0 without on a
@@ -1286,17 +1289,27 @@ pub enum PayloadValue {
     Bounds(Bounds<Points>),
 }
 
-/// Files dragged in with their contents ([`EventPayload::FileContents`]).
+/// Files dragged in with their contents, or web links beside local files
+/// ([`EventPayload::FileContents`]).
 #[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub struct FileContents {
     /// The regular files, in the drag's order: read ones with their bytes,
     /// ones over the limit `tooLarge`; on drag entry, none are read yet.
     pub files: Vec<crate::picker::PickedFile>,
-    /// The MIME type of each offered item, as the platform reports them.
+    /// The MIME type of each offered item other than the local files of
+    /// `uris`, as the platform reports them. Items that deliver no file (a
+    /// directory) keep their slot, so read a delivered file's type from the
+    /// file itself.
     pub mime_types: Vec<String>,
     /// Where the files were let go, in the window's coordinates.
     pub page_position: Option<Point<Points>>,
+    /// Local files' absolute `file:` URLs the same drag offers by path, as
+    /// [`EventPayload::FileDrop`]'s.
+    pub uris: Vec<String>,
+    /// The `http:` and `https:` links the drag offers, in its order
+    /// ([`crate::platform::web_link`] passed each).
+    pub links: Vec<String>,
 }
 
 impl FileContents {
@@ -1310,7 +1323,20 @@ impl FileContents {
             files,
             mime_types,
             page_position,
+            ..Self::default()
         }
+    }
+
+    /// These contents beside the local files `uris` name.
+    pub fn with_uris(mut self, uris: Vec<String>) -> Self {
+        self.uris = uris;
+        self
+    }
+
+    /// These contents with the web `links` the drag offers.
+    pub fn with_links(mut self, links: Vec<String>) -> Self {
+        self.links = links;
+        self
     }
 }
 
@@ -1402,7 +1428,8 @@ pub enum EventPayload {
         page_position: Point<Points>,
     },
     /// Files a drag offers or drops where the platform hands over their
-    /// contents rather than local paths (the Web): `files` in the drag's
+    /// contents rather than local paths (the Web), or a drag that carries
+    /// web links (`links`, beside any local `uris`): `files` in the drag's
     /// order, unread on drag entry (types only), and where they were let
     /// go. Boxed, as [`Self::Paste`], to keep every payload small.
     FileContents(Box<FileContents>),
@@ -2092,10 +2119,6 @@ pub enum ImageProp {
     /// Native).
     #[prop(js = "fadeDuration", min = 0, on = IMAGE)]
     FadeDuration(Option<f32>),
-    /// Desktop: keep decoded pixels during a replacement load. Empty source and
-    /// errors clear them. Clear or remount before changing the pixel owner.
-    #[prop(js = "retainPrevious", on = IMAGE)]
-    RetainPrevious(bool),
     /// Set by `svg()` where the platform draws the SVG itself (the web): its
     /// `currentColor` is the element's text color
     /// ([`crate::mount::ImageOptions::current_color`]).
@@ -2730,6 +2753,19 @@ pub enum OverlayProp {
     #[doc(hidden)]
     #[prop(reset = OverlayProp::StaysOpen(false))]
     StaysOpen(bool),
+    /// Internal (components): it is on its way out (`nsh-base`'s popups
+    /// while their exit transitions run), so it takes no Escape, back or
+    /// presses outside: they go to what is under it.
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::Closing(false))]
+    Closing(bool),
+    /// Internal (components): it hears Escape but not the back button or
+    /// VoiceOver's escape gesture (`nsh-base`'s toast stack, which the app
+    /// shows by itself): they go to what is under it, as if it were not
+    /// shown.
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::EscapeOnly(false))]
+    EscapeOnly(bool),
 }
 
 /// Input for a web view's page, delivered as the user's hands give it: the
@@ -3076,6 +3112,15 @@ pub enum Command {
     /// `pasteBehavior` `"report"`, the app inserts a paste it allowed or
     /// rewrote this way.
     InsertText(String),
+    /// End the input method's composition in an input, as the user's
+    /// commit would: what it composed stays in the text (`onChangeText`
+    /// reports it where the platform kept it out of the text), then a
+    /// value JS wrote during the composition applies, as at any
+    /// composition's end. Platforms that keep the composition out of the
+    /// text (Linux, Windows) let such a value replace what was composed
+    /// rather than commit it first: committing would be a newer edit that
+    /// drops the value as stale. Nothing happens without a composition.
+    CommitComposition,
     /// Have the screen reader read a message (on the root).
     Announce(String),
     /// Turn the performance monitor on or off (on the root;
@@ -3295,9 +3340,11 @@ pub enum Command {
     },
     /// Open the system's edit menu over `bounds` (in the root view) on an
     /// input that has the focus: the menu of a component that draws its
-    /// own text selection (`RichEditor`'s on touch screens). UIKit's
-    /// `UIEditMenuInteraction` on iOS, a floating `ActionMode` on Android;
-    /// platforms without such a menu ignore it. It offers `actions`, in the
+    /// own text selection (`RichEditor`'s on touch screens, and on a right
+    /// click on the desktops). UIKit's `UIEditMenuInteraction` on iOS, a
+    /// floating `ActionMode` on Android, a popover menu at `bounds` on
+    /// Linux, an `NSMenu` at `bounds`' origin on macOS; platforms without
+    /// such a menu ignore it. It offers `actions`, in the
     /// platform's order: Paste pastes into the input as the user's paste
     /// does (`onPaste`), the others are reported as
     /// [`EventKind::EditAction`]. The menu closes when an action is chosen.
@@ -3972,6 +4019,14 @@ pub enum Prop {
     /// A vertical pan cooperates with descendant scroll views on iOS:
     /// scrolling consumes the drag until its top, then the pan follows.
     PanScrollHandoff(bool),
+    /// An Android bottom sheet with detents shares a drag with its vertical scroll view.
+    #[doc(hidden)]
+    SheetScrollHandoff(bool),
+    /// Internal (components): the view is `nsh-base`'s `ContextMenu`
+    /// trigger. The web gives it the context menu of a link inside it,
+    /// which a plain view's `onContextMenu` leaves to the browser.
+    #[doc(hidden)]
+    ContextMenuTrigger(bool),
     /// `activeStyle`: the style while pressed (and not disabled), over the
     /// view's style; applied natively, no JS round trip.
     ActiveStyle(Option<std::rc::Rc<StylePatch>>),
@@ -4207,6 +4262,12 @@ pub enum Prop {
     /// its children: a node that only wraps its content. Set by
     /// components (`Element::__pass_position`), never by JS.
     PassPosition(bool),
+    /// The view's `onContextMenu` is a fallback: a secondary click on it
+    /// goes to the nearest view around it that listens, when one does,
+    /// as an app's menu around a component with a built-in one (a rich
+    /// editor's edit menu). Kept in the core, not mounted. Set by
+    /// components (`Element::__context_menu_fallback`), never by JS.
+    ContextMenuFallback(bool),
     /// `allowFontScaling`: follow the system text size (default true).
     #[prop(js = "allowFontScaling", default = true, on = TEXT | INPUT)]
     AllowFontScaling(bool),

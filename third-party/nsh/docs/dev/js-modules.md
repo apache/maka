@@ -98,7 +98,10 @@ their documented behavior. An embedding app can register a particular native con
 A `TabBarItem`'s icon is a `TabIcon`: a platform symbol by name or SVG markup. TS writes a symbol as a string and
 either kind as `<Icon … />`; `nsh-js`'s `Icon` only copies `symbol` / `svg` out of its props into the plain
 object `TabIcon` decodes, so it renders nothing. The platforms get `icon` (a symbol), `svg`, or both. With both,
-the native tab keeps the symbol while the SVG loads or if it cannot be drawn. Both platforms rasterize the SVGs
+the native tab keeps the symbol while the SVG loads or if it cannot be drawn. A tab's `selectedIcon` is a second
+`TabIcon`, sent as `selectedIcon` / `selectedSvg`: iOS sets it as the item's `selectedImage`, Android as the
+selected state of one state-list drawable, so a selection change sends only `selectedIndex` and never rebuilds
+the items. Its SVG is drawn and cached with the icons. Both platforms rasterize the SVGs
 a changed tab list has not drawn yet in one background batch at the icon slot's physical pixel size, and reuse the
 ones it has (by markup, and display scale on iOS) at once, so a badge or title change does not blank them. UIKit uses
 template images and Android tints the raster through its alpha channel.

@@ -275,6 +275,8 @@ struct Spec {
     invalid: bool,
     /// The current value of a range.
     now: Option<f32>,
+    /// Controlled elements (`accessibilityControls`).
+    controls: Vec<NodeId>,
     live: LiveRegion,
 }
 
@@ -307,7 +309,7 @@ pub(crate) fn control_for(a: &Accessibility, kind: ViewKind, pressable: bool) ->
         Role::Text => Control::Text,
         Role::Adjustable => Control::Slider,
         Role::Header => Control::Heading,
-        Role::Summary => Control::Status,
+        Role::Summary | Role::Status => Control::Status,
         Role::Alert => Control::Alert,
         Role::Checkbox => Control::CheckBox,
         Role::Combobox => Control::ComboBox,
@@ -570,6 +572,7 @@ fn spec_of(s: &ViewState) -> Spec {
         busy: a.state.busy,
         invalid: a.state.invalid,
         now: a.value.as_ref().and_then(|v| v.now),
+        controls: a.controls.clone(),
         live: a.live_region,
     }
 }
@@ -756,6 +759,8 @@ pub(crate) struct Exposed {
     pub(crate) invalid: bool,
     /// A range's value.
     pub(crate) now: Option<f32>,
+    /// Controlled elements (`accessibilityControls`).
+    pub(crate) controls: Vec<NodeId>,
 }
 
 fn exposed_of(s: &Spec) -> Exposed {
@@ -770,6 +775,7 @@ fn exposed_of(s: &Spec) -> Exposed {
         busy: s.busy,
         invalid: s.invalid,
         now: s.now,
+        controls: s.controls.clone(),
     }
 }
 
@@ -1074,6 +1080,7 @@ mod tests {
             (Role::Tablist, Control::TabList),
             (Role::Search, Control::SearchBox),
             (Role::Textbox, Control::Edit),
+            (Role::Status, Control::Status),
             (Role::Progressbar, Control::ProgressBar),
             (Role::List, Control::List),
             (Role::Radio, Control::RadioButton),

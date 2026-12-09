@@ -25,7 +25,7 @@ function TextField(props: { value: string; onChange: (v: string) => void; placeh
         <Text style={{ color: bracket() }}>[ </Text>
         <Input
           value={props.value}
-          onChange={props.onChange}
+          onChange={({ value }) => props.onChange(value)}
           placeholder={props.placeholder}
           masked={props.masked}
           style={{ flex: 1, height: 16, color: TEXT, placeholderColor: FAINT }}

@@ -171,8 +171,10 @@ define_class!(
                 return self.sendEvent(&placed);
             }
             if !self.ivars().background.get() || !self.pass_title_bar_press(event) {
-                // SAFETY: NSWindow's own dispatch of the event.
-                unsafe { msg_send![super(self), sendEvent: event] }
+                crate::navigation::with_key_event(event, || {
+                    // SAFETY: NSWindow's own dispatch of the event.
+                    let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+                });
             }
         }
     }
@@ -270,8 +272,10 @@ define_class!(
             if let Some(placed) = crate::synth::placed(event) {
                 return self.sendEvent(&placed);
             }
-            // SAFETY: NSWindow's own dispatch of the event.
-            unsafe { msg_send![super(self), sendEvent: event] }
+            crate::navigation::with_key_event(event, || {
+                // SAFETY: NSWindow's own dispatch of the event.
+                let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+            });
         }
     }
 );
@@ -299,7 +303,15 @@ fn make_window(
         };
         Retained::into_super(Retained::into_super(panel))
     } else {
-        new_window(mtm, rect, style, focusable, false, in_background(mtm))
+        new_window(
+            mtm,
+            rect,
+            style,
+            focusable,
+            false,
+            in_background(mtm),
+            false,
+        )
     };
     // SAFETY: the window is kept in `Surface::windows` until it goes.
     unsafe { window.setReleasedWhenClosed(false) };
@@ -316,6 +328,7 @@ pub(crate) fn new_window(
     focusable: bool,
     keep_size: bool,
     background: bool,
+    defer: bool,
 ) -> Retained<NSWindow> {
     let this =
         NshWindow::alloc(mtm).set_ivars(WindowIvars::new(focusable, true, keep_size, background));
@@ -326,7 +339,7 @@ pub(crate) fn new_window(
             initWithContentRect: rect,
             styleMask: style,
             backing: NSBackingStoreType::Buffered,
-            defer: false
+            defer: defer
         ]
     };
     Retained::into_super(window)
@@ -384,6 +397,10 @@ pub(crate) struct Held {
     serial: Cell<u64>,
     /// Whether it was focused when last seen (the main window's blur).
     focused: Cell<bool>,
+    /// The standalone app's unshown host window was created borderless and
+    /// deferred to avoid allocating `NSThemeFrame` / titlebar chrome for apps
+    /// that only open their own `<Window>` roots; upgraded before showing.
+    pub(crate) deferred_chrome: Cell<bool>,
 }
 
 impl Default for Held {
@@ -407,6 +424,7 @@ impl Default for Held {
             pending_close: Cell::new(None),
             serial: Cell::new(0),
             focused: Cell::new(false),
+            deferred_chrome: Cell::new(false),
         }
     }
 }
@@ -950,7 +968,18 @@ fn apply(
         held.activate.set(activate);
         style |= is_panel(kind);
     }
+    // Configuring titlebar or zoom button chrome on the deferred host window
+    // materializes its real style mask first so AppKit has the titlebar views.
+    if id == ROOT_ID
+        && held.deferred_chrome.get()
+        && (style || a.title_bar.is_some() || a.maximizable.is_some())
+    {
+        style = true;
+    }
     if style {
+        let was_deferred = id == ROOT_ID && held.deferred_chrome.replace(false);
+        let content_size =
+            was_deferred.then(|| window.contentRectForFrameRect(window.frame()).size);
         let hidden = held.title_bar.style.get() == TitleBarStyle::Hidden;
         window.setStyleMask(style_mask(&StyleInputs {
             kind,
@@ -961,6 +990,9 @@ fn apply(
             closable: held.closable.get(),
             activate: held.activate.get(),
         }));
+        if let Some(size) = content_size {
+            window.setContentSize(size);
+        }
     }
     if let Some(title_bar) = &a.title_bar {
         crate::chrome::set_title_bar(surface, id, &held.title_bar, window, title_bar);
@@ -1380,9 +1412,34 @@ fn with_target_watch(surface: &Surface, id: NodeId, f: impl FnOnce(&Watch)) {
     }
 }
 
+/// Materializes the standalone host window's standard chrome before it is
+/// shown (or configured with titlebar chrome), when [`crate::run_app`] created
+/// it borderless and deferred because it does not show at launch.
+pub(crate) fn ensure_main_chrome(surface: &Surface, window: &NSWindow) {
+    let held = &surface.main_window;
+    if !held.deferred_chrome.replace(false) {
+        return;
+    }
+    let content_size = window.contentRectForFrameRect(window.frame()).size;
+    let hidden = held.title_bar.style.get() == TitleBarStyle::Hidden;
+    window.setStyleMask(style_mask(&StyleInputs {
+        kind: WindowKind::Normal,
+        frame: held.frame.get(),
+        title_bar_hidden: hidden,
+        resizable: held.resizable.get(),
+        minimizable: held.minimizable.get(),
+        closable: held.closable.get(),
+        activate: held.activate.get(),
+    }));
+    window.setContentSize(content_size);
+}
+
 /// Shows window `id` (`focus`: and makes it key); a new window waiting for
 /// its first frame shows with it.
 fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
+    if id == ROOT_ID {
+        ensure_main_chrome(surface, window);
+    }
     if let Some(w) = surface.windows.borrow().get(&id)
         && let Showing::Waiting(_) = w.showing.get()
     {
@@ -1669,12 +1726,26 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         // SAFETY: both windows are AppKit's, alive while this runs.
         unsafe { parent.addChildWindow_ordered(&window, NSWindowOrderingMode::Above) };
     }
+    // The size Core already laid this window's content out at in this batch,
+    // before we overwrite `view.state().frame` with the AppKit window's size.
+    let core_size = view.state().frame.size;
     // The view's own place is the window's: the core only sizes it.
     let size = window.contentRectForFrameRect(window.frame()).size;
-    view.state_mut().frame = Bounds::new(
-        point(Points(0.0), Points(0.0)),
-        Size::new(Points(size.width as f32), Points(size.height as f32)),
-    );
+    let actual_size = Size::new(Points(size.width as f32), Points(size.height as f32));
+    view.state_mut().frame = Bounds::new(point(Points(0.0), Points(0.0)), actual_size);
+    // When Core already laid out this window's Batch 1 content at the exact
+    // content size AppKit gave the window (common when opening with
+    // `defaultSize` or restored bounds), the current batch already has the
+    // first frame: mark it ready so `batch_applied` shows the window at the
+    // end of this batch instead of waiting for a second engine round-trip.
+    if core_size.width.0 > 0.0
+        && core_size.height.0 > 0.0
+        && (core_size.width.0 - actual_size.width.0).abs() < 0.5
+        && (core_size.height.0 - actual_size.height.0).abs() < 0.5
+        && let Some(w) = surface.windows.borrow().get(&id)
+    {
+        w.showing.set(Showing::Waiting(1));
+    }
     view.set_window_of(Rc::downgrade(surface));
     if let Some(appearance) = surface.root.ns().appearance() {
         view.ns().setAppearance(Some(&appearance));

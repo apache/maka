@@ -79,6 +79,15 @@ impl<'a, L: HostList<Item: HostInput>> OpReader<'a, L> {
         Ok(item)
     }
 
+    /// The next item, left to read.
+    #[inline]
+    pub fn peek(&self) -> Option<L::Item> {
+        if self.pos >= self.end {
+            return None;
+        }
+        self.list.item(self.pos)
+    }
+
     /// The next item as an operation's code.
     #[inline]
     pub fn code(&mut self) -> Result<i32, OpsError> {

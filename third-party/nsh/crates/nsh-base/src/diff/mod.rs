@@ -407,7 +407,8 @@ impl DiffViewApi {
         self.dv.stats()
     }
 
-    /// Scrolls change `index` into view (its first row at the top).
+    /// Scrolls change `index` into view (its first row at the top): before
+    /// the first layout, once the view has a size.
     pub fn go_to_hunk(&self, index: u32) {
         self.dv.go_to_hunk(index as usize);
     }
@@ -491,7 +492,8 @@ impl DiffViewApi {
         self.dv.files()
     }
 
-    /// Scrolls the header of the file at `path` (its `path`) to the top.
+    /// Scrolls the header of the file at `path` (its `path`) to the top:
+    /// before the first layout, once the view has a size.
     pub fn scroll_to_file(&self, path: String) {
         self.dv.scroll_to_file(&path);
     }

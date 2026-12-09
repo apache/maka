@@ -291,8 +291,8 @@ fn profile(edit: impl Fn() + 'static) -> NavPage {
 ```
 
 The page's content starts below the header: below an opaque system header on iOS and Android, below `header` on the
-desktops and the web. With `headerTransparent`, `headerLargeTitle` or `headerVisible={false}`, it starts at the top of
-the page on iOS and Android; use [`env(safe-area-inset-top)`](./safe-area.md) or `safeAreaInsets()` to keep it clear of the
+desktops and the web. With `headerTransparent` or `headerVisible={false}` on iOS and Android, or `headerLargeTitle` on
+iOS, it starts at the top of the page; Android has no large title, so `headerLargeTitle` changes nothing there. Use [`env(safe-area-inset-top)`](./safe-area.md) or `safeAreaInsets()` to keep it clear of the
 header and the status bar.
 
 On iOS, `headerVisible={false}` keeps swipe back enabled while `popOnSwipe` and `popOnBack` are true.

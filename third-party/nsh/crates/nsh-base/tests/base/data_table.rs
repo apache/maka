@@ -14,7 +14,7 @@ use nsh_base::{
     data_table, resize_handle,
 };
 use nsh_core::{
-    Command, MountItem, NodeId, Size,
+    Command, Cursor, MountItem, NodeId, Size,
     platform::{Environment, Idiom, Os},
     prelude::*,
 };
@@ -1690,4 +1690,89 @@ fn enter_and_space_sort_a_selected_column() {
     app.wait_for("Sorted symbol Ascending").unwrap();
     app.press_key("space").unwrap();
     app.wait_for("Sorted symbol Descending").unwrap();
+}
+
+/// A table whose column `a` draws cells that set the pointing hand and
+/// whose column `b` draws plain ones, beside a view outside it.
+#[component]
+fn CellCursors() -> impl IntoElement {
+    let rows = move || {
+        DataTableRows::new(2)
+            .texts("a", ["1", "2"])
+            .texts("b", ["3", "4"])
+    };
+    view()
+        .child(view().test_id("out").h(px(20.0)).child(text("Out")))
+        .child(
+            data_table()
+                .h(px(160.0))
+                .columns(vec![column("a"), column("b")])
+                .data(rows)
+                .render_cell(move |cell: &DataTableCell| {
+                    let id = format!("{}{}", ["a", "b"][cell.column as usize], cell.row);
+                    view()
+                        .test_id(&id)
+                        .size_full()
+                        .when(cell.column == 0, |v| v.cursor_pointer())
+                        .child(text(cell.text.clone()))
+                }),
+        )
+}
+
+#[test]
+fn the_hit_layer_shows_the_cursor_of_the_custom_cell_under_the_pointer() {
+    let viewport = Size::new(px(600.0), px(300.0));
+    let config = EngineConfig {
+        viewport,
+        environment: Environment {
+            window: viewport,
+            os: Os::Windows,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<CellCursors>())
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    // Each view's last cursor.
+    let cursors = Arc::new(Mutex::new(HashMap::<NodeId, Cursor>::new()));
+    let into = cursors.clone();
+    app.observe(move |_, batch| {
+        let mut cursors = into.lock().unwrap();
+        for item in &batch.items {
+            if let MountItem::ViewStyle { id, style } = item {
+                cursors.insert(*id, style.cursor);
+            }
+        }
+    });
+    app.wait_for("id:a0").unwrap();
+    let cells: Vec<NodeId> = ["a0", "a1", "b0", "b1"]
+        .iter()
+        .map(|c| app.screen().id(&format!("id:{c}")).unwrap())
+        .collect();
+    // The views besides the cells showing the hand.
+    let hands = |cursors: &Arc<Mutex<HashMap<NodeId, Cursor>>>| -> Vec<NodeId> {
+        cursors
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, c)| **c == Cursor::Pointer && !cells.contains(id))
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    app.hover("id:a0").unwrap();
+    app.settle();
+    assert!(!hands(&cursors).is_empty());
+    let hit = hands(&cursors);
+    assert_eq!(hit.len(), 1, "the hit layer alone: {hit:?}");
+    // A plain cell, then out of the table: back to the default.
+    app.hover("id:b1").unwrap();
+    app.settle();
+    assert!(hands(&cursors).is_empty());
+    app.hover("id:a1").unwrap();
+    app.settle();
+    assert!(!hands(&cursors).is_empty());
+    app.hover("id:out").unwrap();
+    app.settle();
+    assert!(hands(&cursors).is_empty());
 }

@@ -101,19 +101,35 @@ const update = await checkForUpdate(wantsBeta() ? { channel: "beta" } : undefine
 ## downloadUpdate
 
 ```ts
-function downloadUpdate(onProgress?: ((progress: UpdateProgress) => void) | null): Promise<void>;
+function downloadUpdate(
+  onProgress?: ((progress: UpdateProgress) => void) | null,
+  options?: DownloadUpdateOptions | null,
+): Promise<void>;
 
 interface UpdateProgress {
   received: number;
   total?: number | null;
 }
+
+interface DownloadUpdateOptions {
+  signal?: AbortSignal | null;
+}
 ```
 
 把上一次 `checkForUpdate` 找到的更新压缩包下载到应用的数据目录，收到数据时调用 `onProgress`（服务器未给出大小时没有 `total`），然后按清单校验大小和 SHA-256。下载中途中断后会按资源保留分片文件，下次调用时在服务器支持的情况下通过 HTTP `Range` 请求断点续传；服务器忽略 `Range` 或资源已变更时则从头下载。没有找到更新或 `canInstall` 为 false 时以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject；下载失败或校验不符时也会 reject。
 
+`signal` 取消下载，和它取消 `fetch` 一样：信号一触发，Promise 就以 `AbortError`（`error.name`，code 为 `ABORT_ERR`）reject，服务器不发数据或正在等待重试时也一样；分片文件会被删除，下一次 `downloadUpdate` 从头下载。已经触发的信号在发出任何请求之前就 reject。取消后马上开始的下载会等被取消的传输放开文件（服务器没有响应时最多等到 60 秒的停滞超时）。
+
 ```tsx
 const progress = signal(0);
 await downloadUpdate(({ received, total }) => progress.set(total ? received / total : 0));
+
+// 进度条旁的「取消」按钮。
+const controller = new AbortController();
+downloadUpdate(onProgress, { signal: controller.signal }).catch((e) => {
+  if (e.name !== "AbortError") throw e;
+});
+controller.abort();
 ```
 
 ## installAndRestart

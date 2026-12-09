@@ -68,9 +68,14 @@ pub(crate) struct Menus {
     closed: Cell<JsValue>,
     /// The tray's functions: its menu's and its click's.
     tray: RefCell<Vec<(u32, JsValue)>>,
+    /// The previous tray's functions, for clicks queued against its menu
+    /// (#4667).
+    tray_retired: RefCell<Vec<(u32, JsValue)>>,
     /// The id of the tray's click among them (0: none), whose function gets
     /// the click's event.
     tray_click: Cell<u32>,
+    /// The previous tray's click id, among its retired functions.
+    tray_retired_click: Cell<u32>,
     /// The global shortcuts registered.
     globals: RefCell<Vec<Global>>,
     /// The root's `onMenu` handler is set.
@@ -86,7 +91,9 @@ impl Default for Menus {
             popup: RefCell::default(),
             header: RefCell::default(),
             tray: RefCell::default(),
+            tray_retired: RefCell::default(),
             tray_click: Cell::new(0),
+            tray_retired_click: Cell::new(0),
             globals: RefCell::default(),
             closed: Cell::new(UNDEFINED),
             listening: Cell::new(false),
@@ -162,6 +169,7 @@ impl Menus {
             .chain(self.retired.get_mut().drain(..))
             .chain(self.popup.get_mut().drain(..))
             .chain(self.tray.get_mut().drain(..))
+            .chain(self.tray_retired.get_mut().drain(..))
             .chain(
                 self.header
                     .get_mut()
@@ -455,13 +463,34 @@ fn keep(cx: *mut JsContext, slot: &RefCell<Vec<(u32, JsValue)>>, functions: Vec<
     }
 }
 
+/// Keeps `functions` in `slot`, and the ones they replace in `retired` for
+/// clicks already queued against the replaced menu, freeing the generation
+/// before.
+fn keep_retiring(
+    cx: *mut JsContext,
+    slot: &RefCell<Vec<(u32, JsValue)>>,
+    retired: &RefCell<Vec<(u32, JsValue)>>,
+    functions: Vec<(u32, JsValue)>,
+) {
+    let old = retired.replace(slot.replace(functions));
+    for (_, f) in old {
+        free(cx, f);
+    }
+}
+
 /// Keeps one replaced application menu alive for clicks already queued.
 fn keep_app(cx: *mut JsContext, functions: Vec<(u32, JsValue)>) {
     let m = menus(cx);
-    let retired = m.retired.replace(m.app.replace(functions));
-    for (_, f) in retired {
-        free(cx, f);
-    }
+    keep_retiring(cx, &m.app, &m.retired, functions);
+}
+
+/// Keeps one replaced tray alive for clicks already queued: an app that
+/// sets its tray in an `effect` replaces it while a click on its menu is on
+/// its way to the engine (#4667).
+fn keep_tray(cx: *mut JsContext, functions: Vec<(u32, JsValue)>, click: u32) {
+    let m = menus(cx);
+    keep_retiring(cx, &m.tray, &m.tray_retired, functions);
+    m.tray_retired_click.set(m.tray_click.replace(click));
 }
 
 fn send(cx: *mut JsContext, command: DesktopCommand) -> Result<(), JsValue> {
@@ -639,7 +668,7 @@ unsafe extern "C" fn on_menu(
         return UNDEFINED;
     }
     let m = menus(cx);
-    let f = [&m.app, &m.retired, &m.popup, &m.tray]
+    let f = [&m.app, &m.retired, &m.popup, &m.tray, &m.tray_retired]
         .into_iter()
         .find_map(|slot| {
             slot.borrow()
@@ -667,7 +696,8 @@ unsafe extern "C" fn on_menu(
     let Some(f) = f else { return UNDEFINED };
     // The tray's click gets `{ bounds }`: the icon's frame, `null` where
     // the platform does not report one.
-    let mut event = (id != 0 && id == m.tray_click.get()).then(|| tray_click_event(cx, e));
+    let clicked = id == m.tray_click.get() || id == m.tray_retired_click.get();
+    let mut event = (id != 0 && clicked).then(|| tray_click_event(cx, e));
     let (argc, argv) = match &mut event {
         Some(event) => (1, event as *mut JsValue),
         None => (0, ptr::null_mut()),
@@ -981,8 +1011,7 @@ unsafe extern "C" fn set_tray(
     }
     let options = arg(argc, argv, 0);
     if nullish(options) {
-        keep(cx, &menus(cx).tray, Vec::new());
-        menus(cx).tray_click.set(0);
+        keep_tray(cx, Vec::new(), 0);
         return send(cx, DesktopCommand::SetTray(None))
             .err()
             .unwrap_or(UNDEFINED);
@@ -1037,8 +1066,7 @@ unsafe extern "C" fn set_tray(
         free(cx, on_click);
         0
     };
-    keep(cx, &menus(cx).tray, functions);
-    menus(cx).tray_click.set(click);
+    keep_tray(cx, functions, click);
     let mut tray = Tray::default();
     tray.icon = icon;
     tray.tooltip = string(cx, options, c"tooltip").unwrap_or_default();
@@ -1851,6 +1879,91 @@ mod tests {
             assert_eq!(calls(), 4, "a click of the previous menu still runs");
             on(9);
             assert_eq!(calls(), 4);
+        });
+    }
+
+    /// An app setting its tray in an `effect` replaces it while a click on
+    /// its menu, or on its icon, is queued (#4667): the click runs once,
+    /// with the click's event for the icon.
+    #[test]
+    fn a_click_queued_before_the_tray_was_replaced_still_runs() {
+        use std::{cell::Cell, ffi::c_int};
+
+        use super::{UNDEFINED, keep_tray, on_menu, reactive};
+
+        thread_local! {
+            static CALLS: Cell<u32> = const { Cell::new(0) };
+            static WITH_EVENT: Cell<u32> = const { Cell::new(0) };
+        }
+        unsafe extern "C" fn record(
+            _cx: *mut super::qjs::JSContext,
+            _this: super::JsValue,
+            argc: c_int,
+            _argv: *mut super::JsValue,
+        ) -> super::JsValue {
+            CALLS.with(|c| c.set(c.get() + 1));
+            if argc == 1 {
+                WITH_EVENT.with(|c| c.set(c.get() + 1));
+            }
+            UNDEFINED
+        }
+
+        let host = crate::Host::new().unwrap();
+        host.with_raw(|cx| {
+            CALLS.with(|c| c.set(0));
+            WITH_EVENT.with(|c| c.set(0));
+            // SAFETY: a live object owned here, in `cx`; its result and the
+            // object are freed once read.
+            let on = |id: u32| unsafe {
+                let mut e = super::qjs::JS_NewObject(cx);
+                super::qjs::JS_SetPropertyStr(
+                    cx,
+                    e,
+                    c"id".as_ptr(),
+                    super::qjs::JS_NewFloat64(f64::from(id)),
+                );
+                let r = on_menu(cx, UNDEFINED, 1, &mut e);
+                super::qjs::JS_FreeValue(cx, r);
+                super::qjs::JS_FreeValue(cx, e);
+            };
+            let function = || reactive::new_function(cx, c"f", record, 0);
+            let calls = || CALLS.with(|c| c.get());
+            let with_event = || WITH_EVENT.with(|c| c.get());
+
+            // Items 1 and 2, the icon's click 3.
+            keep_tray(
+                cx,
+                vec![(1, function()), (2, function()), (3, function())],
+                3,
+            );
+            // The effect sets the tray again while item 2's click and the
+            // icon's are queued against the first one.
+            keep_tray(
+                cx,
+                vec![(4, function()), (5, function()), (6, function())],
+                6,
+            );
+            on(2);
+            assert_eq!(calls(), 1, "the queued item's function runs");
+            on(3);
+            assert_eq!(calls(), 2, "the queued icon click runs");
+            assert_eq!(with_event(), 1, "with the click's event");
+            on(5);
+            assert_eq!(calls(), 3, "the new tray's items run");
+            on(6);
+            assert_eq!(with_event(), 2);
+            // Two replacements later, the first tray's functions are gone.
+            keep_tray(cx, vec![(7, function())], 0);
+            on(2);
+            assert_eq!(calls(), 4, "a freed function cannot run");
+            on(5);
+            assert_eq!(calls(), 5, "the previous tray's still run");
+            // Removing the tray keeps the previous one for its queued clicks.
+            keep_tray(cx, Vec::new(), 0);
+            on(7);
+            assert_eq!(calls(), 6);
+            on(5);
+            assert_eq!(calls(), 6);
         });
     }
 }

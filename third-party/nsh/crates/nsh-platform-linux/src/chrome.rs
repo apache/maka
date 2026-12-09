@@ -85,6 +85,11 @@ pub(crate) struct Chrome {
     /// linux` chooses from it).
     #[cfg(feature = "dev")]
     open_popup: RefCell<Option<(Arc<[MenuItem]>, gtk::PopoverMenu)>>,
+    /// The app's context menu shown, for `DesktopCommand::ClosePopupMenu`.
+    shown_popup: RefCell<Option<gtk::PopoverMenu>>,
+    /// The menu the core closed: its answer is settled, so its close is
+    /// not reported (it would settle a menu shown after it).
+    closed_by_core: RefCell<Option<gtk::PopoverMenu>>,
     /// The menu bar shown.
     bar: RefCell<Option<gtk::PopoverMenuBar>>,
     /// The native popovers whose releases are watched
@@ -192,6 +197,14 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         }
         DesktopCommand::PopupMenu { items, at } => {
             popup(surface, items, at.map(|p| (p.x.0, p.y.0)))
+        }
+        // The owner that showed it went (#4484): it closes, nothing chosen.
+        DesktopCommand::ClosePopupMenu => {
+            let shown = c.shown_popup.borrow().clone();
+            if let Some(menu) = shown {
+                *c.closed_by_core.borrow_mut() = Some(menu.clone());
+                menu.popdown();
+            }
         }
         DesktopCommand::SetQuitMode(_) => {}
         DesktopCommand::Quit => {
@@ -894,10 +907,17 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
     menu.set_halign(gtk::Align::Start);
     menu.set_position(gtk::PositionType::Bottom);
     menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    *surface.chrome.shown_popup.borrow_mut() = Some(menu.clone());
     // Unparented once closed, after the chosen item's action ran; then the
     // app's `Menu.popup` promise settles.
     let weak = Rc::downgrade(surface);
     menu.connect_closed(move |menu| {
+        if let Some(surface) = weak.upgrade() {
+            let mut shown = surface.chrome.shown_popup.borrow_mut();
+            if shown.as_ref() == Some(menu) {
+                *shown = None;
+            }
+        }
         let menu = menu.clone();
         let weak = weak.clone();
         glib::idle_add_local_once(move || {
@@ -905,6 +925,17 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
             if let Some(surface) = weak.upgrade() {
                 #[cfg(feature = "dev")]
                 surface.chrome.open_popup.borrow_mut().take();
+                let by_core = {
+                    let mut closed = surface.chrome.closed_by_core.borrow_mut();
+                    let by_core = closed.as_ref() == Some(&menu);
+                    if by_core {
+                        *closed = None;
+                    }
+                    by_core
+                };
+                if by_core {
+                    return;
+                }
                 surface.event(
                     ROOT_ID,
                     EventKind::Menu,

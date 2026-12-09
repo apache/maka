@@ -173,8 +173,9 @@ or a finger is down on it (`onExpandedChange({ expanded })`; Rust `ToastStackSta
 the app pauses the timeouts while the user reads or touches the toasts.
 
 The app places the stack: in an [Overlay](./overlay.md) at the edge, inside the safe area. Its `class` and `style`
-give its width. While it holds toasts it hears Escape and the Android back button (`onCancel`; `closeOnEscape={false}`
-leaves them to the rest of the app): dismiss the newest.
+give its width. While it holds toasts it hears Escape (`onCancel`; `closeOnEscape={false}` leaves it to the rest of
+the app): dismiss the newest. The back button is not the stack's: a toast is not modal, so back goes to a dialog, the
+page or the app's back listeners, as if no toast were shown.
 
 ## Toast
 
@@ -207,6 +208,6 @@ with the same label is that toast moved; any other toast is read, whatever its `
 |---|---|---|---|---|
 | `motion` | `.motion(..)` | `ToastMotion` | Sonner's | Its motion tokens. |
 | `placement` | `.placement(..)` | `"topLeft" \| "topCenter" \| "topRight" \| "bottomLeft" \| "bottomCenter" \| "bottomRight" \| "leftCenter" \| "rightCenter"` | `"topRight"` | The edge it lays out from. |
-| `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | It hears Escape and back while it holds toasts. |
+| `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | It hears Escape while it holds toasts. |
 | `onExpandedChange` | `.on_expanded_change(..)`, `.state(..)` | `(e: { expanded: boolean }) => void` | none | Interaction expanded or collapsed it. |
-| `onCancel` | `.on_cancel(..)` | `() => void` | none | Escape or back: dismiss the newest. |
+| `onCancel` | `.on_cancel(..)` | `() => void` | none | Escape: dismiss the newest. |

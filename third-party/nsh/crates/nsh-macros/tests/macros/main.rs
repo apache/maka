@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 
+mod declarations;
 mod native_components;
 mod native_module;
 

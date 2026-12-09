@@ -46,9 +46,8 @@
 use std::cell::RefCell;
 
 use nsh_core::{
-    EventKind, EventPayload, NodeId, PointerEvents, ViewKind,
-    element::SharedString,
-    keymap::{Key, Keystroke},
+    EventKind, EventPayload, NodeId, PointerEvents, ViewKind, element::SharedString,
+    keymap::Keystroke,
 };
 use rustc_hash::FxHashMap;
 #[cfg(test)]
@@ -108,16 +107,19 @@ pub(crate) fn has_area(view: &NshView) -> bool {
 }
 
 /// Whether the keyboard may act on `view`: it has an area and neither it
-/// nor a view around it is `visibility: hidden` (macOS's `seen_by_keys`).
+/// nor a view around it is `visibility: hidden` (macOS's `seen_by_keys`)
+/// or disabled: a region that is disabled gives the focus up (#4612).
 pub(crate) fn seen(view: &NshView) -> bool {
     if !has_area(view) {
         return false;
     }
     let mut current = Some(view.clone());
     while let Some(view) = current {
-        if view.state().style.hidden {
+        let state = view.state();
+        if state.style.hidden || state.props.accessibility.state.disabled {
             return false;
         }
+        drop(state);
         current = view.parent_view();
     }
     true
@@ -510,12 +512,10 @@ fn key_name(event: &KeyEvent) -> SharedString {
         0x2F => Some("Help"),
         0x5D => Some("ContextMenu"),
         0x5F => Some("Sleep"),
-        0x6A => Some("Multiply"),
-        0x6B => Some("Add"),
+        // The keypad's operators and decimal point are named by the
+        // character they type (`+`, `.` or the locale's `,`), as in DOM and
+        // on the other backends; only the separator has no character.
         0x6C => Some("Separator"),
-        0x6D => Some("Subtract"),
-        0x6E => Some("Decimal"),
-        0x6F => Some("Divide"),
         // The Windows, Command/Super key.
         0x5B | 0x5C => Some("Meta"),
         // The modifier keys themselves (the left and right ones too).
@@ -884,10 +884,7 @@ fn dom_code(event: &KeyEvent) -> &'static str {
 /// for a key no shortcut names (a modifier key, an unidentified one) —
 /// only [`nsh_core::KeyCapture::All`] takes those.
 fn capture_keystroke(event: &KeyEvent) -> Option<Keystroke> {
-    Some(Keystroke {
-        modifiers: event.modifiers.core(),
-        key: Key::from_virtual_key(event.vk)?,
-    })
+    crate::keymap::virtual_keystroke(event.vk, event.modifiers.core())
 }
 
 /// The core event of `event`, with the transition's capture decision.
@@ -903,6 +900,7 @@ fn core_event(event: &KeyEvent, down: bool, default_prevented: bool) -> nsh_core
     key.modifiers.alt_graph = alt_graph(event);
     key.repeat = down && event.repeat;
     key.default_prevented = default_prevented;
+    key.is_composing = event.vk == crate::keymap::VK_PROCESSKEY;
     key
 }
 
@@ -918,7 +916,9 @@ pub(crate) fn press(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
     }
     let stroke = capture_keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
-    let key = core_event(event, true, captured);
+    let mut key = core_event(event, true, captured);
+    key.is_composing |= crate::text_input::is_composing(&view);
+    key.timestamp = surface.event_time(event.time);
     surface.event(view.id(), EventKind::KeyDown, EventPayload::Key(key));
     // A captured key was never translated into characters
     // (`suppress_translation`), so no text follows it; no queue is
@@ -1006,7 +1006,7 @@ pub(crate) fn context_menu(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> 
 /// `at`, a point in the window `view` shows in (the window's points), in
 /// the main window's points, where the platform's menus are placed from:
 /// the app's own windows are top-level windows of their own.
-fn in_main_window(surface: &Surface, view: &NshView, (x, y): (f32, f32)) -> (f32, f32) {
+pub(crate) fn in_main_window(surface: &Surface, view: &NshView, (x, y): (f32, f32)) -> (f32, f32) {
     use windows::Win32::{
         Foundation::POINT,
         Graphics::Gdi::{ClientToScreen, ScreenToClient},
@@ -1067,7 +1067,9 @@ pub(crate) fn release(surface: &std::rc::Rc<Surface>, event: &KeyEvent) {
     }
     let stroke = capture_keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
-    let key = core_event(event, false, captured);
+    let mut key = core_event(event, false, captured);
+    key.is_composing |= crate::text_input::is_composing(&view);
+    key.timestamp = surface.event_time(event.time);
     surface.event(view.id(), EventKind::KeyUp, EventPayload::Key(key));
 }
 
@@ -1101,6 +1103,7 @@ pub(crate) fn suppress_translation(msg: &mut MSG) -> bool {
         extended: (bits >> 24) & 1 == 1,
         sys,
         translated: false,
+        time: None,
     };
     let window = crate::window::app_window_root(msg.hwnd).unwrap_or(nsh_core::ROOT_ID);
     if !captured_now(&surface, window, &event) {
@@ -1132,7 +1135,7 @@ fn captured_now(surface: &Surface, window: NodeId, event: &KeyEvent) -> bool {
 mod tests {
     use nsh_core::{
         EventMask, MountItem, ROOT_ID, ViewProps,
-        keymap::{Keystroke, Modifiers as CoreModifiers},
+        keymap::{Key, Keystroke, Modifiers as CoreModifiers},
     };
 
     use super::*;
@@ -1250,6 +1253,11 @@ mod tests {
             (0x74, "F5"),
             (0x87, "F24"),
         ] {
+            assert_eq!(key_name(&key(vk)).as_str(), name, "{vk:#x}");
+        }
+        // The keypad's operators are the characters they type, not
+        // `Add` / `Multiply`.
+        for (vk, name) in [(0x6A, "*"), (0x6B, "+"), (0x6D, "-"), (0x6F, "/")] {
             assert_eq!(key_name(&key(vk)).as_str(), name, "{vk:#x}");
         }
         // A key the system means to a text service has no name of its own.
@@ -1602,6 +1610,9 @@ mod tests {
         assert_eq!(reported.key.as_str(), "Escape");
         assert_eq!(reported.code, "");
         assert!(reported.default_prevented);
+        assert!(!reported.is_composing);
+        let composing = core_event(&key(crate::keymap::VK_PROCESSKEY), true, false);
+        assert!(composing.is_composing);
         // An unrelated sibling portal has no such ancestor: nothing is
         // heard or captured, and a key there is not consumed.
         let sibling = under(&surface, ROOT_ID, 8, false);
@@ -1741,6 +1752,47 @@ mod tests {
             translated(&event, &state).is_none(),
             "{vk:#x} composed with itself: the dead key was stored"
         );
+    }
+
+    /// A disabled region (#4612): Tab passes every stop in it, and a stop
+    /// in it that has the focus gives the focus up once the batch that
+    /// disabled the region is applied.
+    #[test]
+    fn tab_passes_a_disabled_region_and_its_focus_is_given_up() {
+        let surface = surface();
+        let first = focusable(&surface, 2);
+        let panel = focusable(&surface, 3);
+        let inner = focusable(&surface, 4);
+        apply(
+            &surface,
+            &[
+                MountItem::Remove { id: 4 },
+                MountItem::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        assert!(focus_control(&surface, &inner));
+        let mut props: ViewProps = (*panel.state().props).clone();
+        props.focusable = None;
+        props.accessibility.state.disabled = true;
+        apply(
+            &surface,
+            &[MountItem::ViewProps {
+                id: 3,
+                props: Box::new(props),
+            }],
+        );
+        release_hidden_focus(&surface);
+        assert!(surface.keyboard.focus.borrow().is_empty());
+        assert!(focus_control(&surface, &first));
+        // Only `first` is left: Tab stays on it.
+        crate::input::tab(&surface, &key(0x09));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&first));
+        crate::input::tab(&surface, &key(0x09));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&first));
     }
 
     /// A stop `display: none` holds (laid out at no size) is passed by Tab,

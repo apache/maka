@@ -36,6 +36,7 @@ mod chrome;
 mod decor;
 #[cfg(feature = "dev")]
 pub mod dev;
+mod edit_menu;
 mod file_drop;
 mod file_requests;
 mod fps;

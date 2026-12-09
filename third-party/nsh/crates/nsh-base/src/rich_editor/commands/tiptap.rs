@@ -19,12 +19,12 @@ use super::{
         ParentNode, can_join_items_at, find_parent_node, get_mark_attributes, get_mark_range,
         is_mark_active, is_node_active, selection_to_insertion_end,
     },
-    list::{lift_list_item, wrap_in_list},
+    list::{lift_list_item, lift_list_item_at, wrap_in_list},
 };
 use crate::rich_editor::{
     model::{Attrs, Fragment, MarkType, Node, NodeType, ResolvedPos},
     state::{EditorState, NodeSelection, Selection, TextSelection, Transaction},
-    transform::{MarkMatch, can_join, join_point, lift_target},
+    transform::{MarkMatch, Transform, can_join, join_point, lift_target},
 };
 
 /// The meta key of transactions that ask the views showing the editor to
@@ -1000,7 +1000,10 @@ fn convert_list(
 // Takes every selected textblock out of every list of `item_ty` around it,
 // nested ones too, as a word processor's list button does when turned off
 // (Tiptap lifts one level only, which leaves a nested item in a list). The
-// selection stays on the same text.
+// selection stays on the same text. Every lift is worked out on the
+// document the lifts before left in the one transaction, never on a state:
+// applying would run the plugins, whose appended or filtered transactions
+// would put that state out of step with the transaction.
 fn lift_out_of_lists(item_ty: NodeType) -> BoxCommand {
     command(move |state, dispatch| {
         let lift = lift_list_item(item_ty.clone());
@@ -1033,40 +1036,29 @@ fn lift_out_of_lists(item_ty: NodeType) -> BoxCommand {
         let (last, _) = place(selection.to(), &starts);
         let anchor = place(selection.anchor(), &starts);
         let head = place(selection.head(), &starts);
-        let mut current = state.clone();
         let mut whole = state.tr();
         for index in first..=last {
             // At most as many lifts as lists can nest.
             for _ in 0..64 {
-                let Some(&start) = textblocks(current.doc()).get(index) else {
+                let Some(&start) = textblocks(whole.doc()).get(index) else {
                     break;
                 };
-                let in_item = current
+                let in_item = whole
                     .doc()
                     .resolve(start)
                     .is_ok_and(|at| (1..=at.depth).any(|d| at.node(d).ty() == &item_ty));
                 if !in_item {
                     break;
                 }
-                let mut tr = current.tr();
-                tr.set_selection(TextSelection::create(current.doc(), start, None));
-                let Ok(at_block) = current.apply(tr) else {
-                    return false;
-                };
-                let mut made = None;
-                if !lift(&at_block, Some(&mut |tr| made = Some(tr))) {
+                let mut lifted = Transform::new(whole.doc().clone());
+                if !lift_list_item_at(&mut lifted, &item_ty, start, start) {
                     break;
                 }
-                let Some(tr) = made else { break };
-                for step in &tr.steps {
-                    if whole.step(step.boxed_clone()).is_err() {
+                for step in lifted.steps {
+                    if whole.step(step).is_err() {
                         return false;
                     }
                 }
-                let Ok(next) = at_block.apply(tr) else {
-                    return false;
-                };
-                current = next;
             }
         }
         // What was left of a list on both sides of a lifted block, now
@@ -1450,6 +1442,64 @@ mod tests {
         assert_eq!(list_types(next.doc()), ["bulletList", "bulletList"]);
         let off = apply(&next, to_bullet.as_ref()).unwrap();
         assert_eq!(off.doc().child(0).ty().name(), "paragraph");
+    }
+
+    /// Types "x" at the start of the first textblock after every
+    /// transaction that changed the document, unless a plugin appended it.
+    struct TypeOnChange;
+
+    impl crate::rich_editor::state::PluginSpec for TypeOnChange {
+        fn append_transaction(
+            &self,
+            trs: &[Transaction],
+            _: &EditorState,
+            new: &EditorState,
+        ) -> Option<Transaction> {
+            if !trs.iter().any(|tr| tr.doc_changed() && !tr.is_appended()) {
+                return None;
+            }
+            let mut at = None;
+            new.doc().descendants(&mut |node, pos, _, _| {
+                if at.is_none() && node.is_textblock() {
+                    at = Some(pos + 1);
+                }
+                at.is_none()
+            });
+            let mut tr = new.tr();
+            tr.insert_text("x", at, None);
+            Some(tr)
+        }
+    }
+
+    #[test]
+    fn lift_out_of_lists_is_not_moved_by_appending_plugins() {
+        let s = schema();
+        let (bullet, _, item) = list_names(&s);
+        let doc = nested(&s, &bullet, &bullet);
+        let selection = TextSelection::create(&doc, 8, None);
+        let config = crate::rich_editor::state::EditorStateConfig::new(s.clone())
+            .doc(doc)
+            .selection(selection)
+            .plugins(vec![std::sync::Arc::new(TypeOnChange)]);
+        let state = EditorState::create(config).unwrap();
+        // Two lifts take "b" out of both lists; the plugin's "x" after the
+        // first must not shift the second.
+        let mut out = None;
+        assert!(lift_out_of_lists(item.clone())(
+            &state,
+            Some(&mut |tr| out = Some(tr))
+        ));
+        let tr = out.expect("a dispatched transaction");
+        let names: Vec<_> = (0..tr.doc().child_count())
+            .map(|i| tr.doc().child(i).ty().name().to_owned())
+            .collect();
+        assert_eq!(names, ["bulletList", "paragraph", "bulletList"]);
+        assert_eq!(tr.doc().text_content(), "abc");
+        // The cursor stays at "b", after the list holding "a" (size 7).
+        assert_eq!(tr.selection().head(), 8);
+        // Applied, the plugin types once.
+        let next = state.apply(tr).unwrap();
+        assert_eq!(next.doc().text_content(), "xabc");
     }
 
     #[test]

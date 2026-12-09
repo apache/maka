@@ -45,7 +45,7 @@ pub(crate) fn start_with(
 }
 
 /// The engine's configuration of [`start_with`]'s app.
-fn app_config(
+pub(crate) fn app_config(
     app: &str,
     environment: Environment,
     capabilities: Option<&str>,
@@ -1274,6 +1274,47 @@ mount(() => (
 ));
 void detached;
 "#;
+
+const MEASURE_IN_SEQUENCE: &str = r#"import { mount, signal, View, Text, type ViewRef } from "nsh";
+
+const shown = signal("waiting");
+const boxes: ViewRef[] = [];
+setTimeout(async () => {
+  let answered = 0;
+  for (let i = 0; i < 40; i++) {
+    if (await boxes[0].measure()) answered++;
+  }
+  const all = await Promise.all(boxes.map((b) => b.measure()));
+  shown.set(`sequence ${answered} all ${all.filter((m) => m).length}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Text>{shown()}</Text>
+    {[0, 1, 2, 3, 4].map((i) => (
+      <View ref={(n: ViewRef) => (boxes[i] = n)} style={{ width: 30, height: 16 }} />
+    ))}
+  </View>
+));
+"#;
+
+/// `ref.measure()` awaited one after another in an otherwise idle app
+/// answers every call: an answer that queues the next call past a turn's
+/// rounds runs in a turn of its own, without waiting for another event
+/// (#4762). Awaiting them all at once still answers in one go.
+#[test]
+fn measure_awaited_in_sequence_answers_every_call() {
+    let (_engine, rx) = start(MEASURE_IN_SEQUENCE);
+    let batches = until(&rx, |batch| {
+        batch.items.iter().any(
+            |i| matches!(i, MountItem::Text { text, .. } if text.text.starts_with("sequence ")),
+        )
+    });
+    assert!(
+        batches.iter().any(|b| shows(b, "sequence 40 all 5")),
+        "the calls were not all answered"
+    );
+}
 
 /// `ref.measure()` answers after layout, with the frame in the parent and
 /// the position in the root view, following the scroll view's offset.
@@ -2974,12 +3015,14 @@ fn tray_clicks_report_the_icons_bounds() {
         panic!("the tray set again: {set_again:?}");
     };
     assert_ne!(second.click, first.click);
-    // The first tray's click is gone: had it run, `null` would show twice.
+    // The replaced tray's click still runs once, for a click queued against
+    // it before the tray was set again (#4667).
     click(first.click, None);
+    wait("1200,0 30x24 | open 0 | null | null");
     click(second.click, Some(frame));
-    wait("1200,0 30x24 | open 0 | null | replaced");
+    wait("1200,0 30x24 | open 0 | null | null | replaced");
     click(item(second, "Remove"), None);
-    let removed = wait("1200,0 30x24 | open 0 | null | replaced | removed");
+    let removed = wait("1200,0 30x24 | open 0 | null | null | replaced | removed");
     assert_eq!(trays(&removed), [None]);
 }
 
@@ -3417,6 +3460,49 @@ fn locale_and_font_scale_follow_the_environment() {
     assert!(after.iter().any(|b| shows(b, "de-DE 1.234,5 1.5")));
 }
 
+/// Persian's data, as the bundle of an app listing it carries it: numbers
+/// and dates in its own digits, which `resolvedOptions()` names. The date
+/// is written in UTC, so the test holds in every machine's zone.
+const PERSIAN: &str = r#"import { mount, Text } from "nsh";
+import { locale } from "nsh";
+import { i18n } from "nsh:rt";
+
+i18n(JSON.stringify({ languages: { fa: PERSIAN } }));
+
+const date = new Date(Date.UTC(2026, 9, 16));
+
+mount(() => (
+  <Text>{`${locale()} ${new Intl.NumberFormat().resolvedOptions().numberingSystem} ${new Intl.NumberFormat().format(1234.5)} ${new Intl.DateTimeFormat("fa", { year: "numeric", month: "numeric", day: "numeric", timeZone: "UTC" }).format(date)}`}</Text>
+));
+"#;
+
+#[test]
+fn persian_data_writes_its_own_digits() {
+    let app = PERSIAN.replace("PERSIAN", nsh_i18n::language_data("fa").unwrap());
+    let (engine, rx) = start(&app);
+    // The device's language is not Persian's: Latin digits, as before.
+    let first = until(&rx, |b| shows(b, "en-US latn 1,234.5 ۲۰۲۶/۱۰/۱۶"));
+    assert!(
+        first
+            .iter()
+            .any(|b| shows(b, "en-US latn 1,234.5 ۲۰۲۶/۱۰/۱۶"))
+    );
+    let mut environment = Environment::default();
+    nsh_engine::HostEnvironment {
+        locale: nsh_engine::Locale::parse("fa-IR"),
+        font_scale: None,
+        font_weight_offset: None,
+    }
+    .apply(&mut environment);
+    engine.control().set_environment(environment);
+    let after = until(&rx, |b| shows(b, "fa-IR arabext ۱٬۲۳۴٫۵ ۲۰۲۶/۱۰/۱۶"));
+    assert!(
+        after
+            .iter()
+            .any(|b| shows(b, "fa-IR arabext ۱٬۲۳۴٫۵ ۲۰۲۶/۱۰/۱۶"))
+    );
+}
+
 const BASE_BUTTON: &str = r#"import { mount, signal, Text } from "nsh";
 import { Button } from "nsh/base";
 
@@ -3480,6 +3566,46 @@ fn a_base_button_has_behavior_and_no_look() {
     );
 }
 
+const BASE_PLATFORM_HOST_PROPS: &str = r#"import { mount, Text } from "nsh";
+import { Button } from "nsh/base";
+
+mount(() => (
+  <Button testID="save" android={{ ripple: { borderless: true } }}>
+    <Text>Save</Text>
+  </Button>
+));
+"#;
+
+/// A component's host takes the platform-only props of a view: a `Button`
+/// ripples on Android and is left as it was elsewhere.
+#[test]
+fn a_component_host_takes_the_platform_props_of_a_view() {
+    let ripple = |os| {
+        let (_engine, rx) = start_in(
+            BASE_PLATFORM_HOST_PROPS,
+            Environment {
+                os,
+                ..Environment::default()
+            },
+        );
+        let first = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first frame");
+        first
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::ViewProps { props, .. } if props.test_id.as_deref() == Some("save") => {
+                    Some(props.ripple)
+                }
+                _ => None,
+            })
+            .expect("the button's view")
+    };
+    assert!(ripple(nsh_engine::Os::Android).is_some_and(|r| r.borderless));
+    assert!(ripple(nsh_engine::Os::Ios).is_none());
+}
+
 const BASE_ACCESSIBILITY_HOST_PROPS: &str = r#"import { mount, signal, Text, View, type ViewRef } from "nsh";
 import { Button, Collapsible } from "nsh/base";
 
@@ -3490,6 +3616,7 @@ function App() {
     <View>
       <Button
         testID="button"
+        accessibilityControls={error() && list() ? [error()!, list()!] : []}
         accessibilityDescription="Deletes the draft"
         accessibilityLevel={2}
       >
@@ -3553,6 +3680,10 @@ fn a_component_host_takes_the_accessibility_props_of_a_view() {
     };
     let (_, button) = view("button");
     assert_eq!(
+        button.accessibility.controls,
+        [view("error").0, view("list").0]
+    );
+    assert_eq!(
         button.accessibility.description.as_deref(),
         Some("Deletes the draft")
     );
@@ -3578,7 +3709,7 @@ fn a_component_host_takes_the_accessibility_props_of_a_view() {
         accessibility.active_descendant.is_some(),
         "the ref the app passed names the view"
     );
-    assert!(accessibility.controls.is_some());
+    assert_eq!(accessibility.controls, [view("list").0]);
     assert!(accessibility.described_by.is_some());
     assert_eq!(
         accessibility.accessible,
@@ -3600,6 +3731,211 @@ fn a_component_host_takes_the_accessibility_props_of_a_view() {
         )),
         "the host hears the actions assistive technologies perform"
     );
+}
+
+#[test]
+fn disclosure_and_invalid_accessibility_controls_in_tsx() {
+    let view_in = |batches: &[MountBatch], name: &str| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some((*id, props.accessibility.controls.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    let wait = |rx: &Receiver<MountBatch>, b: &mut Vec<MountBatch>, want| {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let res = view_in(b, "projects");
+            if res.1.len() == want || std::time::Instant::now() >= end {
+                return res;
+            }
+            if let Ok(next) = rx.recv_timeout(Duration::from_millis(200)) {
+                b.push(next);
+            }
+        }
+    };
+    let if_rows = r#"<If when={open()}><View testID="design" ref={design}/><View testID="docs" ref={docs}/></If>"#;
+    let list_rows = r#"<List each={open() ? ["design", "docs"] : []} keyExtractor={(r) => r} estimatedItemSize={40} style={{ height: 200 }}>
+      {(row) => { const c = signal<ViewRef>(); effect(() => { const el = c(); if (el) { if (row() === "design") design.set(el); else docs.set(el); } }); return <View testID={row()} ref={c}><Text>{row()}</Text></View>; }}
+    </List>"#;
+    let cases = [
+        (format!(r#"import {{ effect, List, mount, signal, Text, View, type ViewRef }} from "nsh";
+function App() {{ const open = signal(true), design = signal<ViewRef>(), docs = signal<ViewRef>();
+  return <View style={{{{ flex: 1 }}}}><View role="button" testID="projects" onPress={{() => open.set(!open())}} accessibilityControls={{[design(), docs()].filter((r): r is ViewRef => r != null)}}><Text>{{open() ? "Expanded" : "Collapsed"}}</Text></View>{if_rows}</View>; }}
+mount(App);"#), vec![("Collapsed", &[][..]), ("Expanded", &["design", "docs"])]),
+        (format!(r#"import {{ effect, List, mount, signal, Text, View, type ViewRef }} from "nsh";
+function App() {{ const open = signal(true), design = signal<ViewRef>(), docs = signal<ViewRef>();
+  return <View style={{{{ flex: 1 }}}}><View role="button" testID="projects" onPress={{() => open.set(!open())}} accessibilityControls={{[design(), docs()].filter((r): r is ViewRef => r != null)}}><Text>{{open() ? "Expanded" : "Collapsed"}}</Text></View>{list_rows}</View>; }}
+mount(App);"#), vec![("Collapsed", &[][..]), ("Expanded", &["design", "docs"])]),
+        (r#"import { mount, signal, Text, View, type ViewRef } from "nsh";
+function App() { const steps = ["mixed", "partial", "empty"] as const; const idx = signal(0), design = signal<ViewRef>(), docs = signal<ViewRef>();
+  const controls = () => idx() === 0 ? [design(), "bad", docs()] : idx() === 1 ? [docs(), null] : ["bad"];
+  return <View><View role="button" testID="projects" onPress={() => idx.set(idx() + 1)} accessibilityControls={controls() as readonly ViewRef[]}><Text>{steps[idx()]}</Text></View><View testID="design" ref={design}/><View testID="docs" ref={docs}/></View>; }
+mount(App);"#.into(), vec![("partial", &["docs"][..]), ("empty", &[])]),
+    ];
+    for (src, steps) in cases {
+        let (engine, rx) = start(&src);
+        let mut batches = vec![
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("first frame"),
+        ];
+        let (id, initial) = wait(&rx, &mut batches, 2);
+        assert_eq!(
+            initial,
+            [view_in(&batches, "design").0, view_in(&batches, "docs").0]
+        );
+        for (label, want) in steps {
+            engine
+                .control()
+                .dispatch_event(id, EventKind::Press, EventPayload::None);
+            batches.extend(until(&rx, |b| shows(b, label)));
+            let (_, got) = wait(&rx, &mut batches, want.len());
+            let expected: Vec<_> = want.iter().map(|n| view_in(&batches, n).0).collect();
+            assert_eq!(got, expected);
+        }
+    }
+}
+
+#[test]
+fn reparenting_controlled_target_into_culled_scroll_branch_in_tsx() {
+    let src = r#"import { mount, Scroll, signal, Text, View } from "nsh";
+function App() {
+  const pinned = signal(true);
+  const panel = <View testID="panel"><Text>Details</Text></View>;
+  return (
+    <View style={{ height: 200 }}>
+      <View
+        role="button"
+        testID="ctrl"
+        accessibilityControls={[panel]}
+        onPress={() => pinned.set(false)}
+      >
+        <Text>{pinned() ? "Pinned" : "Moved"}</Text>
+      </View>
+      {pinned() ? panel : null}
+      <Scroll style={{ height: 100 }}>
+        <View style={{ height: 2000 }} />
+        <View style={{ height: 50 }}>{!pinned() ? panel : null}</View>
+      </Scroll>
+    </View>
+  );
+}
+mount(App);"#;
+    let latest_controls = |batches: &[MountBatch], name: &str| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some((*id, props.accessibility.controls.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing ViewProps for {name}"))
+    };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut cfg = app_config(src, Environment::default(), None, None);
+    cfg.content_culling = true;
+    let engine = Engine::start(cfg, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let mut batches = vec![
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("first frame"),
+    ];
+    batches.extend(until(&rx, |b| shows(b, "Pinned")));
+    let (ctrl_id, initial_controls) = latest_controls(&batches, "ctrl");
+    let (panel_id, _) = latest_controls(&batches, "panel");
+    assert_eq!(initial_controls, vec![panel_id]);
+
+    let pre_len = batches.len();
+    engine
+        .control()
+        .dispatch_event(ctrl_id, EventKind::Press, EventPayload::None);
+    batches.extend(until(&rx, |b| shows(b, "Moved")));
+    let delta: Vec<_> = batches[pre_len..].iter().flat_map(|b| &b.items).collect();
+    assert!(
+        delta
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { id } if *id == panel_id))
+    );
+    assert!(
+        !delta
+            .iter()
+            .any(|i| matches!(i, MountItem::Insert { child, .. } if *child == panel_id))
+    );
+    let (_, after_move_controls) = latest_controls(&batches, "ctrl");
+    assert_eq!(after_move_controls.as_slice(), &[] as &[u32]);
+}
+
+#[test]
+fn hidden_dialog_target_is_excluded_from_accessibility_controls() {
+    let src = r#"import { mount, signal, Text, View, type ViewRef } from "nsh";
+import { Dialog } from "nsh/base";
+
+function App() {
+  const shown = signal(true);
+  const dialogBody = signal<ViewRef>();
+  return (
+    <View style={{ flex: 1 }}>
+      <View
+        role="button"
+        testID="ctrl"
+        accessibilityControls={dialogBody() ? [dialogBody()!] : []}
+        onPress={() => shown.set(!shown())}
+      >
+        <Text>{shown() ? "Shown" : "Hidden"}</Text>
+      </View>
+      <View style={{ display: shown() ? "flex" : "none" }}>
+        <Dialog open={true}>
+          <View testID="dialog-body" ref={dialogBody}>
+            <Text>Dialog content</Text>
+          </View>
+        </Dialog>
+      </View>
+    </View>
+  );
+}
+mount(App);"#;
+    let latest_controls = |batches: &[MountBatch], name: &str| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some((*id, props.accessibility.controls.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing ViewProps for {name}"))
+    };
+    let (engine, rx) = start(src);
+    let mut batches = vec![
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("first frame"),
+    ];
+    batches.extend(until(&rx, |b| shows(b, "Shown")));
+    let (ctrl_id, initial_controls) = latest_controls(&batches, "ctrl");
+    let (body_id, _) = latest_controls(&batches, "dialog-body");
+    assert_eq!(initial_controls, vec![body_id]);
+
+    engine
+        .control()
+        .dispatch_event(ctrl_id, EventKind::Press, EventPayload::None);
+    batches.extend(until(&rx, |b| shows(b, "Hidden")));
+    assert_eq!(latest_controls(&batches, "ctrl").1, Vec::<u32>::new());
+
+    engine
+        .control()
+        .dispatch_event(ctrl_id, EventKind::Press, EventPayload::None);
+    batches.extend(until(&rx, |b| shows(b, "Shown")));
+    assert_eq!(latest_controls(&batches, "ctrl").1, vec![body_id]);
 }
 
 const BASE_FOCUSABLE_HOST: &str = r#"import { mount, Text, View } from "nsh";
@@ -7358,9 +7694,9 @@ function App() {
   return (
     <TabBar
       items={[
-        { title: "Records", icon: "list.bullet" },
-        { title: "Stats", icon: <Icon symbol="chart.bar" svg="<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>" />, badge: "3" },
-        { title: "Search", icon: <Icon symbol="magnifyingglass" /> },
+        { title: "Records", icon: "list.bullet", selectedIcon: "list.bullet.circle.fill" },
+        { title: "Stats", icon: <Icon symbol="chart.bar" svg="<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>" />, selectedIcon: <Icon symbol="chart.bar.fill" svg="<svg viewBox='0 0 24 24'><path d='M2 2h20v20H2z'/></svg>" />, badge: "3" },
+        { title: "Search", icon: <Icon symbol="magnifyingglass" />, selectedIcon: <Icon svg="<svg viewBox='0 0 24 24'><path d='M2 2h20v20H2z'/></svg>" /> },
         { title: "Brain", badge: "" },
       ]}
       selectedIndex={selected()}
@@ -7378,7 +7714,8 @@ fn is_tab_bar(item: &MountItem) -> bool {
 }
 
 /// `nsh/mobile`'s `TabBar` is the system's component on iOS and Android,
-/// given the tabs as the app wrote them, including SVG icons and badges.
+/// given the tabs as the app wrote them, including SVG icons, selected
+/// icons and badges; a tab without a selected icon sends none.
 #[test]
 fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
     use nsh_core::platform::Os;
@@ -7408,14 +7745,78 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
         assert_eq!(
             value("items"),
             Some(serde_json::json!([
-                { "title": "Records", "icon": "list.bullet" },
-                { "title": "Stats", "icon": "chart.bar", "svg": "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>", "badge": "3" },
-                { "title": "Search", "icon": "magnifyingglass" },
+                { "title": "Records", "icon": "list.bullet", "selectedIcon": "list.bullet.circle.fill" },
+                {
+                    "title": "Stats",
+                    "icon": "chart.bar",
+                    "svg": "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>",
+                    "selectedIcon": "chart.bar.fill",
+                    "selectedSvg": "<svg viewBox='0 0 24 24'><path d='M2 2h20v20H2z'/></svg>",
+                    "badge": "3",
+                },
+                {
+                    "title": "Search",
+                    "icon": "magnifyingglass",
+                    "selectedSvg": "<svg viewBox='0 0 24 24'><path d='M2 2h20v20H2z'/></svg>",
+                },
                 { "title": "Brain", "badge": "" },
             ])),
             "{os:?}"
         );
         assert_eq!(value("selectedIndex"), Some(serde_json::json!(0)), "{os:?}");
+    }
+}
+
+/// Choosing a tab sends the bar only its new `selectedIndex`: the tabs,
+/// whose selected icons the bar swaps in itself, are not sent again, so the
+/// platforms keep their items.
+#[test]
+fn choosing_a_tab_sends_only_the_selection() {
+    use nsh_core::platform::Os;
+
+    let props_named = |batches: &[MountBatch], key: &str| {
+        batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|item| match item {
+                MountItem::ComponentProps { props, .. } => Some(props),
+                _ => None,
+            })
+            .flatten()
+            .filter(|(name, _)| &**name == key)
+            .map(|(_, value)| value.clone())
+            .collect::<Vec<_>>()
+    };
+    for os in [Os::Ios, Os::Android] {
+        let (engine, rx) = start_in(
+            TAB_BAR,
+            Environment {
+                os,
+                ..Environment::default()
+            },
+        );
+        let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+        let bar = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .find_map(|item| match item {
+                MountItem::Component { id, .. } if is_tab_bar(item) => Some(*id),
+                _ => None,
+            })
+            .expect("the system bar");
+        engine.control().dispatch_event(
+            bar,
+            EventKind::NativeEvent,
+            EventPayload::Native {
+                name: "change".into(),
+                data: serde_json::json!(1),
+            },
+        );
+        let updates = until(&rx, |batch| {
+            props_named(std::slice::from_ref(batch), "selectedIndex")
+                == [Some(serde_json::json!(1))]
+        });
+        assert!(props_named(&updates, "items").is_empty(), "{os:?}");
     }
 }
 

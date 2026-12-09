@@ -463,16 +463,21 @@ fn a_tables_handles_follow_it_and_the_quote_it_is_in() {
     })
     .unwrap();
     let moved = top(app.screen(), "a1") - table;
-    assert_eq!(
-        top(app.screen(), "q1") - quoted,
-        moved,
-        "the quote moves with the first table"
+    // Each edge snaps to a whole pixel on its own, so with fractional line
+    // heights two boxes that move by the same amount can land a pixel apart.
+    let quote_moved = top(app.screen(), "q1") - quoted;
+    assert!(
+        (quote_moved - moved).abs() <= 1.0,
+        "the quote moves with the first table: {quote_moved} vs {moved}"
     );
     app.wait_until("the handles move", Duration::from_secs(5), |s| {
         let after = bands(s);
         after.len() == before.len()
             && after.iter().zip(&before).all(|(a, b)| {
-                a.size == b.size && a.origin.x == b.origin.x && a.origin.y.0 - b.origin.y.0 == moved
+                (a.size.width - b.size.width).0.abs() <= 1.0
+                    && (a.size.height - b.size.height).0.abs() <= 1.0
+                    && a.origin.x == b.origin.x
+                    && (a.origin.y.0 - b.origin.y.0 - moved).abs() <= 1.0
             })
     })
     .unwrap_or_else(|e| {
@@ -595,8 +600,8 @@ fn table_grips_follow_the_hovered_or_pressed_cell_by_default() {
             |s| grips(s).is_some_and(|(x, y)| x > first.0 && y > first.1),
         )
         .unwrap();
-        app.press("text:b2").unwrap();
         if idiom == Idiom::Desktop {
+            app.press("text:b2").unwrap();
             app.hover("text:above").unwrap();
             assert!(grips(app.screen()).is_some_and(|(x, y)| x > first.0 && y > first.1));
         }

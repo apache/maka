@@ -27,13 +27,12 @@
 //!   settings, as on `NSCurrentLocaleDidChangeNotification`: the preferred
 //!   languages, `NSLocale.preferredLanguages` (System Settings' list, the
 //!   app's own language first when the user chose one for it); the regional
-//!   preferences, System Settings' time format (the hours of
-//!   `NSDateFormatter`'s format for the `j` template, which 24-hour time
-//!   changes), `NSCalendar`'s first weekday, `NSLocale`'s measurement system
-//!   and the `AppleTemperatureUnit` default, over the region's; the time
-//!   zone, `NSTimeZone.systemTimeZone`'s name, live
-//!   (`NSSystemTimeZoneDidChangeNotification`, after which Foundation's
-//!   cached zone is reset);
+//!   preferences, System Settings' time format (`AppleICUForce24HourTime` /
+//!   `AppleICUForce12HourTime` over the region's default), `NSCalendar`'s first
+//!   weekday, `NSLocale`'s measurement system and the `AppleTemperatureUnit`
+//!   default, over the region's; the time zone, `NSTimeZone.systemTimeZone`'s
+//!   name, live (`NSSystemTimeZoneDidChangeNotification`, after which
+//!   Foundation's cached zone is reset);
 //! - right to left: the user's first preferred language;
 //! - reduce motion and VoiceOver: `NSWorkspace`'s accessibility settings,
 //!   live;
@@ -42,7 +41,11 @@
 //!   `visible`: its windows minimized or covered), `active` while it is the
 //!   active app, `inactive` otherwise; live, from `NSApplication`'s
 //!   activation, hiding and occlusion notifications. An embedded surface
-//!   follows the embedding app's, which is the application;
+//!   follows the embedding app's, which is the application. Entering
+//!   `background` trims unleased decoded image caches and marks idle
+//!   text-raster surfaces volatile once per stay there; OS memory pressure
+//!   (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`) also drops encoded image bytes
+//!   and remembered load failures;
 //! - the wake count (`wakeCount()`): one more on every
 //!   `NSWorkspaceDidWakeNotification`, for every surface;
 //! - the network (`network()`): the system's path monitor
@@ -77,7 +80,11 @@ use std::{
 };
 
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
+use dispatch2::{
+    _dispatch_source_type_memorypressure, DispatchObject, DispatchQoS, DispatchQueue,
+    DispatchRetained, DispatchSource, GlobalQueueIdentifier, dispatch_function_t,
+    dispatch_source_memorypressure_flags_t,
+};
 use nsh_core::{
     AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
     ROOT_ID, geometry::px, platform::clipboard,
@@ -107,7 +114,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSCalendar, NSCurrentLocaleDidChangeNotification, NSData,
-    NSDateFormatter, NSDefaultRunLoopMode, NSDictionary, NSKeyValueObservingOptions, NSLocale,
+    NSDefaultRunLoopMode, NSDictionary, NSKeyValueObservingOptions, NSLocale,
     NSLocaleLanguageDirection, NSLocaleMeasurementSystem, NSNotification, NSNotificationCenter,
     NSObject, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSOperationQueue, NSPoint,
     NSProcessInfo, NSPropertyListReadOptions, NSPropertyListSerialization, NSRange, NSRunLoop,
@@ -151,6 +158,43 @@ enum Shows {
     Alone,
 }
 
+/// Keeps a `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` monitor alive and cancels it
+/// cleanly on drop.
+struct MemoryPressureWatcher(DispatchRetained<DispatchSource>);
+
+impl MemoryPressureWatcher {
+    fn start(handler: dispatch_function_t) -> Self {
+        let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            DispatchQoS::Utility,
+        ));
+        let mask = (dispatch_source_memorypressure_flags_t::DISPATCH_MEMORYPRESSURE_WARN.0
+            | dispatch_source_memorypressure_flags_t::DISPATCH_MEMORYPRESSURE_CRITICAL.0)
+            as usize;
+        // SAFETY: `_dispatch_source_type_memorypressure` is an immutable
+        // libdispatch descriptor constant; `handle` is 0 for memory pressure
+        // sources per `dispatch_source_create`; `mask` selects the documented
+        // warn/critical flags; `queue` is a valid global queue. The source is
+        // activated below before it can ever be dropped.
+        let source = unsafe {
+            DispatchSource::new(
+                (&raw const _dispatch_source_type_memorypressure).cast_mut(),
+                0,
+                mask,
+                Some(&queue),
+            )
+        };
+        source.set_event_handler_f(handler);
+        source.activate();
+        Self(source)
+    }
+}
+
+impl Drop for MemoryPressureWatcher {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 #[derive(Default)]
 struct System {
     installed: bool,
@@ -159,12 +203,21 @@ struct System {
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     /// Observes `NSWorkspace.voiceOverEnabled`.
     voice_over: Option<Retained<Observer>>,
+    /// Monitors OS memory pressure (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`).
+    memory_pressure: Option<MemoryPressureWatcher>,
     /// The dialogs shown or waiting to show, oldest first.
     dialogs: Vec<Shown>,
+    /// Cached locale, locale settings, and RTL direction; cleared on
+    /// `NSCurrentLocaleDidChangeNotification` or
+    /// `NSSystemTimeZoneDidChangeNotification` so appearance, window, and
+    /// lifecycle updates do not re-query Foundation/ICU.
+    locale_cache: Option<(Locale, LocaleSettings, bool)>,
 }
 
 thread_local! {
     static SYSTEM: RefCell<System> = RefCell::default();
+    /// Whether idle caches were let go since the app last showed.
+    static TRIMMED: Cell<bool> = const { Cell::new(false) };
 }
 
 define_class!(
@@ -200,7 +253,17 @@ pub(crate) fn window_changed(surface: &Rc<Surface>) {
 /// The root view's effective appearance changed (the system's, the
 /// window's).
 pub(crate) fn appearance_changed(surface: &Rc<Surface>) {
-    update(surface);
+    // Skip callbacks fired while attaching the root view before
+    // `watch_environment` registers the surface and reads its initial state.
+    let watched = SYSTEM.with(|s| {
+        s.borrow()
+            .surfaces
+            .iter()
+            .any(|w| w.as_ptr() == Rc::as_ptr(surface))
+    });
+    if watched {
+        update(surface);
+    }
 }
 
 /// The color scheme: the app's appearance, else the root view's.
@@ -241,6 +304,10 @@ fn install(mtm: MainThreadMarker) {
     let block = RcBlock::new(|_: NonNull<NSNotification>| system_changed());
     let wake = RcBlock::new(|_: NonNull<NSNotification>| woke());
     let queue = NSOperationQueue::mainQueue();
+    let locale_changed = RcBlock::new(|_: NonNull<NSNotification>| {
+        SYSTEM.with(|s| s.borrow_mut().locale_cache = None);
+        system_changed();
+    });
     // SAFETY: immutable constants; the block is called on the main queue,
     // and the observers are kept (and never removed) while the thread runs.
     let observers = unsafe {
@@ -267,7 +334,7 @@ fn install(mtm: MainThreadMarker) {
                 Some(NSCurrentLocaleDidChangeNotification),
                 None,
                 Some(&queue),
-                &block,
+                &locale_changed,
             ),
             // The route to the network changed (`network()`): posted by
             // the shared path monitor on the main thread.
@@ -282,6 +349,7 @@ fn install(mtm: MainThreadMarker) {
     // The time zone: Foundation caches the system's until it is reset.
     let zone_changed = RcBlock::new(|_: NonNull<NSNotification>| {
         NSTimeZone::resetSystemTimeZone();
+        SYSTEM.with(|s| s.borrow_mut().locale_cache = None);
         system_changed();
     });
     // SAFETY: as above.
@@ -294,6 +362,7 @@ fn install(mtm: MainThreadMarker) {
         )
     };
     // Whether the app is in use (`lifecycle`).
+    let lifecycle_block = RcBlock::new(|_: NonNull<NSNotification>| lifecycle_changed());
     // SAFETY: as above.
     let observers = observers.into_iter().chain([zone_observer]).chain(
         unsafe {
@@ -313,7 +382,7 @@ fn install(mtm: MainThreadMarker) {
                     Some(name),
                     None,
                     Some(&queue),
-                    &block,
+                    &lifecycle_block,
                 )
             }
         }),
@@ -368,10 +437,12 @@ fn install(mtm: MainThreadMarker) {
             std::ptr::null_mut(),
         );
     }
+    let memory_pressure = MemoryPressureWatcher::start(on_memory_pressure);
     SYSTEM.with(|s| {
         let mut s = s.borrow_mut();
         s.observers = observers;
         s.voice_over = Some(observer);
+        s.memory_pressure = Some(memory_pressure);
     });
 }
 
@@ -388,6 +459,77 @@ fn surfaces() -> Vec<Rc<Surface>> {
 fn system_changed() {
     for surface in surfaces() {
         update(&surface);
+    }
+}
+
+/// The application activated, resigned, hid, unhid, or changed occlusion
+/// state: tells every surface, and trims idle caches once every live surface
+/// is in the background.
+fn lifecycle_changed() {
+    let surfaces = surfaces();
+    let mut background = !surfaces.is_empty();
+    for surface in &surfaces {
+        background &= update(surface) == Lifecycle::Background;
+    }
+    trim_background(background);
+}
+
+/// Refreshes every surface's [`Lifecycle`] after a window visibility change
+/// and trims idle caches once every live surface is in the background,
+/// without re-reading locale or system settings.
+pub(crate) fn sync_lifecycle() {
+    let surfaces = surfaces();
+    let mut background = !surfaces.is_empty();
+    for surface in &surfaces {
+        let mut env = surface.environment.get();
+        env.lifecycle = lifecycle(surface.mtm, surface.testing());
+        background &= env.lifecycle == Lifecycle::Background;
+        surface.set_environment(env);
+    }
+    trim_background(background);
+}
+
+/// Transitions the background-trim latch for `background`, invoking `trim`
+/// once upon entering the background until a visible state resets it.
+fn sync_background_trim(trimmed: &Cell<bool>, background: bool, trim: impl FnOnce()) -> bool {
+    if trimmed.replace(background) || !background {
+        return false;
+    }
+    trim();
+    true
+}
+
+/// Lets go of what is only kept to draw faster (decoded images no view holds,
+/// idle text-raster surfaces) once the app is in the background, once per
+/// stay there.
+fn trim_background(background: bool) {
+    TRIMMED.with(|trimmed| {
+        sync_background_trim(trimmed, background, trim_background_caches);
+    });
+}
+
+/// Releases caches kept only to draw faster when the app is hidden or fully
+/// occluded: unleased decoded images (L4) and idle text-raster surfaces.
+fn trim_background_caches() {
+    nsh_core::image::budget().clear();
+    crate::text::trim_raster_pool();
+}
+
+/// Releases rebuildable caches under OS memory pressure
+/// (`DISPATCH_MEMORYPRESSURE_WARN` / `CRITICAL`): unleased decoded images
+/// (L4), encoded image bytes and cached failures (L3), and idle text-raster
+/// surfaces.
+fn trim_on_memory_pressure() {
+    nsh_core::image::budget().clear();
+    nsh_core::image::loader::loader().clear();
+    crate::text::trim_raster_pool();
+}
+
+/// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` callback (runs on a utility queue).
+extern "C" fn on_memory_pressure(_context: *mut std::ffi::c_void) {
+    // A panic must not unwind across libdispatch's C ABI boundary.
+    if std::panic::catch_unwind(trim_on_memory_pressure).is_err() {
+        log::error!("macos: memory pressure cache clear panicked");
     }
 }
 
@@ -425,19 +567,32 @@ pub(crate) fn testing_started(surface: &Surface) {
     update(surface);
 }
 
+fn cached_locale() -> (Locale, LocaleSettings, bool) {
+    if let Some(cached) = SYSTEM.with(|s| s.borrow().locale_cache) {
+        return cached;
+    }
+    let locale = current_locale();
+    let settings = locale_settings(locale);
+    let rtl = preferred_language_rtl();
+    let cached = (locale, settings, rtl);
+    SYSTEM.with(|s| s.borrow_mut().locale_cache = Some(cached));
+    cached
+}
+
 /// Writes the system's settings and the surface's own values into its
-/// environment.
-fn update(surface: &Surface) {
+/// environment, returning the resulting [`Lifecycle`].
+fn update(surface: &Surface) -> Lifecycle {
     let workspace = NSWorkspace::sharedWorkspace();
     let mut env: Environment = surface.environment.get();
+    let (locale, settings, rtl) = cached_locale();
     env.color_scheme = color_scheme(surface);
-    env.locale = current_locale();
-    env.locale_settings = locale_settings(env.locale);
+    env.locale = locale;
+    env.locale_settings = settings;
     env.font_scale = 1.0;
     env.font_weight_offset = 0;
     env.reduce_motion = workspace.accessibilityDisplayShouldReduceMotion();
     env.screen_reader = workspace.isVoiceOverEnabled();
-    env.rtl = preferred_language_rtl();
+    env.rtl = rtl;
     env.pixel_ratio =
         crate::window::primary(surface).map_or_else(|| pixel_ratio(surface), |(_, scale)| scale);
     env.os = Os::MacOs;
@@ -451,6 +606,10 @@ fn update(surface: &Surface) {
     }
     env.network = nsh_platform_apple::network::network(surface.mtm);
     surface.set_environment(env);
+    if env.lifecycle != Lifecycle::Background {
+        TRIMMED.with(|t| t.set(false));
+    }
+    env.lifecycle
 }
 
 /// The system's time zone: its IANA name.
@@ -607,11 +766,18 @@ fn locale_settings(user_locale: Locale) -> LocaleSettings {
     let mut preferences = LocaleSettings::parse(&locale.localeIdentifier().to_string());
     preferences.languages = preferred_languages(user_locale);
     preferences.time_zone = time_zone();
-    // The hours of the user's time format, which 24-hour time changes.
-    let hours =
-        NSDateFormatter::dateFormatFromTemplate_options_locale(ns_string!("j"), 0, Some(&locale));
-    if let Some(cycle) = hours.and_then(|format| HourCycle::of_pattern(&format.to_string())) {
-        preferences.hour_cycle = cycle;
+    let defaults = NSUserDefaults::standardUserDefaults();
+    // System Settings' 24-hour / 12-hour time override, over the region's
+    // CLDR default and locale `@hours` keyword already parsed above, without
+    // instantiating ICU's `DateTimePatternGenerator` (~1 MiB at launch).
+    if defaults.boolForKey(ns_string!("AppleICUForce24HourTime")) {
+        if preferences.hour_cycle.twelve_hour() {
+            preferences.hour_cycle = HourCycle::H23;
+        }
+    } else if defaults.boolForKey(ns_string!("AppleICUForce12HourTime"))
+        && !preferences.hour_cycle.twelve_hour()
+    {
+        preferences.hour_cycle = HourCycle::H12;
     }
     // From 1 for Sunday to 7 for Saturday.
     let first = match NSCalendar::currentCalendar().firstWeekday() {
@@ -636,8 +802,7 @@ fn locale_settings(user_locale: Locale) -> LocaleSettings {
         _ => {}
     }
     // Set once the user picks one.
-    let unit =
-        NSUserDefaults::standardUserDefaults().stringForKey(ns_string!("AppleTemperatureUnit"));
+    let unit = defaults.stringForKey(ns_string!("AppleTemperatureUnit"));
     match unit.map(|u| u.to_string()).as_deref() {
         Some("Celsius") => preferences.temperature_unit = TemperatureUnit::Celsius,
         Some("Fahrenheit") => preferences.temperature_unit = TemperatureUnit::Fahrenheit,
@@ -1761,6 +1926,8 @@ fn read_clipboard(surface: &Rc<Surface>, id: u32, has_only: bool) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting};
     use objc2_foundation::{
@@ -1769,7 +1936,9 @@ mod tests {
     };
 
     use super::{
-        Shows, answered_index, has_pasted_types, next_alone, paste_item, pasted, pasted_html,
+        MemoryPressureWatcher, Shows, answered_index, has_pasted_types, next_alone,
+        on_memory_pressure, paste_item, pasted, pasted_html, sync_background_trim,
+        trim_background_caches,
     };
 
     #[test]
@@ -2007,5 +2176,97 @@ mod tests {
             // SAFETY: NSPasteboard's method; these private test pasteboards are not used again.
             let _: () = unsafe { objc2::msg_send![pb, releaseGlobally] };
         }
+    }
+
+    #[test]
+    fn background_trim_runs_once_per_background_stay() {
+        let trimmed = Cell::new(false);
+        let mut clears = 0usize;
+
+        // Visible states never trim.
+        assert!(!sync_background_trim(&trimmed, false, || clears += 1));
+        assert_eq!(clears, 0);
+
+        // Entering background trims once; repeated notifications while hidden are no-ops.
+        assert!(sync_background_trim(&trimmed, true, || clears += 1));
+        assert!(!sync_background_trim(&trimmed, true, || clears += 1));
+        assert_eq!(clears, 1);
+
+        // Returning to foreground re-arms the latch for the next background stay.
+        assert!(!sync_background_trim(&trimmed, false, || clears += 1));
+        assert!(sync_background_trim(&trimmed, true, || clears += 1));
+        assert_eq!(clears, 2);
+    }
+
+    #[test]
+    fn background_and_pressure_reclaim_unleased_images_and_keep_leased_ones() {
+        use std::sync::mpsc;
+
+        use nsh_core::image::loader::{Context, Location, Priority, loader};
+
+        let cache = nsh_core::image::MemoryCache::new(nsh_core::image::budget());
+        let visible = cache.insert("macos-system-visible", 1_u8, 4096);
+        drop(cache.insert("macos-system-offscreen-bg", 2_u8, 4096));
+        assert!(cache.contains(&"macos-system-visible"));
+        assert!(cache.contains(&"macos-system-offscreen-bg"));
+
+        let path =
+            std::env::temp_dir().join(format!("nsh-macos-pressure-l3-{}.bin", std::process::id()));
+        std::fs::write(&path, b"encoded-image-bytes").unwrap();
+        let location = Location::File(path.clone());
+        let key = location.key();
+        let (tx, rx) = mpsc::channel();
+        let ticket = loader().read(
+            location,
+            &Context::default(),
+            Priority::Visible,
+            None,
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        );
+        let bytes = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loader read completed")
+            .expect("file read succeeded");
+        drop(ticket);
+        assert_eq!(bytes.bytes(), b"encoded-image-bytes");
+        assert!(loader().encoded(&key).is_some());
+
+        // Background evicts unleased L4 entries while keeping leased L4 entries
+        // and keeping L3 encoded bytes warm.
+        trim_background_caches();
+        assert!(cache.contains(&"macos-system-visible"));
+        assert!(!cache.contains(&"macos-system-offscreen-bg"));
+        assert!(loader().encoded(&key).is_some());
+
+        // Memory pressure evicts unleased L4 entries and L3 encoded bytes while
+        // preserving leased L4 entries.
+        drop(cache.insert("macos-system-offscreen-pressure", 3_u8, 4096));
+        assert!(cache.contains(&"macos-system-offscreen-pressure"));
+        on_memory_pressure(std::ptr::null_mut());
+        assert!(cache.contains(&"macos-system-visible"));
+        assert!(!cache.contains(&"macos-system-offscreen-pressure"));
+        assert!(loader().encoded(&key).is_none());
+
+        // Repeated calls with no unleased entries are idempotent and preserve leases.
+        trim_background_caches();
+        on_memory_pressure(std::ptr::null_mut());
+        assert!(cache.contains(&"macos-system-visible"));
+
+        drop(visible);
+        cache.clear();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn memory_pressure_watcher_activates_and_cancels_cleanly() {
+        extern "C" fn noop(_: *mut std::ffi::c_void) {}
+
+        let watcher = MemoryPressureWatcher::start(noop);
+        let source = watcher.0.clone();
+        assert_eq!(source.testcancel(), 0);
+        drop(watcher);
+        assert_ne!(source.testcancel(), 0);
     }
 }

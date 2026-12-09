@@ -126,6 +126,7 @@ pub(crate) fn remove() {
 pub(crate) fn set(surface: &Rc<Surface>, tray: Option<&Tray>) {
     let Some(tray) = tray else {
         remove();
+        crate::chrome::tray_removed(surface);
         return;
     };
     // SAFETY: a plain call; a destroyed window gives a null one.
@@ -155,6 +156,9 @@ pub(crate) fn set(surface: &Rc<Surface>, tray: Option<&Tray>) {
         item.tray = tray.clone();
         item.source != new_source
     });
+    // A menu of the icon's that is waiting to show or open shows the new
+    // items, and its choices carry their ids.
+    crate::chrome::tray_changed(surface, &tray.menu);
     if icon_changed {
         load_icon(surface, hwnd, tray.icon.clone());
     }

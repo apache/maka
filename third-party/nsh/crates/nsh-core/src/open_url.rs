@@ -21,6 +21,8 @@
 //! because the core already depends on the `url` crate and `nsh-base`
 //! depends on the core only.
 
+use crate::url_host::ParsedUrl;
+
 /// The longest URL opened, in bytes (a `mailto:` link with a body fits).
 pub const MAX_URL_LEN: usize = 16 * 1024;
 
@@ -52,7 +54,7 @@ pub fn check_url(url: &str) -> Result<(), String> {
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("openUrl: a URL has no whitespace or control characters".into());
     }
-    let parsed = url::Url::parse(url).map_err(|e| format!("openUrl: not a URL: {e} ({url})"))?;
+    let parsed = ParsedUrl::parse(url).map_err(|e| format!("openUrl: not a URL: {e} ({url})"))?;
     let scheme = parsed.scheme();
     // A Windows path (`C:/Windows/notepad.exe`, `d:tool.cmd`) parses as a
     // URL of scheme `c`, which a grant of every scheme takes, and Windows
@@ -143,7 +145,7 @@ fn hint_parts(href: &str) -> (String, String) {
         // As a page of a secure site would resolve it: the same host rules
         // (punycode, ports), with no scheme of its own to show.
         const SCHEME: &str = "https:";
-        if let Ok(parsed) = url::Url::parse(&format!("{SCHEME}{href}"))
+        if let Ok(parsed) = ParsedUrl::parse(&format!("{SCHEME}{href}"))
             && parsed.has_host()
         {
             let (mut head, rest) = parsed_parts(&parsed, SCHEME.len());
@@ -159,7 +161,7 @@ fn hint_parts(href: &str) -> (String, String) {
         }
         return (String::new(), escaped(href, HintText::AsciiUrl));
     }
-    match url::Url::parse(href) {
+    match ParsedUrl::parse(href) {
         // A `file:` URL or a Windows path (`C:/…`) names a file: its path
         // shows decoded ([`file_hint`]).
         Ok(parsed) if names_a_file(&parsed) => {
@@ -175,7 +177,7 @@ fn hint_parts(href: &str) -> (String, String) {
 
 /// Whether `parsed` is a `file:` URL or a Windows path (`C:/…`, a scheme
 /// one letter long, as [`check_url`] refuses it).
-fn names_a_file(parsed: &url::Url) -> bool {
+fn names_a_file(parsed: &ParsedUrl) -> bool {
     parsed.scheme() == "file" || parsed.scheme().len() == 1
 }
 
@@ -246,16 +248,16 @@ fn has_written_port(href: &str) -> bool {
 
 /// A parsed URL's head and rest, its first `skip` bytes left out (a
 /// scheme added to parse a scheme-relative URL).
-fn parsed_parts(parsed: &url::Url, skip: usize) -> (String, String) {
+fn parsed_parts(parsed: &ParsedUrl, skip: usize) -> (String, String) {
     let shown = parsed.as_str();
     if !parsed.has_host() {
         // The scheme and its colon (`mailto:`).
-        let end = (parsed[..url::Position::AfterScheme].len() + 1).min(shown.len());
+        let end = (parsed.after_scheme() + 1).min(shown.len());
         return (shown[skip.min(end)..end].into(), shown[end..].into());
     }
-    let user = parsed[..url::Position::BeforeUsername].len();
-    let host = parsed[..url::Position::BeforeHost].len();
-    let end = parsed[..url::Position::AfterPort].len();
+    let user = parsed.before_username();
+    let host = parsed.before_host();
+    let end = parsed.after_port();
     let mut head = String::with_capacity(end - skip.min(user));
     head.push_str(&shown[skip.min(user)..user]);
     // `user:password@`, the `@` always kept before the host.

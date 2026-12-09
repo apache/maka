@@ -4,14 +4,14 @@
 //! lists work.
 
 use super::{
-    BoxCommand, Dispatch,
+    BoxCommand,
     base::{resolve, send},
     command,
 };
 use crate::rich_editor::{
-    model::{Attrs, Fragment, Node, NodeRange, NodeType, Slice, marks_kept_on_split},
+    model::{Attrs, Fragment, Node, NodeRange, NodeType, ResolvedPos, Slice, marks_kept_on_split},
     state::{EditorState, Selection, Transaction},
-    transform::{ReplaceAroundStep, can_join, can_split, find_wrapping, lift_target},
+    transform::{ReplaceAroundStep, Transform, can_join, can_split, find_wrapping, lift_target},
 };
 
 /// Wraps the selected blocks in a list of `list_ty` (with `attrs`). At the
@@ -249,15 +249,22 @@ pub fn split_list_item(item_ty: NodeType, item_attrs: Option<Attrs>) -> BoxComma
 // The range of list items of `item_ty` around the selection.
 fn item_range(state: &EditorState, item_ty: &NodeType) -> Option<NodeRange> {
     let selection = state.selection();
+    item_range_between(selection.resolved_from(), selection.resolved_to(), item_ty)
+}
+
+// The range of list items of `item_ty` around `from..to`.
+fn item_range_between(
+    from: &ResolvedPos,
+    to: &ResolvedPos,
+    item_ty: &NodeType,
+) -> Option<NodeRange> {
     let is_item_list = |node: &Node| {
         node.child_count() > 0
             && node
                 .first_child()
                 .is_some_and(|child| child.ty() == item_ty)
     };
-    selection
-        .resolved_from()
-        .block_range(selection.resolved_to(), Some(&is_item_list))
+    from.block_range(to, Some(&is_item_list))
 }
 
 /// Lifts the selected list items of `item_ty` out of their list: into the
@@ -270,21 +277,45 @@ pub fn lift_list_item(item_ty: NodeType) -> BoxCommand {
         if dispatch.is_none() {
             return true;
         }
-        if range.from.node(range.depth - 1).ty() == &item_ty {
-            lift_to_outer_list(state, &mut dispatch, &item_ty, range)
-        } else {
-            lift_out_of_list(state, &mut dispatch, &range)
+        let mut tr = state.tr();
+        if !lift_range(&mut tr, &item_ty, range) {
+            return false;
         }
+        send(&mut dispatch, tr);
+        true
     })
 }
 
-fn lift_to_outer_list(
-    state: &EditorState,
-    dispatch: &mut Dispatch<'_>,
+/// Lifts the list items of `item_ty` around `from..to` in `tr`'s
+/// document as [`lift_list_item`] does, adding the steps to `tr`; whether
+/// they lift. `tr` holds no steps yet (its mapping is read as the lift's);
+/// on `false` it may hold some, and is to be dropped.
+pub(crate) fn lift_list_item_at(
+    tr: &mut Transform,
     item_ty: &NodeType,
-    range: NodeRange,
+    from: usize,
+    to: usize,
 ) -> bool {
-    let mut tr = state.tr();
+    debug_assert!(tr.steps.is_empty(), "a transform with no steps yet");
+    let (Ok(from), Ok(to)) = (tr.doc().resolve(from), tr.doc().resolve(to)) else {
+        return false;
+    };
+    let Some(range) = item_range_between(&from, &to, item_ty) else {
+        return false;
+    };
+    lift_range(tr, item_ty, range)
+}
+
+// `range` (in `tr`'s document, `tr` holding no steps yet) out of its list.
+fn lift_range(tr: &mut Transform, item_ty: &NodeType, range: NodeRange) -> bool {
+    if range.from.node(range.depth - 1).ty() == item_ty {
+        lift_to_outer_list(tr, item_ty, range)
+    } else {
+        lift_out_of_list(tr, &range)
+    }
+}
+
+fn lift_to_outer_list(tr: &mut Transform, item_ty: &NodeType, range: NodeRange) -> bool {
     let mut range = range;
     let end = range.end();
     let end_of_list = range.to.end(range.depth);
@@ -328,12 +359,10 @@ fn lift_to_outer_list(
     {
         let _ = tr.join(after.pos, 1);
     }
-    send(dispatch, tr);
     true
 }
 
-fn lift_out_of_list(state: &EditorState, dispatch: &mut Dispatch<'_>, range: &NodeRange) -> bool {
-    let mut tr = state.tr();
+fn lift_out_of_list(tr: &mut Transform, range: &NodeRange) -> bool {
     let list = range.parent().clone();
     // Merge the items into one big item.
     let mut pos = range.end();
@@ -395,11 +424,7 @@ fn lift_out_of_list(state: &EditorState, dispatch: &mut Dispatch<'_>, range: &No
         usize::from(!at_start),
         false,
     );
-    if tr.step(Box::new(step)).is_err() {
-        return false;
-    }
-    send(dispatch, tr);
-    true
+    tr.step(Box::new(step)).is_ok()
 }
 
 /// Sinks the selected list items of `item_ty` into a list nested in the

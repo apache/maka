@@ -80,3 +80,10 @@ skrifa.workspace = true
 libc.workspace = true
 nsh-dev = { workspace = true, features = ["client"], optional = true }
 nsh-testing = { workspace = true, features = ["agent"], optional = true }
+
+# Instrumentation's libnsh.so: the production backend and controls for its
+# actual process budget, linked into the same library only for this test.
+[[example]]
+name = "image_budget_regression"
+path = "tests/image-budget/native.rs"
+crate-type = ["cdylib"]

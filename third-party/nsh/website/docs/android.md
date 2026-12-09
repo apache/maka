@@ -357,8 +357,10 @@ so they have no such API.
 
 One app embedded in several branded host apps takes each host's brand: the host gives the tokens its brand changes,
 as a theme file in the format of `nsh.json`'s `"theme"` (shadcn/ui's `cssVars`, values as CSS writes them). They win
-over the app's tokens of the same names; the app's other tokens stay. Give a token its dark-mode value under `dark`
-(one set only under `light` or `theme` is that color in both modes):
+over the app's tokens of the same names; the app's other tokens stay. Colors the app's theme derives from the
+tokens you override (`"ring": "var(--primary)"`) follow them, and a `var()` in your overrides may name the app's own
+tokens. Give a token its dark-mode value under `dark` (one set only under `light` or `theme` is that color in both
+modes; one set only under `dark` keeps the app's light-mode value):
 
 ```java
 nsh.setThemeOverrides("{ \"cssVars\": {"

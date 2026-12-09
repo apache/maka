@@ -9,9 +9,13 @@ AppKit is the macOS target and the default. Mac Catalyst (`nsh-platform-ios` on 
 `--target catalyst`) is UIKit, phone-style, and only for Catalyst-specific work: its `macabi` paths and embedding in
 Catalyst apps. In a checkout, `cargo run` runs the gallery here. User-facing page: `website/docs/macos.md`.
 
-**Window model v2:** the main window this page describes is the invisible app host. It is made and never shown:
-the windows the app declares with `<Window>` (each an `NSWindow` of its own) are what shows, and a launch shows no
-window until the app opens one. `defaultVisible` and the main window's `show()` no longer apply.
+**Window model v2:** the main window this page describes is the invisible app host. It is created borderless with
+`defer: true` and never shown (avoiding `NSThemeFrame` / Liquid Glass / WindowServer backing; `ensure_main_chrome`
+upgrades it if ever shown): the windows the app declares with `<Window>` (each an `NSWindow` of its own) are what
+shows, and a launch shows no window until the app opens one. Standalone apps without `Info.plist` launch-link
+declarations start the engine before `NSApplication::run()` so engine boot and first-batch work overlap
+`finishLaunching`, and `<Window>` orders in at the end of Batch 1 when AppKit's content size already matches core
+layout. `defaultVisible` and the main window's `show()` no longer apply.
 
 ## Building and checking
 
@@ -30,14 +34,18 @@ NSH_VIEW_SCALE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --
 NSH_MODAL_FOCUS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A mask image keeps the view's differing corners clipped (tests/native/mask_corners.rs):
 NSH_MASK_CORNERS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
-# A navigator taken away whole frees its stack and pages (tests/native/navigation_unmount.rs):
+# A navigator taken away whole frees its stack and pages, also a JS one whose pages are deleted after its stack (tests/native/navigation_unmount.rs):
 NSH_NAVIGATION_UNMOUNT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Nested hover/popover cursor tracking checks:
 NSH_HOVER_CURSOR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A deleted view is forgotten by hover and gesture tracking (tests/native/deleted_tracking.rs, needs dev):
 NSH_DELETED_TRACKING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
+# A batch's scroll items find sticky cells by node id and keep them pinned (tests/native/sticky_lookup.rs, needs dev):
+NSH_STICKY_LOOKUP_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # One app's tray removal leaves the tray another app took over (tests/native/tray_owner.rs):
 NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# A tray set again while its menu is open updates the open menu, whose clicks run once (tests/native/tray_menu_update.rs):
+NSH_TRAY_MENU_UPDATE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Mounting rows that are not virtualized, measured alone (tests/native/mount.rs):
 NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 ```
@@ -124,11 +132,15 @@ download begins and WebKit follows its redirects itself, so the shared `WKDownlo
 (`nsh-platform-apple` `web_download.rs`) asks the transport's `Allows` (the same check as a top-level navigation)
 before each redirect and cancels one the grant does not allow, reporting it to the core as a refused offer.
 
-- **One view per node.** Each node is an `NshView` (`view.rs`, a flipped, layer-backed `NSView` subclass holding the
-  node's `ViewState`). The core lays everything out: a view sits at its frame (`place()`: the origin, a sticky shift,
-  mirrored lists), and its transform and opacity are its layer's. AppKit resets a layer-backed view's
-  anchor, position and transform when it moves the view, so `place()` sets them again every time, with the anchor at
-  the top left (transforms are conjugated around the transform origin).
+- **One view per node, with pure-leaf `CALayer` boxing.** Each node is an `NshView` (`view.rs`, a flipped,
+  layer-backed `NSView` subclass holding the node's `ViewState`), except plain non-interactive leaf `Text`s and
+  default-prop plain `View`s inside a parent that holds only leaf children (`takes_leaves`), which render directly as
+  sublayers (`cell_box`) without inserting an `NSView` (deferring both backing layers and
+  `setTranslatesAutoresizingMaskIntoConstraints(false)` / `_NSViewLayoutAux` until a view is actually attached;
+  mixing with a non-leaf sibling materializes them together in z-order). The core lays everything out: a view sits at
+  its frame (`place()`: the origin, a sticky shift, mirrored lists), and its transform and opacity are its layer's.
+  AppKit resets a layer-backed view's anchor, position and transform when it moves the view, so `place()` sets them
+  again every time, with the anchor at the top left (transforms are conjugated around the transform origin).
 - **`visibility: hidden` hides the `NSView`** (`NshView::sync_hidden`), as the iOS backend hides its `UIView`, not only
   its layer: a view whose layer alone is hidden stays in AppKit's responder chain, key view loop and tracking areas,
   and counts as seen (`sight.rs`), so what changes in it is drawn. The subtree keeps its frames (a scroll view its
@@ -306,21 +318,24 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   fills the root (`system.rs`), else white / neutral-950 by the scheme.
 - **Text is typeset on the engine thread** by CoreText (`text.rs`, the iOS engine with `NSFont`); the main thread
   draws the finished `CTLine`s. A final layout is made when first read (`CoreTextLayout`), so text nothing shows is
-  not typeset twice; when that read is the main thread's, it holds the text's lock for the time of one layout. Texts
-  with attachments are made at once on the engine.
+  not typeset twice; when that read is the main thread's, it holds the text's lock for the time of one layout. Once
+  its lines exist the layout lets go of what typeset them, so a laid-out text keeps only its lines after the core
+  releases its prepared text. Texts with attachments are made at once on the engine.
 - **Texts are painted off the main thread** (`text/raster.rs`): a content layer's delegate draws during Core
   Animation's commit, so a page of new texts would spend its first frame there. The engine thread paints each
-  batch's new or re-laid-out texts at the views' known sizes (remembered across batches in the sink, so recycled cells
-  whose frames did not change still pre-render) into IOSurfaces at the window's backing scale (`text::prerender`,
-  spread over a few threads) before the batch leaves; the main thread sets a surface as the content layer's
-  `contents` when the text draws (`text::show_raster`), while same-layout updates at the same size keep the partial
-  recolor path. Whatever a raster cannot know draws in the commit as before: a layer of another size or density, a
-  selection, an animated or transitioning color, and every later redraw. A text out of sight when its batch is
-  applied drops its raster. The surfaces come from a pool by pixel size (up to 64 MB; making one is a call into the
-  kernel, and a recycled cell paints at the size it had), painted into again once neither a layer nor the window
-  server holds them. Once no batch came for a second, the kept surfaces nothing shows are made volatile, so a closed
-  window's texts stop counting as the app's memory and the system may take it back under pressure; a surface is made
-  non-volatile again before it is painted into.
+  batch's new or re-laid-out visible texts (culling descendants outside clipping/scroll ancestors' viewports plus a
+  64 pt margin using live scroll offsets from `Surface::raster_scrolls`) at their tight ink bounds (`CoreTextLayout::tight`
+  + `paint_margins`, clamped to the view's remembered size) into dynamic-width IOSurface atlases (`[512, 1024, 2048]`
+  px wide, `ATLAS_STEP = 32` px tall) at the window's backing scale (`text::prerender`, spread over a few threads)
+  before the batch leaves; the main thread sets a surface as the content layer's `contents` with
+  `kCAGravityBottomLeft` + `contentsRect` when the text draws (`text::show_raster`), while same-layout updates at the
+  same size keep the partial recolor path. Whatever a raster cannot know draws in the commit as before: a layer of
+  another size or density, a selection, an animated or transitioning color, and every later redraw. A text out of sight
+  when its batch is applied drops its raster. The surfaces come from a pool by pixel size (up to 64 MB; making one is a
+  call into the kernel, and a recycled cell paints at the size it had), painted into again once neither a layer nor the
+  window server holds them. Once no batch came for a second, the kept surfaces nothing shows are made volatile, so a
+  closed window's texts stop counting as the app's memory and the system may take it back under pressure; a surface is
+  made non-volatile again before it is painted into.
 - **Frames**: native animations, JS frame requests, scroll glides and transitions run on one display link per surface
   (`NSView::displayLinkWithTarget_selector`) while something animates, which drives every window of the surface, the
   app's own (`Window.open`) too. AppKit fires a view's link only while some of the view's window shows on a screen
@@ -401,7 +416,7 @@ before each redirect and cancels one the grant does not allow, reporting it to t
 | Input | `input.rs`, `nsh_core::input` | The root's `hitTest:` takes every mouse event inside it, and NSH picks the view itself (transforms inverted, `overflow`, `pointerEvents`, hit slop, hidden screens, views animating out); a hosted view gets the event from AppKit only where NSH's picking lands on it, even below `pointerEvents: none` overlays (`native_at`): AppKit's own picking would give a web view the clicks on what NSH draws over it (a menu outside its parent's frame, transformed views) and on web views that are hidden, animating out or under `pointerEvents: none`. Touches for the responder system, `panActivation` gates, presses, long presses, pressed and hovered states, `onMouseEnter` / `onMouseLeave` / `onMouseMove`, cursors (`NSCursor`), native pans, trackpad pinch and rotation (Control + wheel pinches), the mouse's back button goes back; the decisions over plain data (a press's events, `panActivation` gates, hover changes, hit areas, wheel latching) are `nsh_core::input`'s, shared with the other desktop backends |
 | Keyboard | `keyboard.rs`, `keymap.rs`, `input.rs` | One local monitor per surface (`addLocalMonitorForEventsMatchingMask:`) sees `KeyDown`, `KeyUp` and `FlagsChanged` before AppKit dispatches them: the app's keymap match first, then the focused custom view's raw event and its mounted capture rules, then the menus and the responder's defaults (see "Keyboard"); interest and capture follow the logical keyboard ancestry (`ViewProps::key_parent` for a portaled `Overlay`), not the native insert parent; the first responder's `keyDown:` / `keyUp:` / `flagsChanged:` report raw events too when AppKit or a host hands a key to a view directly (the same event is not reported twice); a left press focuses the innermost `focusable={true}` view |
 | Text inputs | `text_input.rs` | `NSTextField` / `NSSecureTextField`, multiline `NSTextView` in an `NSScrollView` (it bounces only while its text overflows), hosted at the content box in a view that fills the input (`InputPad`: a click on the padding, or beside a field's line, goes to the editor at the nearest point; hidden while the input or its content box has no area, as in a `display: none` subtree, since it does not clip), borderless (the view draws the decoration); edit counts drop stale JS values; offsets are `NSString`'s UTF-16; a click outside a field that edits ends the editing (`input::down`: the root, or the `focusable` view clicked, takes the focus; a click that starts a text selection keeps the field), as `blur()` and Escape do; return does what `submitBehavior` says (see "Keyboard") |
-| Navigation | `navigation.rs` | The decisions shared with the other desktops (`nsh_core::navigation`: the screens a stack shows and the user popped, transitions' timing, easing and offsets, what going back acts on); pages are child views, only the top one (and the one below during a transition) visible; NSH draws no header: a page's `header` (the app's view) is a child of the page that the core places at its top, as wide as the page, with the content below it and kept above it (the system header's items of iOS and Android stay hidden); each page has an opaque backdrop in the window's color under the app's content; a page the app removes leaves as an image (`renderInContext`), since the core empties it in the next batches, and so does a dialog; the rendering has no web page or video in it (other processes draw them), so their live views are lent to the image where they were, clipped to a rectangle (`native::lend`), and given back or let go when it is gone; a stack the app deletes lets go of its state at once (its pages, the image of a page leaving, a running transition, which stops where it ends without settling it or telling the app), and so do the pages deleted with their parent: the pages of a navigator taken away whole are never detached from it, and the mounter frees deleted views only once nothing holds them (a page deleted from a stack that stays is forgotten when the stack is reconciled, after it read the page's animation and `transitionShader`); Escape (unless a field or a web view has the focus: then it hands the keyboard to the root), Option+Left, Cmd+[ and the mouse's back button send `onBackPress` to the top page when the app listens and pop natively unless its `popOnBack` is false (a stack inside the newest dialog first, else that dialog gets the close attempt, `"cancel"`, and closes when `closeOnEscape`; without a dialog, the app's back listeners hear it before the stacks, and `Command::Back` goes on when none takes it); a focused page sees these keys first, and they reach the root only when it does not use them (WebKit sends unused keys up the responder chain) |
+| Navigation | `navigation.rs` | The decisions shared with the other desktops (`nsh_core::navigation`: the screens a stack shows and the user popped, transitions' timing, easing and offsets, what going back acts on); pages are child views, only the top one (and the one below during a transition) visible; NSH draws no header: a page's `header` (the app's view) is a child of the page that the core places at its top, as wide as the page, with the content below it and kept above it (the system header's items of iOS and Android stay hidden); each page has an opaque backdrop in the window's color under the app's content; a page the app removes leaves as an image (`renderInContext`), since the core empties it in the next batches, and so does a dialog; the rendering has no web page or video in it (other processes draw them), so their live views are lent to the image where they were, clipped to a rectangle (`native::lend`), and given back or let go when it is gone; a stack the app deletes lets go of its state at once (its pages, the image of a page leaving, a running transition, which stops where it ends without settling it or telling the app), and so do the pages deleted with their parent: the pages of a navigator taken away whole are never detached from it, and the mounter frees deleted views only once nothing holds them (a page deleted from a stack that stays is forgotten when the stack is reconciled, after it read the page's animation and `transitionShader`; any other deleted page at once: one deleted in a later batch than its stack, as a JS page is, whose node its own handlers hold until the cycle collection frees it after the stack's, or one the user popped); Escape (unless a field or a web view has the focus: in a window without `closeOnEscape`, an unused Escape then hands the keyboard to the root; with `closeOnEscape`, it still goes back or closes the window), Option+Left, Cmd+[ and the mouse's back button send `onBackPress` to the top page when the app listens and pop natively unless its `popOnBack` is false (a stack inside the newest dialog first, else that dialog gets the close attempt, `"cancel"`, and closes when `closeOnEscape`; without a dialog, the app's back listeners hear it before the stacks, and `Command::Back` goes on when none takes it); a focused page sees these keys first, and they reach the root only when it does not use them (WebKit sends unused keys up the responder chain) |
 | Dialogs (`Dialog`) | `navigation.rs` | Children of the root above the app's views, at the size of the surface, sliding up or fading in: transparent layers with no look of their own, showing only the app's popup and backdrop (`presentation` is ignored) |
 | Shaders | `shader.rs` | `Shader` frames as a sublayer's IOSurface (the GPU renders into it; a `CGImage` read back without Metal) under the children; effects and transitions draw their children through the shader from `renderInContext:` pictures of their container, masked while the frames show over it; a page's or a dialog's `transitionShader` as a layer over the stack or the root (`NavOverlay`); see [shaders.md](shaders.md) |
 | GPU views | `gpu_view.rs` | `gpuView` frames rendered by the app's wgpu renderer on the surface's render thread (`nsh_engine::gpu::GpuViews`), each frame's IOSurface set as the contents of a sublayer under the children, shaped as a shader's fill by `decor.rs` (rounded and continuous corners), without a copy; a frame without a surface is read back as a `CGImage`; the display link's draw callback asks for frames only while a view wants one, and a view out of sight renders nothing until `Mounter::revisit` shows it; see [gpu-views.md](gpu-views.md) |
@@ -465,8 +480,9 @@ mounts the page, it would hold that frame, so it is paid elsewhere:
   while the surface moves (`Surface::moving`), at most half a second (`LOAD_WAIT`), so it does not land in the page's
   transition. It is not moved to idle moments: those processes (about 35 MB) would run in apps that never show a
   page.
-- AppKit's text system is warmed once per process a while after the first batch (`text_input::warm_later`): one
-  throwaway `NSTextView` in an `NSScrollView`, laid out.
+- AppKit's text system is warmed once per process a while after the first input mounts (`text_input::warm_later`):
+  one throwaway `NSTextView` in an `NSScrollView`, laid out. Not after the first batch: TextKit and the text input UI
+  it loads stay resident (about 1.2 MB footprint, 8 MB RSS), which an app without inputs would pay for nothing.
 - Idle moments (`surface::when_idle`) are when nothing on the surface moves (`Surface::moving`): no batch waits, no
   frame JS asked for, no animation of the graph or the platform (transitions, navigation, scroll glides, keyframes),
   no mouse button held; the per-frame steps of native views being made do not count
@@ -528,6 +544,7 @@ The event's values are the source's, never invented:
 | `modifiers` | `modifierFlags`: Control, Option (`alt`), Shift, Command (`cmd`), after the transition |
 | `repeat` | `isARepeat`, on a press |
 | `default_prevented` | the mounted capture rule's decision for this transition (below) |
+| `timestamp` | `NSEvent.timestamp` in milliseconds (`input::event_time`, time since startup), the clock of the mouse's touches; a modifier key's `flagsChanged` event too |
 
 The capture rules are read from the mounted `ViewProps` of the focused view and its ancestors when the key arrives;
 nothing waits for JS and no per-key string is parsed on the platform. `KeyCapture::All` takes every key, modifier keys
@@ -584,7 +601,7 @@ The paths below keep their existing behavior:
   marked text only commits the composition), Option+Return and Ctrl+Return (a `\n` in a multiline input, nothing in
   a single line; `insertLineBreak:` alone would insert U+2028), Option+Tab (a tab character in a multiline input
   only), Tab / Shift+Tab / Ctrl+Tab (`tab`: the next field or pressable view on screen within the newest dialog, skipping the clip view
-  of a text view, which hands the focus back to it) and Escape (leaves the field). Keys a field uses never reach the
+  of a text view, which hands the focus back to it) and Escape (cancels IME composition, else goes back or closes a `closeOnEscape` window, else leaves the field). Keys a field uses never reach the
   root, so Option+Left moves the caret and Cmd+[ does nothing there.
 - **Input method compositions** (`text_input.rs` `Ctx::composition_changed`): the editing view's marked text is
   followed after each change, selection change and unmark, and reported as `onCompositionChange` (as it starts and
@@ -659,8 +676,8 @@ application's queue (`synth.rs`), so it takes the path real ones take (and becom
 made active first (WebKit takes left clicks only in the active app); a scroll is a trackpad gesture (began, changed
 events 16 ms apart of at most 20 points, ended), handed to the window, and the root's `hitTest:` sees it as the
 current event (it keeps it from pages with `scrollable={false}`); typing posts key events through the application,
-as real keys, so key monitors see them; back is Escape, twice when a text field is focused (the first only leaves
-it); a dialog's answer presses the `NSAlert`'s button with that title or closes it without one (ends the sheet, or stops
+as real keys, so key monitors see them; back is Escape, twice when a text field is focused in a window without
+`closeOnEscape` (where the first only leaves it); a dialog's answer presses the `NSAlert`'s button with that title or closes it without one (ends the sheet, or stops
 the modal loop of an alert shown on its own), and posts an event after either for an alert on its own, whose loop ends
 only at the next event. Pointer input goes to the window
 the agent targets (the main one or a window of the app's own), keys to the window that has the keyboard (an app run in
@@ -699,17 +716,30 @@ window's tree (or a keyed-archive copy of it) it rendered and left the window's 
 
 Where the window server gives no picture of a window on screen (the function is missing, or the picture is all black
 or clear), the screenshot falls back to drawing the window's content in process (`drawn`: `cacheDisplayInRect:`),
-with a warning in the test's output, since that picture differs from the screen (below). `cacheDisplayInRect:`
+with a warning in the test's output, since that picture differs from the screen (below). The window's sheets and
+visible child windows (popups: overlays, menus, tooltips, select lists, dialogs) are drawn the same way and put over
+it back to front at their place in the window, as the composited picture has them (cut at the window's content).
+Only their content views are drawn: a dialog's title bar is missing, and an open or save panel (drawn out of process
+by a view service) shows empty.
+`cacheDisplayInRect:`
 draws sublayers in their order and ignores `zPosition`, so the fallback first orders every layer's sublayers by
 `zPosition` (as Core Animation composites them; the window does not change): without that, a decoration added before a layer it sits above (a border's stroke before
 a finish's gradient) looked covered. That rendering is not Core Animation's own: it ignores `maskedCorners`, cuts
 masks at their layer's bounds, ignores `shadowPath` and Core Image filters, flattens 3D transforms (perspective,
-`rotateX`, `rotateY`), and does not show backdrop blur, sheets or `AVPlayerLayer` content (`WKWebView` pages show:
+`rotateX`, `rotateY`), and does not show backdrop blur or `AVPlayerLayer` content (`WKWebView` pages show:
 WebKit draws them for `cacheDisplayInRect:`, as of macOS 27). `decor.rs` avoids the first three (shape layers for
 differing corners, masked holders for box shadows), so the fallback matches the window closely, except that spread
 rings of box shadows are missing from it, and so are outer box shadows under an opaque background (unmasked
 `shadowPath` casters, `visual.rs`). The composited picture also differs from the fallback in two ways a test may
 see: the window's rounded bottom corners are clear, and a sheet dims the window under it, as on screen.
+
+`brightness()` below 1 on an opaque background is a black sublayer veil, which in-process rendering draws, so the
+screenshot fallback, shader input pictures and page-transition pictures show the dimming. Otherwise it is the Core
+Image color matrix: above 1, and below 1 where the view's background is transparent or partly transparent, where a
+veil would darken empty areas that CSS keeps clear. Core Animation runs layer filters in Core Image's linear working
+space, so the matrix sits between `CILinearToSRGBToneCurve` and `CISRGBToneCurveToLinear` and scales sRGB-encoded
+values, as CSS does (on a window, 50% grey at 2 drew 176 without them and 255 with them). Those pictures ignore the filter, so a view drawn with it is
+shown without the change in them; only the window server's composited screenshot shows it.
 
 Tests run while the screen is locked (an agent can run them while the user is away), as they run unlocked: nothing
 the agent does goes through the window server's input or screen capture. Input is posted to the
@@ -729,17 +759,22 @@ password required right after sleep) to run tests that way.
 
 ## Not implemented, or different
 
-- **`brightness()` above 1** is not drawn. **Blend modes** are the layer's `compositingFilter`
+- **Blend modes** are the layer's `compositingFilter`
   (`multiplyBlendMode` … `plusD` / `plusL`), set on the view's own layer — its content, fill and clipped-child layers
   are its sublayers — and cleared for `normal`; a change never moves it between layers (`visual.rs`).
 - **Backdrops.** `macos={{ backdrop: { material, blending, state } }}` puts an `NSVisualEffectView` below the view with
   that AppKit material, blending and state (AppKit's own roles: titlebar … underPageBackground; defaults popover,
   withinWindow, active), whether or not a `backdropFilter` blur is set. Without it, `glassEffect` puts an
   `NSGlassEffectView` there on macOS 26 and later (looked up at run time, `setStyle:` regular / clear,
-  `setCornerRadius:` the shared radius, `glassTintColor` as its `tintColor` where the class has the setter); before,
+  `setCornerRadius:` the shared radius, `glassTintColor` as its `tintColor` where the class has the setter, and `glassEffect`'s `interactive` as its `effectIsInteractive` via `setEffectIsInteractive:` on macOS 27 and later); before,
   the `backdropFilter: blur()` blur stands in (an `NSVisualEffectView` with the popover material and withinWindow
   blending, whose radius AppKit picks, or a radius-exact `PlainBlur` under a mask), and glass alone draws
-  nothing. The effect views are the view's first subview and refuse `hitTest:`, so they never take input. A material
+  nothing. When `ViewState::clips()` is true, or when supported interactive glass (`"regular interactive"` on macOS 27+) is active, AppKit's glass `contentView` holds NSH's painting and subviews, including any
+  scrolling or clipping container, and clips them to the glass shape regardless of `overflow`. Interactive glass with
+  uniform corners can swell beyond its resting frame. The host still clips oversized glass during layout animations
+  and keeps its shape mask for asymmetric corners.
+  For static clipped glass, the host's hit test passes through empty glass and accepts mounted descendants; for active interactive glass, `root_hit` (and `PopupHost::hit`) returns the glass `contentView` container for primary mouse hits (both children and padding, leaving scrolls and gestures on the root) so AppKit drives the native press swell and pointer highlight while the container forwards pointer events once to the enclosing root or popup host. Non-interactive overflow-visible glass keeps its content
+  above the effect as siblings so descendants can paint beyond its rounded shape; dropping `interactive` or switching materials restores the original hierarchy. A material
   blending `behindWindow` shows what is behind the window only where the window is nonopaque:
   `AppOptions::transparent`, explicit window attributes, or an embedding app's own nonopaque window. The view's
   blending never makes a window transparent. The test agent's composited screenshots show these effects;
@@ -1084,28 +1119,37 @@ blur; in-process renderInContext/cacheDisplay screenshots omit layer filters.
 
 ## File drag metadata
 
-`file_drop.rs` retains the pasteboard file URLs from entry through target changes and
-sends them with `onFileDragEnter`. Finder file references are resolved with `filePathURL`
-so apps can preview filenames. Drop reads the pasteboard again and sends the URLs with
-`draggingLocation` converted to the event root, as mouse events convert `locationInWindow`
-(`pagePosition`, `EventPayload::FileDropAt`); clearing the drag releases
-the offered list. This reads URL metadata, not file contents.
+`file_drop.rs` registers for `public.url` alongside file URL, file promise and image
+types. It uses `nsh_core::platform::web_link` on the `public.url` flavour to accept
+absolute HTTP(S) links. Plain text remains a text drag. The backend keeps the offered
+URLs and MIME types from entry through target changes and sends them with
+`onFileDragEnter`. Finder file references are resolved with `filePathURL` so apps can
+preview filenames. Drop uses the same classifier and converts `draggingLocation` to
+the event root for `pagePosition`, as mouse events convert `locationInWindow`.
 
-Each pasteboard item drops as one `Offer` (`file_drop::offer`), decided as a paste decides
-(`system::paste_item`): its local file when the app can read it where it is (`prefer_file_url`;
-a directory counts), when the item has no picture of `system::IMAGE_TYPES`, or when Finder put
-it there (its picture is the file's icon); else its pictures, the first of their types with data
-dropping. The file is probed only when the
-item also carries a picture, so a Finder drag opens no files. Chat apps and similar sources drag
-a picture as data alone, or beside the URL of a file in their own container that other apps cannot
-read. When every item is a file, the drag drops its `uris`; else promised files (a page's image
-may carry its picture too, but the promise keeps the file's name and format); else the items drop as
-contents (`drop_contents`). The drop copies the pictures' data from the pasteboard on the main
-thread (`take`, no more pictures than a drop holds), then on a global queue reads the files where
-they are and makes TIFF and BMP pictures PNG (`system::to_png`, `contents_of`), stopping once the
-drop holds as many files as a pick does; only regular files are read (a directory, a pipe or a
-device is left out: reading a pipe may never end). `onFileDrop` comes after, on the main thread.
-Entry reports the pictures' types without reading
-their data. The drop operation is a copy, or the generic operation when the source offers no copy,
-which those sources often do (`drop_operation`); a move or a link is refused, at
-`prepareForDragOperation:` too.
+A drag carrying links uses `FileContents` for both entry and drop, with local file
+URLs in `uris` and normalized web URLs in `links`. Each pasteboard item contributes
+one representation, preferring a local file URL, then a file promise, then an inline
+image, then a web link. Each field preserves the order of its items. On entry, promised
+files and inline images advertise their MIME types through `FileContents`, and their
+bytes arrive on drop. An input inside a drop destination routes a link drag to
+the destination, and an input outside one uses AppKit's usual text handling.
+
+For file and picture items, `file_drop::offer` uses the same preference as
+`system::paste_item`. It keeps the local file URL when the file is readable (a
+directory counts), the item has no picture, or Finder supplied its icon as the picture.
+Other items use the first picture type with data, which can come beside the URL of a
+file in another app's container. The app probes file readability only when it needs to
+choose between the file and the picture. When all accepted items are local file URLs,
+entry uses `FileDrop` and drop uses `FileDropAt`. In other file-only drags, a file
+promise takes precedence over inline pictures and keeps the source's filename and format.
+If AppKit's receivers cannot be matched to pasteboard items, drag-wide
+promise precedence delivers the usable promises alongside independent web links.
+
+The drop copies inline picture data on the main thread (`take`). A background queue
+reads regular files and converts TIFF and BMP pictures to PNG (`contents_of`), with the
+same file limit as a file pick. Pipes and devices are excluded because reading
+them may never end. The backend requests promised files on drop and delivers the
+event once those files and any inline pictures have been read. The drop operation
+prefers Copy and falls back to Generic if the source offers it (`drop_operation`).
+Move and Link operations are refused, including at `prepareForDragOperation:`.

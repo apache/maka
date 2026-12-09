@@ -162,6 +162,10 @@ thread_local! {
     static CURRENT: Cell<*mut r::Graph<Rust>> = const { Cell::new(std::ptr::null_mut()) };
 }
 
+/// Unwinds a computation that was disposed while it ran ([`Handle::expect`]):
+/// its result is no one's, so it stops quietly rather than as a failure.
+struct DisposedRun;
+
 // SAFETY: the graph is the one entered on this thread; the graph's
 // functions and the handles here take only short borrows of it.
 unsafe impl r::Host for Rust {
@@ -217,6 +221,9 @@ unsafe impl r::Host for Rust {
     fn call(self, f: &Func, prev: Value) -> Option<Value> {
         match std::panic::catch_unwind(AssertUnwindSafe(|| f.run(prev))) {
             Ok(value) => Some(value),
+            // The run was let go: `run_computation` discards whatever it
+            // returns.
+            Err(panic) if panic.is::<DisposedRun>() => None,
             Err(panic) => {
                 let message = super::component::panic_message(panic);
                 // SAFETY: a short borrow.
@@ -383,12 +390,25 @@ impl Handle {
     /// The node, or a panic naming where the handle was made.
     #[track_caller]
     fn expect(self, what: &str) -> u32 {
-        assert!(
-            self.live(),
-            "{what} read or written after its owner was disposed"
-        );
+        let g = graph();
+        if !g.live(self.id, self.generation, u32::MAX) {
+            disposed_handle(g.running_disposed(), what);
+        }
         self.id
     }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn disposed_handle(running_disposed: bool, what: &str) -> ! {
+    // A read in a computation that a read before it disposed (a list
+    // letting the row go while one of the row's memos catches up):
+    // its sibling handles are gone with it. The run stops, unseen.
+    if running_disposed {
+        std::panic::resume_unwind(Box::new(DisposedRun));
+    }
+    panic!("{what} read or written after its owner was disposed");
 }
 
 /// A node of the graph, whatever it is (a signal, a memo), by handle.
@@ -405,14 +425,14 @@ impl Node {
     /// it if it is gone).
     #[track_caller]
     pub(crate) fn with<T: 'static, R>(self, what: &str, f: impl FnOnce(&T) -> R) -> R {
-        read_value(self.0.expect(what), true, f)
+        read_value(self.0, what, true, f)
     }
 
     /// `f` of its value, subscribing nothing (`what` names it if it is
-    /// gone).
+    /// gone; brings a stale memo up to date).
     #[track_caller]
     pub(crate) fn with_untracked<T: 'static, R>(self, what: &str, f: impl FnOnce(&T) -> R) -> R {
-        read_value(self.0.expect(what), false, f)
+        read_value(self.0, what, false, f)
     }
 
     /// Whether it is a memo that runs again before its value is current
@@ -424,9 +444,11 @@ impl Node {
     /// Brings the memo it names up to date now, subscribing nothing: what
     /// its run writes is written before the caller reads it. Nothing when
     /// it is current or gone.
+    #[inline(never)]
     pub(crate) fn bring_up_to_date(self) {
         if self.is_outdated() {
-            untracked(|| drop(r::read(Rust, self.0.id)));
+            let _guard = UntrackedGuard::enter();
+            drop(r::read(Rust, self.0.id));
         }
     }
 
@@ -434,25 +456,107 @@ impl Node {
     /// unless the signal finds it equal.
     #[track_caller]
     pub(crate) fn set<T: 'static>(self, value: T) {
-        r::write(Rust, self.0.expect("a prop"), Some(Rc::new(value)));
+        self.0.expect("a prop");
+        write_signal(self.0, value);
     }
 }
 
-fn read_value<T: 'static, R>(id: u32, tracked: bool, f: impl FnOnce(&T) -> R) -> R {
-    let value = read_any(id, tracked, TypeId::of::<T>());
+enum WriteCheck {
+    Gone,
+    Unchanged,
+    Changed(Option<u32>),
+}
+
+/// The non-generic pre-check for [`write_signal`]: runs custom equality,
+/// verifies the handle is still live, and snapshots observer state before
+/// the new value is stored.
+#[inline(never)]
+fn check_signal_write(handle: Handle, value: &dyn Any) -> WriteCheck {
+    let id = handle.id;
+    if let Some(equal) = graph().custom_equals(id).copied() {
+        let old = graph().value(id).clone();
+        let unchanged = old.as_deref().is_some_and(|old| equal(old, value));
+        drop(old);
+        // Equality and dropping the old value may have disposed the owner.
+        if !handle.live() {
+            return WriteCheck::Gone;
+        }
+        if unchanged {
+            return WriteCheck::Unchanged;
+        }
+    }
+    WriteCheck::Changed(graph().observed_generation(id))
+}
+
+/// Drops the replaced boxed value outside any graph borrow, then notifies
+/// observers if the node is still live.
+#[inline(never)]
+fn finish_write_any(id: u32, observed: Option<u32>, old: Value) {
+    drop(old);
+    if let Some(generation) = observed {
+        r::notify_after_write(Rust, id, generation);
+    }
+}
+
+fn write_signal<T: 'static>(handle: Handle, value: T) -> bool {
+    let observed = match check_signal_write(handle, &value) {
+        WriteCheck::Gone => return false,
+        WriteCheck::Unchanged => return true,
+        WriteCheck::Changed(observed) => observed,
+    };
+    let replaced = {
+        let current = graph().value_mut(handle.id);
+        if let Some(slot) = current
+            .as_mut()
+            .and_then(Rc::get_mut)
+            .and_then(|v| v.downcast_mut::<T>())
+        {
+            Err(std::mem::replace(slot, value))
+        } else {
+            Ok(current.replace(Rc::new(value)))
+        }
+    };
+    let old_boxed = match replaced {
+        Ok(old) => old,
+        Err(old) => {
+            drop(old);
+            None
+        }
+    };
+    finish_write_any(handle.id, observed, old_boxed);
+    true
+}
+
+#[track_caller]
+fn read_value<T: 'static, R>(
+    handle: Handle,
+    what: &str,
+    tracked: bool,
+    f: impl FnOnce(&T) -> R,
+) -> R {
+    let value = read_any(handle, what, tracked, TypeId::of::<T>());
     // SAFETY: `read_any` checked that the value is a `T`; `value` keeps it
     // alive while `f` borrows it.
     f(unsafe { &*value.as_ptr().cast::<T>() })
 }
 
-/// Node `id`'s value, checked to be of type `ty`. The non-generic part of
+/// Node `handle`'s value, checked to be of type `ty`. The non-generic part of
 /// every read, out of line: hundreds of types and closures read signals.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn read_any(id: u32, tracked: bool, ty: TypeId) -> ReadValue {
+#[inline(never)]
+#[track_caller]
+fn read_any(handle: Handle, what: &str, tracked: bool, ty: TypeId) -> ReadValue {
+    let g = graph();
+    if !g.live(handle.id, handle.generation, u32::MAX) {
+        disposed_handle(g.running_disposed(), what);
+    }
+    let id = handle.id;
     let value = if tracked {
         r::read(Rust, id)
+    } else if g.needs_update(id) {
+        let _guard = UntrackedGuard::enter();
+        r::read(Rust, id)
     } else {
-        graph().value(id).clone()
+        g.value(id).clone()
     };
     let value = value.expect("a signal always holds a value");
     assert!(
@@ -472,7 +576,7 @@ impl ReadValue {
 }
 
 impl Drop for ReadValue {
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[inline(never)]
     fn drop(&mut self) {
         // SAFETY: dropped once, here.
         unsafe { ManuallyDrop::drop(&mut self.0) }
@@ -489,7 +593,7 @@ fn compare<T: PartialEq + 'static>(a: &dyn Any, b: &dyn Any) -> bool {
 
 /// The data of `a` and `b` when both are of type `ty`; else whether they
 /// count as equal, as two downcasts compared would (both of another type).
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[inline(never)]
 fn both_of(a: &dyn Any, b: &dyn Any, ty: TypeId) -> Result<(*const (), *const ()), bool> {
     match (a.type_id() == ty, b.type_id() == ty) {
         (true, true) => Ok((
@@ -688,6 +792,7 @@ fn make_signal<T: 'static>(value: T, equals: Equals<Compare>) -> Signal<T> {
 
 /// A signal node of the current owner; under [`DISPOSED`] one disposed at
 /// once, its handle naming nothing.
+#[inline(never)]
 fn owned_signal(value: Value, equals: Equals<Compare>) -> Handle {
     let graph = graph();
     let id = graph.owned_signal(value, equals);
@@ -696,6 +801,22 @@ fn owned_signal(value: Value, equals: Equals<Compare>) -> Handle {
         r::dispose(Rust, id);
     }
     handle
+}
+
+/// Takes node `handle`'s stored value out of the graph for [`Signal::update`].
+#[inline(never)]
+#[track_caller]
+fn take_signal_value(handle: Handle) -> Value {
+    let id = handle.expect("a signal");
+    graph().replace_value(id, None)
+}
+
+/// Writes back the updated value of [`Signal::update`] if the handle is still live.
+#[inline(never)]
+fn finish_signal_update(handle: Handle, value: Rc<dyn Any>) {
+    if handle.live() {
+        r::write(Rust, handle.id, Some(value));
+    }
 }
 
 impl<T: 'static> Signal<T> {
@@ -711,7 +832,7 @@ impl<T: 'static> Signal<T> {
     /// `f` of the value, subscribing the running computation.
     #[track_caller]
     pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        read_value(self.handle.expect("a signal"), true, f)
+        read_value(self.handle, "a signal", true, f)
     }
 
     /// The value (a clone), without subscribing.
@@ -726,7 +847,7 @@ impl<T: 'static> Signal<T> {
     /// `f` of the value, without subscribing.
     #[track_caller]
     pub fn with_untracked<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        read_value(self.handle.expect("a signal"), false, f)
+        read_value(self.handle, "a signal", false, f)
     }
 
     /// Whether its owner lives: it may be read and written.
@@ -746,7 +867,8 @@ impl<T: 'static> Signal<T> {
     /// to the current value.
     #[track_caller]
     pub fn set(&self, value: T) {
-        r::write(Rust, self.handle.expect("a signal"), Some(Rc::new(value)));
+        self.handle.expect("a signal");
+        write_signal(self.handle, value);
     }
 
     /// Writes `value`; false (and nothing written) once the signal's owner
@@ -755,8 +877,7 @@ impl<T: 'static> Signal<T> {
         if !self.handle.live() {
             return false;
         }
-        r::write(Rust, self.handle.id, Some(Rc::new(value)));
-        true
+        write_signal(self.handle, value)
     }
 
     /// Changes the value in place and writes it: every update notifies.
@@ -767,14 +888,12 @@ impl<T: 'static> Signal<T> {
     where
         T: Clone,
     {
-        let id = self.handle.expect("a signal");
-        let taken = graph().replace_value(id, None);
-        let shared = taken
+        let taken = take_signal_value(self.handle);
+        let mut shared = taken
             .and_then(|v| v.downcast::<T>().ok())
             .expect("a signal holds its type");
-        let mut value = Rc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
-        f(&mut value);
-        r::write(Rust, id, Some(Rc::new(value)));
+        f(Rc::make_mut(&mut shared));
+        finish_signal_update(self.handle, shared);
     }
 
     /// Its node.
@@ -848,11 +967,16 @@ impl<T> fmt::Debug for Memo<T> {
 /// A memo of `f`, owned by the current owner.
 pub fn computed<T: PartialEq + 'static>(f: impl Fn() -> T + 'static) -> Memo<T> {
     let func: Func = Rc::new(move |_| Some(Rc::new(f()) as Rc<dyn Any>));
-    let id = r::memo(Rust, func, None, Equals::Custom(compare::<T>), false);
     Memo {
-        handle: Handle::of(graph(), id),
+        handle: make_memo(func, compare::<T>),
         _t: PhantomData,
     }
+}
+
+#[inline(never)]
+fn make_memo(func: Func, compare: Compare) -> Handle {
+    let id = r::memo(Rust, func, None, Equals::Custom(compare), false);
+    Handle::of(graph(), id)
 }
 
 macro_rules! readable {
@@ -870,7 +994,7 @@ macro_rules! readable {
             /// `f` of the value, subscribing the running computation.
             #[track_caller]
             pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-                read_value(self.handle.expect($what), true, f)
+                read_value(self.handle, $what, true, f)
             }
 
             /// The value (a clone), without subscribing.
@@ -885,8 +1009,7 @@ macro_rules! readable {
             /// `f` of the value, without subscribing.
             #[track_caller]
             pub fn with_untracked<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-                // A memo is brought up to date by a read: read it, untracked.
-                untracked(|| self.with(f))
+                read_value(self.handle, $what, false, f)
             }
 
             /// The value, or `None` once its owner was disposed.
@@ -916,7 +1039,7 @@ pub fn effect(f: impl Fn() + 'static) {
         f();
         None
     });
-    r::effect(Rust, Kind::UserEffect, func, None);
+    make_effect(Kind::UserEffect, func);
 }
 
 /// A binding: runs `f` now and again whenever what it read changes, before
@@ -926,7 +1049,12 @@ pub(crate) fn render_effect(f: impl Fn() + 'static) {
         f();
         None
     });
-    r::effect(Rust, Kind::Effect, func, None);
+    make_effect(Kind::Effect, func);
+}
+
+#[inline(never)]
+fn make_effect(kind: Kind, func: Func) {
+    r::effect(Rust, kind, func, None);
 }
 
 /// Runs `f` before the current owner runs again or is disposed (TS:
@@ -937,7 +1065,7 @@ pub fn cleanup(f: impl FnOnce() + 'static) {
 }
 
 /// [`cleanup`] of a boxed `f` (its non-generic part).
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[inline(never)]
 fn cleanup_boxed(f: Box<dyn FnOnce()>) {
     if let Err(f) = graph().on_cleanup(f)
         && graph().owner() == DISPOSED
@@ -1020,75 +1148,114 @@ impl RemovableCleanup {
     }
 }
 
-/// Runs `f`; its writes notify together at its end (TS: `batch(fn)`).
-pub fn batch<R>(f: impl FnOnce() -> R) -> R {
-    erased(f, batch_dyn)
+/// Ends a reactive update round when dropped, flushing queued updates and
+/// effects on both normal return and unwind.
+struct BatchGuard(Option<bool>);
+
+impl BatchGuard {
+    #[inline(never)]
+    fn enter() -> Self {
+        Self(r::begin_updates(Rust, false))
+    }
 }
 
-/// [`batch`] of `f` with its type erased: one copy of the graph's part for
-/// every closure.
-#[inline(never)]
-fn batch_dyn(f: &mut dyn FnMut()) {
-    rethrow(r::batch(Rust, shielded(f)))
+impl Drop for BatchGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if let Some(wait) = self.0 {
+            r::end_updates(Rust, wait);
+        }
+    }
+}
+
+/// Runs `f`; its writes notify together at its end (TS: `batch(fn)`).
+pub fn batch<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = BatchGuard::enter();
+    f()
+}
+
+/// Restores the listener saved on entering an untracked scope, on normal
+/// return and unwind alike.
+struct UntrackedGuard(r::SavedOwner);
+
+impl UntrackedGuard {
+    #[inline(never)]
+    fn enter() -> Self {
+        Self(r::enter_listener(Rust, NONE))
+    }
+}
+
+impl Drop for UntrackedGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        r::leave_listener(Rust, self.0);
+    }
 }
 
 /// Runs `f` without subscribing to what it reads (TS: `untracked(fn)`).
 pub fn untracked<R>(f: impl FnOnce() -> R) -> R {
-    erased(f, untracked_dyn)
-}
-
-/// [`untracked`] of `f` with its type erased.
-#[inline(never)]
-fn untracked_dyn(f: &mut dyn FnMut()) {
-    rethrow(r::untracked(Rust, shielded(f)))
-}
-
-/// Runs `f` through `run`, which takes it with its type erased, and returns
-/// its result: the generic part left for each closure is this, the graph's
-/// part (entering an owner, catching a panic) exists once.
-#[inline(always)]
-fn erased<R>(f: impl FnOnce() -> R, run: impl FnOnce(&mut dyn FnMut())) -> R {
-    let mut f = Some(f);
-    let mut result = None;
-    run(&mut || {
-        if let Some(f) = f.take() {
-            result = Some(f());
-        }
-    });
-    // `run` runs it once, or goes on with its panic.
-    result.unwrap_or_else(|| unreachable!("an erased closure did not run"))
-}
-
-/// `f`, made to catch its panic: the graph functions that run app code
-/// change the graph's state (the owner, the listener, the round of
-/// updates) around it and restore it when it returns, so a panic must not
-/// unwind through them ([`rethrow`] goes on once they returned).
-fn shielded<R>(f: impl FnOnce() -> R) -> impl FnOnce() -> std::thread::Result<R> {
-    move || std::panic::catch_unwind(AssertUnwindSafe(f))
-}
-
-/// `f`'s result, or its panic, going on now that the graph is consistent.
-fn rethrow<R>(result: std::thread::Result<R>) -> R {
-    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    let _guard = UntrackedGuard::enter();
+    f()
 }
 
 /// Provides `value` to what the current owner makes from now on, however
 /// deep; [`use_context`] finds the nearest of its type.
 pub fn provide_context<T: Clone + 'static>(value: T) {
-    let replaced = graph().provide((TypeId::of::<T>(), Rc::new(value) as Rc<dyn Any>));
+    provide_context_any(TypeId::of::<T>(), Rc::new(value));
+}
+
+#[inline(never)]
+fn provide_context_any(ty: TypeId, value: Rc<dyn Any>) {
+    let replaced = graph().provide((ty, value));
     drop(replaced);
 }
 
 /// The nearest value of type `T` provided above the current owner.
 pub fn use_context<T: Clone + 'static>() -> Option<T> {
+    let found = use_context_any(TypeId::of::<T>())?;
+    found.downcast_ref::<T>().cloned()
+}
+
+#[inline(never)]
+fn use_context_any(ty: TypeId) -> Option<Rc<dyn Any>> {
     let mut frame = graph().context();
     while let Some(f) = frame {
-        if f.data.0 == TypeId::of::<T>() {
-            return f.data.1.downcast_ref::<T>().cloned();
+        if f.data.0 == ty {
+            return Some(f.data.1.clone());
         }
         frame = f.parent.clone();
     }
     None
+}
+
+/// Provides on the current owner, again, what `memo`'s run provided itself:
+/// the context frames it sees above those of `root`, the root it was made
+/// in. The elements a memo made are expanded under the owner that places
+/// them, so what they make then (a [`super::dynamic`], a component) sees
+/// what the run provided as if it had run under that owner.
+pub(crate) fn provide_context_of<T>(memo: &Memo<T>, root: Owner) {
+    if !memo.handle.live() {
+        return;
+    }
+    let frames = {
+        let graph = graph();
+        let base = graph.context_of(root.graph_id());
+        let mut frame = graph.context_of(memo.handle.id);
+        let mut frames = Vec::new();
+        while let Some(f) = frame {
+            if base.as_ref().is_some_and(|base| Rc::ptr_eq(base, &f)) {
+                break;
+            }
+            frames.push(f.data.clone());
+            frame = f.parent.clone();
+        }
+        frames
+    };
+    // Outermost first, as the run provided them.
+    for data in frames.into_iter().rev() {
+        let replaced = graph().provide(data);
+        drop(replaced);
+    }
 }
 
 /// An owner: what was made under it is disposed with it.
@@ -1146,13 +1313,8 @@ impl Owner {
     /// Runs `f` under this owner, untracked (what it makes is this owner's;
     /// once it is disposed, what `f` makes is disposed at once).
     pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
-        erased(f, |f| self.run_dyn(f))
-    }
-
-    /// [`Self::run`] of `f` with its type erased.
-    #[inline(never)]
-    fn run_dyn(&self, f: &mut dyn FnMut()) {
-        rethrow(r::with_owner(Rust, self.graph_id(), shielded(f)))
+        let _guard = OwnerRunGuard::enter(*self);
+        f()
     }
 
     /// The graph's id of it: [`DISPOSED`] once it is disposed.
@@ -1182,14 +1344,7 @@ impl Owner {
     /// is no batch and keeps the listener: writes notify as they happen, as
     /// they did before (listeners and tasks run their code this way).
     pub(crate) fn scope<R>(&self, f: impl FnOnce() -> R) -> R {
-        /// Puts the previous owner back, on a panic too.
-        struct Restore(r::SavedOwner);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                graph().leave_owner(self.0);
-            }
-        }
-        let _restore = Restore(graph().enter_owner(self.graph_id()));
+        let _guard = ScopeGuard::enter(*self);
         f()
     }
 
@@ -1214,39 +1369,109 @@ impl Owner {
     }
 }
 
+/// Restores the owner, listener and update round of [`Owner::run`], on
+/// normal return and unwind alike.
+struct OwnerRunGuard {
+    previous: (r::SavedOwner, r::SavedOwner),
+    wait: Option<bool>,
+}
+
+impl OwnerRunGuard {
+    #[inline(never)]
+    fn enter(owner: Owner) -> Self {
+        let previous = r::enter_owner_untracked(Rust, owner.graph_id());
+        let wait = r::begin_updates(Rust, true);
+        Self { previous, wait }
+    }
+}
+
+impl Drop for OwnerRunGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        struct Leave((r::SavedOwner, r::SavedOwner));
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                r::leave_owner_untracked(Rust, self.0);
+            }
+        }
+        let _leave = Leave(self.previous);
+        if let Some(wait) = self.wait {
+            r::end_updates(Rust, wait);
+        }
+    }
+}
+
+/// Restores the owner of [`Owner::scope`], on normal return and unwind alike.
+struct ScopeGuard(r::SavedOwner);
+
+impl ScopeGuard {
+    #[inline(never)]
+    fn enter(owner: Owner) -> Self {
+        Self(graph().enter_owner(owner.graph_id()))
+    }
+}
+
+impl Drop for ScopeGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        graph().leave_owner(self.0);
+    }
+}
+
+/// Restores the owner, listener and update round of [`create_root`], and
+/// disposes the new root if its body unwinds.
+struct RootGuard {
+    owner: Owner,
+    previous: (r::SavedOwner, r::SavedOwner),
+    wait: Option<bool>,
+    dispose_on_drop: bool,
+}
+
+impl RootGuard {
+    #[inline(never)]
+    fn enter() -> Self {
+        let id = r::new_root(Rust);
+        let owner = Owner::of(graph(), id);
+        let previous = r::enter_owner_untracked(Rust, id);
+        let wait = r::begin_updates(Rust, true);
+        Self {
+            owner,
+            previous,
+            wait,
+            dispose_on_drop: true,
+        }
+    }
+}
+
+impl Drop for RootGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        struct Leave((r::SavedOwner, r::SavedOwner));
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                r::leave_owner_untracked(Rust, self.0);
+            }
+        }
+        {
+            let _leave = Leave(self.previous);
+            if let Some(wait) = self.wait {
+                r::end_updates(Rust, wait);
+            }
+        }
+        if self.dispose_on_drop {
+            self.owner.dispose();
+        }
+    }
+}
+
 /// Runs `f` in a new owner under the current one (it sees its context; the
 /// current owner does not dispose it): the owner, to dispose, and `f`'s
 /// result.
 pub fn create_root<R>(f: impl FnOnce() -> R) -> (Owner, R) {
-    let mut owner = Owner::detached();
-    let r = erased(f, |f| owner = create_root_dyn(f));
-    (owner, r)
-}
-
-/// [`create_root`] of `f` with its type erased.
-#[inline(never)]
-fn create_root_dyn(f: &mut dyn FnMut()) -> Owner {
-    let (id, result) = r::with_root(Rust, shielded(f));
-    let owner = root_owner(id);
-    match result {
-        Ok(()) => owner,
-        Err(panic) => dispose_and_resume(owner, panic),
-    }
-}
-
-/// The owner of root `id` ([`create_root`]).
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn root_owner(id: u32) -> Owner {
-    Owner::of(graph(), id)
-}
-
-/// Disposes the root `f` of [`create_root`] panicked in (what it made so
-/// far goes with it) and goes on with the panic.
-#[cold]
-#[inline(never)]
-fn dispose_and_resume(owner: Owner, panic: Box<dyn Any + Send>) -> ! {
-    owner.dispose();
-    std::panic::resume_unwind(panic)
+    let mut guard = RootGuard::enter();
+    let r = f();
+    guard.dispose_on_drop = false;
+    (guard.owner, r)
 }
 
 /// A value that is set once or bound: what element setters and props take

@@ -302,11 +302,15 @@ impl Shaders {
         for s in self.views.values_mut() {
             // Only a shader that reads them pictures its children (the
             // whole root, for a screen's) or its backdrop again.
-            let reads = s.reads_children() || s.reads(ShaderInput::Backdrop);
-            if !reads || *s.host == *view {
+            let reads_children = s.reads_children();
+            if !(reads_children || s.reads(ShaderInput::Backdrop)) || *s.host == *view {
                 continue;
             }
-            let inside = is_screen(s.role) || view.isDescendantOfView(&s.host);
+            // A children's picture already due needs no look at where the
+            // view is: this runs for every animated view each frame, and
+            // after the first marks it, the walk up would change nothing.
+            let inside = reads_children
+                && (s.stale || is_screen(s.role) || view.isDescendantOfView(&s.host));
             s.mark(inside);
             marked = true;
         }
@@ -552,7 +556,7 @@ impl Shaders {
 
     /// A tick of the display link: renders what is due, shows the frames
     /// that came back, and pauses the link once nothing is left to do.
-    pub(crate) fn frame(&mut self) {
+    pub(crate) fn frame(&mut self, control: &nsh_engine::EngineControl) {
         let Some(Some(renderer)) = self.renderer.get() else {
             self.set_running(false);
             return;
@@ -560,7 +564,7 @@ impl Shaders {
         let now = Instant::now();
         let mut wants = false;
         let mut masks = Vec::new();
-        for state in self.views.values_mut() {
+        for (&id, state) in &mut self.views {
             if !state.due() {
                 continue;
             }
@@ -572,7 +576,15 @@ impl Shaders {
                 continue;
             }
             state.take_pictures(renderer, now);
-            if state.view.render(renderer, now) {
+            let shown = state
+                .view
+                .render_with_refusal(renderer, now, &mut |revision| {
+                    control.shader_pipeline_refused(id, revision);
+                });
+            if let Some(revision) = state.view.take_first_frame() {
+                control.shader_first_frame(id, revision);
+            }
+            if shown {
                 state.show();
             }
             // A transition that ended: its children show as they are

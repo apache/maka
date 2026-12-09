@@ -136,10 +136,11 @@ mod imp {
             host.set_lazy_rows(system.lazy_rows);
             host.set_embedded(system.embedded);
             host.set_stop_flag(stop.clone());
+            host.set_coverage_sink(bundle.coverage.clone());
             let exit_requested = Rc::new(Cell::new(false));
             let request = exit_requested.clone();
             host.set_exit_handler(Rc::new(move |_code| request.set(true)));
-            let symbolicator = Rc::new(RefCell::new(Symbolicator::new(bundle.source_map.clone())));
+            let symbolicator = Rc::new(RefCell::new(Symbolicator::from_bundle(bundle)));
             let (map, errors, stopping) = (symbolicator.clone(), sink.clone(), stop.clone());
             let package = bundle.package.clone();
             host.set_error_handler(Box::new(move |err| {

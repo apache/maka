@@ -5,7 +5,7 @@ expect Theme: light
 expect Theme: dark
 expect Locale read
 frame id:root 0 0 390 844
-frame id:box 16 140 120 40
+frame id:box 16 139 120 40
 expect Taps: 0
 tap id:tap
 expect Taps: 1
@@ -55,10 +55,10 @@ expect Composite: function/function/function
 expect Preset duration: 300
 expect Created: 250 linear opacity
 expect Keyboard: keyboard
-frame id:faded 0 302 40 40
-frame id:box 0 359 50 20
+frame id:faded 0 299 40 40
+frame id:box 0 356 50 20
 tap id:grow
-frame id:box 0 359 150 20
+frame id:box 0 356 150 20
 # A physical spring animates the next commit, and one view's change.
 tap id:spring
 expect Laid out: sprung 150
@@ -102,7 +102,11 @@ expect Over the shader
 frame id:shader 0 64 200 100
 frame id:label 10 10 180 17
 frame id:still 0 164 50 50
+listens id:shader onError
+event id:shader onError message="Shader pipeline refused"
+expect Shader pipeline refused
 covers [nsh] Shader
+covers [events] onError
 # core-shader-effects
 tap id:case-core-shader-effects
 expect Pressed 0
@@ -204,6 +208,11 @@ drawing id:sep-1 fillStyle #0000ffff
 tap id:add
 expect 4. Item 4
 expect 3. Cherry
+expect Idx B
+expect Idx C
+tap id:prepend-indexed
+expect Idx A
+expect Idx B
 covers [nsh] List
 covers [nsh:rt] list
 covers [props] contentStyle

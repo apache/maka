@@ -276,10 +276,14 @@ mod macos {
         view.subviews().iter().find_map(|c| find(&c, id))
     }
 
-    /// What clients read of the text in `view`: its value.
+    /// What clients read of the text in `view`: its value (reading through
+    /// `accessibilityChildren` so plain text leaf layers are reached alongside
+    /// child views).
     fn value(view: &NSView) -> Option<String> {
-        view.subviews()
+        view.accessibilityChildren()?
             .firstObject()?
+            .downcast::<NSView>()
+            .ok()?
             .accessibilityValue()
             .and_then(|o: Retained<AnyObject>| o.downcast::<NSString>().ok())
             .map(|s| s.to_string())

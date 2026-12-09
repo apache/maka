@@ -750,14 +750,16 @@ fn draw(
         p.begin_path().op(CanvasOp::Path(op))
     };
     // The nodes now, then those that are gone, shrinking away.
-    let gone = d.from.into_iter().flat_map(|(from, _)| {
-        from.0
-            .iter()
-            .filter(|s| !d.to.0.iter().any(|t| t.id == s.id))
+    let gone: Vec<(Spot, bool)> = match d.from {
+        Some((from, _)) => from
+            .gone_in(d.to)
+            .into_iter()
             .map(|s| (s.clone(), true))
-    });
+            .collect(),
+        None => Vec::new(),
+    };
     let now = d.to.0.iter().map(|s| (s.clone(), false));
-    for (spot, is_gone) in now.chain(gone.collect::<Vec<_>>()) {
+    for (spot, is_gone) in now.chain(gone) {
         if !mine(&spot) {
             continue;
         }
@@ -823,4 +825,58 @@ fn draw(
             .stroke();
     }
     p
+}
+
+#[cfg(test)]
+pub(in crate::plot) mod tests {
+    use std::{
+        hint::black_box,
+        time::{Duration, Instant},
+    };
+
+    use nsh_core::prelude::*;
+
+    use super::{Spot, TreemapPose, label::Shown};
+
+    /// What drawing a move between two poses of `n` nodes looks up (the
+    /// nodes gone, and each label's node and where it was): indexed, then
+    /// scanning (`bench_plot_lookups`).
+    pub(in crate::plot) fn bench_lookups(n: usize) -> [Duration; 2] {
+        let spot = |i: usize| Spot {
+            id: format!("node {i}").into(),
+            row: i,
+            rect: [i as f32, 0.0, i as f32 + 1.0, 1.0],
+            color: None,
+            class: SharedString::default(),
+            group: false,
+            depth: 0,
+            root: 0,
+            first: i,
+            last: i,
+            header: 0.0,
+        };
+        let to = TreemapPose((0..n).map(spot).collect());
+        let from = TreemapPose((n / 2..n + n / 2).map(spot).collect());
+        let indexed = {
+            let t = Instant::now();
+            black_box(from.gone_in(&to).len());
+            let shown = Shown::of(to.clone(), Some(from.clone()));
+            for row in 0..n {
+                let at = shown.spot((row, false));
+                black_box(at.and_then(|at| shown.was(&at.id)));
+            }
+            t.elapsed()
+        };
+        let scanned = {
+            let t = Instant::now();
+            let gone = from.0.iter().filter(|s| !to.0.iter().any(|u| u.id == s.id));
+            black_box(gone.count());
+            for row in 0..n {
+                let at = to.0.iter().find(|s| s.row == row && !s.group);
+                black_box(at.and_then(|at| from.0.iter().find(|s| s.id == at.id)));
+            }
+            t.elapsed()
+        };
+        [indexed, scanned]
+    }
 }

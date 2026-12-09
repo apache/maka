@@ -147,7 +147,7 @@ Manager 没有界面：它不渲染任何东西，也不运行计时器。应用
 
 栈的子元素就是它的 toast，从旧到新。从 `placement` 指定的边缘（默认 `"topRight"`；底部的锚点向上排列）开始，收起时 toast 以 `collapsedPeek` 的间距重叠，越靠后的每层窄 `collapsedScaleStep`，只显示 `collapsedVisible` 层；展开时它们是间距为 `expandedGap` 的列表（终端里间距为三行，每个 toast 的边框与下一个之间空一行）。toast 的出现、离开和栈的展开都以临界阻尼弹簧移动它们。指针停在栈上或手指按在栈上时它是展开的（`onExpandedChange({ expanded })`；Rust 的 `ToastStackState` 用 `is_expanded()` 读取），这样应用可以在用户阅读或触摸 toast 时暂停计时。
 
-栈由应用放置：放在边缘的 [Overlay](./overlay.md) 中，并位于安全区域之内。它的 `class` 和 `style` 决定宽度。只要它包含 toast，它就会收到 Escape 和 Android 返回键（`onCancel`；`closeOnEscape={false}` 把它们留给应用的其他部分）：关闭最新的 toast。
+栈由应用放置：放在边缘的 [Overlay](./overlay.md) 中，并位于安全区域之内。它的 `class` 和 `style` 决定宽度。只要它包含 toast，它就会收到 Escape（`onCancel`；`closeOnEscape={false}` 把它留给应用的其他部分）：关闭最新的 toast。返回键不归它：toast 不是模态的，所以返回键交给对话框、页面或应用的返回监听，就像没有显示 toast 一样。
 
 <a id="toast-root"></a>
 
@@ -178,6 +178,6 @@ Toast 是包裹应用内容的 `alert` 角色。它的 `transitionStatus` 来自
 |---|---|---|---|---|
 | `motion` | `.motion(..)` | `ToastMotion` | Sonner 的 | 它的动效参数。 |
 | `placement` | `.placement(..)` | `"topLeft" \| "topCenter" \| "topRight" \| "bottomLeft" \| "bottomCenter" \| "bottomRight" \| "leftCenter" \| "rightCenter"` | `"topRight"` | 它从哪一侧边缘开始排列。 |
-| `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | 包含 toast 时它会收到 Escape 和返回键。 |
+| `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | 包含 toast 时它会收到 Escape。 |
 | `onExpandedChange` | `.on_expanded_change(..)`、`.state(..)` | `(e: { expanded: boolean }) => void` | 无 | 交互使它展开或收起。 |
-| `onCancel` | `.on_cancel(..)` | `() => void` | 无 | Escape 或返回键：关闭最新的 toast。 |
+| `onCancel` | `.on_cancel(..)` | `() => void` | 无 | Escape：关闭最新的 toast。 |

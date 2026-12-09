@@ -751,8 +751,10 @@ pub(crate) fn resized(view: &NshView) {
         return;
     }
     let rect = bounds(s.frame.size.width.0, s.frame.size.height.0);
-    for native in &mut s.natives {
-        native.rect = rect;
+    if let Some(natives) = s.natives.as_deref_mut() {
+        for native in natives {
+            native.rect = rect;
+        }
     }
 }
 
@@ -1066,10 +1068,15 @@ pub(crate) fn lend(surface: &Rc<Surface>, top: &NshView, image: &NSView) -> Vec<
                 }
             }
             image.addSubview(&clip);
-            holder
-                .state_mut()
-                .natives
-                .retain(|n| !std::ptr::eq(&*n.view, &*shown));
+            {
+                let mut s = holder.state_mut();
+                if let Some(natives) = s.natives.as_deref_mut() {
+                    natives.retain(|n| !std::ptr::eq(&*n.view, &*shown));
+                    if natives.is_empty() {
+                        s.natives = None;
+                    }
+                }
+            }
             clip.addSubview(&shown);
             let (f, c) = (place.frame, place.clip);
             shown.setFrame(NSRect::new(

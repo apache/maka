@@ -248,17 +248,34 @@ pub(crate) unsafe extern "C" fn resource(
     );
     // SAFETY: inline checks of live arguments; what is kept is dup'd.
     unsafe {
-        let (source, fetcher, options) = if qjs::JS_IsFunction(cx, a1) {
-            (Some(qjs::JS_DupValue(cx, a0)), a1, a2)
+        let (raw_source, fetcher, options) = if qjs::JS_IsFunction(cx, a1) {
+            (Some(a0), a1, a2)
         } else {
             (None, a0, a1)
         };
         if !qjs::JS_IsFunction(cx, fetcher) {
-            if let Some(s) = source {
-                qjs::JS_FreeValue(cx, s);
-            }
             return qjs::JS_ThrowTypeError(cx, c"resource: the fetcher is not a function".as_ptr());
         }
+        // Memoize plain function sources so upstream writes returning an
+        // `Object.is`-equal value do not abort or restart the load.
+        let source = match raw_source {
+            Some(s) if qjs::JS_IsFunction(cx, s) => {
+                let (is_signal, is_memo) = reactive::signal_kind(cx, s);
+                if is_signal || is_memo {
+                    Some(qjs::JS_DupValue(cx, s))
+                } else {
+                    let memo = reactive::memo(cx, qjs::JS_DupValue(cx, s), false);
+                    let r = reactive::finish_value(cx, UNDEFINED);
+                    if qjs::JS_IsException(r) {
+                        qjs::JS_FreeValue(cx, memo);
+                        return r;
+                    }
+                    Some(memo)
+                }
+            }
+            Some(s) => Some(qjs::JS_DupValue(cx, s)),
+            None => None,
+        };
         let initial = qjs::JS_IsObject(options).then(|| {
             let atom = qjs::JS_NewAtom(cx, c"initialValue".as_ptr());
             let has = qjs::JS_HasProperty(cx, options, atom) > 0;

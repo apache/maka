@@ -173,11 +173,21 @@ function layoutDemo(demo: HTMLElement, all: HTMLElement[]) {
       for (const other of all) if (other !== demo) other.dispatchEvent(new CustomEvent('demo-layout', { detail: layout }));
     }
   };
-  for (const b of buttons)
+  for (const [i, b] of buttons.entries()) {
     b.addEventListener('click', () => {
       if (demo.dataset.layout !== b.dataset.demoLayout) playSelect();
       apply(b.dataset.demoLayout as Layout, true);
     });
+    // A radio group: the arrows move the choice.
+    b.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const next = buttons[(i + (e.key === 'ArrowRight' ? 1 : buttons.length - 1)) % buttons.length];
+      apply(next.dataset.demoLayout as Layout, true);
+      next.focus();
+      e.preventDefault();
+    });
+  }
   demo.addEventListener('demo-layout', (e) => apply((e as CustomEvent<Layout>).detail, false));
   apply(savedLayout(), false);
 }
@@ -210,6 +220,7 @@ export function initDemos(root: ParentNode = document) {
         show(tab.dataset.demoView!);
       });
       tab.addEventListener('keydown', (event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return;
         if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
         event.preventDefault();
         const at = tabs.indexOf(tab);

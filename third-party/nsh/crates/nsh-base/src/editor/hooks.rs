@@ -365,7 +365,7 @@ impl Ed {
     /// Measures where the editor and its rows are (after a layout).
     pub(crate) fn measure_place(&self) {
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             let outer = ed.hooks.outer.measure();
             let rows = ed.hooks.rows.measure();
             let (Some(outer), Some(rows)) = (outer.await, rows.await) else {
@@ -473,7 +473,7 @@ impl Ed {
             hover.waiting = true;
         }
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             loop {
                 let moved = ed.hooks.hover.borrow().pointer.map(|p| p.moved);
                 let Some(moved) = moved else { break };
@@ -590,6 +590,8 @@ impl Ed {
     }
 
     pub(crate) fn set_scroll_offset(&self, offset: Point<Points>) {
+        // The last scroll asked for wins over a reveal still waiting.
+        self.drop_pending_reveal();
         let y = offset.y.max(px(0.0));
         self.scroll_y.set(y);
         self.vscroll.scroll_to(Point::new(px(0.0), y), false);
@@ -629,17 +631,14 @@ impl Ed {
     }
 
     pub(crate) fn reveal_position(&self, position: EditorPosition, center: bool) {
-        let (point, lh) = {
+        let offset = {
             let mut st = self.st.borrow_mut();
             let offset = st.offset_of(position);
             st.reveal(offset);
-            st.caret_box(offset)
+            offset
         };
         self.bump_text();
-        self.scroll_into_view(point, lh);
-        if center {
-            self.center_vertically(point, lh);
-        }
+        self.reveal_offset(offset, center);
     }
 
     pub(crate) fn go_to_line(&self, line: u32) {
@@ -649,24 +648,8 @@ impl Ed {
             st.selections = Selections::single(Selection::caret(offset));
         }
         self.after(Outcome::Moved);
-        let (point, lh) = {
-            let st = self.st.borrow();
-            st.caret_box(st.primary_head())
-        };
-        self.center_vertically(point, lh);
-    }
-
-    /// Scrolls so that a row at `point` of the rows' box (`lh` tall) is in
-    /// the middle of the viewport, as far as the text goes.
-    fn center_vertically(&self, point: Point<Points>, lh: Points) {
-        let viewport = self.viewport.get_untracked();
-        if viewport.height.0 <= 0.0 {
-            return;
-        }
-        let middle = self.rows_top.get_untracked() + point.y + lh / 2.0;
-        let target = (middle - viewport.height / 2.0).max(px(0.0));
-        self.scroll_y.set(target);
-        self.vscroll.scroll_to(Point::new(px(0.0), target), false);
+        let head = self.st.borrow().primary_head();
+        self.reveal_offset(head, true);
     }
 }
 

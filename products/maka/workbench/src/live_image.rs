@@ -68,37 +68,94 @@ pub(crate) enum LiveImageEvent {
 /// This is a JPEG/PNG live image preview, not a video decoder.
 #[component]
 pub(crate) fn LiveImage(props: LiveImageProps, cx: Scope<LiveImageEvent>) -> impl IntoElement {
-    let source = signal(None::<ImageSrc>);
+    let slots = [signal(None::<ImageSrc>), signal(None::<ImageSrc>)];
+    let shown = signal(None::<usize>);
+    let pending = std::rc::Rc::new(std::cell::Cell::new(None::<usize>));
+
+    let pending_eff = pending.clone();
     effect(move || {
         let next = props.frame.get().map(frame_source).transpose();
         match next {
-            Ok(next) => source.set(next),
+            Ok(Some(src)) => {
+                let target = match shown.get_untracked() {
+                    Some(0) => 1,
+                    _ => 0,
+                };
+                pending_eff.set(Some(target));
+                slots[target].set(Some(src));
+            }
+            Ok(None) => {
+                pending_eff.set(None);
+                shown.set(None);
+                slots[0].set(None);
+                slots[1].set(None);
+            }
             Err(message) => {
-                source.set(None);
+                pending_eff.set(None);
+                shown.set(None);
+                slots[0].set(None);
+                slots[1].set(None);
                 cx.emit(LiveImageEvent::Error(LiveImageError { message }));
             }
         }
     });
-    // The caller keys the owner by immutable source generation. Within it,
-    // Load means a valid frame decoded, not necessarily the latest frame.
-    image(move || source.get().unwrap_or_else(|| ImageSrc::from("")))
-        .size_full()
-        .object_fit(ResizeMode::Contain)
-        .fade_duration(0.0)
-        .retain_previous(true)
-        .on_load(move |size: &Size<DevicePixels>| {
-            if source.get().is_some() {
+
+    let slot = |idx: usize| {
+        let other = 1 - idx;
+        let pending_load = pending.clone();
+        let pending_err = pending.clone();
+        image(move || slots[idx].get().unwrap_or_else(|| ImageSrc::from("")))
+            .absolute()
+            .inset_0()
+            .size_full()
+            .object_fit(ResizeMode::Contain)
+            .fade_duration(0.0)
+            .pointer_events(nsh_core::PointerEvents::None)
+            .opacity(move || {
+                if shown.get() == Some(idx) {
+                    1.0_f32
+                } else {
+                    0.0_f32
+                }
+            })
+            .on_load(move |size: &Size<DevicePixels>| {
+                if slots[idx].get_untracked().is_none() {
+                    return;
+                }
+                if pending_load.get() == Some(idx) {
+                    pending_load.set(None);
+                    shown.set(Some(idx));
+                    slots[other].set(None);
+                } else if shown.get_untracked() != Some(idx) {
+                    return;
+                }
                 cx.emit(LiveImageEvent::Load(LiveImageLoad {
                     width: size.width.0 as u32,
                     height: size.height.0 as u32,
                 }));
-            }
-        })
-        .on_error(move |message: &str| {
-            cx.emit(LiveImageEvent::Error(LiveImageError {
-                message: message.to_owned(),
-            }));
-        })
+            })
+            .on_error(move |message: &str| {
+                if slots[idx].get_untracked().is_none() {
+                    return;
+                }
+                if pending_err.get() == Some(idx) || shown.get_untracked() == Some(idx) {
+                    pending_err.set(None);
+                    shown.set(None);
+                    slots[0].set(None);
+                    slots[1].set(None);
+                    cx.emit(LiveImageEvent::Error(LiveImageError {
+                        message: message.to_owned(),
+                    }));
+                }
+            })
+    };
+
+    view()
+        .size_full()
+        .relative()
+        .overflow_hidden()
+        .child(slot(0))
+        .child(slot(1))
 }
 
 fn frame_source(frame: LiveImageFrame) -> Result<ImageSrc, String> {

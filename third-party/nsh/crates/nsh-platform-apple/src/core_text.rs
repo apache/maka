@@ -92,6 +92,62 @@ pub fn oblique(font: &CTFont) -> CFRetained<CTFont> {
     unsafe { font.copy_with_attributes(0.0, &skew, None) }
 }
 
+/// Set the OpenType weight coordinate on the selected primary and fallback
+/// faces, where they have a `wght` axis. Static faces retain the platform's
+/// trait-based matching.
+pub fn with_weights(
+    mut font: CFRetained<CTFont>,
+    fallbacks: &mut [CFRetained<CTFont>],
+    weight: u16,
+) -> CFRetained<CTFont> {
+    with_weight(&mut font, weight);
+    for fallback in fallbacks {
+        with_weight(fallback, weight);
+    }
+    font
+}
+
+fn with_weight(font: &mut CFRetained<CTFont>, weight: u16) {
+    use objc2_core_foundation::CFNumber;
+    use objc2_core_text::{
+        kCTFontVariationAxisIdentifierKey, kCTFontVariationAxisMaximumValueKey,
+        kCTFontVariationAxisMinimumValueKey,
+    };
+    // SAFETY: CoreText returns an array of axis dictionaries with string
+    // keys and numeric identifiers and bounds. The descriptor copy changes
+    // only the specified axis; size and matrix remain those of the font.
+    unsafe {
+        if let Some(axes) = font.variation_axes() {
+            let axes: &objc2_core_foundation::CFArray<CFDictionary<CFString, CFType>> =
+                axes.cast_unchecked();
+            for axis in axes.iter() {
+                let number = |key: &CFString| axis.get(key)?.downcast::<CFNumber>().ok();
+                let Some(id) = number(kCTFontVariationAxisIdentifierKey) else {
+                    continue;
+                };
+                if id.as_i32() != Some(i32::from_be_bytes(*b"wght")) {
+                    continue;
+                }
+                let Some(min) =
+                    number(kCTFontVariationAxisMinimumValueKey).and_then(|n| n.as_cgfloat())
+                else {
+                    break;
+                };
+                let Some(max) =
+                    number(kCTFontVariationAxisMaximumValueKey).and_then(|n| n.as_cgfloat())
+                else {
+                    break;
+                };
+                let descriptor = font
+                    .font_descriptor()
+                    .copy_with_variation(&id, (weight as CGFloat).clamp(min, max));
+                *font = font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor));
+                return;
+            }
+        }
+    }
+}
+
 /// The italic face of `font`'s family, if it has one.
 pub fn italic_face(font: &CTFont) -> Option<CFRetained<CTFont>> {
     let italic = CTFontSymbolicTraits::TraitItalic;
@@ -360,6 +416,34 @@ pub fn natural_rtl_at(text: &str, utf16_offset: usize) -> bool {
 /// `utf16_offset`.
 pub fn paragraph_is_rtl(writing_direction: Option<bool>, text: &str, utf16_offset: usize) -> bool {
     writing_direction.unwrap_or_else(|| natural_rtl_at(text, utf16_offset))
+}
+
+/// Whether a UTF-16 unit ends a paragraph (bidi class B: `\n`, `\r`,
+/// U+2029, ...; all in the BMP, so one unit each).
+pub fn ends_paragraph(unit: u16) -> bool {
+    char::from_u32(unit.into())
+        .is_some_and(|c| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::B)
+}
+
+/// Whether the characters `range` of `string` end with a paragraph
+/// separator ([`ends_paragraph`]; not U+2028, which breaks a line inside
+/// its paragraph).
+pub fn line_ends_paragraph(string: &CFAttributedString, range: CFRange) -> bool {
+    let end = range.location + range.length;
+    end > range.location.max(0)
+        && string.string().is_some_and(|chars| {
+            // SAFETY: an index within the string.
+            end <= chars.length() && ends_paragraph(unsafe { chars.character_at_index(end - 1) })
+        })
+}
+
+/// A strong right-to-left character (Hebrew, Arabic and the scripts near
+/// them), or one in a block that may hold one: a paragraph it starts lays
+/// out right to left.
+pub fn starts_rtl(c: char) -> bool {
+    matches!(c as u32,
+        0x0590..=0x08FF | 0x200F | 0x202B | 0x202E | 0x2067 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
+            | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
 }
 
 /// CoreText flush factor matching `CTParagraphStyle`'s alignment and writing
@@ -756,6 +840,132 @@ pub unsafe fn last_line_height_deficit(
     }
 }
 
+/// The UTF-16 ranges of `text` to give `kCTLanguageAttributeName` for a
+/// text in `language` (a BCP 47 language subtag).
+///
+/// The attribute picks the Han glyph variants, the CJK punctuation forms
+/// and the kana line breaking rules, but it costs: CoreText opens a new ICU
+/// line break iterator (`ubrk_open`) for every line it breaks in attributed
+/// characters, where unattributed ones share a cached iterator, which made
+/// re-wrapping 40 paragraphs 5 times slower. So the characters of the CJK
+/// scripts get it, with the punctuation, symbols and spaces next to them;
+/// Latin and the other scripts are left without it in English, Chinese,
+/// Japanese and Korean, whose rules for them are the default ones. Other
+/// languages tag the whole text: their Latin, Cyrillic and other letters
+/// can change with the language (Turkish `fi`, Serbian `б`, Romanian `ș`,
+/// Urdu digits).
+pub fn language_ranges(text: &str, language: &str) -> Vec<std::ops::Range<usize>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Class {
+        Cjk,
+        Other,
+        // Punctuation, symbols and spaces: with the CJK text next to them.
+        Neutral,
+    }
+    let len: usize = text.chars().map(char::len_utf16).sum();
+    if !matches!(language, "en" | "zh" | "ja" | "ko") {
+        return if len == 0 {
+            Vec::new()
+        } else {
+            std::iter::once(0..len).collect()
+        };
+    }
+    // Punctuation CJK fonts draw in their own forms (full-width quotes, the
+    // centred ellipsis): tagged throughout a text with CJK in it, so the two
+    // quotes of a pair match even around a Latin word.
+    let cjk_text = text.chars().any(is_cjk);
+    // (start, end, class) runs; marks join the run before them.
+    let mut runs: Vec<(usize, usize, Class)> = Vec::new();
+    let mut at = 0;
+    for c in text.chars() {
+        let end = at + c.len_utf16();
+        let class = if is_cjk(c) || (cjk_text && is_cjk_form_punctuation(c)) {
+            Class::Cjk
+        } else if is_mark(c) {
+            runs.last().map_or(Class::Neutral, |r| r.2)
+        } else if c.is_alphabetic() || c.is_ascii_digit() {
+            Class::Other
+        } else {
+            Class::Neutral
+        };
+        match runs.last_mut() {
+            Some(last) if last.2 == class => last.1 = end,
+            _ => runs.push((at, end, class)),
+        }
+        at = end;
+    }
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, &(start, end, class)) in runs.iter().enumerate() {
+        let tagged = match class {
+            Class::Cjk => true,
+            Class::Other => false,
+            Class::Neutral => {
+                // Runs alternate classes, so a neutral run's neighbours are not neutral.
+                (i > 0 && runs[i - 1].2 == Class::Cjk)
+                    || runs.get(i + 1).is_some_and(|r| r.2 == Class::Cjk)
+            }
+        };
+        if !tagged {
+            continue;
+        }
+        match ranges.last_mut() {
+            Some(last) if last.end == start => last.end = end,
+            _ => ranges.push(start..end),
+        }
+    }
+    ranges
+}
+
+/// Characters of the scripts whose glyphs or line breaking follow the
+/// language: Han, kana, Hangul and Bopomofo, with the CJK punctuation,
+/// fullwidth forms and the ideographic variation selectors.
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x11FF // Hangul Jamo
+        | 0x2150..=0x218F // number forms (Ⅳ, ⅓): from the CJK fallback font
+        | 0x2460..=0x24FF // enclosed alphanumerics (①)
+        | 0x2500..=0x259F // box drawing and blocks
+        | 0x2E80..=0x2FDF // CJK radicals, Kangxi radicals
+        | 0x2FF0..=0x303F // ideographic description, CJK symbols and punctuation
+        | 0x3040..=0x33FF // kana, Bopomofo, Hangul compatibility, Kanbun, strokes, enclosed, compatibility
+        | 0x3400..=0x4DBF // Han extension A
+        | 0x4E00..=0x9FFF // Han
+        | 0xA960..=0xA97F // Hangul Jamo extended A
+        | 0xAC00..=0xD7FF // Hangul syllables, Jamo extended B
+        | 0xF900..=0xFAFF // Han compatibility
+        | 0xFE10..=0xFE1F // vertical forms
+        | 0xFE30..=0xFE4F // CJK compatibility forms
+        | 0xFF00..=0xFFEF // halfwidth and fullwidth forms
+        | 0x1AFF0..=0x1AFFF // kana extended B
+        | 0x1B000..=0x1B16F // kana supplement and extended
+        | 0x1F200..=0x1F2FF // enclosed ideographic supplement
+        | 0x20000..=0x3FFFF // Han supplementary planes
+        | 0xE0100..=0xE01EF // ideographic variation selectors
+    )
+}
+
+/// Punctuation whose glyph a CJK font draws differently from a Latin one:
+/// quotes, dashes, the ellipsis and the middle dot.
+fn is_cjk_form_punctuation(c: char) -> bool {
+    matches!(c as u32,
+        0x00B7 | 0x2014..=0x2016 | 0x2018..=0x201F | 0x2025..=0x2027 | 0x2030 | 0x2032..=0x2033 | 0x203B
+    )
+}
+
+/// Combining marks, variation selectors and joiners: they shape with the
+/// character before them, so they share its attribute.
+fn is_mark(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036F
+        | 0x1AB0..=0x1AFF
+        | 0x1DC0..=0x1DFF
+        | 0x200C..=0x200D
+        | 0x20D0..=0x20FF
+        | 0xFE00..=0xFE0F
+        | 0xFE20..=0xFE2F
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::{ffi::c_void, ptr::NonNull};
@@ -921,6 +1131,110 @@ mod tests {
         let attach_run = unsafe { &*attach_runs.value_at_index(0).cast::<CTRun>() };
         // SAFETY: valid run.
         assert!(unsafe { is_attachment_run(attach_run) });
+    }
+
+    fn attributed(text: &str) -> CFRetained<CFMutableAttributedString> {
+        let attr = CFMutableAttributedString::new(None, 0).expect("CFMutableAttributedString::new");
+        let content = CFString::from_str(text);
+        // SAFETY: valid mutable attributed string and whole range.
+        unsafe {
+            CFMutableAttributedString::replace_string(
+                Some(&*attr),
+                CFRange {
+                    location: 0,
+                    length: 0,
+                },
+                Some(&content),
+            );
+            CFMutableAttributedString::set_attribute(
+                Some(&*attr),
+                CFRange {
+                    location: 0,
+                    length: text.encode_utf16().count() as CFIndex,
+                },
+                Some(kCTFontAttributeName),
+                Some(test_font().as_ref()),
+            );
+        }
+        attr
+    }
+
+    /// An end ellipsis follows no whitespace on every backend (#4681).
+    /// CoreText is where the other backends' rule comes from: its end
+    /// truncation never ends a line after whitespace, so the macOS and iOS
+    /// engines, which truncate with it, need no cut of their own. This holds
+    /// them to it, at every width.
+    #[test]
+    fn an_end_truncation_follows_no_whitespace() {
+        let source = "Cache layer for the catalogue service and the details of it";
+        let units: Vec<u16> = source.encode_utf16().collect();
+        let attr = attributed(source);
+        let token = attributed("\u{2026}");
+        // SAFETY: a valid range and CFNumber value.
+        unsafe {
+            CFMutableAttributedString::set_attribute(
+                Some(&*token),
+                CFRange {
+                    location: 0,
+                    length: 1,
+                },
+                Some(ellipsis_key()),
+                Some(objc2_core_foundation::CFNumber::new_i32(1).as_ref()),
+            );
+        }
+        // SAFETY: valid attributed strings.
+        let (rest, token) = unsafe {
+            (
+                CTLine::with_attributed_string(&attr),
+                CTLine::with_attributed_string(&token),
+            )
+        };
+        let key: *const CFString = ellipsis_key();
+        let (mut at_word_end, mut inside) = (0, 0);
+        for quarter in 80..1200 {
+            let width = quarter as f64 / 4.0;
+            // SAFETY: valid lines. Too narrow for the token: no line.
+            let Some(shown) = (unsafe {
+                rest.truncated_line(
+                    width,
+                    objc2_core_text::CTLineTruncationType::End,
+                    Some(&token),
+                )
+            }) else {
+                continue;
+            };
+            // Where the text shown ends: the token's run is the ellipsis.
+            let mut cut = None;
+            // SAFETY: the line's own run array (of CTRuns).
+            unsafe {
+                let runs = shown.glyph_runs();
+                for r in 0..runs.count() {
+                    let run = &*runs.value_at_index(r).cast::<CTRun>();
+                    if !run.attributes().contains_ptr_key(key.cast()) {
+                        let range = run.string_range();
+                        cut = cut.max(Some(range.location + range.length));
+                    }
+                }
+            }
+            let Some(cut) = cut.filter(|&c| (c as usize) < units.len()) else {
+                // It fits.
+                continue;
+            };
+            let space = |i: usize| char::from_u32(units[i].into()).is_some_and(char::is_whitespace);
+            assert!(
+                !space(cut as usize - 1),
+                "{width}pt: the ellipsis follows a space, at {cut}"
+            );
+            if space(cut as usize) {
+                at_word_end += 1;
+            } else {
+                inside += 1;
+            }
+        }
+        assert!(
+            at_word_end >= 20 && inside >= 20,
+            "{at_word_end} cuts at a word's end, {inside} inside one: the widths prove nothing"
+        );
     }
 
     #[test]
@@ -1474,5 +1788,55 @@ mod tests {
                 "30pt + CJK deficit should be exact integer shortfall, got {deficit_30_cjk}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod language_ranges_tests {
+    use super::language_ranges;
+
+    fn tagged(text: &str, language: &str) -> Vec<String> {
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        language_ranges(text, language)
+            .into_iter()
+            .map(|r| String::from_utf16(&utf16[r]).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn latin_text_gets_no_language_in_english_and_cjk_languages() {
+        for language in ["en", "zh", "ja", "ko"] {
+            assert!(tagged("Hello, world! 42 café", language).is_empty());
+        }
+    }
+
+    #[test]
+    fn cjk_text_gets_the_language_with_the_punctuation_around_it() {
+        assert_eq!(
+            tagged("Use “中文，排版” here, and 日本語の「かな」.", "zh"),
+            [" “中文，排版” ", " 日本語の「かな」."]
+        );
+        assert_eq!(tagged("NSH框架v1", "zh"), ["框架"]);
+        // Both quotes of a pair, though one only touches Latin.
+        assert_eq!(tagged("“NSH” 是框架…", "zh"), ["“", "” 是框架…"]);
+        assert_eq!(tagged("第①章 Ⅳ号", "ja"), ["第①章 Ⅳ号"]);
+        // Without CJK, the quotes are Latin ones.
+        assert!(tagged("“NSH” — ½", "zh").is_empty());
+        assert_eq!(tagged("한국어 text", "ko"), ["한국어 "]);
+    }
+
+    #[test]
+    fn variation_selectors_stay_with_their_han_character() {
+        // 葛 with an ideographic variation selector (a supplementary-plane
+        // character, two UTF-16 units) and a standard variation selector.
+        let text = "a 葛\u{E0100}b 神\u{FE00}c";
+        assert_eq!(tagged(text, "ja"), [" 葛\u{E0100}", " 神\u{FE00}"]);
+    }
+
+    #[test]
+    fn other_languages_tag_the_whole_text() {
+        assert_eq!(tagged("fi İstanbul", "tr"), ["fi İstanbul"]);
+        assert_eq!(tagged("бб", "sr"), ["бб"]);
+        assert!(tagged("", "tr").is_empty());
     }
 }

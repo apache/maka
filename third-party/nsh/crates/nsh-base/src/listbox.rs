@@ -1341,7 +1341,13 @@ fn header_row(entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
                 let content = dynamic(move || {
                     let render = parts.render_group.get()?;
                     let (title, first) = group.get()?;
-                    Some(render.render(format!("group:{first}"), SelectGroup { title }))
+                    // In the header's box, as a child of its own: it fills and
+                    // shrinks to the header (a view's default is `shrink-0`).
+                    Some(
+                        render
+                            .render(format!("group:{first}"), SelectGroup { title })
+                            .flex_auto(),
+                    )
                 });
                 return content;
             }
@@ -1458,7 +1464,13 @@ fn item_row(lb: Listbox, entry: Memo<Option<Row>>, parts: Parts, hooks: Hooks) -
                 return dynamic(move || {
                     let render = parts.render_item.get()?;
                     let entry = entry.get()?;
-                    Some(render.render(format!("item:{}", entry.index), entry))
+                    // In the row's content box: it fills the row and shrinks to
+                    // it, so the app's `min-w-0` / `flex-1` / a clamped text hold.
+                    Some(
+                        render
+                            .render(format!("item:{}", entry.index), entry)
+                            .flex_auto(),
+                    )
                 });
             }
             let title = text(move || {

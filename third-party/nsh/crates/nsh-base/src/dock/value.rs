@@ -293,7 +293,100 @@ pub struct DockAreaLayout {
     pub bottom: Option<DockRegion>,
 }
 
+impl DockNode {
+    /// The first panel of the first group under it.
+    fn first_panel(&self) -> Option<&PanelId> {
+        match self {
+            DockNode::Tabs { panels, .. } => panels.first(),
+            DockNode::Split { children, .. } => children.iter().find_map(DockNode::first_panel),
+        }
+    }
+
+    /// Whether it is the node `prior` was: a group sharing a panel with it,
+    /// or a split of the same axis starting with the same panel.
+    fn continues(&self, prior: &DockNode) -> bool {
+        match (self, prior) {
+            (DockNode::Tabs { panels, .. }, DockNode::Tabs { panels: was, .. }) => {
+                panels.iter().any(|panel| was.contains(panel))
+            }
+            (DockNode::Split { axis, .. }, DockNode::Split { axis: was, .. }) => {
+                axis == was
+                    && self.first_panel().is_some()
+                    && self.first_panel() == prior.first_panel()
+            }
+            _ => false,
+        }
+    }
+
+    /// Gives each node without an id the id of the node of `prior` it
+    /// continues, unless `taken`.
+    fn adopt_ids(&mut self, prior: &DockNode, taken: &mut HashSet<NodeId>) {
+        let mut was = Vec::new();
+        prior.walk(&mut |node| was.push(node.clone()));
+        self.adopt_ids_from(&was, taken);
+    }
+
+    fn adopt_ids_from(&mut self, was: &[DockNode], taken: &mut HashSet<NodeId>) {
+        if self.id().is_none() {
+            let found = was
+                .iter()
+                .filter_map(|node| node.id().map(|id| (id, node)))
+                .find(|(id, node)| !taken.contains(id) && self.continues(node));
+            if let Some((found, _)) = found {
+                taken.insert(found);
+                match self {
+                    DockNode::Split { id, .. } | DockNode::Tabs { id, .. } => *id = Some(found),
+                }
+            }
+        }
+        if let DockNode::Split { children, .. } = self {
+            for child in children {
+                child.adopt_ids_from(was, taken);
+            }
+        }
+    }
+}
+
 impl DockAreaLayout {
+    /// The layout with each node it left without an id given the id of the
+    /// node of `prior` that it continues (same region, and a group sharing
+    /// a panel, or a split of the same axis starting with the same panel),
+    /// so a layout the app writes anew keeps its containers' identity.
+    pub(crate) fn keeping_ids_of(&self, prior: &DockAreaLayout) -> DockAreaLayout {
+        let mut layout = self.clone();
+        let mut taken = HashSet::new();
+        layout.walk_nodes(&mut |node| {
+            if let Some(id) = node.id() {
+                taken.insert(id);
+            }
+        });
+        layout.center.adopt_ids(&prior.center, &mut taken);
+        for placement in DockPlacement::DOCKS {
+            if let (Some(region), Some(was)) = (layout.dock_mut(placement), prior.dock(placement)) {
+                region.layout.adopt_ids(&was.layout, &mut taken);
+            }
+        }
+        layout
+    }
+
+    fn walk_nodes(&self, f: &mut impl FnMut(&DockNode)) {
+        self.center.walk(f);
+        for placement in DockPlacement::DOCKS {
+            if let Some(region) = self.dock(placement) {
+                region.layout.walk(f);
+            }
+        }
+    }
+
+    fn dock_mut(&mut self, placement: DockPlacement) -> Option<&mut DockRegion> {
+        match placement {
+            DockPlacement::Left => self.left.as_mut(),
+            DockPlacement::Right => self.right.as_mut(),
+            DockPlacement::Bottom => self.bottom.as_mut(),
+            DockPlacement::Center => None,
+        }
+    }
+
     /// A layout of `center` alone.
     pub fn new(center: impl Into<DockNode>) -> Self {
         Self {

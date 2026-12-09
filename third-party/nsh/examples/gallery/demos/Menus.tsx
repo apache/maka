@@ -190,7 +190,7 @@ function Preview(props: { sidebar: boolean; minimap: boolean; sort: SortBy; zoom
  * one that arrange a preview, group titles, disabled and destructive items; menus on the rows of a list
  * (the secondary button or a held finger, and a ⋯ button); where a popup
  * goes; a long menu that scrolls; a menu a shortcut opens. On desktops and
- * on an iPad in a regular width they are popups with cascading submenus that
+ * on a tablet in a regular width they are popups with cascading submenus that
  * grow out of their trigger, on phones sheets that slide up, whose submenus
  * take the place of their items.
  */

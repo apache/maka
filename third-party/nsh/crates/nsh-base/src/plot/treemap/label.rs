@@ -7,6 +7,7 @@ use nsh_core::{
     element::{RowText, Rows, Style, TextPartStyle},
     prelude::*,
 };
+use rustc_hash::FxHashMap;
 
 use super::{Layout, Spot, TreemapLabelPlacement, TreemapPose};
 use crate::plot::{PlotContext, cell::is_dark, moves::Moves, series};
@@ -48,6 +49,65 @@ pub(super) type Dimmed = dyn Fn(&AnimatedValue, &AnimatedValue) -> Option<Animat
 /// a leaf's.
 type Key = (usize, bool);
 
+/// The pose shown and the one it moves from, their nodes indexed: each
+/// label finds its node by its key and where that node was by its id in
+/// constant time (a scan of the pose per label is quadratic in the nodes).
+/// Made once per pose shown, for all the labels.
+#[derive(Debug, Default)]
+pub(super) struct Shown {
+    to: TreemapPose,
+    from: Option<TreemapPose>,
+    /// The place in `to` of each key's node (the first, as a scan finds).
+    keys: FxHashMap<Key, usize>,
+    /// The place in `from` of each id's node (the first).
+    ids: FxHashMap<SharedString, usize>,
+}
+
+/// The indexes follow from the poses.
+impl PartialEq for Shown {
+    fn eq(&self, other: &Self) -> bool {
+        self.to == other.to && self.from == other.from
+    }
+}
+
+impl Shown {
+    pub(super) fn of(to: TreemapPose, from: Option<TreemapPose>) -> Self {
+        let mut keys = FxHashMap::default();
+        keys.reserve(to.0.len());
+        for (i, s) in to.0.iter().enumerate() {
+            keys.entry((s.row, s.group)).or_insert(i);
+        }
+        let mut ids = FxHashMap::default();
+        if let Some(from) = &from {
+            ids.reserve(from.0.len());
+            for (i, s) in from.0.iter().enumerate() {
+                ids.entry(s.id.clone()).or_insert(i);
+            }
+        }
+        Shown {
+            to,
+            from,
+            keys,
+            ids,
+        }
+    }
+
+    /// The node of `key` in the pose shown.
+    pub(super) fn spot(&self, key: Key) -> Option<&Spot> {
+        self.to.0.get(*self.keys.get(&key)?)
+    }
+
+    /// Where the node `id` was in the pose moved from (`None` at rest).
+    pub(super) fn was(&self, id: &SharedString) -> Option<&Spot> {
+        self.from.as_ref()?.0.get(*self.ids.get(id)?)
+    }
+
+    /// Whether the node of `key` is new to the move that runs.
+    pub(super) fn is_new(&self, key: Key) -> bool {
+        self.from.is_some() && self.spot(key).is_some_and(|s| self.was(&s.id).is_none())
+    }
+}
+
 /// The labels of the nodes of the pose shown that have one: a leaf with a
 /// name, a group with a band and a name.
 pub(super) fn labels(labels: Labels) -> AnyElement {
@@ -75,17 +135,22 @@ pub(super) fn labels(labels: Labels) -> AnyElement {
             .map(|s| (s.row, s.group))
             .collect()
     });
+    let shown = computed(move || {
+        moves
+            .shown()
+            .map(|(to, from)| Shown::of(to, from.map(|(f, _)| f)))
+    });
     each(
         move || keys.get(),
         |k| *k,
-        move |key, _| label(labels.clone(), key.get_untracked()),
+        move |key, _| label(labels.clone(), shown, key.get_untracked()),
     )
 }
 
 /// The label of the node of `key`: a box as big as its leaf (or its
 /// band), at its place, riding its node through `motion.update`, its
 /// lines shown where they fit.
-fn label(labels: Labels, (row, group): Key) -> View {
+fn label(labels: Labels, shown: Memo<Option<Shown>>, (row, group): Key) -> View {
     let Labels {
         moves,
         names,
@@ -95,28 +160,26 @@ fn label(labels: Labels, (row, group): Key) -> View {
         ..
     } = labels.clone();
     let spot = computed(move || -> Option<Spot> {
-        let (to, _) = moves.shown()?;
-        to.0.iter()
-            .find(|s| s.row == row && s.group == group)
-            .cloned()
+        shown.with(|s| s.as_ref()?.spot((row, group)).cloned())
     });
     // Its box at rest, and the one it holds while its node moves: no
     // bigger than its node is at any time of the move.
     let boxes = computed(move || -> Option<([f32; 4], [f32; 2], [f32; 2])> {
-        let (to, from) = moves.shown()?;
-        let at = to.0.iter().find(|s| s.row == row && s.group == group)?;
-        let band = |s: &Spot| match group {
-            true => [s.rect[0], s.rect[1], s.rect[2], s.rect[1] + s.header],
-            false => s.rect,
-        };
-        let b = band(at);
-        let was = from.and_then(|(f, _)| f.0.iter().find(|s| s.id == at.id).map(band));
-        let a = was.unwrap_or(b);
-        let size = [
-            (b[2] - b[0]).min(a[2] - a[0]),
-            (b[3] - b[1]).min(a[3] - a[1]),
-        ];
-        Some((b, size, [a[0] - b[0], a[1] - b[1]]))
+        shown.with(|s| {
+            let s = s.as_ref()?;
+            let at = s.spot((row, group))?;
+            let band = |s: &Spot| match group {
+                true => [s.rect[0], s.rect[1], s.rect[2], s.rect[1] + s.header],
+                false => s.rect,
+            };
+            let b = band(at);
+            let a = s.was(&at.id).map(band).unwrap_or(b);
+            let size = [
+                (b[2] - b[0]).min(a[2] - a[0]),
+                (b[3] - b[1]).min(a[3] - a[1]),
+            ];
+            Some((b, size, [a[0] - b[0], a[1] - b[1]]))
+        })
     });
     // How far it is from its place while its node moves there.
     let away = (animated_value(0.0), animated_value(0.0));
@@ -140,15 +203,7 @@ fn label(labels: Labels, (row, group): Key) -> View {
         let grown = (labels.grown)(root);
         let dimmed = (labels.dimmed)(&span.0, &span.1);
         // A node new to the layout fades in as it grows.
-        let new = untracked(|| {
-            moves.shown().is_some_and(|(to, from)| {
-                from.is_some_and(|(f, _)| {
-                    to.0.iter()
-                        .find(|s| s.row == row && s.group == group)
-                        .is_some_and(|s| !f.0.iter().any(|w| w.id == s.id))
-                })
-            })
-        });
+        let new = shown.with_untracked(|s| s.as_ref().is_some_and(|s| s.is_new((row, group))));
         let entering = new.then(|| *moves.progress().node());
         [grown, dimmed, entering]
             .into_iter()
@@ -342,4 +397,66 @@ pub(super) fn hover_box(
                 .child(view().flex_1().app_class(own.class).inline_style(own.style))
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::prelude::*;
+
+    use super::{Shown, Spot, TreemapPose};
+
+    fn spot(id: &str, row: usize, group: bool, x: f32) -> Spot {
+        Spot {
+            id: id.to_owned().into(),
+            row,
+            rect: [x, 0.0, x + 1.0, 1.0],
+            color: None,
+            class: SharedString::default(),
+            group,
+            depth: 0,
+            root: 0,
+            first: 0,
+            last: 0,
+            header: 0.0,
+        }
+    }
+
+    /// A label finds its node, where that node was and whether it is new
+    /// as scans of the poses find them: the first node of its key, the
+    /// first of its id.
+    #[test]
+    fn labels_find_their_nodes_as_a_scan_does() {
+        let to = TreemapPose(
+            [
+                spot("a", 0, true, 0.0),
+                spot("b", 1, false, 1.0),
+                spot("c", 2, false, 2.0),
+                spot("a2", 0, false, 3.0),
+                spot("dup", 1, false, 4.0),
+            ]
+            .into(),
+        );
+        let before = TreemapPose(
+            [
+                spot("b", 1, false, 10.0),
+                spot("x", 5, false, 11.0),
+                spot("b", 1, false, 12.0),
+                spot("a", 0, true, 13.0),
+            ]
+            .into(),
+        );
+        for from in [None, Some(before)] {
+            let shown = Shown::of(to.clone(), from.clone());
+            for row in 0..7 {
+                for group in [false, true] {
+                    let at = to.0.iter().find(|s| s.row == row && s.group == group);
+                    assert_eq!(shown.spot((row, group)), at);
+                    let was = at.and_then(|at| from.as_ref()?.0.iter().find(|s| s.id == at.id));
+                    assert_eq!(at.and_then(|at| shown.was(&at.id)), was);
+                    let new = from.is_some() && at.is_some() && was.is_none();
+                    assert_eq!(shown.is_new((row, group)), new);
+                }
+            }
+        }
+    }
 }

@@ -76,7 +76,7 @@ impl Storage {
         changes.next.set(id.wrapping_add(1));
         changes.listeners.borrow_mut().push((id, listener));
         if !changes.started.replace(true) {
-            cx.start(deliver(Rc::downgrade(&changes)));
+            cx.listen(deliver(Rc::downgrade(&changes)));
         }
         let changes = Rc::downgrade(&changes);
         Ok(Stop::new(move || {
