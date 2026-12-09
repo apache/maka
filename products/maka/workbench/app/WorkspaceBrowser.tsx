@@ -924,7 +924,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const showRoomsNav = () =>
     props.openRooms !== undefined &&
     (platform.idiom === 'terminal' || sidebarPreferences.isPinned('rooms'));
-  // Pinned on the desktop, Rooms is the switch both sidebars draw first, at the same place.
   const roomsSwitch = () =>
     platform.idiom !== 'terminal' && props.modeSwitch !== undefined && showRoomsNav();
   const showComputersNav = () =>

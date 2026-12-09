@@ -605,236 +605,257 @@ export function createRoomWorkspace(options: {
     </>
   );
 
-  const navigationView = (modeSwitch: JSX.Element) => (
-    <HostProvider value={host}>
-      <View
-        style={{
-          flex: 1,
-          minHeight: 0,
-          backgroundColor: C.chrome,
-          padding: 12,
-          paddingTop: inlineTitleBar ? 0 : topChromeBar ? 4 : 12,
-          gap: 8,
-        }}
-      >
-        <If when={inlineTitleBar && options.browser().navigationDocked}>
-          <SidebarTitleRow toggle={options.browser().toggle} />
-        </If>
-        {modeSwitch}
-        {/* The rows above the list are the Conversations sidebar's: New and Search, 32pt high. */}
-        <View style={{ gap: 2 }}>
-          <Button
-            accessibilityLabel={tr('New room')}
-            onPress={newRoom}
-            style={{
-              ...raisedControlStyle(),
-              borderRadius: radius(8),
-              paddingHorizontal: 8,
-              height: 32,
-              flexDirection: 'row',
-              gap: 8,
-              alignItems: 'center',
-            }}
-            hoverStyle={{ backgroundColor: layered(C.sheet, 'quiet') }}
-            activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
-            focusStyle={quietFocusStyle()}
-          >
-            <Icon name="plus" color={C.secondary} />
-            <Text style={{ color: C.secondary, fontSize: fontSizes.body }}>{tr('New room')}</Text>
-          </Button>
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 8,
-              paddingHorizontal: 8,
-              height: 32,
-              borderRadius: radius(8),
-            }}
-          >
-            <Icon name="search" color={C.secondary} />
-            <Input
-              accessibilityLabel={tr('Search rooms…')}
-              placeholder={tr('Search rooms…')}
-              value={searchQuery()}
-              onChange={({ value }) => searchQuery.set(value)}
+  const navigationView = (modeSwitch: JSX.Element) => {
+    const searchHovered = signal(false);
+    const searchFocused = signal(false);
+    return (
+      <HostProvider value={host}>
+        <View
+          style={{
+            flex: 1,
+            minHeight: 0,
+            backgroundColor: C.chrome,
+            padding: 12,
+            paddingTop: inlineTitleBar ? 0 : topChromeBar ? 4 : 12,
+            gap: 8,
+          }}
+        >
+          <If when={inlineTitleBar && options.browser().navigationDocked}>
+            <SidebarTitleRow toggle={options.browser().toggle} />
+          </If>
+          {modeSwitch}
+          <View style={{ gap: 2 }}>
+            <Button
+              accessibilityLabel={tr('New room')}
+              onPress={newRoom}
               style={{
-                ...(isTouchIdiom() ? inputTextStyle : { fontSize: fontSizes.body }),
-                color: C.text,
-                flex: 1,
+                ...raisedControlStyle(),
+                borderRadius: radius(8),
+                paddingHorizontal: 8,
+                height: 32,
+                flexDirection: 'row',
+                gap: 8,
+                alignItems: 'center',
               }}
-            />
-            <If when={Boolean(searchQuery())}>
-              <Button
-                accessibilityLabel={tr('Cancel')}
-                onPress={() => searchQuery.set('')}
-                style={{ padding: 2 }}
-              >
-                <Icon name="close" size={12} color={C.muted} />
-              </Button>
-            </If>
-          </View>
-        </View>
-        <If when={roomFilter() === 'archived'}>
-          <Button
-            accessibilityLabel={tr('Back to active rooms')}
-            onPress={() => roomFilter.set('all')}
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 6,
-              paddingHorizontal: 8,
-              paddingVertical: 5,
-              borderRadius: radius(PILL),
-              backgroundColor: C.surface,
-            }}
-            surface="filled"
-            fill={C.surface}
-          >
-            <Icon name="back" size={12} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
-              {tr('Back to active rooms')}
-            </Text>
-          </Button>
-        </If>
-        <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ gap: 2, paddingTop: 2 }}>
-          <If when={Boolean(browser.error()) && filteredRooms().length > 0}>
-            <InlineCallout
-              surface="chrome"
-              tone="danger"
-              message={browser.error()!}
-              action={{ label: tr('Retry'), onPress: () => void browser.refresh() }}
-              style={{ marginBottom: 4 }}
-            />
-          </If>
-          <Each of={filteredRooms()} key={(session) => session.id}>
-            {(session) => (
-              <ContextMenu
-                offset={4}
-                margin={8}
-                popupStyle={floatingStyle()}
-                trigger={
-                  <Button
-                    accessibilityLabel={session().title}
-                    selected={selected() === session().id}
-                    onPress={() => void open(session().id)}
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 8,
-                      paddingHorizontal: 8,
-                      height: 36,
-                      borderRadius: radius(8),
-                      backgroundColor: 'transparent',
-                      ...(selected() === session().id ? selectedRowStyle() : {}),
-                    }}
-                    hoverStyle={{
-                      backgroundColor: stateLayer(
-                        selected() === session().id ? 'selected' : 'quiet',
-                      ),
-                    }}
-                    activeStyle={{ backgroundColor: stateLayer('press') }}
-                    focusStyle={quietFocusStyle()}
-                  >
-                    <SidebarRoomGlyph
-                      members={roomMembersMap().get(session().id) ?? []}
-                      pinned={session().pinned}
-                    />
-                    <Text
-                      style={[
-                        {
-                          ...bodyTextStyle,
-                          color: selected() === session().id ? C.text : C.secondary,
-                          flex: 1,
-                          minWidth: 0,
-                        },
-                        { numberOfLines: 1 },
-                      ]}
-                    >
-                      {session().title}
-                    </Text>
-                    <If when={session().hasUnread && selected() !== session().id}>
-                      <View
-                        style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: C.accent }}
-                      />
-                    </If>
-                  </Button>
-                }
-              >
-                {roomActions(session())}
-              </ContextMenu>
-            )}
-          </Each>
-          <If when={browser.loading()}>
-            <View style={{ padding: 12 }}>
-              <LoadingIndicator />
-            </View>
-          </If>
-          <If when={browser.hasMore()}>
-            <Button
-              accessibilityLabel={tr('Show more')}
-              onPress={() => void browser.loadMore()}
-              style={controlStyle()}
+              hoverStyle={{ backgroundColor: layered(C.sheet, 'quiet') }}
+              activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
+              focusStyle={quietFocusStyle()}
             >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Show more')}</Text>
+              <Icon name="plus" color={C.secondary} />
+              <Text style={{ color: C.secondary, fontSize: fontSizes.body }}>{tr('New room')}</Text>
             </Button>
-          </If>
-          <If when={Boolean(browser.error()) && filteredRooms().length === 0 && !browser.loading()}>
-            <RegionEmptyError
-              compact
-              surface="chrome"
-              tone="danger"
-              title={browser.error()!}
-              retry={() => void browser.refresh()}
-            />
-          </If>
-          <If when={roomFilter() === 'all'}>
-            <Button
-              accessibilityLabel={tr('Archived rooms')}
-              onPress={() => roomFilter.set('archived')}
+            <View
+              onMouseEnter={() => searchHovered.set(true)}
+              onMouseLeave={() => searchHovered.set(false)}
+              onFocusIn={() => searchFocused.set(true)}
+              onFocusOut={() => searchFocused.set(false)}
               style={{
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 8,
-                paddingHorizontal: 10,
-                paddingVertical: 7,
-                marginTop: 6,
+                paddingHorizontal: 7,
+                height: 32,
+                borderRadius: radius(8),
+                borderWidth: 1,
+                ...(searchFocused() || searchQuery()
+                  ? { borderColor: C.line, backgroundColor: C.sheet }
+                  : {
+                      borderColor: 'transparent',
+                      backgroundColor: searchHovered() ? stateLayer('quiet') : 'transparent',
+                    }),
+              }}
+            >
+              <Icon name="search" color={C.secondary} />
+              <Input
+                accessibilityLabel={tr('Search rooms…')}
+                placeholder={tr('Search rooms…')}
+                value={searchQuery()}
+                onChange={({ value }) => searchQuery.set(value)}
+                style={{
+                  ...(isTouchIdiom() ? inputTextStyle : { fontSize: fontSizes.body }),
+                  color: C.text,
+                  flex: 1,
+                }}
+              />
+              <If when={Boolean(searchQuery())}>
+                <Button
+                  accessibilityLabel={tr('Cancel')}
+                  onPress={() => searchQuery.set('')}
+                  style={{ padding: 2 }}
+                >
+                  <Icon name="close" size={12} color={C.muted} />
+                </Button>
+              </If>
+            </View>
+          </View>
+          <If when={roomFilter() === 'archived'}>
+            <Button
+              accessibilityLabel={tr('Back to active rooms')}
+              onPress={() => roomFilter.set('all')}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+                paddingHorizontal: 8,
+                height: 32,
                 borderRadius: radius(8),
               }}
               surface="subtle"
               focusStyle={quietFocusStyle()}
             >
-              <Icon name="archive" size={13} color={C.muted} />
-              <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Archived rooms')}</Text>
+              <Icon name="back" color={C.secondary} />
+              <Text style={{ color: C.secondary, fontSize: fontSizes.body }}>
+                {tr('Back to active rooms')}
+              </Text>
             </Button>
           </If>
-        </Scroll>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-          <Button
-            accessibilityLabel={tr('Settings')}
-            onPress={() => {
-              options.closeNavigation();
-              options.openSettings();
-            }}
-            style={{
-              flex: 1,
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 10,
-              padding: 10,
-              borderRadius: radius(10),
-            }}
-            surface="subtle"
-            focusStyle={quietFocusStyle()}
-          >
-            <Icon name="settings" color={C.secondary} />
-            <Text style={{ ...bodyTextStyle, color: C.secondary }}>{tr('Settings')}</Text>
-          </Button>
-          <SidebarUpdateButton />
+          <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ gap: 2, paddingTop: 2 }}>
+            <If when={Boolean(browser.error()) && filteredRooms().length > 0}>
+              <InlineCallout
+                surface="chrome"
+                tone="danger"
+                message={browser.error()!}
+                action={{ label: tr('Retry'), onPress: () => void browser.refresh() }}
+                style={{ marginBottom: 4 }}
+              />
+            </If>
+            <Each of={filteredRooms()} key={(session) => session.id}>
+              {(session) => (
+                <ContextMenu
+                  offset={4}
+                  margin={8}
+                  popupStyle={floatingStyle()}
+                  trigger={
+                    <Button
+                      accessibilityLabel={session().title}
+                      selected={selected() === session().id}
+                      onPress={() => void open(session().id)}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 8,
+                        paddingHorizontal: 8,
+                        height: 36,
+                        borderRadius: radius(8),
+                        backgroundColor: 'transparent',
+                        ...(selected() === session().id ? selectedRowStyle() : {}),
+                      }}
+                      hoverStyle={{
+                        backgroundColor: stateLayer(
+                          selected() === session().id ? 'selected' : 'quiet',
+                        ),
+                      }}
+                      activeStyle={{ backgroundColor: stateLayer('press') }}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <SidebarRoomGlyph
+                        members={roomMembersMap().get(session().id) ?? []}
+                        pinned={session().pinned}
+                      />
+                      <Text
+                        style={[
+                          {
+                            ...bodyTextStyle,
+                            color: selected() === session().id ? C.text : C.secondary,
+                            flex: 1,
+                            minWidth: 0,
+                          },
+                          { numberOfLines: 1 },
+                        ]}
+                      >
+                        {session().title}
+                      </Text>
+                      <If when={session().hasUnread && selected() !== session().id}>
+                        <View
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: 3,
+                            backgroundColor: C.accent,
+                          }}
+                        />
+                      </If>
+                    </Button>
+                  }
+                >
+                  {roomActions(session())}
+                </ContextMenu>
+              )}
+            </Each>
+            <If when={browser.loading()}>
+              <View style={{ padding: 12 }}>
+                <LoadingIndicator />
+              </View>
+            </If>
+            <If when={browser.hasMore()}>
+              <Button
+                accessibilityLabel={tr('Show more')}
+                onPress={() => void browser.loadMore()}
+                style={controlStyle()}
+              >
+                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Show more')}</Text>
+              </Button>
+            </If>
+            <If
+              when={Boolean(browser.error()) && filteredRooms().length === 0 && !browser.loading()}
+            >
+              <RegionEmptyError
+                compact
+                surface="chrome"
+                tone="danger"
+                title={browser.error()!}
+                retry={() => void browser.refresh()}
+              />
+            </If>
+            <If when={roomFilter() === 'all'}>
+              <Button
+                accessibilityLabel={tr('Archived rooms')}
+                onPress={() => roomFilter.set('archived')}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                  paddingHorizontal: 8,
+                  height: 32,
+                  marginTop: 6,
+                  borderRadius: radius(8),
+                }}
+                surface="subtle"
+                focusStyle={quietFocusStyle()}
+              >
+                <Icon name="archive" color={C.muted} />
+                <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Archived rooms')}</Text>
+              </Button>
+            </If>
+          </Scroll>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <Button
+              accessibilityLabel={tr('Settings')}
+              onPress={() => {
+                options.closeNavigation();
+                options.openSettings();
+              }}
+              style={{
+                ...controlStyle(),
+                flex: 1,
+                flexDirection: 'row',
+                justifyContent: 'flex-start',
+                alignItems: 'center',
+                gap: 8,
+                paddingHorizontal: 8,
+              }}
+              surface="subtle"
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name="settings" color={C.secondary} />
+              <Text style={{ color: C.secondary }}>{tr('Settings')}</Text>
+            </Button>
+            <SidebarUpdateButton />
+          </View>
         </View>
-      </View>
-    </HostProvider>
-  );
+      </HostProvider>
+    );
+  };
 
   const content = () => (
     <HostProvider value={host}>

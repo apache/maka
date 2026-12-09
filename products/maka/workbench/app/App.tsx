@@ -122,6 +122,7 @@ import {
   SidebarToggle,
   fontSizes,
   menuDetailTextStyle,
+  controlDisabledStyle,
   fontWeights,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
@@ -1688,6 +1689,7 @@ function App(
       settingsOpened.set(false);
       return Promise.resolve(true);
     }
+    if (!alive || blocked()) return Promise.resolve(false);
     const generation = ++navigationGeneration;
     const previous = lastAgent();
     return switchSelection(
@@ -1705,7 +1707,6 @@ function App(
     <View
       role="tablist"
       accessibilityLabel={tr('Workspace mode')}
-      // A track the height of a sidebar row; its selected tab is New conversation's raised control.
       style={{
         flexDirection: 'row',
         backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
@@ -1720,6 +1721,7 @@ function App(
             role="tab"
             accessibilityLabel={mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
             selected={workspaceMode() === mode()}
+            disabled={blocked()}
             onPress={() => void switchWorkspace(mode())}
             style={{
               flex: 1,
@@ -1733,6 +1735,7 @@ function App(
             }}
             surface={workspaceMode() === mode() ? 'bare' : 'quiet'}
             focusStyle={quietFocusStyle()}
+            disabledStyle={controlDisabledStyle}
           >
             <Text
               style={{
