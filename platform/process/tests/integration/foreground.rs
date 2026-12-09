@@ -186,3 +186,33 @@ async fn foreground_shell_cancels_a_started_process_like_observe() {
         ));
     }
 }
+
+#[tokio::test]
+async fn foreground_shell_tool_result_includes_duration_ms() {
+    use maka_agent_facts::tools::ToolExecutor;
+    use maka_process::SHELL_NAME;
+    use serde_json::json;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = ShellExecutor::new(cwd.path(), maka_sandbox::Sandbox::Disabled)
+        .unwrap()
+        .with_login_shell(false);
+    let command = if cfg!(windows) {
+        "[Console]::Write('ok')"
+    } else {
+        "printf 'ok'"
+    };
+    let result = executor
+        .invoke(
+            SHELL_NAME.into(),
+            json!({ "command": command }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["kind"], "terminal");
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["exitCode"], 0);
+    assert!(result["durationMs"].as_u64().is_some(), "{result}");
+    assert_eq!(result["output"]["stdout"], "ok");
+}

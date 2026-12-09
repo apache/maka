@@ -356,7 +356,9 @@ async fn shell(
         "exitCode",
         "durationMs",
     ] {
-        if !shell_run && matches!(name, "mode" | "revision") {
+        if (!shell_run && matches!(name, "mode" | "revision"))
+            || (!terminal && name == "durationMs")
+        {
             continue;
         }
         if let Some(value) = fields.remove(name)
