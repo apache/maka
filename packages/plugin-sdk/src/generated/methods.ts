@@ -4113,6 +4113,18 @@ export type SettingsWatchAssistantPreferencesOutput_Mode =
   | 'danger-full-access';
 export type SettingsWatchAssistantPreferencesOutput_ShellPreference = 'auto' | 'git_bash';
 export type SettingsWatchAssistantPreferencesOutput_PromptTemplatePinAction = 'send' | 'insert';
+export type SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy =
+  | {
+      mode: 'auto';
+    }
+  | {
+      mode: 'disabled';
+    }
+  | {
+      mode: 'target';
+      connectionId: string;
+      modelId: string;
+    };
 export type ChannelRuntimeChannelInboundSubmitOutput_ChannelFeedbackStage =
   | 'accepted'
   | 'typing'
@@ -7174,6 +7186,9 @@ export interface ServiceMethods {
         shell: SettingsWatchAssistantPreferencesOutput_ShellPolicy;
         decisions: SettingsWatchAssistantPreferencesOutput_DecisionPolicy;
         promptTemplates: SettingsWatchAssistantPreferencesOutput_PromptTemplate[];
+        imageGeneration: SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy;
+        imageGenerationChoices: SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice[];
+        imageGenerationResolved: SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice | null;
       };
     };
   };
@@ -10920,6 +10935,12 @@ export interface SettingsWatchAssistantPreferencesOutput_PromptTemplate {
   content: string;
   updatedAt: number;
   pinAction?: SettingsWatchAssistantPreferencesOutput_PromptTemplatePinAction | null;
+}
+export interface SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice {
+  connectionId: string;
+  connectionName: string;
+  modelId: string;
+  label: string;
 }
 export interface ChannelRuntimeChannelOutboxPullOutput_ChannelOutboxItem {
   id: number;
