@@ -428,16 +428,26 @@ impl Statement for Rebuild {
                 after = id;
             }
         }
-        let mut after = String::new();
+        let mut after_seq = -1_i64;
+        let mut after_run = String::new();
         loop {
-            let runs=c.prepare_cached("SELECT run FROM agent_run_specs WHERE session=? AND owner=? AND run>? ORDER BY run LIMIT 128")?.query_map(params![self.0.session,owner,after],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+            let runs = c
+                .prepare_cached(
+                    "SELECT s.run, COALESCE(r.admission_sequence, 0) AS seq                      FROM agent_run_specs s                      LEFT JOIN agent_runs r ON r.run = s.run                      WHERE s.session = ? AND s.owner = ?                        AND (COALESCE(r.admission_sequence, 0) > ?                             OR (COALESCE(r.admission_sequence, 0) = ? AND s.run > ?))                      ORDER BY seq, s.run LIMIT 128",
+                )?
+                .query_map(
+                    params![self.0.session, owner, after_seq, after_seq, after_run],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
             if runs.is_empty() {
                 break;
             }
-            for run in runs {
+            for (run, seq) in runs {
                 let id: RunId = serde_json::from_value(serde_json::Value::String(run.clone()))?;
                 tool::rebuild(c, id)?;
-                after = run;
+                after_seq = seq;
+                after_run = run;
             }
         }
         Ok(Prepared {

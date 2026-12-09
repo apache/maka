@@ -479,11 +479,12 @@ fn attach_projected_image_refs(output: &mut ToolOutput, projection: &mut Durable
             item.insert("mimeType".into(), Value::String(mime_type.clone()));
             item.insert("ref".into(), ref_json.clone());
         }
-        let (artifact_id, attachment, uri, _, ref_json) = &images[0];
+        let (artifact_id, attachment, uri, mime_type, ref_json) = &images[0];
         map.insert("kind".into(), Value::String("image".into()));
         map.insert("artifactId".into(), Value::String(artifact_id.clone()));
         map.insert("attachment".into(), Value::String(attachment.clone()));
         map.insert("uri".into(), Value::String(uri.clone()));
+        map.insert("mimeType".into(), Value::String(mime_type.clone()));
         map.insert("ref".into(), ref_json.clone());
     }
 
@@ -529,7 +530,6 @@ mod image_ref_tests {
         };
         let meta = serde_json::json!({
             "model": "gpt-image-2",
-            "mimeType": "image/png",
             "width": 1,
             "height": 1,
             "count": 2,
@@ -572,6 +572,7 @@ mod image_ref_tests {
             panic!("expected Json output");
         };
         assert_eq!(value["kind"], "image");
+        assert_eq!(value["mimeType"], "image/png");
         assert_eq!(value["artifactId"], id0);
         assert_eq!(value["attachment"], format!("attachment:{id0}"));
         assert_eq!(

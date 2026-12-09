@@ -88,10 +88,11 @@ pub(super) fn completed(
         run,
         through: recorded.revision,
     });
-    let session_scope = ArtifactReadScope::from(SessionScope {
+    let session = SessionScope {
         owner: spec.owner.clone(),
         session: spec.session_id.clone(),
-    });
+    };
+    let session_scope = ArtifactReadScope::from(session.clone());
     let mut seen = BTreeSet::new();
     for output in content {
         let image = match (output.kind, output.image) {
@@ -119,9 +120,22 @@ pub(super) fn completed(
         }
         let material = match read::lookup(c, &run_scope, relative_path)? {
             Some(material) => material,
-            None => read::lookup(c, &session_scope, relative_path)?.ok_or_else(|| {
-                invalid("Cell image lacks original Run/session artifact evidence")
-            })?,
+            None => match read::lookup(c, &session_scope, relative_path)? {
+                Some(material) => material,
+                None => match read::producer_scope(c, session.clone(), relative_path)? {
+                    Some(producer) if producer.run != run => {
+                        read::lookup(c, &ArtifactReadScope::from(producer), relative_path)?
+                            .ok_or_else(|| {
+                                invalid("Cell image lacks original Run/session artifact evidence")
+                            })?
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "Cell image lacks original Run/session artifact evidence",
+                        ));
+                    }
+                },
+            },
         };
         if material.record.artifact.mime_type.as_deref() != Some(image.mime_type.as_str()) {
             return Err(invalid("Cell image MIME differs from original artifact"));
