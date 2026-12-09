@@ -99,15 +99,23 @@ pub(crate) fn invoke(
             Value::Null,
         )?,
         "generated_image" => {
-            media(
-                context,
-                "image",
-                args[0]
-                    .get("image_url")
-                    .ok_or_else(|| error("missing image_url"))?,
-                Value::Null,
-            )?;
-            if let Some(hint) = args[0].get("output_hint").filter(|value| !value.is_null()) {
+            let value = &args[0];
+            if value.get("ref").is_some_and(|v| !v.is_null()) {
+                emit(
+                    context,
+                    json!({"kind":"image","image":{"mimeType":value.get("mimeType"),"ref":value.get("ref"),"detail":Value::Null}}),
+                )?;
+            } else {
+                media(
+                    context,
+                    "image",
+                    value
+                        .get("image_url")
+                        .ok_or_else(|| error("missing image_url"))?,
+                    Value::Null,
+                )?;
+            }
+            if let Some(hint) = value.get("output_hint").filter(|value| !value.is_null()) {
                 context.emit(CellOutput::Text {
                     text: display(hint),
                 })?;
@@ -165,4 +173,51 @@ fn display(value: &Value) -> String {
 }
 pub(crate) fn error(message: impl std::fmt::Display) -> CellDiagnostic {
     CellDiagnostic::new(CellDiagnosticKind::ExecutionError, message.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_code_runtime::CellStore;
+
+    #[test]
+    fn generated_image_accepts_host_ref_and_legacy_image_url() {
+        let context = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+        invoke(
+            "generated_image",
+            vec![json!({
+                "kind": "image",
+                "mimeType": "image/png",
+                "ref": {
+                    "kind": "session_file",
+                    "sessionId": "sess-py",
+                    "relativePath": "tool-projection-1"
+                },
+                "output_hint": "embed via attachment:tool-projection-1"
+            })],
+            serde_json::Map::new(),
+            &context,
+        )
+        .unwrap();
+        invoke(
+            "generated_image",
+            vec![json!({
+                "ref": null,
+                "image_url": "data:image/png;base64,AA==",
+                "output_hint": "legacy hint"
+            })],
+            serde_json::Map::new(),
+            &context,
+        )
+        .unwrap();
+
+        let outputs = context.take_output();
+        assert_eq!(outputs.len(), 4);
+        assert!(matches!(outputs[0], CellOutput::Image { .. }));
+        assert!(
+            matches!(&outputs[1], CellOutput::Text { text } if text == "embed via attachment:tool-projection-1")
+        );
+        assert!(matches!(outputs[2], CellOutput::Media { .. }));
+        assert!(matches!(&outputs[3], CellOutput::Text { text } if text == "legacy hint"));
+    }
 }

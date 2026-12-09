@@ -19,7 +19,7 @@
 
 use super::*;
 use maka_agent_facts::{
-    artifact::{ArtifactKind, ArtifactSource},
+    artifact::ArtifactKind,
     read::{ReadPage, ReadRequest, Utf8Page},
 };
 use maka_agent_state::artifacts::{ArtifactStore, SessionScope};
@@ -34,11 +34,8 @@ pub async fn read(
 ) -> Result<Output, ToolError> {
     let stop = cancellation.clone();
     let result = store
-        .with_content(scope, id, move |record, reader| {
+        .with_reference_content(scope, id, move |record, reader| {
             cancelled(&stop)?;
-            if record.source != ArtifactSource::UserUpload {
-                return Err(failed("Attachment was not found in this Session"));
-            }
             if record.kind == ArtifactKind::Pdf {
                 return Err(failed("PDF attachments cannot be decoded by Read"));
             }
