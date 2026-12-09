@@ -2676,6 +2676,16 @@ pub(crate) fn tool_admission_revision(
     }
     Ok(Some(recorded.revision))
 }
+pub(crate) fn step_requests(c: &Connection, run: RunId) -> Result<Vec<ContentRef>, StoreError> {
+    let mut statement =
+        c.prepare_cached("SELECT body FROM agent_steps WHERE run=?1 ORDER BY key ASC")?;
+    let mut rows = statement.query(params![run.to_string()])?;
+    let mut requests = Vec::new();
+    while let Some(row) = rows.next()? {
+        requests.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+    }
+    Ok(requests)
+}
 pub(crate) fn request(c: &Connection, run: RunId, step: StepId) -> Result<RequestSpec, StoreError> {
     let bytes: Vec<u8> = c.prepare_cached("SELECT maka_content_bytes(c.payload,c.encoding) FROM agent_request_specs r JOIN contents c ON c.id=r.content_id WHERE r.run=? AND r.step=?")?
         .query_row(params![run.to_string(), step.to_string()], |row| row.get(0))?;

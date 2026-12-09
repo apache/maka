@@ -1966,19 +1966,20 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
         )
         .unwrap();
 
-        for (conv, sender, decision) in [
-            ("conv-pending", "u-pending", "approved"),
-            ("conv-newer", "u-newer", "approved"),
-            ("conv-tie", "u-tie", "approved"),
-            ("conv-failed", "u-failed", "approved"),
-            ("conv-empty", "u-empty", "approved"),
-            ("conv-denied", "u-denied", "denied"),
+        for (conv, sender, decision, reply_delivered) in [
+            ("conv-pending", "u-pending", "approved", 0),
+            ("conv-newer", "u-newer", "approved", 1),
+            ("conv-tie", "u-tie", "approved", 1),
+            ("conv-reapproved", "u-reapproved", "approved", 0),
+            ("conv-failed", "u-failed", "approved", 0),
+            ("conv-empty", "u-empty", "approved", 0),
+            ("conv-denied", "u-denied", "denied", 0),
         ] {
             conn.execute(
                 "INSERT INTO channel_pairings(
                      account_id, conversation_id, sender_id, decision, generation, reply_delivered, updated_at
-                 ) VALUES(?, ?, ?, ?, 1, 0, 100)",
-                rusqlite::params![ch.to_string(), conv, sender, decision],
+                 ) VALUES(?, ?, ?, ?, 1, ?, 100)",
+                rusqlite::params![ch.to_string(), conv, sender, decision, reply_delivered],
             )
             .unwrap();
         }
@@ -2042,6 +2043,24 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
                  conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
              ) VALUES(12, ?, 1, 3, 3, 0, 'conv-tie', 'u-tie', ?, '', 'delivered', 0, 3000, 3000)",
             rusqlite::params![ch.to_string(), json!({ "tok": "rotated-outbox" }).to_string()],
+        )
+        .unwrap();
+
+        // 3b) u-reapproved: previously delivered then denied & re-approved (reply_delivered = 0) with no new message -> must stay NULL.
+        conn.execute(
+            "INSERT INTO channel_inbox(
+                 sequence, account_id, generation, conversation_id, sender_id, external_message_id,
+                 text, reply_target, operation_id, status, feedback_stage, feedback_acked, updated_at
+             ) VALUES(6, ?, 1, 'conv-reapproved', 'u-reapproved', 'ext-6', '', '{}', ?, 'completed', 'completed', 1, 3500)",
+            rusqlite::params![ch.to_string(), Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_outbox(
+                 id, account_id, generation, inbox_sequence, bot_outbox_sequence, chunk_index,
+                 conversation_id, sender_id, reply_target, text, status, attempts, next_attempt_at, updated_at
+             ) VALUES(15, ?, 1, 6, 6, 0, 'conv-reapproved', 'u-reapproved', ?, '', 'delivered', 0, 3500, 3500)",
+            rusqlite::params![ch.to_string(), json!({ "tok": "stale-before-deny" }).to_string()],
         )
         .unwrap();
 
@@ -2132,7 +2151,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
         .iter()
         .map(|item| {
             assert_eq!(item.inbox_sequence, 0);
-            assert!(item.id > 14);
+            assert!(item.id > 15);
             (item.sender_id.as_str(), &item.reply_target)
         })
         .collect();
@@ -2149,6 +2168,7 @@ async fn migration_v10_to_v11_backfills_latest_valid_reply_target_and_preserves_
         proactive_by_sender["u-tie"],
         &json!({ "tok": "rotated-outbox" })
     );
+    assert!(!proactive_by_sender.contains_key("u-reapproved"));
     assert!(!proactive_by_sender.contains_key("u-failed"));
     assert!(!proactive_by_sender.contains_key("u-empty"));
     assert!(!proactive_by_sender.contains_key("u-denied"));

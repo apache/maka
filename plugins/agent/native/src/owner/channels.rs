@@ -884,14 +884,24 @@ impl Owner {
         if outbox.messages.is_empty() {
             return Ok(DispatchOutcome::Idle);
         }
+        let mut last_call: Option<(&str, bool)> = None;
         for chunk in &outbox.messages {
             // Only pure background proactive wakes (recorded immutably on the SendUser call)
             // are routed here; interactive Desktop and inbound channel replies are never fanned out.
-            let proactive = !chunk.text.is_empty()
-                && self
+            let proactive = if chunk.text.is_empty() {
+                false
+            } else if let Some((prev_id, prev_proactive)) = last_call
+                && prev_id == chunk.message_id
+            {
+                prev_proactive
+            } else {
+                let flag = self
                     .bot
                     .is_proactive_call(&bot_session, &chunk.message_id)
                     .await?;
+                last_call = Some((chunk.message_id.as_str(), flag));
+                flag
+            };
             if proactive {
                 if !self
                     .configuration
@@ -3098,6 +3108,759 @@ mod tests {
         })
         .await
         .expect("timed out retiring host2");
+        config.shutdown().await.expect("close config");
+        let panics = mock.shutdown_taking_panics().await;
+        assert!(panics.is_empty(), "mock ai panicked: {panics:?}");
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_blocks_proactive_routing_after_historical_step_human_steering()
+     {
+        let model_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_mock = model_calls.clone();
+        let step1_started = Arc::new(tokio::sync::Notify::new());
+        let step1_release = Arc::new(tokio::sync::Notify::new());
+        let step1_hit = Arc::new(AtomicUsize::new(0));
+        let step2_saw_steering = Arc::new(AtomicUsize::new(0));
+        let step3_sent_user = Arc::new(AtomicUsize::new(0));
+        let worker_backend: Arc<std::sync::OnceLock<Value>> = Arc::new(std::sync::OnceLock::new());
+
+        let started_for_mock = step1_started.clone();
+        let release_for_mock = step1_release.clone();
+        let hit_for_mock = step1_hit.clone();
+        let step2_for_mock = step2_saw_steering.clone();
+        let step3_for_mock = step3_sent_user.clone();
+        let backend_for_mock = worker_backend.clone();
+
+        fn extract_session(value: &Value) -> Option<(String, String)> {
+            match value {
+                Value::Object(map) => {
+                    if let Some(Value::Object(session)) = map.get("session")
+                        && let Some(Value::String(id)) = session.get("id")
+                    {
+                        let title = session
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        return Some((id.clone(), title));
+                    }
+                    map.values().find_map(extract_session)
+                }
+                Value::Array(items) => items.iter().find_map(extract_session),
+                _ => None,
+            }
+        }
+
+        let mock = MockAiBuilder::new()
+            .control(ControlPlaneConfig {
+                models: vec![ModelEntry::simple("channel-multistep-steer")],
+                ..Default::default()
+            })
+            .handler_async(move |request, _ctx| {
+                let calls_for_mock = calls_for_mock.clone();
+                let started_for_mock = started_for_mock.clone();
+                let release_for_mock = release_for_mock.clone();
+                let hit_for_mock = hit_for_mock.clone();
+                let step2_for_mock = step2_for_mock.clone();
+                let step3_for_mock = step3_for_mock.clone();
+                let backend_for_mock = backend_for_mock.clone();
+                async move {
+                    let n = calls_for_mock.fetch_add(1, Ordering::SeqCst);
+                    let last_msg = request.messages.last();
+                    let all_user_text = request
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == NormalizedRole::User)
+                        .map(|m| m.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("
+");
+                    let latest_user = request
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == NormalizedRole::User)
+                        .map(|m| m.text.as_str())
+                        .unwrap_or("");
+
+                    // Step 2 of the steered BotWorker run: receives the Desktop UI steering message
+                    // and invokes a second SessionList (closing Step 2 without calling SendUser).
+                    if latest_user.contains("desktop private steering on step 2")
+                        && last_msg.is_some_and(|m| m.role == NormalizedRole::User)
+                    {
+                        step2_for_mock.fetch_add(1, Ordering::SeqCst);
+                        return Some(
+                            TurnPlan::new()
+                                .push_tool_call(
+                                    format!("list-step2-{n}"),
+                                    "SessionList",
+                                    json!({}),
+                                )
+                                .with_usage(Usage::new(40, 12))
+                                .finish(FinishReason::ToolCalls),
+                        );
+                    }
+
+                    if let Some(tool_msg) = last_msg.filter(|m| m.role == NormalizedRole::Tool) {
+                        // Step 3 of the steered BotWorker run: Step 2 is now closed (absent from
+                        // sparse find_run), and Step 3 calls SendUser with no steering of its own.
+                        if tool_msg
+                            .tool_call_id
+                            .as_deref()
+                            .is_some_and(|id| id.starts_with("list-step2-"))
+                        {
+                            step3_for_mock.fetch_add(1, Ordering::SeqCst);
+                            return Some(
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("send-step3-{n}"),
+                                        "SendUser",
+                                        json!({
+                                            "messageId": format!("steered-step3-{n}"),
+                                            "messages": [{ "text": "private reply to step-2 desktop steering" }]
+                                        }),
+                                    )
+                                    .with_usage(Usage::new(48, 16))
+                                    .finish(FinishReason::ToolCalls),
+                            );
+                        }
+                        if tool_msg
+                            .tool_call_id
+                            .as_deref()
+                            .is_some_and(|id| id.starts_with("screate-"))
+                            && let Ok(parsed) = serde_json::from_str::<Value>(&tool_msg.text)
+                            && let Some((worker_id, title)) = extract_session(&parsed)
+                        {
+                            let task = if title.contains("steered") {
+                                "compute steered worker"
+                            } else {
+                                "compute clean worker"
+                            };
+                            let mut args = json!({
+                                "sessionId": worker_id,
+                                "message": task,
+                                "onComplete": "none"
+                            });
+                            if let Some(backend) = backend_for_mock.get() {
+                                args["backend"] = backend.clone();
+                            }
+                            return Some(
+                                TurnPlan::new()
+                                    .push_tool_call(format!("ssend-{n}"), "SessionSend", args)
+                                    .with_usage(Usage::new(40, 12))
+                                    .finish(FinishReason::ToolCalls),
+                            );
+                        }
+                        return Some(
+                            TurnPlan::new()
+                                .push_tool_call(format!("sleep-{n}"), "sleep", json!({}))
+                                .with_usage(Usage::new(24, 8))
+                                .finish(FinishReason::ToolCalls),
+                        );
+                    }
+
+                    if latest_user.contains("compute steered worker") {
+                        return Some(
+                            TurnPlan::text("steered worker finished")
+                                .with_usage(Usage::new(24, 8))
+                                .finish(FinishReason::Stop),
+                        );
+                    }
+                    if latest_user.contains("compute clean worker") {
+                        return Some(
+                            TurnPlan::text("clean worker finished")
+                                .with_usage(Usage::new(24, 8))
+                                .finish(FinishReason::Stop),
+                        );
+                    }
+
+                    if latest_user.contains("spawn steered worker") {
+                        return Some(
+                            TurnPlan::new()
+                                .push_tool_call(
+                                    format!("screate-{n}"),
+                                    "SessionCreate",
+                                    json!({ "title": "worker-steered" }),
+                                )
+                                .with_usage(Usage::new(32, 12))
+                                .finish(FinishReason::ToolCalls),
+                        );
+                    }
+                    if latest_user.contains("spawn clean worker") {
+                        return Some(
+                            TurnPlan::new()
+                                .push_tool_call(
+                                    format!("screate-{n}"),
+                                    "SessionCreate",
+                                    json!({ "title": "worker-clean" }),
+                                )
+                                .with_usage(Usage::new(32, 12))
+                                .finish(FinishReason::ToolCalls),
+                        );
+                    }
+
+                    if latest_user.contains(r#""kind":"bot_worker""#) {
+                        if all_user_text.contains("steered worker finished")
+                            && hit_for_mock.load(Ordering::SeqCst) == 0
+                        {
+                            // Step 1: hold until test submits Desktop steering message, then call
+                            // SessionList so steering lands in Step 2.
+                            hit_for_mock.fetch_add(1, Ordering::SeqCst);
+                            started_for_mock.notify_waiters();
+                            release_for_mock.notified().await;
+                            return Some(
+                                TurnPlan::new()
+                                    .push_tool_call(
+                                        format!("list-step1-{n}"),
+                                        "SessionList",
+                                        json!({}),
+                                    )
+                                    .with_usage(Usage::new(40, 12))
+                                    .finish(FinishReason::ToolCalls),
+                            );
+                        }
+                        return Some(
+                            TurnPlan::new()
+                                .push_tool_call(
+                                    format!("send-clean-{n}"),
+                                    "SendUser",
+                                    json!({
+                                        "messageId": format!("clean-wake-{n}"),
+                                        "messages": [{ "text": "clean proactive after steered run" }]
+                                    }),
+                                )
+                                .with_usage(Usage::new(48, 16))
+                                .finish(FinishReason::ToolCalls),
+                        );
+                    }
+
+                    Some(
+                        TurnPlan::new()
+                            .push_tool_call(
+                                format!("send-init-{n}"),
+                                "SendUser",
+                                json!({
+                                    "messageId": format!("init-{n}"),
+                                    "messages": [{ "text": "initial channel reply" }]
+                                }),
+                            )
+                            .with_usage(Usage::new(40, 12))
+                            .finish(FinishReason::ToolCalls),
+                    )
+                }
+            })
+            .start()
+            .await
+            .expect("start mock ai");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_dir = dir.path().join("root");
+        let root = Arc::new(
+            RootOwner::create(
+                &root_dir,
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let config = Arc::new(
+            ConfigurationStore::for_root(root.clone())
+                .await
+                .expect("open config store"),
+        );
+        let provider = json!({
+            "packageId": "maka.providers",
+            "entryId": "maka.providers",
+            "scope": "profile",
+            "name": "openai-compatible"
+        });
+        let base = mock.base_url();
+        let CatalogMutationResult::Committed {
+            connection: Some(connection),
+            ..
+        } = config
+            .create_connection(
+                serde_json::from_value(json!({
+                    "expectedCatalogRevision": 0,
+                    "connection": {
+                        "slug": "channel-multistep-steer",
+                        "name": "Channel Multistep Steer",
+                        "provider": provider,
+                        "configuration": { "baseUrl": base },
+                        "enabled": true,
+                        "enabledModelIds": ["channel-multistep-steer"],
+                        "modelOverrides": {
+                            "channel-multistep-steer": { "contextWindow": 128000, "codeMode": false }
+                        }
+                    }
+                }))
+                .expect("connection input"),
+            )
+            .await
+            .expect("create connection")
+        else {
+            panic!("expected committed connection");
+        };
+        let LoginPreparation::Ready(login) = config
+            .prepare_oauth_login(
+                serde_json::from_value(json!({
+                    "expectedCredential": null,
+                    "attemptId": Uuid::new_v4(),
+                    "target": {
+                        "kind": "existing",
+                        "expected": {
+                            "connectionId": connection.connection_id,
+                            "revision": connection.revision,
+                            "provider": provider,
+                            "slug": "channel-multistep-steer",
+                            "configuration": { "baseUrl": base }
+                        },
+                        "configuration": { "baseUrl": base }
+                    },
+                    "authentication": {
+                        "method": "api-key",
+                        "input": { "apiKey": "channel-test-key" }
+                    }
+                }))
+                .expect("login input"),
+            )
+            .await
+            .expect("prepare login")
+        else {
+            panic!("expected ready login");
+        };
+        assert!(login.claim().await.expect("claim login"));
+        assert!(matches!(
+            login
+                .complete(
+                    Credential {
+                        secret: "channel-test-key".into(),
+                        refresh_at: None,
+                    },
+                    1,
+                )
+                .await
+                .expect("complete login"),
+            LoginCompletion::Committed(_)
+        ));
+        let catalog_rev = config.catalog().await.expect("catalog").revision;
+        assert!(matches!(
+            config
+                .set_default_target(
+                    serde_json::from_value(json!({
+                        "expectedCatalogRevision": catalog_rev,
+                        "target": {
+                            "connectionId": connection.connection_id,
+                            "modelId": "channel-multistep-steer"
+                        }
+                    }))
+                    .expect("default target input"),
+                )
+                .await
+                .expect("set default target"),
+            CatalogMutationResult::Committed { .. }
+        ));
+
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let store = Arc::new(
+            RootStore::open(root.clone(), &migrations)
+                .await
+                .expect("open root store"),
+        );
+
+        let agent_pkg = test_pkg(
+            "test.agent.bot.steer",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: crate::IMPLEMENTATION.into(),
+                    },
+                    configuration: crate::configuration_schema().into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        crate::EXPORT.into(),
+                        Export {
+                            contract: crate::contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let gateway_pkg = test_pkg(
+            "test.gateway.steer",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.gateway".into(),
+                    },
+                    configuration: json!({ "type": "object" }).into(),
+                    imports: BTreeMap::from([(
+                        "agent".into(),
+                        Import {
+                            contract: crate::contract(),
+                            cardinality: Cardinality::One,
+                        },
+                    )]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let deployment = Uuid::new_v4();
+        let agent_key = Uuid::from_u128(0xB072);
+        let gateway_key = Uuid::from_u128(0x6A80);
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "bot": {
+                            "key": agent_key,
+                            "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                            "usePackage": "host",
+                            "configuration": {
+                                "values": {
+                                    "bot": true,
+                                    "permissions": {
+                                        "access": "read_only",
+                                        "requestPermissions": false
+                                    },
+                                    "tools": [
+                                        {
+                                            "target": { "kind": "export", "name": crate::EXPORT },
+                                            "method": "sessionCreate",
+                                            "name": "SessionCreate",
+                                            "description": "Create worker session",
+                                            "result": "json",
+                                            "confirmation": "preapproved",
+                                            "nestable": true
+                                        },
+                                        {
+                                            "target": { "kind": "export", "name": crate::EXPORT },
+                                            "method": "sessionSend",
+                                            "name": "SessionSend",
+                                            "description": "Send message to worker session",
+                                            "result": "json",
+                                            "confirmation": "preapproved",
+                                            "nestable": true
+                                        },
+                                        {
+                                            "target": { "kind": "export", "name": crate::EXPORT },
+                                            "method": "sessionList",
+                                            "name": "SessionList",
+                                            "description": "List sessions",
+                                            "result": "json",
+                                            "confirmation": "preapproved",
+                                            "nestable": true
+                                        }
+                                    ]
+                                }
+                            }
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "agent": [{ "kind": "instance", "path": ["bot"], "export": crate::EXPORT }]
+                            }
+                        }
+                    }
+                }))
+                .expect("application spec"),
+                vec![],
+                vec![agent_pkg, gateway_pkg],
+            )
+            .await
+            .expect("commit application");
+
+        let host_config = HostConfiguration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "agent": {
+                    "consumer": [gateway_key],
+                    "import": "agent",
+                    "grant": {
+                        "methods": ["openBot", "send", "work", "botOutbox"],
+                        "recovery": false
+                    }
+                }
+            }))
+            .expect("endpoints"),
+            product_methods: Default::default(),
+        };
+        store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&host_config).expect("host config json"),
+            )
+            .await
+            .expect("select launch");
+
+        let (host, services) =
+            open_proactive_test_host(store.clone(), deployment, host_config).await;
+        let bot_session = parse_bot_opened(gateway_mutate(&services, "openBot", json!({})).await)
+            .expect("openBot");
+        let default_backend = serde_json::to_value(BackendPreference::model(
+            ModelSelection {
+                service_tier: None,
+                connection_id: connection.connection_id.clone(),
+                model_id: "channel-multistep-steer".into(),
+            },
+            None,
+        ))
+        .expect("serialize backend");
+        let _ = worker_backend.set(default_backend.clone());
+
+        // Pair and establish reply_target via one normal inbound turn.
+        let ch = Uuid::new_v4();
+        let Updated::Applied {
+            revision: rev1,
+            generation,
+        } = config
+            .save_channel(
+                deployment,
+                Save {
+                    id: ch,
+                    expected_revision: 0,
+                    installation_id: InstanceId(vec![agent_key]),
+                    provider_package: TEST_PROVIDER.into(),
+                    channel_kind: "boundary.test".into(),
+                    enabled: true,
+                    config: json!({}),
+                    credential: CredentialAction::Keep,
+                    reset_generation: false,
+                    reset_pairings: false,
+                },
+                None,
+            )
+            .await
+            .expect("save ch")
+        else {
+            panic!("expected applied save");
+        };
+        assert!(matches!(
+            config
+                .pair_channel(
+                    deployment,
+                    Pair {
+                        id: ch,
+                        expected_revision: rev1,
+                        conversation_id: "conv-steer".into(),
+                        sender_id: "user-steer".into(),
+                        decision: PairingDecision::Approved,
+                    },
+                )
+                .await
+                .expect("approve sender"),
+            Updated::Applied { .. }
+        ));
+        let Admission::Accepted { sequence: seq1, .. } = config
+            .channel_admit(
+                deployment,
+                TEST_PROVIDER.into(),
+                ch,
+                generation,
+                Incoming {
+                    conversation_id: "conv-steer".into(),
+                    sender_id: "user-steer".into(),
+                    external_message_id: "steer-init".into(),
+                    text: "hello channel".into(),
+                    reply_target: json!({ "chat": "conv-steer", "token": "tok-s1" }),
+                },
+            )
+            .await
+            .expect("admit init")
+        else {
+            panic!("expected accepted");
+        };
+        let mut watch = config.subscribe_changes().expect("watch");
+        let init_items = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                watch.borrow_and_update();
+                let OutboxPullResult::Ready { items, feedback } = config
+                    .channel_outbox_pull(deployment, TEST_PROVIDER.into(), ch, generation, 10)
+                    .await
+                    .expect("pull init")
+                else {
+                    panic!("expected ready");
+                };
+                if !items.is_empty()
+                    && feedback
+                        .iter()
+                        .any(|f| f.sequence == seq1 && f.stage == FeedbackStage::Completed)
+                {
+                    break items;
+                }
+                tokio::select! {
+                    _ = watch.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for init turn");
+        assert!(matches!(
+            config
+                .channel_outbox_ack(
+                    deployment,
+                    TEST_PROVIDER.into(),
+                    ch,
+                    generation,
+                    init_items[0].id,
+                    OutboxAckOutcome::Delivered,
+                    None,
+                    None,
+                )
+                .await
+                .expect("ack init"),
+            OutboxAckResult::Updated { status, .. } if status == "delivered"
+        ));
+
+        // Spawn a worker whose BotWorker wake will be steered on Step 2 and call SendUser on Step 3.
+        let spawn_steered = parse_send_result(
+            gateway_mutate(
+                &services,
+                "send",
+                json!({
+                    "sessionId": bot_session,
+                    "message": "spawn steered worker",
+                    "delivery": "queue",
+                    "backend": default_backend,
+                }),
+            )
+            .await,
+        )
+        .expect("send spawn steered worker");
+        wait_bot_run_completed(&services, &bot_session, &spawn_steered).await;
+
+        // Wait until Step 1 of the BotWorker wake run is in-flight, then steer it with Desktop UI input.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while step1_hit.load(Ordering::SeqCst) == 0 {
+                step1_started.notified().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for BotWorker Step 1");
+
+        let steer_msg = parse_send_result(
+            gateway_mutate(
+                &services,
+                "send",
+                json!({
+                    "sessionId": bot_session,
+                    "message": "desktop private steering on step 2",
+                    "delivery": "steer",
+                    "backend": default_backend,
+                }),
+            )
+            .await,
+        )
+        .expect("send desktop steer");
+        step1_release.notify_waiters();
+        wait_bot_run_completed(&services, &bot_session, &steer_msg).await;
+
+        assert_eq!(
+            step2_saw_steering.load(Ordering::SeqCst),
+            1,
+            "Step 2 must have received the Desktop steering message"
+        );
+        assert_eq!(
+            step3_sent_user.load(Ordering::SeqCst),
+            1,
+            "Step 3 must have executed SendUser after Step 2 closed"
+        );
+
+        // Confirm Step 3's SendUser is present in bot_outbox, yet NEVER routed to IM.
+        let outbox_after_steer = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot_session, "after": 0, "limit": 20 }),
+        )
+        .await;
+        assert!(
+            outbox_after_steer["messages"]
+                .as_array()
+                .expect("messages array")
+                .iter()
+                .any(|m| m["text"] == "private reply to step-2 desktop steering"),
+            "expected Step 3 SendUser in bot_outbox: {outbox_after_steer}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let OutboxPullResult::Ready {
+            items: after_steered,
+            ..
+        } = config
+            .channel_outbox_pull(deployment, TEST_PROVIDER.into(), ch, generation, 20)
+            .await
+            .expect("pull after steered run")
+        else {
+            panic!("expected ready");
+        };
+        assert!(
+            after_steered.is_empty(),
+            "SendUser on Step 3 after closed Step 2 Desktop steering must NEVER route to IM: {after_steered:?}"
+        );
+
+        // Follow up with a clean un-steered BotWorker wake to confirm proactive routing remains live.
+        let spawn_clean = parse_send_result(
+            gateway_mutate(
+                &services,
+                "send",
+                json!({
+                    "sessionId": bot_session,
+                    "message": "spawn clean worker",
+                    "delivery": "queue",
+                    "backend": default_backend,
+                }),
+            )
+            .await,
+        )
+        .expect("send spawn clean worker");
+        wait_bot_run_completed(&services, &bot_session, &spawn_clean).await;
+
+        let clean_items = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                watch.borrow_and_update();
+                let OutboxPullResult::Ready { items, .. } = config
+                    .channel_outbox_pull(deployment, TEST_PROVIDER.into(), ch, generation, 20)
+                    .await
+                    .expect("pull clean proactive")
+                else {
+                    panic!("expected ready");
+                };
+                if !items.is_empty() {
+                    break items;
+                }
+                tokio::select! {
+                    _ = watch.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for clean BotWorker proactive delivery");
+        assert_eq!(clean_items.len(), 1);
+        assert_eq!(clean_items[0].inbox_sequence, 0);
+        assert_eq!(clean_items[0].text, "clean proactive after steered run");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !host.retire(false, true, false).await.expect("retire host") {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("timed out retiring host");
         config.shutdown().await.expect("close config");
         let panics = mock.shutdown_taking_panics().await;
         assert!(panics.is_empty(), "mock ai panicked: {panics:?}");

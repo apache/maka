@@ -35,7 +35,10 @@ SET reply_target = (
         WHERE o.account_id = channel_pairings.account_id
           AND o.conversation_id = channel_pairings.conversation_id
           AND o.sender_id = channel_pairings.sender_id
-          AND o.status IN ('pending', 'delivered')
+          AND (
+              o.status = 'pending'
+              OR (o.status = 'delivered' AND channel_pairings.reply_delivered = 1)
+          )
         UNION ALL
         SELECT i.reply_target, i.updated_at, 0 AS source_rank, i.sequence AS tie_break
         FROM channel_inbox i

@@ -765,9 +765,16 @@ impl Owner {
             else {
                 return Ok(false);
             };
-            for request_ref in view.steps.values() {
+            // find_run loads a sparse frontier that omits closed steps; query agent_steps
+            // directly so mid-run human steering on any historical or ancestor step is never missed.
+            for request_ref in self
+                .durable
+                .step_requests(view.run)
+                .await
+                .map_err(|error| error.to_string())?
+            {
                 let request: RequestSpec = self
-                    .run_content(view.run, request_ref)
+                    .run_content(view.run, &request_ref)
                     .await
                     .map_err(|error| error.to_string())?;
                 for steering_ref in &request.steering {
