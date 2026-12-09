@@ -20,6 +20,7 @@
 import {
   DEFAULT_ILINK_BASE_URL,
   WECHAT_CHANNEL_KIND,
+  type AccountProfilesOutput,
   type CancelQrLoginOutput,
   type PollQrLoginOutput,
   type StartQrLoginInput,
@@ -139,8 +140,10 @@ export type OutboxPullResult =
 
 export type OutboxAckOutcome = 'delivered' | 'retryable_failure' | 'terminal_failure';
 
+export type OutboxItemStatus = 'pending' | 'delivered' | 'failed_terminal';
+
 export type OutboxAckResult =
-  | { kind: 'updated'; status: string; attempts: number; nextAttemptAt?: number | null }
+  | { kind: 'updated'; status: OutboxItemStatus; attempts: number; nextAttemptAt?: number | null }
   | { kind: 'not_found' }
   | { kind: 'stale_generation' }
   | { kind: 'revoked' };
@@ -306,6 +309,15 @@ interface QrLoginSession {
   inFlight: boolean;
 }
 
+interface ConfirmedQrReceipt {
+  accountId: string;
+  generation: number;
+  botId: string;
+  userId: string;
+  baseUrl: string;
+  expiresAt: number;
+}
+
 export class WechatAccountWorker {
   readonly accountId: string;
   readonly generation: number;
@@ -314,6 +326,7 @@ export class WechatAccountWorker {
   private readonly runtime: ChannelRuntimeClient;
   private readonly http: HttpClient;
   private readonly timers: RuntimeTimers;
+  private readonly onBotId?: (accountId: string, botId: string) => void;
   private readonly options: Required<
     Pick<
       CoordinatorOptions,
@@ -334,6 +347,7 @@ export class WechatAccountWorker {
   private stopped = false;
   private sessionExpired = false;
   private cursor = '';
+  private skippedInboundCount = 0;
   private lastStatus: string | null = null;
   private lastStatusDetail: string | null = null;
   private credentials: IlinkSessionCredentials | null = null;
@@ -356,6 +370,7 @@ export class WechatAccountWorker {
       >
     >,
     timers: RuntimeTimers,
+    onBotId?: (accountId: string, botId: string) => void,
   ) {
     this.accountId = account.id;
     this.generation = account.generation;
@@ -364,6 +379,7 @@ export class WechatAccountWorker {
     this.http = http;
     this.options = options;
     this.timers = timers;
+    this.onBotId = onBotId;
     this.inboundSleeps = new SleepRegistry(timers);
     this.outboxSleeps = new SleepRegistry(timers);
   }
@@ -397,6 +413,10 @@ export class WechatAccountWorker {
 
   isStopped(): boolean {
     return this.stopped;
+  }
+
+  skippedInboundMessages(): number {
+    return this.skippedInboundCount;
   }
 
   nudgeOutbox(): void {
@@ -458,6 +478,9 @@ export class WechatAccountWorker {
       return;
     }
     this.credentials = parsed;
+    if (parsed.botId) {
+      this.onBotId?.(this.accountId, parsed.botId);
+    }
     if (this.stopped || !(await this.safeReportStatus('connecting', null))) return;
     if (this.stopped) return;
 
@@ -493,6 +516,9 @@ export class WechatAccountWorker {
         if (this.stopped || this.sessionExpired) return;
 
         const batch = decodeGetUpdatesResponse(json, this.cursor);
+        if (batch.skippedCount > 0) {
+          this.skippedInboundCount += batch.skippedCount;
+        }
         if (!(await this.safeReportStatus('connected', null))) return;
 
         let backpressured = false;
@@ -713,9 +739,7 @@ export class WechatAccountWorker {
         if (
           ack.kind === 'not_found' ||
           (ack.kind === 'updated' &&
-            (ack.status === 'terminal_failure' ||
-              ack.status === 'failed' ||
-              ack.status === 'dead_letter'))
+            (ack.status === 'failed_terminal' || ack.status === 'delivered'))
         ) {
           this.sentChunkProgress.delete(item.id);
         }
@@ -765,6 +789,8 @@ export class WechatRuntimeCoordinator {
 
   private readonly workers = new Map<string, WechatAccountWorker>();
   private readonly qrSessions = new Map<string, QrLoginSession>();
+  private readonly confirmedQrLogins = new Map<string, ConfirmedQrReceipt>();
+  private readonly accountBotIds = new Map<string, string>();
   private readonly pendingQrAccounts = new Map<string, number>();
   private readonly reconcileSleeps: SleepRegistry;
 
@@ -811,11 +837,47 @@ export class WechatRuntimeCoordinator {
     return this.qrSessions.size;
   }
 
+  accountProfiles(): AccountProfilesOutput {
+    return {
+      profiles: [...this.accountBotIds.entries()].map(([accountId, botId]) => ({
+        accountId,
+        botId,
+      })),
+    };
+  }
+
+  private recordBotId(accountId: string, botId: string): void {
+    const trimmed = botId.trim();
+    if (!trimmed) return;
+    this.accountBotIds.delete(accountId);
+    this.accountBotIds.set(accountId, trimmed);
+    while (this.accountBotIds.size > MAX_TRACKED_OUTBOX_PROGRESS) {
+      const oldest = this.accountBotIds.keys().next().value;
+      if (oldest === undefined) break;
+      this.accountBotIds.delete(oldest);
+    }
+  }
+
+  private recordConfirmedQr(loginId: string, receipt: ConfirmedQrReceipt): void {
+    this.confirmedQrLogins.delete(loginId);
+    this.confirmedQrLogins.set(loginId, receipt);
+    while (this.confirmedQrLogins.size > MAX_ACTIVE_QR_SESSIONS * 2) {
+      const oldest = this.confirmedQrLogins.keys().next().value;
+      if (oldest === undefined) break;
+      this.confirmedQrLogins.delete(oldest);
+    }
+  }
+
   private pruneExpiredQrSessions(): void {
     const now = this.timers.now();
     for (const [loginId, session] of this.qrSessions) {
       if (session.expiresAt <= now) {
         this.qrSessions.delete(loginId);
+      }
+    }
+    for (const [loginId, receipt] of this.confirmedQrLogins) {
+      if (receipt.expiresAt <= now) {
+        this.confirmedQrLogins.delete(loginId);
       }
     }
   }
@@ -846,6 +908,11 @@ export class WechatRuntimeCoordinator {
     for (const [existingId, existing] of [...this.qrSessions.entries()]) {
       if (existing.accountId === accountId) {
         this.qrSessions.delete(existingId);
+      }
+    }
+    for (const [existingId, receipt] of [...this.confirmedQrLogins.entries()]) {
+      if (receipt.accountId === accountId) {
+        this.confirmedQrLogins.delete(existingId);
       }
     }
     while (this.qrSessions.size >= MAX_ACTIVE_QR_SESSIONS) {
@@ -891,6 +958,7 @@ export class WechatRuntimeCoordinator {
         this.http,
         this.options,
         this.timers,
+        (accountId, botId) => this.recordBotId(accountId, botId),
       );
       this.workers.set(id, worker);
       void worker.start();
@@ -1014,6 +1082,18 @@ export class WechatRuntimeCoordinator {
       return { status: 'not_found' };
     }
     this.pruneExpiredQrSessions();
+    const confirmed = this.confirmedQrLogins.get(loginId);
+    if (confirmed) {
+      this.confirmedQrLogins.delete(loginId);
+      return {
+        status: 'confirmed',
+        accountId: confirmed.accountId,
+        generation: confirmed.generation,
+        botId: confirmed.botId,
+        userId: confirmed.userId,
+        baseUrl: confirmed.baseUrl,
+      };
+    }
     const session = this.qrSessions.get(loginId);
     if (!session) {
       return { status: 'not_found' };
@@ -1081,15 +1161,24 @@ export class WechatRuntimeCoordinator {
         return { status: 'revoked' };
       }
 
+      this.recordBotId(session.accountId, polled.session.botId);
+      this.recordConfirmedQr(loginId, {
+        accountId: session.accountId,
+        generation: session.generation,
+        botId: polled.session.botId,
+        userId: polled.session.userId,
+        baseUrl: polled.session.baseUrl,
+        expiresAt: this.timers.now() + QR_SESSION_TTL_MS,
+      });
+
       await this.runtime.reportStatus(session.accountId, session.generation, 'connecting', null);
-      // Immediately wake reconciler so the worker boots with the fresh Vault credential.
       const existing = this.workers.get(session.accountId);
       if (existing) {
         existing.stop();
         this.workers.delete(session.accountId);
       }
       this.reconcileSleeps.wakeAll();
-      void this.reconcileNow().catch(() => {});
+      await this.reconcileNow().catch(() => {});
 
       return {
         status: 'confirmed',
@@ -1106,6 +1195,7 @@ export class WechatRuntimeCoordinator {
 
   cancelQrLogin(loginId: string): CancelQrLoginOutput {
     const cancelled = this.qrSessions.delete(loginId);
+    this.confirmedQrLogins.delete(loginId);
     if (cancelled && !this.closed) {
       this.reconcileSleeps.wakeAll();
       void this.reconcileNow().catch(() => {});
@@ -1117,6 +1207,8 @@ export class WechatRuntimeCoordinator {
     if (this.closed) return;
     this.closed = true;
     this.qrSessions.clear();
+    this.confirmedQrLogins.clear();
+    this.accountBotIds.clear();
     this.pendingQrAccounts.clear();
     this.reconcileSleeps.close();
     const workers = [...this.workers.values()];

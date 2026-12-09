@@ -25,6 +25,7 @@ import {
   DEFAULT_ILINK_BASE_URL,
   WECHAT_CHANNEL_KIND,
   WECHAT_PACKAGE_ID,
+  type AccountProfilesOutput,
   type PollQrLoginOutput,
   type StartQrLoginOutput,
 } from '../contract.js';
@@ -87,6 +88,7 @@ export interface QrFlowState {
   readonly accountId: string | null;
   readonly generation: number;
   readonly isNewDraft: boolean;
+  readonly hadCredentialBefore: boolean;
   readonly qrContent: string | null;
   readonly qrMatrix: Uint8Array[] | null;
   readonly expiresAt: number;
@@ -98,6 +100,7 @@ const IDLE_QR: QrFlowState = {
   accountId: null,
   generation: 0,
   isNewDraft: false,
+  hadCredentialBefore: false,
   qrContent: null,
   qrMatrix: null,
   expiresAt: 0,
@@ -112,18 +115,27 @@ export interface FlattenedPairing {
 const REFRESH_INTERVAL_MS = 3_000;
 const QR_POLL_PAUSE_MS = 900;
 
-export function accountDisplayLabel(account: WechatChannelAccount, fallback: string): string {
+export function accountBotId(
+  account: WechatChannelAccount,
+  botIds?: Readonly<Record<string, string>>,
+): string | null {
+  const live = botIds?.[account.id]?.trim();
+  if (live) return live;
+  const cfgBotId = typeof account.config?.botId === 'string' ? account.config.botId.trim() : '';
+  return cfgBotId || null;
+}
+
+export function accountDisplayLabel(
+  account: WechatChannelAccount,
+  fallback: string,
+  botIds?: Readonly<Record<string, string>>,
+): string {
   const cfg = account.config;
   const label = typeof cfg?.label === 'string' ? cfg.label.trim() : '';
   if (label) return label;
-  const botId = typeof cfg?.botId === 'string' ? cfg.botId.trim() : '';
+  const botId = accountBotId(account, botIds);
   if (botId) return botId;
   return fallback;
-}
-
-export function accountBotId(account: WechatChannelAccount): string | null {
-  const botId = typeof account.config?.botId === 'string' ? account.config.botId.trim() : '';
-  return botId || null;
 }
 
 function generateUuid(): string {
@@ -146,6 +158,7 @@ export function createWechatSettingsStore(
 ) {
   const accounts = signal<readonly WechatChannelAccount[]>([]);
   const installations = signal<readonly BotInstallationOption[]>([]);
+  const botIds = signal<Readonly<Record<string, string>>>({});
   const loading = signal(true);
   const busy = signal(false);
   const errorKey = signal<WechatMessageKey | null>(null);
@@ -156,6 +169,8 @@ export function createWechatSettingsStore(
   const qrSecondsLeft = signal(0);
 
   let disposed = false;
+  let mounted = false;
+  let mountRun = 0;
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
   let countdownTimer: ReturnType<typeof setInterval> | null = null;
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -220,15 +235,41 @@ export function createWechatSettingsStore(
     }
     if (!silent) loading.set(true);
     try {
-      const snapshot = (await settings.query('channelQuery', {
-        channelKind: WECHAT_CHANNEL_KIND,
-      })) as ChannelQuerySnapshot;
+      const [snapshot, profilesRes] = await Promise.all([
+        settings.query('channelQuery', {
+          channelKind: WECHAT_CHANNEL_KIND,
+        }) as Promise<ChannelQuerySnapshot>,
+        wechat
+          ? (wechat
+              .query('accountProfiles', {})
+              .catch(() => null) as Promise<AccountProfilesOutput | null>)
+          : Promise.resolve(null),
+      ]);
       if (disposed) return;
       const own = (snapshot.channels ?? []).filter(
         (ch) => ch.providerPackage === WECHAT_PACKAGE_ID && ch.channelKind === WECHAT_CHANNEL_KIND,
       );
       accounts.set(own);
       installations.set(snapshot.installations ?? []);
+      const validIds = new Set(own.map((ch) => ch.id));
+      const nextBotIds: Record<string, string> = {};
+      for (const [id, botId] of Object.entries(botIds())) {
+        if (validIds.has(id) && botId) nextBotIds[id] = botId;
+      }
+      if (profilesRes && Array.isArray(profilesRes.profiles)) {
+        for (const profile of profilesRes.profiles) {
+          if (
+            profile &&
+            typeof profile.accountId === 'string' &&
+            typeof profile.botId === 'string' &&
+            validIds.has(profile.accountId) &&
+            profile.botId.trim()
+          ) {
+            nextBotIds[profile.accountId] = profile.botId.trim();
+          }
+        }
+      }
+      botIds.set(nextBotIds);
       if (!silent) clearError();
     } catch {
       if (!disposed && !silent) errorKey.set('error.loadFailed');
@@ -297,51 +338,21 @@ export function createWechatSettingsStore(
           return;
         }
         if (res.status === 'confirmed') {
+          if (res.botId.trim()) {
+            botIds.set({ ...botIds(), [accountId]: res.botId.trim() });
+          }
           qrFlow.set({
             ...qrFlow(),
             status: 'confirmed',
             qrContent: null,
             qrMatrix: null,
           });
-          // Store non-secret display metadata (botId, baseUrl) on the account record.
-          await load(true);
-          const current = accounts().find((a) => a.id === accountId);
-          if (current && !disposed) {
-            const nextConfig: Record<string, unknown> = {
-              ...current.config,
-              botId: res.botId,
-              userId: res.userId,
-              baseUrl: res.baseUrl,
-            };
-            const changed =
-              current.config.botId !== res.botId ||
-              current.config.userId !== res.userId ||
-              current.config.baseUrl !== res.baseUrl;
-            if (changed) {
-              try {
-                await mutateSettings<ChannelUpdated>('channelSave', {
-                  id: current.id,
-                  expectedRevision: current.revision,
-                  installationId: current.installationId,
-                  providerPackage: WECHAT_PACKAGE_ID,
-                  channelKind: WECHAT_CHANNEL_KIND,
-                  enabled: true,
-                  config: nextConfig,
-                  credential: 'keep',
-                  resetGeneration: false,
-                  resetPairings: false,
-                });
-              } catch {
-                // Credential is already safely stored in Vault; display metadata update is best-effort.
-              }
-            }
-          }
-          if (wechat) {
-            await mutateWechat('reconcileNow', {}).catch(() => {});
-          }
-          await load(true);
           if (isNewDraft) {
             labelDraft.set('');
+          }
+          await load(true);
+          if (!disposed && qrFlow().loginId === loginId) {
+            qrFlow.set(IDLE_QR);
           }
           return;
         }
@@ -353,8 +364,8 @@ export function createWechatSettingsStore(
   const launchQrForAccount = async (
     accountId: string,
     generation: number,
-    baseUrl: string | null,
     isNewDraft: boolean,
+    hadCredentialBefore: boolean,
   ): Promise<boolean> => {
     stopQrPolling();
     const run = qrPollRun;
@@ -366,12 +377,13 @@ export function createWechatSettingsStore(
       accountId,
       generation,
       isNewDraft,
+      hadCredentialBefore,
     });
     try {
       const started = await mutateWechat<StartQrLoginOutput>('startQrLogin', {
         accountId,
         generation,
-        baseUrl: baseUrl || DEFAULT_ILINK_BASE_URL,
+        baseUrl: DEFAULT_ILINK_BASE_URL,
       });
       if (disposed || run !== qrPollRun) {
         if (wechat) {
@@ -389,6 +401,7 @@ export function createWechatSettingsStore(
         accountId,
         generation,
         isNewDraft,
+        hadCredentialBefore,
         qrContent: started.qrContent,
         qrMatrix: matrix,
         expiresAt: started.expiresAt,
@@ -446,10 +459,7 @@ export function createWechatSettingsStore(
     try {
       const newId = generateUuid();
       const label = labelDraft().trim();
-      const config: Record<string, unknown> = {
-        baseUrl: DEFAULT_ILINK_BASE_URL,
-        ...(label ? { label } : {}),
-      };
+      const config: Record<string, unknown> = label ? { label } : {};
       const updated = await mutateSettings<ChannelUpdated>('channelSave', {
         id: newId,
         expectedRevision: 0,
@@ -469,12 +479,7 @@ export function createWechatSettingsStore(
       }
       await load(true);
       const hadLoadedDraft = accounts().some((a) => a.id === newId);
-      const started = await launchQrForAccount(
-        newId,
-        updated.generation,
-        DEFAULT_ILINK_BASE_URL,
-        true,
-      );
+      const started = await launchQrForAccount(newId, updated.generation, true, false);
       if (!started && !disposed) {
         await cleanupDraftAccount(newId, updated.revision, hadLoadedDraft);
       }
@@ -532,11 +537,7 @@ export function createWechatSettingsStore(
         generation = bumped.generation;
       }
       await load(true);
-      const baseUrl =
-        typeof target.config?.baseUrl === 'string' && target.config.baseUrl.trim()
-          ? target.config.baseUrl.trim()
-          : DEFAULT_ILINK_BASE_URL;
-      await launchQrForAccount(target.id, generation, baseUrl, false);
+      await launchQrForAccount(target.id, generation, false, target.credentialConfigured);
     } catch {
       if (!disposed) errorKey.set('error.qrStartFailed');
     } finally {
@@ -552,11 +553,7 @@ export function createWechatSettingsStore(
       qrFlow.set(IDLE_QR);
       return;
     }
-    const baseUrl =
-      typeof acc.config?.baseUrl === 'string' && acc.config.baseUrl.trim()
-        ? acc.config.baseUrl.trim()
-        : DEFAULT_ILINK_BASE_URL;
-    await launchQrForAccount(acc.id, acc.generation, baseUrl, cur.isNewDraft);
+    await launchQrForAccount(acc.id, acc.generation, cur.isNewDraft, cur.hadCredentialBefore);
   };
 
   const cancelQrLogin = async (): Promise<void> => {
@@ -725,26 +722,65 @@ export function createWechatSettingsStore(
   };
 
   const mount = () => {
-    void load(false);
+    mounted = true;
+    const currentMount = ++mountRun;
     if (refreshTimer === null) {
       refreshTimer = setInterval(() => {
         if (!disposed) void load(true);
       }, REFRESH_INTERVAL_MS);
     }
-    const cur = qrFlow();
-    if ((cur.status === 'waiting' || cur.status === 'scanned') && cur.loginId && cur.accountId) {
-      if (cur.expiresAt > Date.now()) {
-        startCountdown(cur.expiresAt);
-        stopQrPolling();
-        startQrPollLoop(cur.loginId, cur.accountId, cur.isNewDraft, qrPollRun);
-      } else {
+    void (async () => {
+      await load(false);
+      if (disposed || !mounted || currentMount !== mountRun) return;
+      const cur = qrFlow();
+      if (cur.status === 'confirmed') {
+        stopCountdown();
         qrSecondsLeft.set(0);
-        qrFlow.set({ ...cur, status: 'expired' });
+        qrFlow.set(IDLE_QR);
+        return;
       }
-    }
+      if ((cur.status === 'waiting' || cur.status === 'scanned') && cur.loginId && cur.accountId) {
+        const acc = accounts().find((a) => a.id === cur.accountId);
+        if (!acc) {
+          stopCountdown();
+          qrSecondsLeft.set(0);
+          qrFlow.set(IDLE_QR);
+          return;
+        }
+        if (acc.generation !== cur.generation) {
+          stopCountdown();
+          qrSecondsLeft.set(0);
+          qrFlow.set({ ...cur, status: 'conflict' });
+          return;
+        }
+        if (
+          (!cur.hadCredentialBefore && acc.credentialConfigured) ||
+          (cur.hadCredentialBefore && acc.status === 'connected')
+        ) {
+          stopCountdown();
+          qrSecondsLeft.set(0);
+          qrFlow.set(IDLE_QR);
+          if (cur.isNewDraft) {
+            labelDraft.set('');
+          }
+          return;
+        }
+        if (cur.expiresAt > Date.now()) {
+          startCountdown(cur.expiresAt);
+          stopQrPolling();
+          startQrPollLoop(cur.loginId, cur.accountId, cur.isNewDraft, qrPollRun);
+        } else {
+          stopCountdown();
+          qrSecondsLeft.set(0);
+          qrFlow.set({ ...cur, status: 'expired' });
+        }
+      }
+    })();
   };
 
   const unmount = () => {
+    mounted = false;
+    mountRun += 1;
     if (refreshTimer !== null) {
       clearInterval(refreshTimer);
       refreshTimer = null;
@@ -756,7 +792,8 @@ export function createWechatSettingsStore(
       copyTimer = null;
       copiedLink.set(false);
     }
-    if (qrFlow().status === 'loading') {
+    const status = qrFlow().status;
+    if (status === 'loading' || status === 'confirmed') {
       qrSecondsLeft.set(0);
       qrFlow.set(IDLE_QR);
     }
@@ -774,6 +811,7 @@ export function createWechatSettingsStore(
   return {
     accounts,
     installations,
+    botIds,
     loading,
     busy,
     errorKey,

@@ -96,6 +96,13 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
 
   const qr = store.qrFlow;
   const isQrOpen = () => qr().status !== 'idle';
+  const visibleAccounts = () => {
+    const state = qr();
+    if (state.status !== 'idle' && state.isNewDraft && state.accountId) {
+      return store.accounts().filter((acc) => acc.id !== state.accountId);
+    }
+    return store.accounts();
+  };
   const qrStatusText = () => {
     const state = qr();
     switch (state.status) {
@@ -160,18 +167,11 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
                 : t('account.noInstallation')
             }
             trailing={
-              <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
-                <SettingsButton
-                  label={t('account.refreshButton')}
-                  disabled={store.busy()}
-                  onPress={() => void store.load(false)}
-                />
-                <SettingsButton
-                  label={t('account.addButton')}
-                  disabled={store.busy() || store.installations().length === 0 || isQrOpen()}
-                  onPress={() => void store.startNewAccountLogin()}
-                />
-              </View>
+              <SettingsButton
+                label={t('account.addButton')}
+                disabled={store.busy() || store.installations().length === 0 || isQrOpen()}
+                onPress={() => void store.startNewAccountLogin()}
+              />
             }
           />
         </SettingsSection>
@@ -252,16 +252,16 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
       </SettingsAnchor>
 
       <SettingsAnchor id="wechat-accounts">
-        <SettingsSection title={t('section.accounts')} note={t('section.accountsNote')}>
-          <If when={store.accounts().length === 0}>
+        <SettingsSection title={t('section.accounts')}>
+          <If when={visibleAccounts().length === 0}>
             <SettingsRow label={t('account.empty')} tone="muted" />
           </If>
-          <Each<WechatChannelAccount> of={store.accounts()} key={(acc) => acc.id}>
+          <Each<WechatChannelAccount> of={visibleAccounts()} key={(acc) => acc.id}>
             {(item) => {
               const acc = () => item();
               const meta = () => statusMeta(acc(), t);
               const confirming = () => store.confirmRemoveId() === acc().id;
-              const botId = () => accountBotId(acc());
+              const botId = () => accountBotId(acc(), store.botIds());
               const desc = () => {
                 const parts: string[] = [];
                 if (botId()) parts.push(t('account.botId', { botId: botId()! }));
@@ -275,7 +275,7 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
               return (
                 <SettingsRow
                   strongLabel
-                  label={accountDisplayLabel(acc(), t('account.defaultLabel'))}
+                  label={accountDisplayLabel(acc(), t('account.defaultLabel'), store.botIds())}
                   description={desc()}
                   detail={
                     <Text
@@ -345,7 +345,11 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
                 strongLabel
                 label={t('pairing.senderLabel', { senderId: entry().pairing.senderId })}
                 description={t('pairing.accountMeta', {
-                  account: accountDisplayLabel(entry().account, t('account.defaultLabel')),
+                  account: accountDisplayLabel(
+                    entry().account,
+                    t('account.defaultLabel'),
+                    store.botIds(),
+                  ),
                   conversationId: entry().pairing.conversationId,
                 })}
                 trailing={
@@ -383,7 +387,11 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
                 <SettingsRow
                   label={t('pairing.senderLabel', { senderId: entry().pairing.senderId })}
                   description={t('pairing.accountMeta', {
-                    account: accountDisplayLabel(entry().account, t('account.defaultLabel')),
+                    account: accountDisplayLabel(
+                      entry().account,
+                      t('account.defaultLabel'),
+                      store.botIds(),
+                    ),
                     conversationId: entry().pairing.conversationId,
                   })}
                   detail={

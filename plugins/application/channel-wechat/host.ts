@@ -32,6 +32,7 @@ import {
   WechatRuntimeCoordinator,
   type AdmissionResult,
   type ChannelRuntimeClient,
+  type CoordinatorOptions,
   type CredentialReadResult,
   type FenceResult,
   type HttpClient,
@@ -193,13 +194,44 @@ function activeCoordinator(): WechatRuntimeCoordinator {
   return coordinator;
 }
 
-export async function activate(_configuration: unknown, host: HostInstanceContext) {
+function positiveNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function coordinatorOptionsFromConfiguration(
+  configuration: unknown,
+): CoordinatorOptions | undefined {
+  if (!isRecord(configuration)) return undefined;
+  const options: CoordinatorOptions = {};
+  if (configuration.allowLoopbackHttp === true) options.allowLoopbackHttp = true;
+  const reconcileIntervalMs = positiveNumber(configuration.reconcileIntervalMs);
+  if (reconcileIntervalMs !== undefined) options.reconcileIntervalMs = reconcileIntervalMs;
+  const longPollTimeoutMs = positiveNumber(configuration.longPollTimeoutMs);
+  if (longPollTimeoutMs !== undefined) options.longPollTimeoutMs = longPollTimeoutMs;
+  const sendMessageTimeoutMs = positiveNumber(configuration.sendMessageTimeoutMs);
+  if (sendMessageTimeoutMs !== undefined) options.sendMessageTimeoutMs = sendMessageTimeoutMs;
+  const outboxIdlePollMs = positiveNumber(configuration.outboxIdlePollMs);
+  if (outboxIdlePollMs !== undefined) options.outboxIdlePollMs = outboxIdlePollMs;
+  const outboxBusyPollMs = positiveNumber(configuration.outboxBusyPollMs);
+  if (outboxBusyPollMs !== undefined) options.outboxBusyPollMs = outboxBusyPollMs;
+  const backoffBaseMs = positiveNumber(configuration.backoffBaseMs);
+  if (backoffBaseMs !== undefined) options.backoffBaseMs = backoffBaseMs;
+  const backoffMaxMs = positiveNumber(configuration.backoffMaxMs);
+  if (backoffMaxMs !== undefined) options.backoffMaxMs = backoffMaxMs;
+  return Object.keys(options).length > 0 ? options : undefined;
+}
+
+export async function activate(configuration: unknown, host: HostInstanceContext) {
   if (coordinator) {
     await coordinator.cleanup();
   }
   const runtime = createHostChannelRuntimeClient(host);
   const http = createHostHttpClient(host);
-  coordinator = new WechatRuntimeCoordinator(runtime, http);
+  coordinator = new WechatRuntimeCoordinator(
+    runtime,
+    http,
+    coordinatorOptionsFromConfiguration(configuration),
+  );
   coordinator.start();
   return {
     wechat: {
@@ -238,5 +270,8 @@ export const service = {
   async reconcileNow(_input: unknown, _observation: HostObservation, _context: RequestContext) {
     const activeAccounts = await activeCoordinator().reconcileNow();
     return { activeAccounts };
+  },
+  accountProfiles(_input: unknown, _observation: HostObservation, _context: RequestContext) {
+    return activeCoordinator().accountProfiles();
   },
 };

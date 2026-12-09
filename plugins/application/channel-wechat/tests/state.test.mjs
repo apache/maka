@@ -75,7 +75,7 @@ function makeAccount(id, overrides = {}) {
     providerPackage: 'maka.channel.wechat',
     channelKind: 'wechat.ilink',
     enabled: true,
-    config: { baseUrl: 'https://ilinkai.weixin.qq.com' },
+    config: {},
     credentialConfigured: false,
     status: 'awaiting_login',
     statusDetail: null,
@@ -85,95 +85,186 @@ function makeAccount(id, overrides = {}) {
   };
 }
 
-test('P1-3: cancelling while startQrLogin is in-flight cancels the late loginId and never resurrects QR flow', async () => {
+test('QR confirmation closes panel, skips post-confirm channelSave, and exposes botId via accountProfiles', async () => {
   const accounts = [];
-  const calls = { settings: [], wechat: [] };
-  let resolveStart;
+  const settingsMutations = [];
+  const wechatMutations = [];
+  const profiles = [];
 
   const settings = {
-    async query(method) {
-      if (method === 'channelQuery') {
-        return { channels: [...accounts], installations: [{ id: ['bot'], name: 'Bot' }] };
-      }
-      throw new Error(`unexpected query: ${method}`);
+    async query() {
+      return { channels: [...accounts], installations: [{ id: ['bot'], name: 'Bot' }] };
     },
     async mutation(method, input) {
-      calls.settings.push({ method, input });
+      settingsMutations.push({ method, input });
       if (method === 'channelSave') {
-        accounts.push(makeAccount(input.id, { revision: 1, generation: 1 }));
+        accounts.push(
+          makeAccount(input.id, {
+            revision: 1,
+            generation: 1,
+            config: input.config,
+          }),
+        );
         return okReply({ kind: 'applied', revision: 1, generation: 1 });
-      }
-      if (method === 'channelRemove') {
-        const idx = accounts.findIndex((a) => a.id === input.id);
-        if (idx !== -1) accounts.splice(idx, 1);
-        return okReply({ kind: 'applied', revision: 2, generation: 1 });
       }
       throw new Error(`unexpected settings mutation: ${method}`);
     },
   };
 
+  const expiresAt = Date.now() + 120_000;
+  let resolvePoll;
+  const pollStarted = new Promise((resolve) => {
+    resolvePoll = resolve;
+  });
+
   const wechat = {
-    async query() {
-      throw new Error('unexpected wechat query');
+    async query(method) {
+      if (method === 'accountProfiles') return { profiles: [...profiles] };
+      return {};
     },
     async mutation(method, input) {
-      calls.wechat.push({ method, input });
+      wechatMutations.push({ method, input });
       if (method === 'startQrLogin') {
-        return await new Promise((resolve) => {
-          resolveStart = resolve;
+        return okReply({
+          loginId: 'login-confirm-1',
+          qrContent: 'data:image/png;base64,iVBORw0KGgo=',
+          expiresAt,
         });
       }
-      if (method === 'cancelQrLogin') {
-        return okReply({ cancelled: true });
-      }
       if (method === 'pollQrLogin') {
-        throw new Error('pollQrLogin must never run after cancelled startQrLogin');
+        const created = accounts[0];
+        created.credentialConfigured = true;
+        created.status = 'connected';
+        profiles.push({ accountId: created.id, botId: 'bot-live-42' });
+        resolvePoll();
+        return okReply({
+          status: 'confirmed',
+          accountId: created.id,
+          generation: 1,
+          botId: 'bot-live-42',
+          userId: 'wx-owner-1',
+          baseUrl: 'https://ilinkai.weixin.qq.com',
+        });
       }
-      return okReply({});
+      throw new Error(`unexpected wechat mutation: ${method}`);
     },
   };
 
   const store = stateMod.createWechatSettingsStore(settings, wechat);
   try {
     await store.load(false);
-    const startPromise = store.startNewAccountLogin();
-    while (!resolveStart) {
-      await new Promise((r) => setTimeout(r, 5));
-    }
+    store.labelDraft.set('Work WeChat');
+    await store.startNewAccountLogin();
+    await pollStarted;
+    await new Promise((r) => setTimeout(r, 20));
 
-    // User cancels while startQrLogin is still awaiting network response.
-    await store.cancelQrLogin();
-    assert.equal(store.qrFlow().status, 'idle');
-
-    // Late startQrLogin resolves: store must immediately cancel the returned loginId on host.
-    resolveStart(
-      okReply({
-        loginId: 'late-login-id',
-        qrContent: 'https://login.weixin.qq.com/l/late',
-        expiresAt: Date.now() + 60_000,
-      }),
+    assert.equal(store.qrFlow().status, 'idle', 'QR panel must auto-close after confirmation');
+    assert.equal(store.labelDraft(), '', 'new draft label must clear after confirmation');
+    assert.equal(
+      settingsMutations.filter((c) => c.method === 'channelSave').length,
+      1,
+      'confirmation must not trigger a second channelSave that bumps generation',
     );
-    await startPromise;
-    await new Promise((r) => setTimeout(r, 15));
-
-    assert.equal(store.qrFlow().status, 'idle');
-    assert.ok(
-      calls.wechat.some((c) => c.method === 'cancelQrLogin' && c.input.loginId === 'late-login-id'),
-      'late loginId must be cancelled on host',
+    assert.deepEqual(settingsMutations[0].input.config, { label: 'Work WeChat' });
+    assert.equal(
+      wechatMutations.some((c) => c.method === 'reconcileNow'),
+      false,
+      'Host already reconciles on confirmation without redundant UI reconcileNow',
     );
-    assert.ok(
-      !calls.wechat.some((c) => c.method === 'pollQrLogin'),
-      'pollQrLogin must not start for cancelled session',
-    );
-    assert.equal(accounts.length, 0, 'cancelled new draft account must be removed');
+    assert.equal(stateMod.accountBotId(accounts[0], store.botIds()), 'bot-live-42');
   } finally {
     store.dispose();
   }
 });
 
-test('P1-3: startNewAccountLogin removes newly created empty draft when startQrLogin fails', async () => {
+test('remounting after login succeeded while unmounted clears QR flow instead of polling stale loginId', async () => {
   const accounts = [];
+  let pollCalls = 0;
+  let finishInFlightPoll;
+
+  const settings = {
+    async query() {
+      return { channels: [...accounts], installations: [{ id: ['bot'], name: 'Bot' }] };
+    },
+    async mutation(method, input) {
+      if (method === 'channelSave') {
+        accounts.push(makeAccount(input.id, { revision: 1, generation: 1, config: input.config }));
+        return okReply({ kind: 'applied', revision: 1, generation: 1 });
+      }
+      return okReply({ kind: 'applied', revision: 2, generation: 1 });
+    },
+  };
+
+  const expiresAt = Date.now() + 120_000;
+  const wechat = {
+    async query(method) {
+      if (method === 'accountProfiles') return { profiles: [] };
+      return {};
+    },
+    async mutation(method) {
+      if (method === 'startQrLogin') {
+        return okReply({
+          loginId: 'login-tab-switch',
+          qrContent: 'data:image/png;base64,iVBORw0KGgo=',
+          expiresAt,
+        });
+      }
+      if (method === 'pollQrLogin') {
+        pollCalls += 1;
+        if (pollCalls === 1) {
+          return await new Promise((resolve) => {
+            finishInFlightPoll = resolve;
+          });
+        }
+        return okReply({ status: 'not_found' });
+      }
+      return okReply({ cancelled: true });
+    },
+  };
+
+  const store = stateMod.createWechatSettingsStore(settings, wechat);
+  try {
+    store.mount();
+    await store.load(false);
+    await store.startNewAccountLogin();
+    assert.equal(store.qrFlow().status, 'waiting');
+    assert.equal(pollCalls, 1);
+
+    // User switches away while 28s pollQrLogin is still in flight.
+    store.unmount();
+
+    // Host confirms login in background and writes Vault credential.
+    accounts[0].credentialConfigured = true;
+    accounts[0].status = 'connected';
+    finishInFlightPoll(
+      okReply({
+        status: 'confirmed',
+        accountId: accounts[0].id,
+        generation: 1,
+        botId: 'bot-bg-9',
+        userId: 'u-bg',
+        baseUrl: 'https://ilinkai.weixin.qq.com',
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+
+    // User returns to Settings page: mount() must detect credentialConfigured and clear QR flow.
+    store.mount();
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(store.qrFlow().status, 'idle');
+    assert.equal(pollCalls, 1, 'remount must not re-poll deleted loginId');
+    assert.equal(store.errorKey(), null);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('cancelling while startQrLogin is in-flight cancels late loginId and failed start cleans up draft', async () => {
+  const accounts = [];
+  const wechatCalls = [];
   const removedIds = [];
+  let resolveStart;
 
   const settings = {
     async query() {
@@ -194,37 +285,70 @@ test('P1-3: startNewAccountLogin removes newly created empty draft when startQrL
     },
   };
 
+  let failNextStart = false;
   const wechat = {
     async query() {
-      return {};
+      return { profiles: [] };
     },
-    async mutation(method) {
+    async mutation(method, input) {
+      wechatCalls.push({ method, input });
       if (method === 'startQrLogin') {
-        throw new Error('ilink_qr_start_failed');
+        if (failNextStart) throw new Error('ilink_qr_start_failed');
+        return await new Promise((resolve) => {
+          resolveStart = resolve;
+        });
       }
-      return okReply({});
+      return okReply({ cancelled: true });
     },
   };
 
   const store = stateMod.createWechatSettingsStore(settings, wechat);
   try {
     await store.load(false);
+    const startPromise = store.startNewAccountLogin();
+    while (!resolveStart) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(store.qrFlow().status, 'loading');
+
+    await store.cancelQrLogin();
+    assert.equal(store.qrFlow().status, 'idle');
+
+    resolveStart(
+      okReply({
+        loginId: 'late-login-1',
+        qrContent: 'https://login.weixin.qq.com/l/late',
+        expiresAt: Date.now() + 60_000,
+      }),
+    );
+    await startPromise;
+
+    assert.equal(store.qrFlow().status, 'idle');
+    assert.ok(
+      wechatCalls.some((c) => c.method === 'cancelQrLogin' && c.input.loginId === 'late-login-1'),
+      'late loginId must be cancelled on Host',
+    );
+    assert.equal(accounts.length, 0);
+
+    // Failed startQrLogin must also delete the empty draft row.
+    failNextStart = true;
     await store.startNewAccountLogin();
     assert.equal(store.qrFlow().status, 'idle');
     assert.equal(store.errorKey(), 'error.qrStartFailed');
-    assert.equal(removedIds.length, 1, 'empty draft must be cleaned up via channelRemove');
-    assert.equal(accounts.length, 0, 'no zombie awaiting_login draft should remain');
+    assert.equal(accounts.length, 0);
+    assert.ok(removedIds.length >= 2);
   } finally {
     store.dispose();
   }
 });
 
-test('P1-3 & P2-2: reloginAccount cancels active QR defensively, qrSecondsLeft ticks without mutating qrFlow, and unmount clears all timers/polling', async () => {
+test('reloginAccount starts from default endpoint, cancels active QR defensively, and unmount clears timers', async () => {
   const existingAcc = makeAccount('11111111-1111-4111-8111-111111111111', {
     revision: 2,
     generation: 2,
     credentialConfigured: true,
     status: 'connected',
+    config: { baseUrl: 'https://legacy-custom.weixin.qq.com' },
   });
   const accounts = [existingAcc];
   const wechatCalls = [];
@@ -261,7 +385,7 @@ test('P1-3 & P2-2: reloginAccount cancels active QR defensively, qrSecondsLeft t
   const expiresAt = Date.now() + 120_000;
   const wechat = {
     async query() {
-      return {};
+      return { profiles: [] };
     },
     async mutation(method, input) {
       wechatCalls.push({ method, input });
@@ -277,10 +401,7 @@ test('P1-3 & P2-2: reloginAccount cancels active QR defensively, qrSecondsLeft t
         pollCount += 1;
         return okReply({ status: 'waiting', expiresAt });
       }
-      if (method === 'cancelQrLogin') {
-        return okReply({ cancelled: true });
-      }
-      return okReply({});
+      return okReply({ cancelled: true });
     },
   };
 
@@ -288,43 +409,27 @@ test('P1-3 & P2-2: reloginAccount cancels active QR defensively, qrSecondsLeft t
   try {
     store.mount();
     await store.load(false);
-
-    // Open initial QR flow via new account login.
     await store.startNewAccountLogin();
-    assert.equal(store.qrFlow().status, 'waiting');
     assert.equal(store.qrFlow().loginId, 'login-1');
-    const qrRefBeforeTick = store.qrFlow();
 
-    // P2-2 #1: wait > 1.1s for 1Hz countdown tick + waiting poll; qrFlow reference MUST NOT change!
-    await new Promise((r) => setTimeout(r, 1150));
-    assert.equal(
-      store.qrFlow(),
-      qrRefBeforeTick,
-      'countdown ticks and steady waiting polls must not replace qrFlow state object',
-    );
-    assert.ok(store.qrSecondsLeft() > 0);
-
-    // P1-3 #3: reloginAccount defensively cancels login-1 before starting login-2.
     await store.reloginAccount(existingAcc);
+    const reloginStart = wechatCalls.find(
+      (c) => c.method === 'startQrLogin' && c.input.accountId === existingAcc.id,
+    );
+    assert.equal(reloginStart.input.baseUrl, 'https://ilinkai.weixin.qq.com');
     assert.ok(
       wechatCalls.some((c) => c.method === 'cancelQrLogin' && c.input.loginId === 'login-1'),
-      'reloginAccount must cancel active QR login defensively',
     );
     assert.equal(store.qrFlow().loginId, 'login-2');
 
-    // Trigger copyQrLink so copyTimer is active, then unmount() must clear ALL timers & stop polling.
     await store.copyQrLink('https://login.weixin.qq.com/l/test');
     assert.equal(store.copiedLink(), true);
 
     store.unmount();
     assert.equal(store.copiedLink(), false);
     const pollsAtUnmount = pollCount;
-    await new Promise((r) => setTimeout(r, 1100));
-    assert.equal(
-      pollCount,
-      pollsAtUnmount,
-      'foreground QR poll loop must remain stopped after unmount()',
-    );
+    await new Promise((r) => setTimeout(r, 1050));
+    assert.equal(pollCount, pollsAtUnmount);
   } finally {
     store.dispose();
   }

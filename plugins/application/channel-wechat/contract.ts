@@ -70,6 +70,15 @@ export interface ReconcileNowOutput {
   activeAccounts: number;
 }
 
+export interface AccountProfile {
+  accountId: string;
+  botId: string;
+}
+
+export interface AccountProfilesOutput {
+  profiles: AccountProfile[];
+}
+
 const emptyInputSchema = {
   type: 'object',
   properties: {},
@@ -174,6 +183,30 @@ export const WECHAT_CONTROL_CONTRACT: Contract = {
             activeAccounts: { type: 'integer', minimum: 0 },
           },
           required: ['activeAccounts'],
+          additionalProperties: false,
+        },
+        resources: {},
+      },
+      accountProfiles: {
+        mode: 'query',
+        input: emptyInputSchema,
+        output: {
+          type: 'object',
+          properties: {
+            profiles: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  accountId: { type: 'string' },
+                  botId: { type: 'string' },
+                },
+                required: ['accountId', 'botId'],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ['profiles'],
           additionalProperties: false,
         },
         resources: {},

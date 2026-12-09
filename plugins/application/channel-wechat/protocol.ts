@@ -26,6 +26,8 @@ export const ILINK_MAX_TEXT_LENGTH = 4000;
 export const ILINK_CHUNK_TARGET_LENGTH = 3800;
 export const ILINK_MAX_QR_CONTENT_BYTES = 512 * 1024;
 export const ILINK_MAX_INBOUND_UTF8_BYTES = 64 * 1024;
+export const ILINK_MAX_IDENTIFIER_UTF8_BYTES = 512;
+export const ILINK_MAX_REPLY_TARGET_UTF8_BYTES = 64 * 1024;
 export const ILINK_ATTACHMENT_PLACEHOLDER = '[attachment]';
 export const ILINK_TRUSTED_DOMAIN_SUFFIX = 'weixin.qq.com';
 
@@ -93,6 +95,7 @@ export interface IlinkInboundMessage {
 export interface IlinkPollBatch {
   nextCursor: string;
   messages: IlinkInboundMessage[];
+  skippedCount: number;
 }
 
 export interface IlinkBotRequestSpec {
@@ -113,18 +116,54 @@ function requiredString(obj: Record<string, unknown>, key: string): string {
   return raw;
 }
 
-function parseMessageId(raw: unknown): string {
-  if (typeof raw === 'string' && raw.length > 0 && raw.length <= 512) return raw;
-  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return String(raw);
-  throw new IlinkProtocolError('protocol', 'iLink message_id is missing or invalid');
+export function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return true;
+    // Match Rust char::is_control (C0, DEL, and C1 control code points).
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
   }
   return false;
+}
+
+function isValidChannelIdentifier(value: string): boolean {
+  return (
+    value.length > 0 &&
+    utf8ByteLength(value) <= ILINK_MAX_IDENTIFIER_UTF8_BYTES &&
+    !hasControlChars(value)
+  );
+}
+
+function tryParseMessageId(raw: unknown): string | null {
+  if (typeof raw === 'string') {
+    return isValidChannelIdentifier(raw) ? raw : null;
+  }
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) {
+    return String(raw);
+  }
+  return null;
 }
 
 const RFC1035_DNS_RE =
@@ -505,16 +544,20 @@ export function decodeGetUpdatesResponse(raw: unknown, previousCursor: string): 
     nextCursor = obj.get_updates_buf;
   }
   const messages: IlinkInboundMessage[] = [];
+  let skippedCount = 0;
   if ('msgs' in obj && obj.msgs !== undefined && obj.msgs !== null) {
     if (!Array.isArray(obj.msgs)) {
       throw new IlinkProtocolError('protocol', 'invalid iLink msgs array');
     }
     for (const entry of obj.msgs) {
-      if (!isRecord(entry)) continue;
-      // Only incoming user messages (message_type === 1).
+      if (!isRecord(entry)) {
+        skippedCount += 1;
+        continue;
+      }
       if (entry.message_type !== 1) continue;
       if (!Array.isArray(entry.item_list)) {
-        throw new IlinkProtocolError('protocol', 'iLink item_list missing');
+        skippedCount += 1;
+        continue;
       }
       const texts: string[] = [];
       let hasAttachments = false;
@@ -545,24 +588,33 @@ export function decodeGetUpdatesResponse(raw: unknown, previousCursor: string): 
         if (!hasAttachments) continue;
         normalizedText = ILINK_ATTACHMENT_PLACEHOLDER;
       }
-      const userId = requiredString(entry, 'from_user_id');
-      const contextToken = requiredString(entry, 'context_token');
-      const externalMessageId = parseMessageId(entry.message_id);
+      const userId = typeof entry.from_user_id === 'string' ? entry.from_user_id : '';
+      const contextToken = typeof entry.context_token === 'string' ? entry.context_token : '';
+      const externalMessageId = tryParseMessageId(entry.message_id);
+      if (!isValidChannelIdentifier(userId) || contextToken.length === 0 || !externalMessageId) {
+        skippedCount += 1;
+        continue;
+      }
+      const replyTarget: IlinkReplyTarget = {
+        kind: 'wechat_ilink',
+        userId,
+        contextToken,
+      };
+      if (utf8ByteLength(JSON.stringify(replyTarget)) > ILINK_MAX_REPLY_TARGET_UTF8_BYTES) {
+        skippedCount += 1;
+        continue;
+      }
       messages.push({
         conversationId: userId,
         senderId: userId,
         externalMessageId,
         text: normalizedText,
         hasAttachments,
-        replyTarget: {
-          kind: 'wechat_ilink',
-          userId,
-          contextToken,
-        },
+        replyTarget,
       });
     }
   }
-  return { nextCursor, messages };
+  return { nextCursor, messages, skippedCount };
 }
 
 export function parseReplyTarget(raw: unknown): IlinkReplyTarget | null {

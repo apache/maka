@@ -259,7 +259,7 @@ test('Vault credential serialization roundtrip and secret redaction prevent plai
   assert.ok(!redacted.includes('ctx_99'));
 });
 
-test('P0-1: redactDiagnostic scrubs camelCase keys, escaped JSON, bare k=v, and URL queries', () => {
+test('redactDiagnostic scrubs camelCase keys, escaped JSON, bare k=v, and URL queries', () => {
   const raw =
     'error sending request for url (https://ilinkai.weixin.qq.com/ilink/bot/get_qrcode_status?qrcode=RAW_QR_SECRET_1&other=RAW_Q2): ' +
     'token=BARE_TOK_1 qrcode=BARE_QR_2 secret=BARE_SEC_3 ' +
@@ -287,7 +287,7 @@ test('P0-1: redactDiagnostic scrubs camelCase keys, escaped JSON, bare k=v, and 
   }
 });
 
-test('P0-2: parseHttpUrl, normalizeIlinkBaseUrl, and validateDiscoveredBaseUrl block SSRF, backslash confusion, non-canonical IPv4, and non-weixin domains', () => {
+test('parseHttpUrl, normalizeIlinkBaseUrl, and validateDiscoveredBaseUrl block SSRF, backslash confusion, non-canonical IPv4, and non-weixin domains', () => {
   assert.equal(
     protocol.normalizeIlinkBaseUrl('https://ilinkai.weixin.qq.com:443/'),
     'https://ilinkai.weixin.qq.com',
@@ -337,7 +337,7 @@ test('P0-2: parseHttpUrl, normalizeIlinkBaseUrl, and validateDiscoveredBaseUrl b
   );
 });
 
-test('P1-1 & P2-3: decodeGetUpdatesResponse handles attachment-only messages, skips whitespace/empty text items, and safely truncates >64KiB UTF-8', () => {
+test('decodeGetUpdatesResponse handles attachment-only messages, skips whitespace/empty text items, and safely truncates >64KiB UTF-8', () => {
   const longEmoji = '🚀'.repeat(17_000); // 68,000 UTF-8 bytes
   const batch = protocol.decodeGetUpdatesResponse(
     {
@@ -412,7 +412,7 @@ test('P1-1 & P2-3: decodeGetUpdatesResponse handles attachment-only messages, sk
   assert.equal(Buffer.byteLength(truncated, 'utf8'), 3);
 });
 
-test('P2-2: decodeQrCodeResponse accepts valid HTTPS URL or PNG data URI and rejects unsafe schemes or bare base64', () => {
+test('decodeQrCodeResponse accepts valid HTTPS URL or PNG data URI and rejects unsafe schemes or bare base64', () => {
   const png = protocol.decodeQrCodeResponse({
     ret: 0,
     qrcode: 'tok-png',
@@ -447,4 +447,88 @@ test('P2-2: decodeQrCodeResponse accepts valid HTTPS URL or PNG data URI and rej
       `decodeQrCodeResponse should reject ${invalidContent}`,
     );
   }
+});
+
+test('decodeGetUpdatesResponse skips malformed or over-limit entries without aborting batch while keeping envelope checks strict', () => {
+  const oversizedUser = '你'.repeat(200); // 600 UTF-8 bytes (> 512 limit)
+  const oversizedContext = 'c'.repeat(65_600); // serialized replyTarget > 64 KiB
+  const batch = protocol.decodeGetUpdatesResponse(
+    {
+      ret: 0,
+      get_updates_buf: 'cursor-after-poison',
+      msgs: [
+        'not-an-object',
+        { message_type: 1, message_id: 'no-items', from_user_id: 'u1', context_token: 'c1' },
+        {
+          message_type: 1,
+          message_id: 'no-user',
+          context_token: 'c1',
+          item_list: [{ type: 1, text_item: { text: 'hi' } }],
+        },
+        {
+          message_type: 1,
+          message_id: 'no-context',
+          from_user_id: 'u1',
+          item_list: [{ type: 1, text_item: { text: 'hi' } }],
+        },
+        {
+          message_type: 1,
+          from_user_id: 'u1',
+          context_token: 'c1',
+          item_list: [{ type: 1, text_item: { text: 'missing msg id' } }],
+        },
+        {
+          message_type: 1,
+          message_id: 'utf8-over-512',
+          from_user_id: oversizedUser,
+          context_token: 'c1',
+          item_list: [{ type: 1, text_item: { text: 'too long user' } }],
+        },
+        {
+          message_type: 1,
+          message_id: 'ctrl-user',
+          from_user_id: 'wx_user\u0007',
+          context_token: 'c1',
+          item_list: [{ type: 1, text_item: { text: 'c0 control char' } }],
+        },
+        {
+          message_type: 1,
+          message_id: 'c1-ctrl-id\u0085',
+          from_user_id: 'wx_user',
+          context_token: 'c1',
+          item_list: [{ type: 1, text_item: { text: 'c1 control char' } }],
+        },
+        {
+          message_type: 1,
+          message_id: 'huge-reply-target',
+          from_user_id: 'wx_user',
+          context_token: oversizedContext,
+          item_list: [{ type: 1, text_item: { text: 'oversized target' } }],
+        },
+        {
+          message_type: 1,
+          message_id: 'good-sibling',
+          from_user_id: 'wx_good',
+          context_token: 'ctx-good',
+          item_list: [{ type: 1, text_item: { text: 'still delivered' } }],
+        },
+      ],
+    },
+    'cursor-before',
+  );
+
+  assert.equal(batch.nextCursor, 'cursor-after-poison');
+  assert.equal(batch.skippedCount, 9);
+  assert.equal(batch.messages.length, 1);
+  assert.equal(batch.messages[0].externalMessageId, 'good-sibling');
+  assert.equal(batch.messages[0].text, 'still delivered');
+
+  assert.throws(
+    () => protocol.decodeGetUpdatesResponse({ ret: 0, msgs: 'not-an-array' }, 'cur'),
+    (err) => err.kind === 'protocol',
+  );
+  assert.throws(
+    () => protocol.decodeGetUpdatesResponse({ ret: 0, get_updates_buf: 123, msgs: [] }, 'cur'),
+    (err) => err.kind === 'protocol',
+  );
 });
